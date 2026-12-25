@@ -665,12 +665,12 @@ impl PeerHost {
         let started = turmoil::elapsed();
         let error = match self
             .transport
-            .request_stream_by(
+            .request_stream_waiting_until(
                 &self.hub,
-                ResourceStream,
                 nervix_interconnect::ExchangeDeadline::Caller(
                     nervix_primitives::time::Instant::now() + SLOT_WAIT,
                 ),
+                || ResourceStream,
             )
             .await
         {
@@ -678,16 +678,12 @@ impl PeerHost {
             Err(error) => error,
         };
         assert!(
-            matches!(error.current_context(), RequestError::Stream { .. }),
-            "{error:?}"
-        );
-        assert!(
             matches!(
-                error.downcast_ref::<TransportError>(),
-                Some(TransportError::DeadlinePassed {
+                error.current_context(),
+                RequestError::DeadlinePassed {
                     deadline: nervix_interconnect::ExchangeDeadlineKind::Caller,
                     ..
-                })
+                }
             ),
             "the third stream ends at its caller's deadline: {error:?}"
         );

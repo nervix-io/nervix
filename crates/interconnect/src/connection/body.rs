@@ -18,17 +18,21 @@ use nervix_execution::{
 
 use super::BODY_CHUNK_BYTES;
 use crate::{
-    PoolClass, RemoteOperationFailureKind, TransportError, operation::OPERATION_FAILURE_HEADER,
-    request::RemoteRequestFailure, wire,
+    ExchangeDeadline, PoolClass, RemoteOperationFailureKind, TransportError,
+    operation::OPERATION_FAILURE_HEADER, request::RemoteRequestFailure, settings::within, wire,
 };
 
 /// Read a refused opening under its body bound, retaining a reported operation outcome. Protocol
 /// and transport errors do not carry an operation outcome.
+///
+/// The refusal's text may wait for memory until `waits_until`, when its request named a time to
+/// wait. A refusal whose text found no room by then stands without it.
 pub(super) async fn read_error_response(
     executor: &Executor,
     class: PoolClass,
     limit: u64,
     response: Response<RecvStream>,
+    waits_until: Option<ExchangeDeadline>,
 ) -> Report<TransportError> {
     let status = response.status();
     let kind = match response.headers().get(OPERATION_FAILURE_HEADER) {
@@ -52,20 +56,20 @@ pub(super) async fn read_error_response(
         Ok(declared) => declared,
         Err(error) => return error,
     };
-    let message = match read_body(
+    let text = read_body(
         executor,
         class.memory_class(),
         declared,
         response.into_body(),
-    )
-    .await
-    {
-        Ok(message) => message,
-        Err(error) => return error,
+    );
+    let message = match within(waits_until, text).await {
+        Ok(Ok(message)) => String::from_utf8_lossy(message.as_ref()).into_owned(),
+        Ok(Err(error)) => return error,
+        Err(_) => "this node had no memory for the text of the refusal in time".to_string(),
     };
     let error = Report::new(TransportError::RemoteRejected {
         status: status.as_u16(),
-        message: String::from_utf8_lossy(message.as_ref()).into_owned(),
+        message,
     });
     match kind {
         Some(kind) => error.attach(kind),

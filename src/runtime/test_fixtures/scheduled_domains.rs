@@ -50,17 +50,25 @@ pub(in crate::runtime) fn scheduled_single_partition(
 /// keys and the parametrizer itself.
 pub(in crate::runtime) fn single_partition_nodes(owner: &str) -> Vec<NodeSchedule> {
     let owner = named::<ClusterNodeName>(owner);
-    let key_schema = scheduled_model(nervix_models::Model::Schema(tenant_key_schema()));
+    let key = tenant_key_schema();
     let parametrizer = scheduled_model(nervix_models::Model::Parametrizer(CreateParametrizer {
         labels: Default::default(),
         name: named("by_tenant"),
-        schema: named("tenant_key"),
+        schema: key.name.clone(),
         ttl: "1h".to_string(),
         partitions: nervix_models::ParametrizerPartitions::ONE,
         max_branches: nonzero_ext::nonzero!(64u64),
     }))
+    .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
+        named("by_tenant"),
+        key.clone(),
+        nervix_models::ResolvedParametrizerPartitions::ONE,
+    )))
     .placed_on(Some(owner.clone()), vec![owner]);
-    vec![key_schema, parametrizer]
+    vec![
+        scheduled_model(nervix_models::Model::Schema(key)),
+        parametrizer,
+    ]
 }
 
 /// `domain` while the partition count of its parametrizer `by_tenant` changes as `epoch` says.

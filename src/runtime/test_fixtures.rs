@@ -88,11 +88,13 @@ pub(super) fn scheduled_unit_without_reads(
 ) -> ScheduledNodeTask {
     let (reads, _unread) =
         mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
+    let (_restoring, restore) = watch::channel(UnitRestore::Finished);
     let (course, _unit) = watch::channel(UnitCourse::RunsOn);
     let (tenure, _unit) = watch::channel(UnitTenure::Stays);
     ScheduledNodeTask {
         commands,
         reads,
+        restore,
         change_turn: crate::runtime::state_change::ChangeTurn::default(),
         claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
         course,

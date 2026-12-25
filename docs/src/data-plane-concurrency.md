@@ -1204,8 +1204,8 @@ loop applies what it reports and answers the command that started it. A step tha
 what it took: a reset's preparation that stops short restarts every branch it stopped, and a
 release that fails leaves the key's branch where it was. While a step runs, the loop goes on:
 
-- It answers the unit's reads, which arrive on a channel of their own. An inspection's choice of
-  branches omits a branch a step is changing, whose task is stopping for that step.
+- It answers the unit's reads, which arrive on a channel of their own. It names no branch a step is
+  changing to an inspection, because that branch's task is stopping for the step.
 - It hands input to every branch no step holds. A batch for a branch a step is changing, or for a
   branch the scope of a running WASM reset reaches, waits for that step, and the loop takes nothing
   further from its relays or its commands until it can deliver that batch. A batch of a key's next
@@ -2262,6 +2262,15 @@ two counts, so the supervisor asks about all of them. The table of the unit's ow
 about the keys that the present count gives the unit, whether or not the other owners have answered.
 A branch that the unit still holds for another partition waits for every answer.
 
+From the moment a unit asks, the node also lists no branches by such a table until it is as new as
+the unit needs it, because the table may lack a branch the unit restored
+(`Runtime::settled_branch_table`). A page of a [state read](#finding-the-branches) and a [state
+change](#state-changes) wait for that (`Runtime::until_branch_table_settles`), whichever unit of the
+partition they are about. They take part in the question themselves, so a unit that ends before it
+got its answer leaves nobody waiting. A unit asks before anybody can find its restored branches: a
+relay's unit before its task starts, a processor's before it tells that it has restored them. A read
+or a change of its state looks at the table only after that.
+
 The question holds up no input, except in a unit that [may have claimed a moved
 key](#settling-an-installed-claim). It runs on a task of its own, and the supervisor waits for its
 end beside its other inputs. It ends with the supervisor, or when a plan takes the partition away
@@ -2462,7 +2471,7 @@ as anything still reads it.
 
 A reorderer branch publishes the rows it holds. Its task keeps them in one buffer for each output
 route, and each buffer keeps an immutable journal of its batches, which a [state
-read](#processor-state-inspection-requests) uses as well. Taking a batch in, or releasing rows, only
+read](#rows-a-branch-task-holds) uses as well. Taking a batch in, or releasing rows, only
 sets the dirty mark. When the snapshot task asks, the branch task takes a journal copy at the end of
 its event: a few pointers, whatever the branch holds, and nothing is encoded there. Every batch
 reaches every route, and a route releases everything it holds at once, so what each route holds is
@@ -3092,7 +3101,8 @@ replacement. A batch for a branch whose part the owner holds reads no table.
 The branch table is also the relay's presence. `DESCRIBE RELAY ... WHERE` and the materialized
 visibility of an unplaced graph read whether the partition's table on the node holds the key,
 draining or not, and the console lists the branches of the units the node owns from the same
-table. None of them keeps a copy of it.
+table. A read of the relay's records walks it in the order of its keys ([State table
+reads](#finding-the-branches)). None of them keeps a copy of it.
 
 A materialized relay's state task keeps no registry of its own either. It follows its unit's
 parametrizer partition the same way: on each change it walks the rows it holds and deletes the row
@@ -4638,6 +4648,8 @@ partition in fingerprint order. A node that has just installed the partition has
 partition's owner tells it something. While the partition is quiet, that can take until the owner
 next looks after its followers, so a page asks the owner for the table while it also waits for one
 to be published. After a failure it asks again once `OWNERSHIP_HANDOFF_POLL_INTERVAL` has passed.
+A page also waits until the unit has restored its branches, and until the partition's owner has
+[confirmed](#branch-processor-state) a table that may lack one of them.
 
 One page at a time works on a unit: each page waits for the unit's turn, an asynchronous lock that is
 first come, first served and that no data path takes. The unit's task holds a guard beside that lock
@@ -5549,10 +5561,11 @@ across them. The boundary is
 borrowed string traversal; local SQL quoting callbacks retain their recurring-execution checks.
 Statement construction reaches no internal runtime acquisition.
 
-Processor state inspection's branch selection carries a dispatch contract for the branch
-registry's opaque iterator over a unit's instances. The unit task walks its own registry once per
-inspection, bounded by its branches, and the walk acquires nothing. It selects live branches only:
-a key the unit released during a partition transition is reported by the unit that claims it.
+The list of a processor unit's running branches, which a count of its state asks for, carries a
+dispatch contract for the branch registry's opaque iterator over a unit's instances. The unit task
+walks its own registry once per count, bounded by its branches, and the walk acquires nothing. It
+lists live branches only: a key the unit released during a partition transition is reported by the
+unit that claims it. A page of rows asks for one branch by its key and walks no registry.
 
 Local iteration and polling implementations remain call edges. Generated `await` polling is the
 Rust scheduling protocol, rather than a separate application callback diagnostic. Synchronization
@@ -6964,7 +6977,7 @@ A family of names means each member runs independently through the recipe.
 | A drain beside an owner with more work (`src/runtime_drain_count/shuttle_tests.rs`; `src/runtime_drain_count.rs`) | `shuttle_an_owner_with_more_work_to_start_lets_a_drain_end_and_goes_on_after_it` has an owner start one item after another that nobody waits for, as a statement's pages do, while a drain registers with the count: the drain waits for the work it found and at most the one item whose start it raced, and the owner goes on once the drain has ended. |
 | Changes of state rows (`src/runtime/state_change/shuttle_tests.rs`; `src/runtime/state_change/{mod,keys,records,branch,lookup}.rs`) | Each check runs a page of a statement over the production unit: a delete over the supervisor and branch tasks of a deduplicator, and a delete or an update over the state task of a materialized relay. `shuttle_a_statement_and_the_owner_of_the_state_agree_on_every_change` races the withdrawal of a change with its beginning: exactly one side decides, and the statement learns which. `shuttle_a_branch_forgets_the_chosen_key_and_none_that_arrives_beside_the_change` races a batch with the removal: the chosen key goes, a key that arrives stays, and the batch is settled once. `shuttle_a_change_that_meets_the_end_of_its_branch_is_applied_before_it_or_not_at_all` races the end of the branch, and `shuttle_a_branch_its_partition_removes_during_a_statement_is_changed_or_absent` its removal by the partition. `shuttle_a_statement_called_off_half_way_leaves_exactly_the_rest_to_the_next_one` has two statements delete the same keys beside an arriving record and calls one off: it counts exactly the keys that went by then, and the other one the rest. `shuttle_a_statement_beside_a_planned_move_changes_each_branch_once` hands the unit over in the middle. `shuttle_a_commit_waits_for_no_further_step_of_a_statement_and_ends_it_truthfully` holds and drains the unit for a commit and then ends it: the drain waits for the step in hand, none begins while the hold stands, and the statement counts exactly the keys that went before. `shuttle_a_statement_waits_while_its_domain_rests_and_goes_on_after_it` pauses the domain: once the unit has no work left, its state stays as it is, and the statement goes on by itself after the pause. `shuttle_a_statement_whose_domain_stops_reports_no_branch_it_did_not_reach` stops it, so the unit and its branches end with their clock: the statement learns that the unit ended, reports none of its branches as failed, and counts exactly the keys that went. `shuttle_a_statement_drops_the_record_it_judged_and_never_a_newer_one` races a newer record with a delete. `shuttle_a_statement_corrects_the_record_it_judged_and_never_a_newer_one` races a newer and an older record with an update that adds to a field: the newer one stays, with the addition or without it but never with a value computed from the record it replaced, and the older one never replaces a corrected record. The next three run a delete and an update. `shuttle_a_record_whose_branch_is_removed_during_a_statement_goes_once` races the removal of the record's branch, after which no correction brings the record back, and `shuttle_a_relay_that_ends_during_a_statement_keeps_exactly_the_records_not_counted` the end of the state task: the statement counts exactly the records the next task finds changed. `shuttle_a_record_that_moves_beside_a_statement_is_changed_or_left_to_its_new_unit` races the claim of a record by the unit its key belongs to now: the record is changed where it was and the claim takes the corrected one or finds none, or it moves as it was and is left to that unit, never counted and left unchanged. The owner tests in `src/runtime/state_change/keys_tests.rs` play a unit in which the task of one branch ends beside the statement, or had ended before it: the page names the branch while its keys are still there, leaves it alone once another lifetime of its key began, and changes no branch a second time. One of them holds the unit for a commit: the page asks no branch for anything until the hold ended. |
 | Relay subscription definitions (`src/runtime/relay_subscription.rs`) | `shuttle_an_attachment_racing_a_redefinition_is_refused_or_closed_by_it` races a subscriber's attachment against a redeclaration of the relay with a field that became sensitive: the attachment is refused, or the redeclaration closes the receiver it attached, so no subscriber describes rows by a replaced definition. |
-| Memory class order (`src/runtime/materialized_snapshot_tests.rs` and `src/application/observation/inspection_pages_tests.rs`) | `shuttle_a_transferred_open_and_a_state_read_holder_that_needs_bulk_both_end` opens a container another node transferred beside work that holds the whole state-read class and then needs the whole bulk class, and `shuttle_a_census_read_and_a_state_read_holder_that_needs_bulk_both_end` runs a state read that keeps a census beside the same work. Whichever takes room first, both end with every charge returned: neither holds bulk memory while it waits for state-read room, and the read never waits for room of a class while it holds part of it. |
+| Memory class order (`src/runtime/materialized_snapshot_tests.rs` and `src/application/observation/inspection_pages_tests.rs`) | `shuttle_a_transferred_open_and_a_state_read_holder_that_needs_bulk_both_end` opens a container another node transferred beside work that holds the whole state-read class and then needs the whole bulk class, and `shuttle_a_census_read_and_a_state_read_holder_that_needs_bulk_both_end` runs the read of a relay's description, which keeps a census while partitions move, beside the same work. Whichever takes room first, both end with every charge returned: neither holds bulk memory while it waits for state-read room, and the read never waits for room of a class while it holds part of it. |
 | Restores beside each other (`src/runtime/window_state/restore_tests.rs` and `src/runtime/state_replication/unit_restore_tests.rs`) | `shuttle_windows_restored_beside_each_other_all_end` restores three windows, and `shuttle_relays_prepared_beside_each_other_all_end` prepares two relays of two units each, in a state-read class that holds one window or one unit. Whichever takes room first, every window and every unit restores whole and every charge is returned: no restore waits for room of the class while it holds part of it. The first check fails under a window that takes each section's share as it opens the section, and the second under a prepared unit that keeps the room it was opened in. |
 | Materialized dependency waits (`src/runtime/materialized_read.rs`) | `shuttle_a_parked_message_is_woken_by_the_materialized_state_it_waits_for` races the arrival of the state a `REQUIRED WAIT` message is parked on against the processor branch reading it and parking: the wait registers before the read, and again before every retry, so the arrival always wakes it. |
 | Domain routing waits (`src/runtime/domain_execution.rs`, `domain_routing_shuttle_tests.rs`) | `shuttle_a_routing_published_between_a_waiters_check_and_its_wait_is_never_missed` races a held delivery's wait for its domain's routing against installation publishing another domain's routing and then its own: the wait registers before it reads, so the publication wakes it, and it ends with exactly its own domain's routing. |
@@ -6982,6 +6995,8 @@ A family of names means each member runs independently through the recipe.
 | Joint streams (`crates/interconnect/src/connection/joint/shuttle_checks.rs`) | Each check runs the production registry of joint streams and both production ends of each stream, while callers hand requests over and leave in any order. `shuttle_every_caller_that_stays_is_answered_while_others_leave_and_the_connection_is_replaced` keeps two requests unanswered until a third one reached the peer, while the peer stops taking streams on the first connection: every caller that stays gets its own answer. `shuttle_a_bounded_kind_leaves_no_more_requests_unanswered_than_it_allows` holds the peer to one request of a kind that allows one, and passes the turn on whether that request was answered or withdrawn. `shuttle_every_caller_learns_that_its_stream_broke_and_asks_again_on_another` breaks the first connection under waiting callers: each one is answered or learns that it may ask again, and is answered then. `shuttle_a_transport_that_stops_ends_every_callers_wait` stops the transport while the peer holds every answer: every caller is answered or learns of the stop. In all of them each stream ends with its last caller. A request handed to a stream that takes no more would never be answered, which Shuttle reports as a deadlock. |
 | A processor unit's commands beside its claimants (`src/runtime/partition_holdings_shuttle_tests.rs`) | `shuttle_a_units_command_waits_behind_two_claimants_at_most` lets claimants ask one unit for steps while another command of the unit asks for its place. In every schedule at most two steps that were still to be taken go before that command, and every claimant is answered. |
 | Followers of a parametrizer partition (`src/runtime/parametrizer_partition/followers.rs`, `confirmation.rs`, `prior_claims.rs`, `follower_round_shuttle_tests.rs`) | `shuttle_late_news_of_rounds_cut_short_never_takes_back_later_news` cuts two rounds of a partition owner's news short once a change has left the owner's node or the pages of a complete table are on their way, and completes two more rounds while what is left of the first two arrives at any point. After each complete round the follower's view equals the owner's table, and nothing that arrives later changes it. `shuttle_a_follower_that_runs_its_first_graphs_is_never_left_behind` lets a follower's node, which ran no graph, begin to run graphs and read the owner's table by itself during two rounds. No round fails, the follower ends with the owner's present table wherever the start falls, and the owner's own look finds out that it runs graphs. `shuttle_a_follower_that_returns_during_a_round_is_never_left_behind` brings a follower that missed a branch back while the owner tells its followers of the next one. Whether that round still passes the follower over or already reaches it, the round that the return alone starts leaves it with the owner's present table. `shuttle_a_unit_never_goes_by_a_table_older_than_its_question` has two units of such a follower ask about the table while its node comes back and the owner takes two more decisions. The owner's answer or the round of a decision, whichever comes first, brings the follower what it missed. The units may share a question, and each goes on with a table that holds everything the owner had decided when that unit asked. In the next two checks a unit of the follower's node restores from a lifecycle that names a key which a change of the partition count moves to it, while the owner takes a decision and the node also reads the table by itself. In `shuttle_a_unit_never_takes_a_key_that_comes_in_as_it_restores_for_a_claimed_one` that decision takes this key over. Unless the node's table named the key before the unit read its lifecycle, the unit finds that it cannot have claimed the key. In `shuttle_a_unit_never_gives_up_a_key_whose_takeover_its_node_missed` the node had missed that the partition took the key over and comes back while the unit restores, and the unit never finds that it cannot have claimed the key. In the last two checks the unit claimed the key without a record of it: the key's holder, on the owner's node, offered it as soon as it could, and the unit restores on the follower's node right after that. `shuttle_a_unit_never_gives_up_a_key_it_claimed_by_an_offer` lets the round about the key run to its end, and `shuttle_a_unit_never_gives_up_an_offered_key_whose_round_was_cut_short` ends it once the news has left the owner's node. Whenever that news reaches the follower's node, the unit never finds that it cannot have claimed the key. |
+| Reads of a partition's published table (`src/runtime/parametrizer_partition/published_table_shuttle_tests.rs`) | `shuttle_a_read_in_pages_passes_a_lasting_branch_once_while_others_come_and_go` reads the table one branch per page, each page going on after the key where the one before it ended. One reader runs on the owner's node, which shows the owner's own table, and one on a follower. Meanwhile branches on both sides of a lasting one begin, are evicted and expire, and the follower misses one of these decisions and takes the complete table with the next. Every table a node shows is one the owner decided, a walk lists exactly the branches a lookup finds and in the order of their keys, no node goes back to an earlier table, and each reader passes the lasting branch exactly once. |
+| A page waiting until its node runs the unit it reads and shows the branch tables it walks (`src/runtime/state_table_read/keys/shuttle_tests.rs`) | `shuttle_a_page_goes_on_once_its_node_shows_the_tables_it_walks` lets a page wait on a node that has its unit from before a move, and shows neither table of the two partitions the page walks. One partition gets its table. The other never does: once the domain's next revision has brought the unit as the move placed it, a further move puts another partition in its place, which then gets one, while the rest of that move's schedule is still to come. The page asks for the tables in vain, because no owner can be reached, so it depends on what its node announces. In whatever order it meets these, it goes on once its node runs the unit and shows both tables, and comes to the branches of both. `shuttle_a_page_lists_nothing_by_a_table_that_may_lack_a_restored_branch` gives the node a table that lacks a branch which a unit there restored. The owner's present table arrives before the page looks, beside it or while it waits. The page never lists the branches by the first table, and always goes on with the second. |
 | Entry point branch retirement (`src/runtime/branch_runtime/retirement_shuttle_tests.rs`) | `shuttle_a_lifetime_its_partition_ends_while_a_dispatch_delivers_it_refuses_no_batch` races a parametrizer partition's publication, which ends a key's branch lifetime and creates the key anew, against the production entry point supervisor, the dispatches it starts for the key's rows and the relay's reader. Whichever comes first, no row's acknowledgement fails, and every row reaches the relay once, in order: a dispatch that still delivers the old branch keeps its row and the rows queued behind it, and the supervisor ends the branch only once no dispatch holds it. |
 | Entity gate drain (`src/runtime/entity_gate/drain/shuttle_tests.rs`) | `shuttle_an_alteration_drains_a_row_its_branch_takes_in_after_a_flush` and `shuttle_a_planned_move_drains_a_row_its_branch_takes_in_after_a_flush` race the production drain with a supervisor that hands a counted row to its branch task, and with that task's registration for force flushes. Whatever flush the branch answers before it holds the row, another one follows and the drain ends. `shuttle_a_planned_move_drains_a_row_its_guest_keeps_after_a_flush` keeps the row in a WASM guest, where only the count of unflushed guests shows it, beside an emitter that never answers the flush of the engaging hold. `shuttle_a_planned_move_ends_its_drain_with_the_branch_whose_guest_it_waits_for` ends the branch instead of flushing it. The branch leaves the domain's flushes before its guest leaves the count, so only the fall of that count can tell the drain. |
 | Emptying of the processors a swap ends (`src/runtime/swap_stops/emptying_shuttle_tests.rs`) | `shuttle_a_processor_is_empty_only_once_it_is_done_with_what_was_queued` lets a junction take two batches from its queue, one after the other, at any point while the swap that ends it waits until it is empty. The wait ends, and by then the junction is done with both batches. A swap that read the junction's work before its queue would miss a batch the junction took in between. `shuttle_a_processor_is_empty_only_once_its_guest_flushed_after_its_last_batch` hands a WASM guest a batch around the flush the swap asks for as it begins. The guest keeps a row of the batch until it flushes, and in every schedule the wait lasts until it has flushed after the batch. `shuttle_a_processor_is_empty_once_the_branch_whose_guest_it_waits_for_has_ended` ends the branch instead. The branch leaves the domain's flushes before its guest leaves the count, so only the fall of that count can end the wait. |
@@ -7488,167 +7503,161 @@ only its own binding by pointer identity, so an ending predecessor never clears 
 These observations add no wait, notification, ordering fence or tracked lock, and establish no
 memory-ordering or delivery guarantee.
 
-## Materialized Inspection Capture
+## State Table Reads
 
-[State Inspection](./state-inspection.md) describes the operator read these captures answer; this
-section and the next own how an owner captures state beside the work that changes it.
+[State Inspection](./state-inspection.md) describes the statements that read state and what they
+guarantee. This section owns how a node reads the state of a unit beside the work that changes it:
+page by page for `SHOW ... STATE`, and as counts for `DESCRIBE`.
 
-Operator inspection uses the published unit routing index and the existing materialized assignment
-barrier to capture shared row views. It adds no lock ordering, async synchronization or per-record
-publication work. The owner runs the capture, and for a page another node reads its stream too,
-within allowances of the state-read, restore metadata and bulk classes
-(`Executor::within_allowance`): every charge the page requires draws from a share it waited for
-while it held nothing, and a page whose share has no room for one gives everything back and runs
-again within the share it needed, so a full class holds the read back and never refuses it. The
-bulk share starts from the room the class has free, up to the most the page can take. The capture
-counts the unit's records first, then takes everything capturing and selecting them requires: the
-views it copies, its states' identities, the largest state's own capture, the selected views, the
-requested key catalog, charged by its representation (the B-tree of the unit's key fingerprints,
-and of their origins when the relay's parametrization is inherited), and, for a page another node
-reads, the reply's descriptor and stream framing; records added after the count grow those charges as required. A capture the whole bulk
-class could never hold is refused at once as too large. A page another node reads also sets aside,
-for every row it selects, what encoding that row into its container adds, by the container
-encoder's own charges: its first row is required, and every later row is optional, taken only
-while the share has room for it now (`Reservation::try_grow_to`), so the page ends with its
-continuation and complete counts where the share's room ends. Its owner encodes the container, the
-digest, the descriptor and its length from that memory, and anything they lack is a charge the
-reply requires. Selection, hashing and native encoding run on the bounded Bulk executor with
-cancellation checks. A Runtime-owned selected
-atomic assigns each constructed state an inspection lifetime; that identity is combined with process
-incarnation and captured source/row metadata to fence continuations across retirement and recreation.
-The owner read deadline includes page encoding, and the frontend bounds the complete operation.
+### Finding the branches
 
-The page transport's registered Turmoil scenario covers partial-stream loss under partition,
-repair and transport replacement using the production request type. The one/three-node public
-inspection scenarios exercise native page capture/decoding and continuation behavior. Existing
-materialized publication model checks continue to own update/capture interleavings; inspection does
-not claim a new model of Arrow encoding or network execution. Diagnostic lock campaigns remain
-subject to the current task execution policy.
+One reader serves every kind of state. A page loads the published [branch
+table](./branch-owned-runtime.md#the-branch-table) of its unit's partition, one immutable version,
+and walks it in key order: through the range of keys its condition selects, from the position it
+continues after. It looks each branch up by its key when the walk comes to it. A page therefore
+keeps no list of keys, takes no lock on the table, and adds no work to a record, a batch or an
+acknowledgement. A branch may begin, change or end while a page runs. None of that waits for the
+page, and the page finds each branch as it is when its turn comes.
 
-## Processor State Inspection Requests
+A node learns of a committed state before it has installed what the state gives it, and a node that
+has just started has installed nothing yet. In between, a unit that has just moved to the node
+stands there as nothing, or as the node had it the last time it ran the unit. So a page compares the
+placement its node's committed state records for the unit with the one the node has installed, the
+move that brought the unit there included. Every move has an identity of its own, so a unit that
+left and came back is not taken for the one that was there before. The page waits until the two
+agree (`Runtime::follow_read_unit`), before it takes any memory and within the time it has to wait.
+It compiles its condition afterwards, because the functions a condition calls are installed with the
+domain.
 
-Inferencer inspection walks one immutable state-routing publication on the Bulk executor, with
-cancellation checked for every route and memory admission before retaining each registered native
-generation. It sorts selected concrete keys once, counts the entire selected cut, and sizes Arrow
-builders for the tensors, offsets, shapes, port text and headers the page will return. It charges
-the native payload and shape footprint of one publication and reuses that charge as each branch's
-handle is released. The coordinator keeps its layout of the declared sections from one page to the
-next, charged to State Read, the class an operation takes first; an owner page's layout is part of
-the page's Bulk share. The run vector has room for the admitted header and tensor runs before the
-first row is copied. A bounded synchronous read of the existing checkpoint-replication progress
-owner supplies header progress; no guard crosses a wait. Progress may advance while tensor revisions
-stay fixed and does not fence a tensor continuation. The new public inspection outline and direct
-native-owner tests check branch separation, exact float bits, paging and bounds. These reads add no
-publication or wakeup protocol and make no new memory-ordering claim. The existing replication
-progress lock is tracked by Deloxide; its campaigns remain subject to the live task execution
-policy.
+The same wait covers the branch tables. A node that has just installed a partition, or follows a new
+owner of it, shows no table until the owner's has reached it. The page subscribes to all its node
+announces before it looks at any of it: the committed states the node has applied or failed to
+apply, its domains, the domain's installed revisions, the changes of its partition services, and the
+partition's table. A move puts another service in the place of the one the page waits for, before
+the node installs the rest of the move's schedule. The page then waits for the table of that one.
+When that happens after the wait, while the page waits for memory, its walk finds no table. The page
+then gives its memory back and waits again, within the same time.
 
-Deduplicator and window inspections capture one immutable published generation per selected
-branch. A cold Bulk job scans the installed state registries, releases each map guard
-after cloning its generation and existing catalog registration identity, then sorts branches by
-their canonical keys. The catalog epoch and registration number distinguish replacement state even
-when keys, ingestion timestamps and publication revisions repeat. Keys are filtered against
-one domain-clock reading without touching the owning keyspace. A changed expiry prefix fences a
-continuation even when no input has published another generation.
+The owner of a partition tells a follower of its next change only, and otherwise looks at its
+followers with each expiry scan or snapshot. The table of a quiet partition would so reach a node
+long after a unit has moved there. A page therefore asks the owner for the table while it waits
+(`Runtime::ask_for_partition_table`, which a [state change](#state-changes) uses too), and after a
+failure asks again once `OWNERSHIP_HANDOFF_POLL_INTERVAL` has passed. The owner's answer, its own
+news and every other announcement of the node have the page look again, whichever comes first.
 
-During an active partition transition, the coordinator first reads count-only pages with complete
-selected branch-fingerprint catalogs from the captured unit owners. It chooses the current-count
-partition when that partition publishes an installed branch, otherwise its holder. The following
-owner pages exclude copies selected elsewhere before counting, opening window columns or applying
-row limits. Each page also names its complete catalog before exclusion; a membership change from
-the census returns `not_ready`, so installation and forget cannot produce a successful page with
-duplicate or missing copies. Two holders without an installed claimant likewise refuse the read.
+A table that the node does show can still lack a branch that a unit of the node restored. The page
+waits in the same way until the partition's owner has [confirmed the table or replaced
+it](#branch-processor-state). A unit can also ask for that after the page's wait. The page then
+finds the table unsettled as it is about to list by it, gives its memory back and waits again. A
+page of a processor's state reads the unit's restore signal before the table, so it never goes by a
+table that the unit is about to ask about.
 
-The census is charged to State Read, bounded by one session transfer-byte budget, and the keyed
-selection of a page to the page's own Bulk share; transport descriptors keep their existing Bulk
-bound, and the frontend's existing read deadline covers the census and pages together. State Read is
-the class an operation takes first, so the read keeps its census while its pages wait for restore
-metadata and for Bulk, and it keeps no Bulk memory from one page to the next. A page this node
-serves may need State Read of its own, which it must not wait for while the read holds part of that
-class. The read therefore admits its census together with one share of the class for those pages,
-holding nothing while it waits. The share starts empty and the census grows without waiting: a page
-the share has no room for, or a census the class has no room for now, ends the attempt, and the read
-gives everything back and runs again once it was granted what the attempt needed. The count lines of
-a materialized relay's description are read the same way. Reads outside a transition request no
-catalogs, keep no census and run once, each page taking its own shares.
-The release, checkpoint fetch, installation and forget protocol is unchanged, and passive snapshots
-use the same retained publications. This adds no publication, lock or recurring-path lookup.
+A unit comes with the application of the committed state that places it. So the page waits for the
+unit only until an application of that state, or of a later one, has ended
+(`AppliedRuntimeRevisions::may_still_bring`). It reads this before it looks the unit up, so it finds
+all that the application brought. A unit that is not there by then is not known to come: the
+application failed, perhaps at another domain, or the node runs no graph. The page is refused. A
+later committed state that moves the unit on ends the wait as well.
 
-`just bench-state-inspection` measures both inspection paths beside the work they read, on one
-host. A materialized relay owner holds 1,024 branches of 63 KiB rows and keeps applying records.
-A window branch retains 1,024 such inputs and keeps publishing its window, on an executor resolved
-for an 8 GiB node, whose bulk class holds a whole page's column charge. Each runs alone and with a
-concurrent reader building owner-side pages of the whole state, at the default row bound and within
-a tenth of the 64 MiB session transfer bound. The benchmark prints the cost of each application or
-publication, with and without the reader. It requires the reader to complete pages during the
-measurement, and a page it holds to keep its captured generation while the owner publishes past it.
-Its bodies also run in `bench-smoke`, where instrumented timings are coverage, not performance
-evidence.
-Deterministic owner tests cover growing, shrinking and a return to one partition, both unit read
-orders, catalog races and admission refusal. Public one- and three-node cases hold claims before
-installation and before forget and verify exact branch/row/byte counts, retained values and paging.
+While keys move to other partitions, a branch can stand in the table of the unit that held its key,
+in the table of the unit that claimed it, or in both. The page then loads the tables of every unit
+its keys can come from or go to, and loads them all once more. A claimant shows a branch before the
+holder forgets it, and a key moves at most once in an epoch. So a branch that moved while the first
+tables were being loaded, and is missing from both, stands in the claimant's second table. The
+unit's published holdings tell which copies of its keys it answers for.
 
-Those scenario controls are a bounded test protocol keyed by domain, processor and claim phase.
-Each phase retains one armed pause; its keyed read and conditional removal release every shard
-guard before the pause's watch wait. One atomic claim lets only one key wait at that phase, while
-other claims proceed. The scenario waits at most 60 seconds for a phase to be reached and releases
-both phases explicitly; ordinary scenario teardown releases and clears any remaining pause after
-a failed step. The shared one-shot `pause_command_if_armed` owner carries this bounded source
-contract for its exact `CommandPausePoint`; the processor hooks only select their phase's point.
-Product builds use borrowed no-op hooks and retain no pause lookup or wait.
+### What is read of a branch
 
-Window inspection reads input and argument views, sequence and lifetime facts, the next duration or
-delayed-removal deadline, and the production state admission charge. Sealed metadata parsing runs
-on the Bulk executor with cancellation; the existing bounded native decoder opens its Arrow
-sections. Decoded columns and metadata remain charged through projection and encoding. Each
-branch's rows, header and accumulator facts come from the same publication. Each page charges the
-selected input and argument column buffers, selection scratch, and the capacity of its row and run
-vectors before gathering. Metadata is bounded before retained-row frames, consumes the byte/section
-budget and never advances a retained-row continuation. These reads introduce no branch command,
-lock or recurring record-path lookup.
+| State | What a page reads |
+| --- | --- |
+| The records of a materialized relay | The state installed for the whole unit, which the page takes once as it begins, so a unit that moves away meanwhile hides none of its records. A graph no scheduler has placed keeps one state for each branch instead. A stopped domain runs no unit, so the page opens the copy this node stored last and walks its keys in key order. In a running domain that copy can be from before the unit left the node, so a page that finds no state installed is refused as `not_ready`. |
+| The keys of a deduplicator and the rows of a window processor | The immutable generation the branch published last, which the node's registry of published states finds by the branch's placement. The registry's guard ends before the generation is read. A deduplicator's branch keeps its keys in the order it admitted them, so the page itself brings them into [the order a read lists them in](./state-inspection.md#sources-by-kind), a bounded number at a time. |
+| The state an inferencer carries | The generation the branch published last, which the installed replication routes find. A page keeps the generations its condition was asked about. Where no condition is asked about the records, it finds each branch's generation again as it copies it, one after another, so it holds one of them in memory beside its columns, and it leaves out a branch that has given up its state by then. The header table also reads the branch's replication progress, under that branch's own progress lock, which no wait crosses. |
+| The rows a reorderer or a correlator holds | What the branch task answers: the ready copy of what the branch held at the end of its last event ([Rows a branch task holds](#rows-a-branch-task-holds)). |
 
-Reorderer route buffers and correlator pending sides stay exclusively owned by their branch task.
-`SHOW REORDERER ... STATE`, `SHOW CORRELATOR ... STATE` and the
-`DESCRIBE` state counts read them through a cold request on that branch task's existing command
-channel, the bounded channel that already carries its checkpoint and stop commands.
+For the kinds that publish their state, a key without a published state means that the branch has
+none only once the unit has loaded every branch it starts with. The page asks the unit's restore
+signal before its first lookup and again after its last one. It answers `not_ready` when the unit
+had not finished loading or has ended. Keys a deduplicator still keeps past their time are left out
+by one reading of the domain clock for each page, and the branch is not touched for it.
 
-The request is scoped by the `NodeUnitRef` of the inspected processor unit and the branch key. The
-unit task answers a `SelectStateBranches` read, which reaches it on a channel of its own beside its
-commands, from its own branch registry by cloning the selected live tasks' handles in canonical
-branch order, without waiting for any branch, so input dispatch is never held behind the branches'
-answers and the read never waits behind a command or a step. A branch a step of the unit is changing
-is not selected, since its task is stopping for that step. While the unit task's restore is pending,
-the branches its lifecycle names are not installed yet and hold rows no branch task can copy, so it
-refuses the selection as unrestored, which the read reports as `not_ready`, rather than selecting
-fewer branches than the unit holds. The reader then sends each selected branch task one `Inspect`
-command and waits on a `oneshot` reply. The branch task answers at once, between two of its events
-or beside the one it runs ([Control Commands Beside Data Work](#control-commands-beside-data-work)),
-with the ready copy of what it held at the end of its last event: a snapshot of the immutable
-journal each reorderer route and correlator side keeps of the rows it holds, its lifetime and the
-number of events it had handled then. The reader copies from that snapshot, on its own task, the row
-views its skip, row and byte bounds select, bounded before anything is copied, with the complete row
-and byte counts of the branch. The copy borrows nothing the task keeps mutable and changes neither
-what the branch holds nor when or in which order it releases it. A task that ended, or that stopped
-serving commands while it runs the input still queued after its stop, drops the request, and the
-reader refuses the read as `owner_unavailable` rather than waiting. The command channel's capacity
-of one bounds what the request queues, and the inspection read deadline,
-`StateInspectionReadTimeout`, bounds the reader's whole wait, from the unit selection to the last
-branch's answer; a reply to a reader that left is discarded. Gathering the copies into Arrow columns
-runs on the bounded Bulk executor after the branch tasks answered. Before any column is built, the
-page admits the copied rows in order, within the allowances its owner runs the read in: the first
-row takes the bytes of its columns, the views and indices that gather them, its run record and, for
-a page another node reads, the bytes of its body. This charge is required, so a share without room
-for it runs the read again within a larger one; every later row takes them only while the share has
-room for them now, and the page ends before the first row it has none for. The page keeps that
-charge until its rows are presented or carried.
+### Memory and time of a page
+
+The owner runs a page within allowances of the state-read, restore metadata and bulk classes, taken
+in that order (`Executor::within_allowance`). For a page another node reads, that includes writing
+the reply. Every charge draws from a share the page waited for while it held nothing. A page whose
+share has no room for something it needs gives everything back and runs again within the share it
+needed. So a full class holds a read back and never refuses it, and only a row or a window that a
+whole class could never hold is refused as too large.
+
+A page needs a charge only while it has examined nothing. Afterwards it takes a charge only while
+the share has room for it now (`Reservation::try_grow_to`), and where one does not fit it ends with
+its position, also when it has found no row yet. The keys of a deduplicator that a page keeps while
+it looks for the next ones are charged before it reads their branch. Taking a row charges what
+gathering it into columns allocates and, for a page another node reads, the row's part of the
+encoded reply, so writing the reply waits for no memory. A window whose branch has not continued
+from its checkpoint yet has only its sealed bytes to show, and opening those follows the same rule:
+the first one a page opens takes what it needs of the page's shares, and every later one opens only
+within what the node has free at that moment.
+
+Once a page has something to answer with, it looks for rows until its deadline. It looks at the
+clock before each branch, after each answer of its condition, and once in every cooperative unit of
+the rows it only goes past. What it can go without then, such as opening one more window, ends at
+the deadline as well. Gathering the rows it found runs after the search, so a page that reached its
+deadline still answers with them. The search yields at every cooperative unit.
+
+A page that has nothing to answer with yet is given up only for waiting, never for working. Its
+progress (`ReadProgress`) tells the one from the other: a page waits for others while it has no
+memory to run in, while work it submitted waits for a permit or for room, and while it awaits the
+task of a unit or of a branch. An owner that has not yet applied the committed state a page was
+planned by, or not yet installed the unit as that state places it, waits for that first, before the
+page takes any memory ([When the schedule changes during a
+reply](./state-inspection.md#when-the-schedule-changes-during-a-reply)). Whoever runs the page
+follows its progress (`ReadProgress::answer_of`). All of its waits together may take the time the
+page has to wait, and its own work uses up none of that. So a page that goes past a million keys
+before the first one it may return comes to that one, and its work is never thrown away for the next
+page to begin with again. For a page another node reads, that time runs from the arrival of its
+request, so it covers the memory the request is read in, and it covers the memory of a refusal too
+([State Table Page Operation](./interconnect.md#state-table-page-operation)).
+
+### Rows a branch task holds
+
+Reorderer route buffers and correlator pending sides stay exclusively owned by their branch task. A
+read reaches them through two cold requests, one to the unit's task and one to the branch's, scoped
+by the `NodeUnitRef` of the processor unit and the branch key.
+
+For each key its walk comes to, a page asks the unit task which branch it runs for that key
+(`FindStateBranch`). A count asks once for all of them (`ListStateBranches`). Both reads reach the
+unit task on a channel of its own beside its commands, and it answers from its own branch registry
+by cloning the running tasks' handles, without waiting for any branch. So input dispatch is never
+held behind a branch's answer, and the read never waits behind a command or a step. A branch a step
+of the unit is changing is not named, since its task is stopping for that step. While the unit
+task's restore is pending, the branches its lifecycle names are not installed yet and hold rows no
+branch task can copy, so it answers that it is unrestored, which the read reports as `not_ready`.
+
+The reader then sends the branch task one `Inspect` command and waits on a `oneshot` reply. The
+branch task answers at once, between two of its events or beside the one it runs ([Control Commands
+Beside Data Work](#control-commands-beside-data-work)), with the ready copy of what it held at the
+end of its last event: a snapshot of the immutable journal each reorderer route and correlator side
+keeps of the rows it holds. The reader goes through that snapshot on its own task and copies the
+views of the rows the page takes. The copy borrows nothing the task keeps mutable, and changes
+neither what the branch holds nor when or in which order it releases it.
+
+A task that has ended, or that stopped serving commands while it runs the input still queued after
+its stop, drops the request. A unit takes a branch from its registry before it stops the branch's
+task, so the reader asks the unit for the key once more. It reads the branch that took the ended
+one's place, and leaves the key out when the unit runs none for it. A task that ended while the unit
+still lists it fails the read as `owner_unavailable`. The command channel's capacity of one bounds
+what the request queues, and the page's time limit bounds its wait for both answers. A reply to a
+reader that left is discarded.
 
 Answering takes the branch task constant time: the copy it answers with is taken as each event
 begins, two pointer copies and at most one small allocation for each route or side that holds rows,
-and, while a reorderer holds rows, one that lists its routes. The reader's copy takes time
-proportional to the batches a reorderer's routes held and the records a correlator's sides held,
-plus the copied rows: it counts the rows and bytes of each held batch, and each batch the pending
-records keep alive once, by identity, without copying or measuring the records themselves. Only the
-copied rows are measured one by one, and the read's row bound limits them.
+and, while a reorderer holds rows, one that lists its routes. The reader's work takes time
+proportional to the entries of the journal it goes through. A page lists a side's entries, goes to
+its position and then on row by row. A count goes through the whole journal once: it adds up the
+rows and bytes of each held batch, and counts each batch the pending records keep alive once, by
+identity, without copying or measuring the records themselves.
 
 A journal is the base of entries it held when the base was built and the groups of changes made
 since, newest first. A route records a change for each batch it takes and empties its journal when
@@ -7662,31 +7671,98 @@ held, so a reader walks at most three entries or changes for each one held, and 
 constant amortized over the releases that start it. An entry is a row view and its arrival time,
 never an acknowledgement, so what a copy keeps alive changes no outcome; a copy keeps only the views
 a reader still copies from alive, and a reorderer branch's newest publication, which is such a copy,
-the views of the batches it lists. `just bench-processor-branches` measures what a branch task
-spends
+the views of the batches it lists. The number under which a side took an entry, and the arrival
+sequence of a reorderer's row, stay the same for as long as the row is held, so they are the
+position a page continues after. `just bench-processor-branches` measures what a branch task spends
 on each batch, a reorderer's and a correlator's included, and what the ready copy adds to a batch
 alone.
 
 The request adds no lock or shared map on the record path. The journal is owned by the branch task
 like the buffers it follows, and its snapshots are shared only by reference count. The branch
-task's event count is a task-local integer incremented once per handled event. The protocol takes
-no tracked `sync::blocking` lock, so Deloxide does not observe it.
-The Shuttle checks of `runtime::processor_state_inspection::shuttle_tests` race inspections with a
-branch task that runs its batches beside its commands through the production driver, using the
-production request, answer, reorderer buffer and ready copy. Every answered copy holds exactly the
-whole batches the task had finished, in arrival order, also while a batch is under way; a request
-the task no longer takes is refused, and a task that ended answers nothing. A batch that waits for
-room the test grants only once the branch answered an inspection taken during the wait shows that
-the answer never waits for the batch; a planned stop sent during that wait ends the branch only
-after the batch, and a drop ends it at once, without the batch. The request
-makes no cross-location memory-ordering claim, so it has no Loom model. The one- and three-node
-public scenarios exercise the local and remote owner pages, interleaved branches, paging, stale
-continuations, inspection during steady input and the `DESCRIBE` counts of a stopped processor.
-Owner tests cover the rest of the typed refusals: a unit task whose restore is pending refuses the
-selection and its owner page asks no branch task; the coordinator reports that refusal as
-`not_ready`; and a received page whose body disagrees with its descriptor or with the read, by its
-columns, column types, row count, digest, length or byte bound, is refused before any of its rows
-is used.
+task's event count is a task-local integer incremented once per handled event.
+
+### Counts of a unit
+
+A `DESCRIBE` counts everything each unit keeps, in no particular order, and copies no row. Only a
+node that has installed the unit as its committed state places it counts it, and one that has not
+answers `not_ready` at once. The reader then gives back what it holds, [waits until the node has
+installed the unit](./state-inspection.md#summaries-in-describe) and asks once more. A relay's
+records are counted from the one publication of the unit's branches the count finds, each branch's
+record as it stands when its turn comes, or, in a stopped domain, from the stored copy. The
+published kinds are counted from the newest generation of each branch; the list of these generations
+is complete before the first branch is counted, so a branch that begins or ends waits for the walk
+over the registry and never for a count. A reorderer's or a correlator's unit is counted branch
+after branch, and a branch that ends before its turn is left out.
+
+Only a relay whose partitions are moving needs more, because the holder and the claimant of a key
+can both keep its record for a moment. The reader of its description first collects the keys every
+unit holds, a census, and then tells each unit which copies to leave out of its count. A unit whose
+keys changed since the census answers `not_ready`. The census is charged to the state-read class and
+bounded by one session transfer. It is admitted together with one share of the class for the counts
+this node serves itself, which must not wait for the class while the read holds part of it. The
+share begins empty and the census grows without waiting. A count the share has no room for, or a
+census the class has no room for now, ends the attempt: the read gives everything back and runs
+again once it was granted what the attempt needed.
+
+A page of rows takes no census. Its reader asks the units a key can be in one after another and
+keeps one copy of each branch, which the rows' own answers tell apart.
+
+### Cost and evidence
+
+`just bench-state-inspection` measures a read beside the work it reads, on one host. A materialized
+relay owner holds 1,024 branches of 63 KiB rows and keeps applying records. A window branch retains
+1,024 such inputs and keeps publishing its window. Both run on an executor resolved for an 8 GiB
+node, whose bulk class holds a whole page's column charge, alone and with a concurrent reader that
+builds owner-side pages of the whole state, at the default row bound and within a tenth of the 64
+MiB session transfer bound. The benchmark prints the cost of each application or publication, with
+and without the reader. It requires the reader to complete pages during the measurement, and a page
+it holds to keep the rows it took while the owner goes on past them. It also prints how long a page
+takes under conditions that fix the key, bound it or read the rows. Its bodies also run in
+`bench-smoke`, where instrumented timings are coverage, not performance evidence.
+
+The reads add no publication, wakeup or lock of their own and make no cross-location
+memory-ordering claim, so they have no Loom model. What they do rest on is checked where it lives:
+
+- The Bolero property `state-table-pages` draws a table that changes between the pages of one read
+  and requires that every row that lasts through the read arrives exactly once and in its order.
+  `state-table-moving-keys` requires the same of a table whose keys move between its units, over the
+  production lanes, the rank of each copy and the merge of pages.
+  `deduplicator-key-order` requires the same of the keys of one deduplicator branch, whichever keys
+  it forgets between two pages, and compares each page with a sorted reference.
+- The Shuttle checks of `runtime::processor_state_inspection::shuttle_tests` race inspections with a
+  branch task that runs its batches beside its commands through the production driver, using the
+  production request, answer, reorderer buffer and ready copy. Every answered copy holds exactly the
+  whole batches the task had finished, in arrival order, also while a batch is under way; a request
+  the task no longer takes is refused, and a task that ended answers nothing. A batch that waits for
+  room the test grants only once the branch answered an inspection taken during the wait shows that
+  the answer never waits for the batch; a planned stop sent during that wait ends the branch only
+  after the batch, and a drop ends it at once, without the batch.
+- The Shuttle check of `runtime::parametrizer_partition::followers::read_shuttle_tests` reads a
+  partition's table page by page while its owner publishes new branches, evictions and expiries. A
+  branch that lives throughout is passed exactly once, on the owner's node and on a follower.
+- Turmoil loses part of a page's stream to a partition of the network, repairs it and replaces the
+  connection, with the production request types. With whole nodes, it moves one partition of a relay
+  while a reply is about to ask for its rows. The reading node learns of the move later than the
+  former owner in one plan and cannot reach that former owner in the other, and the read returns
+  every row once in both.
+- Owner tests cover pages that end at each of their bounds, a unit that is still restoring, a branch
+  that ends while it is asked, tables read while keys move, and received pages whose descriptor or
+  bodies disagree with each other or with the read.
+- The public scenarios read states of every kind to their end in small replies, on one and three
+  nodes, while records keep arriving, and hold a key's claim before its installation and before the
+  holder forgets it to check that the read lists the branch once.
+- The progress lock of an inferencer's branch is the only tracked lock a read takes. The inferencer
+  inspection workloads reach it in the [diagnostic lane](#diagnostic-deadlock-detection). The
+  requests to the unit and branch tasks and the waits for memory are invisible to that detector.
+
+The controls that hold a claim are a bounded test protocol keyed by domain, processor and claim
+phase. Each phase retains one armed pause; its keyed read and conditional removal release every
+shard guard before the pause's watch wait. One atomic claim lets only one key wait at that phase,
+while other claims proceed. The scenario waits at most 60 seconds for a phase to be reached and
+releases both phases explicitly; ordinary scenario teardown releases and clears any remaining pause
+after a failed step. The shared one-shot `pause_command_if_armed` owner carries this bounded source
+contract for its exact `CommandPausePoint`; the processor hooks only select their phase's point.
+Product builds use borrowed no-op hooks and retain no pause lookup or wait.
 
 ## Retained Emitter Lifecycle
 

@@ -89,8 +89,8 @@ For transaction preview scopes, operation and step impact, actual engagement, an
 inspection, read [Transaction Quiescence And Impact Inspection](https://docs.nervix.io/transaction-quiescence.html)
 directly. It is an architecture chapter and is outside the curated Plexus index.
 
-For how a `SHOW ... STATE` read is answered (owner routing, read origins, complete counts,
-continuation fences, refusals, bounds and sensitivity) and how a `DELETE ... STATE` or
+For how a `SHOW ... STATE` read is answered (the order of its rows, seeks, owner routing,
+continuations, refusals, bounds and sensitivity) and how a `DELETE ... STATE` or
 `UPDATE ... STATE` runs, read [State Inspection](https://docs.nervix.io/state-inspection.html)
 directly. It is an architecture chapter and is outside the curated Plexus index.
 

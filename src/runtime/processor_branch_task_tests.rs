@@ -23,7 +23,7 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     runtime::{
-        parametrizer_partition::BranchTableView,
+        parametrizer_partition::{BranchTableView, tenant_order},
         processor_wasm_state_reset::processor_reset_target_keys,
         scheduled_node::ScheduledNodeHandoffError,
     },
@@ -98,6 +98,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
 
     let beta = string_branch_key("tenant", "beta").expect("the fixture branch key must be present");
     let owner_view = BranchTableView::replace_from_wire(
+        tenant_order(),
         named("node-1"),
         1,
         vec![
@@ -1500,6 +1501,7 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (commands, command_rx) = mpsc::channel(1);
     let (_reads, read_rx) = mpsc::channel(PROCESSOR_UNIT_READ_CAPACITY);
+    let (restore, _restored) = watch::channel(UnitRestore::Pending);
     let (response, handoffs) = nervix_primitives::sync::oneshot::channel();
     commands
         .send(ProcessorNodeCommand::Handoff { response })
@@ -1514,6 +1516,7 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
             commands: command_rx,
             reads: read_rx,
             claim_reports: None,
+            restore,
         },
         Vec::new(),
         Duration::from_secs(60),
@@ -1629,11 +1632,8 @@ mod beside_a_waiting_batch {
 
     use super::*;
     use crate::{
-        runtime::{
-            processor_branch_benchmark::{
-                FixtureExecution, FixtureFlush, FixtureProcessor, ProcessorBranchFixture,
-            },
-            processor_state_inspection::{BranchStateRead, read_branch_state},
+        runtime::processor_branch_benchmark::{
+            FixtureExecution, FixtureFlush, FixtureProcessor, ProcessorBranchFixture,
         },
         runtime_ack::{AckCompletion, AckOutcome},
     };
@@ -1642,14 +1642,6 @@ mod beside_a_waiting_batch {
     const PROMPTLY: Duration = Duration::from_secs(10);
     /// How long a test watches something that must not happen.
     const MEANWHILE: Duration = Duration::from_millis(300);
-
-    fn every_row() -> BranchStateRead {
-        BranchStateRead {
-            skip: 0,
-            max_rows: usize::MAX,
-            max_bytes: u64::MAX,
-        }
-    }
 
     /// A branch of `processor` whose every program runs behind the one data-path permit of its
     /// executor.
@@ -1744,17 +1736,14 @@ mod beside_a_waiting_batch {
         )
         .await;
 
-        let copy = timeout(PROMPTLY, read_branch_state(&fixture.task, every_row()))
+        let held = timeout(PROMPTLY, fixture.task.inspected())
             .await
             .expect("an inspection does not wait for the batch's permit")
             .expect("a reorderer branch answers an inspection");
         assert_eq!(
-            copy.events, 1,
-            "the copy names the state before the waiting batch"
-        );
-        assert_eq!(
-            copy.held.rows, 2,
-            "the copy holds the first batch whole, nothing of the second"
+            held.rows(),
+            2,
+            "the branch shows the first batch whole, and nothing of the waiting one"
         );
         let answer = checkpoint(&fixture, ProcessorCheckpointPurpose::BackupCut).await;
         timeout(PROMPTLY, answer)
@@ -1773,11 +1762,11 @@ mod beside_a_waiting_batch {
         .await
         .expect("the branch takes a stop while its batch waits")
         .expect("the branch takes commands until it stops");
-        let copy = timeout(PROMPTLY, read_branch_state(&fixture.task, every_row()))
+        let held = timeout(PROMPTLY, fixture.task.inspected())
             .await
             .expect("a branch keeping a stop for its batch's end still answers inspections")
             .expect("a reorderer branch answers an inspection");
-        assert_eq!(copy.events, 1);
+        assert_eq!(held.rows(), 2, "the waiting batch still shows no row");
         timeout(MEANWHILE, fixture.settled())
             .await
             .expect_err("a planned stop waits for the batch in hand");
@@ -1826,11 +1815,11 @@ mod beside_a_waiting_batch {
             .expect("the branch answers its checkpoint")
             .expect("a reorderer hands over without an effect that can fail");
 
-        let copy = timeout(PROMPTLY, read_branch_state(&fixture.task, every_row()))
+        let held = timeout(PROMPTLY, fixture.task.inspected())
             .await
             .expect("an idle branch answers an inspection")
             .expect("a reorderer branch answers an inspection");
-        assert_eq!(copy.held.rows, 2, "the branch still holds the batch");
+        assert_eq!(held.rows(), 2, "the branch still holds the batch");
         let placement = fixture
             .runtime
             .state_placement(
@@ -1862,8 +1851,8 @@ mod beside_a_waiting_batch {
     }
 
     /// A deduplicator's checkpoint publishes its keyspace, which holds part of a batch while one
-    /// runs: it is answered once the waiting batch has finished, while an inspection, which a
-    /// deduplicator does not support, is refused at once.
+    /// runs: it is answered once the waiting batch has finished, while an inspection is answered at
+    /// once, with nothing to show, since a deduplicator publishes what it keeps.
     #[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_deduplicator_checkpoint_waits_for_its_batch_while_inspections_are_answered() {
         let (fixture, executor) =
@@ -1875,14 +1864,14 @@ mod beside_a_waiting_batch {
         )
         .await;
         let mut answer = checkpoint(&fixture, ProcessorCheckpointPurpose::BackupCut).await;
-        let refused = timeout(PROMPTLY, read_branch_state(&fixture.task, every_row()))
+        let held = timeout(PROMPTLY, fixture.task.inspected())
             .await
             .expect("an inspection does not wait for the batch's permit")
-            .expect_err("a deduplicator holds no rows an inspection reads");
-        assert!(matches!(
-            refused.current_context(),
-            BranchStateReadError::Unsupported
-        ));
+            .expect("a deduplicator branch answers an inspection");
+        assert!(
+            matches!(held, HeldRowsView::Unsupported),
+            "a deduplicator holds no rows an inspection reads, found {held:?}"
+        );
         timeout(MEANWHILE, &mut answer)
             .await
             .expect_err("the checkpoint waits for the batch whose keys it publishes");

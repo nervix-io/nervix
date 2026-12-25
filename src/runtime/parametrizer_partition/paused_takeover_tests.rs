@@ -29,7 +29,7 @@ use nervix_primitives::time::{sleep, timeout};
 use nonzero_ext::nonzero;
 
 use super::{
-    tests::{at, tenant},
+    tests::{at, ordered, tenant},
     transition_tests::{
         HANG_GUARD, KeyToMove, TestNode, changed_epoch, direct, first_epoch, let_others_wait,
         moved_tenants, parametrizer_node, scheduled,
@@ -153,7 +153,7 @@ impl KeyToMove {
         let current = node.service(self.claimant);
         let turn = current.claims.lock().await;
         node.runtime
-            .claim_partition_key(&current, &turn, &self.key, None)
+            .claim_partition_key(&current, &turn, &ordered(&self.key), None)
             .await
             .assured("the former partition answers")
             .assured("the former partition holds the key");
@@ -392,10 +392,11 @@ async fn a_forget_that_only_a_catalog_names_is_asked_for_again_after_a_pause() {
         let (node, moving) = KeyToMove::start().await;
         moving.is_taken_over_but_not_forgotten(&node).await;
         node.owner(moving.claimant, |owner| {
-            let taken_over = owner.table.branches.get_mut(&moving.key);
-            taken_over
-                .assured("the new partition took the key over")
-                .pending_forget = None;
+            assert!(
+                owner.table.awaits_forget(&moving.key),
+                "the new partition took the key over"
+            );
+            owner.table.confirm_forgotten(&moving.key, moving.holder);
         })
         .await;
 

@@ -175,7 +175,8 @@ pub use settings::{
     InterconnectLiveness, MAX_HTTP2_WINDOW_BYTES, MaxReconnectBackoff, PeerReceiveOverrides,
     PeerReceiveSettings, PeerReceiveSettingsError, PingInterval, PingTimeout, ReconnectBackoff,
     ReconnectJitterPermille, RelayBatchBytes, RelayChannelRetention, RelayDecodedBytes,
-    StreamReceiveWindow, TransportSettingValues, TransportSettings, TransportSettingsError,
+    StreamReceiveWindow, StreamRequestWait, TransportSettingValues, TransportSettings,
+    TransportSettingsError,
 };
 pub use wasm_state::{
     CoordinateWasmStateResetRequest, CoordinateWasmStateResetResponse,
@@ -2266,12 +2267,14 @@ mod runtime_error_event_properties;
 
 mod state_inspection;
 pub use state_inspection::{
-    MaterializedKeyCatalogResponse, MaterializedPartitionFilter, MaterializedStatePageBody,
-    MaterializedStatePageDescriptor, MaterializedStatePageGroup, MaterializedStatePageReply,
-    MaterializedStatePageTransfer, ProcessorStatePageDescriptor, ProcessorStatePageReply,
-    ProcessorStateRunTransfer, ProcessorStateSectionTransfer, ReadMaterializedKeyCatalog,
-    ReadMaterializedStatePage, ReadPartitionedMaterializedStatePage, ReadProcessorStatePage,
-    StatePageBody,
+    CountMaterializedState, CountProcessorState, MaterializedKeyCatalogResponse,
+    MaterializedPartitionFilter, ReadMaterializedKeyCatalog, StateCountBasis, StateCountsResponse,
+};
+
+mod state_table_read;
+pub use state_table_read::{
+    ReadStateTablePage, StatePageBody, StateTableCopies, StateTableDescriptorRoom,
+    StateTablePageDescriptor, StateTablePageRefusal, StateTablePageReply, StateTableRunTransfer,
 };
 
 mod wasm_state_inspection;

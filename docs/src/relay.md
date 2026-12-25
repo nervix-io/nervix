@@ -248,10 +248,12 @@ was already running when the partition count changes ends as cancelled instead.
 `SHOW DEDUPLICATOR ... STATE` and `SHOW WINDOW PROCESSOR ... STATE` list a moving key under
 exactly one partition: its holder until the claimant installs the key, and the claimant from then
 on. The holder's retained checkpoint remains available for transfer until forget completes, and
-contributes no second branch, row or byte count. Selection happens before row limits and paging.
-If installation or forget changes the selected branch catalogs during a read, that read is refused
-as `not_ready`; retry it with a fresh inspection. Continuations keep their usual generation and
-control-revision fences.
+contributes no second branch, row or byte count. A read goes on while keys move, and it returns a
+moving key once, from the partition that counts when the read comes to it. Only a move that the read
+meets half done is refused as `not_ready`; send the statement again. A continuation issued under the
+previous count is refused as `stale_continuation`, because the position it names belongs to the
+partitions of that count. One issued after the change began goes on, also once every key has moved.
+[State Inspection](state-inspection.md#partition-transitions) describes the order of such a read.
 
 While keys may still lie in partitions of the previous count, `DESCRIBE PARAMETRIZER` shows the
 parametrizer's description first and then the progress of each node's units as the node answers.
@@ -596,9 +598,8 @@ format is text. `LIMIT` is positive and cannot exceed the serving node's inspect
 parametrizer's key fields), and `state.<column>` (the relay's fields plus its appended
 `ingested_at_low_watermark` and `ingested_at_high_watermark` columns). A `DECIMAL` field compares
 only with another `DECIMAL`, of any digits, since no literal writes one yet. Every non-WASM
-`SHOW ... STATE` statement shares these clauses, the flat `StateTablePage` envelope, continuation
-fencing and refusals; [State Inspection](state-inspection.md) describes how a read is answered
-across them.
+`SHOW ... STATE` statement shares these clauses, the flat `StateTablePage` envelope, continuations
+and refusals; [State Inspection](state-inspection.md) describes how a read is answered across them.
 
 Every successful read carries `CommandOutcome.state`, a typed `StateInspection` envelope holding
 `StateTablePage`. For a parametrized relay, its columns begin with `partition` (`U32`) and each
@@ -608,8 +609,9 @@ referencing them in `WHERE` is refused as `invalid_condition`. A user payload fi
 watermark-like name retains its name and type; the appended watermark receives a distinct name.
 `WHERE` may test a sensitive field or branch key, while returned sensitive cells remain `Redacted`
 (rendered as `"<masked>"` in text). Stopped-state inspection reads stored state without starting
-the domain and filters stored copies identically. Empty results carry `rows: 0`, no frames and no
-continuation. Unfiltered totals, owner placement and resident memory remain in `DESCRIBE RELAY`.
+the domain and filters stored copies identically. A reply without a row carries `rows: 0` and no
+frames. It still carries a continuation when the read has not come to its end. Unfiltered totals,
+owner placement and resident memory remain in `DESCRIBE RELAY`.
 
 Text prints the entity header, `table: record`, `rows: <n>`, one compact JSON line per row keyed by
 column display name (`partition`, `branch.<field>`, `state.<column>`), and any `continuation`. JSON
@@ -617,28 +619,34 @@ is one document containing the same envelope with `outcome: "table"`; cells carr
 floating-point bits, datetime nanoseconds and base64 bytes, preserving values that ordinary JSON
 numbers cannot express exactly. Programs should read the typed envelope rather than parse text.
 
-Rows are ordered by unit and canonical branch key, with the unparametrized execution first. A bounded
-reply may include a continuation even when fewer than `LIMIT` rows fit; the continuation position
-counts examined rows and binds the table name and canonical `WHERE` condition. Resume with the same
-relay, table and `WHERE` condition, `LIMIT n AFTER 'token'`. Tokens bind the committed control
-revision, schema, all captured source lifetimes/origins and the last examined branch/offset. A
-changed cut or mismatched table/`WHERE` is refused as `stale_continuation`; obtain a fresh first
-page. Inspection retains no historical cursor cache and does not provide a snapshot spanning
-independent requests.
+Rows come by partition, and within a partition by the values of the branch key, so with a key of
+`(tenant, user_id)` all users of `alpha` stand together. A condition on the first fields of the key,
+such as `branch.tenant = 'alpha'`, goes straight to those branches. A large relay is read in pieces:
+when a reply carries a `continuation`, send the same statement with `LIMIT n AFTER '<continuation>'`
+to go on from there. Go on until a reply carries none. A reply can hold fewer rows than `LIMIT`, or
+none at all, and still carry a continuation, for example when its time was up before it found a row.
 
-A token is sealed with a secret only the cluster keeps: a client passes it back verbatim and can
-neither read the position inside it nor change it. It continues the read through any node and after
-restarts, and only the read it was issued for, with the same statement, relay and selector. A token
-changed in any character, shortened or used with another read is refused as `stale_continuation`.
-`ROTATE CONTINUATION SECRET;` replaces the secret, so every token issued before it is refused as
-`stale_continuation` and a new read starts from its first page; see
+A continuation names the last branch the read looked at, by its key's values. Records may arrive and
+branches may begin and end before it is used. The next reply goes on behind that branch, so a row
+that exists for the whole read is returned exactly once. A continuation ends with a change of the
+relay's schema or of the parametrizer's partition count, and is then refused as
+`stale_continuation`; start a new read. The replies of one read do not show one common moment,
+because each looks at a branch when its turn comes.
+
+A continuation is a token sealed with a secret only the cluster keeps: a client passes it back
+verbatim and can neither read the position inside it nor change it. It continues the read through
+any node and after restarts, and only the read it was issued for, with the same relay, table and
+condition. A token changed in any character, shortened or used with another read is refused as
+`stale_continuation`. `ROTATE CONTINUATION SECRET;` replaces the secret, so every token issued
+before it is refused as `stale_continuation` and a new read starts from its beginning; see
 [Continuations](state-inspection.md#continuations).
 
-A non-owner requests a bounded native Arrow page from each unit owner through the interconnect's
-snapshot subquota. Selection and row/byte bounds apply before transport. Session reply encoding
-checks the complete envelope and rendering against the actual reply bound; a page that cannot fit
-returns typed `reply_too_large`. Other typed refusals include `unknown_entity`, `not_materialized`,
-`invalid_selection`, `invalid_limit`, `owner_unavailable`, `not_ready` and `deadline`. Refusals keep
+A partition that lives on another node is read there, one partition after the other. Its owner
+selects the rows, so only those cross the network, as bounded native Arrow pages in the
+interconnect's snapshot subquota. The node that answers the statement checks the complete reply and
+its rendering against the session's reply bound; a row that can never fit is refused as
+`reply_too_large`. Other typed refusals include `unknown_entity`, `not_materialized`,
+`invalid_limit`, `invalid_condition`, `owner_unavailable`, `not_ready` and `deadline`. Refusals keep
 the command's unsuccessful disposition and use the requested text or JSON format.
 
 `DESCRIBE RELAY <relay>` reports the owner and state replicas immediately after `kind: RELAY`, then
@@ -657,11 +665,11 @@ partition 3: owner=node-2 replicas=-
 
 For a materialized relay, this command also reports `branches:`, `rows:` and `state bytes:` for each
 execution unit. For example, `partition 2: rows: 4` means partition 2 holds four materialized rows.
-The counts come from the same owner read as `SHOW RELAY ... MATERIALIZED STATE`, including stored
-state when the domain is stopped. The count request has a row limit of zero. An owner that cannot
-answer produces a refusal for each count, such as `partition 2: rows: unavailable (owner_unavailable)`.
-If the buffer-metrics request fails, the description still shows the state summary and marks buffer
-metrics as unavailable.
+Each unit's owner counts what `SHOW RELAY ... MATERIALIZED STATE` would read, including stored state
+when the domain is stopped, and sends no row. An owner that cannot answer produces a refusal for
+each count, such as `partition 2: rows: unavailable (owner_unavailable)`. If the buffer-metrics
+request fails, the description still shows the state summary and marks buffer metrics as
+unavailable.
 
 ### Delete Materialized Records
 

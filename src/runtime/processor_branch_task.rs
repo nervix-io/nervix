@@ -160,7 +160,7 @@ pub(super) enum ProcessorBranchCommand {
     /// An operator inspection of the rows the branch holds, answered at once with what the branch
     /// held at the end of its last event, which the reader copies from.
     Inspect {
-        response: oneshot::Sender<BranchStateView>,
+        response: oneshot::Sender<HeldRowsView>,
     },
     /// Hand the branch off, as [`ProcessorBranchStopMode::Handoff`] does, only if it is at rest: it
     /// runs no event, holds no input, no message and no row that a stop would cut or hurry, and its
@@ -291,10 +291,16 @@ pub(super) enum ProcessorNodeCommand {
 /// A read of a processor unit, answered from the unit's own state at once, beside whatever its
 /// lifecycle commands and its data work wait for.
 pub(super) enum ProcessorUnitRead {
-    /// Names the branch tasks an operator inspection reads, without waiting for any of them.
-    SelectStateBranches {
-        selection: nervix_models::StateInspectionBranchSelection,
-        response: oneshot::Sender<error_stack::Result<SelectedStateBranches, BranchStateReadError>>,
+    /// Names the task of every branch the unit runs, without waiting for any of them.
+    ListStateBranches {
+        response:
+            oneshot::Sender<error_stack::Result<Vec<SelectedStateBranch>, BranchStateReadError>>,
+    },
+    /// Names the branch task that runs for one key, without waiting for it.
+    FindStateBranch {
+        key: Option<BranchKey>,
+        response:
+            oneshot::Sender<error_stack::Result<Option<SelectedStateBranch>, BranchStateReadError>>,
     },
     /// Finds the running branches of a page a statement changes, once each has settled.
     LocateBranches(BranchLookup),
@@ -352,6 +358,9 @@ pub(super) struct ProcessorNodeChannels {
     /// A sender into `commands` the supervisor hands its claim tasks, present while its
     /// parametrizer's keys move between units.
     pub(super) claim_reports: Option<mpsc::Sender<ProcessorNodeCommand>>,
+    /// Where the supervisor tells that it runs every branch it restores. It drops the sender as it
+    /// ends.
+    pub(super) restore: watch::Sender<UnitRestore>,
 }
 
 /// The domain-scoped execution context a processor task runs inside.
@@ -433,10 +442,12 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     } else {
         None
     };
+    let (restore_tx, restore) = watch::channel(UnitRestore::Pending);
     let channels = ProcessorNodeChannels {
         commands: command_rx,
         reads: read_rx,
         claim_reports,
+        restore: restore_tx,
     };
     let metrics = if template.owner.node.kind == ModelKind::Inferencer {
         Some(context.runtime_handle.inferencer_state_metrics(
@@ -466,6 +477,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     ScheduledNodeTask {
         commands,
         reads,
+        restore,
         change_turn,
         claim_turn: ClaimStepTurn::default(),
         course,
@@ -1736,13 +1748,12 @@ async fn run_processor_branch_task(
     quiesce_gauges.observe(&branch, &processor, course.latest());
     let stop_mode;
     let mut handoff_execution_snapshot = None;
-    let mut events = HandledEvents::default();
     loop {
         nervix_primitives::task::consume_budget().await;
         // Commands kept for the end of the last event come before every other, in arrival order,
         // and a drop that threw the last event away ends the branch here.
         if commands.keeps_commands()
-            && let Some(stop) = commands.answer_kept(&mut branch, &mut events).await
+            && let Some(stop) = commands.answer_kept(&mut branch).await
         {
             handoff_execution_snapshot = stop.handoff_snapshot;
             stop_mode = Some(stop.mode);
@@ -1795,7 +1806,7 @@ async fn run_processor_branch_task(
             // Read once the work counts: the unit's course can have changed since the branch read it,
             // and whoever changed it reads the unit's work only afterwards.
             let on_course = commands.acts_on(course.read());
-            beside_commands!(commands, branch, events, now, |node| {
+            beside_commands!(commands, branch, now, |node| {
                 branch.tick_processor(node, on_course, &execution_snapshot)
             });
             quiesce_gauges.observe(&branch, &processor, course.latest());
@@ -1850,7 +1861,7 @@ async fn run_processor_branch_task(
                     }
                     Some(ProcessorBranchCommand::Inspect { response }) => {
                         let held = commands.held(&mut branch, now);
-                        answer_branch_state(response, incarnation, events, held);
+                        answer_branch_state(response, held);
                     }
                     Some(ProcessorBranchCommand::HandOffAtRest(response)) => {
                         let at_rest = input.is_empty()
@@ -1881,7 +1892,7 @@ async fn run_processor_branch_task(
                 // A frozen branch takes no event; its handoff's finalizing flush releases what it
                 // holds instead.
                 if changed == Some(UnitCourse::Ends) && !ownership_frozen {
-                    beside_commands!(commands, branch, events, now, |node| {
+                    beside_commands!(commands, branch, now, |node| {
                         branch.release_processor_held_rows(node, &execution_snapshot)
                     });
                     quiesce_gauges.observe(&branch, &processor, course.latest());
@@ -1899,7 +1910,7 @@ async fn run_processor_branch_task(
                 // Under a key that ended meanwhile, the rows leave now. A frozen branch leaves them
                 // to its handoff's finalizing flush, as for the end itself above.
                 if course.latest() == UnitCourse::Ends && !ownership_frozen {
-                    beside_commands!(commands, branch, events, now, |node| {
+                    beside_commands!(commands, branch, now, |node| {
                         branch.release_processor_held_rows(node, &execution_snapshot)
                     });
                     quiesce_gauges.observe(&branch, &processor, course.latest());
@@ -1929,7 +1940,7 @@ async fn run_processor_branch_task(
                 match received {
                     Some(ProcessorBranchInput { relay, batch, work }) => {
                         let accepting = branch.owner.node.in_domain(&domain);
-                        beside_commands!(commands, branch, events, now, |node| {
+                        beside_commands!(commands, branch, now, |node| {
                             runtime_handle.inner.fault_injection.run_accepted_processor_input(
                                 &accepting,
                                 branch.accept_processor_input(&processor, node, &relay, batch),
@@ -1938,7 +1949,7 @@ async fn run_processor_branch_task(
                         // Under an ended key nothing holds rows back for an order that no longer
                         // applies: the batch leaves while it still counts as work in motion.
                         if course.latest() == UnitCourse::Ends {
-                            beside_commands!(commands, branch, events, now, |node| {
+                            beside_commands!(commands, branch, now, |node| {
                                 branch.release_processor_held_rows(node, &execution_snapshot)
                             });
                         }
@@ -1958,7 +1969,7 @@ async fn run_processor_branch_task(
                     continue;
                 };
                 parked_rows.arm();
-                beside_commands!(commands, branch, events, now, |node| {
+                beside_commands!(commands, branch, now, |node| {
                     branch.retry_processor_parked(node)
                 });
                 quiesce_gauges.observe(&branch, &processor, course.latest());
@@ -1996,7 +2007,7 @@ async fn run_processor_branch_task(
                 let now = flush_snapshot.now();
                 // The flush the branch owes counts as its work until it completes below.
                 let on_course = commands.acts_on(course.read());
-                let flushed = beside_commands!(commands, branch, events, now, |node| {
+                let flushed = beside_commands!(commands, branch, now, |node| {
                     branch.force_flush_processor(node, on_course, &flush_snapshot)
                 });
                 quiesce_gauges.observe(&branch, &processor, course.latest());
