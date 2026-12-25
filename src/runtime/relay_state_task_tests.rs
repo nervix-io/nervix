@@ -50,6 +50,13 @@ use crate::{
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
+#[cfg(feature = "shuttle")]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "relay_claim_shuttle_tests.rs"]
+mod claim_shuttle_tests;
 #[cfg(feature = "testing")]
 #[cfg_attr(
     nervix_lint,

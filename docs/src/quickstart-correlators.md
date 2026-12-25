@@ -1,9 +1,10 @@
 # Correlators
 
 Orders are one stream; payments are another. A [correlator](processors.md#correlator) joins two
-streams on a predicate, holding unmatched records in a bounded buffer until their partner arrives
-or a deadline passes. There is no ambiguous default input — a correlator has explicit `LEFT` and
-`RIGHT` sides, and every expression reads through the `left.` and `right.` scopes.
+streams by a key each side builds from its own records, holding unmatched records until their
+partner arrives or a deadline passes. There is no ambiguous default input — a correlator has
+explicit `LEFT` and `RIGHT` sides, and every expression reads through the `left.` and `right.`
+scopes.
 
 Parametrization is node-wide here too: the left relays, right relays, output relays, and timeout
 targets must all share the correlator's exact parametrization. This one is fully unparametrized,
@@ -45,11 +46,14 @@ CREATE HTTP ENDPOINT INGESTOR payment_source
 
 ## The Correlator
 
-Matched pairs become `paid_orders` records. Orders that see no payment within `MAX TIME` are
-forwarded to `unpaid_orders` by the left side's timeout action; unmatched payments are dropped by
-the right side's:
+An order and a payment pair when they name the same order. The `order_key` schema names what makes
+them a pair, and each side fills it from its own record. Matched pairs become `paid_orders` records.
+Orders that see no payment within `MAX TIME` are forwarded to `unpaid_orders` by the left side's
+timeout action; unmatched payments are dropped by the right side's:
 
 ```plexus
+CREATE SCHEMA order_key (order_id STRING);
+
 CREATE SCHEMA paid_order (
   order_id STRING,
   customer STRING,
@@ -64,7 +68,9 @@ CREATE RELAY unpaid_orders SCHEMA order_record UNPARAMETRIZED;
 CREATE CORRELATOR correlate_payments
   LEFT FROM orders
   RIGHT FROM payments
-  CORRELATE WHERE left.order_id = right.order_id
+  CORRELATE BY SCHEMA order_key
+    LEFT INHERIT order_id
+    RIGHT INHERIT order_id
   MATCH EARLIEST
   MAX TIME 30s
   ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP
@@ -81,11 +87,16 @@ COMMIT;
 
 Reading the clauses:
 
-- `CORRELATE WHERE` is a full boolean expression — equality is typical, but function calls and
-  `AND` chains work (`left.order_id = right.order_id AND left.amount = right.amount`).
-- `MATCH EARLIEST` pairs an arriving record with the **oldest** pending candidate on the other
-  side (`LATEST` takes the newest). Matching is one-to-one and consuming: the chosen pair leaves
-  the buffers, and each record correlates at most once.
+- `CORRELATE BY SCHEMA order_key` names the key. `LEFT` and `RIGHT` each build it from their own
+  record with `INHERIT`, `SET` or both, so the sides may read differently named fields or normalize
+  them (`RIGHT INHERIT tenant SET order_id = lower(right.order_ref)`). Two records pair when every
+  key field is equal; to also require an equal amount, add `amount` to the key on both sides.
+- A record's key is computed once, as it arrives, and it looks only at the records waiting on the
+  other side under an equal key.
+- `MATCH EARLIEST` pairs an arriving record with the **oldest** pending candidate of its key on the
+  other side (`LATEST` takes the newest). Matching is one-to-one and consuming: the chosen pair
+  leaves the buffers, the other candidates of that key are acknowledged without a pair, and each
+  record correlates at most once.
 - `MAX TIME` bounds how long an unmatched record waits — and therefore the correlator's memory
   ([Capacity Planning For Parametrized Graphs](capacity-planning.md)).
 - `ON CORRELATION TIMEOUT <left-action>, <right-action>` takes exactly two actions — `DROP` or

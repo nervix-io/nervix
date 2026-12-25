@@ -1,11 +1,12 @@
-//! The correlation, match, time and timeout policies of a visual correlator.
+//! The key, match, time and timeout policies of a visual correlator.
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Browser editing of `CORRELATE WHERE` with its left and right field references, the
-//!   explicit match policy, the `MAX TIME` text, and each side's timeout action and relay.
+//! - **Owns.** Browser editing of the `CORRELATE BY` key schema and each side's key construction
+//!   with that side's field references, the explicit match policy, the `MAX TIME` text, and each
+//!   side's timeout action and relay.
 //! - **Depends on.** The correlator draft, typed choice controls and Leptos signals.
-//! - **Must not know.** Correlation buffers, expression compilation or timeout deadlines.
+//! - **Must not know.** Correlation keys at run time, key compilation or timeout deadlines.
 
 #![cfg_attr(
     nervix_lint,
@@ -19,7 +20,7 @@ use super::{
     ChoiceControl, CreateSignals, RequestSender,
     choice_group::ChoiceGroup,
     event_target_textarea_value, event_target_value,
-    processor_correlator_draft::{CorrelationSide, CorrelatorDraft, TimeoutDraft},
+    processor_correlator_draft::{CorrelationSide, CorrelatorDraft, SideKeyDraft, TimeoutDraft},
     processor_draft::ProcessorFamily,
 };
 
@@ -41,6 +42,92 @@ fn correlator_holds(signals: CreateSignals, check: impl FnOnce(&CorrelatorDraft)
     match draft.correlator() {
         Some(correlator) => check(correlator),
         None => false,
+    }
+}
+
+/// The static presentation of one side's key construction controls.
+struct KeyControls {
+    legend: &'static str,
+    inherit_class: &'static str,
+    set_class: &'static str,
+    fields_class: &'static str,
+    fields_label: &'static str,
+    fields_control: ChoiceControl,
+    placeholder: &'static str,
+}
+
+fn key_controls(side: CorrelationSide) -> KeyControls {
+    match side {
+        CorrelationSide::Left => KeyControls {
+            legend: "LEFT: how a left record builds its key",
+            inherit_class: "create-correlate-left-inherit",
+            set_class: "create-correlate-left-set",
+            fields_class: "create-correlate-left-fields",
+            fields_label: "Left fields",
+            fields_control: ChoiceControl::ProcessorCorrelateLeftField,
+            placeholder: "key_field = left.field",
+        },
+        CorrelationSide::Right => KeyControls {
+            legend: "RIGHT: how a right record builds its key",
+            inherit_class: "create-correlate-right-inherit",
+            set_class: "create-correlate-right-set",
+            fields_class: "create-correlate-right-fields",
+            fields_label: "Right fields",
+            fields_control: ChoiceControl::ProcessorCorrelateRightField,
+            placeholder: "key_field = right.field",
+        },
+    }
+}
+
+/// The text of `side`'s key construction that `read` selects, or nothing while the draft is no
+/// correlator.
+fn key_text(
+    signals: CreateSignals,
+    side: CorrelationSide,
+    read: impl FnOnce(&SideKeyDraft) -> &String,
+) -> String {
+    let draft = signals.processor(ProcessorFamily::Correlator).get();
+    match draft.correlator() {
+        Some(correlator) => read(correlator.key(side)).clone(),
+        None => String::new(),
+    }
+}
+
+#[component]
+fn CorrelationKeySideEditor(
+    side: CorrelationSide,
+    signals: CreateSignals,
+    request_tx: RwSignal<Option<RequestSender>>,
+    session_generation: RwSignal<u64>,
+) -> impl IntoView {
+    let pending = move || signals.progress.get().is_pending();
+    let controls = key_controls(side);
+    view! {
+        <fieldset class="create-field create-correlate-key-side">
+            <legend>{controls.legend}</legend>
+            <label class="create-field"><span>"INHERIT fields (optional)"</span>
+                <input class=controls.inherit_class type="text" autocomplete="off"
+                    placeholder="ALL, ALL EXCEPT fields, or field names"
+                    prop:value=move || key_text(signals, side, |key| &key.inherit)
+                    disabled=pending
+                    on:input=move |event| {
+                        let value = event_target_value(&event);
+                        edit_correlator(signals, |correlator| correlator.key_mut(side).inherit = value);
+                    } />
+            </label>
+            <ChoiceGroup class_name=controls.fields_class label=controls.fields_label
+                control=controls.fields_control signals=signals request_tx=request_tx
+                session_generation=session_generation show_detail=true />
+            <label class="create-field"><span>"SET assignments (optional)"</span>
+                <textarea class=controls.set_class placeholder=controls.placeholder
+                    prop:value=move || key_text(signals, side, |key| &key.assignments)
+                    disabled=pending
+                    on:input=move |event| {
+                        let value = event_target_textarea_value(&event);
+                        edit_correlator(signals, |correlator| correlator.key_mut(side).assignments = value);
+                    } />
+            </label>
+        </fieldset>
     }
 }
 
@@ -122,28 +209,12 @@ pub(super) fn ProcessorCorrelationEditor(
     let section = view! {
         <section class="create-processor-correlation">
             <h3>"Correlation"</h3>
-            <p>"A correlator reads each side's record in its explicit left or right scope and has no default input. A left field inserts left.<field>, a right field right.<field>."</p>
-            <ChoiceGroup class_name="create-correlate-left-fields" label="Left fields"
-                control=ChoiceControl::ProcessorCorrelateLeftField signals=signals request_tx=request_tx
-                session_generation=session_generation show_detail=true />
-            <ChoiceGroup class_name="create-correlate-right-fields" label="Right fields"
-                control=ChoiceControl::ProcessorCorrelateRightField signals=signals request_tx=request_tx
-                session_generation=session_generation show_detail=true />
-            <label class="create-field"><span>"CORRELATE WHERE expression"</span>
-                <textarea class="create-correlate-where"
-                    prop:value=move || {
-                        let state = draft.get();
-                        match state.correlator() {
-                            Some(correlator) => correlator.correlate_where.clone(),
-                            None => String::new(),
-                        }
-                    }
-                    disabled=pending
-                    on:input=move |event| {
-                        let value = event_target_textarea_value(&event);
-                        edit_correlator(signals, |correlator| correlator.correlate_where = value);
-                    } />
-            </label>
+            <p>"Each side builds a key of the CORRELATE BY schema from its own record, read in its explicit left or right scope, and a record pairs with the other side's records of an equal key. A left field inserts left.<field>, a right field right.<field>."</p>
+            <ChoiceGroup class_name="create-correlator-key-schema" label="Key schema"
+                control=ChoiceControl::ProcessorKeySchema signals=signals request_tx=request_tx
+                session_generation=session_generation />
+            <CorrelationKeySideEditor side=CorrelationSide::Left signals=signals request_tx=request_tx session_generation=session_generation />
+            <CorrelationKeySideEditor side=CorrelationSide::Right signals=signals request_tx=request_tx session_generation=session_generation />
             <fieldset class="create-field create-correlator-match">
                 <legend>"Match policy"</legend>
                 <button type="button" data-match="earliest"

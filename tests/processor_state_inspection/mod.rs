@@ -46,7 +46,29 @@ struct DisplayedRow {
     partition: Option<u32>,
     branch: Value,
     fields: serde_json::Map<String, Value>,
-    ordering_key: Option<serde_json::Map<String, Value>>,
+    /// The key the row carries after its `state` columns, under the name of its scope:
+    /// `ordering_key` or `correlation_key`.
+    key: Option<(&'static str, serde_json::Map<String, Value>)>,
+}
+
+/// The name a key column's scope displays under, or `None` for a column outside every key.
+fn key_scope_name(scope: StateTableColumnScope) -> Option<&'static str> {
+    match scope {
+        StateTableColumnScope::OrderingKey => Some(nervix_models::ORDERING_KEY_SCOPE),
+        StateTableColumnScope::CorrelationKey => Some(nervix_models::CORRELATION_KEY_SCOPE),
+        StateTableColumnScope::Partition
+        | StateTableColumnScope::Branch
+        | StateTableColumnScope::State => None,
+    }
+}
+
+/// The key column scope a step names by its role: `ordering` or `correlation`.
+fn key_column_scope(role: &str) -> StateTableColumnScope {
+    match role {
+        "ordering" => StateTableColumnScope::OrderingKey,
+        "correlation" => StateTableColumnScope::CorrelationKey,
+        other => panic!("unknown key role {other:?}; use ordering or correlation"),
+    }
 }
 
 fn statement_kind(kind: &str) -> &'static str {
@@ -159,13 +181,14 @@ fn displayed_table_rows(table: &StateTablePage) -> Vec<DisplayedRow> {
         .filter(|(_, column)| column.scope == StateTableColumnScope::State)
         .map(|(index, column)| (index, column.field.name.as_str()))
         .collect();
-    let key_indices: Vec<(usize, &str)> = table
-        .columns
-        .iter()
-        .enumerate()
-        .filter(|(_, column)| column.scope == StateTableColumnScope::OrderingKey)
-        .map(|(index, column)| (index, column.field.name.as_str()))
-        .collect();
+    let mut key_scope = None;
+    let mut key_indices: Vec<(usize, &str)> = Vec::new();
+    for (index, column) in table.columns.iter().enumerate() {
+        if let Some(scope) = key_scope_name(column.scope) {
+            key_scope = Some(scope);
+            key_indices.push((index, column.field.name.as_str()));
+        }
+    }
     let mut rows = Vec::new();
     for frame in &table.frames {
         assert!(
@@ -204,27 +227,28 @@ fn displayed_table_rows(table: &StateTablePage) -> Vec<DisplayedRow> {
                     );
                 }
             }
-            let ordering_key = if key_indices.is_empty() {
-                None
-            } else {
-                let mut key = serde_json::Map::new();
-                for &(index, name) in &key_indices {
-                    if let Some(cell) = row.get(index)
-                        && !matches!(cell, CellView::Null)
-                    {
-                        key.insert(
-                            name.to_owned(),
-                            table_cell_json(cell, &table.columns[index].field.ty),
-                        );
+            let key = match key_scope {
+                None => None,
+                Some(scope) => {
+                    let mut key = serde_json::Map::new();
+                    for &(index, name) in &key_indices {
+                        if let Some(cell) = row.get(index)
+                            && !matches!(cell, CellView::Null)
+                        {
+                            key.insert(
+                                name.to_owned(),
+                                table_cell_json(cell, &table.columns[index].field.ty),
+                            );
+                        }
                     }
+                    Some((scope, key))
                 }
-                Some(key)
             };
             rows.push(DisplayedRow {
                 partition,
                 branch,
                 fields,
-                ordering_key,
+                key,
             });
         }
     }
@@ -296,12 +320,10 @@ fn section_rows(state: &StateInspection, name: &str) -> Vec<Value> {
                 row.fields.remove(column);
             }
         }
-        let displayed = match row.ordering_key {
-            Some(key) => {
-                serde_json::json!({"branch": row.branch, "fields": row.fields, "ordering_key": key})
-            }
-            None => serde_json::json!({"branch": row.branch, "fields": row.fields}),
-        };
+        let mut displayed = serde_json::json!({"branch": row.branch, "fields": row.fields});
+        if let Some((scope, key)) = row.key {
+            displayed[scope] = Value::Object(key);
+        }
         rows.push(displayed);
     }
     rows
@@ -314,16 +336,16 @@ fn complete_rows(state: &StateInspection) -> Vec<String> {
     };
     let mut rows = Vec::new();
     for row in displayed_table_rows(table) {
-        rows.push(
-            serde_json::to_string(&serde_json::json!({
-                "table": table.table.as_str(),
-                "partition": row.partition,
-                "branch": row.branch,
-                "fields": row.fields,
-                "ordering_key": row.ordering_key,
-            }))
-            .assured("a displayed row serializes"),
-        );
+        let mut displayed = serde_json::json!({
+            "table": table.table.as_str(),
+            "partition": row.partition,
+            "branch": row.branch,
+            "fields": row.fields,
+        });
+        if let Some((scope, key)) = row.key {
+            displayed[scope] = Value::Object(key);
+        }
+        rows.push(serde_json::to_string(&displayed).assured("a displayed row serializes"));
     }
     rows
 }
@@ -572,12 +594,17 @@ fn rows_by_branch(rows: &[Value]) -> BTreeMap<String, Vec<String>> {
     branches
 }
 
-/// The table's `ordering_key` columns are the named fields of the key, in the key schema's order,
-/// each under its declared name, after every `state` column.
-#[then(
-    expr = "the last processor state section {string} ends with the ordering key fields {string}"
-)]
-async fn ends_with_ordering_key_fields(world: &mut ScenarioWorld, name: String, expected: String) {
+/// The table's key columns, `ordering_key` or `correlation_key` by the key's `role`, are the named
+/// fields of the key, in the key schema's order, each under its declared name, after every `state`
+/// column.
+#[then(expr = "the last processor state section {string} ends with the {word} key fields {string}")]
+async fn ends_with_key_fields(
+    world: &mut ScenarioWorld,
+    name: String,
+    role: String,
+    expected: String,
+) {
+    let scope = key_column_scope(&role);
     let state = read_last_entity_table(world, &name).await;
     let StateInspectionResult::Table(table) = &state.result else {
         panic!("expected a flat state table: {state:?}");
@@ -587,11 +614,7 @@ async fn ends_with_ordering_key_fields(world: &mut ScenarioWorld, name: String, 
     let first_key = table.columns.len() - expected.len();
     let mut names = Vec::with_capacity(expected.len());
     for column in &table.columns[first_key..] {
-        assert_eq!(
-            column.scope,
-            StateTableColumnScope::OrderingKey,
-            "{column:?}"
-        );
+        assert_eq!(column.scope, scope, "{column:?}");
         names.push(column.field.name.as_str());
     }
     assert_eq!(
@@ -601,23 +624,26 @@ async fn ends_with_ordering_key_fields(world: &mut ScenarioWorld, name: String, 
     assert!(
         table.columns[..first_key]
             .iter()
-            .all(|column| column.scope != StateTableColumnScope::OrderingKey),
-        "the key's fields are the table's only ordering key columns: {:?}",
+            .all(|column| key_scope_name(column.scope).is_none()),
+        "the key's fields are the table's only key columns: {:?}",
         table.columns
     );
 }
 
-/// How many rows hold a typed null in one optional field of their ordering key.
+/// How many rows hold a typed null in one optional field of their key, `ordering` or
+/// `correlation` by its role.
 #[then(
-    expr = "the last processor state section {string} has {int} null cells in ordering key field \
+    expr = "the last processor state section {string} has {int} null cells in {word} key field \
             {string}"
 )]
-async fn null_ordering_key_cells(
+async fn null_key_cells(
     world: &mut ScenarioWorld,
     name: String,
     expected: usize,
+    role: String,
     field: String,
 ) {
+    let scope = key_column_scope(&role);
     let state = read_last_entity_table(world, &name).await;
     let StateInspectionResult::Table(table) = &state.result else {
         panic!("expected a flat state table: {state:?}");
@@ -625,11 +651,8 @@ async fn null_ordering_key_cells(
     let index = table
         .columns
         .iter()
-        .position(|column| {
-            column.scope == StateTableColumnScope::OrderingKey
-                && column.field.name.as_str() == field
-        })
-        .unwrap_or_else(|| panic!("table {name:?} has no ordering_key.{field} column"));
+        .position(|column| column.scope == scope && column.field.name.as_str() == field)
+        .unwrap_or_else(|| panic!("table {name:?} has no {role} key field {field:?}"));
     assert!(
         table.columns[index].field.optional,
         "only an optional key field holds a null"
