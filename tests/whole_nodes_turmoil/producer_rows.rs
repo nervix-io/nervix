@@ -89,7 +89,7 @@ pub(super) async fn exercise(
         owner_client,
         &format!(
             "RELOCATE INGESTOR measurements, RELAY readings, JUNCTION divide, RELAY ratios, \
-             EMITTER output +         ONTO NODE {owner} IGNORE PREFERENCES;"
+             EMITTER output ONTO NODE {owner} IGNORE PREFERENCES;"
         ),
     )
     .await?;
