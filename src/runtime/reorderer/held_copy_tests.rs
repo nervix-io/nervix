@@ -32,7 +32,6 @@ use crate::{
             PreparedProcessorBranch, ProcessorBranchCommand, ProcessorBranchLifetime,
             ProcessorBranchRunIdentity, ProcessorSnapshotTask, run_processor_branch_task,
         },
-        processor_state_inspection::{BranchStateRead, read_branch_state},
         processors::ReordererOutputBuffer,
         publish_state_identity,
         published_generation::Generation,
@@ -748,16 +747,10 @@ async fn rows_whose_key_ended_leave_once_their_partition_lists_the_branch() {
         panic!("the branch continued with rows and awaits its listing");
     };
     let held = async || {
-        let every_row = BranchStateRead {
-            skip: 0,
-            max_rows: usize::MAX,
-            max_bytes: u64::MAX,
-        };
-        read_branch_state(&next, every_row)
+        next.inspected()
             .await
             .assured("the running branch answers its unit")
-            .held
-            .rows
+            .rows()
     };
 
     UnitCourse::Ends.publish(&unit);

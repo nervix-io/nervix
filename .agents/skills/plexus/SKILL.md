@@ -249,15 +249,19 @@ Creation Coverage section for which form creates each statement.
 
 For materialized relay inspection, read [Relay → Inspect Materialized State](../../../docs/src/relay.md#inspect-materialized-state)
 for required table name (`record`), `WHERE` filtering over `partition` (`U32`), `branch.<field>`,
-and `state.<column>`, `LIMIT/AFTER` and `FORMAT` clause order, typed flat-table rows, sensitivity
-and stale continuations. Use `DESCRIBE RELAY <relay>` for per-unit branch, row, byte and resident
-memory counts.
+and `state.<column>`, `LIMIT/AFTER` and `FORMAT` clause order, typed flat-table rows and their
+order, sensitivity and continuations. Use `DESCRIBE RELAY <relay>` for per-unit branch, row, byte
+and resident memory counts.
 Before explaining a refusal (including `unknown_table`, `unknown_column`, `invalid_condition`), a
 count or a continuation of any `SHOW ... STATE` read, read
 [State Inspection](../../../docs/src/state-inspection.md) for how the read is answered. A
-continuation is sealed: pass it back verbatim, never decode or build one, and expect
-`stale_continuation` after `ROTATE CONTINUATION SECRET;`, which [State Inspection →
-Continuations](../../../docs/src/state-inspection.md#continuations) describes.
+continuation is sealed: pass it back verbatim, never decode or build one. To read a whole table, go
+on with `AFTER` until a reply carries no continuation, also after a reply with few rows or none. A
+change of the state does not end a read; a change of the schema or of the partition count and
+`ROTATE CONTINUATION SECRET;` do, with `stale_continuation`, as [State Inspection →
+Continuations](../../../docs/src/state-inspection.md#continuations) describes. For a cheap question
+about part of a branch key, fix the key's first fields, as [Filtering with WHERE and
+seeks](../../../docs/src/state-inspection.md#filtering-with-where-and-seeks) explains.
 For stateful processor tables (`keys`, `pending`, `left`/`right`, `rows`/`header`/`accumulators`,
 `header`/`state`), read [Processors → Inspect Held Rows](../../../docs/src/processors.md#inspect-held-rows)
 and sibling inspection sections; all six non-WASM statements use `STATE <table> [WHERE <condition>]`

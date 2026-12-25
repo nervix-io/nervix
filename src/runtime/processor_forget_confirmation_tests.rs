@@ -263,7 +263,7 @@ impl Holder {
     async fn runs(&self) -> Option<BTreeSet<String>> {
         let branches = self
             .processor
-            .inspected_branches(StateInspectionBranchSelection::All)
+            .inspected_branches()
             .await
             .expect("the holder names its branches");
         let mut named = BTreeSet::new();

@@ -5,9 +5,9 @@ set -euo pipefail
 # observation normalizer on a page, a typed refusal and a transcript without an answer, and every
 # verdict of verify-inspection-evidence.sh on passing evidence and on each way a report can name
 # the wrong owner, the wrong process or the killed node, describe running state as stored, lose
-# durable state, hold rows its input never carried, or accept a stale continuation. Last, the reads
-# themselves through the production CLI requests, which must take each answer from the CLI's stdout
-# however its stderr interleaves with it.
+# durable state, hold rows its input never carried, or go on from a continuation anywhere but after
+# the keys its page returned. Last, the reads themselves through the production CLI requests, which
+# must take each answer from the CLI's stdout however its stderr interleaves with it.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 verifier="${chaos_dir}/verify-inspection-evidence.sh"
@@ -195,9 +195,13 @@ for family in "${families[@]}"; do
         "${evidence}/failover/reads/${family}-2"
     observe recovered "$(spec_for "${family}" recovered node-2 12 '["node-3"]')" "${evidence}/recovered/reads/${family}"
 done
-first_page="$(spec_for deduplicator milestone node-3 13 '["node-2"]' | jq -c '.continuation = "issued-at-the-milestone"')"
+# The first page returned the milestone's two keys of alpha. The read its continuation resumes after
+# recovery goes on with the key alpha got since and the keys of beta.
+first_page="$(spec_for deduplicator milestone node-3 13 '["node-2"]' \
+    | jq -c '.continuation = "issued-at-the-milestone" | .units[0].rows |= .[0:2]')"
 observe continuation "${first_page}" "${evidence}/milestone/reads/deduplicator-first-page"
-observe stale '{"family":"deduplicator","rejection":"stale_continuation"}' "${evidence}/recovered/reads/deduplicator-stale"
+resumed="$(spec_for deduplicator recovered node-2 12 '["node-3"]' | jq -c '.units[0].rows |= .[2:]')"
+observe resumed "${resumed}" "${evidence}/recovered/reads/deduplicator-resumed"
 
 expect_pass() {
     local case_name="$1"
@@ -232,7 +236,7 @@ expect_failure() {
 expect_pass 'the passing inspection evidence'
 jq -e '.verdict == "pass" and .owners.failover.wasm == ["node-2"] and .stages.failover.wasm == ["live"]
        and .outage.relay.rejection == "owner_unavailable" and .failover_refusals.wasm == ["not_ready"]
-       and .stale_continuation.rejection == "stale_continuation"' "${tmp_dir}/verdict.json" >/dev/null \
+       and .resumed_continuation == {status: "table", rejection: null, keys: 4}' "${tmp_dir}/verdict.json" >/dev/null \
     || fail "the passing verdict did not record owners, stages and refusals: $(cat "${tmp_dir}/verdict.json")"
 
 expect_failure 'a failover WASM page served by the killed owner' 'names the killed node node-3' failover \
@@ -294,8 +298,17 @@ expect_failure 'a WASM page served by a node other than its owner' 'was served b
 expect_failure 'a failover attempt refused with an untyped reason before its page' \
     'a failover read of reorderer before its page was rejected as reply_too_large' failover \
     '{"family":"reorderer","rejection":"reply_too_large"}' "${evidence}/failover/reads/reorderer-1"
-expect_failure 'a stale continuation answered after recovery' 'not refused as stale_continuation' stale \
-    "$(spec_for deduplicator recovered node-2 12 '["node-3"]')" "${evidence}/recovered/reads/deduplicator-stale"
+expect_failure 'a continuation refused after the failover' \
+    'the resumed read of deduplicator was rejected as stale_continuation' resumed \
+    '{"family":"deduplicator","rejection":"stale_continuation"}' "${evidence}/recovered/reads/deduplicator-resumed"
+expect_failure 'a continuation that began the read again' 'returned 2 keys of the first page again, such as alpha/key-1' \
+    resumed "$(spec_for deduplicator recovered node-2 12 '["node-3"]')" "${evidence}/recovered/reads/deduplicator-resumed"
+expect_failure 'a continuation that passed over a branch' 'left out 2 keys of the milestone, such as beta/key-1' resumed \
+    "$(jq -c '.units[0].rows |= .[0:1]' <<<"${resumed}")" "${evidence}/recovered/reads/deduplicator-resumed"
+expect_failure 'a continuation that returned a key twice' 'returned 1 keys twice' resumed \
+    "$(jq -c '.units[0].rows |= . + .[0:1]' <<<"${resumed}")" "${evidence}/recovered/reads/deduplicator-resumed"
+expect_failure 'a resumed read that did not reach the end' 'the resumed read of deduplicator left selected state unread' \
+    resumed "$(jq -c '.continuation = "more"' <<<"${resumed}")" "${evidence}/recovered/reads/deduplicator-resumed"
 expect_failure 'a milestone page that left keys unread' 'left selected state unread' milestone \
     "$(spec_for deduplicator milestone node-3 13 '["node-2"]' | jq -c '.continuation = "more"')" \
     "${evidence}/milestone/reads/deduplicator"

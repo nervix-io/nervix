@@ -326,16 +326,14 @@ impl ReordererCopy {
                     .await
                     .change_context(ReordererSnapshotError::Encode {
                         section: ReordererSnapshotSection::Rows,
-                    })?
-                    .bytes;
+                    })?;
                 let order = laid_out
                     .order
                     .encode_resident_container(&bulk)
                     .await
                     .change_context(ReordererSnapshotError::Encode {
                         section: ReordererSnapshotSection::Order,
-                    })?
-                    .bytes;
+                    })?;
                 let sections = FramedSections::of(
                     generation,
                     revision,

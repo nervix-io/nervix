@@ -712,7 +712,8 @@ timeout; such a session ends only with its transport.
 `Requested` when the target is in flight, or `NotInFlight` when it is not. The target still receives
 its own terminal reply: `RequestCancelled`, or its ordinary reply if it finished before the
 cancellation took hold or answers its cancellation itself, as a statement that changes state rows
-and a `SYNC` do. The two replies can arrive in either order.
+and a `SYNC` do. The two replies can arrive in either order. Nothing of the target follows its
+terminal reply: a record it was still sending ends with the parts already queued.
 
 Whether a cancellation stops an effect depends on one atomic decision per request. A request admits
 itself immediately before its first effect, and a cancellation that arrives first decides the
@@ -742,16 +743,17 @@ have admitted cannot be withdrawn.
 
 A command admits itself just before its durable admission or first effect. Transaction attach,
 subscribe, unsubscribe, clock requests, and producer and consumer opens admit themselves when the
-ordered lane starts serving them; a concurrent request, and a `DESCRIBE` that streams a summary, never admits itself, so cancelling one
-always stops it. A command cancelled after admission keeps the ordered lane until its work finishes,
-and an attach cancelled after admission still binds the transaction. A domain clock attach cancelled
-after admission also keeps the ordered lane until it is served, but then attaches nothing, because
-the server delivers only an attachment whose reply it queued; a domain clock detach cancelled after
-admission has still detached, and sending it again reports the session's state. A cancellation never
-rolls back admitted work: it is how a client stops waiting, not how it undoes a command, and undoing
-is a new command. `CANCEL '<id>'` is such a command: it calls off the waiting operation itself, where
-a `CancelRequest` for the same command only ends this client's wait for it. A `SYNC` ends either
-way, and what it saved stays saved.
+ordered lane starts serving them; a concurrent request, a `DESCRIBE` that streams a summary and a
+`SHOW ... STATE` never admit themselves, so cancelling one always stops it. A command cancelled
+after admission keeps the ordered lane until its work finishes, and an attach cancelled after
+admission still binds the transaction. A domain clock attach cancelled after admission also keeps
+the ordered lane until it is served, but then attaches nothing, because the server delivers only an
+attachment whose reply it queued; a domain clock detach cancelled after admission has still
+detached, and sending it again reports the session's state. A cancellation never rolls back admitted
+work: it is how a client stops waiting, not how it undoes a command, and undoing is a new command.
+`CANCEL '<id>'` is such a command: it calls off the waiting operation itself, where a
+`CancelRequest` for the same command only ends this client's wait for it. A `SYNC` ends either way,
+and what it saved stays saved.
 
 ### Rejections
 
@@ -3356,13 +3358,14 @@ ordered list of `StateTableColumn` values (each pairing `StateTableColumnScope` 
 `partition`, `branch.<field>`, `state.<column>`, `ordering_key.<field>` or
 `correlation_key.<field>`), bounded unparametrized `NXRB`
 RowBatch `frames` conforming positionally to those columns, `rows` counting the rows returned in
-this page, and an optional `continuation`. Columns appear in scope order (`Partition` -> `Branch`
--> `State` -> one key scope) with unique names within each scope, so a column of one scope may
-share its name with a column of another; unparametrized nodes carry no `Partition` or `Branch`
-columns. Only a reorderer's `pending` table carries `OrderingKey` columns: the fields of the key
-each held row is ordered by, in the key schema's order. Only a correlator's `left` and `right`
-tables carry `CorrelationKey` columns: the fields of the key each waiting record waits under, in
-the key schema's order. A table carries the columns of at most one key scope.
+this page, and an optional `continuation`. A page that has not come to the end of its read carries
+one, also when it holds fewer rows than the statement asked for, or none. Columns appear in scope
+order (`Partition` -> `Branch` -> `State` -> one key scope) with unique names within each scope, so
+a column of one scope may share its name with a column of another; unparametrized nodes carry no
+`Partition` or `Branch` columns. Only a reorderer's `pending` table carries `OrderingKey` columns:
+the fields of the key each held row is ordered by, in the key schema's order. Only a correlator's
+`left` and `right` tables carry `CorrelationKey` columns: the fields of the key each waiting record
+waits under, in the key schema's order. A table carries the columns of at most one key scope.
 
 `StateInspectionPage` answers `DESCRIBE LICENSE`, `SHOW OPERATIONS`, and `SHOW WASM PROCESSOR ...
 STATE`. It contains complete counts, unit count, ordered unit entries and an optional continuation.
@@ -3409,6 +3412,10 @@ declared sensitive is a redacted cell, and any sensitive input or key redacts ev
 cell. The [processor inspection tables](./processors.md#inspect-retained-window-state) define
 each table's columns. All clients preserve both `StateTablePage` and `StateInspectionPage`
 through their typed inspection surface.
+
+A `SHOW ... STATE` changes nothing and never admits itself. A `CancelRequest` therefore always stops
+it, answered as cancelled before admission, whatever it waits for and whether or not a WASM read has
+sent records by then.
 
 A `DESCRIBE` of a deduplicator, window processor, reorderer, correlator, inferencer or materialized
 relay delivers typed `DescribeRecord` responses under the command's request ID before its one

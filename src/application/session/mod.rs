@@ -384,10 +384,12 @@ impl SessionShared {
             }
         };
         match delivery {
-            ReplyDelivery::Frame(frame) => self.send_record_frame(frame, deadline).await,
+            ReplyDelivery::Frame(frame) => {
+                self.send_record_frame(request_id, frame, deadline).await
+            }
             ReplyDelivery::Transfer(parts) => {
                 for part in parts {
-                    self.send_record_frame(part, deadline).await?;
+                    self.send_record_frame(request_id, part, deadline).await?;
                     self.traffic().transfer_part(self.transport);
                 }
                 Ok(())
@@ -395,19 +397,41 @@ impl SessionShared {
         }
     }
 
-    /// Queues one frame of a command record. A record written under a deadline is refused once the
-    /// deadline passes; one without a deadline waits for room for as long as the session lives.
+    /// Queues one frame of a command record, as long as the command is still owed its reply. A
+    /// cancelled command may have been answered while the frame waited for room, and nothing of a
+    /// command follows the reply that ends it. A record written under a deadline is refused once
+    /// the deadline passes; one without a deadline waits for room for as long as the session lives.
     async fn send_record_frame(
         &self,
+        request_id: RequestId,
         frame: EncodedFrame<ServerFrame>,
         deadline: Option<nervix_primitives::time::Instant>,
     ) -> Result<(), nervix_models::StateInspectionRejection> {
         use nervix_models::StateInspectionRejection;
+
+        let place = self.record_place(deadline).await?;
+        // Whoever ends the command takes its entry under this lock before queueing the reply, so a
+        // frame queued under it is ahead of that reply.
+        let in_flight = self.in_flight.lock();
+        if !in_flight.entries.contains_key(&request_id) {
+            return Err(StateInspectionRejection::OwnerUnavailable);
+        }
+        place.queue(frame);
+        Ok(())
+    }
+
+    /// Room for one frame of a command record.
+    async fn record_place(
+        &self,
+        deadline: Option<nervix_primitives::time::Instant>,
+    ) -> Result<outbound::ControlPlace<'_>, nervix_models::StateInspectionRejection> {
+        use nervix_models::StateInspectionRejection;
         use nervix_primitives::time::{Instant, sleep_until};
 
+        let outbound = &self.delivery.outbound;
         let Some(deadline) = deadline else {
-            return self
-                .send_frame(frame)
+            return outbound
+                .place()
                 .await
                 .map_err(|_| StateInspectionRejection::OwnerUnavailable);
         };
@@ -417,7 +441,7 @@ impl SessionShared {
         nervix_primitives::select! {
             biased;
             _ = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", sleep_until(deadline)) => Err(StateInspectionRejection::Deadline),
-            sent = self.send_frame(frame) => sent.map_err(|_| StateInspectionRejection::OwnerUnavailable),
+            place = outbound.place() => place.map_err(|_| StateInspectionRejection::OwnerUnavailable),
         }
     }
 

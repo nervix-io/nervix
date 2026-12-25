@@ -258,7 +258,8 @@ by, or `correlation_key.<field>`, the fields of the key a correlator's waiting r
 `nx_inspection_table_schema` returns an owned flat schema; and `nx_inspection_table_row_frame`
 borrows each verified `NXRB` Row batch frame. `nx_inspection_rejection_detail` reads any refusal
 detail string (such as offered table names for `UNKNOWN_TABLE` or column names for
-`UNKNOWN_COLUMN`).
+`UNKNOWN_COLUMN`). Go on with `AFTER` until a reply has no continuation: one can hold few rows, or
+none, and still carry it.
 
 `DESCRIBE LICENSE;`, `SHOW OPERATIONS;` and `SHOW WASM PROCESSOR <processor> STATE` continue to use
 the unit/section `StateInspectionPage` form on the same `nx_inspection` handle. `DESCRIBE LICENSE;`

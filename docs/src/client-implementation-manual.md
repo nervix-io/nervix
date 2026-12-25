@@ -1820,9 +1820,14 @@ lists, null and redaction. Watermark column identities are their declared positi
 names.
 
 Resume the opaque continuation with the same domain, inspected entity, table name and `WHERE`
-condition (or selector for WASM). On `StaleContinuation`, start a new read; do not combine it with
-rows from the abandoned sequence. For `StateTablePage`, `rows` counts the rows returned in this
-reply, while unfiltered totals stay in `DESCRIBE`. See
+condition (or selector for WASM). A reply ends at its row limit, its size or its time, whichever
+comes first, so a `StateTablePage` MAY hold fewer rows than the request asked for, or none, and
+still carry a continuation. A client that reads the whole table MUST go on until a reply carries no
+continuation and MUST NOT take a short or empty reply for the end. The state may change between two
+replies, which does not end the sequence. After `OwnerUnavailable`, `NotReady` or `Deadline` the
+client MAY send the same continuation again. On `StaleContinuation`, start a new read; do not
+combine it with rows from the abandoned sequence. `rows` counts the rows returned in this reply,
+while unfiltered totals stay in `DESCRIBE`. See
 [Runtime Nodes](./processors.md#inspect-retained-window-state) for table schemas and
 [State Inspection Envelope](./client-session-protocol.md#state-inspection-envelope).
 
@@ -1872,11 +1877,10 @@ absent fingerprint is the unparametrized execution, never an empty or zero finge
 continuation with the same domain, processor and selector; a refused resume starts a new read, and
 entries of the abandoned sequence are not combined with the new one.
 
-Inferencer inspections use that same contract. Clients preserve `header` metadata and the `state`
-section, one row per branch with one column per state schema field, typed as the schema declares
-it. Float bits and cell redaction survive without numeric conversion. Headers do not advance the
-`state`-row continuation. The column names are the state schema's field names, in its field
-order. See
+Inferencer inspections use that same contract. Clients preserve the `header` table's metadata and
+the `state` table, one row per branch with one column per state schema field, typed as the schema
+declares it. Float bits and cell redaction survive without numeric conversion. The column names of
+`state` are the state schema's field names, in its field order. See
 [Inspect Carried Inference State](./processors.md#inspect-carried-inference-state).
 
 The native Python, Ruby and JVM bindings expose this envelope through

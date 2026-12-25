@@ -174,7 +174,9 @@ struct MaterializedPublications {
 
 #[derive(Debug)]
 pub(super) struct ReplicatedMaterializedRelayState {
-    inspection_instance: u64,
+    /// Which of the states this node's run constructed this one is. Another node that waits for
+    /// a change of its branches names it, so a state that replaced it is never taken for it.
+    instance: u64,
     placement: RuntimeStatePlacement,
     schema: StdArc<arrow_schema::Schema>,
     assignment: StateAssignmentAuthority,
@@ -368,22 +370,22 @@ impl ReplicatedMaterializedRelayState {
     /// it continues that history instead of starting a new one beside it.
     #[cfg(test)]
     pub(super) fn restored(
-        inspection_instance: u64,
+        instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
         restored: RestoredMaterializedSnapshot,
     ) -> Self {
-        Self::new(inspection_instance, placement, schema).install_restored(restored)
+        Self::new(instance, placement, schema).install_restored(restored)
     }
 
     pub(super) fn restored_counted(
-        inspection_instance: u64,
+        instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
         restored: RestoredMaterializedSnapshot,
         runtime: &super::Runtime,
     ) -> Self {
-        Self::new(inspection_instance, placement, schema)
+        Self::new(instance, placement, schema)
             .account(runtime)
             .install_restored(restored)
     }
@@ -441,12 +443,12 @@ impl ReplicatedMaterializedRelayState {
     }
 
     pub(super) fn counted(
-        inspection_instance: u64,
+        instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
         runtime: &super::Runtime,
     ) -> Self {
-        Self::new(inspection_instance, placement, schema).account(runtime)
+        Self::new(instance, placement, schema).account(runtime)
     }
 
     fn claim_restored_buffers(&self, restored: &RestoredMaterializedSnapshot) {
@@ -464,13 +466,13 @@ impl ReplicatedMaterializedRelayState {
     }
 
     pub(super) fn new(
-        inspection_instance: u64,
+        instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
     ) -> Self {
         let nothing = CheckpointRevision::new(CheckpointLineage::new(0), 0);
         Self {
-            inspection_instance,
+            instance,
             placement,
             schema,
             assignment: StateAssignmentAuthority::default(),
@@ -609,10 +611,6 @@ impl ReplicatedMaterializedRelayState {
 }
 
 impl MaterializedRelayStateRead {
-    pub(super) fn inspection_instance(&self) -> u64 {
-        self.state.inspection_instance
-    }
-
     pub(super) fn placement(&self) -> &RuntimeStatePlacement {
         &self.state.placement
     }
@@ -701,7 +699,7 @@ impl MaterializedRelayStateRead {
     /// its removal is published, or a snapshot of other branches is installed.
     pub(super) fn held_branches(&self) -> MaterializedHeldBranches {
         MaterializedHeldBranches {
-            instance: self.state.inspection_instance,
+            instance: self.state.instance,
             changes: self.held_branch_changes(),
         }
     }
@@ -733,56 +731,6 @@ impl MaterializedRelayStateRead {
         self.state
             .assignment
             .serialize(|| self.capture_generation())
-    }
-
-    /// How many records this state holds now: the row views capturing it copies.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            observer,
-            reason = "operator inspection counts the row views it is about to admit"
-        )
-    )]
-    pub(super) fn inspection_records(&self) -> usize {
-        self.state.publications.entries.load().len()
-    }
-
-    /// Capture the shared row views an operator inspects into `charge`, memory the inspection
-    /// admitted for [`Self::inspection_records`] of them, and give that charge back with them.
-    /// Records added since they were counted grow the charge as the inspection requires: drawn
-    /// from the inspection's allowance, a share without room for them runs it again within a
-    /// larger one.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            observer,
-            reason = "operator inspection captures admitted shared row views"
-        )
-    )]
-    pub(super) fn capture_for_inspection(
-        &self,
-        charge: Reservation,
-    ) -> Result<InspectedGeneration, Report<MaterializedSnapshotError>> {
-        self.state.assignment.serialize_with(|binding| {
-            let records = self.state.publications.entries.load().len();
-            let bytes = records
-                .checked_mul(std::mem::size_of::<MaterializedGenerationRecord>())
-                .ok_or_else(|| {
-                    Report::new(MaterializedSnapshotError::MetadataAddressability { records })
-                })?;
-            let bytes = u64::try_from(bytes).map_err(|_| {
-                Report::new(MaterializedSnapshotError::MetadataAddressability { records })
-            })?;
-            let mut charge = charge;
-            charge
-                .grow_to(bytes.max(1))
-                .change_context(MaterializedSnapshotError::Admission)?;
-            Ok(InspectedGeneration {
-                generation: self.capture_generation(),
-                assignment: binding,
-                charge,
-            })
-        })
     }
 
     /// What [`Self::capture_for_backup`] would charge now: the row-view and grouping arrays of
@@ -1136,6 +1084,29 @@ impl MaterializedRelayStateRead {
                 .map(|(key, _)| key),
         )
     }
+
+    /// Calls `with` with every row this unit holds, each with its branch, and with the most rows
+    /// there are. They are read from one immutable publication of the unit's branches: no branch
+    /// appears or leaves while they are read, and a row that is replaced meanwhile is read as it
+    /// stands when its turn comes.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "operator inspection reads published rows without holding up their owner"
+        )
+    )]
+    pub(super) fn with_rows<R>(
+        &self,
+        with: impl FnOnce(usize, &mut dyn Iterator<Item = (&Option<BranchKey>, RuntimeRow)>) -> R,
+    ) -> R {
+        let entries = self.state.publications.entries.load_full();
+        let mut rows = entries.iter().filter_map(|(key, published)| {
+            let resident = published.load_full()?;
+            Some((key, resident.row.clone()))
+        });
+        with(entries.len(), &mut rows)
+    }
 }
 
 /// The owner run a sealed generation is stamped with.
@@ -1157,19 +1128,6 @@ struct CapturedRun {
     lineage: nervix_models::CheckpointLineage,
     assignment: StateAssignmentBinding,
     generation: MaterializedGeneration,
-}
-
-/// What an operator's inspection captured of this state.
-///
-/// The fields drop in order, so the row views are freed before the memory admitted for them is
-/// given back.
-pub(super) struct InspectedGeneration {
-    pub(super) generation: MaterializedGeneration,
-    /// The assignment of this node the rows were captured under, which tells this node's captures
-    /// of one state object apart.
-    pub(super) assignment: StateAssignmentBinding,
-    /// The memory the inspection admitted for the row views.
-    pub(super) charge: Reservation,
 }
 
 /// Whether the retained generation answers a requester, and with what. An answer of `None` inside
@@ -1693,10 +1651,7 @@ mod tests {
     use nervix_models::{DomainName, ModelKind, ModelName, RelayName};
 
     use super::{
-        super::{
-            Runtime,
-            materialized_snapshot::{RelayContainerSource, SealedSource},
-        },
+        super::{Runtime, materialized_snapshot::SealedSource},
         *,
     };
     use crate::runtime_schema::{RuntimeValue, test_runtime_row};
@@ -2221,11 +2176,9 @@ mod tests {
         let restored = RestoredMaterializedSnapshot::open_relay(
             &executor,
             &schema,
-            RelayContainerSource::Sealed(
-                SealedSource::artifact(sealed.artifact)
-                    .await
-                    .assured("the artifact opens"),
-            ),
+            SealedSource::artifact(sealed.artifact)
+                .await
+                .assured("the artifact opens"),
         )
         .await
         .assured("the sealed generation should open");
@@ -2599,11 +2552,9 @@ mod tests {
         let restored = RestoredMaterializedSnapshot::open_relay(
             &executor,
             &schema,
-            RelayContainerSource::Sealed(
-                SealedSource::artifact(earlier.artifact)
-                    .await
-                    .assured("the artifact opens"),
-            ),
+            SealedSource::artifact(earlier.artifact)
+                .await
+                .assured("the artifact opens"),
         )
         .await
         .assured("the sealed generation should open");

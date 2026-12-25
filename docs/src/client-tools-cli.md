@@ -197,6 +197,9 @@ the lines already printed stay, the server stops asking the owners, and the CLI 
 first and the total keys pending and claimed once every node has answered. Ctrl-C cancels the read
 and leaves the progress already printed on screen.
 
+Ctrl-C stops a `SHOW ... STATE` at once too, whatever it waits for, and the CLI reports the same
+cancellation.
+
 For any other command the server runs, the CLI asks the server to cancel
 it and reports what the server decided:
 
@@ -533,7 +536,9 @@ nonzero; a configuration, connection or request failure's message is the whole c
 such as `invalid server URL: relative URL without a base`.
 Diagnostic details and unrelated events go to stderr. `FORMAT TEXT` uses normal readable terminal
 output. Transaction inspection is complete; materialized relay, stateful processor and WASM
-processor state inspections are bounded and carry an opaque continuation. See
+processor state inspections are bounded and carry an opaque continuation. A script that wants a
+whole table repeats the statement with `AFTER` until a reply carries no continuation, also after a
+reply with few rows or none. See
 [Inspect Materialized State](./relay.md#inspect-materialized-state) for selector clauses, typed
 counts, row limits and stale-token handling,
 [Inspect Held Rows](./processors.md#inspect-held-rows) for reorderer and correlator rows, and

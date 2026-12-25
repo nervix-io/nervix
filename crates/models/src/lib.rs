@@ -118,6 +118,7 @@ mod state_change;
 mod state_inspection;
 mod state_inspection_catalog;
 mod state_inspection_settings;
+mod state_table_position;
 mod statement;
 mod sync_report;
 mod timestamp;
@@ -440,6 +441,7 @@ pub use parametrizer_partitions::{
 };
 pub use partition_epoch::{
     HolderStart, ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition,
+    StatePartitioning,
 };
 pub use partition_topology::{
     ExternalPartition, ExternalPartitionAssignment, ExternalPartitionRead, ExternalPartitionSet,
@@ -552,14 +554,19 @@ pub use state_change::{
 pub use state_inspection::{
     CORRELATION_KEY_SCOPE, ORDERING_KEY_SCOPE, PartitionTransitionTotals, ProcessorStateSection,
     ResidentStateMemory, RotateContinuationSecret, StateInspectionBranchSelection,
-    StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
-    StateInspectionRefusal, StateInspectionRejection, StateInspectionStage, StateTableColumn,
-    StateTableColumnScope, StateTableKeyScope, UnitPartitionCounts,
+    StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionRefusal,
+    StateInspectionRejection, StateInspectionStage, StateTableColumn, StateTableColumnScope,
+    StateTableKeyScope, StateTableRef, UnitPartitionCounts,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{
     StateInspectionMaxRows, StateInspectionMaxSections, StateInspectionReadTimeout,
     StateInspectionSettings, StateInspectionSettingsError,
+};
+pub use state_table_position::{
+    BranchKeyPosition, HeldRowPosition, SeenKeyDigest, SeenKeyPosition, StateTableBranchPosition,
+    StateTableBranchRows, StateTableLane, StateTablePosition, StateTableReach,
+    StateTableRowPosition, StateTableRowPositions,
 };
 pub use statement::{
     AckWindow, AlterGenerator, AlterGeneratorError, AlterGeneratorOperation, AlterIngestor,

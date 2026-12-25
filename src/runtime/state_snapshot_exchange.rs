@@ -42,8 +42,7 @@ use nervix_models::DomainNodeRef;
 use thiserror::Error;
 
 use super::{
-    RelayContainerSource, RestoredMaterializedSnapshot, Runtime, RuntimeStatePlacement,
-    SealedSource,
+    RestoredMaterializedSnapshot, Runtime, RuntimeStatePlacement, SealedSource,
     materialized_state::MaterializedRelayStateRead,
     state_snapshot_transfer::{
         DescribeStateSnapshot, DescribedStateSnapshot, FetchStateSnapshot, SealedSnapshotEnvelope,
@@ -559,7 +558,7 @@ impl Runtime {
         let mut restored = RestoredMaterializedSnapshot::open_relay(
             &self.inner.executor,
             schema,
-            RelayContainerSource::Sealed(SealedSource::staged(staged)),
+            SealedSource::staged(staged),
         )
         .await
         .change_context(MaterializedSnapshotExchangeError::OpenSnapshot {

@@ -1743,9 +1743,10 @@ impl SessionServiceImpl {
                 )
             )
         });
-        // A DESCRIBE of a stateful entity waits for every unit's owner with no limit and changes
-        // nothing, so it never admits itself: a cancellation always stops it and frees the lane.
-        let describes_summaries_only = client_statements.iter().all(|parsed| {
+        // A read of an entity's state changes nothing and can wait long for the owners of its
+        // units, a DESCRIBE with no limit, so it never admits itself: a cancellation always stops it
+        // and frees the lane.
+        let reads_entity_state_only = client_statements.iter().all(|parsed| {
             matches!(
                 parsed.statement,
                 ClientStatement::Server(
@@ -1756,6 +1757,9 @@ impl SessionServiceImpl {
                         | Statement::DescribeInferencer(_)
                         | Statement::DescribeRelay(_)
                         | Statement::DescribeParametrizer(_)
+                        | Statement::ShowRelayMaterializedState(_)
+                        | Statement::ShowProcessorState(_)
+                        | Statement::ShowWasmProcessorState(_)
                 )
             )
         });
@@ -2028,7 +2032,7 @@ impl SessionServiceImpl {
                 } else {
                     if answers_its_cancellation {
                         admission.admit_answering()?;
-                    } else if !describes_summaries_only {
+                    } else if !reads_entity_state_only {
                         admission.admit()?;
                     }
                     Box::pin(self.process_session_command_operations(

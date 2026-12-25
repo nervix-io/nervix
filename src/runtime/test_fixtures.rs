@@ -26,6 +26,7 @@ pub(super) use self::owner_questions::SilentOwner;
 pub(super) mod counting_guest;
 pub(super) mod node_worker_stack;
 mod owner_questions;
+mod scheduled_domains;
 
 pub(in crate::runtime) const STUPID_CHANNEL_CAPACITY_REMOVE_ME: NonZeroUsize = NonZeroUsize::MIN;
 
@@ -54,7 +55,7 @@ use nervix_wasm::{
     WasmAckSidecar, WasmEnvelope, WasmOutputColumnRef, WasmOutputRow, WasmRoutedOutput,
 };
 
-pub(super) use self::window::TestWindow;
+pub(super) use self::{scheduled_domains::scheduled_single_partition, window::TestWindow};
 use super::{
     wasm_output::{WasmMaterializedOutput, WasmOutputError, WasmOutputValidator},
     wasm_processor::wasm_envelope_from_relay_batch,
@@ -84,10 +85,12 @@ pub(super) fn scheduled_unit_without_reads(
 ) -> ScheduledNodeTask {
     let (reads, _unread) =
         mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
+    let (_restoring, restore) = watch::channel(UnitRestore::Finished);
     let (course, _unit) = watch::channel(UnitCourse::RunsOn);
     ScheduledNodeTask {
         commands,
         reads,
+        restore,
         change_turn: crate::runtime::state_change::ChangeTurn::default(),
         claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
         course,
@@ -1571,31 +1574,6 @@ pub(super) fn scheduled_statement(statement: &str) -> NodeSchedule {
         })
         .assured("models without resource references need no resolution");
     scheduled_model(model)
-}
-
-/// `domain` with `by_tenant`, a parametrizer of one partition which `owner` owns.
-pub(super) fn scheduled_single_partition(domain: &DomainName, owner: &str) -> ScheduledDomain {
-    let owner = named::<ClusterNodeName>(owner);
-    let key_schema = scheduled_model(nervix_models::Model::Schema(CreateSchema {
-        labels: Default::default(),
-        name: named("tenant_key"),
-        fields: vec![SchemaField {
-            name: named("tenant"),
-            ty: ParseAsType::String,
-            optional: false,
-            sensitive: false,
-        }],
-    }));
-    let parametrizer = scheduled_model(nervix_models::Model::Parametrizer(CreateParametrizer {
-        labels: Default::default(),
-        name: named("by_tenant"),
-        schema: named("tenant_key"),
-        ttl: "1h".to_string(),
-        partitions: nervix_models::ParametrizerPartitions::ONE,
-        max_branches: nonzero_ext::nonzero!(64u64),
-    }))
-    .placed_on(Some(owner.clone()), vec![owner]);
-    ScheduledDomain::new(domain.clone(), vec![key_schema, parametrizer], Vec::new())
 }
 
 fn assert_unparametrized_schedule_fixture(

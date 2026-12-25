@@ -119,8 +119,13 @@ Feature: Bounded typed inferencer state inspection
       """
       "score":[66.0]
       """
+    # The saved page returned the branch of acme, so the read goes on with the branch of beta though
+    # the state of acme changed meanwhile.
     When client "reader" resumes the saved inferencer "running" state page
-    Then the typed inspection refuses the read with "stale_continuation"
+    Then the last processor state section "state" rows match
+      """
+      {"branch":{"tenant":"<second_branch>"},"fields":{"total":<second_values>}}
+      """
     When client "reader" submits this Plexus command request
       """
       SHOW INFERENCER absent STATE state FORMAT JSON;
@@ -211,10 +216,10 @@ Feature: Bounded typed inferencer state inspection
     Then the owner reads inferencer "wide" state in one page with every row once
     And a client of every node reads inferencer "wide" state at the default limit with every row once
     When bulk memory on every node is released
-    # The six records alone occupy 1.5 MiB. The owner also needs room for its current
-    # publication and page metadata, so both the local and remote reads have to page.
+    # The six records alone occupy 1.5 MiB. The owner also needs room for its current publication and
+    # page metadata, so no page of it holds them all, for a reader on its own node or elsewhere.
     And bulk memory on the owner of the last read processor keeps only "1572864" bytes free
-    Then a client of every node reads inferencer "wide" state at the default limit in more than one page with unchanged complete counts
+    Then a client of every node reads inferencer "wide" state at the default limit with every row once from more than one page of its owner
     When bulk memory on every node is released
     Then within "30s" every node reserves only the bulk memory the scenario holds
 

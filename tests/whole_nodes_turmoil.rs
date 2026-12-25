@@ -15,6 +15,8 @@ mod domain_sync;
 mod guest_replica;
 #[path = "whole_nodes_turmoil/hostname_handover.rs"]
 mod hostname_handover;
+#[path = "whole_nodes_turmoil/moved_read.rs"]
+mod moved_read;
 #[path = "common/node_detection.rs"]
 mod node_detection;
 #[path = "common/presented_certificate.rs"]
@@ -47,6 +49,7 @@ use broken_transfer::BrokenTransfer;
 use domain_sync::SyncFault;
 use hostname_handover::HandoverFault;
 use meticulous::{OptionExt as _, ResultExt as _};
+use moved_read::MovedReadFault;
 use nervix_client_core::{
     Client, ClientError, CommandDisposition, CommandOutcome, ConnectOptions, DomainClockEvent,
     EmitterConsumer, Producer, ProducerOutcome, SubmissionId,
@@ -900,6 +903,34 @@ fn whole_nodes_read_filtered_state_table_from_remote_owner() {
 }
 
 #[test]
+fn whole_nodes_read_a_partitioned_relay_to_its_end_while_a_partition_moves() {
+    for (fault, plan) in [
+        (
+            MovedReadFault::MoveLearnedLate,
+            "hold a reply before it asks for a partition, move the partition to the leader while \
+             the leader's messages to the reader's node are held, then let them through",
+        ),
+        (
+            MovedReadFault::FormerOwnerUnreachable,
+            "hold a reply before it asks for a partition, break the link between the reader's \
+             node and the partition's owner, move the partition to the leader, and mend the link \
+             once the read has ended",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::MovedRead(fault))
+        });
+    }
+}
+
+#[test]
 fn whole_nodes_delete_each_state_row_once_while_its_owner_is_cut_off_restarts_or_gives_it_away() {
     for (fault, plan) in [
         (
@@ -1001,6 +1032,7 @@ enum Check {
     Retirement(RetirementFault),
     UnreplicatedState,
     RemoteWait(RemoteWaitFault),
+    MovedRead(MovedReadFault),
     Sync(SyncFault),
     Listener(ListenerFault),
     ClockAttachment(AttachmentFault),
@@ -1317,6 +1349,7 @@ impl Fixture {
             | Check::Retirement(_)
             | Check::UnreplicatedState
             | Check::RemoteWait(_)
+            | Check::MovedRead(_)
             | Check::Sync(_)
             | Check::Listener(_)
             | Check::ClockAttachment(_)
@@ -1446,6 +1479,11 @@ impl Fixture {
         if check == Check::UnreplicatedState {
             // Each unit has one replica, so only a state no replica keeps is lost with its owner.
             settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
+                .map_err(|report| io::Error::other(report.into_error()))?;
+        }
+        if let Check::MovedRead(_) = check {
+            // Only a partition's owner has its rows, so the node the read goes through has none.
+            settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(0))
                 .map_err(|report| io::Error::other(report.into_error()))?;
         }
         if let Check::Sync(_) = check {
@@ -1707,6 +1745,17 @@ async fn exercise(
                 trace,
                 [&first, &second, &third],
                 &faults,
+                &leader,
+                fault,
+            )
+            .await;
+        }
+        Check::MovedRead(fault) => {
+            return moved_read::moved_read_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
                 &leader,
                 fault,
             )

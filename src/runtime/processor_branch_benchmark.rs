@@ -869,8 +869,6 @@ impl Default for CommandDriverBenchmark {
             commands,
             _sender: sender,
             boundary: super::processor_branch_events::EventBoundary {
-                incarnation: 1,
-                events: super::HandledEvents::default(),
                 held: super::HeldRowsView::Unsupported,
                 checkpoints: super::processor_branch_events::CheckpointsWithoutLiveState::of(
                     ModelKind::Junction,
