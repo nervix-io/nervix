@@ -1859,9 +1859,10 @@ test-scenarios-reuse *args: tests-deps test-client-python-api-run
 # Capture the web console images the book publishes. The capture tool starts a real nervix-server,
 # seeds it with nervix-cli, and drives the console in a browser, so the images are build output
 # rather than repository content and the book stages them from target/.
-docs-screenshots: build-web-console
+docs-screenshots: build-web-console download-onnxruntime
     #!/usr/bin/env bash
     set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo build --package nervix-server --bin nervix-server --package nervix-cli --bin nervix-cli
     npm --prefix scripts/console-screenshots ci
     node scripts/console-screenshots/capture.mjs \
