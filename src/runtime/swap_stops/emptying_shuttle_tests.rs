@@ -22,8 +22,9 @@ use nervix_primitives::{
 use nonzero_ext::nonzero;
 
 use super::*;
-use crate::runtime::test_fixtures::{
-    install_test_domain_execution, quiesce_test_batch, test_junction,
+use crate::runtime::{
+    entity_gate::BranchQuiesceDepths,
+    test_fixtures::{install_test_domain_execution, quiesce_test_batch, test_junction},
 };
 
 /// The batch that waits in the processor's queue, and the one that follows it as that place is
