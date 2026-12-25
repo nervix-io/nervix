@@ -5637,6 +5637,9 @@ batch did not travel at all:
 of that, 64 MiB, for deliveries. So it can describe about 233,000 rows at once, follow about 714,000
 rows that it sent to node-1, and take about 10,900 rows that hold a list of 128 numbers each. The
 run reads the 64 MiB from node-3's metrics, and more than that fails it as an injection failure.
+Node-3 sends one large batch and takes two others in the same seconds. Its emitters need some of
+those 64 MiB to write out the rows it took, so a batch on its way out that waited for most of them
+at once would stop both, and the run would find records missing.
 
 **The graph.** `fixtures/many-rows.plexus` runs in its own domain, `chaos_many_rows`, and holds three
 paths, one for each limit:

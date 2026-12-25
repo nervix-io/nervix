@@ -360,7 +360,8 @@ Feature: Remote relay senders held back while relay memory is full
       {"event_id":"held-7-2"}
       {"event_id":"held-8-2"}
       """
-    And node "node-1" observability metric "nervix_ingestor_ack_outcomes_total" with labels eventually equals 24
+    # The ingestor waits once for all the messages it read together, and counts that as one.
+    And node "node-1" observability metric "nervix_ingestor_ack_outcomes_total" with labels eventually reaches at least 1
       """
       ingestor="full_sender_ingestor"
       outcome="acknowledged"

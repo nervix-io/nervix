@@ -372,6 +372,7 @@ mod reconnect_backoff;
 mod record_metadata;
 mod reingestor;
 mod relay_batch;
+mod relay_batch_delivery;
 mod relay_boundary;
 mod relay_channel;
 mod relay_delivery_charge;

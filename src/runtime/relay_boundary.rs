@@ -2192,7 +2192,7 @@ impl RelayBoundaryServices {
         fault_injection: &ConfiguredFaultInjection,
         owner_stop: &watch::Receiver<bool>,
     ) -> RelayDispatchResult {
-        let batch = batch.clone();
+        let batch = hand_on::RowsToHandOn::Batch(batch.clone());
         let hand_on = self
             .hand_owner_batch_on(domain, relay, unit, batch, fault_injection, owner_stop)
             .await;
@@ -2944,6 +2944,10 @@ mod task_stop_tests;
 #[cfg(all(test, feature = "testing"))]
 #[path = "relay_boundary_parts_tests.rs"]
 mod parts_tests;
+
+#[cfg(all(test, feature = "testing"))]
+#[path = "relay_boundary_shared_memory_tests.rs"]
+mod shared_memory_tests;
 
 #[cfg(all(test, feature = "testing"))]
 #[path = "relay_boundary_reroute_tests.rs"]

@@ -21,6 +21,8 @@
     )
 )]
 
+use std::ops::Range;
+
 use error_stack::ResultExt as _;
 use futures_util::future::Either;
 use nervix_interconnect::{
@@ -29,10 +31,9 @@ use nervix_interconnect::{
 };
 
 use super::{
+    relay_batch_delivery::{BatchDelivery, DeliveryEnd},
     relay_boundary::{RelayDeliveryChannel, UnusedRelayPosition},
-    relay_delivery_charge::{
-        DeliveryCourse, DeliveryPreparation, OutboundQuestion, PreparationStep, PreparedDelivery,
-    },
+    relay_delivery_charge::{DeliveryCourse, OutboundQuestion, PreparationStep},
     relay_held_messages::RelayHeldMessages,
     relay_send_attempts::{RelaySendAttempts, RelaySendEnd, RelaySendFailure, RelaySendStep},
     relay_slicing::{EncodedRelayBody, OutboundRelayBody},
@@ -612,16 +613,6 @@ impl Drop for PendingRemoteAckDelivery {
             );
         }
     }
-}
-
-/// How the delivery of a batch to one subscriber node ended, short of failing.
-enum SubscriptionSend {
-    /// The node admitted the batch.
-    Sent,
-    /// The node's channel ended while the delivery waited for its relay memory.
-    Ended,
-    /// The batch's body or question could not be encoded, which ends the whole fan-out.
-    NotEncoded(Report<RemoteDispatchError>),
 }
 
 impl std::fmt::Debug for RemoteDispatcher {
@@ -1356,7 +1347,7 @@ impl RemoteDispatcher {
         // One encode for the whole fanout. Every interested node carries this same allocation,
         // and the first one serializes it inside its own outbound slot: the slot is what orders
         // the batches a node receives, so an encode performed ahead of it lets a later batch
-        // overtake an earlier one. Each node's delivery takes its share of this node's relay
+        // overtake an earlier one. Each delivery to a node takes its share of this node's relay
         // memory as one charge while it holds none of it: its question to the node, and the body
         // too unless the batch's earlier node left one that the question finds room beside at
         // once.
@@ -1380,20 +1371,21 @@ impl RemoteDispatcher {
                 deadline,
                 timing,
             };
-            let payload_of = |encoded: EncodedRelayBody, acks, delivery| RelayPayload {
-                ack_timing: timing,
-                decoded_bytes: encoded.decoded_bytes,
-                delivery,
-                route: RelayPayloadRoute::SubscriptionFanout,
-                domain: domain.clone(),
-                relay: relay.clone(),
-                unit,
-                key: BranchKey::to_remote_key(&batch.key),
-                batch_ipc: encoded.batch_ipc,
-                metadata: batch.metadata.to_remote(),
-                acks,
-                admission: None,
-            };
+            let payload_of =
+                |rows: Range<usize>, encoded: EncodedRelayBody, acks, delivery| RelayPayload {
+                    ack_timing: timing,
+                    decoded_bytes: encoded.decoded_bytes,
+                    delivery,
+                    route: RelayPayloadRoute::SubscriptionFanout,
+                    domain: domain.clone(),
+                    relay: relay.clone(),
+                    unit,
+                    key: BranchKey::to_remote_key(&batch.key),
+                    batch_ipc: encoded.batch_ipc,
+                    metadata: batch.metadata.slice(rows.start, rows.len()).to_remote(),
+                    acks,
+                    admission: None,
+                };
             // A subscriber node that applies backpressure holds the relay owner's fan-out back,
             // as a BLOCKING session's full queue does. The delivery ends sooner only when the node
             // withdraws its interest in the relay, as its last subscription to the relay ends,
@@ -1406,64 +1398,55 @@ impl RemoteDispatcher {
                 domain.as_str(),
                 relay.as_str(),
             );
-            let outbound = &mut outbound;
-            let sending = async move {
-                let prepared = self
-                    .prepare_delivery(course, outbound, None, &payload_of)
-                    .await;
-                let PreparedDelivery {
-                    payload,
-                    mut question,
-                    ..
-                } = match prepared {
-                    DeliveryPreparation::Prepared(prepared) => *prepared,
-                    DeliveryPreparation::Cancelled { .. } => {
-                        return Ok(SubscriptionSend::Ended);
-                    }
-                    DeliveryPreparation::Failed { failure, step, .. } => {
-                        return match step {
-                            PreparationStep::Encoding => Ok(SubscriptionSend::NotEncoded(failure)),
-                            PreparationStep::Charge => Err(failure),
-                        };
-                    }
-                };
-                self.dispatch_sliced_relay_payload(course, payload, outbound, &mut question, None)
-                    .await
-                    .map(|()| SubscriptionSend::Sent)
-            };
+            let sending = self.deliver_batch(course, &mut outbound, None, &payload_of);
             let sent = nervix_primitives::select! {
                 biased;
                 () = withdrawn => None,
-                result = sending => Some(result),
+                delivery = sending => Some(delivery),
             };
-            match sent {
-                None => debug!(
-                    target_node = %node_id,
-                    domain = domain.as_str(),
-                    relay = relay.as_str(),
-                    "a subscriber node withdrew its interest in the relay, so the fan-out to it ended"
-                ),
-                Some(Ok(SubscriptionSend::Sent)) => {}
-                Some(Ok(SubscriptionSend::Ended)) => debug!(
+            let end = match sent {
+                Some(BatchDelivery::Admitted(_)) => continue,
+                Some(BatchDelivery::Ended(undelivered)) => undelivered.end,
+                None => {
+                    debug!(
+                        target_node = %node_id,
+                        domain = domain.as_str(),
+                        relay = relay.as_str(),
+                        "a subscriber node withdrew its interest in the relay, so the fan-out to \
+                         it ended"
+                    );
+                    continue;
+                }
+            };
+            match end {
+                DeliveryEnd::Cancelled => debug!(
                     target_node = %node_id,
                     domain = domain.as_str(),
                     relay = relay.as_str(),
                     "a subscriber node's channel ended before its delivery took its relay memory"
                 ),
-                Some(Ok(SubscriptionSend::NotEncoded(error))) => {
+                // Every node takes the same body, so what cannot be encoded for one reaches none.
+                DeliveryEnd::Unprepared {
+                    failure,
+                    step: PreparationStep::Encoding,
+                } => {
                     warn!(
                         domain = domain.as_str(),
                         relay = relay.as_str(),
-                        error = %format_args!("{error:#}"),
+                        error = %format_args!("{failure:#}"),
                         "failed to serialize remote subscription batch"
                     );
                     return;
                 }
-                Some(Err(error)) => warn!(
+                DeliveryEnd::Unprepared {
+                    failure,
+                    step: PreparationStep::Charge,
+                }
+                | DeliveryEnd::Refused(failure) => warn!(
                     target_node = %node_id,
                     domain = domain.as_str(),
                     relay = relay.as_str(),
-                    error = %format_args!("{error:#}"),
+                    error = %format_args!("{failure:#}"),
                     "failed to dispatch remote subscription payload"
                 ),
             }

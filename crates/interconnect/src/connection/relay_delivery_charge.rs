@@ -74,19 +74,17 @@ impl RelayDeliveryCharge {
             Some(watches) => RemoteAckWatchCharge::bytes(watches),
             None => 0,
         };
+        let overflow = || TransportError::RelayGrant("relay operation limits overflow".to_string());
         let parts = [
             grant.body_bytes,
-            limits.relay_decoded_bytes.as_u64(),
-            limits.relay_scratch_bytes.as_u64(),
+            limits.relay_decoding_bytes().ok_or_else(overflow)?,
             ack_watch_bytes,
             metadata_bytes,
             RelayChannelWatermarks::watermark_charge(),
         ];
         let mut whole_bytes: u64 = 0;
         for part in parts {
-            whole_bytes = whole_bytes.checked_add(part).ok_or_else(|| {
-                TransportError::RelayGrant("relay operation limits overflow".to_string())
-            })?;
+            whole_bytes = whole_bytes.checked_add(part).ok_or_else(overflow)?;
         }
         Ok(Self {
             whole_bytes,

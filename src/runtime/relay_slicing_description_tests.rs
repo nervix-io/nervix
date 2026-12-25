@@ -245,7 +245,7 @@ impl TwoNodes {
         let ingested = numbers.collect::<Vec<_>>();
         let node = self.receiver.node_id().clone();
         let course = self.course(&node, slot);
-        let payload_of = |encoded: EncodedRelayBody, acks, delivery| RelayPayload {
+        let payload_of = |_rows, encoded: EncodedRelayBody, acks, delivery| RelayPayload {
             ack_timing: course.timing,
             decoded_bytes: encoded.decoded_bytes,
             delivery,
@@ -267,6 +267,9 @@ impl TwoNodes {
         {
             DeliveryPreparation::Prepared(prepared) => *prepared,
             DeliveryPreparation::Cancelled { .. } => panic!("the test's channel stays open"),
+            DeliveryPreparation::NoRoomAtOnce { .. } => {
+                panic!("an idle relay budget has room for the whole batch")
+            }
             DeliveryPreparation::Failed { failure, .. } => {
                 panic!("an idle relay budget prepares the batch: {failure:#}")
             }

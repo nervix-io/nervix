@@ -57,10 +57,10 @@ use crate::{
 };
 
 /// How long a delivery that waits is watched to show that it waits.
-const WAITING: Duration = Duration::from_millis(200);
+pub(super) const WAITING: Duration = Duration::from_millis(200);
 
 /// Rows whose records alone take more than the whole relay memory of [`small_node`].
-const ROWS: usize = 1_200;
+pub(super) const ROWS: usize = 1_200;
 
 /// Half of [`ROWS`], whose numbers fit [`SHORT_BODY`].
 const HALF: usize = ROWS / 2;
@@ -69,19 +69,20 @@ const HALF: usize = ROWS / 2;
 const SHORT_BODY: ByteUnit = ByteUnit::Kibibyte(8);
 
 /// A body no row fits, so a node that takes no longer one refuses whatever is sent to it.
-const NO_ROW: ByteUnit = ByteUnit::Byte(1);
+pub(super) const NO_ROW: ByteUnit = ByteUnit::Byte(1);
 
-/// A node whose relay memory has no room for the records of [`ROWS`] rows.
-fn small_node() -> Executor {
+/// A node whose relay memory has no room for the records of [`ROWS`] rows, and which sends such a
+/// batch to one destination in four parts. One question describes the rows of a part.
+pub(super) fn small_node() -> Executor {
     Executor::new(ExecutionConfig {
         budgets: MemoryBudgets {
-            relay: ByteUnit::Kibibyte(96),
+            relay: ByteUnit::Kibibyte(110),
             ..MemoryBudgets::default()
         },
         limits: OperationLimits {
-            relay_encoded_bytes: ByteUnit::Kibibyte(32),
-            relay_decoded_bytes: ByteUnit::Kibibyte(8),
-            relay_scratch_bytes: ByteUnit::Kibibyte(8),
+            relay_encoded_bytes: ByteUnit::Kibibyte(16),
+            relay_decoded_bytes: ByteUnit::Kibibyte(15),
+            relay_scratch_bytes: ByteUnit::Kibibyte(13),
             ..OperationLimits::default()
         },
         ..ExecutionConfig::default()
@@ -90,7 +91,7 @@ fn small_node() -> Executor {
 }
 
 /// The dispatcher with which `runtime` reaches the other node.
-fn dispatcher_of(runtime: &Runtime) -> StdArc<RemoteDispatcher> {
+pub(super) fn dispatcher_of(runtime: &Runtime) -> StdArc<RemoteDispatcher> {
     runtime
         .inner
         .remote_dispatcher
@@ -98,25 +99,32 @@ fn dispatcher_of(runtime: &Runtime) -> StdArc<RemoteDispatcher> {
         .assured("the fixture's runtime belongs to a cluster")
 }
 
-/// How many rows the node of `runtime` always has room to follow to each of `destinations` relays
-/// on the other node at once, whatever the rows carry.
-fn rows_always_followed(runtime: &Runtime, destinations: usize) -> usize {
+/// How many rows at a time the node of `runtime` sends to `destinations` relays on the other node
+/// of a batch it can never hold whole.
+fn rows_in_a_part(runtime: &Runtime, destinations: usize) -> usize {
     let receivers = vec![named::<ClusterNodeName>("node-2"); destinations];
-    dispatcher_of(runtime).rows_followed_at_once(&receivers)
+    dispatcher_of(runtime).rows_in_a_part(&receivers)
 }
 
 /// The parts in which the node of `runtime`, a [`small_node`], sends [`ROWS`] rows to one
-/// destination. The first two are as long as the node always has room to follow. The last is all
-/// that is left, whose records have room beside its own body and the question about it.
-fn parts_of_all_rows(runtime: &Runtime) -> [Range<usize>; 3] {
-    let part = rows_always_followed(runtime, 1);
-    let second_ends = part * 2;
-    [0..part, part..second_ends, second_ends..ROWS]
+/// destination: three of the length a part has, and what is left after them.
+fn parts_of_all_rows(runtime: &Runtime) -> [Range<usize>; 4] {
+    let part = rows_in_a_part(runtime, 1);
+    let parts = [0, 1, 2, 3].map(|part_number| {
+        let begins = part * part_number;
+        begins..ROWS.min(begins + part)
+    });
+    let [.., last] = &parts;
+    assert!(
+        !last.is_empty() && last.end == ROWS,
+        "the fixture's rows go in four parts"
+    );
+    parts
 }
 
 /// Has `receiver` take no longer body than `body` from the node of `runtime` from now on, as the
 /// committed record of its node says.
-fn commit_body_bound(runtime: &Runtime, receiver: &LiveFormerOwner, body: ByteUnit) {
+pub(super) fn commit_body_bound(runtime: &Runtime, receiver: &LiveFormerOwner, body: ByteUnit) {
     commit_relay_batch_bound(
         &dispatcher_of(runtime).interconnect,
         &receiver.transport,
@@ -125,14 +133,14 @@ fn commit_body_bound(runtime: &Runtime, receiver: &LiveFormerOwner, body: ByteUn
 }
 
 /// The number of each row at `positions` of a numbered batch.
-fn numbers(positions: Range<usize>) -> Vec<i64> {
+pub(super) fn numbers(positions: Range<usize>) -> Vec<i64> {
     positions
         .map(|position| i64::try_from(position).expect("a fixture's rows fit i64"))
         .collect()
 }
 
 /// The number each row of `batch` carries, in the batch's order.
-fn carried(batch: &RuntimeRecordBatch) -> Vec<i64> {
+pub(super) fn carried(batch: &RuntimeRecordBatch) -> Vec<i64> {
     let values = batch.batch().column(0).as_primitive::<Int64Type>();
     values.values().to_vec()
 }
@@ -150,14 +158,14 @@ fn answer(completion: &mut AckCompletion) -> Option<AckOutcome> {
 
 /// A batch of relay `orders` whose rows each carry their own number and wait for their own
 /// acknowledgement. The batch holds one share of each row, as the batch a producer hands on does.
-struct NumberedRows {
-    batch: RelayRecordBatch,
+pub(super) struct NumberedRows {
+    pub(super) batch: RelayRecordBatch,
     completions: Vec<AckCompletion>,
 }
 
 impl NumberedRows {
     /// Rows that carry the numbers `positions` and nothing else.
-    fn new(positions: Range<usize>) -> Self {
+    pub(super) fn new(positions: Range<usize>) -> Self {
         let schema = test_schema(&[("value", ParseAsType::I64)]);
         Self::carrying(positions, schema, |number| {
             vec![("value".to_string(), RuntimeValue::I64(number))]
@@ -208,7 +216,7 @@ impl NumberedRows {
     /// Asserts that every row at `rows` still owes its answer to the batch's own share alone, and
     /// succeeds once that share is answered, as the batch's producer answers it. So everything that
     /// took a share of the row has answered it, and nothing answered one twice.
-    async fn assert_each_answered_once(&mut self, rows: Range<usize>) {
+    pub(super) async fn assert_each_answered_once(&mut self, rows: Range<usize>) {
         for row in rows {
             nervix_primitives::task::consume_budget().await;
             assert_eq!(
@@ -226,7 +234,7 @@ impl NumberedRows {
     }
 
     /// Asserts that every row at `rows` failed, for its source to send again.
-    async fn assert_each_refused(&mut self, rows: Range<usize>) {
+    pub(super) async fn assert_each_refused(&mut self, rows: Range<usize>) {
         for row in rows {
             nervix_primitives::task::consume_budget().await;
             assert!(
@@ -253,16 +261,16 @@ impl NumberedRows {
 }
 
 /// One part of a batch as the node it went to holds it, before that node decides on it.
-struct ArrivedPart {
-    held: HeldBatch,
+pub(super) struct ArrivedPart {
+    pub(super) held: HeldBatch,
     /// The number each row of the part carries, in the part's order.
-    numbers: Vec<i64>,
+    pub(super) numbers: Vec<i64>,
 }
 
 impl ArrivedPart {
     /// Waits until `delivery` sends `receiver` the next part. A delivery that gives its rows up
     /// instead fails the test with the reason.
-    async fn next(
+    pub(super) async fn next(
         receiver: &mut LiveFormerOwner,
         delivery: &mut JoinHandle<RelayDispatchResult>,
     ) -> Self {
@@ -295,7 +303,7 @@ impl ArrivedPart {
     }
 
     /// The part `held` is.
-    async fn of(held: HeldBatch) -> Self {
+    pub(super) async fn of(held: HeldBatch) -> Self {
         // Another node's memory decodes the body, for the receiver's holds it meanwhile.
         let body = held.payload.batch_ipc.clone();
         let rows = RuntimeRecordBatch::decode_arrow_ipc(&Executor::default(), body)
@@ -308,7 +316,7 @@ impl ArrivedPart {
     }
 
     /// Takes the part in, as its receiver does once it has room for it, and tells `sender` so.
-    fn admit(&self, sender: &Runtime) {
+    pub(super) fn admit(&self, sender: &Runtime) {
         assert_eq!(
             self.held.admission.admit(),
             RelayAdmissionDecision::Admitted
@@ -323,7 +331,7 @@ impl ArrivedPart {
     }
 
     /// Tells `sender` that every row of the part succeeded.
-    fn acknowledge_all(&self, sender: &Runtime) {
+    pub(super) fn acknowledge_all(&self, sender: &Runtime) {
         self.acknowledge(sender, 0..self.numbers.len());
     }
 
@@ -339,7 +347,7 @@ impl ArrivedPart {
 }
 
 /// Asserts that `delivery` waits: it sends `receiver` nothing more, and it has not ended either.
-async fn assert_waits(
+pub(super) async fn assert_waits(
     receiver: &mut LiveFormerOwner,
     delivery: &mut JoinHandle<RelayDispatchResult>,
 ) {
@@ -358,7 +366,7 @@ async fn assert_nothing_arrives(receiver: &mut LiveFormerOwner) {
 }
 
 /// How `delivery` ended, once it has.
-async fn end_of(delivery: &mut JoinHandle<RelayDispatchResult>) -> RelayDispatchResult {
+pub(super) async fn end_of(delivery: &mut JoinHandle<RelayDispatchResult>) -> RelayDispatchResult {
     timeout(HANG_GUARD, delivery)
         .await
         .expect("a delivery with nothing to wait for ends")
@@ -377,7 +385,7 @@ async fn assert_holds_only_the_records_of(runtime: &Runtime, rows: &[AckSet]) {
 
 /// Asserts that `runtime` soon holds no relay memory, and never asked for more than its whole relay
 /// memory.
-async fn assert_relay_memory_is_back(runtime: &Runtime) {
+pub(super) async fn assert_relay_memory_is_back(runtime: &Runtime) {
     assert_relay_memory_comes_to(runtime, 0).await;
     assert_eq!(runtime.executor().memory(MemoryClass::Relay).refused, 0);
 }
@@ -402,7 +410,7 @@ async fn assert_relay_memory_comes_to(runtime: &Runtime, bytes: u64) {
 
 /// The boundary of relay `orders` on `runtime`, which owns it. Each of `relays`, a relay the other
 /// node consumes it as, is an attached consumer there.
-fn orders_consumed_by(runtime: &Runtime, relays: &[&str]) -> Arc<RelayBoundaryServices> {
+pub(super) fn orders_consumed_by(runtime: &Runtime, relays: &[&str]) -> Arc<RelayBoundaryServices> {
     let consumers = relays
         .iter()
         .map(|relay| RemoteRuntimeConsumer {
@@ -425,7 +433,7 @@ fn orders_consumed_by(runtime: &Runtime, relays: &[&str]) -> Arc<RelayBoundarySe
 
 /// Hands `batch` on to the consumers `services` has, as the relay's owner hands on its own copy of
 /// a batch, in a task of its own.
-fn spawn_hand_on(
+pub(super) fn spawn_hand_on(
     services: &Arc<RelayBoundaryServices>,
     batch: &RelayRecordBatch,
 ) -> JoinHandle<RelayDispatchResult> {
@@ -493,7 +501,7 @@ fn hold_hand_on(services: &RelayBoundaryServices) -> RelayDispatchGateLease {
 
 /// Asserts that `consumer`, on the relay's own node, gets the rows with the numbers `rest` whole,
 /// and answers for each.
-async fn assert_consumes_the_rest(consumer: &mut RelayRuntimeFanIn, rest: Range<usize>) {
+pub(super) async fn assert_consumes_the_rest(consumer: &mut RelayRuntimeFanIn, rest: Range<usize>) {
     let delivered = timeout(HANG_GUARD, consumer.recv())
         .await
         .expect("the rest goes on once the part before it is answered")
@@ -645,46 +653,45 @@ async fn a_consumer_gets_every_part_of_such_a_batch_before_the_batch_that_follow
     consumer.stop_with_nothing_more().await;
 }
 
-/// Two consumers on other nodes answer for the rows, so a part is as long as the node has room to
-/// follow to both, and the next one waits for the answers of both. What is left goes whole once the
-/// node has room to follow it to each of them alone, to one after the other.
+/// Two consumers on other nodes answer for the rows, so a part is half as long as for one of them,
+/// and the next one waits for the answers of both.
 #[nervix_primitives::test]
 async fn each_of_two_consumers_gets_every_part_and_the_next_one_waits_for_both() {
     let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
     let relays = ["orders", "orders_again"];
     let services = orders_consumed_by(&runtime, &relays);
-    let part = rows_always_followed(&runtime, relays.len());
-    let all = 4 * part;
-    let mut rows = NumberedRows::new(0..all);
+    let part = rows_in_a_part(&runtime, relays.len());
+    assert!(part <= rows_in_a_part(&runtime, 1) / 2);
+    let mut rows = NumberedRows::new(0..ROWS);
     let mut hand_on = spawn_hand_on(&services, &rows.batch);
 
-    let mut first_parts = Vec::new();
-    for relay in relays {
+    let mut handed_on = 0;
+    while handed_on < ROWS {
         nervix_primitives::task::consume_budget().await;
-        let arrived = ArrivedPart::next(&mut consumer, &mut hand_on).await;
-        assert_eq!(arrived.held.payload.relay.as_str(), relay);
-        assert_eq!(arrived.numbers, numbers(0..part));
-        arrived.admit(&runtime);
-        first_parts.push(arrived);
-    }
-    for arrived in first_parts {
-        nervix_primitives::task::consume_budget().await;
-        assert_waits(&mut consumer, &mut hand_on).await;
-        arrived.acknowledge_all(&runtime);
-    }
-    for relay in relays {
-        nervix_primitives::task::consume_budget().await;
-        let arrived = ArrivedPart::next(&mut consumer, &mut hand_on).await;
-        assert_eq!(arrived.held.payload.relay.as_str(), relay);
-        assert_eq!(arrived.numbers, numbers(part..all));
-        arrived.admit(&runtime);
-        arrived.acknowledge_all(&runtime);
+        let next = handed_on..ROWS.min(handed_on + part);
+        let mut arrived = Vec::new();
+        for relay in relays {
+            nervix_primitives::task::consume_budget().await;
+            let taken = ArrivedPart::next(&mut consumer, &mut hand_on).await;
+            assert_eq!(taken.held.payload.relay.as_str(), relay);
+            assert_eq!(taken.numbers, numbers(next.clone()));
+            taken.admit(&runtime);
+            arrived.push(taken);
+        }
+        for taken in arrived {
+            nervix_primitives::task::consume_budget().await;
+            if handed_on == 0 {
+                assert_waits(&mut consumer, &mut hand_on).await;
+            }
+            taken.acknowledge_all(&runtime);
+        }
+        handed_on = next.end;
     }
     end_of(&mut hand_on)
         .await
         .expect("both consumers admitted every row");
 
-    rows.assert_each_answered_once(0..all).await;
+    rows.assert_each_answered_once(0..ROWS).await;
     assert_relay_memory_is_back(&runtime).await;
     consumer.stop_with_nothing_more().await;
 }
@@ -694,7 +701,7 @@ async fn each_of_two_consumers_gets_every_part_and_the_next_one_waits_for_both()
 #[nervix_primitives::test]
 async fn a_delivery_that_fails_between_parts_gives_back_only_the_rows_after_them() {
     let (runtime, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
-    let part = rows_always_followed(&runtime, 1);
+    let part = rows_in_a_part(&runtime, 1);
     let mut rows = NumberedRows::new(0..ROWS);
     let mut forward = spawn_forward(&runtime, &services, rows.batch.clone());
 
@@ -721,7 +728,8 @@ async fn a_part_that_fails_keeps_no_later_row_from_its_consumer() {
     let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
     commit_body_bound(&runtime, &consumer, SHORT_BODY);
     let services = orders_consumed_by(&runtime, &["orders"]);
-    let [_, second, third] = parts_of_all_rows(&runtime);
+    let [_, second, ..] = parts_of_all_rows(&runtime);
+    let later = second.end..ROWS;
     let noted = second.start + 50;
     let long = i64::try_from(noted).expect("a fixture's rows fit i64");
     let mut rows = NumberedRows::with_a_long_note(0..ROWS, long);
@@ -747,11 +755,11 @@ async fn a_part_that_fails_keeps_no_later_row_from_its_consumer() {
     let refused = result.expect_err("one row is too long for the consumer's node");
     assert_eq!(carried(&refused.rows.batch), numbers(noted..second.end));
     let mut expected = numbers(0..noted);
-    expected.extend(numbers(third.clone()));
+    expected.extend(numbers(later.clone()));
     assert_eq!(taken, expected);
     rows.assert_each_refused(noted..second.end).await;
     rows.assert_each_answered_once(0..noted).await;
-    rows.assert_each_answered_once(third).await;
+    rows.assert_each_answered_once(later).await;
     assert_relay_memory_is_back(&runtime).await;
     consumer.stop_with_nothing_more().await;
 }
@@ -761,7 +769,7 @@ async fn a_part_that_fails_keeps_no_later_row_from_its_consumer() {
 #[nervix_primitives::test]
 async fn a_producer_that_ends_between_parts_fails_only_the_rows_it_has_not_sent() {
     let (runtime, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
-    let part = rows_always_followed(&runtime, 1);
+    let part = rows_in_a_part(&runtime, 1);
     let mut rows = NumberedRows::new(0..ROWS);
     let lifetime = CancellationToken::new();
     let mut producer = relay_producer(&runtime, &services, &lifetime);
@@ -795,7 +803,7 @@ async fn a_producer_that_ends_between_parts_fails_only_the_rows_it_has_not_sent(
 #[nervix_primitives::test]
 async fn a_batch_between_two_parts_holds_no_gate_and_follows_its_unit_to_the_new_owner() {
     let (runtime, services, mut former) = node_forwarding_to_a_live_owner(small_node()).await;
-    let part = rows_always_followed(&runtime, 1);
+    let part = rows_in_a_part(&runtime, 1);
     let mut rows = NumberedRows::new(0..ROWS);
     let mut forward = spawn_forward(&runtime, &services, rows.batch.clone());
     let first = ArrivedPart::next(&mut former, &mut forward).await;
@@ -833,7 +841,7 @@ async fn a_batch_between_two_parts_holds_no_gate_and_follows_its_unit_to_the_new
 async fn the_owner_lets_a_swap_pass_between_two_parts_and_hands_the_rest_on_where_it_says() {
     let (runtime, _, mut former) = node_forwarding_to_a_live_owner(small_node()).await;
     let services = orders_consumed_by(&runtime, &["orders"]);
-    let part = rows_always_followed(&runtime, 1);
+    let part = rows_in_a_part(&runtime, 1);
     let owner = start_owner(&runtime, &services);
     let mut rows = NumberedRows::new(0..ROWS);
     enqueue(&services, &rows.batch).await;
@@ -916,7 +924,7 @@ async fn an_owner_told_to_stop_between_two_parts_hands_the_rest_on_first() {
 async fn an_owner_a_swap_stops_between_two_parts_waits_for_no_record() {
     let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
     let services = orders_consumed_by(&runtime, &["orders"]);
-    let part = rows_always_followed(&runtime, 1);
+    let part = rows_in_a_part(&runtime, 1);
     let owner = start_owner(&runtime, &services);
     let mut rows = NumberedRows::new(0..ROWS);
     enqueue(&services, &rows.batch).await;
@@ -964,7 +972,7 @@ async fn a_drop_between_two_parts_leaves_the_rest_done() {
 #[nervix_primitives::test]
 async fn a_batch_between_two_parts_reports_only_the_rows_it_still_holds_alive() {
     let (runtime, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
-    let part = rows_always_followed(&runtime, 1);
+    let part = rows_in_a_part(&runtime, 1);
     commit_remote_ack_alive_interval(&runtime, Duration::from_millis(100));
     let mut rows = NumberedRows::new(0..ROWS);
     let mut forward = spawn_forward(&runtime, &services, rows.batch.clone());

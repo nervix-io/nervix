@@ -9,11 +9,12 @@ with more rows than either node describes at once. Only confirmed admission adva
 the remote ACK owner admits the same registration range. Refusal and cancellation never reassign an
 admitted prefix. The cursor is a synchronous decision over full-width row counts and sizes, and the
 Kani proofs `relay-part-fit`, `relay-part-cut`, `relay-part-admission` and `relay-part-bounds` prove
-it. `RecordSizes` in the same crate decides how many rows of a batch a node can follow in its relay
-memory at once, which the proof `relay-part-records` covers for every room and every size. The
-publication/cursor Shuttle check explores a lowering publication racing stale sizing and admission;
-it observes owner operations, not ArcSwap internals or networks. The real-transport tests and public
-native-client rolling scenarios cover the wire and row shares.
+it. The same cursor halves the rows a sending node has no room for at once. `RecordSizes` in that
+crate decides how many rows' records fit a room of a node's relay memory, which the proof
+`relay-part-records` covers for every room and every size. The publication/cursor Shuttle check
+explores a lowering publication racing stale sizing and admission; it observes owner operations, not
+ArcSwap internals or networks. The real-transport tests and public native-client rolling scenarios
+cover the wire and row shares.
 
 *Plexus, the Nervix graph definition language.*
 
@@ -286,8 +287,10 @@ A sender takes everything a delivery holds of its relay memory as one charge in 
 the delivery holds nothing of that class: the encoded body, the records of the rows'
 acknowledgements and the question the delivery asks its receiver. The charge waits in the budget's
 queue inside the delivery's channel slot, and ends with the channel, its producer or the delivery's
-admission bound. No step after it waits for the class: the records are stored in their part, the body
-is encoded within its part, and every ask sends the same question bytes. A body that outgrows its part
+admission bound. A delivery of several rows waits there for no more than the node takes to decode one
+batch: a larger charge is taken at once or not at all, and the rows then go in smaller deliveries.
+No step after the charge waits for the class: the records are stored in their part, the body is
+encoded within its part, and every ask sends the same question bytes. A body that outgrows its part
 gives the whole charge back before anything is stored, and a body kept from the batch's previous
 destination is kept only while the rest of the next charge finds room at once. A new question, or a
 part of a batch asked for in parts, is written into the room its predecessor held, which comes back to
@@ -307,11 +310,22 @@ map lookup. The process identity is checked before routing. Generation exhaustio
 position, and cancellation, timeout, terminal resolution and shutdown compete to take each row
 once. The ACK tree resolves after the routing guard is released.
 
+The class's queue serves in order, and its head takes every byte that returns. A charge may therefore
+wait there only for what returns without any work behind it. A branch that evaluates rows from
+another node is such work: it holds their watches, needs room of the same class to finish, and would
+wait behind the charge that waits for the watches. What the node takes to decode a batch does return
+without it, because each grant took that much beside the watches and gives it back once its batch is
+decoded. `RemoteDispatcher::deliver_batch` keeps every delivery within that rule. It halves the rows
+whose larger charge finds no room at once, until a charge finds room or is small enough to wait, and
+sends the rows in order along the channel slot it holds, each delivery with its own records and
+position. The rule adds no wait, no notification and no shared state: a charge that finds no room at
+once leaves the class as it was.
+
 The sender counts that charge before it asks for it. When the charge of a batch is larger than the
 whole class, the batch goes in parts, each with a charge of its own, and the next part waits until
-the records of the one before it returned. That wait is outside the class's queue, whose head takes
-every byte that returns: a part waiting there would keep back the grants behind it, and with them
-the answers its own earlier records wait for. The records of one delivery are one allocation, which
+the records of the one before it returned. That wait is outside the class's queue as well: a part
+waiting there would keep back the grants behind it, and with them the answers its own earlier
+records wait for. The records of one delivery are one allocation, which
 keeps a one-shot sender for the delivery that asked for their return. The allocation ends with the
 last record, and dropping the sender ends the wait, however that record ended: by its outcome, by
 the sweep that gives up the shares of an ended receiver run, or by the registry's shutdown. Asking

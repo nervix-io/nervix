@@ -6,8 +6,8 @@
 //! - **Owns.** Taking a batch's remote delivery channels in the order its owner buffer holds the
 //!   batches, the delivery that keeps the batch's hand-on permits and the owner's count of it until
 //!   the remote consumers admitted it, the parts a batch is handed on in, one after another, when
-//!   this node can never follow all of its rows at once, and what follows the batch's whole
-//!   fan-out.
+//!   this node can never hold all of its delivery to a remote consumer at once, and what follows
+//!   the batch's whole fan-out.
 //! - **Depends on.** The relay boundary's services, its remote consumer channels and the owner's
 //!   branch state.
 //! - **Must not know.** Plexus text, transactions, consensus operations, or connector internals.
@@ -28,12 +28,34 @@
 use super::*;
 use crate::runtime::{relay_batch::CutRelayBatch, remote_ack_owner::RecordsReturn};
 
+/// Rows of one batch whose turn it is to be handed on.
+pub(super) enum RowsToHandOn {
+    /// A whole batch, of which no audience has anything yet.
+    Batch(RelayRecordBatch),
+    /// The rows of a batch in parts that no part has taken yet.
+    Rest(RelayRecordBatch),
+}
+
+impl RowsToHandOn {
+    pub(super) fn batch(&self) -> &RelayRecordBatch {
+        match self {
+            Self::Batch(batch) | Self::Rest(batch) => batch,
+        }
+    }
+
+    fn into_batch(self) -> RelayRecordBatch {
+        match self {
+            Self::Batch(batch) | Self::Rest(batch) => batch,
+        }
+    }
+}
+
 /// What handing a batch on to this node's audiences left to do.
 pub(super) struct OwnerHandOn {
     /// What became of the rows that were handed on: the whole batch, or its first part.
     pub(super) part: PartHandOn,
-    /// The rows after that part, which no audience has yet, when this node can never follow all
-    /// rows of the batch to its remote consumers at once.
+    /// The rows after that part, which no audience has yet, when this node can never hold the
+    /// batch's delivery to each of its remote consumers.
     pub(super) rest: Option<RelayRecordBatch>,
 }
 
@@ -153,20 +175,20 @@ impl OwnerHandOn {
 }
 
 impl RelayBoundaryServices {
-    /// Hands `batch` on to this node's subscriptions and runtime consumers, and takes the delivery
-    /// channel of each remote consumer destination of its unit, in the order the destinations are
-    /// listed. A later batch of the same branch therefore reaches each destination after this one,
-    /// whenever the delivery to the remote consumers runs.
+    /// Hands the rows of `next` on to this node's subscriptions and runtime consumers, and takes the
+    /// delivery channel of each remote consumer destination of their unit, in the order the
+    /// destinations are listed. A later batch of the same branch therefore reaches each destination
+    /// after this one, whenever the delivery to the remote consumers runs.
     ///
-    /// When this node can never follow all of the batch's rows to its remote consumers at once, only
-    /// its first rows are handed on, to every audience alike, and the rows after them come back:
+    /// When this node can never hold the batch's delivery to one of its remote consumers, only its
+    /// first rows are handed on, to every audience alike, and the rows after them come back:
     /// [`Self::finish_owner_hand_on`] hands them on.
     pub(super) async fn hand_owner_batch_on(
         &self,
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
-        batch: RelayRecordBatch,
+        next: RowsToHandOn,
         fault_injection: &ConfiguredFaultInjection,
         owner_stop: &watch::Receiver<bool>,
     ) -> OwnerHandOn {
@@ -179,6 +201,7 @@ impl RelayBoundaryServices {
         let permits = match self.acquire_owner_hand_on(unit, Some(owner_stop)).await {
             Ok(permits) => permits,
             Err(refusal) => {
+                let batch = next.into_batch();
                 let refused = RelayRejection::refuse(&batch, refusal.refusal());
                 batch.ack_success();
                 return OwnerHandOn::done(refused);
@@ -186,7 +209,8 @@ impl RelayBoundaryServices {
         };
         // The permits keep the routes to the remote consumers, so what is decided for them here
         // holds for the whole hand-on, and every audience gets the same rows from it.
-        let at_once = self.rows_handed_on_at_once(domain, unit, &batch).await;
+        let at_once = self.rows_handed_on_at_once(domain, unit, &next).await;
+        let batch = next.into_batch();
         let (rows, rest) = if at_once < batch.acks.len() {
             let CutRelayBatch { first, rest } = batch.cut_after(at_once);
             debug!(
@@ -195,8 +219,8 @@ impl RelayBoundaryServices {
                 scope = %BranchScope::from(&first.key),
                 rows = at_once,
                 rows_after = rest.acks.len(),
-                "relay batch goes to its consumers in parts, as this node cannot follow all its \
-                 rows at once"
+                "relay batch goes to its consumers in parts, as this node can never hold all of it \
+                 at once"
             );
             (first, Some(rest))
         } else {
@@ -239,11 +263,12 @@ impl RelayBoundaryServices {
     /// the first part that failed.
     ///
     /// Each part is a hand-on of its own, with the routes of its moment. A part that failed refuses
-    /// its own rows only, and the rows after it go on as the owner's next batch would. No next part
-    /// finds room beside the records of the one before it, so it is handed on once those returned.
-    /// Until then the rows after it hold no gate, no channel and no relay memory, so a swap passes
-    /// between two parts, and they have no place in the queue for that memory, whose head keeps
-    /// back everything behind it, the answers the records wait for included.
+    /// its own rows only, and the rows after it go on as the owner's next batch would. The next
+    /// part is handed on once the records of the one before it returned, so a batch in parts never
+    /// keeps more of this node's relay memory than one part takes. Until then the rows after it
+    /// hold no gate, no channel and no relay memory, so a swap passes between two parts, and they
+    /// have no place in the queue for that memory, whose head keeps back everything behind it, the
+    /// answers the records wait for included.
     pub(super) async fn finish_owner_hand_on(
         &self,
         domain: &DomainName,
@@ -281,11 +306,12 @@ impl RelayBoundaryServices {
                 after.ack_success();
                 return handed_on;
             }
-            let next = self
-                .hand_owner_batch_on(domain, relay, unit, after, fault_injection, owner_stop)
+            let next = RowsToHandOn::Rest(after);
+            let hand_on = self
+                .hand_owner_batch_on(domain, relay, unit, next, fault_injection, owner_stop)
                 .await;
-            part = next.part;
-            rest = next.rest;
+            part = hand_on.part;
+            rest = hand_on.rest;
         }
     }
 
@@ -378,7 +404,7 @@ impl Runtime {
                 domain,
                 relay,
                 unit,
-                batch,
+                RowsToHandOn::Batch(batch),
                 &self.inner.fault_injection,
                 &branches.owner_stop,
             )

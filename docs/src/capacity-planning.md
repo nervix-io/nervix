@@ -409,10 +409,15 @@ The claim does not itself resize executor pools or memory budgets.
   reported the row's outcome. The rows of an ingestor in `MODE NO ACK` need a record too; rows
   handed to a `DETACHED` consumer, and those it passes on, need none. A batch whose records do not
   fit the node's relay memory, one sixteenth of the node's memory by default, also goes in parts.
-  With 1 GiB a node follows about 460,000 rows at once, and with 3 GiB about 1.4 million. It sends
-  the next part once the receiver has reported every row of the one before, so such a batch takes as
-  long as its parts take one after another. More relay memory, `--execution-relay-memory-bytes`,
-  lets a node follow more rows at once.
+  With 1 GiB of memory a part has about 175,000 rows, and with 3 GiB or more about 520,000. The node
+  sends the next part once the receiver has reported every row of the one before, so such a batch
+  takes as long as its parts take one after another. More relay memory,
+  `--execution-relay-memory-bytes`, lets a node send larger batches whole.
+- A batch that fits the relay memory can still find it full of other work, such as rows from other
+  nodes that wait to be written out. A batch that takes much of that memory then goes in smaller
+  deliveries, one right after another, and never holds up the work that has to finish before the
+  memory returns. This needs no setting. The deliveries share the batch's one
+  `REMOTE_RELAY_TOTAL_TIMEOUT`, and an idle node sends the batch whole.
 - Stateful `MAX TIME`, `WIDTH`, and `STEP` trade history and aggregation coverage against retained
   entries, open windows, and buffered rows.
 - Ingestor `INSTANCES` trades ingestor parallelism against concurrent admission pressure. It does not

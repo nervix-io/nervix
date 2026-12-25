@@ -4,10 +4,11 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** The parts of a delivery's charge (its encoded body, the records of its rows and its
-//!   question to the receiver), how many rows one delivery carries so that the relay class can hold
-//!   its whole charge, taking the parts as one charge while the delivery holds nothing of the
-//!   class, giving all of it back to take a larger one when the body outgrows its share, and the
-//!   question every attempt asks in the room the charge kept for it.
+//!   question to the receiver), whether the relay class can ever hold them and how many rows go at
+//!   a time when it cannot, the largest charge a delivery waits for behind other work, taking the
+//!   parts as one charge while the delivery holds nothing of the class, giving all of it back to
+//!   take a larger one when the body outgrows its share, and the question every attempt asks in the
+//!   room the charge kept for it.
 //! - **Depends on.** The execution budgets, the dispatcher's record storage, the batch's Arrow body
 //!   and the interconnect's relay question.
 //! - **Must not know.** Branches, routes, relay units, or what a row carries.
@@ -24,6 +25,8 @@
     )
 )]
 
+use std::ops::Range;
+
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{AdmissionError, ChargedBytes, MemoryClass, Reservation};
@@ -35,6 +38,7 @@ use nervix_primitives::time::{Instant, timeout_at};
 
 use super::{
     relay_boundary::RelayDeliveryChannel,
+    relay_refusal::RelayRefusal,
     relay_slicing::{EncodedRelayBody, OutboundRelayBody},
     remote_ack_owner::RemoteDispatchRegistry,
     remote_dispatch::{PendingRemoteAckDelivery, RemoteDispatchError, RemoteDispatcher},
@@ -182,8 +186,14 @@ impl DeliveryCourse<'_> {
 }
 
 /// What a delivery's payload is, once its body is encoded and its records are stored: the payload
-/// at the channel position `delivery` carrying `body`, whose rows carry `registrations`.
-pub(super) type PayloadOf<'a> = dyn Fn(EncodedRelayBody, Vec<Option<RemoteAckRegistration>>, RelayDelivery) -> RelayPayload
+/// at a channel position carrying the given rows of the sender's batch, the body they encode into
+/// and the registrations they carry.
+pub(super) type PayloadOf<'a> = dyn Fn(
+        Range<usize>,
+        EncodedRelayBody,
+        Vec<Option<RemoteAckRegistration>>,
+        RelayDelivery,
+    ) -> RelayPayload
     + Send
     + Sync
     + 'a;
@@ -214,6 +224,12 @@ pub(super) enum DeliveryPreparation {
     Cancelled {
         unstored: Vec<AckSet>,
     },
+    /// The delivery's charge is larger than a delivery of several rows waits for, and the relay
+    /// class had no room for it at once. Nothing was stored, and the shares the delivery was handed
+    /// come back unresolved, for smaller deliveries of the same rows.
+    NoRoomAtOnce {
+        unstored: Vec<AckSet>,
+    },
     /// The delivery's charge could not be taken or its records not be stored, or its body or its
     /// question could not be encoded, as `step` says. Nothing was stored, and the shares it was
     /// handed come back unresolved beside the failure.
@@ -231,6 +247,16 @@ pub(super) enum PreparationStep {
     Charge,
     /// Encoding the delivery's body, or measuring its question.
     Encoding,
+}
+
+impl PreparationStep {
+    /// Why rows are refused whose delivery failed at this step.
+    pub(super) fn refusal(self) -> RelayRefusal {
+        match self {
+            Self::Charge => RelayRefusal::RemoteAcknowledgements,
+            Self::Encoding => RelayRefusal::RemoteEncoding,
+        }
+    }
 }
 
 /// Why a delivery's charge could not be sized.
@@ -274,6 +300,16 @@ impl ChargeParts {
     fn total(self) -> Option<u64> {
         self.body.checked_add(self.rest()?)
     }
+}
+
+/// How taking a delivery's charge ended.
+enum ChargeTaking {
+    Taken(TakenCharge),
+    /// The delivery's channel or producer ended first.
+    Cancelled,
+    /// The charge is larger than a delivery of several rows waits for, and the class had no room
+    /// for it at once.
+    NoRoomAtOnce,
 }
 
 /// A delivery's charge, divided between its parts.
@@ -327,9 +363,13 @@ impl RemoteDispatcher {
     /// before the delivery waits, and the delivery encodes it again in its own charge. A body that
     /// outgrows its share gives everything back as well, before anything is stored, and the
     /// delivery waits for a charge with room for all of it. The wait for the charge ends with the
-    /// delivery's channel or producer and fails once the delivery's bound passes. A charge larger
-    /// than the whole class fails before the class is asked for any of it, which a delivery of no
-    /// more rows than [`Self::rows_delivered_at_once`] says never meets.
+    /// delivery's channel or producer and fails once the delivery's bound passes.
+    ///
+    /// A delivery of several rows waits for no more than [`Self::longest_charge_waited_for`]: it
+    /// takes a larger charge only when the class has room for it at once, and otherwise its rows
+    /// come back for smaller deliveries. A charge larger than the whole class fails before the
+    /// class is asked for any of it, which rows never meet that go whole only when
+    /// [`Self::delivers_whole`] says so.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -369,8 +409,13 @@ impl RemoteDispatcher {
         loop {
             nervix_primitives::task::consume_budget().await;
             let charge = match self.take_charge(course, outbound, parts, &shares).await {
-                Ok(Some(charge)) => charge,
-                Ok(None) => return DeliveryPreparation::Cancelled { unstored: shares },
+                Ok(ChargeTaking::Taken(charge)) => charge,
+                Ok(ChargeTaking::Cancelled) => {
+                    return DeliveryPreparation::Cancelled { unstored: shares };
+                }
+                Ok(ChargeTaking::NoRoomAtOnce) => {
+                    return DeliveryPreparation::NoRoomAtOnce { unstored: shares };
+                }
                 Err(failure) => {
                     return DeliveryPreparation::Failed {
                         unstored: shares,
@@ -439,57 +484,79 @@ impl RemoteDispatcher {
             });
             let delivery = course.channel.slot.next_delivery_with_policy(course.timing);
             return DeliveryPreparation::Prepared(Box::new(PreparedDelivery {
-                payload: payload_of(body, registrations, delivery),
+                payload: payload_of(outbound.range(), body, registrations, delivery),
                 records,
                 question: OutboundQuestion::new(question),
             }));
         }
     }
 
-    /// How many of `outbound`'s rows one delivery to `node` carries, whose sources wait for the
-    /// acknowledgement shares `shares`: all of them as long as the relay class can hold their whole
-    /// charge, and otherwise as many as this node can always follow at once. The rows after them
-    /// are for a delivery of their own, which takes its charge once the records of this one
-    /// returned.
+    /// Whether the relay class can hold everything `outbound`'s rows take on their way to `node`,
+    /// whose sources wait for the acknowledgement shares `shares`. Rows it can never hold go to
+    /// `node` in parts of [`Self::rows_in_a_part`] rows, each once the records of the part before
+    /// it returned.
     ///
     /// Rows that could not be measured are not divided: their delivery meets the reason and answers
     /// for it.
-    pub(super) async fn rows_delivered_at_once(
+    pub(super) async fn delivers_whole(
         &self,
         node: &ClusterNodeName,
         outbound: &OutboundRelayBody<'_>,
         shares: &[AckSet],
         payload_of: &PayloadOf<'_>,
-    ) -> usize {
-        let rows = outbound.rows().batch().num_rows();
-        let followed = self.rows_followed_at_once([node]);
-        if rows <= followed {
-            return rows;
+    ) -> bool {
+        if outbound.rows().batch().num_rows() <= self.rows_always_held(node) {
+            return true;
         }
         match self.size_charge(node, outbound, shares, payload_of).await {
-            Ok(_) | Err(UnsizedCharge::Unmeasured(_)) => rows,
-            Err(UnsizedCharge::AboveClass(_)) => followed,
+            Ok(_) | Err(UnsizedCharge::Unmeasured(_)) => true,
+            Err(UnsizedCharge::AboveClass(_)) => false,
         }
     }
 
-    /// How many rows this node can always follow to every one of `receivers` at once: the relay
-    /// class holds the records of so many rows for all of them, beside the longest question and
-    /// the longest body this node writes, whatever the rows carry. At least one, since a delivery
-    /// carries no fewer.
-    pub(super) fn rows_followed_at_once<'n>(
-        &self,
-        receivers: impl IntoIterator<Item = &'n ClusterNodeName>,
-    ) -> usize {
+    /// How many rows on their way to `node` the relay class can hold whatever they carry: it holds
+    /// the records of so many beside the longest question and the longest body this node writes.
+    fn rows_always_held(&self, node: &ClusterNodeName) -> usize {
         let executor = self.executor();
         let longest = executor.limits().relay_encoded_bytes.as_u64();
         let capacity = executor.memory(MemoryClass::Relay).capacity_bytes;
         let Some(beside_the_question) = capacity.checked_sub(longest) else {
-            return 1;
+            return 0;
         };
         let Some(beside_the_body) = beside_the_question.checked_sub(longest) else {
-            return 1;
+            return 0;
         };
-        RemoteDispatchRegistry::rows_recorded_within(receivers, beside_the_body).max(1)
+        RemoteDispatchRegistry::rows_recorded_within([node], beside_the_body)
+    }
+
+    /// How many rows of a batch this node can never hold whole go to `receivers` at a time: as many
+    /// as have their records for all of the receivers in the memory one delivery may wait for, and
+    /// at least one, since a delivery carries no fewer.
+    ///
+    /// The records of a part are out until its receivers answered for every row. As small as this,
+    /// they leave the rest of the class to the deliveries other nodes send this one meanwhile, the
+    /// part's own rows included when their way leads back here.
+    pub(super) fn rows_in_a_part<'n>(
+        &self,
+        receivers: impl IntoIterator<Item = &'n ClusterNodeName>,
+    ) -> usize {
+        let room = self.longest_charge_waited_for();
+        RemoteDispatchRegistry::rows_recorded_within(receivers, room).max(1)
+    }
+
+    /// The largest charge a delivery of several rows waits for behind other work: what this node
+    /// takes to decode one batch another node sends it, beside the batch's body.
+    ///
+    /// The charge at the head of the class's queue takes every byte that comes free and keeps back
+    /// all that is behind it, work included that has to finish before it gives back what it holds.
+    /// So a delivery waits there for no more than comes free without any such work. The node was
+    /// charged this much, beside what it keeps of the rows, for every batch it took in, and has it
+    /// back once the batch is decoded, however many of the rows it has yet to work through.
+    fn longest_charge_waited_for(&self) -> u64 {
+        self.executor()
+            .limits()
+            .relay_decoding_bytes()
+            .assured("a node starts only with relay limits whose sum fits in u64")
     }
 
     /// The sizes of the one charge the delivery of `outbound`'s rows to `node` takes, whose
@@ -500,6 +567,11 @@ impl RemoteDispatcher {
     /// encoding starts from: a body that needs more is encoded again, and its charge still fits.
     /// Otherwise the body's share is its bound, counted from its rows, so a charge the class can
     /// hold is told from one it never can before the delivery waits for either.
+    ///
+    /// The estimate counts the buffers behind the rows, all of them even when the rows are a part
+    /// of the batch the buffers were made for. So a charge above
+    /// [`Self::longest_charge_waited_for`] takes no more for its body than the bound, and rows go
+    /// in smaller deliveries only for room they need themselves.
     async fn size_charge(
         &self,
         node: &ClusterNodeName,
@@ -530,19 +602,30 @@ impl RemoteDispatcher {
         let Some(left) = capacity.checked_sub(rest) else {
             return Err(UnsizedCharge::above_class(rest, capacity));
         };
-        let longest = executor.limits().relay_encoded_bytes.as_u64();
-        let body = if longest <= left {
-            outbound.estimate(executor)
+        let holds_any_body = executor.limits().relay_encoded_bytes.as_u64() <= left;
+        let estimate = outbound.estimate(executor);
+        let estimated = rest
+            .checked_add(estimate)
+            .assured("records within the class and two messages fit in u64");
+        if holds_any_body && estimated <= self.longest_charge_waited_for() {
+            return Ok(ChargeParts {
+                body: estimate,
+                records,
+                question,
+            });
+        }
+        let bound = outbound
+            .bound(executor)
+            .map_err(|failure| UnsizedCharge::Unmeasured(failure.change_context(send_failed())))?;
+        if bound > left {
+            let requested = rest
+                .checked_add(bound)
+                .assured("records within the class and two messages fit in u64");
+            return Err(UnsizedCharge::above_class(requested, capacity));
+        }
+        let body = if holds_any_body {
+            estimate.min(bound)
         } else {
-            let bound = outbound.bound(executor).map_err(|failure| {
-                UnsizedCharge::Unmeasured(failure.change_context(send_failed()))
-            })?;
-            if bound > left {
-                let requested = rest
-                    .checked_add(bound)
-                    .assured("records within the class and two messages fit in u64");
-                return Err(UnsizedCharge::above_class(requested, capacity));
-            }
             bound
         };
         Ok(ChargeParts {
@@ -583,7 +666,7 @@ impl RemoteDispatcher {
             batch_ipc: ChargedBytes::from_owned(Vec::new(), nothing),
             decoded_bytes: batch_payload_bytes(outbound.rows().batch()),
         };
-        let mut payload = payload_of(body, registrations, COUNTED_POSITION);
+        let mut payload = payload_of(outbound.range(), body, registrations, COUNTED_POSITION);
         payload.admission = Some(counted);
         let len = self.interconnect.relay_question_len(&payload).await?;
         // A question longer than this node writes in one message is never written whole: its batch
@@ -596,14 +679,18 @@ impl RemoteDispatcher {
     /// Takes the charge `parts` make up, while the delivery holds none of the relay class, and
     /// divides it. A body `outbound` holds already needs no share as long as the rest finds room at
     /// once beside it; otherwise `outbound` gives it back and the charge takes room for it too.
-    /// `None` when the delivery's channel or producer ended first.
+    ///
+    /// The delivery waits for its charge behind the work that asked before it, unless the charge is
+    /// larger than [`Self::longest_charge_waited_for`] and the rows can go in smaller deliveries.
+    /// The rows a smaller one has no place for are an extra: they go along only while that takes no
+    /// turn from work that waits.
     async fn take_charge(
         &self,
         course: DeliveryCourse<'_>,
         outbound: &mut OutboundRelayBody<'_>,
         parts: ChargeParts,
         shares: &[AckSet],
-    ) -> Result<Option<TakenCharge>, Report<RemoteDispatchError>> {
+    ) -> Result<ChargeTaking, Report<RemoteDispatchError>> {
         let executor = self.executor();
         let rest = parts
             .rest()
@@ -612,7 +699,9 @@ impl RemoteDispatcher {
             // The body the rows' last destination encoded is an extra this destination keeps only
             // while the rest of its charge finds room at once, so a delivery never waits holding it.
             match executor.try_reserve(MemoryClass::Relay, rest) {
-                Ok(charge) => return TakenCharge::divide(charge, parts, false).map(Some),
+                Ok(charge) => {
+                    return TakenCharge::divide(charge, parts, false).map(ChargeTaking::Taken);
+                }
                 Err(_) => outbound.give_back(),
             }
         }
@@ -623,10 +712,18 @@ impl RemoteDispatcher {
         let total = parts
             .total()
             .ok_or_else(|| Report::new(RemoteDispatchError::CorrelationMemory))?;
-        let reserve = executor.reserve(MemoryClass::Relay, total);
+        let divisible = outbound.rows().batch().num_rows() > 1;
+        let only_at_once = divisible && total > self.longest_charge_waited_for();
+        let reserve = async {
+            if only_at_once {
+                executor.try_reserve(MemoryClass::Relay, total)
+            } else {
+                executor.reserve(MemoryClass::Relay, total).await
+            }
+        };
         let reserved = nervix_primitives::select! {
             biased;
-            () = course.channel.cancelled() => return Ok(None),
+            () = course.channel.cancelled() => return Ok(ChargeTaking::Cancelled),
             reserved = nervix_primitives::declare_timer!(
                 deadline,
                 "Bounds a delivery's wait for its charge by the delivery's operation ceiling",
@@ -634,6 +731,9 @@ impl RemoteDispatcher {
             ) => reserved,
         };
         let charge = match reserved {
+            // The smaller deliveries of these rows wait for their charges, so they also meet a
+            // class that closed.
+            Ok(Err(_)) if only_at_once => return Ok(ChargeTaking::NoRoomAtOnce),
             Ok(charge) => charge.change_context(RemoteDispatchError::CorrelationMemory)?,
             Err(_) => {
                 // The class had no room for the charge within the delivery's bound.
@@ -649,7 +749,7 @@ impl RemoteDispatcher {
                 ));
             }
         };
-        TakenCharge::divide(charge, parts, true).map(Some)
+        TakenCharge::divide(charge, parts, true).map(ChargeTaking::Taken)
     }
 }
 

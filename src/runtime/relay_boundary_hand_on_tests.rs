@@ -19,7 +19,10 @@ use std::time::Duration;
 use nervix_models::{AckMode, ClusterNodeName, ParseAsType, RelayName};
 use nervix_primitives::time::timeout;
 
-use super::{hand_on::PartHandOn, *};
+use super::{
+    hand_on::{PartHandOn, RowsToHandOn},
+    *,
+};
 use crate::{
     runtime::test_fixtures::string_branch_key,
     runtime_ack::AckSet,
@@ -74,7 +77,7 @@ async fn a_hand_on_leaves_its_delivery_to_the_caller_and_keeps_each_branch_in_or
     let faults = ConfiguredFaultInjection::default();
     let (_owner_runs, owner_stop) = watch::channel(false);
 
-    let first_of_a = branch_batch("a");
+    let first_of_a = RowsToHandOn::Batch(branch_batch("a"));
     let PartHandOn::Remote(first) = services
         .hand_owner_batch_on(
             &domain,
@@ -90,7 +93,7 @@ async fn a_hand_on_leaves_its_delivery_to_the_caller_and_keeps_each_branch_in_or
         panic!("a batch with a consumer on another node leaves its delivery to the caller");
     };
 
-    let first_of_b = branch_batch("b");
+    let first_of_b = RowsToHandOn::Batch(branch_batch("b"));
     let other_branch = timeout(
         Duration::from_secs(1),
         services.hand_owner_batch_on(
@@ -106,7 +109,7 @@ async fn a_hand_on_leaves_its_delivery_to_the_caller_and_keeps_each_branch_in_or
     .expect("a batch of another branch is handed on while the first waits for its consumer");
     assert!(matches!(other_branch.part, PartHandOn::Remote(_)));
 
-    let second_of_a = branch_batch("a");
+    let second_of_a = RowsToHandOn::Batch(branch_batch("a"));
     let same_branch = services.hand_owner_batch_on(
         &domain,
         &relay,

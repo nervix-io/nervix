@@ -12,7 +12,7 @@
 //! test needs before it can exercise anything. A fixture used by one module belongs in
 //! that module's own test module instead.
 
-use std::{collections::BTreeMap, num::NonZeroUsize};
+use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroUsize};
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
 
@@ -515,10 +515,23 @@ pub(super) async fn attach_loopback_cluster_over(
     node_id: &ClusterNodeName,
     interconnect: Transport,
 ) -> ClusterNodeIncarnation {
+    let cluster = start_loopback_member(node_id, &interconnect, None).await;
+    let incarnation = cluster.local_incarnation();
+    runtime.attach_remote_dispatcher(Arc::new(cluster), interconnect);
+    incarnation
+}
+
+/// Starts `node_id` as a member of the loopback cluster that the member listening at `seed` belongs
+/// to, or of one of its own without a seed. It gossips over `interconnect`, its transport.
+pub(super) async fn start_loopback_member(
+    node_id: &ClusterNodeName,
+    interconnect: &Transport,
+    seed: Option<SocketAddr>,
+) -> crate::cluster::ClusterHandle {
     // Nothing serves gRPC or the web console in a runtime test. Gossip only announces these
     // addresses, so they name the interconnect listener.
     let interconnect_addr = interconnect.local_addr();
-    let cluster = crate::cluster::start_cluster(crate::cluster::ClusterSettings {
+    crate::cluster::start_cluster(crate::cluster::ClusterSettings {
         cluster_id: "test".to_string(),
         node_id: node_id.clone(),
         grpc_listen_addr: interconnect_addr,
@@ -529,7 +542,7 @@ pub(super) async fn attach_loopback_cluster_over(
             interconnect_addr,
         ),
         interconnect_advertise_addr: interconnect_addr.into(),
-        bootstrap_host: None,
+        bootstrap_host: seed.map(|seed| seed.to_string()),
         recovered_members: Default::default(),
         interconnect: interconnect.clone(),
         membership: crate::cluster::MembershipSettings::default(),
@@ -538,10 +551,7 @@ pub(super) async fn attach_loopback_cluster_over(
         fault_injection: Default::default(),
     })
     .await
-    .expect("a loopback cluster of one node should start");
-    let incarnation = cluster.local_incarnation();
-    runtime.attach_remote_dispatcher(Arc::new(cluster), interconnect);
-    incarnation
+    .expect("a member of a loopback cluster should start")
 }
 
 /// Tells the node of `sender` that the committed record of `receiver`'s node takes no relay batch
