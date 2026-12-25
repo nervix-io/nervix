@@ -511,6 +511,11 @@ impl Runtime {
         })
     }
 
+    /// This node's settings of the expression engine, which every program it runs is compiled under.
+    pub(crate) fn vm_settings(&self) -> nervix_vm::VmSettings {
+        self.inner.vm_settings
+    }
+
     pub(crate) fn udf_executor(&self, domain: &DomainName) -> Option<UdfExecutor> {
         self.inner
             .executions

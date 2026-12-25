@@ -34,14 +34,15 @@ use nervix_primitives::sync::{Arc, CancellationToken};
 use tracing::warn;
 
 use super::{
-    condition::TableColumns,
+    columns::TableColumns,
     target::{StateChangeTarget, TargetUnit},
 };
 use crate::{
     application::session_service::SessionServiceImpl,
     metrics::{ChangedRows, ChangedRowsOutcome},
     runtime::state_change::{
-        ChangedTable, KeyRange, NextPage, NextVisit, RangeVisits, StateChangeUnit, UnitStateChange,
+        ChangedTable, KeyRange, NextPage, NextVisit, RangeVisits, SelectedRows, StateChangeUnit,
+        UnitStateChange,
     },
 };
 
@@ -148,11 +149,10 @@ impl RunBranches {
 /// ends the run.
 struct ResolvedRun {
     target: StateChangeTarget,
-    table: ChangedTable,
     /// The takeover of the unit that the schedule had recorded last.
     takeover: Option<OwnershipTransition>,
-    /// The change compiled for the unit, once the unit's first task was found: the domain's
-    /// functions and clock are there from then on.
+    /// The change compiled for the unit, once the unit's first task was found. Every task of the
+    /// unit carries out the same one, at the domain's time of that moment.
     compiled: Option<UnitStateChange>,
 }
 
@@ -196,24 +196,17 @@ impl UnitRun<'_> {
             if let Err(ending) = self.unless_ended(applied).await {
                 return ending;
             }
-            let Some(task) = self.running_task(resolved) else {
+            let task = match self.running_task(resolved) {
+                Ok(task) => task,
+                Err(ending) => return ending,
+            };
+            let (Some(task), Some(compiled)) = (task, &resolved.compiled) else {
                 // The node applied the revision and runs no task of the unit, so only a later
                 // revision brings one.
                 revision = revision_after(revision);
                 continue;
             };
-            let compiled = match &mut resolved.compiled {
-                Some(compiled) => compiled,
-                empty => match self.compile(&resolved.target) {
-                    Ok(Some(compiled)) => empty.insert(compiled),
-                    Ok(None) => {
-                        revision = revision_after(revision);
-                        continue;
-                    }
-                    Err(ending) => return ending,
-                },
-            };
-            if let Some(ending) = self.change_under(&task, compiled, revision).await {
+            if let Some(ending) = self.change_under(&task, &compiled.rows, revision).await {
                 return ending;
             }
         }
@@ -244,7 +237,6 @@ impl UnitRun<'_> {
         };
         match StateChangeTarget::of_change(domain, self.change) {
             Ok(target) => Ok(ResolvedRun {
-                table: ChangedTable::from(&target.rows),
                 target,
                 takeover: self.recorded_takeover(state).cloned(),
                 compiled: None,
@@ -263,12 +255,35 @@ impl UnitRun<'_> {
         placement.unit(self.unit)?.ownership_transition.as_ref()
     }
 
-    fn running_task(&self, resolved: &ResolvedRun) -> Option<StateChangeUnit> {
+    /// The task that runs the unit on this node, or nothing while there is none. The change is
+    /// compiled for the unit once its first task is found.
+    fn running_task(
+        &self,
+        resolved: &mut ResolvedRun,
+    ) -> Result<Option<StateChangeUnit>, StateChangeRunEnding> {
+        if let Some(compiled) = &resolved.compiled {
+            return Ok(self.task_that_runs(&compiled.table, &resolved.target));
+        }
+        let Some(compiled) = self.compile(&resolved.target)? else {
+            return Ok(None);
+        };
+        let task = self.task_that_runs(&compiled.table, &resolved.target);
+        if task.is_some() {
+            resolved.compiled = Some(compiled);
+        }
+        Ok(task)
+    }
+
+    fn task_that_runs(
+        &self,
+        table: &ChangedTable,
+        target: &StateChangeTarget,
+    ) -> Option<StateChangeUnit> {
         self.service.inner.runtime.state_change_unit(
             &self.change.domain,
-            &resolved.table,
+            table,
             self.unit,
-            resolved.target.parametrizer.as_ref(),
+            target.parametrizer.as_ref(),
         )
     }
 
@@ -292,19 +307,28 @@ impl UnitRun<'_> {
                 return Err(self.refused(&error, "the domain's time cannot be read"));
             }
         };
-        let compiled = TableColumns::of(target).compile(self.change, self.unit, &functions, now);
+        let compiled = TableColumns::of(target).compile(
+            self.change,
+            self.unit,
+            &functions,
+            runtime.vm_settings(),
+            now,
+        );
         match compiled {
             Ok(change) => Ok(Some(change)),
-            Err(error) => Err(self.refused(&error, "the condition cannot be evaluated here")),
+            Err(error) => {
+                let reason = error.current_context().to_string();
+                Err(self.refused(&error, &reason))
+            }
         }
     }
 
-    /// Carries the change out under one task of the unit, page by page. Returns how the run ended,
-    /// or nothing when the schedule has to be read again: it was committed anew, or the task ended.
+    /// Changes `rows` under one task of the unit, page by page. Returns how the run ended, or
+    /// nothing when the schedule has to be read again: it was committed anew, or the task ended.
     async fn change_under(
         &mut self,
         task: &StateChangeUnit,
-        compiled: &UnitStateChange,
+        rows: &SelectedRows,
         revision: u64,
     ) -> Option<StateChangeRunEnding> {
         loop {
@@ -323,7 +347,7 @@ impl UnitRun<'_> {
             match &mut self.branches {
                 RunBranches::Placed { range, visits } => {
                     let page = task
-                        .change_placed_page(compiled, *range, visits, self.stop)
+                        .change_placed_page(rows, *range, visits, self.stop)
                         .await;
                     self.counts.add(page.counts);
                     self.failed.merge(&page.failed);
@@ -338,9 +362,7 @@ impl UnitRun<'_> {
                     }
                 }
                 RunBranches::Misplaced { after } => {
-                    let page = task
-                        .change_misplaced_page(compiled, *after, self.stop)
-                        .await;
+                    let page = task.change_misplaced_page(rows, *after, self.stop).await;
                     self.counts.add(page.counts);
                     self.failed.merge(&page.failed);
                     return match page.next {
@@ -380,7 +402,7 @@ impl UnitRun<'_> {
             &self.change.target.node_ref(),
             ChangedRows {
                 table: self.change.table,
-                operation: self.change.operation,
+                operation: self.change.row_change.operation(),
                 outcome,
                 rows: self.counts.rows_changed,
             },
