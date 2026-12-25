@@ -471,11 +471,21 @@ async fn a_part_of_a_branch_that_an_outdated_table_has_passed_goes_on_by_the_pre
         "a session waits for no branch that is over, though the view still counts for its part"
     );
 
-    let present = OwnersTable {
-        owner: node("node-2"),
-        table: test_fixtures::test_table(6, [(tenant("acme"), 1), (tenant("gamma"), 4)]),
+    let present = || async {
+        Ok(OwnersTable {
+            owner: node("node-2"),
+            table: test_fixtures::test_table(6, [(tenant("acme"), 1), (tenant("gamma"), 4)]),
+        })
     };
-    service.replace_view(present, &runtime.former_views(service));
+    let told = service
+        .install_table(|| runtime.former_views(service), present)
+        .await
+        .expect("the owner's table is at hand");
+    assert_eq!(
+        told.version,
+        Some(6),
+        "the owner's word replaces a later table"
+    );
     assert_counts_in(service, &tenant("gamma"), 4, &gamma);
     assert!(gamma.is_living(), "the branch lives, and so does its part");
     assert!(delta.is_removed(), "no table names the branch");
