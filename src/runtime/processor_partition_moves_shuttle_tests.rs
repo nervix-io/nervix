@@ -1062,7 +1062,10 @@ impl ClaimantUnit {
         let mut records = arriving_record();
         let mut arrived = false;
         let mut runs = false;
-        while !runs || !ended.is_cancelled() {
+        // The loop's own note of the cancellation. A guard that asked the token again would find it
+        // cancelled since the loop's condition was read, and leave the unit waiting for nothing.
+        let mut ending = false;
+        while !runs || !ending {
             nervix_primitives::task::consume_budget().await;
             self.store_owed();
             nervix_primitives::select! {
@@ -1095,7 +1098,7 @@ impl ClaimantUnit {
                     }
                     _ => panic!("the model sends the unit only demands and reports"),
                 },
-                () = ended.cancelled(), if !ended.is_cancelled() => {}
+                () = ended.cancelled(), if !ending => ending = true,
             }
             runs = runs || !self.ran.is_empty();
         }
