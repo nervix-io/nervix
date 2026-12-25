@@ -8655,6 +8655,7 @@ dependencies = [
  "nervix-primitives-macros",
  "nix 0.32.0",
  "parking_lot 0.12.5",
+ "pin-project-lite",
  "shuttle",
  "shuttle-dashmap",
  "shuttle-parking_lot",

@@ -49,7 +49,7 @@ use nervix_primitives::{
     net::{TcpListener, TcpStream},
     publication::{ArcSwap, ArcSwapOption},
     sync::{
-        Arc, CancellationToken, Notify, OwnedSemaphorePermit, Semaphore, StdArc, StdWeak,
+        Arc, CancellationToken, Notify, OnceCell, OwnedSemaphorePermit, Semaphore, StdArc, StdWeak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         watch,
     },
@@ -90,6 +90,7 @@ use crate::{
     },
 };
 
+mod acknowledgements;
 mod announced;
 mod body;
 mod client_requests;
@@ -117,6 +118,8 @@ mod stream_releases;
 pub(crate) mod stream_slots;
 mod targets;
 
+pub use acknowledgements::AcknowledgementUnderWay;
+use acknowledgements::{ACKNOWLEDGEMENTS_PATH, AcknowledgementLane};
 use body::{
     ReceivedBody, declared_bytes, declared_length, exchange_reset, read_body, read_body_into,
     read_body_to_decode, read_error_response, send_body, send_decode_refusal, send_response,
@@ -136,7 +139,7 @@ pub use links::MemberLink;
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 pub(crate) use links::MemberLinks;
 use outbound_end::wait_for_outbound_connection_end;
-pub use relay::{RelaySendProgress, RelayUndecidedRun};
+pub use relay::{RelayQuestion, RelayQuestionWrite, RelaySendProgress, RelayUndecidedRun};
 use relay_owner::{
     PeerRunStanding, PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication,
     RelayPeerOwner,
@@ -194,14 +197,6 @@ const DUPLEX_PATH: &str = "/v1/duplex";
     )
 )]
 const JOINT_PATH: &str = "/v1/joint";
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "this path selects a message of the current interconnect wire contract"
-    )
-)]
-const ACK_PATH: &str = "/v1/ack";
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -464,6 +459,7 @@ impl OutboundTarget {
                 announcement,
                 slots,
                 releases: StreamReleases::new(),
+                acknowledgements: OnceCell::new(),
             }),
         }
     }
@@ -539,6 +535,9 @@ struct OutboundPool {
     announcement: PeerAnnouncement,
     slots: [Box<[Arc<SlotControl>]>; PoolClass::COUNT],
     releases: StreamReleases,
+    /// The acknowledgements this node owes the peer, carried on one stream, started the first time
+    /// one is owed.
+    acknowledgements: OnceCell<Arc<AcknowledgementLane>>,
 }
 
 struct ClientConnection {
@@ -2154,114 +2153,51 @@ impl TransportState {
         node_id: &ClusterNodeName,
         envelope: Envelope,
     ) -> Result<(), Report<TransportError>> {
-        if let Envelope::RelayPayload(payload) = envelope {
-            return self
-                .send_relay(node_id, payload, &RelaySendProgress::default())
-                .await;
-        }
-        let mut completed_admission = None;
-        let result = async {
-            let class = envelope.pool_class();
-            let subquota = match &envelope {
-                Envelope::Ack(ack) => {
-                    if ack.outcome.is_progress() {
-                        RequestSubquota::Progress
-                    } else {
-                        RequestSubquota::Terminal
-                    }
-                }
-                Envelope::Control(_) => RequestSubquota::Shared,
-                Envelope::RelayPayload(_) => RequestSubquota::Admission,
-            };
-            // An envelope waits for its stream, its encoding and its answer for as long as its peer
-            // and connection live: their liveness, or this transport's shutdown, ends it.
-            let lease = self.lease(node_id, class, subquota, None).await?;
-            match envelope {
-                Envelope::Ack(ack) => {
-                    #[cfg(feature = "testing")]
-                    self.break_armed_link_for_test(node_id, ACKNOWLEDGEMENT_LINK_BREAK, &lease)
-                        .await;
-                    {
-                        let owner = lease
-                            .connection
-                            .relay_owner
-                            .as_ref()
-                            .assured("a leased connection completed its authenticated binding");
-                        completed_admission = owner.completed_admission(
-                            &RelayAdmissionKey {
-                                peer_node_id: node_id.clone(),
-                                registration: ack.registration.clone(),
-                            },
-                            &ack.outcome,
-                        );
-                    }
-                    // An ack carries the outcome of a delivery this node already resolved, which
-                    // nothing presents again if it is lost. A full class therefore holds the
-                    // encoding back.
-                    let bytes = wire::encode_rkyv(
-                        &self.executor,
-                        class.memory_class(),
-                        class.control_body_limit(&self.executor),
-                        ack,
-                    )
-                    .await?;
-                    lease
-                        .request_raw(
-                            self,
-                            RawRequest {
-                                path: ACK_PATH,
-                                body: Some(bytes),
-                                response_class: class,
-                                response_limit: RESPONSE_LIMIT,
-                                deadline: None,
-                                headers: &[],
-                            },
-                        )
-                        .await?;
-                }
-                Envelope::Control(control) => {
-                    if let ControlEnvelope::Request(_) | ControlEnvelope::Response(_) = &control {
-                        return Err(Report::new(TransportError::Decode(
-                            "typed request envelopes cannot be sent as one-way controls"
-                                .to_string(),
-                        )));
-                    }
-                    let bytes = wire::encode_rkyv(
-                        &self.executor,
-                        class.memory_class(),
-                        class.control_body_limit(&self.executor),
-                        control,
-                    )
-                    .await?;
-                    lease
-                        .request_raw(
-                            self,
-                            RawRequest {
-                                path: CONTROL_PATH,
-                                body: Some(bytes),
-                                response_class: class,
-                                response_limit: class.control_body_limit(&self.executor),
-                                deadline: None,
-                                headers: &[],
-                            },
-                        )
-                        .await?;
-                }
-                Envelope::RelayPayload(_) => {
-                    return Err(Report::new(TransportError::RelayGrant(
-                        "relay payload escaped relay admission".to_string(),
-                    )));
-                }
+        let control = match envelope {
+            Envelope::RelayPayload(payload) => {
+                // A payload sent as an envelope has no delivery that took room for its question, so
+                // the question takes memory of its own and waits for it as every message does. The
+                // node's own deliveries ask with the question they wrote in the room they took.
+                let question = self.relay_question_charged(&payload).await?;
+                return self
+                    .send_relay(node_id, payload, &question, &RelaySendProgress::default())
+                    .await;
             }
-            Ok(())
+            Envelope::Ack(ack) => return self.send_acknowledgement(node_id, ack).await,
+            Envelope::Control(control) => control,
+        };
+        if let ControlEnvelope::Request(_) | ControlEnvelope::Response(_) = &control {
+            return Err(Report::new(TransportError::Decode(
+                "typed request envelopes cannot be sent as one-way controls".to_string(),
+            )));
         }
-        .await;
-        if result.is_ok()
-            && let Some(record) = completed_admission
-        {
-            self.retire_relay_record(&record, record.status());
-        }
-        result
+        let class = control.pool_class();
+        // An envelope waits for its stream, its encoding and its answer for as long as its peer and
+        // connection live: their liveness, or this transport's shutdown, ends it.
+        let lease = self
+            .lease(node_id, class, RequestSubquota::Shared, None)
+            .await?;
+        let bytes = wire::encode_rkyv(
+            &self.executor,
+            class.memory_class(),
+            class.control_body_limit(&self.executor),
+            control,
+        )
+        .await?;
+        lease
+            .request_raw(
+                self,
+                RawRequest {
+                    path: CONTROL_PATH,
+                    body: Some(bytes),
+                    response_class: class,
+                    response_limit: class.control_body_limit(&self.executor),
+                    deadline: None,
+                    headers: &[],
+                },
+            )
+            .await?;
+        Ok(())
     }
 
     #[cfg_attr(
@@ -2713,76 +2649,13 @@ impl TransportState {
             self.handle_control(peer, request, respond).await?;
             return Ok(());
         }
-        if path == ACK_PATH {
+        if path == ACKNOWLEDGEMENTS_PATH {
             if peer.class != PoolClass::Management {
                 send_static_error(&mut respond, StatusCode::FORBIDDEN, "wrong pool class").await?;
                 return Ok(());
             }
-            let declared = declared_length(
-                request.headers(),
-                peer.class.control_body_limit(&self.executor),
-            )?;
-            // An ack carries the outcome of a delivery the peer already resolved, so a full class
-            // holds it back rather than losing that outcome, until the peer gives up on it.
-            let reading = read_body_to_decode(
-                &self.executor,
-                MemoryClass::Management,
-                declared,
-                request.into_body(),
-            );
-            let Some(received) = until_reset(&mut respond, reading).await? else {
-                return Ok(());
-            };
-            let Some(decoded) = until_reset(
-                &mut respond,
-                wire::decode_rkyv_within::<nervix_models::RemoteAckResolution>(
-                    &self.executor,
-                    received.bytes,
-                    received.decoding,
-                ),
-            )
-            .await?
-            else {
-                return Ok(());
-            };
-            let (ack, reservation) = decoded.into_parts();
-            let terminal_admission = if ack.outcome.is_progress() {
-                None
-            } else {
-                Some(RelayAdmissionKey {
-                    peer_node_id: peer.node_id.clone(),
-                    registration: ack.registration.clone(),
-                })
-            };
-            if ack.outcome.is_progress() {
-                // A progress report waits for room in the application's queue until its sender
-                // resets the stream.
-                let delivered = until_reset(
-                    &mut respond,
-                    self.deliver_incoming(
-                        peer.addr,
-                        peer.node_id,
-                        Envelope::Ack(ack),
-                        Some(reservation),
-                    ),
-                )
+            self.serve_acknowledgements(peer, request.into_body(), respond)
                 .await?;
-                if delivered.is_none() {
-                    return Ok(());
-                }
-            } else {
-                self.deliver_incoming(
-                    peer.addr,
-                    peer.node_id,
-                    Envelope::Ack(ack),
-                    Some(reservation),
-                )
-                .await?;
-            }
-            if let Some(admission_key) = terminal_admission {
-                peer.relay_owner.retire_outbound_admission(&admission_key);
-            }
-            send_response(respond, StatusCode::NO_CONTENT, None).await?;
             return Ok(());
         }
         if path == RELAY_CANCEL_PATH || path == RELAY_STATUS_PATH {

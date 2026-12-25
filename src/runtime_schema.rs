@@ -122,8 +122,8 @@ mod transformation;
 mod transforming_codec_properties;
 
 pub(crate) use arrow_body::{
-    ArrowBodyError, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE, SectionDecoding, SectionEncoding,
-    SectionFraming,
+    ArrowBodyError, RelayBodyWrite, RelayRoom, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE,
+    SectionDecoding, SectionEncoding, SectionFraming,
 };
 #[cfg(test)]
 pub(crate) use arrow_body::{granted_relay_body, write_ipc_stream};
