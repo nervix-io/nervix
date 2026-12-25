@@ -8703,6 +8703,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "criterion",
+ "equivalent",
  "error-stack",
  "eventsource-stream",
  "faster-hex",

@@ -337,6 +337,7 @@ mod standalone_transaction;
 mod start_placement;
 mod state_benchmark;
 mod state_changes;
+mod state_reads_in_key_order;
 mod storage_keys;
 mod storage_keys_metadata;
 mod store_encodings;
@@ -711,6 +712,8 @@ struct ScenarioWorld {
     inspection_observations: materialized_state_inspection::Observations,
     /// The continuation a reorderer or correlator state page saved for a later resume.
     processor_state_observations: processor_state_inspection::Observations,
+    /// The records a scenario has ready to arrive while it reads state.
+    state_read_observations: state_reads_in_key_order::Observations,
     /// The exact source of the last request a named client submitted, which the spans of that
     /// request's diagnostics index.
     last_client_request: Option<String>,

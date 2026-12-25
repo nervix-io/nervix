@@ -135,6 +135,8 @@ pub(super) struct ScheduledNodeTask {
     pub(super) commands: mpsc::Sender<ProcessorNodeCommand>,
     /// The unit's reads, answered beside its lifecycle commands and its data work.
     pub(super) reads: mpsc::Sender<ProcessorUnitRead>,
+    /// Whether the unit runs every branch it restores. The channel closes as the task ends.
+    pub(super) restore: watch::Receiver<UnitRestore>,
     /// Where the statements that change the unit's state take turns.
     pub(super) change_turn: ChangeTurn,
     /// Where the claimants of the unit's keys take turns for a place among its commands.
@@ -302,6 +304,7 @@ mod tests {
     async fn a_drop_puts_its_unit_on_its_course_before_it_commands_the_unit() {
         let (commands, mut commanded) = mpsc::channel(1);
         let (reads, _unread) = mpsc::channel(1);
+        let (_restoring, restore) = watch::channel(UnitRestore::Finished);
         let (course, observed) = watch::channel(UnitCourse::RunsOn);
         let task = nervix_primitives::task::spawn(async move {
             let Some(ProcessorNodeCommand::Discard { response }) = commanded.recv().await else {
@@ -315,6 +318,7 @@ mod tests {
         let unit = ScheduledNodeTask {
             commands,
             reads,
+            restore,
             change_turn: ChangeTurn::default(),
             claim_turn: ClaimStepTurn::default(),
             course,

@@ -21,7 +21,7 @@ use crate::runtime::{
     parametrizer_partition::test_table_view,
     partition_claims::KeyPartitionTarget,
     partition_holdings::MisplacedKey,
-    test_fixtures::{holder_start, named, u32_branch_key},
+    test_fixtures::{holder_start, named, string_branch_key},
 };
 
 const UNIT: Unit = Unit::partition(3);
@@ -33,7 +33,7 @@ const ALL: KeyRange = KeyRange {
 };
 
 fn key(number: u32) -> BranchKey {
-    u32_branch_key("tenant", number).assured("the fixture's key has a field")
+    string_branch_key("tenant", &number.to_string()).assured("the fixture's key has a field")
 }
 
 fn table(branches: u32) -> BranchTableView {
