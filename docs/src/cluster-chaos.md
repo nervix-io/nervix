@@ -7069,11 +7069,10 @@ A few soak entries need explanation:
   against the image of the fix measure it again.
 - **`moved-timers`.** The chaos reproduction of [Send a result that falls due while its processor
   moves to another server only once](https://app.clickup.com/t/1k5v1m797rk), so a window that two
-  servers finish cannot return unnoticed. It joins soak shard 10, one of the lightest, with 12
-  minutes. On a loaded developer worker, a run against the image of the base revision took just over
-  seven minutes without the verifier self-check, which a suite runs once for every entry. Its six
-  rounds took about five and a half of them. The first runs on the CI worker against the image of the
-  fix measure it again.
+  servers finish cannot return unnoticed. It joins the lightest shard with 12 minutes. On a loaded
+  developer worker, a run against the image of the base revision took just over seven minutes without
+  the verifier self-check, which a suite runs once for every entry. Its six rounds took about five
+  and a half of them. The first runs on the CI worker against the image of the fix measure it again.
 - **`hostname-handover`.** The chaos reproduction of [Publish a hostname's complete set of routes
   together when domains change](https://app.clickup.com/t/1k5v1m78qnw), so a node that shows two
   owners of a hostname, or neither, while it catches up cannot return unnoticed. It joins soak shard
