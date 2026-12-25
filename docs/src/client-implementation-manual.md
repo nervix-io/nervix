@@ -1703,6 +1703,16 @@ identify a node the selector failed to evaluate. Follow the ordinary reply-trans
 a large result. The native bindings expose an independently retained node inspection with the
 ordered names and a JSON projection of the full verified envelope.
 
+## Reading The Cluster Status
+
+Clients MUST preserve the typed `CommandOutcome.cluster_status` independently of the command's
+display message, and MUST NOT parse the message to learn whether the node runs its graphs. An absent
+`loaded_revision` says the node has loaded no graph since it started; it differs from a present
+zero. Keep the refusal's full-width revision, domain and reason, and treat the reason as display
+text. The status describes the node that answered, so a client that asks about one node opens a
+session to that node; a session that reaches the cluster through a load balancer reads whichever
+node it reached.
+
 ## Reading Drop And Stop Reports
 
 Clients MUST preserve the typed `CommandOutcome.drop_report` and `CommandOutcome.stop_report`
@@ -1811,9 +1821,13 @@ record, it uses the continuation to resume rather than automatically replaying t
 
 Clients MUST decode the read's `WasmStateBinding` and every unit's `WasmUnitStateFacts` into typed values:
 the default generation, the latest reset with its request reference, scope union, phase, reason,
-generation and readiness, the complete entry, checkpoint-stage and recovery-outcome counts, and every
-returned branch entry in order with its optional fingerprint, checkpoint, recovery and guest-state
-description: the restored generation and optional revision, and either the sections with their
+generation and readiness, the complete entry, checkpoint and recovery-outcome counts, the unit's
+newest published, persisted and replica revisions, and every returned branch entry in order with its
+optional fingerprint, checkpoint, recovery and guest-state description. A checkpoint holds its
+generation, its optional published and persisted revisions, every assigned replica in schedule order
+with the revision it reported, if any, and whether the latest save failed. An absent revision means
+that nothing reached that copy yet; clients MUST NOT show it as zero. A description holds the
+restored generation and optional revision, and either the sections with their
 names, fields and row counts or the failed render's stage and diagnostic. Guest state is always
 sensitive: clients MUST present every guest section field as withheld and MUST NOT expect a value.
 Clients MUST refuse a zero generation or revision, an unordered or stateless entry, more returned

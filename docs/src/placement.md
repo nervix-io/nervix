@@ -306,6 +306,12 @@ this does not move those existing units. Its registry has the configured state r
 with a unit handoff or failover. The parametrizer unit is internal and is omitted from
 `SHOW CLUSTER STATUS` and ordinary `DESCRIBE` placement output.
 
+While a drain or another planned handoff moves a parametrizer's unit, records of that partition's
+keys wait where they are, on whichever cluster node they came in. A key that appears for the first
+time waits as well, and its branch begins once the move commits, or once it is given up. The wait
+is short, because the unit moves its list of branches alone. No record is lost, refused or delivered
+twice for it. See [Branch-Owned Runtime](branch-owned-runtime.md).
+
 A hard identity group is placed independently for each partition index, so corresponding relay and
 processor partitions stay together while different groups can spread. Soft policies also score
 corresponding units. Upstream locality favors matching partition owners. Failover and drain move
@@ -676,8 +682,10 @@ requirements need controls outside placement policies.
 ## Capacity At The Load Tier
 
 Only live eligible voters with a committed capability record for their current incarnation receive
-placements. Captured claims are part of the replicated schedule fence and transaction planning
-basis. A capacity change invalidates a plan captured before it.
+placements. A voter that [runs no graph](control-plane.md#a-node-that-runs-no-graph), because it
+could not build the committed ones, receives none while another voter runs graphs. Captured claims
+are part of the replicated schedule fence and transaction planning basis. A capacity change
+invalidates a plan captured before it.
 
 The sticky scheduler keeps placement policy and upstream-locality scores ahead of capacity. At its
 load tier it divides primary-unit counts and ordinary assignment load by relative capacity, then

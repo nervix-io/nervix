@@ -835,6 +835,8 @@ function commandLines(head: string, outcome: wire.CommandOutcome): string[] {
   if (stopped !== null) lines.push(...stopReportLines(stopped));
   const changed = outcome.stateChange();
   if (changed !== null) lines.push(...stateChangeLines(changed));
+  const status = outcome.clusterStatus();
+  if (status !== null) lines.push(...clusterStatusLines(status));
   const state = outcome.state();
   if (state !== null) lines.push(...stateInspectionLines(state));
   const labels = outcome.entityLabels();
@@ -887,6 +889,18 @@ function restoreReportLines(report: wire.RestoreReport): string[] {
 /** Renders a reference to one entity as its kind and its name. */
 function entityText(entity: wire.NodeRef): string {
   return `${wire.ModelKind[member(entity.kind())]}/${entity.name()}`;
+}
+
+/** Renders the node that answered a cluster status and the graphs it loaded. */
+function clusterStatusLines(status: wire.ClusterStatus): string[] {
+  const graphs = member(status.graphs());
+  const lines = [`CLUSTER_STATUS node=${status.node()} loaded_revision=${graphs.loadedRevision() ?? 'none'}`];
+  const refused = graphs.refused();
+  if (refused !== null) {
+    const reason = text(bytesOf((encoding) => refused.reason(encoding)));
+    lines.push(`REFUSED_GRAPHS revision=${member(refused.revision())} domain=${refused.domain()} reason=${reason}`);
+  }
+  return lines;
 }
 
 /** Renders what dropping entities discarded, by entity and kind. */
@@ -1957,11 +1971,22 @@ function describeRecordLines(id: bigint, record: wire.DescribeRecord): string[] 
   }
 }
 
-/** One unit's WASM guest-state counts and its latest reset. */
+/** The replicas of a unit or of a branch's newest save, each with the revision it reported. */
+function wasmReplicas(facts: wire.WasmProgressFacts | wire.WasmCheckpointFacts): string {
+  const replicas: string[] = [];
+  for (let i = 0; i < facts.replicasLength(); i += 1) {
+    const replica = member(facts.replicas(i));
+    replicas.push(`${replica.node()}:${optionalNumber(replica.replicatedRevision())}`);
+  }
+  return replicas.join(',');
+}
+
+/** One unit's WASM guest-state counts and revisions and its latest reset. */
 function wasmUnitLines(state: wire.WasmUnitStateFacts): string[] {
   const checkpoints = member(state.checkpoints());
+  const progress = member(state.progress());
   const recoveries = member(state.recoveries());
-  const lines = [`STATE_WASM_UNIT default_generation=${state.defaultGeneration()} entries=${state.entries()} total=${checkpoints.total()} empty=${checkpoints.empty()} captured=${checkpoints.captured()} locally_durable=${checkpoints.locallyDurable()} awaiting_replicas=${checkpoints.awaitingReplicas()} replica_confirmed=${checkpoints.replicaConfirmed()} failed=${checkpoints.failed()} attempted=${recoveries.attempted()} recovered=${recoveries.recovered()} recovery_failed=${recoveries.failed()}`];
+  const lines = [`STATE_WASM_UNIT default_generation=${state.defaultGeneration()} entries=${state.entries()} total=${checkpoints.total()} empty=${checkpoints.empty()} awaiting_storage=${checkpoints.awaitingStorage()} awaiting_replicas=${checkpoints.awaitingReplicas()} failed=${checkpoints.failed()} published=${optionalNumber(progress.publishedRevision())} persisted=${optionalNumber(progress.persistedRevision())} replicas=${wasmReplicas(progress)} attempted=${recoveries.attempted()} recovered=${recoveries.recovered()} recovery_failed=${recoveries.failed()}`];
   const reset = state.reset();
   if (reset !== null) {
     let scope: string;
@@ -1985,7 +2010,7 @@ function wasmBranchLines(entry: wire.WasmBranchStateFacts): string[] {
   const branch = fingerprint === null ? 'unparametrized' : branchFingerprint(fingerprint);
   const checkpoint = entry.checkpoint();
   if (checkpoint !== null) {
-    lines.push(`STATE_WASM_CHECKPOINT branch=${branch} generation=${checkpoint.generation()} committed=${optionalNumber(checkpoint.committedRevision())} latest=${optionalNumber(checkpoint.latestRevision())} stage=${wire.WasmCheckpointStage[member(checkpoint.stage())]} required=${optionalNumber(checkpoint.requiredReplicas())} confirmed=${optionalNumber(checkpoint.confirmedReplicas())}`);
+    lines.push(`STATE_WASM_CHECKPOINT branch=${branch} generation=${checkpoint.generation()} published=${optionalNumber(checkpoint.publishedRevision())} persisted=${optionalNumber(checkpoint.persistedRevision())} replicas=${wasmReplicas(checkpoint)} latest_save_failed=${checkpoint.latestSaveFailed()}`);
   }
   const recovery = entry.recovery();
   if (recovery !== null) {

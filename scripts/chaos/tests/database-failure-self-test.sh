@@ -137,14 +137,14 @@ ended_observation() {
          progress_before: {}, progress_at_exit: null, stall: null}'
 }
 
-# A node-volume progress observation: SOURCE records, COMMITTED offset, OWNER and the committed
+# A node-volume progress observation: SOURCE records, COMMITTED offset, OWNER and the persisted
 # revision of both branch checkpoints.
 node_progress() {
     jq -n --argjson source "$1" --argjson committed "$2" --arg owner "$3" --argjson revision "$4" --argjson ms "$5" '
         {observed_ms: $ms, source_end: $source, committed_offset: $committed, owner: $owner,
-         failed_checkpoints: 0,
-         checkpoints: [{branch: "alpha", stage: "replica_confirmed", committed_revision: $revision, latest_revision: $revision},
-                       {branch: "beta", stage: "failed", committed_revision: ($revision | tostring), latest_revision: "9"}]}'
+         checkpoints_awaiting_storage: 1,
+         checkpoints: [{branch: "alpha", published_revision: $revision, persisted_revision: $revision},
+                       {branch: "beta", published_revision: "9", persisted_revision: ($revision | tostring)}]}'
 }
 
 # The observation of a node-volume fault whose node kept running, with the stall window's two
@@ -217,15 +217,15 @@ expect_verdict 'a living node whose durable progress stopped shows both symptoms
     1 'durable-progress-stalled node-kept-running'
 jq -e '.verdict == "fail" and .stall.end.source_end == 131' "${tmp_dir}/verdict.json" >/dev/null \
     || fail 'the failing verdict does not keep its stall window'
-expect_verdict 'acknowledgements that outrun every save are named' \
+expect_verdict 'acknowledgements that go on while the disk takes no save are named' \
     "$(running_observation "${stall_start}" "$(node_progress 131 120 node-3 7 30000)")" '' \
     1 'acknowledged-after-failure node-kept-running'
 expect_verdict 'work that left the living node is not judged there' \
     "$(running_observation "${stall_start}" "$(node_progress 131 125 node-2 9 30000)")" '' \
     1 'node-kept-running'
-expect_verdict 'checkpoints that keep committing mean the fill did not take effect' \
+expect_verdict 'checkpoints that keep reaching the disk mean the fill did not take effect' \
     "$(running_observation "${stall_start}" "$(node_progress 131 125 node-3 9 30000)")" '' 2 ''
-unread_end="$(node_progress 131 104 node-3 7 30000 | jq -c '.checkpoints = null | .failed_checkpoints = null')"
+unread_end="$(node_progress 131 104 node-3 7 30000 | jq -c '.checkpoints = null | .checkpoints_awaiting_storage = null')"
 expect_verdict 'an owner that no longer answers its checkpoints still shows a stalled offset' \
     "$(running_observation "${stall_start}" "${unread_end}")" '' 1 'durable-progress-stalled node-kept-running'
 jq -e '.symptoms[] | select(.name == "durable-progress-stalled") | .detail | test("could not be read")' \

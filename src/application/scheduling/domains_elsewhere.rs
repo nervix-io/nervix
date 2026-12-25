@@ -84,11 +84,15 @@ impl SessionServiceImpl {
             elsewhere = ?elsewhere,
             "judged which domains other nodes go on running while this node saves what it holds"
         );
+        // Beginning the save marks the node with the first reading, so nothing overwrites a later
+        // one.
+        let save = self.inner.runtime.begin_local_save(elsewhere.clone());
+        let saving = self
+            .inner
+            .runtime_admission
+            .save_ending_installations(save, &self.inner.drain_support_shutdown);
         nervix_primitives::select! {
-            // The save marks the node with the first reading before it waits for anything, so it
-            // never overwrites a later one.
-            biased;
-            report = self.inner.runtime.save_local_node(elsewhere.clone()) => report,
+            report = saving => report,
             never = self.follow_domains_elsewhere(inputs, elsewhere.clone()) => match never {},
         }
     }

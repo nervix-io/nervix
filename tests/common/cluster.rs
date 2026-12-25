@@ -55,14 +55,16 @@ use nervix_connector_kafka::testing_rdkafka::{
     producer::{FutureProducer, FutureRecord},
     topic_partition_list::{Offset, TopicPartitionList},
 };
-use nervix_consensus::{RaftRetentionSettings, RaftTimings};
+use nervix_consensus::{ConsensusTestProbe, RaftRetentionSettings, RaftTimings};
 use nervix_dns::{DnsConfiguration, DnsResolver};
 use nervix_execution::Executor;
 use nervix_interconnect::{
     BootstrapExpectation, ControlEnvelope, Envelope, PeerResolver, PeerTarget, RuntimeErrorEvent,
     TlsConfigBundle, Transport, TransportClock, TransportIdentity, TransportOptions,
 };
-use nervix_models::{ClusterNodeName, NodeEndpoint, NodeTags, TrustRootFingerprint};
+use nervix_models::{
+    ClusterNodeName, DomainName, DomainSchedule, NodeEndpoint, NodeTags, TrustRootFingerprint,
+};
 use nervix_plexus::client_statement::ClientStatement;
 use nervix_primitives::{
     runtime::Handle,
@@ -139,6 +141,7 @@ use super::{
         REDIS_ADDR, REDIS_SMALL_BULK_LIMIT_ADDR, SQS_ENDPOINT, SQS_TLS_ENDPOINT,
     },
     kafka_group_member::ExternalKafkaGroupMember,
+    kafka_group_report::describe_scenario_groups,
     nats_observer::NatsObserver,
     node_liveness::{
         NodeStartupError, NodeTaskState, NodeTaskTerminalOutcome, NodeTaskWaitOutcome,
@@ -2071,6 +2074,33 @@ impl Cluster {
         handle.stop().await
     }
 
+    /// Hands `edit` the committed Models of `domain` in the database of the stopped node `node_id`,
+    /// so its next start finds data that a server with other validation rules could have
+    /// committed. No other node's data changes. `edit` runs on a blocking task.
+    pub(crate) async fn rewrite_stopped_domain_models<E>(
+        &self,
+        node_id: &str,
+        domain: DomainName,
+        edit: E,
+    ) -> io::Result<()>
+    where
+        E: FnOnce(&mut DomainSchedule) + Send + 'static,
+    {
+        let handle = self
+            .nodes
+            .get(node_id)
+            .unwrap_or_else(|| panic!("unknown node '{node_id}'"));
+        assert!(
+            !handle.task.is_running(),
+            "node '{node_id}' holds its database open until it has stopped"
+        );
+        let consensus = handle.spec.db_path()?.join("consensus");
+        crate::common::runner_offload::off_the_runner(move || {
+            ConsensusTestProbe::rewrite_stopped_domain_models(&consensus, &domain, edit)
+        })
+        .await
+    }
+
     /// Hold a stopped node's metrics listener until its next failed startup has been cleaned up.
     pub(crate) async fn occupy_observability_port_for_start(
         &mut self,
@@ -3018,6 +3048,23 @@ impl Cluster {
                 ))
             })?;
         Ok(members)
+    }
+
+    /// What the Kafka broker says until `answers` passes about the consumer groups and topics named
+    /// after `test_id`, or `None` when the scenario started no Kafka broker.
+    pub(crate) async fn describe_kafka_groups(
+        &self,
+        test_id: &str,
+        answers: PhaseDeadline,
+    ) -> Option<String> {
+        let Ok(config) = kafka_client_config(&self.dependencies) else {
+            return None;
+        };
+        let test_id = test_id.to_owned();
+        let described = crate::common::runner_offload::off_the_runner(move || {
+            describe_scenario_groups(&config, &test_id, answers)
+        });
+        Some(described.await)
     }
 
     /// Whether the Kafka broker knows `topic`. The metadata request names the topic from a
@@ -4633,6 +4680,13 @@ impl Cluster {
             nervix_models::DomainName::parse(domain).expect("a scenario domain is valid"),
             std::num::NonZeroUsize::new(count).expect("a refusal count is positive"),
         );
+    }
+
+    pub(crate) fn fail_next_wasm_reset_readiness_publication(&self, domain: &str) {
+        self.fault_injection
+            .fail_next_wasm_reset_readiness_publication(
+                nervix_models::DomainName::parse(domain).expect("a scenario domain is valid"),
+            );
     }
 
     pub(crate) fn fail_wasm_reset_publications(&self, domain: &str) {

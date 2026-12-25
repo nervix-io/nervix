@@ -16,8 +16,9 @@ use nervix_client_host as host;
 use nervix_models::{DropReport, NodeStopReport, StopEnding, StopReport, StopRequestId};
 use nervix_primitives::sync::Arc;
 
-fn outcome(drop_report: Option<DropReport>, stop_report: Option<StopReport>) -> host::Outcome {
-    host::Outcome::new(CommandOutcome {
+/// A completed command that reported nothing.
+pub(super) fn completed() -> CommandOutcome {
+    CommandOutcome {
         execution_reference: None,
         origin: None,
         disposition: CommandDisposition::Completed {
@@ -37,10 +38,18 @@ fn outcome(drop_report: Option<DropReport>, stop_report: Option<StopReport>) -> 
         resource_upload: None,
         backup: None,
         restore: None,
-        drop_report: drop_report.map(Box::new),
-        stop_report: stop_report.map(Box::new),
+        drop_report: None,
+        stop_report: None,
         state_change: None,
-    })
+        cluster_status: None,
+    }
+}
+
+fn outcome(drop_report: Option<DropReport>, stop_report: Option<StopReport>) -> host::Outcome {
+    let mut outcome = completed();
+    outcome.drop_report = drop_report.map(Box::new);
+    outcome.stop_report = stop_report.map(Box::new);
+    host::Outcome::new(outcome)
 }
 
 /// Every fact of a drop report as Java writes it, with the stable value of each kind.

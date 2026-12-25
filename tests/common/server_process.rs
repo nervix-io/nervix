@@ -1742,6 +1742,12 @@ impl ServerProcess {
         self.root.path().join("db").join("resources")
     }
 
+    /// The consensus database, inside the server's data directory. The server holds it open until
+    /// it exits.
+    pub(crate) fn consensus_database(&self) -> PathBuf {
+        self.root.path().join("db").join("consensus")
+    }
+
     /// Whether the process is still running, observing an exit that has already happened.
     pub(crate) fn is_running(&mut self) -> io::Result<bool> {
         Ok(self.observe_exit()?.is_none())

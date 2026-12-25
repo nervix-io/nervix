@@ -280,6 +280,13 @@
           "run": ["observed-handoff", "--nodes", "3"]
         },
         {
+          "id": "moved-partition",
+          "shard": 8,
+          "budget_minutes": 12,
+          "note": "new branches beginning while a drain moves the partition that owns them",
+          "run": ["moved-partition", "--nodes", "3"]
+        },
+        {
           "id": "paused-endpoint-1",
           "shard": 4,
           "budget_minutes": 12,
@@ -348,6 +355,13 @@
           "budget_minutes": 15,
           "note": "WebSocket and HTTP clients while alterations outlast the pause of their ingestors and statements rebuild their domain and drop its ingestors",
           "run": ["kept-connections", "--nodes", "3"]
+        },
+        {
+          "id": "kept-records",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "An MQTT load while alterations outlast the pause of the ingestor that reads it",
+          "run": ["kept-records"]
         },
         {
           "id": "mixed-seed-136",
@@ -864,6 +878,13 @@
           "run": ["stopped-intake", "--nodes", "3"]
         },
         {
+          "id": "stopped-rate-limit",
+          "shard": 6,
+          "budget_minutes": 10,
+          "note": "an excess record is refused when read and accepted orders survive a STOP",
+          "run": ["stopped-rate-limit", "--nodes", "3"]
+        },
+        {
           "id": "stopped-poll-1",
           "shard": 6,
           "budget_minutes": 10,
@@ -981,11 +1002,32 @@
           "run": ["moved-branch", "--nodes", "3"]
         },
         {
+          "id": "moved-branch-holder-crash",
+          "shard": 4,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the partitions that confirmed a forget before they saved it; budget estimated before the first CI measurement",
+          "run": ["moved-branch", "--nodes", "3", "--fault", "holder-crash"]
+        },
+        {
           "id": "replaced-state",
           "shard": 13,
           "budget_minutes": 12,
           "note": "the chaos reproduction of a replica that got no more copies once a graph node's state was replaced: by a schema change taken back, a new deduplication key, another model version or a guest state reset",
           "run": ["replaced-state"]
+        },
+        {
+          "id": "wasm-replica-loss",
+          "shard": 1,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of State Replication 05",
+          "run": ["wasm-replica-loss"]
+        },
+        {
+          "id": "wasm-reset-owner-loss",
+          "shard": 3,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a replica that took copies of a reset state for ones it already held",
+          "run": ["wasm-reset-owner-loss"]
         },
         {
           "id": "held-rows",

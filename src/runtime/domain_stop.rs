@@ -226,6 +226,51 @@ impl StopTeardown {
             items: entry.items,
         })
     }
+
+    /// What a teardown of this ending cuts of what `view` shows, as the teardown reports it. Units
+    /// of one entity count what each holds, so the entity has one count for each kind.
+    pub(in crate::runtime) fn cuts_of(self, view: &StopDrainStatus) -> StopCuts {
+        let mut cuts = StopCuts::default();
+        for entry in &view.entries {
+            if let Some(cut) = self.cut_of(entry) {
+                cuts.add(cut.entity, cut.kind, cut.items);
+            }
+        }
+        cuts
+    }
+}
+
+/// How many payloads the pause buffer of each ingestor unit of a domain retains on this node.
+#[derive(Debug, Default)]
+pub(in crate::runtime) struct RetainedPayloads {
+    units: BTreeMap<DomainNodeUnitRef, u64>,
+}
+
+impl RetainedPayloads {
+    /// Reads every pause buffer `runtime` holds of `domain`. A unit whose buffer ended since an
+    /// earlier reading keeps what that reading found.
+    pub(in crate::runtime) fn read(&mut self, runtime: &Runtime, domain: &DomainName) {
+        for control in runtime.inner.ingestor_quiescence.iter() {
+            if &control.key().entity.domain == domain {
+                let retained = control.value().counters().buffered_records;
+                self.units.insert(control.key().clone(), count(retained));
+            }
+        }
+    }
+
+    /// What a teardown cuts of these payloads, whatever its ending. Units of one ingestor count what
+    /// each retains.
+    pub(in crate::runtime) fn cuts(&self) -> StopCuts {
+        let mut cuts = StopCuts::default();
+        for (unit, payloads) in &self.units {
+            cuts.add(
+                entity_of(&unit.entity),
+                StopCutKind::IngestorPauseBuffer,
+                *payloads,
+            );
+        }
+        cuts
+    }
 }
 
 impl Runtime {
@@ -280,14 +325,20 @@ impl Runtime {
         }
     }
 
-    /// The confirming step of a stop's drain: starts the force-flush generation that confirms
-    /// nothing is still moving, unless this node has not applied the stop yet, and reads its view
-    /// afterwards.
+    /// The confirming step of a stop's drain: reads this node's view, and then starts the
+    /// force-flush generation that confirms nothing is still moving, unless this node has not
+    /// applied the stop yet.
+    ///
+    /// The view comes first because a participant counts as at work while it handles the
+    /// generation. A view read afterwards takes that for work that moved, and the round for one to
+    /// start again. The settled view is compared with this one, so whatever arrives between this
+    /// view and the generation it precedes still shows as motion.
     pub(crate) fn confirm_stopping_domain(&self, domain: &DomainName) -> StopDrainStatus {
+        let view = self.observe_stopping_domain(domain);
         if self.applied_stop(domain) {
             self.force_flush_domain(domain);
         }
-        self.observe_stopping_domain(domain)
+        view
     }
 
     /// The settling step of a stop's drain: answers with this node's view once the confirming
@@ -641,66 +692,19 @@ impl Runtime {
         self.inner.stop_ledgers_changed.notify_waiters();
     }
 
-    /// What the teardown of `domain` is about to cut: every entry of the domain's view as the
-    /// teardown begins, as `teardown` reports it, and every payload an ingestor's quiesce buffer
-    /// still retains. Units of one entity count what each holds, so the entity has one count for
-    /// each kind. What a completed stop's emitters hold is not part of it: each answers for itself
-    /// as the teardown ends it.
+    /// What the teardown of `domain` is about to cut of what the domain holds as it begins. What a
+    /// completed stop's emitters hold is not part of it: each answers for itself as the teardown
+    /// ends it.
     pub(in crate::runtime) fn teardown_cuts(
         &self,
         domain: &DomainName,
         teardown: StopTeardown,
     ) -> StopCuts {
-        let mut cuts = self.teardown_graph_cuts(domain, teardown);
-        cuts.extend(self.teardown_intake_cuts(domain, teardown).list());
-        cuts
-    }
-
-    /// The part of [`Self::teardown_cuts`] that the domain's ingestors hold, which a teardown reads
-    /// before it ends them.
-    pub(in crate::runtime) fn teardown_intake_cuts(
-        &self,
-        domain: &DomainName,
-        teardown: StopTeardown,
-    ) -> StopCuts {
         let view = self.observe_stopping_domain(domain);
-        let mut cuts = StopCuts::default();
-        for entry in &view.entries {
-            if let Some(cut) = teardown.cut_of(entry)
-                && cut.entity.kind == ModelKind::Ingestor
-            {
-                cuts.add(cut.entity, cut.kind, cut.items);
-            }
-        }
-        for control in self.inner.ingestor_quiescence.iter() {
-            if &control.key().entity.domain != domain {
-                continue;
-            }
-            let retained = control.value().counters().buffered_records;
-            cuts.add(
-                entity_of(&control.key().entity),
-                StopCutKind::IngestorPauseBuffer,
-                count(retained),
-            );
-        }
-        cuts
-    }
-
-    /// The part of [`Self::teardown_cuts`] that everything behind the domain's ingestors holds.
-    pub(in crate::runtime) fn teardown_graph_cuts(
-        &self,
-        domain: &DomainName,
-        teardown: StopTeardown,
-    ) -> StopCuts {
-        let view = self.observe_stopping_domain(domain);
-        let mut cuts = StopCuts::default();
-        for entry in &view.entries {
-            if let Some(cut) = teardown.cut_of(entry)
-                && cut.entity.kind != ModelKind::Ingestor
-            {
-                cuts.add(cut.entity, cut.kind, cut.items);
-            }
-        }
+        let mut retained = RetainedPayloads::default();
+        retained.read(self, domain);
+        let mut cuts = teardown.cuts_of(&view);
+        cuts.extend(retained.cuts().list());
         cuts
     }
 

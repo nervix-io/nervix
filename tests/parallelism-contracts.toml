@@ -11,6 +11,13 @@ value = "1"
 [[contract]]
 control = "--concurrency"
 file = "justfile"
+item = "bench-wasm-state-cluster"
+reason = "Each measured guest case has the test cluster and host to itself."
+value = "1"
+
+[[contract]]
+control = "--concurrency"
+file = "justfile"
 item = "client-wire-binding-host-cost"
 reason = "The binding probe measures host work and garbage collection for one case at a time."
 value = "1"

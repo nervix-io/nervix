@@ -25,6 +25,7 @@ mod maintenance;
 mod named_branch_tests;
 #[cfg(test)]
 mod paused_takeover_tests;
+mod planned_move;
 mod publication;
 mod requests;
 mod service_restore;
@@ -41,11 +42,12 @@ use error_stack::{Report, ResultExt as _};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
-    BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
-    BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
-    BranchPublicationRequest, BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication,
-    HeldBranchTable, PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, PoolClass,
-    ReleasedBranch, ReleasedKey, RemoteOperationFailure, RemoteOperationSubject, RuntimeStateKind,
+    BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal,
+    BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject,
+    BranchPlaceMode, BranchPublicationRequest, BranchTableEntryWire, BranchTablePageRequest,
+    BranchTablePublication, HeldBranchTable, PartitionClaimOutcome, PartitionClaimSubject,
+    PartitionTransitionAnswer, PoolClass, ReleasedBranch, ReleasedKey, RemoteOperationFailure,
+    RemoteOperationSubject, RuntimeStateKind,
 };
 use nervix_models::{
     ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind,
@@ -59,13 +61,15 @@ use nervix_primitives::{
     time::Instant,
 };
 use nervix_recovery::Reported as _;
+use planned_move::{InstalledOwner, OwnerReadiness};
+pub(super) use planned_move::{PartitionMove, PartitionMoveWait};
 
 use self::{followers::PartitionFollowers, transition::OwnerTransition};
 use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle,
-    PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
+    OwnershipHandoffFreezeState, PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
     branch_lru_state::{BranchLruSnapshotError, encode_branch_lru_snapshot},
-    partition_claims::{PartitionClaimError, UnitPartitionTransition},
+    partition_claims::{ForgetPage, PartitionClaimError, UnitPartitionTransition},
     partition_holdings::HoldingsTracker,
 };
 use crate::{
@@ -77,6 +81,15 @@ use crate::{
 };
 
 type BranchMap = GenericHashMap<BranchKey, BranchTableEntry, ahash::RandomState, DefaultSharedPtr>;
+
+/// What the partition that takes a key over asks of the one that holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PartitionClaimStep {
+    /// Drain the key's branch and describe its lifetime, which the holder keeps until the forget.
+    Release,
+    /// Drop the key, whose lifetime the claimant has stored.
+    Forget,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BranchTableEntry {
@@ -864,6 +877,9 @@ pub(super) struct ParametrizerPartitionService {
     /// offers of its registry follow it.
     created: watch::Sender<u64>,
     maintenance: blocking::Mutex<Option<AbortOnDropHandle<()>>>,
+    /// The freeze of the partition's unit on this node. It outlives the service, so an owner that
+    /// was built or put back while a move holds a copy of its registry rests as well.
+    freeze: Arc<OwnershipHandoffFreezeState>,
 }
 
 impl ParametrizerPartitionService {
@@ -873,6 +889,7 @@ impl ParametrizerPartitionService {
         scheduled_owner: ClusterNodeName,
         partitioning: RelayPartitioning,
         generation: u64,
+        freeze: Arc<OwnershipHandoffFreezeState>,
     ) -> Arc<Self> {
         let view = match &owner {
             Some(owner) => BranchTableView {
@@ -897,6 +914,7 @@ impl ParametrizerPartitionService {
             changed: watch::channel(version).0,
             created: watch::channel(0).0,
             maintenance: blocking::Mutex::new(None),
+            freeze,
         })
     }
 
@@ -1053,10 +1071,26 @@ pub(super) enum BranchOwnershipError {
     Request,
     #[error("the partition owner refused the request: {0}")]
     Refused(RemoteOperationFailure),
+    /// The owner's node is alive, and could not build the committed graphs. It answers for no
+    /// partition until it loads its graphs, or the schedule names another owner.
+    #[error("the partition owner runs no graph")]
+    OwnerRunsNoGraph,
     #[error("the partition owner returned an unexpected answer")]
     UnexpectedAnswer,
+    #[error("the move that asked for the partition's registry has ended")]
+    MoveEnded,
     #[error("this node's table of the partition does not name the branch")]
     Unnamed,
+}
+
+impl From<BranchExchangeRefusal> for BranchOwnershipError {
+    /// What the refusal of a partition's owner means to the node that asked it.
+    fn from(refusal: BranchExchangeRefusal) -> Self {
+        match refusal {
+            BranchExchangeRefusal::RunsNoGraph => Self::OwnerRunsNoGraph,
+            BranchExchangeRefusal::Operation(failure) => Self::Refused(failure),
+        }
+    }
 }
 
 fn partition_key(subject: &BranchPartitionSubject) -> DomainNodeUnitRef {
@@ -1596,16 +1630,17 @@ impl Runtime {
                 .load_full()
                 .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
             let result = if dispatcher.local_node_id() == &owner {
-                self.answer_branch_table_page(request).result
+                self.answer_branch_table_page(&request)
+                    .map_err(BranchOwnershipError::Refused)
             } else {
                 dispatcher
                     .request(&owner, request)
                     .await
                     .change_context(BranchOwnershipError::Request)?
                     .result
+                    .map_err(BranchOwnershipError::from)
             };
-            let answer =
-                result.map_err(|failure| Report::new(BranchOwnershipError::Refused(failure)))?;
+            let answer = result.map_err(Report::new)?;
             if self.branch_partition_owner(subject)? != owner {
                 return Err(Report::new(BranchOwnershipError::Unavailable));
             }
@@ -1638,7 +1673,9 @@ impl Runtime {
         }
     }
 
-    fn branch_partition_owner(
+    /// The node that decides about the branches of the partition `subject`, as this node's service
+    /// of it says.
+    pub(super) fn branch_partition_owner(
         &self,
         subject: &BranchPartitionSubject,
     ) -> error_stack::Result<ClusterNodeName, BranchOwnershipError> {
@@ -1675,14 +1712,16 @@ impl Runtime {
         let result = if owner_local {
             self.answer_branch_ownership(dispatcher.local_node_id(), request)
                 .await
+                .map_err(BranchOwnershipError::Refused)
         } else {
             dispatcher
                 .request(&owner, request)
                 .await
                 .change_context(BranchOwnershipError::Request)?
                 .result
+                .map_err(BranchOwnershipError::from)
         };
-        let answer = result.map_err(|failure| Report::new(BranchOwnershipError::Refused(failure)));
+        let answer = result.map_err(Report::new);
         if let (Some(started), Ok(_)) = (place_started, &answer) {
             tracing::debug!(
                 owner_local,
@@ -1693,7 +1732,7 @@ impl Runtime {
         answer
     }
 
-    /// Called at the entry point while it holds the one source record and its acknowledgement.
+    /// Asks the current owner of the key's partition for the key's branch once.
     pub(super) async fn place_entrypoint_branch(
         &self,
         domain: &DomainName,
@@ -1744,6 +1783,7 @@ impl Runtime {
         Ok(incarnation)
     }
 
+    /// Tells the current owner of the key's partition once that the branch took input.
     pub(super) async fn report_branch_activity(
         &self,
         domain: &DomainName,
@@ -1783,7 +1823,7 @@ impl Runtime {
         )
     )]
     async fn retire_parametrizer_partition_service(&self, key: &DomainNodeUnitRef, persist: bool) {
-        let Some((_, service)) = self.inner.parametrizer_partitions.remove(key) else {
+        let Some(service) = self.withdraw_partition_service(key) else {
             return;
         };
         self.retire_parametrizer_partition_service_handle(service, persist)
@@ -1851,6 +1891,7 @@ impl Runtime {
             .await;
     }
 
+    /// Ends this node's partition services of `domain`, and stores nothing of them.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1924,7 +1965,7 @@ impl Runtime {
             return Ok(FormerPartitionForget::Withheld);
         }
         let claim = service.claim_from(holder);
-        self.request_partition_step(&claim, key, PartitionClaimStep::Forget)
+        self.request_partition_forget(&claim, &ForgetPage::of(key, holder))
             .await?;
         if let Some(owner) = service.owner.lock().await.as_mut()
             && let Some(entry) = owner.table.branches.get_mut(key)
@@ -1946,7 +1987,8 @@ impl Runtime {
     ///
     /// The caller holds the partition's `turn` to claim. The owner is held only to read or change
     /// it, never while another partition answers: that partition may be claiming a key from this
-    /// one, and each then answers the other.
+    /// one, and each then answers the other. No move copies the owner during the turn, so an owner
+    /// that decides when the claim begins still does when it ends.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1962,17 +2004,15 @@ impl Runtime {
         accepted_at: Option<Timestamp>,
     ) -> Result<Option<Unit>, RemoteOperationFailure> {
         let not_ready = || RemoteOperationFailure::not_ready(subject_failure(&service.subject));
-        // An installation may have replaced this service while the caller waited for its turn. The
-        // service that now decides for the partition claims the key itself.
-        let installed = self
-            .branch_partition_service(&service.subject)
-            .map_err(|_| not_ready())?;
-        if installed.generation != service.generation {
-            return Err(not_ready());
-        }
         let transition = {
-            let mut guard = service.owner.lock().await;
-            let owner = guard.as_mut().ok_or_else(not_ready)?;
+            let mut installed = match self.partition_owner_readiness(service).await {
+                OwnerReadiness::Decides(owner) => owner,
+                OwnerReadiness::Rests => return Err(service.resting_refusal()),
+                // An installation may have replaced this service while the caller waited for its
+                // turn. The service that now decides for the partition claims the key itself.
+                OwnerReadiness::NotOwner => return Err(not_ready()),
+            };
+            let owner = &mut *installed;
             let Some(transition) = owner.transition_to_claim(key).cloned() else {
                 return Ok(None);
             };
@@ -2005,6 +2045,10 @@ impl Runtime {
 
     /// Asks the partition that holds `key` outside its place to release it to the partition of
     /// `service`. Returns what it released, or nothing when no other partition holds the key.
+    ///
+    /// Only the partition that may hold the key can say that it does not. The schedule keeps it for
+    /// as long as the transition is in force, so while this node cannot name its owner, whoever
+    /// asks for the key is refused and asks again.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2019,9 +2063,7 @@ impl Runtime {
         key: &BranchKey,
     ) -> Result<Option<ReleasedFromPartition>, RemoteOperationFailure> {
         let subject = &service.subject;
-        let failed = |error: Report<PartitionClaimError>| {
-            RemoteOperationFailure::failed(subject_failure(subject), format!("{error:#}"))
-        };
+        let failed = |error: Report<PartitionClaimError>| service.claim_failure(&error);
         let entity = partition_key(subject).entity.node;
         let holder = if transition.needs_key_lookup() {
             self.locate_partition_key(&subject.domain, &entity, transition, key)
@@ -2033,17 +2075,9 @@ impl Runtime {
         let Some(holder) = holder.filter(|holder| *holder != subject.unit) else {
             return Ok(None);
         };
-        if self
-            .partition_unit_owner(&subject.domain, &entity, holder)
-            .is_err()
-        {
-            // A stopped domain can restart with fewer partitions. Its old units were
-            // retired at STOP, so there is no live branch to claim from them.
-            return Ok(None);
-        }
         let claim = service.claim_from(holder);
         let outcome = self
-            .request_partition_step(&claim, key, PartitionClaimStep::Release)
+            .request_partition_release(&claim, key)
             .await
             .map_err(failed)?;
         match outcome {
@@ -2159,28 +2193,26 @@ impl Runtime {
         subject: &PartitionClaimSubject,
         key: Option<BranchKey>,
         step: PartitionClaimStep,
-    ) -> Result<PartitionClaimOutcome, RemoteOperationFailure> {
+    ) -> Result<PartitionTransitionAnswer, RemoteOperationFailure> {
         let failure_subject = RemoteOperationSubject::Entity {
             domain: subject.domain.clone(),
             entity: subject.entity.clone(),
         };
-        let Some(key) = key else {
+        let (Some(key), Some(partition)) = (key, subject.held_partition()) else {
             return Err(RemoteOperationFailure::rejected(failure_subject));
-        };
-        let partition = BranchPartitionSubject {
-            domain: subject.domain.clone(),
-            parametrizer: ParametrizerName::from(&subject.entity.identifier),
-            unit: subject.holder,
-            epoch: subject.epoch,
         };
         let service = self
             .branch_partition_service(&partition)
             .map_err(|_| RemoteOperationFailure::not_ready(failure_subject.clone()))?;
-        let mut guard = service.owner.lock().await;
-        let owner = guard
-            .as_mut()
-            .ok_or_else(|| RemoteOperationFailure::not_ready(failure_subject.clone()))?;
-        if owner.subject != partition || subject.holder == subject.claimant {
+        let mut installed = match self.partition_owner_readiness(&service).await {
+            OwnerReadiness::Decides(owner) => owner,
+            OwnerReadiness::Rests => return Err(service.resting_refusal()),
+            OwnerReadiness::NotOwner => {
+                return Err(RemoteOperationFailure::not_ready(failure_subject));
+            }
+        };
+        let owner = &mut *installed;
+        if subject.holder == subject.claimant {
             return Err(RemoteOperationFailure::not_ready(failure_subject));
         }
         let Some(transition) = &owner.transition else {
@@ -2188,18 +2220,27 @@ impl Runtime {
             // its partition. Refusing would hold back the claimant's record until its node retires
             // the transition too.
             return Ok(match step {
-                PartitionClaimStep::Release => PartitionClaimOutcome::NotHeld,
-                PartitionClaimStep::Forget => PartitionClaimOutcome::Forgotten,
+                PartitionClaimStep::Release => {
+                    PartitionTransitionAnswer::Claim(PartitionClaimOutcome::NotHeld)
+                }
+                PartitionClaimStep::Forget => PartitionTransitionAnswer::Forgotten,
             });
         };
         let placed_in = transition.unit.current.unit_of(&Some(key.clone())).ok();
         if transition.unit.epoch != subject.epoch || placed_in != Some(subject.claimant) {
             return Err(RemoteOperationFailure::not_ready(failure_subject));
         }
-        let _backup_publication = self.backup_publication(&subject.domain);
-        let (outcome, change) = match step {
-            PartitionClaimStep::Release => owner.release(&key),
-            PartitionClaimStep::Forget => (PartitionClaimOutcome::Forgotten, owner.forget(&key)),
+        // A cut that asked for its instant may have read the claimant's partition before the
+        // claimant took the branch over, so it must still find the branch here.
+        let _backup_publication = self.backup_publication_after_cuts(&subject.domain).await;
+        let (answer, change) = match step {
+            PartitionClaimStep::Release => {
+                let (outcome, change) = owner.release(&key);
+                (PartitionTransitionAnswer::Claim(outcome), change)
+            }
+            PartitionClaimStep::Forget => {
+                (PartitionTransitionAnswer::Forgotten, owner.forget(&key))
+            }
         };
         if matches!(step, PartitionClaimStep::Forget) && change.is_some() {
             self.observe_owned_branch_removed(&subject.domain, &partition.parametrizer, &key, None);
@@ -2207,13 +2248,16 @@ impl Runtime {
         // A released branch is stored even when this release changes nothing, since the one that
         // did may have failed to store it.
         if change.is_some()
-            || matches!(outcome, PartitionClaimOutcome::Released { .. })
+            || matches!(
+                answer,
+                PartitionTransitionAnswer::Claim(PartitionClaimOutcome::Released { .. })
+            )
             || !service.claim_steps_are_settled(owner, self)
         {
             self.settle_claim_step(&service, owner, change.as_ref())
                 .await?;
         }
-        Ok(outcome)
+        Ok(answer)
     }
 
     /// Store the registry of `owner` and offer it to the partition's replicas, unless it is stored as
@@ -2396,16 +2440,16 @@ impl Runtime {
             BranchRegistry::new(),
             nervix_models::CheckpointLineage::new(1).into(),
         );
+        let freeze = OwnershipHandoffFreezeState::of_unit(self, partition_key(&subject));
         let service = ParametrizerPartitionService::new(
-            subject.clone(),
+            subject,
             Some(registry),
             owner,
             RelayPartitioning::Whole,
             1,
+            freeze,
         );
-        self.inner
-            .parametrizer_partitions
-            .insert(partition_key(&subject), service.clone());
+        self.install_partition_service(&service);
         TestBranchPartition { service }
     }
 
@@ -2444,16 +2488,16 @@ impl Runtime {
             unit,
             epoch,
         };
+        let freeze = OwnershipHandoffFreezeState::of_unit(self, partition_key(&subject));
         let service = ParametrizerPartitionService::new(
-            subject.clone(),
+            subject,
             None,
             owner,
             RelayPartitioning::Whole,
             1,
+            freeze,
         );
-        self.inner
-            .parametrizer_partitions
-            .insert(partition_key(&subject), service.clone());
+        self.install_partition_service(&service);
         TestBranchPartition { service }
     }
 }
@@ -2504,6 +2548,7 @@ mod tests {
             lost_owner.clone(),
             RelayPartitioning::Whole,
             1,
+            Default::default(),
         );
         assert!(
             follower.view.load().owner.is_none(),
@@ -2905,6 +2950,7 @@ mod shuttle_tests {
                         ClusterNodeName::parse("node-1").expect("valid owner"),
                         RelayPartitioning::Whole,
                         1,
+                        Default::default(),
                     );
                     let writer = service.clone();
                     let b_writer = b.clone();

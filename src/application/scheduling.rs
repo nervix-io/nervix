@@ -1488,18 +1488,14 @@ impl SessionServiceImpl {
 
     /// Saves everything this stopping node holds, and reports what the save cut.
     ///
-    /// The save holds this node's installation turn while it runs. An installation of the
-    /// committed state would install or restart units while the save stops this node's
-    /// executions, so the save waits for the one under way, and none begins until the save ends;
-    /// terminal teardown then ends the wait of any that asked meanwhile.
+    /// The node goes on installing the committed state until everything it holds rests, because a
+    /// record can wait for an installation: one whose partition moved goes on only once this node
+    /// installed the partition's next owner, and one a hold keeps back only once this node runs
+    /// what the move committed. An installation would install or restart units while the save stops
+    /// this node's executions, so installations end for good before it stops any; terminal
+    /// teardown ends the wait of any application that asks for the turn meanwhile.
     async fn save_local_node_for_shutdown(&self) {
-        let installation_turn = self
-            .inner
-            .runtime_admission
-            .begin_installation(&self.inner.drain_support_shutdown)
-            .await;
         let report = self.save_beside_other_nodes().await;
-        drop(installation_turn);
         for (domain, cuts) in &report.cuts {
             for cut in cuts.list() {
                 Self::report_shutdown_cut(domain, &cut);
@@ -1527,6 +1523,9 @@ impl SessionServiceImpl {
                 "graceful shutdown ended an ingestor's session and cut the payloads its pause \
                  retained"
             ),
+            // A save waits for work in motion. It cuts only what began after its last look: an
+            // attempt of a retry whose destination gave no answer in time, or a relay that took a
+            // batch as the executions were told to stop.
             StopCutReason::Enforcement => warn!(
                 domain = domain.as_str(),
                 entity_kind = %cut.entity.kind.as_ref(),

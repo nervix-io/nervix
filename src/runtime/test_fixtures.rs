@@ -12,7 +12,10 @@
 //! test needs before it can exercise anything. A fixture used by one module belongs in
 //! that module's own test module instead.
 
-use std::{collections::BTreeMap, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
 
@@ -32,7 +35,7 @@ use nervix_models::{
     FieldScope, IngestQuiesceMode, IngestorName, InheritedPartitionOrigin, ModelKind, ModelName,
     NodeParametrization, ParametrizerName, ParseAsType, PartitionEpochNumber, ProcessorOutput,
     ProcessorOutputs, RelayName, ResolvedParametrization, RouteParametrization, SchemaField,
-    SchemaFingerprint, SchemaName, StopEnding, Timestamp,
+    SchemaFingerprint, SchemaName, Statement, StopEnding, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -78,6 +81,7 @@ pub(super) fn scheduled_unit_without_reads(
         reads,
         change_turn: crate::runtime::state_change::ChangeTurn::default(),
         held_rows,
+        told_to_end: CancellationToken::new(),
         task,
     }
 }
@@ -88,6 +92,103 @@ pub(super) fn scheduled_unit_without_reads(
 pub(super) fn continuing_held_rows() -> watch::Receiver<HeldRowOrdering> {
     let (_unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
     held_rows
+}
+
+/// A compiled guest of the unparametrized `counting_guest` processor, with what an instance of one
+/// of its branches starts from.
+pub(super) struct CountingGuest {
+    pub(super) compiled: super::WasmCompiledBranchProcessor,
+    pub(super) module: super::WasmBranchModule,
+    pub(super) limits: nervix_models::WasmProcessorLimits,
+    pub(super) init: nervix_wasm::WasmBranchInit,
+}
+
+impl CountingGuest {
+    /// Compiles a guest whose `nervix_load_state` and `nervix_dump_state` run `load` and `dump`.
+    /// Its every other export succeeds without emitting anything. Its memory starts with one page,
+    /// and its buffer begins at offset 1024.
+    pub(super) async fn compile(
+        executor: &nervix_execution::Executor,
+        load: &str,
+        dump: &str,
+    ) -> Self {
+        let wat = format!(
+            r#"
+            (module
+                (memory (export "memory") 1)
+                (func (export "nervix_buffer_ptr") (result i32) i32.const 1024)
+                (func (export "nervix_alloc") (param i32) (result i32) i32.const 1024)
+                (func (export "nervix_init") (param i32 i32) (result i32) i32.const 0)
+                (func (export "nervix_current_domain_time_nanos") (result i64) i64.const 0)
+                (func (export "nervix_process_batch") (param i32 i32) (result i32) i32.const 0)
+                (func (export "nervix_on_timeout") (param i64) (result i32) i32.const 0)
+                (func (export "nervix_flush") (result i32) i32.const 0)
+                (func (export "nervix_read_emit") (result i32) i32.const 0)
+                (func (export "nervix_dump_state") (result i32) {dump})
+                (func (export "nervix_load_state") (param i32 i32) (result i32) {load})
+                (func (export "nervix_reset_state") (result i32) i32.const 0)
+                (func (export "nervix_describe_state") (result i32) i32.const 0)
+                (func (export "nervix_global_error_ptr") (result i32) i32.const 2048)
+                (func (export "nervix_global_error_len") (result i32) i32.const 0)
+                (func (export "nervix_clear_global_error") (result i32) i32.const 0)
+            )
+            "#
+        );
+        let runtime = nervix_wasm::WasmRuntime::new(nervix_wasm::WasmRuntimeConfig::default())
+            .assured("the default WASM runtime configures");
+        let compiled = runtime
+            .compile_processor(executor, wat)
+            .await
+            .assured("the fixture module compiles");
+        Self {
+            compiled: super::WasmCompiledBranchProcessor {
+                compiled: Arc::new(compiled),
+            },
+            module: super::WasmBranchModule {
+                processor: named("counting_guest"),
+                branch: None,
+                resource: nervix_models::ResourceId::new(
+                    named("events"),
+                    named("counting_guest"),
+                    1,
+                ),
+                file: "guest.wasm".to_string(),
+            },
+            limits: nervix_models::WasmProcessorLimits {
+                max_fuel: nonzero_ext::nonzero!(1_000_000u64),
+                max_memory_bytes: nonzero_ext::nonzero!(16_777_216u64),
+                max_table_elements: 0,
+            },
+            init: nervix_wasm::WasmBranchInit {
+                domain_name: "events".to_string(),
+                domain_type: "runtime".to_string(),
+                branch_key: None,
+                input_schema: nervix_wasm::WasmProcessorSchema {
+                    name: "counts".to_string(),
+                    fields: Vec::new(),
+                },
+                output_schemas: Vec::new(),
+            },
+        }
+    }
+
+    /// An instance that starts without a saved state and takes its memory from `executor`.
+    pub(super) async fn instance(
+        &self,
+        executor: &nervix_execution::Executor,
+    ) -> super::WasmLiveInstance {
+        self.compiled
+            .instantiate_branch(
+                executor,
+                self.module.clone(),
+                self.limits,
+                self.init.clone(),
+                Timestamp::from_unix_nanos(0),
+                None,
+            )
+            .await
+            .assured("a guest whose exports succeed starts")
+    }
 }
 
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
@@ -544,6 +645,58 @@ pub(super) async fn attach_loopback_cluster_over(
     incarnation
 }
 
+/// Makes each of two loopback transports dial the other, as membership does for the nodes of one
+/// cluster.
+pub(super) fn connect_transports(first: &Transport, second: &Transport) {
+    for (dialing, dialled) in [(first, second), (second, first)] {
+        dialing.register_outbound_target(
+            dialled.node_id().clone(),
+            nervix_models::NodeEndpoint::from(dialled.local_addr()),
+        );
+    }
+}
+
+/// What a materialized relay offers its replicas, read in the place of the announcer that would send
+/// it to them. While this holds the relay's announcement, an offer joins it instead of starting an
+/// announcer, so a test sees each offer as soon as it is made.
+pub(super) struct RelayOffers {
+    read: MaterializedRelayStateRead,
+    announcer: Announcer,
+    replicas: BTreeSet<ClusterNodeName>,
+}
+
+impl RelayOffers {
+    /// Reads the offers made from here on of the state `read` reads.
+    pub(super) fn of(read: &MaterializedRelayStateRead) -> Self {
+        let mut offers = Self {
+            read: read.clone(),
+            announcer: Self::announcer(read),
+            replicas: BTreeSet::from([named("node-2")]),
+        };
+        // What came before, the revision this reader itself began with included, is not reported.
+        offers.newest();
+        offers
+    }
+
+    /// Takes the relay's announcement, for revision 0, which no replica lacks.
+    fn announcer(read: &MaterializedRelayStateRead) -> Announcer {
+        read.replication()
+            .offer(0)
+            .assured("no other announcer of the relay runs beside this reader")
+    }
+
+    /// The newest revision offered since this was last asked, or `None` when nothing newer was.
+    pub(super) fn newest(&mut self) -> Option<u64> {
+        let mut newest = None;
+        while let AnnouncerStep::Offer { revision, .. } = self.announcer.next(&self.replicas) {
+            newest = Some(revision);
+        }
+        // An announcement ends once nobody is left to offer it to.
+        self.announcer = Self::announcer(&self.read);
+        newest
+    }
+}
+
 /// The owner of a partition on another node, which takes every question about its branches and
 /// answers none, as an owner does that is itself held up while its connection stays alive.
 pub(super) struct SilentOwner {
@@ -553,6 +706,8 @@ pub(super) struct SilentOwner {
     /// Kept so that the owner's listener stays up for as long as the test runs.
     _transport: Transport,
     asked: watch::Receiver<bool>,
+    /// Whether the owner's node lost its graphs, so that it answers after all: with nothing.
+    without_graphs: watch::Sender<bool>,
 }
 
 impl SilentOwner {
@@ -563,11 +718,21 @@ impl SilentOwner {
         let node = named::<ClusterNodeName>("node-2");
         let transport = authority.interconnect("test", &node).await;
         let (asking, asked) = watch::channel(false);
+        let (without_graphs, runs_no_graph) = watch::channel(false);
         transport
             .register_handler::<nervix_interconnect::BranchOwnershipRequest, _, _>(
                 move |_context, _request| {
                     asking.send_replace(true);
-                    std::future::pending()
+                    let mut runs_no_graph = runs_no_graph.clone();
+                    async move {
+                        runs_no_graph
+                            .wait_for(|runs_no_graph| *runs_no_graph)
+                            .await
+                            .assured("the owner lives as long as the test asks it");
+                        nervix_interconnect::BranchOwnershipResponse {
+                            result: Err(nervix_interconnect::BranchExchangeRefusal::RunsNoGraph),
+                        }
+                    }
                 },
             )
             .expect("the owner registers its handler once");
@@ -579,7 +744,14 @@ impl SilentOwner {
             local,
             _transport: transport,
             asked,
+            without_graphs,
         }
+    }
+
+    /// From now on the owner's node runs no graph, as one that restarted and could not build the
+    /// committed ones, and says so to everybody who asks or has asked.
+    pub(super) fn lose_graphs(&self) {
+        self.without_graphs.send_replace(true);
     }
 
     /// Waits until this owner was asked about a branch.
@@ -598,6 +770,77 @@ impl SilentOwner {
                 .local
                 .node_id()
                 .clone()]));
+    }
+}
+
+/// A planned move of a partition whose owner is on this node, from the copy of the owner's registry
+/// on. The owner rests until the move ends.
+pub(super) struct RestingOwner {
+    runtime: Runtime,
+    domain: DomainName,
+    /// What the move holds: the partition's unit alone.
+    targets: EntityGateTargets,
+    coordination: CoordinationIdentity,
+}
+
+impl RestingOwner {
+    /// Holds the only partition of `parametrizer` and copies its owner's registry, as the leader of
+    /// the move asks this node to.
+    pub(super) async fn copied_from(
+        runtime: &Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+    ) -> Self {
+        let partition = NodeRef::new(ModelKind::Parametrizer, ModelName::from(parametrizer));
+        let targets =
+            EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), Unit::SINGLE)]);
+        let coordination = CoordinationIdentity::new(named("node-1"), 1, 1);
+        let held = runtime.freeze_drained_ownership_handoff(&coordination, domain, &[], &targets);
+        assert!(
+            held.is_drained(),
+            "no relay feeds a parametrizer, so its hold has nothing to wait for"
+        );
+        runtime
+            .copy_parametrizer_partition_for_move(&coordination, domain, &partition, Unit::SINGLE)
+            .await
+            .expect("the move holds the partition it copies");
+        Self {
+            runtime: runtime.clone(),
+            domain: domain.clone(),
+            targets,
+            coordination,
+        }
+    }
+
+    /// Whether a question on this node watches for the end of the move.
+    pub(super) fn is_waited_for(&self) -> bool {
+        self.runtime
+            .inner
+            .handoff_releases
+            .is_awaited(nervix_interconnect::HandoffRelease::ServicesChanged)
+    }
+
+    /// Waits until a question on this node watches for the end of the move.
+    pub(super) async fn until_waited_for(&self) {
+        timeout(Duration::from_secs(30), async {
+            while !self.is_waited_for() {
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a question meets the owner that rests");
+    }
+
+    /// Ends the move without another owner, as this node does once the move is given up.
+    pub(super) fn give_up(self) {
+        let node = &self.runtime.inner;
+        Runtime::lift_ownership_freeze(
+            &node.frozen_ownership_handoff_entities,
+            &node.handoff_releases,
+            &self.domain,
+            &self.targets,
+            &self.coordination,
+        );
     }
 }
 
@@ -767,12 +1010,18 @@ pub(super) fn publish_state_identity(
     kind: ModelKind,
     identifier: impl Into<ModelName>,
 ) {
+    let node = nervix_models::DomainNodeRef::node_in(domain.clone(), kind, identifier.into());
+    publish_unit_state_identity(runtime, DomainNodeUnitRef::single(node));
+}
+
+/// The same for `unit`, one of the units its node runs as.
+pub(super) fn publish_unit_state_identity(runtime: &super::Runtime, unit: DomainNodeUnitRef) {
     let mut wasm_state_generations = None;
-    if kind == ModelKind::WasmProcessor {
+    if unit.entity.kind() == ModelKind::WasmProcessor {
         wasm_state_generations = Some(nervix_models::WasmStateGenerations::first());
     }
-    runtime.publish_state_assignment(
-        nervix_models::DomainNodeRef::node_in(domain.clone(), kind, identifier.into()),
+    runtime.publish_unit_state_assignment(
+        unit,
         ScheduledStateAssignment {
             checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: super::ScheduledStateIdentity {
@@ -1118,49 +1367,6 @@ pub(super) fn test_optional_schema(fields: &[OptionalTestField]) -> Arc<super::C
             })
             .collect(),
     }))
-}
-
-/// A guest whose `nervix_load_state` runs `load`, and whose every other export succeeds without
-/// emitting anything.
-pub(super) fn quiet_wasm_guest(load: &str) -> String {
-    format!(
-        r#"
-        (module
-            (memory (export "memory") 1)
-            (func (export "nervix_buffer_ptr") (result i32) i32.const 1024)
-            (func (export "nervix_alloc") (param i32) (result i32) i32.const 1024)
-            (func (export "nervix_init") (param i32 i32) (result i32) i32.const 0)
-            (func (export "nervix_current_domain_time_nanos") (result i64) i64.const 0)
-            (func (export "nervix_process_batch") (param i32 i32) (result i32) i32.const 0)
-            (func (export "nervix_on_timeout") (param i64) (result i32) i32.const 0)
-            (func (export "nervix_flush") (result i32) i32.const 0)
-            (func (export "nervix_read_emit") (result i32) i32.const 0)
-            (func (export "nervix_dump_state") (result i32) i32.const 0)
-            (func (export "nervix_load_state") (param i32 i32) (result i32) {load})
-            (func (export "nervix_reset_state") (result i32) i32.const 0)
-            (func (export "nervix_describe_state") (result i32) i32.const 0)
-            (func (export "nervix_global_error_ptr") (result i32) i32.const 2048)
-            (func (export "nervix_global_error_len") (result i32) i32.const 0)
-            (func (export "nervix_clear_global_error") (result i32) i32.const 0)
-        )
-        "#
-    )
-}
-
-/// `wat` compiled as the module of a WASM processor.
-pub(super) async fn compiled_wasm_guest(
-    executor: &Executor,
-    wat: String,
-) -> WasmCompiledBranchProcessor {
-    let runtime = WasmRuntime::new(WasmRuntimeConfig::default())
-        .assured("the default WASM runtime configures");
-    let compiled = runtime
-        .compile_processor(executor, wat)
-        .await
-        .assured("the fixture module compiles");
-    WasmCompiledBranchProcessor {
-        compiled: Arc::new(compiled),
-    }
 }
 
 pub(super) async fn wasm_input_for_records(
@@ -1645,6 +1851,22 @@ pub(super) fn scheduled_model(model: nervix_models::Model) -> NodeSchedule {
         )
 }
 
+/// The graph node that `statement` creates, scheduled as [`scheduled_model`] schedules its Model.
+/// The statement names no resource.
+pub(super) fn scheduled_statement(statement: &str) -> NodeSchedule {
+    let Statement::Create(created) = nervix_plexus::statement::parse_statement(statement)
+        .assured("the fixture uses complete current statements")
+    else {
+        panic!("the fixture only creates graph Models");
+    };
+    let model: nervix_models::Model = (*created.body)
+        .try_map_resource_versions(|_, _| -> Result<u64, std::convert::Infallible> {
+            unreachable!("these literal statements bind no resources")
+        })
+        .assured("models without resource references need no resolution");
+    scheduled_model(model)
+}
+
 /// `domain` with `by_tenant`, a parametrizer of one partition which `owner` owns.
 pub(super) fn scheduled_single_partition(domain: &DomainName, owner: &str) -> ScheduledDomain {
     let owner = named::<ClusterNodeName>(owner);
@@ -1747,6 +1969,49 @@ pub(super) fn install_test_domain_execution(
     );
 }
 
+/// One record a domain keeps in motion until this node installs the revision it waits for, as a
+/// record whose partition moved does.
+pub(crate) struct RecordInMotion {
+    runtime: Runtime,
+    work: NodeQuiesceWorkGuard,
+}
+
+impl RecordInMotion {
+    /// Ends the application of `revision`, which installs `domain` on `runtime` with one record in
+    /// motion.
+    #[cfg(feature = "shuttle")]
+    pub(crate) fn installed_by(runtime: &Runtime, domain: &DomainName, revision: u64) -> Self {
+        let record = Self::run(runtime, domain);
+        runtime.record_applied_runtime_revision(revision, []);
+        record
+    }
+
+    /// Runs `domain` on `runtime` with one record in motion.
+    pub(crate) fn run(runtime: &Runtime, domain: &DomainName) -> Self {
+        install_test_domain_execution(
+            runtime,
+            domain,
+            test_event_relays(&["orders"]),
+            DomainRoutingSnapshot::default(),
+        );
+        let counters = runtime.node_quiesce_counters(
+            domain,
+            NodeRef::new(ModelKind::Junction, named::<ModelName>("route")),
+        );
+        Self {
+            runtime: runtime.clone(),
+            work: NodeQuiesceWorkGuard::begin(counters),
+        }
+    }
+
+    /// Ends the application of `revision`, which lets the record go on and leave the node.
+    pub(crate) fn apply(self, revision: u64) {
+        let Self { runtime, work } = self;
+        runtime.record_applied_runtime_revision(revision, []);
+        drop(work);
+    }
+}
+
 /// The revision of `domain` that schedules no node and commits `topology`, as the cluster commits
 /// the partitions it observed for the domain's ingestors.
 pub(super) fn test_topology_revision(
@@ -1821,6 +2086,46 @@ fn install_test_execution(
             tasks: Vec::new(),
         },
     );
+}
+
+/// A planned move that has frozen the unit it moves, as a move does before it captures the unit's
+/// state for the next owner.
+pub(super) struct FreezingMove {
+    coordination: CoordinationIdentity,
+    freeze: Arc<OwnershipHandoffFreezeState>,
+}
+
+impl FreezingMove {
+    /// Freezes `unit` on `runtime`'s node once the unit has no work left. A unit that still has
+    /// some stays as it is, and its move would look again once that work ended.
+    pub(super) fn begin(runtime: &Runtime, unit: &DomainNodeUnitRef) -> Option<Self> {
+        let coordination = CoordinationIdentity::new(named("coordinator"), 1, 1);
+        let member = NodeUnitRef::new(unit.entity.node.clone(), unit.unit);
+        let drained = runtime.freeze_drained_ownership_handoff(
+            &coordination,
+            &unit.entity.domain,
+            &[],
+            &EntityGateTargets::Units(vec![member]),
+        );
+        if !drained.is_drained() {
+            return None;
+        }
+        let freeze = runtime
+            .inner
+            .frozen_ownership_handoff_entities
+            .get(unit)
+            .assured("a drained unit was frozen just above")
+            .clone();
+        Some(Self {
+            coordination,
+            freeze,
+        })
+    }
+
+    /// Gives the move up, so the unit goes on where it is.
+    pub(super) fn give_up(self) {
+        self.freeze.remove(&self.coordination);
+    }
 }
 
 /// Schedules the parametrizer `by_tenant` in `domain`, through which a node finds the partition
@@ -2620,7 +2925,7 @@ pub(crate) fn picked<T: Copy>(choices: &[T]) -> T {
 /// takes far fewer turns than the work it meets, so without them nearly every schedule finds that
 /// work where it waited as the race began, and none finds it further on.
 #[cfg(feature = "shuttle")]
-pub(super) async fn let_the_raced_work_go_on() {
+pub(crate) async fn let_the_raced_work_go_on() {
     use shuttle::rand::{Rng as _, thread_rng};
 
     const MOST_TURNS: usize = 64;

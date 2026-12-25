@@ -15,23 +15,15 @@ use super::*;
 
 impl Runtime {
     /// The owner that decides a place request of `source` for `key`, checked against the request
-    /// each time its lock was taken for it.
-    fn placing_owner<'owner>(
+    /// each time its lock is taken for it.
+    async fn placing_owner<'service>(
         &self,
-        service: &ParametrizerPartitionService,
-        owner: &'owner mut Option<ParametrizerPartition>,
-        subject: &BranchPartitionSubject,
+        service: &'service ParametrizerPartitionService,
         key: &BranchKey,
         source: &ClusterNodeName,
-    ) -> Result<&'owner mut ParametrizerPartition, RemoteOperationFailure> {
-        let rejected = || RemoteOperationFailure::rejected(subject_failure(subject));
-        if !self.serves_branch_partition(subject) {
-            return Err(rejected());
-        }
-        let owner = owner.as_mut().ok_or_else(rejected)?;
-        if &owner.subject != subject {
-            return Err(rejected());
-        }
+    ) -> Result<InstalledOwner<'service>, RemoteOperationFailure> {
+        let subject = &service.subject;
+        let mut owner = self.partition_owner_for_request(service).await?;
         // This node may have prepared a newer epoch than the source still runs.
         // Validate against the requested service's layout, not the node's newest
         // execution, while the old service remains available.
@@ -40,7 +32,7 @@ impl Runtime {
             .unit_of(&Some(key.clone()))
             .is_ok_and(|unit| unit == subject.unit);
         if !belongs {
-            return Err(rejected());
+            return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
         }
         if owner.table.is_draining(key) {
             return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
@@ -84,20 +76,15 @@ impl Runtime {
             .ok()
             .flatten()
             .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-        let mut guard = nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "one partition owner lock serializes a new-key place request with expiry and reports",
-            service.owner.lock().await,
-        );
-        let owner = self.placing_owner(&service, &mut guard, &subject, &key, &source)?;
+        let mut owner = self.placing_owner(&service, &key, &source).await?;
         if !owner.placing_takes_turn(&key) {
             return self
-                .place_and_publish(&service, owner, &subject, key, accepted_at)
+                .place_and_publish(&service, &mut owner, &subject, key, accepted_at)
                 .await;
         }
         // The partition that has to answer a claim may be asking this one for another key, and that
         // answer takes the owner. So whoever has the turn leaves the owner free meanwhile.
-        drop(guard);
+        drop(owner);
         let turn = nervix_primitives::expect_lint!(
             nervix::sync_acquisition,
             "a new key waits for its partition's turn at most once per place request during the \
@@ -111,17 +98,11 @@ impl Runtime {
             self.claim_partition_key(&service, &turn, &key, Some(accepted_at)),
         )
         .await?;
-        let mut guard = nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "one more partition owner lock per place request that took its partition's turn \
-             during the current repartition epoch",
-            service.owner.lock().await,
-        );
-        let owner = self.placing_owner(&service, &mut guard, &subject, &key, &source)?;
+        let mut owner = self.placing_owner(&service, &key, &source).await?;
         let placed = self
-            .place_and_publish(&service, owner, &subject, key.clone(), accepted_at)
+            .place_and_publish(&service, &mut owner, &subject, key.clone(), accepted_at)
             .await?;
-        drop(guard);
+        drop(owner);
         if let Some(former) = former {
             // The owner keeps its mark until the former partition confirms, so its maintenance
             // asks again.
@@ -214,21 +195,8 @@ impl Runtime {
             .ok()
             .flatten()
             .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-        let mut owner = nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "one partition owner lock records the follower's accepted input against the current \
-             incarnation",
-            service.owner.lock().await,
-        );
-        if !self.serves_branch_partition(&subject) {
-            return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-        }
-        let owner = owner
-            .as_mut()
-            .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-        if owner.subject != subject {
-            return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-        }
+        let mut owner = self.partition_owner_for_request(&service).await?;
+        let owner = &mut *owner;
         let _backup_publication = self.backup_publication(&subject.domain);
         if source != BranchActivitySource::GeneratorOutput {
             let (reported, publication) = owner.report(&key, incarnation, accepted_at);
@@ -307,15 +275,9 @@ impl Runtime {
     /// every shared command stream is holding a branch placement request open.
     pub(crate) fn answer_branch_table_page(
         &self,
-        request: BranchTablePageRequest,
-    ) -> BranchOwnershipResponse {
-        BranchOwnershipResponse {
-            result: self.answer_branch_table_query(
-                &request.subject,
-                request.version,
-                request.offset,
-            ),
-        }
+        request: &BranchTablePageRequest,
+    ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
+        self.answer_branch_table_query(&request.subject, request.version, request.offset)
     }
 
     /// Read a page without taking the owner's placement lock. The owner may be waiting for this

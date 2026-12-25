@@ -784,13 +784,19 @@ connection, retry and deadline limits.
   `ON REJECTED STATE RESET` and thereby spends that lifetime's single recovery attempt. Owner loss
   without a surviving checkpoint of the current state generation, or whose recovery the new owner
   cannot prepare, resets the affected branches; a returning former owner or stale replica never
-  restores the state of a replaced generation. Treat a WASM processor's input
-  acknowledgement as released only after the guest-state checkpoint covering it reached the owner's
-  stable storage and every replica the schedule assigns, unless the processor is `DETACHED`, whose
-  input relay fan-out acknowledges upstream; a failed checkpoint negatively
-  acknowledges its inputs and recreates the guest from the last completed checkpoint. Output is
-  dispatched before its checkpoint completes, so a redelivered input can emit again: the path stays
-  at least once, and a guest that must not double-count redelivered input has to recognize it.
+  restores the state of a replaced generation. A WASM processor acknowledges an input
+  once the callback's deliveries succeeded and the guest's state is saved in the owner's memory,
+  unless the processor is `DETACHED`, whose input relay fan-out acknowledges upstream. It waits for
+  no disk and no replica, as a window or a deduplicator does: the copy to the replicas follows
+  within about one `--runtime-state-publication-interval`, one second by default, and the disk
+  write within one `RUNTIME_STATE_SNAPSHOT_INTERVAL`, thirty seconds by default. A planned stop,
+  restart, move or backup loses no state. Losing the owner loses the changes since the last copy,
+  and a process crash without a replica those since the last disk write, although their sources
+  were answered and send nothing again; say so when a user picks the replica count or the interval
+  of a processor that must not lose state. A failed callback, a failed save included, negatively
+  acknowledges its inputs, and the guest continues from its newest save. Output leaves before that
+  save, so a redelivered input can emit again: the path stays at least once, and a guest that must
+  not double-count redelivered input has to recognize it.
 - Paced ingestors declare their timestamp source.
 - External sensitive values use the required explicit leakage operation.
 - Transactions queue only the bound domain's replicated configuration statements. Commit progress
@@ -846,10 +852,11 @@ Choose checks relevant to the configured graph:
   `DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];`
   remove the rows the same condition lists in a `SHOW`. Check the reply per partition, and run the
   `SHOW` again to see what a cancelled or failed statement left.
-- `SHOW WASM PROCESSOR <processor> STATE;` reads guest-state lifetimes, resets, recoveries and
-  every selected branch's checkpoint at each unit's owner, with the same selection and paging
-  clauses, and the guest's own description of each committed checkpoint: section names, fields,
-  types and row counts, never a value, because guest state is always sensitive.
+- `SHOW WASM PROCESSOR <processor> STATE;` reads guest-state lifetimes, resets, recoveries and, at
+  each unit's owner, how far every selected branch's newest save has been copied to the owner's disk
+  and to each replica, with the same selection and paging clauses, and the guest's own description
+  of that save: section names, fields, types and row counts, never a value, because guest state is
+  always sensitive.
 - `DESCRIBE INGESTOR`, `DESCRIBE JUNCTION`, other processor-specific `DESCRIBE` commands, and
   `DESCRIBE EMITTER` inspect runtime state and edge metrics. `SHOW INGESTORS;` lists every ingestor
   with the connector and entity it reads (`from=<CONNECTOR> <ENTITY>`), its owner and state, and a
@@ -885,8 +892,14 @@ Choose checks relevant to the configured graph:
   Materialized capture also refuses insufficient overlapping bulk memory; release competing bulk
   work and send a fresh backup rather than extending `TIMEOUT`. Read the backup chapter's capacity
   failures before sizing or retrying a capture.
-  `WITHOUT PAUSE` reads published checkpoints while execution continues; `WITHOUT STATE` captures
-  only configuration. `DESCRIBE BACKUP '<file>';` verifies one offline in `nervix-cli` and inventories
+  `WITHOUT PAUSE` reads the state each branch published last, a WASM guest's newest save included,
+  while execution continues, and reads the domain again when a statement, a move or a failover
+  changed it meanwhile. A domain that keeps changing for the cluster's `DOMAIN_DRAIN_TIMEOUT`, 30
+  seconds by default, fails such a backup, which names the last change; send it once the changes are
+  done, or send a normal backup. While a partition count changes, an archive taken `WITHOUT PAUSE`
+  can lack a branch that is on its way between two nodes. A normal backup holds it.
+  `WITHOUT STATE` captures only configuration.
+  `DESCRIBE BACKUP '<file>';` verifies one offline in `nervix-cli` and inventories
   its state, domains, users, and resource versions. Treat an archive as a secret. Kafka offset and
   branch lifecycle sections stream within the 32 MiB bulk budget up to the 64 MiB record limit;
   their conversion is charged to the node's `restore_metadata` grant, sized below.
@@ -977,6 +990,11 @@ Choose checks relevant to the configured graph:
   [the membership status contract](https://docs.nervix.io/consensus-storage-and-replication.html#follower-catch-up-and-learner-promotion)
   when deciding whether an observed voter list has converged; a joint configuration's union is
   insufficient.
+- Its `[graphs]` section says which revision's graphs the answering node has loaded.
+  `loaded_revision=none` means that this node runs no graph, for example after an upgrade to a
+  version that refuses a stored one; `[warnings]` then names the domain and the reason. Ask the node
+  in question itself. [The Registry View](../../../../docs/src/control-plane.md#the-registry-view)
+  says what the other nodes do meanwhile and what repairs it.
 - For the public identity that `DESCRIBE CLUSTER;` reports, read
   [Permanent Cluster Identity](../../../../docs/src/node-settings.md#permanent-cluster-identity).
   Read [What A Restore Recreates](../../../../docs/src/backup-and-restore.md#what-a-restore-recreates)

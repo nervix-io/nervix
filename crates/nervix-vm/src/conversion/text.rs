@@ -35,8 +35,8 @@ use arrow_array::{
     Array, ArrowPrimitiveType, BooleanArray, PrimitiveArray, StringArray, TimestampNanosecondArray,
     builder::StringBuilder,
     types::{
-        Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
-        TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+        Decimal128Type, Decimal256Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+        Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
     },
 };
 use arrow_buffer::{
@@ -48,10 +48,12 @@ use chrono::{
 };
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_models::{DecimalDigits, DecimalTextRefusal, DecimalType, DecimalValue, DecimalWidth};
 use thiserror::Error;
 
 use super::{
     ConversionDefect, Converted, Disclosure, ShownInstant, ShownNumber, ShownText, TextReader,
+    decimal,
     numbers::{SourceFloat, SourceInteger, utc_instants},
     unsupported,
 };
@@ -86,7 +88,26 @@ pub(crate) enum TextDefect {
 /// and nothing else.
 fn writes_an_integer(text: &str) -> bool {
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    has_digits(digits)
+}
+
+fn has_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+pub(crate) fn read_decimal(
+    text: &str,
+    digits: DecimalDigits,
+) -> Result<DecimalValue, DecimalTextRefusal> {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let valid = match unsigned.split_once('.') {
+        Some((whole, fraction)) => has_digits(whole) && has_digits(fraction),
+        None => has_digits(unsigned),
+    };
+    if !valid {
+        return Err(DecimalTextRefusal::Unreadable);
+    }
+    DecimalValue::read(text, digits)
 }
 
 /// Why the standard reader refused `text` as an integer. It reads exactly an optional sign and
@@ -302,10 +323,10 @@ pub(super) fn read(
         RegisterType::Float64 => read_numbers::<Float64Type>(values),
         RegisterType::Boolean => read_booleans(values),
         RegisterType::Datetime => read_instants(values),
+        RegisterType::Decimal(decimal) => read_decimals(values, decimal),
         RegisterType::Utf8
         | RegisterType::Binary
         | RegisterType::Duration
-        | RegisterType::Decimal(_)
         | RegisterType::Generic => {
             return Err(unsupported(values.data_type().clone(), target));
         }
@@ -342,11 +363,30 @@ pub(super) fn defect(
                 instant: disclosure.show(|| ShownInstant::Written(ShownText::of(text))),
             }),
         },
+        RegisterType::Decimal(decimal) => read_decimal(text, decimal.digits())
+            .err()
+            .map(|refusal| decimal_defect(text, refusal, disclosure)),
         RegisterType::Utf8
         | RegisterType::Binary
         | RegisterType::Duration
-        | RegisterType::Decimal(_)
         | RegisterType::Generic => None,
+    }
+}
+
+pub(super) fn decimal_defect(
+    text: &str,
+    refusal: DecimalTextRefusal,
+    disclosure: Disclosure,
+) -> ConversionDefect {
+    let shown = || disclosure.show(|| ShownNumber::Written(ShownText::of(text)));
+    match refusal {
+        DecimalTextRefusal::Unreadable => unreadable(TextReader::Decimal, text, disclosure),
+        DecimalTextRefusal::LostDigit { .. } => {
+            ConversionDefect::FractionalDigitWouldBeLost { number: shown() }
+        }
+        DecimalTextRefusal::TooManyDigits { .. } => {
+            ConversionDefect::NumberDoesNotFit { number: shown() }
+        }
     }
 }
 
@@ -375,7 +415,7 @@ struct ReadValues<N> {
 }
 
 impl<N: Copy + Default> ReadValues<N> {
-    fn of(values: &StringArray, read: impl Fn(&str) -> Result<N, TextDefect>) -> Self {
+    fn of<E>(values: &StringArray, read: impl Fn(&str) -> Result<N, E>) -> Self {
         let rows = values.len();
         // Every row starts at the default, which a null row and a failed row keep, so only the
         // texts present are read, one by one through the validity bitmap.
@@ -463,6 +503,26 @@ where
     }
 }
 
+fn read_decimals(values: &StringArray, target: DecimalType) -> Converted {
+    let digits = target.digits();
+    match target.width() {
+        DecimalWidth::Bits128 => {
+            let read = ReadValues::of(values, |text| {
+                read_decimal(text, digits).map(decimal::narrow)
+            });
+            let (column, failed) = read.into_column::<Decimal128Type>(values.nulls());
+            decimal::column(column, target, failed)
+        }
+        DecimalWidth::Bits256 => {
+            let read = ReadValues::of(values, |text| {
+                read_decimal(text, digits).map(DecimalValue::unscaled)
+            });
+            let (column, failed) = read.into_column::<Decimal256Type>(values.nulls());
+            decimal::column(column, target, failed)
+        }
+    }
+}
+
 fn read_booleans(values: &StringArray) -> Converted {
     let read = ReadValues::of(values, bool::read_text);
     // A failed text holds `false`, the default of `BOOL`, beneath its null.
@@ -506,7 +566,7 @@ const WRITTEN_VALUE_BYTES_ESTIMATE: usize = 8;
 
 /// A column of the text `write` writes for each value of a column of `rows` rows, with a null
 /// for each null value. Each value stands for `rows_per_value` rows of the batch.
-fn write_column<V>(
+pub(super) fn write_column<V>(
     rows: usize,
     values: impl Iterator<Item = Option<V>>,
     rows_per_value: NonZeroUsize,

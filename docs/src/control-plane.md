@@ -144,9 +144,77 @@ status and the listeners. It makes no graph decision. A read command that answer
 registry waits for the view; `SHOW CLUSTER STATUS` answers at once and leaves out the node-rule
 judgements it cannot make yet, and completion and choices report their lookup failed. Decisions the
 leader plans from committed inputs build the graph of those inputs' Models, taking the view's graph
-when it holds exactly those Models. The committed Models of a domain that do not build into a graph
-fail the installation that reads them, naming the domain and the revision; the node keeps the view
-it had and tries again when the next change commits.
+when it holds exactly those Models.
+
+A node is not ready before its first view: its `/readyz` answers 503 until it has published one. A
+cluster with no domains has a view too, an empty one, so its nodes become ready like any other. A
+node that has published a view stays ready while it runs, whatever a later revision holds.
+
+The committed Models of a domain that do not build into a graph fail the installation that reads
+them. A cluster can hold such Models when a node runs a version whose rules are stricter than those
+of the version that committed them, as during a rolling update. One view holds every domain, so one
+domain that does not build keeps the whole revision from being installed on that node:
+
+- A node that has published a view keeps it and runs the graphs of the revision it had.
+- A node that has published none, because it has just started, runs no graph and is not ready.
+
+A build reads nothing but the revision, so building the same revision again would fail the same way.
+The node tries again when the next change commits, and never on a timer. It logs the domain and the
+reason once, and again when either changes.
+
+The `[graphs]` section of `SHOW CLUSTER STATUS` says which revision's graphs the answering node has
+loaded, and the domain that kept it from loading a newer one. `[warnings]` gives the reason:
+
+```text
+[graphs]
+- node=node-3 loaded_revision=none refused_revision=43 refused_domain=orders
+[warnings]
+- node 'node-3' has loaded no graph: domain 'orders' does not build: <reason>
+```
+
+The section describes the answering node alone, so ask the node in question. The same facts travel
+in the typed result of the command, described in [Cluster
+Status](client-session-protocol.md#cluster-status).
+
+#### A Node That Runs No Graph
+
+A node that started with committed Models it cannot build answers, votes and applies the log, and
+runs nothing. To everything that runs graphs, the cluster treats it like a node that is down, so the
+others keep running and changing their graphs without it:
+
+- **Changes.** The node tells the leader which revision it refused, in its [progress
+  record](command-completion.md#application-progress). A change waits for every live node to apply
+  it, and this node has nothing to apply for a revision it refused, so the change does not wait for
+  it any longer.
+- **Placement.** The scheduler gives it no work and no replicas, and moves the work it owned to
+  nodes that run graphs, as it does for a [lost run](#planned-ownership-handoffs-and-failover). A
+  unit with a live replica continues from it. A unit without one starts again on another node
+  without the state the node holds. The records other nodes send to a relay it still owns wait there
+  until the move, and then go to the relay's new owner exactly once.
+- **Branches.** The owner of a [parametrizer
+  partition](interconnect.md#parametrizer-partition-decisions) answers a record once every follower
+  knows its branch, and waits for no follower that runs no graph. The records of a partition this
+  node owned wait until the partition has moved.
+- **Clocks.** It produces no domain clock.
+- **Backups.** A [backup](./backup-and-restore.md) asks only the nodes that own state of its domain in
+  the committed schedule. This node is given no work, so a healthy domain is backed up without it.
+  While the schedule still places state of the domain on it, its refusal fails the backup.
+- **Leadership.** It still votes, so an election can make it the leader. A leader without graphs
+  moves no work and answers a committed change of a graph as failed, so it asks the voters to elect
+  another node: the first in name order that is live, is not stopping and has reported that it runs
+  graphs. Every node reports its progress to a new leader at once, so this follows the election
+  directly. If that node does not win, the others elect a leader once their election timeout has
+  passed, as after a leader's crash.
+
+This lasts until the node prepares a revision that builds, and then it takes work like any other
+node. Two things bring that about:
+
+- A change of the refused domain that leaves Models this node can build. Only a leader that accepts
+  the domain as it is can commit one. The refusing node then loads every graph without a restart.
+- Starting the node on a version that accepts every committed graph.
+
+While no voter runs graphs, nothing could take the work and no other leader could do more, so
+everything stays where it is.
 
 ### The Leader's Maintenance
 
@@ -720,7 +788,7 @@ processor. A one-branch gate waits for dispatches already admitted to that branc
 branches open; the unparametrized and all-branches forms select their complete declared scope. The owner
 then drains accepted input and stops each selected branch task at its serialized callback boundary.
 Completed callbacks and their buffered output are finalized once through the ordinary output,
-checkpoint, and acknowledgement paths. Work still suspended on a materialized dependency is
+save, and acknowledgement paths. Work still suspended on a materialized dependency is
 discarded with the old task and negatively acknowledged, and old timeout handles are cancelled.
 
 Before changing durable state, the owner creates a fresh guest for every selected live branch,
@@ -731,26 +799,29 @@ stored checkpoints, and branch lifetimes remain unchanged.
 Publication is a two-phase schedule transition identified by the administrative command's stable
 execution reference:
 
-1. `Publishing` advances the selected branch generation in the Raft-backed schedule. Every live
-   replica installs the new state identity before the owner while the selected relay scope remains
-   gated. This ordered local activation does not wait on the ordinary cluster runtime-revision
-   barrier, because a failed owner checkpoint leaves that same barrier incomplete. This is the
-   point of no return: checkpoints and replica state of the replaced generation can no longer
-   address current state.
-2. The owner installs the selected fresh branch tasks, durably publishes their branch lifecycle,
-   writes each initial guest checkpoint, and waits for every assigned replica. Only then does the
-   coordinator publish `Ready` and release the gates.
+1. `Publishing` advances the selected branch generation in the Raft-backed schedule. The coordinator
+   asks every live replica to install the new state identity before it asks the owner, while the
+   selected relay scope remains gated. This ordered local activation does not wait on the ordinary
+   cluster runtime-revision barrier, because an owner that cannot start its fresh guests leaves that
+   same barrier incomplete. Every node also installs the committed schedule on its own, so an owner
+   can be ahead of a slower replica, which copies the new generation once it has installed it too.
+   This is the point of no return: checkpoints and replica state of the replaced generation can no
+   longer address current state.
+2. The owner makes each fresh guest's first save the newest save of the new generation, in memory,
+   and installs the selected fresh branch tasks. The coordinator then publishes `Ready` and releases
+   the gates. No replica and no disk is waited for: the lifecycle and the saves of the new lifetime
+   are copied afterwards, as those of any branch.
 
 A failure before `Publishing` preserves the previous lifetime. A failure after it reports that the
 reset is committed but not usable and leaves the scope fenced. Repeating the same execution
-reference resumes the same generation and missing durability work; it does not start another
-lifetime. Restart, leadership change, and owner recovery read the published phase and follow the
-same path. Offline replicas catch up under the new generation, and a stale former owner, replica, or
-handoff preparation cannot reinstall bytes from the generation that was replaced. This one
-operation serves every trigger: the `RESET WASM PROCESSOR ... STATE` statement, which a transaction
-records as an ordered effect rather than a model mutation, a guest's request for a new lifetime of
-its own branch, and `ON REJECTED STATE RESET`. See
-[Coordinated Reset](./wasm-state.md#coordinated-reset).
+reference resumes the same generation and starts the branches that have not started; it does not
+start another lifetime. Restart, leadership change, and owner recovery read the published phase and
+follow the same path. Offline replicas catch up under the new generation, and a stale former owner,
+replica, or handoff preparation cannot reinstall bytes from the generation that was replaced. This
+one operation serves every trigger: the `RESET WASM PROCESSOR ... STATE` statement, which a
+transaction records as an ordered effect rather than a model mutation, a guest's request for a new
+lifetime of its own branch, and `ON REJECTED STATE RESET`. See [Coordinated
+Reset](./wasm-state.md#coordinated-reset).
 
 ## Starting A Domain
 
@@ -844,9 +915,10 @@ the domain and explicitly releases that domain's lease before transferring its s
 archive. A cluster backup repeats this process per domain, so one domain's archive transfer does
 not hold another domain paused or mutation locked. A stopped domain is confirmed under its lease
 and has no intake to pause; `WITHOUT STATE` takes no mutation lease, and `WITHOUT PAUSE` takes none
-either and reads a live checkpoint without quiescing. A retry still uses the command execution's
-stable identity and outcome, and a new leader re-executes an applying backup under it. [The
-Quiesced Cut](./backup-and-restore-architecture.md#the-quiesced-cut) describes the protocol.
+either and reads a live checkpoint without quiescing, again when the domain changed meanwhile ([The
+Live Cut](./backup-and-restore-architecture.md#the-live-cut)). A retry still uses the command
+execution's stable identity and outcome, and a new leader re-executes an applying backup under it.
+[The Quiesced Cut](./backup-and-restore-architecture.md#the-quiesced-cut) describes the protocol.
 The backup drain reads admitted work on every live node and every node the schedule assigns the
 domain's work to, and uses a separate confirming force-flush
 round after the cluster first appears quiet. A parked materialized-state wait is reported but does
@@ -1088,11 +1160,11 @@ attempted and releases the hold.
 Capture reads what each frozen branch publishes, not the last periodic snapshot. The freeze asks
 every branch of a moved processor to publish its live state, so a deduplicator's keys, a window's
 rows and a stateful inferencer's tensors reach the destination with every input the source
-admitted before the hold, even when no periodic snapshot covers them yet. A WASM branch carries
-its committed guest checkpoint. A branch with nothing published, as in a stopped domain, carries
-the newest checkpoint on the source's storage. The destination stages the transferred checkpoints
-durably before the schedule changes, installs them when it activates the new revision, and each
-branch restores from them when it starts again.
+admitted before the hold, even when no periodic snapshot covers them yet. A WASM guest saves once
+more as its branch freezes, and that save goes with the branch. A branch with nothing published, as
+in a stopped domain, carries the newest checkpoint on the source's storage. The destination stages
+the transferred checkpoints durably before the schedule changes, installs them when it activates the
+new revision, and each branch restores from them when it starts again.
 
 Nervix writes the new schedule only after that drain succeeds. A drain writes and activates one hard
 group or independent node at a time. Placement consolidation gates all of its moved groups together
@@ -1302,15 +1374,23 @@ unit's new owner exactly once, without a negative acknowledgement. This holds as
 survivor learns from membership that the lost owner left before it installs the route: the batch
 waits for that route, holding back nothing the installation needs. A lost owner that returns before
 its work moved keeps it and receives the batch itself. A batch the lost owner may have
-received before it stopped is still failed for redelivery; see
-[Cancellation And Branch Changes](./interconnect.md#cancellation-and-branch-changes).
+received before it stopped is still failed for redelivery.
 
-Failover acts on a voter whose run is recorded lost, and on nothing else: the leader records that
+A batch forwarded to a voter that [runs no graph](#a-node-that-runs-no-graph) does reach that voter,
+which holds it and never takes it in. Once its work has moved, the voter confirms that it took none
+of the batch, and the batch goes to the unit's new owner exactly once as well. In either case the
+new owner can be the survivor that has not installed the revision yet. It then holds the batch until
+it has, rather than refusing it; see [Cancellation And Branch
+Changes](./interconnect.md#cancellation-and-branch-changes).
+
+Failover acts on a voter whose run is recorded lost, on one that said it
+[runs no graph](#a-node-that-runs-no-graph), and on nothing else. The leader records the first
 verdict through Raft once its own health probes of the run have failed for the whole
 node-unavailability timeout, as [Judging A Run Lost](./interconnect.md#judging-a-run-lost) describes.
-A voter that answers the leader's probes keeps its work whatever gossip says of it. The leader also
-requires its own latest probe of the run to have failed. A new leader therefore moves nothing on a
-verdict it finds until its own probes bear that verdict out, and withdraws one they refute.
+A voter that answers the leader's probes and runs graphs keeps its work whatever gossip says of it.
+Before it acts on a recorded loss, the leader also requires its own latest probe of the run to have
+failed. A new leader therefore moves nothing on a verdict it finds until its own probes bear that
+verdict out, and withdraws one they refute.
 
 A run recorded lost takes no new work from that moment, and its work moves to nodes that may take it.
 A run that answers again before its work moved keeps that work: the leader withdraws the verdict, and
@@ -1445,6 +1525,13 @@ A hold ends in one of two ways:
   coordinated, as if their coordinator had released them at that barrier. This covers a coordinator
   that lost its leadership and one that stopped, also one whose node restarted quickly enough to
   resume leading its own term.
+
+A moved parametrizer partition reads no relay that the hold could fence, and any node can ask its
+owner about a branch. The owner keeps its side of the hold itself: it decides about no branch from
+its capture to the end of the hold ([Moving a parametrizer
+partition](data-plane-concurrency.md#moving-a-parametrizer-partition)). A node that waits for that
+end need not take part in the move, so each node counts the holds it releases and tells whoever asks
+([Following Handoff Releases](interconnect.md#following-handoff-releases)).
 
 A participant ends a hold that is settled at a revision only once it has applied that revision and
 runs every held unit where the committed schedule places it. Until then its source stays frozen and

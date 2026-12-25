@@ -5,8 +5,8 @@
 //!
 //! - **Owns.** Asking a partition's owner to place a key or to take a branch's activity, asking
 //!   again after a failure, and what decides instead of the owner once the route is ending.
-//! - **Depends on.** The partition's owner, this node's table of the partition and what the route
-//!   was told about its end.
+//! - **Depends on.** The partition's owner, the wait for a planned move of the partition, this
+//!   node's table of it and what the route was told about its end.
 //! - **Must not know.** Records, acknowledgements, branch execution, Plexus text or placement
 //!   computation.
 
@@ -52,9 +52,10 @@ enum Attempt<T> {
 
 /// A route's question about the branch of one key.
 ///
-/// While the route runs, it asks until the owner answers, however long the owner is away. Once the
-/// route's stop has begun, the stop decides how long the route still asks, because the operation
-/// that waits for the route can be the one that holds back the owner's successor.
+/// While the route runs, it asks until the owner answers, however long the owner is away or rests
+/// for a planned move of the partition. Once the route's stop has begun, the stop decides how long
+/// the route still asks, because the operation that waits for the route can be the one that holds
+/// back the owner's successor.
 pub(super) struct OwnerQuestion<'a> {
     pub(super) runtime_handle: &'a Runtime,
     pub(super) domain: &'a DomainName,
@@ -72,12 +73,17 @@ impl OwnerQuestion<'_> {
         let request = self.runtime_handle.next_branch_place_request();
         loop {
             nervix_primitives::task::consume_budget().await;
-            let placement = self.runtime_handle.place_entrypoint_branch(
-                self.domain,
-                self.parametrizer,
-                self.key,
-                self.accepted_at,
-                request,
+            let placement = self.runtime_handle.ask_partition_owner(
+                || {
+                    self.runtime_handle.place_entrypoint_branch(
+                        self.domain,
+                        self.parametrizer,
+                        self.key,
+                        self.accepted_at,
+                        request,
+                    )
+                },
+                self.told_to_leave(),
             );
             match self.attempt("place", placement).await {
                 Attempt::Answered(_) if self.is_enforced() => return RouteBranch::Enforced,
@@ -105,24 +111,30 @@ impl OwnerQuestion<'_> {
         }
     }
 
-    /// Reports the activity once. A failure can mean that the owner no longer holds the lifetime,
-    /// so the owner's table is read again before the report counts as failed.
+    /// Reports the activity, once more after each planned move that kept the owner from taking it.
+    /// A failure can mean that the owner no longer holds the lifetime, so the owner's table is read
+    /// again before the report counts as failed.
     async fn report_once(
         &self,
         incarnation: u64,
     ) -> error_stack::Result<ReportedActivity, BranchOwnershipError> {
-        let error = match self
+        let reported = self
             .runtime_handle
-            .report_branch_activity(
-                self.domain,
-                self.parametrizer,
-                self.key,
-                incarnation,
-                nervix_interconnect::BranchActivitySource::EntrypointInput,
-                self.accepted_at,
+            .ask_partition_owner(
+                || {
+                    self.runtime_handle.report_branch_activity(
+                        self.domain,
+                        self.parametrizer,
+                        self.key,
+                        incarnation,
+                        nervix_interconnect::BranchActivitySource::EntrypointInput,
+                        self.accepted_at,
+                    )
+                },
+                self.told_to_leave(),
             )
-            .await
-        {
+            .await;
+        let error = match reported {
             Ok(()) => return Ok(ReportedActivity::Settled(RouteBranch::Held(incarnation))),
             Err(error) => error,
         };
@@ -190,12 +202,20 @@ impl OwnerQuestion<'_> {
             None => true,
             // A change of a running domain refuses nothing it accepted while the cluster is
             // healthy, so a live owner is asked again however the question failed. An owner whose
-            // node has left the cluster answers no later question, and the schedule that names its
-            // successor waits for this very change.
-            Some(RouteStop::Finish) => !matches!(
-                RetryEnd::after(error),
-                Some(RetryEnd::MemberLeft | RetryEnd::TransportStopped)
-            ),
+            // node has left the cluster, or runs no graph because it could not build the committed
+            // ones, answers no later question, and the schedule that names its successor waits for
+            // this very change.
+            Some(RouteStop::Finish) => {
+                let owner_runs_graphs = !matches!(
+                    error.current_context(),
+                    BranchOwnershipError::OwnerRunsNoGraph
+                );
+                owner_runs_graphs
+                    && !matches!(
+                        RetryEnd::after(error),
+                        Some(RetryEnd::MemberLeft | RetryEnd::TransportStopped)
+                    )
+            }
             // The owner may already run the domain's next plan, or have stopped serving this one,
             // and refuse every later question the same way.
             Some(RouteStop::FinishWithDomain | RouteStop::Now) => false,
@@ -225,6 +245,25 @@ impl OwnerQuestion<'_> {
                 }
                 return;
             }
+        }
+    }
+
+    /// Waits until the route is told to end because its domain leaves this node, or to end at once.
+    /// A question waits for no planned move from then on: the operation that ends the route can be
+    /// what keeps the move from ending on this node. A route that ends with a change of its running
+    /// domain waits the move out, since it refuses nothing it accepted while the cluster is healthy.
+    async fn told_to_leave(&self) {
+        let mut ending = self.ending.clone();
+        let told = ending
+            .wait_for(|ending| match ending.stop() {
+                Some(RouteStop::FinishWithDomain | RouteStop::Now) => true,
+                Some(RouteStop::Finish) | None => false,
+            })
+            .await
+            .is_ok();
+        if !told {
+            // The runtime that owned the route is gone without asking for an ending.
+            std::future::pending::<()>().await;
         }
     }
 

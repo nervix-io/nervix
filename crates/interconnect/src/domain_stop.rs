@@ -26,8 +26,8 @@ pub enum StopDrainStep {
     /// Stands: while the node holds work in motion of the domain it releases it with force-flush
     /// generations, and it announces each new view until the owner withdraws the question.
     Release,
-    /// Settles at once: the node starts the force-flush generation that confirms nothing is still
-    /// moving, and answers with its view.
+    /// Settles at once: the node reads its view, starts the force-flush generation that confirms
+    /// nothing is still moving, and answers with that view.
     Confirm,
     /// Settles once the confirming generation completed on the node, or as soon as the node holds
     /// work in motion again, with its view then.

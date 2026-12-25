@@ -33,7 +33,7 @@ use super::{
 };
 use crate::{
     runtime::{
-        DomainsElsewhere, MaterializedRelayStateOriginator, RelayOwnerAdmission,
+        DomainsElsewhere, LocalSaveReport, MaterializedRelayStateOriginator, RelayOwnerAdmission,
         RelayOwnerBatchCompletion,
         client_emitter::{ClientEmitterAnswer, ClientEmitterConsumer, ClientEmitterDelivery},
         domain_stop::StopTeardown,
@@ -428,6 +428,16 @@ fn a_retrying_emitter_takes_its_input_only_while_its_domain_stops() {
     });
 }
 
+/// Saves everything the node of `runtime` holds while the domains in `elsewhere` go on, on a node
+/// whose installations nothing holds back.
+async fn save(runtime: &Runtime, elsewhere: DomainsElsewhere) -> LocalSaveReport {
+    let ended = runtime
+        .begin_local_save(elsewhere)
+        .run(|| std::future::ready(Some(())))
+        .await;
+    ended.report
+}
+
 /// The save of a node ends by itself while a destination is down and its relay holds batches
 /// behind the one being retried. The emitter takes them all, and the save lists every record as
 /// cut there. None of them is acknowledged, so a source that waits for it sends it again.
@@ -446,7 +456,7 @@ fn a_save_cuts_every_record_that_waits_behind_a_retry() {
         let domain = emitter.domain.clone();
         let runtime = emitter.into_installed();
 
-        let report = timeout(OBSERVATION, runtime.save_local_node(DomainsElsewhere::NONE))
+        let report = timeout(OBSERVATION, save(&runtime, DomainsElsewhere::NONE))
             .await
             .assured("a save waits for no destination that is down");
 
@@ -478,7 +488,7 @@ fn a_save_leaves_the_input_of_a_retry_to_the_nodes_that_go_on_with_its_domain() 
         let domain = emitter.domain.clone();
         let runtime = emitter.into_installed();
         let elsewhere = DomainsElsewhere::Only(BTreeSet::from([domain.clone()]));
-        let mut save = std::pin::pin!(runtime.save_local_node(elsewhere));
+        let mut save = std::pin::pin!(save(&runtime, elsewhere));
 
         for _ in 0..16 {
             assert!(
@@ -1069,7 +1079,7 @@ mod shuttle_checks {
                 let domain = emitter.domain.clone();
                 let runtime = emitter.into_installed();
 
-                let report = runtime.save_local_node(DomainsElsewhere::NONE).await;
+                let report = save(&runtime, DomainsElsewhere::NONE).await;
 
                 relaying.await.assured(CHECK_TASK_JOINS);
                 let delivered = consuming.await.assured(CHECK_TASK_JOINS);

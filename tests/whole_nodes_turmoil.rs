@@ -7,12 +7,16 @@
 
 #[path = "whole_nodes_turmoil/credential_reload.rs"]
 mod credential_reload;
+#[path = "whole_nodes_turmoil/guest_replica.rs"]
+mod guest_replica;
 #[path = "whole_nodes_turmoil/hostname_handover.rs"]
 mod hostname_handover;
 #[path = "common/node_detection.rs"]
 mod node_detection;
 #[path = "common/presented_certificate.rs"]
 mod presented_certificate;
+#[path = "whole_nodes_turmoil/replanned_commit.rs"]
+mod replanned_commit;
 #[path = "whole_nodes_turmoil/required_wait.rs"]
 mod required_wait;
 #[path = "whole_nodes_turmoil/returned_owner.rs"]
@@ -38,8 +42,8 @@ use arrow_array::{Int64Array, RecordBatch, StringArray};
 use hostname_handover::HandoverFault;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{
-    Client, CommandOutcome, ConnectOptions, DomainClockEvent, EmitterConsumer, Producer,
-    ProducerOutcome, SubmissionId,
+    Client, ClientError, CommandDisposition, CommandOutcome, ConnectOptions, DomainClockEvent,
+    EmitterConsumer, Producer, ProducerOutcome, SubmissionId,
 };
 use nervix_client_wire::{
     CellView, Leadership, StateInspectionResult, StateTableColumnScope, StateTablePage,
@@ -48,8 +52,8 @@ use nervix_dns::{DnsResolver, DnsSettings};
 use nervix_interconnect::{TransportEntropy, domain_stop::StopDrainStep};
 use nervix_model_harness::turmoil;
 use nervix_models::{
-    AdmissionVerdict, ClientConsumerLimits, ClientProducerLimits, ClusterNodeName, DomainName,
-    NodeEndpoint, ParseAsType, SchemaField,
+    AdmissionVerdict, ClientConsumerLimits, ClientProducerLimits, ClientProducerRefusal,
+    ClusterNodeName, DomainName, NodeEndpoint, ParseAsType, SchemaField,
 };
 use nervix_primitives::{
     net::TcpStream,
@@ -538,6 +542,23 @@ fn whole_nodes_ignore_a_partitioned_former_owners_higher_checkpoint() {
 }
 
 #[test]
+fn whole_nodes_count_on_through_a_partition_of_a_guests_replica() {
+    Scenario {
+        name: "a WASM processor answers every row while its replica is partitioned",
+        fault_plan: "count rows of two branches in turn on a guest with one replica, partition \
+                     the replica until the schedule names none, repair it and keep counting until \
+                     it is a replica again and holds the newest saves, then crash the owner and \
+                     count on from the promoted replica",
+        seeds: &[41, 47],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::GuestReplica)
+    });
+}
+
+#[test]
 fn whole_nodes_forward_consumers_both_ways_between_two_full_nodes() {
     Scenario {
         name: "consumers forwarded both ways between two full nodes",
@@ -613,6 +634,22 @@ fn whole_nodes_commit_statements_when_a_moved_emitter_cannot_answer_its_relay() 
         Fixture::new()
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::OneWayLoss(OneWayLossTarget::Emitter))
+    });
+}
+
+#[test]
+fn whole_nodes_commit_a_transaction_again_after_a_failover_changed_its_plan() {
+    Scenario {
+        name: "a client commits a transaction again after a failover changed its plan",
+        fault_plan: "cut the deduplicator's owner off, hold the leader's new schedule back until \
+                     a transaction's statement is accepted, then let the leader publish it before \
+                     the commit",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::ReplannedCommit)
     });
 }
 
@@ -852,6 +889,7 @@ enum Check {
     ReturnedOwner,
     RestartedOwnerHistory,
     FormerOwnerHistory,
+    GuestReplica,
     BranchFollowing,
     CredentialReload,
     FilteredStateTable,
@@ -864,6 +902,7 @@ enum Check {
     ClockAttachment(AttachmentFault),
     Registry(RegistryFault),
     Handover(HandoverFault),
+    ReplannedCommit,
 }
 
 /// How a follower that crashed catches up again while a read through it waits.
@@ -1080,6 +1119,10 @@ impl Fixture {
             fs::write(resource_dir.join("content.bin"), vec![b'r'; 1024 * 1024])
                 .assured("the resource fixture content is written");
         }
+        if check == Check::GuestReplica {
+            guest_replica::stage_guest(&resource_dir)
+                .assured("the guest is written into its resource directory");
+        }
         if check == Check::Placement {
             self.fault.hold_node_record_announcement(
                 NODES[2].parse().assured("the simulated joiner is named"),
@@ -1158,6 +1201,7 @@ impl Fixture {
             | Check::ReturnedOwner
             | Check::RestartedOwnerHistory
             | Check::FormerOwnerHistory
+            | Check::GuestReplica
             | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing
@@ -1171,7 +1215,8 @@ impl Fixture {
             | Check::Listener(_)
             | Check::ClockAttachment(_)
             | Check::Registry(_)
-            | Check::Handover(_) => run.simulate_with_control(setup, move |simulation| {
+            | Check::Handover(_)
+            | Check::ReplannedCommit => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
@@ -1258,6 +1303,17 @@ impl Fixture {
             settings.runtime = nervix_server::runtime::RuntimeSettings::resolve(
                 Some(Duration::from_secs(1)),
                 None,
+            )
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        }
+        if check == Check::GuestReplica {
+            // The engine's preemption quantum passes in real time. Within the scenario it never
+            // does, so a guest call yields at the same points in both runs of a seed.
+            settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
+                nervix_models::DataPlaneSettingOverrides {
+                    wasm_epoch_tick_interval: Some(Duration::from_secs(3600)),
+                    ..Default::default()
+                },
             )
             .map_err(|report| io::Error::other(report.into_error()))?;
         }
@@ -1431,6 +1487,16 @@ async fn exercise(
             return former_owner_history_plan(trace, [&first, &second, &third], &faults, &leader)
                 .await;
         }
+        Check::GuestReplica => {
+            return guest_replica::guest_replica_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &leader,
+                &resource_dir,
+            )
+            .await;
+        }
         Check::OneWayLoss(target) => {
             return one_way_loss_plan(
                 trace,
@@ -1525,6 +1591,16 @@ async fn exercise(
         Check::Handover(fault) => {
             return hostname_handover::hostname_handover_plan(trace, faults, pauses, leader, fault)
                 .await;
+        }
+        Check::ReplannedCommit => {
+            return replanned_commit::replanned_commit_plan(
+                trace,
+                [&first, &second, &third],
+                faults,
+                pauses,
+                leader,
+            )
+            .await;
         }
         Check::ClockAttachment(fault) => {
             return clock_attachment_plan(
@@ -3223,16 +3299,9 @@ async fn resource_join_plan(
     command(observer, "CREATE DOMAIN replay_domain;").await?;
     observer.set_domain(Some(domain())).await;
     command(observer, "CREATE RESOURCE event_archive;").await?;
-    let uploaded = timeout(
-        READY,
-        observer.upload_resource_from_directory("event_archive", resource_dir, |_| {}),
-    )
-    .await
-    .map_err(|_| io::Error::other("the upload did not complete on the two live nodes"))?
-    .map_err(|report| io::Error::other(report.into_error()))?;
-    if !uploaded.succeeded() {
-        return Err(io::Error::other(uploaded.message));
-    }
+    timeout(READY, upload(observer, "event_archive", &resource_dir))
+        .await
+        .map_err(|_| io::Error::other("the upload did not complete on the two live nodes"))??;
     trace.record("observer", format!("uploaded while {joiner} was stopped"));
 
     request(&faults, Fault::Restart(joiner)).await?;
@@ -3295,6 +3364,7 @@ async fn resource_fault_plan(
     )
     .await
     .map_err(|_| io::Error::other("the destination never fetched its first archive chunk"))?;
+    refuse_real_threads("the upload")?;
 
     request(&faults, Fault::Partition(destination)).await?;
     wait_for_node_lost(first, destination).await?;
@@ -4439,7 +4509,7 @@ async fn restarted_owner_history_plan(
         ),
     );
 
-    publish(&observer, EVENT_KEY + 3).await?;
+    publish_after_repair(&observer, EVENT_KEY + 3).await?;
     wait_for_checkpoint_keys_containing(&observer, &[EVENT_KEY, EVENT_KEY + 3]).await?;
     sleep(Duration::from_secs(15)).await;
     let (published_owner, published_keys) =
@@ -5683,7 +5753,44 @@ fn host_name(node: &ClusterNodeName) -> io::Result<&'static str> {
 
 async fn publish(client: &Client, key: i64) -> io::Result<()> {
     let producer = open_event_producer(client).await?;
-    let outcome = send_event(&producer, key).await?;
+    publish_through(&producer, key).await
+}
+
+/// Publishes `key` soon after the repair of a partition, through a node that may still hold a
+/// producer link the partition broke.
+///
+/// The simulated network does not repeat a lost segment, so a link that lost one stays silent. The
+/// node ends that link at its silence limit, refuses an open that waited on it, attaches nothing,
+/// and says that opening again may succeed. This client opens again, as the contract allows. Any
+/// other refusal fails the run.
+async fn publish_after_repair(client: &Client, key: i64) -> io::Result<()> {
+    let producer = timeout(READY, async {
+        loop {
+            consume_budget().await;
+            let report = match try_open_event_producer(client).await {
+                Ok(producer) => return Ok(producer),
+                Err(report) => report,
+            };
+            let ClientError::ProducerRefused {
+                refusal: ClientProducerRefusal::EndpointUnavailable,
+                ..
+            } = report.current_context()
+            else {
+                return Err(io::Error::other(report.into_error()));
+            };
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other("the ingestor's node never answered an open after the repair")
+    })??;
+    publish_through(&producer, key).await
+}
+
+/// Sends one event with `key` through `producer` and requires that it completes.
+async fn publish_through(producer: &Producer, key: i64) -> io::Result<()> {
+    let outcome = send_event(producer, key).await?;
     if outcome != ProducerOutcome::Completed {
         return Err(io::Error::other(format!(
             "the producer did not confirm the batch: {outcome:?}"
@@ -5694,6 +5801,13 @@ async fn publish(client: &Client, key: i64) -> io::Result<()> {
 
 /// A producer of the graph's `ingest` ingestor through `client`'s session.
 async fn open_event_producer(client: &Client) -> io::Result<Producer> {
+    try_open_event_producer(client)
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))
+}
+
+/// One open of a producer of the graph's `ingest` ingestor through `client`'s session.
+async fn try_open_event_producer(client: &Client) -> error_stack::Result<Producer, ClientError> {
     let limits = ClientProducerLimits {
         batches: NonZeroU32::MIN,
         bytes: NonZeroU64::new(65_536).assured("the test permits one small Arrow batch"),
@@ -5709,10 +5823,7 @@ async fn open_event_producer(client: &Client) -> io::Result<Producer> {
     let name = "ingest"
         .parse()
         .assured("the fixture ingestor name is valid");
-    client
-        .open_ingestor(domain(), name, fields, limits)
-        .await
-        .map_err(|report| io::Error::other(report.into_error()))
+    client.open_ingestor(domain(), name, fields, limits).await
 }
 
 /// Sends one event with `key` through `producer` and returns what became of it.
@@ -5953,6 +6064,51 @@ async fn observe_leader(
     .map_err(|_| io::Error::other("the session never observed an elected leader"))
 }
 
+/// Uploads `directory` from the observer as the next version of `resource`.
+async fn upload(client: &Client, resource: &str, directory: &Path) -> io::Result<()> {
+    let uploaded = client
+        .upload_resource_from_directory(resource, directory, |_| {})
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    if !uploaded.succeeded() {
+        return Err(io::Error::other(format!(
+            "{resource} was not uploaded: {}",
+            uploaded.message
+        )));
+    }
+    refuse_real_threads("the upload")
+}
+
+/// Fails when `work` left the observer for a real thread.
+///
+/// The observer is a simulated host too, so its client's file work has to stay on it. A blocking
+/// thread of Tokio's wakes the host at a moment no seed chooses, which can change the order of its
+/// packets long after that work. Two runs only sometimes differ by it, so this looks for the thread
+/// itself, which Tokio keeps for some seconds after its last job.
+fn refuse_real_threads(work: &str) -> io::Result<()> {
+    let threads = real_threads();
+    if threads > 0 {
+        return Err(io::Error::other(format!(
+            "{work} left the simulated host for {threads} real threads"
+        )));
+    }
+    Ok(())
+}
+
+/// The blocking threads that Tokio has started for the running host.
+#[cfg(tokio_unstable)]
+fn real_threads() -> usize {
+    nervix_primitives::runtime::Handle::current()
+        .metrics()
+        .num_blocking_threads()
+}
+
+/// Only a build with Tokio's unstable features can count them, and the runner runs no other.
+#[cfg(not(tokio_unstable))]
+fn real_threads() -> usize {
+    0
+}
+
 async fn command(client: &Client, query: &str) -> io::Result<CommandOutcome> {
     let outcome = client
         .execute(query)
@@ -5966,4 +6122,34 @@ async fn command(client: &Client, query: &str) -> io::Result<CommandOutcome> {
         )));
     }
     Ok(outcome)
+}
+
+/// Commits the transaction that is open on `client`, for a plan that commits after a loss, a
+/// restart or a change of leader.
+///
+/// The leader reacts to these in its own time, so it can publish another schedule of the domain
+/// between the last statement and the commit. The server then refuses the commit, applies nothing
+/// and keeps the transaction open. The client inspects the plan that stands now and commits again,
+/// as the contract asks of every client. Every other refusal fails the run.
+async fn commit(client: &Client) -> io::Result<()> {
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            let outcome = client
+                .execute("COMMIT;")
+                .await
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            if outcome.succeeded() {
+                return Ok(());
+            }
+            let CommandDisposition::PreviewStale { .. } = outcome.disposition else {
+                return Err(io::Error::other(format!("'COMMIT;': {}", outcome.message)));
+            };
+            command(client, "DESCRIBE TRANSACTION;").await?;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other("every preview of the transaction went stale before its commit")
+    })?
 }

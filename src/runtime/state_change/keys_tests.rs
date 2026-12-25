@@ -20,8 +20,8 @@ use std::time::Duration;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_branches::{KeyHold, StateOrigin};
 use nervix_interconnect::{
-    BranchOwnershipAnswer, BranchOwnershipResponse, BranchTableEntryWire, BranchTablePageRequest,
-    EntityGatePurpose, RemoteOperationFailure, RemoteOperationSubject,
+    BranchExchangeRefusal, BranchOwnershipAnswer, BranchOwnershipResponse, BranchTableEntryWire,
+    BranchTablePageRequest, EntityGatePurpose, RemoteOperationFailure, RemoteOperationSubject,
 };
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
@@ -548,12 +548,12 @@ async fn a_page_asks_the_partitions_owner_for_the_table_its_node_has_not_got() {
                     entries: entries.clone(),
                 })
             } else {
-                Err(RemoteOperationFailure::not_ready(
-                    RemoteOperationSubject::entity(
+                Err(BranchExchangeRefusal::Operation(
+                    RemoteOperationFailure::not_ready(RemoteOperationSubject::entity(
                         &asked.subject.domain,
                         ModelKind::Parametrizer,
                         ModelName::from(&asked.subject.parametrizer),
-                    ),
+                    )),
                 ))
             };
             async move { BranchOwnershipResponse { result } }

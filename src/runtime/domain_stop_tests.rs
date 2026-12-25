@@ -377,6 +377,11 @@ async fn a_node_takes_no_drain_step_before_it_applied_the_stop() {
         "once it applied the stop, the node starts the confirming generation its owner asks for"
     );
     assert!(!applied.moving(), "the node still holds nothing in motion");
+    assert_eq!(
+        applied.flush_obligations, 0,
+        "the node reads its view before it starts the generation, so a participant at work on it \
+         is not taken for work that moved"
+    );
 }
 
 #[test]

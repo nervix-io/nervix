@@ -239,8 +239,9 @@ impl OwnerAndFollower {
                     let peer = context.peer_node_id().clone();
                     async move {
                         news.arrive().await;
+                        let answer = runtime.answer_branch_publication(&peer, request).await;
                         BranchPublicationResponse {
-                            result: runtime.answer_branch_publication(&peer, request).await,
+                            result: answer.map_err(BranchExchangeRefusal::Operation),
                         }
                     }
                 }
@@ -252,7 +253,12 @@ impl OwnerAndFollower {
                 let runtime = owner.runtime.clone();
                 move |_context, request| {
                     let runtime = runtime.clone();
-                    async move { runtime.answer_branch_table_page(request) }
+                    async move {
+                        let answer = runtime.answer_branch_table_page(&request);
+                        BranchOwnershipResponse {
+                            result: answer.map_err(BranchExchangeRefusal::Operation),
+                        }
+                    }
                 }
             })
             .assured("the fixture registers each handler once");
@@ -393,18 +399,15 @@ impl OwnerAndFollower {
         }
         owner.registry.set_version(checkpoint.version);
         owner.table.version = checkpoint.version;
-        let service = ParametrizerPartitionService::new(
+        let runtime = &self.owner.runtime;
+        runtime.install_partition_service(&ParametrizerPartitionService::new(
             partition(),
             Some(owner),
             owning(),
             RelayPartitioning::Whole,
             self.owner.service().generation,
-        );
-        self.owner
-            .runtime
-            .inner
-            .parametrizer_partitions
-            .insert(partition_key(&partition()), service);
+            OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&partition())),
+        ));
     }
 
     /// The branches the owner decided on.

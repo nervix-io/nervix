@@ -86,6 +86,17 @@ impl ExecutionsStop {
     }
 }
 
+/// A domain's execution this node took out of service and told to stop, until each of its tasks has
+/// ended.
+pub(in crate::runtime) struct EndingExecution {
+    domain: DomainName,
+    execution: DomainExecution,
+    ending: ExecutionEnding,
+    /// What the domain's graph held as a save told it to stop, without its emitters, which answer
+    /// for themselves at their end. Nothing for any other stop.
+    cuts: StopCuts,
+}
+
 /// What the stop of a domain's execution does with the domain's endpoint routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum ExecutionRoutes {
@@ -283,6 +294,7 @@ impl Runtime {
                 node_quiesce_counters: DashMap::default(),
                 entity_gate_holds: Arc::new(DashMap::default()),
                 frozen_ownership_handoff_entities: Arc::new(DashMap::default()),
+                handoff_releases: Arc::default(),
                 entity_gate_tasks: EntityGateTasks::default(),
                 active_domain_alters: Default::default(),
                 state_identities: DashMap::default(),
@@ -586,6 +598,16 @@ impl Runtime {
         self.inner
             .fault_injection
             .take_armed_schedule_publication_fault(domain)
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn take_wasm_reset_readiness_publication_failure(
+        &self,
+        domain: &DomainName,
+    ) -> bool {
+        self.inner
+            .fault_injection
+            .take_wasm_reset_readiness_publication_failure(domain)
     }
 
     #[cfg(feature = "testing")]
@@ -1076,23 +1098,23 @@ impl Runtime {
             parametrized: route_stop,
             asks_emitters: completed_stop,
         };
-        self.signal_execution_end(domain, &execution, emitter_finish_deadline, ending);
+        self.tell_execution_to_stop(domain, &execution, emitter_finish_deadline, ending);
         // The ledger of the stop that ended the domain, if any, takes what the emitters answer.
-        self.end_domain_execution(domain, execution, ending, wait, self.graceful_task_stop())
+        self.finish_stopping_execution(domain, execution, ending, wait, self.graceful_task_stop())
             .await;
     }
 
-    /// Tells every task of `execution` to end, its emitters by `emitter_finish_deadline` and as
-    /// `ending` asks. [`Self::end_domain_execution`] waits for them.
-    fn signal_execution_end(
+    /// Tells every task of `execution` to stop, its emitters by `emitter_finish_deadline` and as
+    /// `ending` asks. It waits for nothing: [`Self::finish_stopping_execution`] does.
+    fn tell_execution_to_stop(
         &self,
         domain: &DomainName,
         execution: &DomainExecution,
         emitter_finish_deadline: Instant,
         ending: ExecutionEnding,
     ) {
-        // An enforced stop also gives its emitters no time to finish, and leaves the last snapshot
-        // of every branch state as it was.
+        // An enforced stop gives its emitters no time to finish, and leaves the last snapshot of
+        // every branch state as it was.
         let enforced = self
             .stop_teardown(domain)
             .is_some_and(|teardown| teardown.enforced);
@@ -1132,16 +1154,16 @@ impl Runtime {
         }
     }
 
-    /// Waits for `execution` to stop once [`Self::signal_execution_end`] told it to, with its
-    /// routes and emitters ending as `ending` asks, every emitter waited for as `client_wait` asks
-    /// and every other task as `wait` asks: the operation that tears the domain down decides them
-    /// all. An enforced stop ends the internal tasks at once; every other teardown waits for each
-    /// task to finish the work in its hands, with no limit of its own, within the limit of the
-    /// whole operation when it has one.
+    /// Waits until every task of `execution`, which was told to stop, has ended, and writes its last
+    /// snapshots. Its routes and emitters end as `ending` asks, every emitter is waited for as
+    /// `client_wait` asks and every other task as `wait` asks: the operation that tears the domain
+    /// down decides them all. An enforced stop ends the internal tasks at once; every other teardown
+    /// waits for each task to finish the work in its hands, with no limit of its own, within the
+    /// limit of the whole operation when it has one.
     ///
     /// Answers what the domain's emitters still held at their end, when `ending` asked them, which
     /// the ledger of the stop that ended the domain takes too.
-    async fn end_domain_execution(
+    async fn finish_stopping_execution(
         &self,
         domain: &DomainName,
         execution: DomainExecution,
@@ -1360,20 +1382,19 @@ impl Runtime {
         join_all(stops).await;
     }
 
-    /// Stops every domain execution this node still runs: it ends the client ingestor endpoints,
-    /// stops each domain's ingestors and then each execution, whose emitters finish by
-    /// `emitter_finish_deadline` and whose placements write their final checkpoints. Their
-    /// parametrized routes end as `stop` says. Every execution is told to end before the first one
-    /// is waited for, so all their emitters have the whole time until that deadline.
-    ///
-    /// Answers what the stop of each domain cut behind its ingestors, where it cut anything: what
-    /// the emitters still held at their end, where `stop` asks them, and for a save also what the
-    /// rest of the graph held as its execution was told to end.
-    pub(in crate::runtime) async fn stop_domain_executions(
-        &self,
-        emitter_finish_deadline: Instant,
-        stop: ExecutionsStop,
-    ) -> BTreeMap<DomainName, StopCuts> {
+    /// Stops every domain execution this node still runs: it closes their sources, tells all of
+    /// them to stop, with their emitters to finish by `emitter_finish_deadline`, and waits until
+    /// each has ended. Their parametrized routes end as `stop` says.
+    async fn stop_domain_executions(&self, emitter_finish_deadline: Instant, stop: ExecutionsStop) {
+        self.close_execution_sources(stop).await;
+        let ending = self.tell_executions_to_stop(emitter_finish_deadline, stop);
+        self.finish_stopping_executions(ending, stop).await;
+    }
+
+    /// Closes what brings records into this node from outside the cluster: it ends the client
+    /// ingestor endpoints, and stops the ingestors of every domain the node runs, whose
+    /// parametrized routes end as `stop` says.
+    pub(in crate::runtime) async fn close_execution_sources(&self, stop: ExecutionsStop) {
         self.publish_stop_step(RuntimeStopStep::ClientIngestorEndpoints);
         self.end_client_ingestor_endpoints(ClientProducerEndReason::ShuttingDown)
             .await;
@@ -1394,12 +1415,28 @@ impl Runtime {
             )
             .await;
         }
-        let mut cuts = BTreeMap::<DomainName, StopCuts>::new();
+    }
+
+    /// Takes every domain's execution out of service and tells each of its tasks to stop, with its
+    /// emitters to finish by `emitter_finish_deadline` and its parametrized routes to end as `stop`
+    /// says. A save lists in the same step what each domain's graph still holds.
+    ///
+    /// It waits for nothing, so no domain runs on, and takes in what other nodes send it, while
+    /// another one ends.
+    pub(in crate::runtime) fn tell_executions_to_stop(
+        &self,
+        emitter_finish_deadline: Instant,
+        stop: ExecutionsStop,
+    ) -> Vec<EndingExecution> {
+        let domains = self
+            .inner
+            .executions
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect::<Vec<_>>();
         let mut endings = Vec::with_capacity(domains.len());
         for domain in domains {
-            nervix_primitives::task::consume_budget().await;
-            let Some((_, mut execution)) = self.inner.executions.remove(&domain) else {
-                self.clear_domain_ingestor_quiescence(&domain);
+            let Some((domain, mut execution)) = self.inner.executions.remove(&domain) else {
                 continue;
             };
             let ending = ExecutionEnding {
@@ -1408,22 +1445,52 @@ impl Runtime {
                 asks_emitters: stop.asks_emitters(self, &domain),
             };
             // The list leaves the emitters out, so each keeps what fails before it is read. Nothing
-            // but a test's hold waits between the list and the signal, so what a processor releases
-            // later is not listed a second time by the emitter it reaches.
+            // waits between the list and the signal, so what a processor releases later is not
+            // listed a second time by the emitter it reaches.
             if ending.asks_emitters {
                 execution.keep_emitter_failures();
             }
-            if let ExecutionsStop::Save = stop
-                && let Some(teardown) = self.save_teardown(&domain)
-            {
-                let graph = self.teardown_graph_cuts(&domain, teardown);
-                if !graph.is_empty() {
-                    cuts.insert(domain.clone(), graph);
-                }
-            }
+            let cuts = match stop {
+                ExecutionsStop::Save => self.cut_by_save(&domain),
+                ExecutionsStop::TerminalTeardown { .. } => StopCuts::default(),
+            };
             execution.routing.deactivate();
+            self.tell_execution_to_stop(&domain, &execution, emitter_finish_deadline, ending);
+            endings.push(EndingExecution {
+                domain,
+                execution,
+                ending,
+                cuts,
+            });
+        }
+        endings
+    }
+
+    /// Waits until each execution of `endings` has ended, and its placements have written their
+    /// final checkpoints.
+    ///
+    /// Answers what the end of each domain cut, where it cut anything: what the emitters still held
+    /// at their end, where `stop` asks them, and for a save also what the rest of the graph held as
+    /// its execution was told to stop.
+    pub(in crate::runtime) async fn finish_stopping_executions(
+        &self,
+        endings: Vec<EndingExecution>,
+        stop: ExecutionsStop,
+    ) -> BTreeMap<DomainName, StopCuts> {
+        let mut cuts_by_domain = BTreeMap::new();
+        for ended in endings {
+            nervix_primitives::task::consume_budget().await;
+            let EndingExecution {
+                domain,
+                execution,
+                ending,
+                mut cuts,
+            } = ended;
+            self.publish_stop_step(RuntimeStopStep::Execution {
+                domain: domain.clone(),
+            });
             // A test build can hold the teardown here, where it can hold a rebuild's too: the
-            // domain's execution is out of the node, and its tasks still run.
+            // domain's execution is out of the node, and its tasks have not ended.
             #[cfg(feature = "testing")]
             if let Some(dispatcher) = self.inner.remote_dispatcher.load_full() {
                 self.inner
@@ -1431,15 +1498,8 @@ impl Runtime {
                     .pause_domain_teardown_if_armed(dispatcher.local_node_id(), &domain)
                     .await;
             }
-            self.signal_execution_end(&domain, &execution, emitter_finish_deadline, ending);
-            endings.push((domain, execution, ending));
-        }
-        for (domain, execution, ending) in endings {
-            self.publish_stop_step(RuntimeStopStep::Execution {
-                domain: domain.clone(),
-            });
             let held = self
-                .end_domain_execution(
+                .finish_stopping_execution(
                     &domain,
                     execution,
                     ending,
@@ -1448,11 +1508,12 @@ impl Runtime {
                 )
                 .await;
             self.clear_domain_ingestor_quiescence(&domain);
-            if !held.is_empty() {
-                cuts.entry(domain).or_default().extend(held.list());
+            cuts.extend(held.list());
+            if !cuts.is_empty() {
+                cuts_by_domain.insert(domain, cuts);
             }
         }
-        cuts
+        cuts_by_domain
     }
 
     /// Stops every domain's execution and the runtime services behind them, waiting for each task
@@ -1483,8 +1544,8 @@ impl Runtime {
         Box::pin(self.stop_domain_executions(self.emitter_finish_deadline(), executions)).await;
         self.publish_stop_step(RuntimeStopStep::SnapshotWrites);
         // Every branch task has ended, having finished its work or at once as an enforced stop or
-        // the limit of the node's termination ends it, and the snapshot task of each deduplicator
-        // and window branch is writing what its branch published last. Those tasks hold this
+        // the limit of the node's termination ends it, and the snapshot task of each branch that
+        // publishes its state is writing what the branch published last. Those tasks hold this
         // runtime and its storage, so the runtime waits for each of them here, while the
         // replication routes their checkpoints are offered through are still installed.
         self.inner.state_snapshot_tasks.close();
@@ -1520,6 +1581,7 @@ impl Runtime {
         self.inner.restored_materialized_stream_states.clear();
         self.inner.replicated_window_processor_states.clear();
         self.inner.replicated_branch_aggregated_states.clear();
+        self.inner.replicated_wasm_processor_states.clear();
         self.publish_stop_step(RuntimeStopStep::BlockingCleanups);
         self.inner.executor.wait_for_blocking_cleanups().await;
         self.publish_stop_step(RuntimeStopStep::Stopped);
