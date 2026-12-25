@@ -35,8 +35,9 @@ pub(crate) struct RelayRecordBatch {
     pub(super) batch: Arc<RuntimeRecordBatch>,
     pub(super) metadata: RecordMetadataColumns,
     pub(super) acks: Vec<AckSet>,
-    /// Lives across the owner buffer, dispatch and runtime consumer queues. The consumer drops
-    /// its share of this hold when it takes the batch.
+    /// Names the batch's messages in the relay that holds it, until the last reader on this node
+    /// took the batch and its last delivery to another node ended. A reader drops its share of
+    /// this hold when it takes the batch.
     pub(super) relay_hold: Option<Arc<RelayMessageHold>>,
     /// Whether the batch's buffers and watermark columns count in the node's total already,
     /// through the claim of the holder that took them first. A batch built anew, or from rows of

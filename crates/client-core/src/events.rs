@@ -23,7 +23,9 @@ use crate::subscriptions::{SubscriptionInterruption, SubscriptionRestorationFail
 #[derive(Debug, Clone)]
 pub enum SubscriptionEvent {
     Rows(SubscriptionRowsEvent),
-    /// A dropping subscription discarded rows the session could not take in time.
+    /// The subscription lost rows the session did not take in time. A `DROPPING` subscription
+    /// discarded them, or their branch was removed before the session had room for them, whichever
+    /// way the subscription delivers.
     DeliveryLost(SubscriptionDeliveryLost),
     /// Rows were skipped; the subscription stays open.
     RowsSkipped(SubscriptionRowsSkipped),

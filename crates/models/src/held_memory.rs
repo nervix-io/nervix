@@ -45,7 +45,8 @@ pub enum HeldMemoryHolder {
     Ingest,
     /// Route buffers and collect buffers, until their flush.
     Buffers,
-    /// A relay's content: what its owner buffer, its hand-off and its readers' queues hold.
+    /// A relay's content: each batch it stored, until every reader on the node has taken it and
+    /// its deliveries to other nodes have ended.
     Relays,
     /// A batch that waits for room in a relay, and a forwarder's pending batch.
     WaitingForRoom,

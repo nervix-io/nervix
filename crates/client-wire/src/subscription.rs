@@ -187,7 +187,9 @@ impl SubscriptionRows {
     }
 }
 
-/// A dropping subscription discarded rows its session could not take in time.
+/// Rows the session of a subscription did not take in time. A `DROPPING` subscription discarded
+/// them, or their branch was removed before the session had room for them, whichever way the
+/// subscription delivers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscriptionDeliveryLost {
     pub subscription: SubscriptionHandle,

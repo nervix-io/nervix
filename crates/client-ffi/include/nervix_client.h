@@ -291,7 +291,8 @@ typedef enum nx_cell_state {
 /* What a subscription event reports. */
 typedef enum nx_event_kind {
     NX_EVENT_ROWS = 1,
-    /* A dropping subscription discarded rows; `nx_event_row_count` is how many. */
+    /* The subscription lost rows its session did not take in time; `nx_event_row_count` is how
+     * many. */
     NX_EVENT_DELIVERY_LOST = 2,
     /* Rows were skipped and the subscription stays open; `nx_event_row_count` is how many. */
     NX_EVENT_ROWS_SKIPPED = 3,

@@ -210,7 +210,7 @@ macro_rules! setting_name {
 }
 
 runtime_capabilities! {
-    /// Maximum concurrent remote deliveries in each correlation lane.
+    /// Deliveries to other nodes that can wait at once in each of the two correlation lanes.
     delivery_capacity: RuntimeDeliveryCapacity(u64) = 8192 => count,
     /// Decoded rows that close an ingest group.
     ingest_group_max_rows: RuntimeIngestGroupMaxRows(u64) = 1024 => count,

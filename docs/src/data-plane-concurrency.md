@@ -294,7 +294,7 @@ Each wait has a line of its own.
 | A position for the records of its rows, if a source waits for an answer to one | The registry's record positions | First come | The registry's end |
 | A turn towards the receiver, one for each of its relay streams | One peer's endpoint, and also its first appearance | First come | The transport's end |
 | A position for the receiver's decision | The registry's admission positions | First come | The registry's end |
-| The encoded batch, if another ask for the whole batch is encoding it | One batch | First come | |
+| The encoded batch, if another ask for the whole batch is encoding it | One batch | First come | Nothing |
 | Relay memory for the records, the encoded batch and the encoded request, as one charge | The node's relay class | First come | The class's end |
 
 Every wait after the first also ends with the delivery's channel, with its receiver leaving

@@ -24,9 +24,10 @@ use nervix_primitives::time::uuid_v7;
 
 use super::*;
 
-/// A relay's single publication of its currently held message ranges. Each batch has one entry
-/// here, shared by the owner or routed dispatch and all of its local consumer queues. A consumer
-/// leaves this ownership when it takes the batch.
+/// A relay's single publication of its currently held message ranges. Each batch the relay stored
+/// has one entry here, shared by the readers on this node that have not taken it and by its
+/// deliveries to other nodes that have not ended. A reader leaves this ownership when it takes the
+/// batch.
 #[derive(Debug)]
 pub(super) struct RelayHeldMessages {
     origin: [u8; 16],
@@ -50,8 +51,8 @@ pub(super) struct RelayMessageHold {
     owner: Arc<RelayHeldMessages>,
     ticket: u64,
     span: RelayMessageSpan,
-    /// The batch's bytes in the node's line for what relays hold, from its admission until the
-    /// relay's last share of it, in the owner's buffer, its hand-off or a reader's queue, is gone.
+    /// The batch's bytes in the node's line for what relays hold, from the moment the relay stores
+    /// it until the last reader on this node took it and its last delivery to another node ended.
     /// The total counts the batch's buffers through their claim.
     _held: nervix_execution::HeldBytes,
 }

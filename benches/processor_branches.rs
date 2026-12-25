@@ -1,7 +1,8 @@
-//! What a processor branch task spends on each batch it handles, measured through its production
-//! owner: a junction, which passes every batch on, a reorderer, which holds what it takes for a
-//! millisecond and then releases it in order, and a correlator, whose right batches match every
-//! row its left batches left waiting.
+//! What a processor spends on each batch of one branch, from the wait for the branch's one place
+//! in the processor's input relay until the branch's task has finished the batch. It is measured
+//! through the production owners of both, for three processors: a junction, which passes every
+//! batch on, a reorderer, which holds what it takes for a millisecond and then releases it in
+//! order, and a correlator, whose right batches match every row its left batches left waiting.
 
 use std::{num::NonZeroUsize, time::Duration};
 
