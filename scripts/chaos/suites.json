@@ -48,6 +48,12 @@
           "run": ["endpoints", "--nodes", "1"]
         },
         {
+          "id": "cbor-decimal-1",
+          "shard": 2,
+          "budget_minutes": 6,
+          "run": ["cbor-decimal", "--nodes", "1", "--records", "15"]
+        },
+        {
           "id": "endpoints-3-owner-crash",
           "shard": 2,
           "budget_minutes": 12,
