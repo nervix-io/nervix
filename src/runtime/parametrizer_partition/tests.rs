@@ -48,7 +48,7 @@ fn promoted_owner_replaces_a_followers_newer_but_obsolete_table() {
     };
     let old = BranchTableView::replace_from_wire(lost_owner, 100, vec![entry(tenant("old"), 100)])
         .expect("valid old owner's table");
-    follower.replace_view(old);
+    follower.replace_view(&old);
 
     let recovered = BranchTableView::replace_from_wire(
         promoted_owner.clone(),
@@ -57,7 +57,7 @@ fn promoted_owner_replaces_a_followers_newer_but_obsolete_table() {
     )
     .expect("valid promoted owner's table");
     // A follower may query the promoted owner before its first full publication arrives.
-    follower.replace_view(recovered);
+    follower.replace_view(&recovered);
     assert_eq!(follower.view.load().owner.as_ref(), Some(&promoted_owner));
     assert!(follower.view.load().entry(&tenant("old")).is_none());
     assert!(follower.view.load().entry(&tenant("recovered")).is_some());
@@ -66,7 +66,7 @@ fn promoted_owner_replaces_a_followers_newer_but_obsolete_table() {
     let delayed =
         BranchTableView::replace_from_wire(promoted_owner, 79, vec![entry(tenant("obsolete"), 79)])
             .expect("valid delayed table");
-    follower.replace_view(delayed);
+    follower.replace_view(&delayed);
     assert!(follower.view.load().entry(&tenant("recovered")).is_some());
     assert!(follower.view.load().entry(&tenant("obsolete")).is_none());
 }

@@ -739,6 +739,25 @@ pub(in crate::registry) fn wasm_processor_parametrized_by(
     Model::WasmProcessor(processor)
 }
 
+/// The key the correlator fixtures pair by: both sides inherit `value` into the schema
+/// `event_schema`, which every [`schema`] fixture declares with that field.
+pub(in crate::registry) fn value_correlation_key() -> nervix_models::CorrelationKey {
+    let side = || nervix_models::KeyConstruction {
+        inherit: Some(nervix_models::Inheritance::Fields(vec![
+            nervix_models::InheritedField {
+                field: FieldName::parse("value").expect("valid identifier"),
+                leak_sensitive: false,
+            },
+        ])),
+        assignments: Vec::new(),
+    };
+    nervix_models::CorrelationKey {
+        schema: SchemaName::parse("event_schema").expect("valid identifier"),
+        left: side(),
+        right: side(),
+    }
+}
+
 pub(in crate::registry) fn unparametrized_correlator(
     name: &str,
     left_relay: &str,
@@ -760,8 +779,7 @@ pub(in crate::registry) fn unparametrized_correlator(
         right: ProcessorInputs::single(named(right_relay)),
         output_routes,
         parametrized_by: NodeParametrization::unparametrized(),
-        correlate_where: nervix_plexus::parse_expression("left.value = right.value")
-            .expect("correlator expression must parse"),
+        correlate_by: value_correlation_key(),
         match_policy: CorrelatorMatchPolicy::Earliest,
         max_time: "5s".to_string(),
         timeout_policy: CorrelationTimeoutPolicy {

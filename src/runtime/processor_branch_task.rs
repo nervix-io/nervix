@@ -106,6 +106,11 @@ pub(super) enum ProcessorBranchTaskError {
         incarnation: u64,
         lsm: u64,
     },
+    #[error(
+        "the owner of the unit's partition has yet to tell whether the unit can have claimed the \
+         key ({branch})"
+    )]
+    ClaimUnanswered { branch: BranchScope },
 }
 
 #[derive(Debug)]

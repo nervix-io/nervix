@@ -198,6 +198,49 @@ module RubySuite
       # ANCHOR_END: ordering_key
     end
 
+    def test_waiting_records_name_the_columns_of_their_correlation_key
+      orders = unique('orders')
+      payments = unique('payments')
+      paired = unique('paired')
+      key = unique('pair_key')
+      pairs = unique('pair_row')
+      correlator = unique('pairing')
+      ingestor = unique('orders_in')
+      completed("CREATE RELAY #{orders} SCHEMA suite_row UNPARAMETRIZED;")
+      completed("CREATE RELAY #{payments} SCHEMA suite_row UNPARAMETRIZED;")
+      completed("CREATE SCHEMA #{key} (amount I64, id U32);")
+      completed("CREATE SCHEMA #{pairs} (id U32);")
+      completed("CREATE RELAY #{paired} SCHEMA #{pairs} UNPARAMETRIZED;")
+      completed("CREATE CORRELATOR #{correlator} LEFT FROM #{orders} RIGHT FROM #{payments} " \
+                "DETACHED CORRELATE BY SCHEMA #{key} " \
+                'LEFT INHERIT id SET amount = -left.amount RIGHT INHERIT id SET amount = -right.amount ' \
+                'MATCH EARLIEST MAX TIME 1h ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED ' \
+                "TO #{paired} SET id = left.id FLUSH EACH 1h MAX BATCH SIZE 1MiB;")
+      completed("CREATE CLIENT PRODUCER INGESTOR #{ingestor} FROM SCHEMA suite_row " \
+                "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s " \
+                "ON QUIESCE SUSPEND TIMESTAMP NOW TO #{orders} INHERIT ALL UNPARAMETRIZED " \
+                'FLUSH IMMEDIATE;')
+      writing = producer(session, ingestor)
+      begin
+        # The key negates the order's amount, so the waiting order's key reads -5 beside its own 5.
+        submission = writing.submit(build(writing.schema, 73, amount: 5), cancel: RubySuite.deadline)
+        assert_equal NX::SubmissionResult::COMPLETED, writing.rejoin(submission, cancel: RubySuite.deadline).result
+      ensure
+        writing.close(cancel: RubySuite.deadline)
+      end
+      # ANCHOR: correlation_key
+      read = "SHOW CORRELATOR #{correlator} STATE left WHERE correlation_key.amount < 0 FORMAT JSON;"
+      waiting_orders = -> { execute(read).state_inspection.table }
+      RubySuite.wait_until('the correlator did not hold the order') { waiting_orders.call.rows == 1 }
+      columns = waiting_orders.call.columns
+      key_columns = columns.select { |column| column.scope == NX::InspectionColumnScope::CORRELATION_KEY }
+      # The key's fields keep their declared names, in the key schema's order, beside the waiting
+      # order's own amount and id.
+      assert_equal %w[correlation_key.amount correlation_key.id], key_columns.map(&:display_name)
+      assert_includes columns.map(&:display_name), 'state.amount'
+      # ANCHOR_END: correlation_key
+    end
+
     private
 
     # The bytes in the `State` line of every node that reports its held memory, in node order. The

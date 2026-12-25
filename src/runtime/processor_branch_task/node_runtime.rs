@@ -225,6 +225,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     // node recovers that list apart from the copies, so the list can lack a branch whose copy came
     // back: the unit ends that branch, and reports the rows its copy held as lost.
     let mut copies_await_list = false;
+    // Whether the lists this node knows may decide about the branches the unit restored. Until
+    // their owners confirmed them the unit ends no branch by them.
+    let mut confirmation = ListConfirmation::without_restored_branches();
     let mut branch_changes = template.parametrizer.as_ref().and_then(|parametrizer| {
         runtime_handle.branch_partition_changes(&domain, parametrizer, template.owner.unit)
     });
@@ -280,6 +283,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 instances: &instances,
                 restoring: pending_restore.is_some(),
                 building: pending_build.as_ref().map(|pending| &pending.first.key),
+                confirmation: &confirmation,
                 moves: moves.as_mut(),
             });
         }
@@ -327,10 +331,11 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 )
             );
             match installed {
-                Ok(continued_copies) => {
+                Ok(restored) => {
                     pending_restore = None;
+                    confirmation = restored.confirmation;
                     lifecycle_offers.resumed(instances.appearances());
-                    if continued_copies && template.parametrizer.is_some() {
+                    if restored.copies_await_list && template.parametrizer.is_some() {
                         copies_await_list = true;
                         owner_removal_due = true;
                     }
@@ -362,9 +367,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 capacity,
                             )
                         );
-                        // A key the unit brought back may live on in the unit that took it over
-                        // since. The unit ends such a copy, which its partition's table does not
-                        // name, before it takes the key's next input.
+                        // The holder of a key the unit had claimed may not have heard that it can
+                        // forget the key. The unit tells it once its partition's table names the
+                        // branch here, which this comparison finds out.
                         if begun.may_owe_forgets() {
                             owner_removal_due = true;
                         }
@@ -416,16 +421,22 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             && !steps.branch_step_runs()
             && !steps.visits_whole_unit()
         {
-            if let Some(parametrizer) = template.parametrizer.as_ref() {
+            // A list that lacks a branch the unit restored may only be behind: this node was out of
+            // reach as the branch began. Until its owner confirmed it the unit compares nothing, and
+            // its branches keep what they hold. Whatever confirms it makes the comparison due again.
+            if let Some(parametrizer) = template.parametrizer.as_ref()
+                && confirmation.own_list_decides()
+            {
                 // The lifecycle snapshot keeps incarnation metadata beside each key. Consume it
                 // while stops mutate the live registry; no second branch-key list is needed.
                 let entries = instances.snapshot_entries();
-                let lists = UnitBranchLists {
-                    runtime: &runtime_handle,
-                    domain: &domain,
+                let lists = UnitBranchLists::new(
+                    &runtime_handle,
+                    &domain,
                     parametrizer,
-                    transition: template.partition_transition.as_ref(),
-                };
+                    template.partition_transition.as_ref(),
+                    &confirmation,
+                );
                 // Whether this node knew, for every branch, the table that decides about it.
                 let mut every_branch_compared = true;
                 let stale = entries.into_iter().filter_map(|entry| {
@@ -476,7 +487,12 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 }
                 if let Some(moves) = moves.as_mut() {
                     moves.retain_held(&instances);
-                    moves.settle_owed_forgets(&runtime_handle, &domain, &mut instances);
+                    moves.settle_owed_forgets(
+                        &runtime_handle,
+                        &domain,
+                        &mut instances,
+                        &confirmation,
+                    );
                 }
             }
             owner_removal_due = false;
@@ -723,6 +739,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         => UnitEvent::Progressed,
                     () = freeze.changed(), if ownership_frozen => UnitEvent::Progressed,
                     () = until_branch_table_change(&mut branch_changes) => UnitEvent::BranchTable,
+                    () = confirmation.progressed(), if !confirmation.is_settled() => {
+                        UnitEvent::BranchTable
+                    }
                     () = lifecycle_offers.until_replicated(),
                         if lifecycle_offers.awaits_replica() => UnitEvent::Progressed,
                     saved = claimed_lifecycle_save.until_ended(),
@@ -1250,6 +1269,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                             &restore_context,
                             &template,
                             &mut instances,
+                            &confirmation,
                             claim
                         )
                     );
@@ -1645,12 +1665,13 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         nervix::lifecycle_call,
                         "a unit compares the copies its restore brought back with its partition's \
                          list once more before it hands its branches over",
-                        UnitBranchLists {
-                            runtime: &runtime_handle,
-                            domain: &domain,
+                        UnitBranchLists::new(
+                            &runtime_handle,
+                            &domain,
                             parametrizer,
-                            transition: template.partition_transition.as_ref(),
-                        }
+                            template.partition_transition.as_ref(),
+                            &confirmation,
+                        )
                         .confirm(&instances)
                     );
                 }

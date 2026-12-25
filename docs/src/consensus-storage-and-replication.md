@@ -721,12 +721,13 @@ waiter one extra read. Callers subscribe before reading, and a burst coalesces i
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. A deduplicator Model carries its named key schema and
-construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
+construction, a correlator Model its named key schema and each side's construction, an inferencer
+Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_3fe8495dc9cb9405_logs`,
-`raft_3fe8495dc9cb9405_meta`, `raft_3fe8495dc9cb9405_state` and
-`raft_3fe8495dc9cb9405_snapshots`, named by the stored-shape marker `3fe8495dc9cb9405` ([Keyspace
+owns exactly four current keyspaces: `raft_5f5c63e897a520ef_logs`,
+`raft_5f5c63e897a520ef_meta`, `raft_5f5c63e897a520ef_state` and
+`raft_5f5c63e897a520ef_snapshots`, named by the stored-shape marker `5f5c63e897a520ef` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery

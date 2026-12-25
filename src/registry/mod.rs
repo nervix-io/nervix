@@ -141,7 +141,7 @@ pub(crate) use placement::{
     placement_members,
 };
 pub(crate) use processor_plan::{
-    InferencerMessageInputPlan, InferencerStatePlan, InferencerStatePortPlan,
+    CorrelationKeyPlan, InferencerMessageInputPlan, InferencerStatePlan, InferencerStatePortPlan,
     ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
     ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec,
     ProcessorKeyPlan,
