@@ -412,7 +412,16 @@ The claim does not itself resize executor pools or memory budgets.
   handed to a `DETACHED` consumer, and those it passes on, need none. The records share the node's
   relay memory, one sixteenth of the node's memory by default, with the encoded batch and the
   message that describes its rows. A batch that needs more than all of that memory goes in parts as
-  well, and each part keeps the records of its own rows only.
+  well, and each part keeps the records of its own rows only. With 1 GiB of memory such a part has
+  about 175,000 rows, and with 3 GiB or more about 520,000. The node sends the next part once the
+  receiver has reported every row of the one before, so the batch takes as long as its parts take
+  one after another. More relay memory, `--execution-relay-memory-bytes`, lets a node send larger
+  batches whole.
+- A batch that fits the relay memory can still find it full of other work, such as rows from other
+  nodes that wait to be written out. A batch that takes much of that memory then goes in smaller
+  parts, one right after another, and never holds up the work that has to finish before the memory
+  comes back. This needs no setting. The parts share the batch's one `REMOTE_RELAY_TOTAL_TIMEOUT`,
+  and an idle node sends the batch whole.
 - Stateful `MAX TIME`, `WIDTH`, and `STEP` trade history and aggregation coverage against retained
   entries, open windows, and buffered rows.
 - Ingestor `INSTANCES` trades ingestor parallelism against concurrent admission pressure. It does not

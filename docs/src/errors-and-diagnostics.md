@@ -3290,18 +3290,20 @@ temporary. Rows that take more than the node's whole relay budget report `Exceed
 the budget's typed `AdmissionError` beneath it. Rows that are longer encoded than the node writes
 for one relay operation report `ExceedsEncodedLimit`, with the body's `EncodedPastLimit` beneath it.
 Rows that take more to describe than one of the two nodes allows one message report
-`DescriptionLimit`, which names that node. The delivery asks for fewer of them in each case, so only
-a single row that large fails. A receiver that cannot issue a relay grant answers with a typed
-`RelayGrantRefusal`, never an HTTP status, and the sender decides from the refusal's class, a method
-of the refusal, without reading any text. A grant request waits for the relay memory its reading,
-decoding and operation need, as one charge taken while the grant holds nothing of the budget, for as
-long as its sender declared it may be held: half the delivery's dispatch timeout. A grant still
-without room when that wait ends is answered with the memory refusal, a capacity refusal the
-delivery is held back on, and so is a budget closed because the node stops. A delivery larger than
-the whole relay budget is answered with the receive bound its sender cuts the batch to, and with the
-memory refusal only when its batch is too small to cut. The sender's transport reports the refusal
-as `TransportError::RelayGrantRefused`. A capacity refusal is temporary: the delivery is held back,
-the refusal counts as the receiver's progress, and the sender asks for the grant again. A permanent
+`DescriptionLimit`, which names that node. Several rows whose charge is larger than what an ask
+waits for, and that find no room for it at once, report `NoRoomAtOnce`. The delivery asks for fewer
+of them in each case, so only a single row that is too large fails, and none fails for
+`NoRoomAtOnce`. A receiver that cannot issue a relay grant answers with a typed `RelayGrantRefusal`,
+never an HTTP status, and the sender decides from the refusal's class, a method of the refusal,
+without reading any text. A grant request waits for the relay memory its reading, decoding and
+operation need, as one charge taken while the grant holds nothing of the budget, for as long as its
+sender declared it may be held: half the delivery's dispatch timeout. A grant still without room
+when that wait ends is answered with the memory refusal, a capacity refusal the delivery is held
+back on, and so is a budget closed because the node stops. A delivery larger than the whole relay
+budget is answered with the receive bound its sender cuts the batch to, and with the memory refusal
+only when its batch is too small to cut. The sender's transport reports the refusal as
+`TransportError::RelayGrantRefused`. A capacity refusal is temporary: the delivery is held back, the
+refusal counts as the receiver's progress, and the sender asks for the grant again. A permanent
 refusal fails the delivery at once with `RemoteDispatchError::GrantRefused`, which names the target
 and the refusal and keeps the transport report beneath it. A delivery still held when its bound
 passes fails with `AdmissionTotalTimeout`, with the last capacity refusal beneath it. These refusals

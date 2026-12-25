@@ -572,16 +572,19 @@ wait forever. Three tools keep every wait to a moment when the operation holds n
   to the class, so an operation that grows one step at a time runs a few times rather than once per
   step. A charge drawn from an allowance keeps the share held for as long as it lives, and so does
   an executor drawn through it, such as one a mapped view or a reader keeps for its later reads.
-- A synchronous job, which cannot wait at all, grows its charge without waiting
-  (`BudgetedBuffer`, `Reservation::grow_to`). When its class has no room, it gives everything back
-  and reports the charge it needs (`BudgetedBuffer::shortfall`, or the `Shortfall` attached to the
-  growth refusal), and its owner runs it again under that charge, at least twice the last one
+- A synchronous job, which cannot wait at all, grows its charge without waiting (`BudgetedBuffer`,
+  `Reservation::grow_to`). When its class has no room, it gives everything back and reports the
+  charge it needs (`BudgetedBuffer::shortfall`, or the `Shortfall` attached to the growth refusal),
+  and its owner runs it again under that charge, at least twice the last one
   (`Executor::run_growing`). An owner that goes on with more bytes of the class once its job has
   ended takes them in one charge with the job's (`Executor::run_growing_beside`): a relay delivery
   takes the room of its acknowledgement records together with that of the message it encodes. The
-  kept bytes decide neither where the job runs nor how far it may grow inline. Within an allowance
-  the same refusal carries the share the operation needs. An owner that counts an operation's own growth apart from its charge uses
-  `GrowingCharge`, so a retry under a larger charge does not count the same bytes twice.
+  kept bytes decide neither where the job runs nor how far it may grow inline. Such an owner may
+  also name the largest charge it waits for. A larger one is granted at once or not at all, and the
+  owner then asks for less work, as a relay delivery asks for fewer rows. Within an allowance the
+  same refusal carries the share the operation needs. An owner that counts an operation's own growth
+  apart from its charge uses `GrowingCharge`, so a retry under a larger charge does not count the
+  same bytes twice.
 
 A job whose only allocations are input that carries its own charge takes `Executor::charge_nothing`,
 a charge of no bytes that is granted at once. A job whose memory its caller cannot charge up front,

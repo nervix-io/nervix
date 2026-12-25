@@ -1689,13 +1689,16 @@ ingestors' behalf, so it reports them alive to their ingestors itself, every com
 it waits for the relay's dispatch gate, its channel, a turn towards the receiver, relay memory, a
 grant or the receiver's admission. This applies to a delivery to the relay's owner and to one from
 the owner to a consumer on another node. A delivery admitted within its first interval reports
-nothing. A delivery reads the interval once it waits and keeps it until it ends, as the receiver
-keeps the interval the delivery carries, so a committed change reaches the next delivery. An
-ingestor's `ACK TIMEOUT` therefore measures how long its records make no progress, not how long
-their delivery takes to reach the next node. A record still on its way when that timeout would have
-passed is not read again and emitted twice. The endings above still end a delivery: when its
-receiver leaves or its granting run ends, or when its admission bound passes, it fails, and the
-ingestor's retry takes over.
+nothing. When a batch goes in parts, the two differ in the rows a receiver has already admitted. The
+relay's owner leaves them to the node of the consumer, which reports them from then on. A producer
+that sends to an owner on another node answers its own share of every row only once the whole batch
+is in the relay, so its node goes on reporting all of them until then. A delivery reads the interval
+once it waits and keeps it until it ends, as the receiver keeps the interval the delivery carries,
+so a committed change reaches the next delivery. An ingestor's `ACK TIMEOUT` therefore measures how
+long its records make no progress, not how long their delivery takes to reach the next node. A
+record still on its way when that timeout would have passed is not read again and emitted twice. The
+endings above still end a delivery: when its receiver leaves or its granting run ends, or when its
+admission bound passes, it fails, and the ingestor's retry takes over.
 
 Progress and terminal acknowledgements share the bounded application receive queue. The application
 keeps consuming progress while terminal delivery waits for queue capacity. The one-slot transport
@@ -2018,6 +2021,17 @@ own turns and no more, and asks for other nodes go past it. An ask waits for its
 before it has a turn that a delivery without acknowledgements could use, because that position can
 depend on how long a whole graph takes.
 
+The first in line for relay memory takes every byte that comes back, so it holds up everything
+behind it. Some of that has to finish before the memory comes back: rows this node took from another
+node keep their part of it until they are answered, and evaluating them can need a little more. An
+ask therefore waits in the line only for what comes back without any such work, and that is what the
+node takes to decode one batch: `--execution-relay-decoded-bytes` and
+`--execution-relay-scratch-bytes` together. Several rows that need more than that are asked for only
+when the class has room for all of it at once. Otherwise the delivery asks for half of the rows, and
+halves them again until their charge finds room or is small enough to wait. Nothing of the refused
+ask is sent, and the parts go one right after another. A single row waits for whatever it needs,
+because it has no smaller part.
+
 All of these waits lie within the delivery's one admission bound. Each also ends when the delivery's
 channel ends and when membership removes the receiver, and an ask that is given up returns whatever
 it had. Once the receiver has the whole body, the sender keeps the stored acknowledgements and the
@@ -2030,6 +2044,18 @@ the whole class has, which no wait would give it. Nothing of such an ask is sent
 for half of the rows instead, as it does when the receiver wants fewer. Only a single row that large
 fails: as `ExceedsEncodedLimit` for its encoded form, as `RowAboveDescriptionLimit` for its request,
 and as `ExceedsRelayMemory` for the whole ask, with the budget's typed `AdmissionError` beneath it.
+
+A batch above the whole class goes in parts that follow each other, because this node could not keep
+the records of all its rows at once. A part has no more rows than have their records in what an ask
+may wait for in the line, and at least one. The delivery asks for the next part once every row of
+the one before was answered, whatever the answers were, and the memory of their records is back.
+Until then it keeps the rows and the turn on its channel, so no later batch of the branch passes it,
+and nothing else: no position, no turn towards the receiver, no relay memory, no place in the line
+for it and no permit of a dispatch gate. How long the graph behind the receiver takes to answer a
+part does not count towards the delivery's admission bound: each part has a bound of its own, and
+the wait between two of them ends only with the last of these records, the delivery's channel or
+this node. A part that fails fails its own rows and those after it. The rows before it are the
+receiver's.
 
 ### Held Deliveries
 
