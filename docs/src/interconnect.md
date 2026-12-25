@@ -1095,10 +1095,11 @@ A connection also stops granting leases once its peer takes no new stream on it.
 it replaces its credentials, when the connection's certificate expires, or when it stops: it sends an
 HTTP/2 GOAWAY and finishes the streams it already carries. HTTP/2 tells this only to whoever opens a
 stream, so the first opening that fails reports it to the connection's slot. The slot dials the next
-connection at once, while the refused one drains beside it. An answer still owed on the refused
-connection can wait for a request that only the next connection can carry, so the slot never waits for
-the drain. For the same reason a joint stream checks before each request it sends whether its
-connection still takes new streams, and leaves the later requests to a stream on the next one.
+connection after its usual first pause, while the refused one drains beside it. An answer still owed
+on the refused connection can wait for a request that only the next connection can carry, so the slot
+never waits for the drain. For the same reason a joint stream checks before each request it sends
+whether its connection still takes new streams, and leaves the later requests to a stream on the next
+one.
 
 The accepting node binds connections by authenticated peer, traffic class and pool slot. A later
 binding from the same peer run can take the serving place while the predecessor finishes every
