@@ -285,9 +285,13 @@ impl ClaimantUnit {
 
     /// Takes `progress`, runs the input it released, and returns the install it asks for.
     fn take(&mut self, progress: ClaimProgress) -> Option<ClaimedBranchInstall> {
-        let outcome =
-            self.moves
-                .progress(&self.context, &self.template, &mut self.instances, progress);
+        let outcome = self.moves.progress(
+            &self.context,
+            &self.template,
+            &mut self.instances,
+            &ListConfirmation::without_restored_branches(),
+            progress,
+        );
         for input in outcome.released {
             let key = input.batch.key.clone().assured("every model row has a key");
             assert!(

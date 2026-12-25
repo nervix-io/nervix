@@ -605,7 +605,7 @@ async fn counting(
         },
     };
     fixture.template.processors = [(fixture.processor.clone(), counter)].into_iter().collect();
-    let partition = unit.follow_partition();
+    let partition = unit.decide_partition();
     own(&partition, branches).await;
     unit.fixture
         .publish_relay_schemas(&unit.runtime, &unit.domain);

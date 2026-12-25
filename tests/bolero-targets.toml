@@ -807,10 +807,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/parametrizer_partition/__fuzz__/runtime__parametrizer_partition__followers__tests__bolero_rounds_leave_every_current_follower_with_the_owners_table/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "partition-follower-rounds"
-invariant = "Whatever of a parametrizer partition owner's news is lost, unanswered or cut short, and whichever node goes out of reach, restarts, runs no graph or reads the table by itself, every table a follower holds is one its owner had, and a follower the owner counts as current holds exactly the owner's table unless its node restarted since. A round without troubles succeeds although a follower's node runs no graph, a round that succeeds leaves nobody within reach to wait for, one follower that does not answer keeps no news from the others, a follower that lacks only the change or runs no graph never gets the complete table beside that change, and once nothing goes wrong any more the next change leaves every follower with the owner's table, or the owner's own look once a node runs its first graphs."
+invariant = "Whatever of a parametrizer partition owner's news is lost, unanswered or cut short, and whichever node goes out of reach, restarts, runs no graph, reads the table by itself or asks whether the table it holds is still the owner's, every table a follower holds is one its owner had, a follower the owner counts as current holds exactly the owner's table unless its node restarted since, and a follower whose question the owner answered holds it too, without getting it again when it missed nothing. A round without troubles succeeds although a follower's node runs no graph, a round that succeeds leaves nobody within reach to wait for, one follower that does not answer keeps no news from the others, a follower that lacks only the change or runs no graph never gets the complete table beside that change, and once nothing goes wrong any more the next change leaves every follower with the owner's table, or the owner's own look once a node runs its first graphs."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-server"
@@ -1992,10 +1992,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/branch_ownership__properties__bolero_branch_ownership_messages_round_trip/corpus"
-domain_version = 5
+domain_version = 6
 features = []
 id = "branch-ownership-wire"
-invariant = "Every branch ownership request and answer retains its complete value through the production wire codec: both place modes, withdrawal, every activity source and decision kind, follower progress, a table publication with the revision it follows and a replacement, the revision a follower holds or none, a page query on a reserved Commands stream, the refusal of an operation, one whose partition is moving to another node, and the refusal of a node that runs no graph."
+invariant = "Every branch ownership request and answer retains its complete value through the production wire codec: both place modes, withdrawal, every activity source and decision kind, a follower's question whether the revision it holds, or none, is still the owner's and the owner's word that it is, follower progress, a table publication with the revision it follows and a replacement, the revision a follower holds or none, a page query on a reserved Commands stream, the refusal of an operation, one whose partition is moving to another node, and the refusal of a node that runs no graph."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"
