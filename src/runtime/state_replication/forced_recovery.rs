@@ -30,6 +30,13 @@ struct ForcedRecoveryTarget {
     recovery_sources: Vec<ClusterNodeName>,
 }
 
+/// The copies and reset causes chosen before a forced recovery is durably staged.
+#[derive(Default)]
+struct ForcedRecoverySelection {
+    checkpoints: Vec<(RuntimeStatePlacement, HeldCopy)>,
+    resets: BTreeMap<OwnershipStateComponent, OwnershipStateResetCause>,
+}
+
 #[derive(Debug)]
 pub(super) enum RecoveryCandidateCopy {
     Held(HeldCopy),
@@ -335,57 +342,16 @@ impl Runtime {
                 deadline,
             )
             .await?;
-        let mut checkpoints = Vec::new();
-        let mut resets = BTreeMap::new();
-
-        let branch_entries = if scheduled.keeps(OwnershipStateComponent::BranchLifecycle) {
-            let placement = self
-                .owner_state_placement_for_unit(
-                    domain,
-                    RuntimeStateKind::BranchLru,
-                    scheduled.kind(),
-                    scheduled.identifier.clone(),
-                    unit,
-                    None,
-                )
-                .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
-                    kind: scheduled.kind(),
-                    identifier: scheduled.identifier.clone(),
-                })?;
-            let recovered = self
-                .forced_recovery_checkpoint(&placement, &recovery_sources, deadline)
-                .await?;
-            match recovered.copy {
-                Some(copy) => {
-                    // The lifecycle names the branches to recover, so it is read back whole.
-                    let (snapshot, _charge) = self
-                        .read_prepared_copy(&placement, &copy)
-                        .await
-                        .change_context(OwnershipHandoffError::Persistence)?;
-                    let entries = decode_branch_lru_snapshot(&snapshot.payload)
-                        .map_err(|error| OwnershipHandoffError::state(error.to_string()))?;
-                    checkpoints.push((placement, copy));
-                    Some(entries)
-                }
-                None => {
-                    resets.insert(
-                        OwnershipStateComponent::BranchLifecycle,
-                        recovered.reset_cause,
-                    );
-                    if let Some(component) = Self::branch_state_component(&scheduled) {
-                        resets.insert(component, OwnershipStateResetCause::ExpiredBranchMetadata);
-                    }
-                    let empty = self.empty_ownership_handoff_snapshot(&placement)?;
-                    checkpoints.push((
-                        placement.clone(),
-                        self.held_prepared_snapshot(&placement, empty).await?,
-                    ));
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let mut selection = ForcedRecoverySelection::default();
+        let branch_entries = self
+            .prepare_forced_branch_lifecycle(
+                &request,
+                &scheduled,
+                &recovery_sources,
+                deadline,
+                &mut selection,
+            )
+            .await?;
 
         for (component, state) in Self::global_recovery_state_components(&scheduled) {
             nervix_primitives::task::consume_budget().await;
@@ -406,11 +372,11 @@ impl Runtime {
                 .forced_recovery_checkpoint(&placement, &recovery_sources, deadline)
                 .await?;
             match recovered.copy {
-                Some(copy) => checkpoints.push((placement, copy)),
+                Some(copy) => selection.checkpoints.push((placement, copy)),
                 None => {
-                    resets.insert(component, recovered.reset_cause);
+                    selection.resets.insert(component, recovered.reset_cause);
                     let empty = self.empty_ownership_handoff_snapshot(&placement)?;
-                    checkpoints.push((
+                    selection.checkpoints.push((
                         placement.clone(),
                         self.held_prepared_snapshot(&placement, empty).await?,
                     ));
@@ -418,18 +384,118 @@ impl Runtime {
             }
         }
 
+        self.prepare_forced_branch_states(
+            &request,
+            &scheduled,
+            &recovery_sources,
+            branch_entries,
+            deadline,
+            &mut selection,
+        )
+        .await?;
+
+        // No replica keeps these states, so only the lost owner held them and the recovery cannot
+        // continue them, whatever it recovered of the others.
+        for component in scheduled.unreplicated_states() {
+            selection
+                .resets
+                .insert(component, OwnershipStateResetCause::NoReplica);
+        }
+
+        let prepared = self
+            .stage_forced_recovery_copies(
+                &request,
+                &scheduled,
+                selection.checkpoints,
+                selection.resets,
+                source_lineage,
+            )
+            .await?;
+        Ok(prepared)
+    }
+
+    /// Recover the branch list first because it names the branch-state copies to select later.
+    async fn prepare_forced_branch_lifecycle(
+        &self,
+        request: &nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
+        scheduled: &ExecutionNode,
+        recovery_sources: &[ClusterNodeName],
+        deadline: Instant,
+        selection: &mut ForcedRecoverySelection,
+    ) -> OwnershipHandoffResult<Option<Vec<BranchSnapshotEntry<Option<BranchKey>>>>> {
+        if !scheduled.keeps(OwnershipStateComponent::BranchLifecycle) {
+            return Ok(None);
+        }
+        let placement = self
+            .owner_state_placement_for_unit(
+                &request.domain,
+                RuntimeStateKind::BranchLru,
+                scheduled.kind(),
+                scheduled.identifier.clone(),
+                request.unit,
+                None,
+            )
+            .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
+                kind: scheduled.kind(),
+                identifier: scheduled.identifier.clone(),
+            })?;
+        let recovered = self
+            .forced_recovery_checkpoint(&placement, recovery_sources, deadline)
+            .await?;
+        match recovered.copy {
+            Some(copy) => {
+                // The lifecycle names the branches to recover, so it is read back whole.
+                let (snapshot, _charge) = self
+                    .read_prepared_copy(&placement, &copy)
+                    .await
+                    .change_context(OwnershipHandoffError::Persistence)?;
+                let entries = decode_branch_lru_snapshot(&snapshot.payload)
+                    .map_err(|error| OwnershipHandoffError::state(error.to_string()))?;
+                selection.checkpoints.push((placement, copy));
+                Ok(Some(entries))
+            }
+            None => {
+                selection.resets.insert(
+                    OwnershipStateComponent::BranchLifecycle,
+                    recovered.reset_cause,
+                );
+                if let Some(component) = Self::branch_state_component(scheduled) {
+                    selection
+                        .resets
+                        .insert(component, OwnershipStateResetCause::ExpiredBranchMetadata);
+                }
+                let empty = self.empty_ownership_handoff_snapshot(&placement)?;
+                selection.checkpoints.push((
+                    placement.clone(),
+                    self.held_prepared_snapshot(&placement, empty).await?,
+                ));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Recover only the branch states named by the selected lifecycle, in its original order.
+    async fn prepare_forced_branch_states(
+        &self,
+        request: &nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
+        scheduled: &ExecutionNode,
+        recovery_sources: &[ClusterNodeName],
+        branch_entries: Option<Vec<BranchSnapshotEntry<Option<BranchKey>>>>,
+        deadline: Instant,
+        selection: &mut ForcedRecoverySelection,
+    ) -> OwnershipHandoffResult<()> {
         if let Some(entries) = branch_entries
-            && let Some((component, state)) = Self::replicated_branch_state(&scheduled)
+            && let Some((component, state)) = Self::replicated_branch_state(scheduled)
         {
             for entry in entries {
                 nervix_primitives::task::consume_budget().await;
                 let placement = self
                     .owner_state_placement_for_unit(
-                        domain,
+                        &request.domain,
                         state,
                         scheduled.kind(),
                         scheduled.identifier.clone(),
-                        unit,
+                        request.unit,
                         entry.key,
                     )
                     .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
@@ -437,14 +503,17 @@ impl Runtime {
                         identifier: scheduled.identifier.clone(),
                     })?;
                 let recovered = self
-                    .forced_recovery_checkpoint(&placement, &recovery_sources, deadline)
+                    .forced_recovery_checkpoint(&placement, recovery_sources, deadline)
                     .await?;
                 match recovered.copy {
-                    Some(copy) => checkpoints.push((placement, copy)),
+                    Some(copy) => selection.checkpoints.push((placement, copy)),
                     None => {
-                        resets.entry(component).or_insert(recovered.reset_cause);
+                        selection
+                            .resets
+                            .entry(component)
+                            .or_insert(recovered.reset_cause);
                         let empty = self.empty_forced_branch_state_snapshot(&placement).await?;
-                        checkpoints.push((
+                        selection.checkpoints.push((
                             placement.clone(),
                             self.held_prepared_snapshot(&placement, empty).await?,
                         ));
@@ -452,17 +521,7 @@ impl Runtime {
                 }
             }
         }
-
-        // No replica keeps these states, so only the lost owner held them and the recovery cannot
-        // continue them, whatever it recovered of the others.
-        for component in scheduled.unreplicated_states() {
-            resets.insert(component, OwnershipStateResetCause::NoReplica);
-        }
-
-        let prepared = self
-            .stage_forced_recovery_copies(&request, &scheduled, checkpoints, resets, source_lineage)
-            .await?;
-        Ok(prepared)
+        Ok(())
     }
 
     /// Stage `checkpoints`, the copies a forced recovery of `request` holds, as its preparation once
