@@ -103,6 +103,9 @@ pub(super) enum CommandPausePoint {
     SubscriptionResponseDelivery(ClusterNodeName),
     ResourceInstallation(ClusterNodeName),
     ResourceFetchChunk(ClusterNodeName),
+    /// The next transfer of what a graph node remembers that one node receives, once its first
+    /// chunk is stored.
+    StateTransferChunk(ClusterNodeName),
     ResourceSourceDiscovery(ClusterNodeName),
     RestoreStep {
         node_id: ClusterNodeName,

@@ -13,6 +13,8 @@
     )
 )]
 
+use std::task::Poll;
+
 use futures_util::FutureExt as _;
 use http::Response;
 
@@ -24,26 +26,26 @@ use crate::ExchangeDeadline;
 
 /// Send `body`, when the request has one, and take the head of the peer's answer.
 ///
-/// A peer that answers early need not take all of the request: it answers in full and then ends the
-/// stream (RFC 9113, section 8.1). The send fails then, and the answer still stands. Without an
-/// answer the send's own failure is the outcome, and the stream that ended under the send ends this
-/// wait at once.
+/// A peer can answer, or end the stream, before it took the whole request (RFC 9113, section 8.1),
+/// and a lost connection takes no more of it. The send fails then. What ended the stream is the
+/// outcome, not that the rest of the request went nowhere.
 async fn answer_head(
     stream: &mut h2::SendStream<Bytes>,
     body: Option<ChargedBytes>,
-    response: h2::client::ResponseFuture,
+    mut answer: h2::client::ResponseFuture,
 ) -> Result<Response<RecvStream>, Report<TransportError>> {
-    let unsent = match body {
-        Some(body) if !body.is_empty() => send_body(stream, body).await.err(),
-        Some(_) | None => None,
+    let sent = match body {
+        Some(body) if !body.is_empty() => send_body(stream, body).await,
+        Some(_) | None => Ok(()),
     };
-    match response.await {
-        Ok(response) => Ok(response),
-        Err(error) => Err(match unsent {
-            Some(unsent) => unsent,
-            None => Report::new(TransportError::from(error)),
-        }),
-    }
+    let answered = match sent {
+        Ok(()) => answer.await,
+        Err(unsent) => match futures_util::poll!(&mut answer) {
+            Poll::Ready(answered) => answered,
+            Poll::Pending => return Err(unsent),
+        },
+    };
+    answered.map_err(|error| Report::new(TransportError::from(error)))
 }
 
 impl ClientConnection {
@@ -127,13 +129,13 @@ impl ClientConnection {
                 TransportError::with_cause(Report::new(error), TransportError::Http)
             })?;
             let end_stream = body.as_ref().is_none_or(ChargedBytes::is_empty);
-            let (response, mut send_stream) = {
+            let (answer, mut send_stream) = {
                 let mut sender = sender;
                 sender
                     .send_request(request, end_stream)
                     .map_err(TransportError::from)?
             };
-            let response = answer_head(&mut send_stream, body, response).await?;
+            let response = answer_head(&mut send_stream, body, answer).await?;
             let status = response.status();
             if let Some(waits_until) = waits_until
                 && status == WAIT_OVER_STATUS

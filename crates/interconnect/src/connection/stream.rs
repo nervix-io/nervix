@@ -50,6 +50,8 @@ use crate::{
 ))]
 mod admission_tests;
 #[cfg(test)]
+mod ended_stream_tests;
+#[cfg(test)]
 mod send_progress_tests;
 
 /// How long, in nanoseconds, the sender of a stream request still lets it wait for others. A request
@@ -228,6 +230,14 @@ impl IncomingByteStream {
         }
     }
 
+    /// Closes the connection the stream arrives over, as a link that breaks while the stream is on
+    /// its way does, and returns once it has closed. What the receive window already holds is
+    /// still read, so only a stream longer than that is cut.
+    #[cfg(feature = "testing")]
+    pub async fn break_link_for_test(&self) {
+        self.lease.break_link_for_test().await;
+    }
+
     /// Gives `bytes` of the stream's receive window back once they are consumed.
     fn release(&mut self, bytes: usize) -> Result<(), Report<RequestError>> {
         self.body
@@ -258,20 +268,17 @@ impl IncomingByteStream {
             }
             return Ok(None);
         };
-        let chunk = {
-            let mapping_input = next;
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err({
-                    self.finished = true;
-                    RequestError::stream_with_cause(
-                        Report::new(error),
-                        self.node.clone(),
-                        self.request,
-                    )
-                }),
+        let chunk = match next {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                self.finished = true;
+                return Err(RequestError::one_way_stream_with_cause(
+                    Report::new(TransportError::from(error)),
+                    self.node.clone(),
+                    self.request,
+                ));
             }
-        }?;
+        };
         if chunk.is_empty() {
             self.finished = true;
             if !self.body.is_end_stream() {

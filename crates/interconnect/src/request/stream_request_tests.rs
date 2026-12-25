@@ -13,8 +13,6 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use meticulous::OptionExt as _;
-
 use super::*;
 
 #[test]
