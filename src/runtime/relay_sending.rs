@@ -425,10 +425,20 @@ impl RelayBoundaryServices {
                 return RelayRejection::refuse(batch, RelayRefusal::ServiceLifetimeEnded);
             }
             if !route.is_local(self.local_node()) {
-                let sending = Sending { batch, ..sending };
                 // A delivery to another node is one allocation of its own, so that a batch that stays
                 // here does not carry its size through every step that sends it.
-                match Box::pin(self.deliver_to_owner(sending, &route)).await {
+                let delivery =
+                    Box::pin(self.deliver_to_owner(Sending { batch, ..sending }, &route));
+                // An owner reports a record alive to its source from its admission until it answers
+                // it. The producer's share of the record goes on until the last row of the batch is
+                // in the relay, though, and nobody but this node can speak for it. So this node
+                // reports every row of the producer's batch, those included that an owner took
+                // already. An ingestor's `ACK TIMEOUT` therefore measures how long a record makes no
+                // progress, not how long its batch takes to reach its owner.
+                let delivery = self
+                    .remote_ack_timing
+                    .keep_alive_while_pending(sending.batch, delivery);
+                match delivery.await {
                     OwnerDelivery::Admitted => return Ok(()),
                     OwnerDelivery::Failed(rejection) => return Err(rejection),
                     OwnerDelivery::Rerouted(rows) => left = Some(rows),

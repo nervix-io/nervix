@@ -125,22 +125,25 @@ impl ForwardRun {
         batch: ForwardedBatch,
         slot: &RelayOutboundSlot,
     ) -> Option<ForwardedBatch> {
-        let admitted = AdmittedRows::default();
         match &batch.recipients {
             Recipients::Readers { .. } => match batch.recipients.mode() {
                 // The other node reports the records alive to their sources once it admitted them,
                 // and not before, so this node does while their delivery waits.
                 AckMode::Attached => {
                     let stored = batch.stored.clone();
+                    let admitted = AdmittedRows::default();
                     let unadmitted = UnadmittedRows {
                         batch: stored.batch(),
                         admitted: &admitted,
                     };
                     self.timing
-                        .keep_alive_while_pending(&unadmitted, self.send(batch, slot, &admitted))
+                        .keep_alive_while_pending(
+                            &unadmitted,
+                            self.send(batch, slot, Some(&admitted)),
+                        )
                         .await
                 }
-                AckMode::Detached => self.send(batch, slot, &admitted).await,
+                AckMode::Detached => self.send(batch, slot, None).await,
             },
             // A node that withdrew its interest takes nothing more, so its delivery is given up
             // where it stands. The transport asks that node on its own to cancel what the delivery
@@ -162,7 +165,7 @@ impl ForwardRun {
                         );
                         None
                     }
-                    left = self.send(batch, slot, &admitted) => left,
+                    left = self.send(batch, slot, None) => left,
                 }
             }
         }
@@ -172,7 +175,7 @@ impl ForwardRun {
         &self,
         mut batch: ForwardedBatch,
         slot: &RelayOutboundSlot,
-        admitted_so_far: &AdmittedRows,
+        admitted_so_far: Option<&AdmittedRows>,
     ) -> Option<ForwardedBatch> {
         let stored = batch.stored.clone();
         let records = stored.batch();

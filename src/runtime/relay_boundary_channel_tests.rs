@@ -1,11 +1,12 @@
-//! Regressions of a batch's way to another node, and of what a drop and a drain count.
+//! Regressions of a batch's ways to other nodes, and of what a drop and a drain count.
 //!
 //! Layer: test harness, outside the product layer order.
 //!
 //! - **Owns.** When the way to a relay's owner or to its readers on another node ends and when it goes
-//!   on, the identities of the delivery channels, and which of a relay's partitions a batch counts
-//!   for.
-//! - **Depends on.** The production relay boundary and its shared test helpers.
+//!   on, that no node's refusal reaches the ways to the others, the identities of the delivery
+//!   channels, and which of a relay's partitions a batch counts for.
+//! - **Depends on.** The production relay boundary, authenticated loopback transports between nodes
+//!   and the boundary's shared test helpers.
 //! - **Must not know.** Connector drivers, guest state or application transactions.
 
 #![cfg_attr(
@@ -15,10 +16,11 @@
 
 use ahash::HashSet;
 use futures_util::FutureExt as _;
+use nervix_interconnect::TransportOptions;
 use nervix_models::NodeUnitRef;
 
 use super::*;
-use crate::runtime::relay_unit::RemoteRoute;
+use crate::runtime::{relay_unit::RemoteRoute, test_fixtures::delivering_nodes::DeliveringNode};
 
 /// A drop reports each message its relay still held, once. What a reader took is the reader's by
 /// then, and what a reader dropped in the same change left unread is the relay's.
@@ -270,6 +272,69 @@ async fn a_change_of_readers_withdraws_only_the_way_to_a_node_that_lost_one() {
     assert_eq!(billing.readers().len(), 2);
     let (next_to_search, _) = way_to("node-4");
     assert!(!next_to_search.cancellation().is_cancelled());
+}
+
+/// Each node that reads a relay gets the relay's batches on a way of its own. One that refuses a batch
+/// fails its records for their sources, and the reader on another node still gets the batch, although
+/// nobody waits for that reader's answer.
+#[nervix_primitives::test]
+async fn a_node_that_refuses_a_batch_keeps_it_from_no_reader_elsewhere() {
+    let node = DeliveringNode::start().await;
+    let mut refusing = node
+        .run_of(&named("node-2"), TransportOptions::default())
+        .await;
+    let mut other = node
+        .run_of(&named("node-3"), TransportOptions::default())
+        .await;
+    let mut readers = RemoteRuntimeConsumers::default();
+    for (name, reader, mode) in [
+        ("node-2", "billing", AckMode::Attached),
+        ("node-3", "audit", AckMode::Detached),
+    ] {
+        readers.add(
+            Some(&named(name)),
+            &test_reader(reader),
+            mode,
+            ReadUnits::Every,
+        );
+    }
+    let services = RelayBoundaryServices::new(
+        RelayBoundaryFanout::unparametrized_with_capacity(NonZeroUsize::MIN),
+        &readers,
+        Some(node.dispatcher.clone()),
+        RelayPartitioning::Whole,
+        Arc::new(crate::runtime_ack::AckRootTracker::default()),
+    );
+    services.replace_owner_routes(
+        &RelayOwnerRoutes::single(named("node-1")),
+        RouteChange::Planned,
+    );
+    let refusal = RelayRefusal::ReaderEnded.to_string();
+    let first_record = |payload: &RelayPayload| match &payload.route {
+        RelayPayloadRoute::Routed(routed) => routed.first,
+        route => panic!("a relay's owner routes its batches to their readers: {route:?}"),
+    };
+
+    for value in 1..=3 {
+        let (acks, completion) = AckSet::root();
+        let batch = valued_batch(None, value, acks);
+        node.runtime
+            .ingest_stream_boundary_message(&domain("default"), &named("orders"), &services, &batch)
+            .await
+            .expect("the relay takes the batch");
+        batch.ack_success();
+
+        let refused = refusing.take_next().await;
+        let refused_record = first_record(&refused.payload);
+        refusing.refuse(refused, &refusal).await;
+        let AckOutcome::NoAck(reason) = completion.wait().await else {
+            panic!("the refusal of its attached reader fails the record");
+        };
+        assert!(reason.contains(&refusal), "{reason}");
+        assert_eq!(first_record(&other.admit_next().await), refused_record);
+    }
+    refusing.stop_with_nothing_more().await;
+    other.stop_with_nothing_more().await;
 }
 
 /// A drop takes the readers it destroyed out of the relay's ways and leaves what is under way alone,

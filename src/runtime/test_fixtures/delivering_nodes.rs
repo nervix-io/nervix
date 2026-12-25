@@ -20,7 +20,7 @@ use nervix_interconnect::{
     IncomingEnvelopes, RelayAdmission, RelayAdmissionDecision, RelayPayload, RelayPayloadRoute,
     TransportOptions,
 };
-use nervix_models::{NodeEndpoint, RemoteAckOutcome, RemoteAckTiming, Unit};
+use nervix_models::{NodeEndpoint, RemoteAckOutcome, RemoteAckRegistration, RemoteAckTiming, Unit};
 use nervix_primitives::time::timeout;
 use ubyte::ByteUnit;
 
@@ -33,7 +33,7 @@ use crate::{
         relay_ask::{OutboundBatch, OutboundShares, SharedRelayBody},
         relay_boundary::{RelayDeliveryChannel, RelayOutboundSlot},
         relay_part::RelayPart,
-        relay_slicing::{AdmittedRows, DeliveryEnd, OutboundDelivery},
+        relay_slicing::{DeliveryEnd, OutboundDelivery},
     },
 };
 
@@ -192,18 +192,6 @@ impl DeliveringNode {
         slot: &RelayOutboundSlot,
         batch: &LeavingBatch,
     ) -> DeliveryEnd {
-        self.deliver_counting(receiver, slot, batch, &AdmittedRows::default())
-            .await
-    }
-
-    /// [`Self::deliver`], which counts the rows `receiver` admitted in `admitted`.
-    pub(in crate::runtime) async fn deliver_counting(
-        &self,
-        receiver: &ClusterNodeName,
-        slot: &RelayOutboundSlot,
-        batch: &LeavingBatch,
-        admitted: &AdmittedRows,
-    ) -> DeliveryEnd {
         let _turn = slot
             .lock_for_delivery()
             .await
@@ -213,10 +201,22 @@ impl DeliveringNode {
                 node: receiver,
                 batch: batch.outbound(),
                 channel: RelayDeliveryChannel::new(slot, None),
-                admitted,
+                admitted: None,
                 deadline: self.dispatcher.delivery_deadline(batch.timing),
             })
             .await
+    }
+
+    /// Completes the rows that `registrations` name, as the answers of a receiver do whose graph is
+    /// done with them.
+    pub(in crate::runtime) fn complete_rows(
+        &self,
+        registrations: &[Option<RemoteAckRegistration>],
+    ) {
+        for registration in registrations.iter().flatten() {
+            self.runtime
+                .handle_remote_ack_resolution(registration.resolution(RemoteAckOutcome::Ack));
+        }
     }
 
     /// Takes all relay memory that is free on this node except `room` bytes, as other work does.
@@ -311,6 +311,13 @@ impl ReceivingRun {
         taken.admission.give_back();
         let refusal = RelayRefusal::OwnedElsewhere.to_string();
         self.answer(&taken, RemoteAckOutcome::NoAck(refusal)).await;
+    }
+
+    /// Refuses `taken` for good and tells its sender the reason, as a node does whose relay cannot
+    /// take the batch.
+    pub(in crate::runtime) async fn refuse(&self, taken: TakenBatch, reason: &str) {
+        self.answer(&taken, RemoteAckOutcome::NoAck(reason.to_string()))
+            .await;
     }
 
     /// Tells the sender of `taken` what became of the batch here.

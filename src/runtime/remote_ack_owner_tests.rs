@@ -388,6 +388,79 @@ fn record_outcomes_are_independent_and_the_delivery_releases_its_memory_last() {
     assert!(matches!(*updates.borrow(), RelayAdmissionUpdate::Admitted));
 }
 
+/// A part of a batch has as many rows as have their records in the room it may take for them.
+#[test]
+fn a_room_holds_the_records_of_exactly_the_rows_counted_for_it() {
+    for rows in [1, 2, 3, 1_000] {
+        let shares = (0..rows).map(|_| AckSet::root().0).collect::<Vec<_>>();
+        let room = RemoteDispatchRegistry::record_storage_bytes(&receiver(), &shares)
+            .assured("one delivery numbers these rows")
+            .assured("every row waits for its answer");
+        let counted = |room| RemoteDispatchRegistry::rows_recorded_within(&receiver(), room);
+        assert_eq!(counted(room), rows);
+        assert_eq!(
+            counted(room.checked_sub(1).assured("records take some room")),
+            rows - 1
+        );
+    }
+    assert_eq!(
+        RemoteDispatchRegistry::rows_recorded_within(&receiver(), 0),
+        0
+    );
+    assert_eq!(
+        u64::try_from(RemoteDispatchRegistry::rows_recorded_within(
+            &receiver(),
+            u64::MAX
+        ))
+        .assured("a row count fits in u64"),
+        ROW_POSITIONS,
+        "one position numbers no more rows"
+    );
+}
+
+/// A delivery that waits for its records learns their return from whatever ends the last of them:
+/// its receiver's answer, the end of that receiver's run or the end of the registry.
+#[test]
+fn records_return_with_the_last_of_them_however_it_ends() {
+    let membership = TestMembership::default();
+    membership.replace_run(&receiver(), RECEIVER_RUN);
+    let answer = |owners: &RemoteDispatchRegistry, last: u64| {
+        assert!(owners.resolve_ack(last, AckOutcome::Ack));
+    };
+    let sweep = |owners: &RemoteDispatchRegistry, _last: u64| {
+        owners.sweep_pending_acks_once(&membership);
+    };
+    let shutdown = |owners: &RemoteDispatchRegistry, _last: u64| owners.shutdown();
+    let ends: [&dyn Fn(&RemoteDispatchRegistry, u64); 3] = [&answer, &sweep, &shutdown];
+    for end in ends {
+        let owners = RemoteDispatchRegistry::new(1);
+        let shares = (0..3).map(|_| AckSet::root().0).collect::<Vec<_>>();
+        let ids = owners
+            .register_acks(receiver(), shares)
+            .assured("the fixture has a free position")
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        for id in &ids {
+            owners.admit_ack(*id, RECEIVER_RUN);
+        }
+        let mut returned = std::pin::pin!(
+            owners
+                .records_return(ids[1])
+                .assured("the records of three rows are stored")
+                .returned()
+        );
+        assert!(owners.resolve_ack(ids[0], AckOutcome::Ack));
+        assert!(owners.resolve_ack(ids[1], AckOutcome::Ack));
+        assert!(returned.as_mut().now_or_never().is_none());
+
+        end(&owners, ids[2]);
+        assert!(returned.now_or_never().is_some());
+        assert_eq!(owners.executor.snapshot().relay_memory.reserved_bytes, 0);
+        assert!(owners.records_return(ids[2]).is_none());
+    }
+}
+
 #[test]
 fn ended_admissions_and_unadmitted_deliveries_return_their_capacity() {
     let owners = RemoteDispatchRegistry::new(1);

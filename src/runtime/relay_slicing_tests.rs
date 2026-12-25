@@ -14,7 +14,10 @@
     nervix::layer(harness, reason = "tests exact row admission ownership")
 )]
 
-use std::{pin::pin, time::Duration};
+use std::{
+    pin::{Pin, pin},
+    time::Duration,
+};
 
 use futures_util::FutureExt as _;
 use nervix_execution::{ExecutionConfig, Executor, OperationLimits};
@@ -25,7 +28,7 @@ use nervix_models::RemoteAckOutcome;
 use nervix_primitives::{
     sync::Arc,
     task::spawn,
-    time::{sleep, timeout},
+    time::{sleep, sleep_until, timeout},
 };
 use ubyte::ByteUnit;
 
@@ -33,6 +36,7 @@ use super::*;
 use crate::{
     runtime::{
         relay_boundary::RelayOutboundSlot,
+        remote_ack_owner::RemoteDispatchRegistry,
         test_fixtures::{
             delivering_nodes::{
                 DeliveringNode, HANG_GUARD, LeavingBatch, ReceivingRun, small_relay_memory,
@@ -40,11 +44,18 @@ use crate::{
             named,
         },
     },
-    runtime_ack::AckOutcome,
+    runtime_ack::{AckCompletion, AckOutcome},
 };
 
 /// The text of each row of a test batch.
 const ROW_BYTES: usize = 64 * 1024;
+
+/// More rows than a node with [`small_relay_memory`] has room for altogether, however little text
+/// each of them has.
+const ROWS_ABOVE_ALL_MEMORY: usize = 2_000;
+
+/// How long a delivery that waits is watched to show that it waits.
+const WATCHED: Duration = Duration::from_millis(200);
 
 /// A run whose peers send it no more than `relay_batch` in one body.
 fn taking_at_most(relay_batch: ByteUnit) -> TransportOptions {
@@ -87,6 +98,59 @@ fn undelivered(end: DeliveryEnd) -> (usize, Report<RemoteDispatchError>) {
             error,
             ..
         } => (admitted_rows, error),
+    }
+}
+
+/// A batch of [`ROWS_ABOVE_ALL_MEMORY`] rows, whose sources wait for their answers, the node that
+/// delivers it in parts, and the run that receives them.
+struct AboveAllMemory {
+    node: DeliveringNode,
+    receiver: ClusterNodeName,
+    run: ReceivingRun,
+    slot: RelayOutboundSlot,
+    batch: LeavingBatch,
+    answers: Vec<AckCompletion>,
+}
+
+impl AboveAllMemory {
+    async fn start() -> Self {
+        let node = DeliveringNode::start_with(small_relay_memory()).await;
+        let receiver = named("node-2");
+        let run = node.run_of(&receiver, TransportOptions::default()).await;
+        let (batch, answers) = LeavingBatch::acknowledged(ROWS_ABOVE_ALL_MEMORY, 1);
+        Self {
+            node,
+            receiver,
+            run,
+            slot: RelayOutboundSlot::new(),
+            batch,
+            answers,
+        }
+    }
+}
+
+/// The next part that `delivery` takes to `run`, which admits it.
+async fn next_part(
+    delivery: &mut Pin<&mut impl Future<Output = DeliveryEnd>>,
+    run: &mut ReceivingRun,
+) -> RelayPayload {
+    nervix_primitives::select! {
+        biased;
+        end = delivery.as_mut() => panic!("the delivery has rows left: {end:?}"),
+        part = run.admit_next() => part,
+    }
+}
+
+/// Watches `delivery` wait: it asks `run` for nothing, and it does not end either.
+async fn assert_waits(
+    delivery: &mut Pin<&mut impl Future<Output = DeliveryEnd>>,
+    run: &mut ReceivingRun,
+) {
+    nervix_primitives::select! {
+        biased;
+        end = delivery.as_mut() => panic!("the delivery ended instead of waiting: {end:?}"),
+        _ = run.take_next() => panic!("the delivery sent a part instead of waiting"),
+        () = sleep(WATCHED) => {}
     }
 }
 
@@ -133,22 +197,21 @@ async fn a_delivery_in_parts_gives_its_whole_ask_back_before_a_part_waits_for_me
 /// memory until the receiver answers them.
 #[nervix_primitives::test]
 async fn a_delivery_above_the_whole_relay_memory_arrives_in_parts() {
-    const ROWS: usize = 2_000;
-    let node = DeliveringNode::start_with(small_relay_memory()).await;
-    let receiver = named("node-2");
-    let mut run = node.run_of(&receiver, TransportOptions::default()).await;
-    let (batch, answers) = LeavingBatch::acknowledged(ROWS, 1);
-    let slot = RelayOutboundSlot::new();
+    let AboveAllMemory {
+        node,
+        receiver,
+        mut run,
+        slot,
+        batch,
+        answers,
+    } = AboveAllMemory::start().await;
     let taking = async {
         let mut parts = 0_usize;
         let mut rows = 0_usize;
-        while rows < ROWS {
+        while rows < ROWS_ABOVE_ALL_MEMORY {
             nervix_primitives::task::consume_budget().await;
             let part = run.admit_next().await;
-            for registration in part.acks.iter().flatten() {
-                node.runtime
-                    .handle_remote_ack_resolution(registration.resolution(RemoteAckOutcome::Ack));
-            }
+            node.complete_rows(&part.acks);
             rows += part.metadata.len();
             parts += 1;
         }
@@ -165,6 +228,198 @@ async fn a_delivery_above_the_whole_relay_memory_arrives_in_parts() {
         assert_eq!(answer.wait().await, AckOutcome::Ack);
     }
     assert_eq!(node.relay_memory(), 0);
+    run.stop().await;
+}
+
+/// Each part of a batch above the whole relay memory follows the last answer to the one before it.
+/// Until then the delivery keeps the records of that part and nothing else. It has no place in the
+/// line for relay memory either, where it would hold up the work behind it.
+#[nervix_primitives::test]
+async fn a_part_follows_the_last_answer_to_the_one_before_it() {
+    let AboveAllMemory {
+        node,
+        receiver,
+        mut run,
+        slot,
+        batch,
+        answers,
+    } = AboveAllMemory::start().await;
+    let mut delivery = pin!(node.deliver(&receiver, &slot, &batch));
+    let first = next_part(&mut delivery, &mut run).await;
+    let rows = first.metadata.len();
+    assert!(rows <= node.dispatcher.rows_in_a_part(&receiver));
+    assert_waits(&mut delivery, &mut run).await;
+    let records =
+        RemoteDispatchRegistry::record_storage_bytes(&receiver, &batch.records.acks[..rows])
+            .expect("one part numbers its rows")
+            .expect("the source of every row waits for its answer");
+    // A charge that waited in the line would hold everything else.
+    assert_eq!(node.relay_memory(), records);
+
+    let (last, others) = first
+        .acks
+        .split_last()
+        .expect("a part of the batch has rows");
+    node.complete_rows(others);
+    assert_waits(&mut delivery, &mut run).await;
+
+    node.complete_rows(std::slice::from_ref(last));
+    let second = next_part(&mut delivery, &mut run).await;
+    let mut answers = answers.into_iter();
+    for answer in answers.by_ref().take(rows) {
+        assert_eq!(answer.wait().await, AckOutcome::Ack);
+    }
+    // The second part begins with the row after the first one.
+    node.complete_rows(&second.acks[..1]);
+    let next = answers.next().expect("the batch has more than one part");
+    assert_eq!(next.wait().await, AckOutcome::Ack);
+    run.stop().await;
+}
+
+/// A channel that ends while its delivery waits for the answers to a part ends that wait. The rows
+/// after the part stay with whoever has the batch, and those of the part keep their records.
+#[nervix_primitives::test]
+async fn the_end_of_its_channel_ends_the_wait_of_a_delivery_for_answers() {
+    let AboveAllMemory {
+        node,
+        receiver,
+        mut run,
+        slot,
+        batch,
+        answers,
+    } = AboveAllMemory::start().await;
+    let mut delivery = pin!(node.deliver(&receiver, &slot, &batch));
+    let first = next_part(&mut delivery, &mut run).await;
+    assert_waits(&mut delivery, &mut run).await;
+
+    slot.cancellation().cancel();
+    let end = timeout(HANG_GUARD, delivery)
+        .await
+        .expect("the end of its channel ends the delivery");
+    let (admitted, error) = undelivered(end);
+    assert_eq!(admitted, first.metadata.len());
+    assert!(
+        matches!(
+            error.current_context(),
+            RemoteDispatchError::BranchEvicted { .. }
+        ),
+        "{error:?}"
+    );
+    node.complete_rows(&first.acks);
+    let mut answers = answers.into_iter();
+    for answer in answers.by_ref().take(admitted) {
+        assert_eq!(answer.wait().await, AckOutcome::Ack);
+    }
+    for answer in answers {
+        assert!(
+            answer.wait().now_or_never().is_none(),
+            "the delivery answers no row it leaves"
+        );
+    }
+    assert_eq!(node.relay_memory(), 0);
+    run.stop().await;
+}
+
+/// The bound of a delivery covers what it waits for on its way to the receiver. How long the
+/// receiver's graph takes to answer a part is not among that, so the part that follows has a bound
+/// of its own.
+#[nervix_primitives::test]
+async fn a_part_that_follows_late_answers_has_a_bound_of_its_own() {
+    let AboveAllMemory {
+        node,
+        receiver,
+        mut run,
+        slot,
+        batch,
+        answers: _answers,
+    } = AboveAllMemory::start().await;
+    let _turn = slot
+        .lock_for_delivery()
+        .await
+        .expect("the channel stays open");
+    let bound = Instant::now()
+        .checked_add(Duration::from_secs(3))
+        .expect("a short bound fits the clock");
+    let mut delivery = pin!(node.dispatcher.deliver(OutboundDelivery {
+        node: &receiver,
+        batch: batch.outbound(),
+        channel: RelayDeliveryChannel::new(&slot, None),
+        admitted: None,
+        deadline: bound,
+    }));
+    let first = next_part(&mut delivery, &mut run).await;
+    nervix_primitives::select! {
+        biased;
+        end = delivery.as_mut() => panic!("the bound ended the wait for answers: {end:?}"),
+        () = sleep_until(bound) => {}
+    }
+    assert_waits(&mut delivery, &mut run).await;
+
+    node.complete_rows(&first.acks);
+    next_part(&mut delivery, &mut run).await;
+    run.stop().await;
+}
+
+/// Several rows that need more relay memory than a node takes to decode a batch have no place in the
+/// line for it. When there is no room for all of them at once they go in smaller parts. Their node
+/// could keep the records of them all, so no part waits for the answers to another.
+#[nervix_primitives::test]
+async fn rows_that_find_no_room_at_once_go_in_parts_that_wait_for_no_answer() {
+    const ROWS: usize = 1_000;
+    let node = DeliveringNode::start_with(small_relay_memory()).await;
+    let receiver = named("node-2");
+    let mut run = node.run_of(&receiver, TransportOptions::default()).await;
+    let (batch, answers) = LeavingBatch::acknowledged(ROWS, 1);
+    let whole = {
+        let outbound = batch.outbound();
+        let ask = node
+            .dispatcher
+            .prepare_ask(
+                &receiver,
+                &outbound,
+                &AskedRows::of(&outbound, 0, ROWS),
+                RelayOutboundSlot::new().next_delivery(),
+            )
+            .await
+            .expect("an idle node has room for the whole batch");
+        let whole = node.relay_memory();
+        ask.take_back();
+        whole
+    };
+    let others = node.leave_relay_memory(
+        whole
+            .checked_sub(1)
+            .expect("the ask for a batch takes some memory"),
+    );
+    let held = node.relay_memory();
+    let slot = RelayOutboundSlot::new();
+
+    let taking = async {
+        let mut parts = Vec::new();
+        let mut rows = 0_usize;
+        while rows < ROWS {
+            nervix_primitives::task::consume_budget().await;
+            let part = run.admit_next().await;
+            rows += part.metadata.len();
+            parts.push(part);
+        }
+        parts
+    };
+    let (end, parts) = timeout(HANG_GUARD, async {
+        tokio::join!(node.deliver(&receiver, &slot, &batch), taking)
+    })
+    .await
+    .expect("no part waits for an answer");
+    assert!(matches!(end, DeliveryEnd::Admitted), "{end:?}");
+    assert!(parts.len() > 1, "the whole batch found no room");
+    for part in &parts {
+        node.complete_rows(&part.acks);
+    }
+    for answer in answers {
+        assert_eq!(answer.wait().await, AckOutcome::Ack);
+    }
+    assert_eq!(node.relay_memory(), held);
+    drop(others);
     run.stop().await;
 }
 
@@ -473,7 +728,7 @@ async fn a_delivery_that_finds_no_memory_ends_at_its_bound() {
             node: &receiver,
             batch: batch.outbound(),
             channel: RelayDeliveryChannel::new(&slot, None),
-            admitted: &AdmittedRows::default(),
+            admitted: None,
             deadline: Instant::now()
                 .checked_add(bound)
                 .expect("a short bound fits the clock"),

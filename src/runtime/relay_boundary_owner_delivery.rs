@@ -37,7 +37,7 @@ use super::*;
 use crate::runtime::{
     relay_ask::{OutboundBatch, OutboundShares, SharedRelayBody},
     relay_sending::Sending,
-    relay_slicing::{AdmittedRows, DeliveryEnd, OutboundDelivery, UnadmittedRows},
+    relay_slicing::{DeliveryEnd, OutboundDelivery},
     relay_unit::{OwnerRoute, RelayUnit},
     remote_dispatch::RemoteDispatchError,
 };
@@ -72,14 +72,12 @@ pub(in crate::runtime) enum StandstillEnd {
 }
 
 impl RelayBoundaryServices {
-    /// Delivers a producer's batch to the owner that `route` names on another node.
+    /// Delivers a producer's batch to the owner that `way` names on another node.
     ///
-    /// The owner reports the batch's records alive to their sources once it has admitted them, and
-    /// not before. Until then this node holds them on their sources' behalf, so it reports them
-    /// alive itself while the delivery waits for its channel, the relay's gates, what its asks need
-    /// on this node, a grant, the owner's admission or the route that replaces an owner that left
-    /// the cluster before it took the delivery. An ingestor's `ACK TIMEOUT` therefore measures how
-    /// long its records make no progress, not how long they take to reach their owner.
+    /// The delivery waits for its channel, the relay's gates, what its asks need on this node, a
+    /// grant, the owner's admission, the answers to one part of the batch before it asks for the
+    /// next, and the route that replaces an owner that left the cluster before it took the delivery.
+    /// Its [sender](Self::send) reports the batch's records alive to their sources meanwhile.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -92,23 +90,7 @@ impl RelayBoundaryServices {
     pub(in crate::runtime) async fn deliver_to_owner(
         &self,
         sending: Sending<'_>,
-        route: &StdArc<OwnerRoute>,
-    ) -> OwnerDelivery {
-        let admitted = AdmittedRows::default();
-        let unadmitted = UnadmittedRows {
-            batch: sending.batch,
-            admitted: &admitted,
-        };
-        self.remote_ack_timing
-            .keep_alive_while_pending(&unadmitted, self.send_to_owner(sending, route, &admitted))
-            .await
-    }
-
-    async fn send_to_owner(
-        &self,
-        sending: Sending<'_>,
         way: &StdArc<OwnerRoute>,
-        admitted_so_far: &AdmittedRows,
     ) -> OwnerDelivery {
         let Sending {
             runtime,
@@ -179,7 +161,7 @@ impl RelayBoundaryServices {
                     timing,
                 },
                 channel,
-                admitted: admitted_so_far,
+                admitted: None,
                 deadline: dispatcher.delivery_deadline(timing),
             })
             .await;

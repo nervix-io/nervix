@@ -55,8 +55,9 @@ pub(super) struct OutboundDelivery<'a> {
     pub(super) batch: OutboundBatch<'a>,
     /// The branch's channel to the node. The delivery has the turn on it.
     pub(super) channel: RelayDeliveryChannel<'a>,
-    /// Where the delivery counts the rows the node admitted.
-    pub(super) admitted: &'a AdmittedRows,
+    /// Where the delivery counts the rows the node admitted, when its sender leaves those to the
+    /// node.
+    pub(super) admitted: Option<&'a AdmittedRows>,
     /// The instant by which the node must have admitted the batch, whatever its asks wait for. Parts
     /// that wait for the answers to the part before them have one of their own each.
     pub(super) deadline: Instant,
@@ -69,11 +70,12 @@ pub(super) struct OutboundDelivery<'a> {
 #[derive(Debug, Default)]
 pub(super) struct AdmittedRows(AtomicUsize);
 
-/// The rows of a batch that its receiver has not admitted yet, while a delivery takes them there.
+/// The rows of a batch that its receiver has not admitted yet, while a delivery of the batch's
+/// [own shares](super::relay_ask::OutboundShares::Own) takes them there.
 ///
-/// The receiver reports a row alive to its source from the row's admission on, and for as long as the
-/// row makes progress there. This node must not speak for such a row any more: a row that is stuck at
-/// the receiver would never reach its source's `ACK TIMEOUT`.
+/// Nothing on this node has a share of an admitted row but the record that waits for its answer. The
+/// receiver reports the row alive for as long as it makes progress there. If this node spoke for it
+/// too, a row that is stuck at the receiver would never reach its source's `ACK TIMEOUT`.
 pub(super) struct UnadmittedRows<'a> {
     pub(super) batch: &'a RelayRecordBatch,
     pub(super) admitted: &'a AdmittedRows,
@@ -283,7 +285,9 @@ impl<'a> DeliveryUnderWay<'a> {
                         body_bytes,
                     );
                 self.cursor.admit();
-                self.delivery.admitted.are_now(self.cursor.admitted_rows());
+                if let Some(admitted) = self.delivery.admitted {
+                    admitted.are_now(self.cursor.admitted_rows());
+                }
                 if self.cursor.admitted_rows() == self.cursor.total_rows() {
                     return Ok(Progress::Delivered);
                 }

@@ -122,9 +122,9 @@ enum RemoteCorrelationState {
 }
 
 struct DeliveryAcks {
-    /// Stands before the rows, so it is back in its class by the time they tell a delivery that
+    /// Ends before the rows, so it is back in its class by the time they tell a delivery that
     /// waits for it.
-    _memory: Reservation,
+    memory: Reservation,
     rows: DeliveryRows,
     remaining: usize,
 }
@@ -898,7 +898,7 @@ impl RemoteDispatchRegistry {
     }
 
     /// The return of the records that one ask stored, of which `id` names any one. `None` when all
-    /// of them have ended already, so their memory is back.
+    /// of them have ended already, so nothing of them is left to wait for.
     pub(super) fn records_return(&self, id: u64) -> Option<RecordsReturn> {
         let mut slot = self.slots[self.position(id)].lock();
         let CorrelationSlot::Open {
@@ -1135,8 +1135,9 @@ impl RemoteDispatchRegistry {
             } = state
             {
                 match correlation.state {
-                    RemoteCorrelationState::Records(records) => {
-                        for pending in records.rows.into_records() {
+                    RemoteCorrelationState::Records(DeliveryAcks { memory, rows, .. }) => {
+                        drop(memory);
+                        for pending in rows.into_records() {
                             pending.acks.no_ack("remote correlation owner ended");
                         }
                     }
@@ -1211,7 +1212,7 @@ impl ReservedPosition<'_> {
         self.occupy(RemoteCorrelationState::Records(DeliveryAcks {
             rows,
             remaining,
-            _memory: memory,
+            memory,
         }))?;
         PendingAckSweeps::watching(&registry.changed, &registry.next_sweep).announce(next_sweep);
         Ok(())

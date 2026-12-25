@@ -3,8 +3,10 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests that a delivery to another node reports its records alive while it
-//!   waits, before the receiving node admits it and takes over the reports.
-//! - **Depends on.** The runtime relay boundary and its test fixtures.
+//!   waits, before the receiving node admits it and takes over the reports, and which records of a
+//!   batch that goes in parts it reports between two of them.
+//! - **Depends on.** The runtime relay boundary, authenticated loopback transports between two nodes
+//!   and the runtime test fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
 
 #![cfg_attr(
@@ -15,17 +17,54 @@
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
+use nervix_interconnect::{RelayPayload, TransportOptions};
 use nervix_models::{AckMode, ParseAsType, RelayName};
-use nervix_primitives::time::timeout;
+use nervix_primitives::{
+    task::{JoinHandle, spawn, unconstrained},
+    time::timeout,
+};
 
 use super::*;
 use crate::{
     runtime::{
-        remote_ack_owner::ReservedPosition, test_fixtures::commit_remote_ack_alive_interval,
+        remote_ack_owner::ReservedPosition,
+        test_fixtures::{
+            commit_remote_ack_alive_interval,
+            delivering_nodes::{
+                DeliveringNode, HANG_GUARD, LeavingBatch, ReceivingRun, small_relay_memory,
+            },
+        },
     },
-    runtime_ack::{AckOutcome, AckProgress, AckSet},
+    runtime_ack::{AckCompletion, AckOutcome, AckProgress, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
+
+/// The boundary on `node-1` of a relay whose owner runs on the node `owner` and whose attached reader
+/// runs on `node-2`.
+fn relay_read_on_node_2(
+    owner: &str,
+    dispatcher: StdArc<RemoteDispatcher>,
+) -> RelayBoundaryServices {
+    let mut elsewhere = RemoteRuntimeConsumers::default();
+    elsewhere.add(
+        Some(&named("node-2")),
+        &test_reader("consumer"),
+        AckMode::Attached,
+        ReadUnits::Every,
+    );
+    let services = RelayBoundaryServices::new(
+        RelayBoundaryFanout::unparametrized_with_capacity(NonZeroUsize::MIN),
+        &elsewhere,
+        Some(dispatcher),
+        RelayPartitioning::Whole,
+        Arc::new(crate::runtime_ack::AckRootTracker::default()),
+    );
+    services.replace_owner_routes(
+        &RelayOwnerRoutes::single(named(owner)),
+        RouteChange::Planned,
+    );
+    services
+}
 
 /// A relay on `node-1` whose attached reader runs on `node-2`, and a transport that sends nothing
 /// any more, so that a delivery fails once it starts and not before.
@@ -49,29 +88,11 @@ impl StoppedTransport {
             .interconnect
             .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
             .await;
-        let mut elsewhere = RemoteRuntimeConsumers::default();
-        elsewhere.add(
-            Some(&named("node-2")),
-            &test_reader("consumer"),
-            AckMode::Attached,
-            ReadUnits::Every,
-        );
-        let services = RelayBoundaryServices::new(
-            RelayBoundaryFanout::unparametrized_with_capacity(NonZeroUsize::MIN),
-            &elsewhere,
-            Some(dispatcher),
-            RelayPartitioning::Whole,
-            Arc::new(crate::runtime_ack::AckRootTracker::default()),
-        );
-        services.replace_owner_routes(
-            &RelayOwnerRoutes::single(named(owner)),
-            RouteChange::Planned,
-        );
         Self {
             runtime,
             domain: domain("default"),
             relay: named("orders"),
-            services,
+            services: relay_read_on_node_2(owner, dispatcher),
         }
     }
 
@@ -207,4 +228,143 @@ async fn a_held_delivery_reports_its_records_alive_at_the_committed_alive_interv
 
     drop(places);
     assert!(matches!(completion.wait().await, AckOutcome::NoAck(_)));
+}
+
+/// The rows of a batch whose records take more than all the relay memory of its node, so that it goes
+/// to another node in parts, each once the one before it was answered.
+const ROWS_IN_PARTS: usize = 2_000;
+
+/// A batch of [`ROWS_IN_PARTS`] rows on its way from `node-1` to `node-2`, which admitted the first part
+/// and has yet to answer it. Its producer answers its own share of the rows once the batch is in the
+/// relay, as every producer does.
+struct BetweenTwoParts {
+    node: DeliveringNode,
+    receiver: ReceivingRun,
+    first: RelayPayload,
+    completions: Vec<AckCompletion>,
+    producer: JoinHandle<()>,
+}
+
+impl BetweenTwoParts {
+    /// The batch on its way to a relay whose owner runs on the node `owner` and whose attached reader
+    /// runs on `node-2`.
+    async fn of_relay_owned_by(owner: &str) -> Self {
+        let node = DeliveringNode::start_with(small_relay_memory()).await;
+        commit_remote_ack_alive_interval(&node.runtime, Duration::from_millis(100));
+        let mut receiver = node
+            .run_of(&named("node-2"), TransportOptions::default())
+            .await;
+        let services = Arc::new(relay_read_on_node_2(owner, node.dispatcher.clone()));
+        let (leaving, completions) = LeavingBatch::acknowledged(ROWS_IN_PARTS, 1);
+        let batch = leaving.records;
+        let runtime = node.runtime.clone();
+        let producer = spawn(async move {
+            runtime
+                .ingest_stream_boundary_message(
+                    &domain("default"),
+                    &named("orders"),
+                    &services,
+                    &batch,
+                )
+                .await
+                .expect("no part of the batch is refused");
+            batch.ack_success();
+        });
+        let first = receiver.admit_next().await;
+        assert!(first.metadata.len() < ROWS_IN_PARTS);
+        Self {
+            node,
+            receiver,
+            first,
+            completions,
+            producer,
+        }
+    }
+
+    /// Whether `node-1` reported the row `row` alive since this was last asked.
+    fn reported(&mut self, row: usize) -> bool {
+        let progress = unconstrained(self.completions[row].wait_for_progress()).now_or_never();
+        match progress {
+            Some(progress) => {
+                assert_eq!(progress, AckProgress::Alive);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Waits until `node-1` reported the row `row` alive three more times.
+    async fn until_reported_again(&mut self, row: usize) {
+        for _ in 0..3 {
+            let progress = timeout(HANG_GUARD, self.completions[row].wait_for_progress())
+                .await
+                .expect("the node reports the row alive");
+            assert_eq!(progress, AckProgress::Alive);
+        }
+    }
+
+    /// `node-2` answers the first part, takes the others and answers them too, and every source hears
+    /// of its row.
+    async fn finish(mut self) {
+        self.node.complete_rows(&self.first.acks);
+        let mut rows = self.first.metadata.len();
+        while rows < ROWS_IN_PARTS {
+            nervix_primitives::task::consume_budget().await;
+            let part = self.receiver.admit_next().await;
+            self.node.complete_rows(&part.acks);
+            rows += part.metadata.len();
+        }
+        timeout(HANG_GUARD, self.producer)
+            .await
+            .expect("the relay takes the whole batch")
+            .expect("the producer's task joins");
+        for completion in self.completions {
+            assert_eq!(completion.wait().await, AckOutcome::Ack);
+        }
+        self.receiver.stop().await;
+    }
+}
+
+/// A receiver speaks for a forwarded row from its admission on, and this node has no share of the row
+/// left but the record that waits for its answer. So between two parts of a batch this node reports
+/// only the rows no part has delivered yet. If it spoke for the others too, a row that is stuck at
+/// the receiver would never reach its source's `ACK TIMEOUT`.
+#[nervix_primitives::test]
+async fn between_two_parts_a_forwarded_batch_reports_only_the_rows_nobody_admitted() {
+    let mut batch = BetweenTwoParts::of_relay_owned_by("node-1").await;
+    timeout(HANG_GUARD, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // The node learns of the admission a moment after the receiver decided it, and may have
+            // reported the part once more until then.
+            batch.reported(0);
+            batch.until_reported_again(ROWS_IN_PARTS - 1).await;
+            if !batch.reported(0) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the node leaves the admitted rows to their receiver");
+    batch.finish().await;
+}
+
+/// The producer of a batch answers its own share of every row once the whole batch is in the relay.
+/// Until then nobody but this node can speak for that share, so between two parts it also reports the
+/// rows that the relay's owner admitted, and those the owner is done with.
+#[nervix_primitives::test]
+async fn between_two_parts_a_batch_on_its_way_to_the_relay_owner_reports_every_row() {
+    let mut batch = BetweenTwoParts::of_relay_owned_by("node-2").await;
+    let (_, answered) = batch
+        .first
+        .acks
+        .split_last()
+        .expect("a part of the batch has rows");
+    batch.node.complete_rows(answered);
+    for row in [0, ROWS_IN_PARTS - 1] {
+        // What the node reported before the owner answered.
+        batch.reported(row);
+        batch.until_reported_again(row).await;
+    }
+    batch.finish().await;
 }

@@ -3,8 +3,8 @@
 //! Layer: test harness.
 //! - **Owns.** The single-resolution invariants the production registry of forwarded
 //!   acknowledgements is held to while its sweep, which gives up the shares of receiver runs that
-//!   membership ended, races reports and terminal outcomes, and reporting to a newly admitted
-//!   registrar before its live view catches up.
+//!   membership ended, races reports and terminal outcomes, while a delivery waits for its records
+//!   to return, and reporting to a newly admitted registrar before its live view catches up.
 //! - **Depends on.** The remote dispatch registry, acknowledgement roots, and the server Shuttle
 //!   runner.
 //! - **Must not know.** Relays, deliveries, the interconnect, or what the acknowledged records are.
@@ -16,8 +16,9 @@
 
 use futures_util::FutureExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_execution::{Executor, MemoryClass};
 use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::ClusterNodeName;
+use nervix_models::{ClusterNodeName, RemoteAckTiming};
 use nervix_primitives::{sync::Arc, thread, time::Instant};
 
 use crate::{
@@ -437,4 +438,112 @@ fn shuttle_registration_deadlines_survive_a_racing_sweep() {
         crate::runtime::remote_ack_owner::policy_tests::assert_announced_deadline_covers_retained_records(&registry);
         registry.shutdown();
     });
+}
+
+/// The records of two rows that one delivery took to a receiver, which admitted them, and what can
+/// end these records.
+struct TwoRecords {
+    registry: Arc<RemoteDispatchRegistry>,
+    /// Whose relay memory the records take.
+    executor: Executor,
+    membership: Arc<TestMembership>,
+    ids: [u64; 2],
+}
+
+impl TwoRecords {
+    fn new() -> Self {
+        let registry = Arc::new(RemoteDispatchRegistry::new(1));
+        let executor = Executor::default();
+        let shares = [AckSet::root().0, AckSet::root().0];
+        let bytes = RemoteDispatchRegistry::record_storage_bytes(&receiver(), &shares)
+            .assured("one delivery numbers two rows")
+            .assured("both rows wait for their answer");
+        let memory = executor
+            .try_reserve(MemoryClass::Relay, bytes)
+            .assured("the relay memory of an idle node holds two records");
+        let position = shuttle::future::block_on(registry.reserve_records())
+            .assured("the registry goes on and has a free position");
+        let ids = [position.row_id(0), position.row_id(1)];
+        position
+            .store_records(
+                &receiver(),
+                shares.into_iter(),
+                memory,
+                RemoteAckTiming::default(),
+                Instant::now,
+            )
+            .assured("the registry goes on");
+        for id in ids {
+            registry.admit_ack(id, RECEIVER_RUN);
+        }
+        Self {
+            registry,
+            executor,
+            membership: Arc::new(TestMembership::default()),
+            ids,
+        }
+    }
+}
+
+/// What ends the last record of a delivery.
+#[derive(Clone, Copy)]
+enum LastRecordEnd {
+    /// The receiver answers the row.
+    Answer,
+    /// The sweep gives the row up, because the receiver's run ended.
+    Sweep,
+    /// The registry ends.
+    Shutdown,
+}
+
+/// A delivery asks for the return of its two records while they end, one by its receiver's answer and
+/// the other in each way a record can. The delivery always learns that they returned, never before
+/// both have ended, and by then their memory is free for its next part. A wait that nothing ends
+/// would leave its thread blocked, which fails the exploration.
+#[test]
+fn shuttle_a_delivery_learns_that_its_records_returned_however_the_last_one_ends() {
+    for last in [
+        LastRecordEnd::Answer,
+        LastRecordEnd::Sweep,
+        LastRecordEnd::Shutdown,
+    ] {
+        check_interleavings(move || {
+            let TwoRecords {
+                registry,
+                executor,
+                membership,
+                ids: [first, second],
+            } = TwoRecords::new();
+            let answering = registry.clone();
+            let answer = thread::spawn(move || answering.resolve_ack(first, AckOutcome::Ack));
+            let ending = registry.clone();
+            let end = thread::spawn(move || match last {
+                LastRecordEnd::Answer => {
+                    assert!(ending.resolve_ack(second, AckOutcome::Ack));
+                }
+                LastRecordEnd::Sweep => {
+                    membership.replace_run(&receiver(), RECEIVER_RUN);
+                    ending.sweep_pending_acks_once(&*membership);
+                }
+                LastRecordEnd::Shutdown => ending.shutdown(),
+            });
+            let relay_memory = executor.clone();
+            let delivery = thread::spawn(move || {
+                if let Some(records) = registry.records_return(first) {
+                    shuttle::future::block_on(records.returned());
+                    assert_eq!(
+                        relay_memory.memory(MemoryClass::Relay).reserved_bytes,
+                        0,
+                        "the memory of the records is free once their return is known"
+                    );
+                }
+                assert!(!registry.holds_ack(first), "the first record has ended");
+                assert!(!registry.holds_ack(second), "the second record has ended");
+            });
+            answer.join().assured(JOINED);
+            end.join().assured(JOINED);
+            delivery.join().assured(JOINED);
+            assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+        });
+    }
 }
