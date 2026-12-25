@@ -875,7 +875,11 @@ impl Runtime {
         // already be installed even if the journal still has other units to put back.
         self.install_state_identity_for_unit(restore.previous, &owner.node, owner.unit);
         let task = spawn_processor_node_runtime_with_handoffs(
-            ProcessorRuntimeContext::new(self.clone(), restore.domain.clone()),
+            ProcessorRuntimeContext::on_course(
+                self.clone(),
+                restore.domain.clone(),
+                self.starting_unit_course(restore.domain, owner.node.kind),
+            ),
             &restore.shutdown,
             plan.template.as_ref().clone(),
             inputs,

@@ -780,13 +780,16 @@ or expiry of a branch, and a window whose routes are all gone, clear rows the wi
 
 A planned operation carries the window with every row it admitted: `STOP` and `START`, a restart in
 order, `RELOCATE`, `DRAIN NODE`, a [partition move](relay.md#changing-the-partition-count), and a
-quiesced backup and its restore cut nothing and send nothing again. After a crash, a forced
-recovery, an enforced stop, a power loss or a restore from a `WITHOUT PAUSE` backup, a window branch
-continues from the newest surviving copy of its window. Rows the window confirmed after that copy
-are lost: no source sends them again, so nothing is counted twice. While the branch itself
-continues, a crash loses at most the rows accepted since the window's newest copy, which is the
-contract [Inferencer State And Recovery](inferencer-state.md#replay-skips-and-duplicates) states for
-carried tensors.
+quiesced backup and its restore cut nothing and send nothing again. A window whose time runs out
+while it moves, or while a change rebuilds its domain, still sends its result once. For example, a
+window of 6 seconds that is on its way to another node when its time runs out sends its result from
+the new node. One whose time runs out while its domain is paused for a new junction sends it when
+the domain runs on. After a crash, a forced recovery, an enforced stop, a power loss or a restore
+from a `WITHOUT PAUSE` backup, a window branch continues from the newest surviving copy of its
+window. Rows the window confirmed after that copy are lost: no source sends them again, so nothing
+is counted twice. While the branch itself continues, a crash loses at most the rows accepted since
+the window's newest copy, which is the contract [Inferencer State And
+Recovery](inferencer-state.md#replay-skips-and-duplicates) states for carried tensors.
 
 A window continues only in a branch that still exists. Its parametrizer's partition keeps the list
 of branches, and that list reaches a replica apart from the copies of their windows. When the node
@@ -1858,6 +1861,6 @@ is not the only one to its relay are refused. The resulting list is validated ex
 On a junction, deduplicator, reorderer, window processor, correlator, inferencer or WASM processor,
 a change of arms, its own or a route's, that sends to the same set of relays is dynamic: the next
 row that fails is offered to the new list, and nothing is paused. A change of that set is an entity
-pause, as is every change of an ingestor, a reingestor, a generator or an emitter.
-A row that failed under the preceding list is handled by it, and records its arms had buffered are
-delivered.
+pause, as is every change of an ingestor, a reingestor, a generator or an emitter. Either way an
+open window keeps its rows and the time it runs out at. A row that failed under the preceding list
+is handled by it, and records its arms had buffered are delivered.

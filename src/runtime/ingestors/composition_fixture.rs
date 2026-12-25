@@ -262,6 +262,7 @@ pub(super) struct ComposingNode {
     codec: Arc<CompiledCodec>,
     entry: mpsc::Sender<EntrypointInput>,
     delivered: mpsc::Receiver<EntrypointInput>,
+    retain_listener: bool,
     /// Ends what the unit this node hosts has in hand, as an enforced stop of its domain does.
     cut: CancellationToken,
 }
@@ -280,6 +281,12 @@ impl ComposingNode {
             overflow: IngestQuiesceOverflow::DropOldest,
         };
         Self::declaring(quiesce, executor).await
+    }
+
+    #[cfg(feature = "shuttle")]
+    pub(super) fn retaining_listener(mut self) -> Self {
+        self.retain_listener = true;
+        self
     }
 
     /// A node as [`Self::resolving`] whose ingestor declares `quiesce` and which runs its CPU work
@@ -386,6 +393,7 @@ impl ComposingNode {
             codec,
             entry,
             delivered,
+            retain_listener: false,
             cut: CancellationToken::new(),
         }
     }
@@ -521,6 +529,14 @@ impl ComposingNode {
         let domain_offsets = start.domain_offsets.clone();
         let (shutdown, signal) = watch::channel(false);
         let HostedUnit { instance, host } = self.host::<P>(start, quiesce, signal.clone());
+        let host = if self.retain_listener {
+            let IngestorInputPlan::Transport(input) = &self.plan.input else {
+                unreachable!("the fixture declares a transport listener");
+            };
+            host.with_listener_source(Some(input.source.clone()))
+        } else {
+            host
+        };
         let StartedIngestor {
             run,
             endpoint_intake,
@@ -696,6 +712,7 @@ impl ComposingNode {
             parametrized_senders: HashMap::from_iter([(named("events"), self.entry.clone())]),
             quiesce,
             shutdown,
+            shutdown_sender: nervix_primitives::sync::StdWeak::new(),
             cut: self.cut.clone(),
             unit: ingestor.unit,
             readiness: self.runtime.prepare_ingestor_readiness(
