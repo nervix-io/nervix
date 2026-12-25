@@ -24,15 +24,21 @@
 # When that is depends on the host. The producers and the CLI are up before either begins, so only
 # the time between the readings and the reset counts, and each round corrects it by what the reset of
 # the one before it found: one that found every moved customer settled comes earlier next time, and
-# one that found none later. The run goes on until three resets came while customers moved, for six
-# rounds at most.
+# one that found none later. The resets go on until three came while customers moved, for six rounds at
+# most.
 #
-# The verdict is strict. In each round every customer's count begins again at one exactly once, with
-# the crossing reading or with the one after it, and otherwise goes up by one with every reading. A
-# count that does not begin again has kept the state from before the reset. A count that begins again
-# more than once has lost state the counter kept after the reset. Every reading and every greeting
-# arrives exactly once, no record is negatively acknowledged, and every change ends. A round that
-# breaks one of these in a way that keeps readings from arriving is the last one the run makes.
+# Rounds without a reset follow. The count changes to six, to four and to six again, and every
+# customer sends one reading after each change. Partitions 4 and 5 exist only under the larger count,
+# and each change to it makes them anew. So a third of the customers go to a younger partition, come
+# back to an older one and go to a younger one again, and what they count on the way goes along.
+#
+# The verdict is strict. In each round with a reset every customer's count begins again at one exactly
+# once, with the crossing reading or with the one after it, and otherwise goes up by one with every
+# reading. A count that does not begin again has kept the state from before the reset. A count that
+# begins again more than once, or in a round without a reset, has lost state the counter had kept.
+# Every reading and every greeting arrives exactly once, no record is negatively acknowledged, and
+# every change ends. A round that breaks one of these in a way that keeps readings from arriving is
+# the last one the run makes.
 
 # shellcheck source=recovery-scenario.sh
 source "${script_dir}/recovery-scenario.sh"
@@ -47,6 +53,8 @@ reset_keys_greetings_topic=chaos_reset_greetings
 reset_keys_customers=384
 # The two partition counts the rounds change between. The graph starts with the first.
 reset_keys_counts=(4 6)
+# The counts the rounds without a reset change to, except for one that is already in force.
+reset_keys_return_counts=(6 4 6)
 # How many resets have to come while customers move, and how many rounds the run makes for that.
 reset_keys_meetings=3
 reset_keys_round_limit=6
@@ -55,8 +63,8 @@ reset_keys_round_limit=6
 reset_keys_first_delay_ms=0
 reset_keys_correction_ms=300
 # The longest records may take to arrive, a reset to answer, and a change to end after its readings
-# arrived. A healthy domain needs a few seconds for each.
-reset_keys_settle_bound=60
+# arrived. A healthy domain needs a few seconds for each, and on a busy host half a minute.
+reset_keys_settle_bound=120
 reset_keys_reset_bound=120
 reset_keys_end_bound=60
 # A description waits for the owner of every partition.
@@ -262,9 +270,10 @@ reset_keys_change_ended() {
 }
 
 # Makes round ROUND: the change to COUNT partitions and the reset, DELAY_MS milliseconds after the
-# crossing readings. Appends to CASE_DIR/rounds.ndjson the numbers of its records and what the verdict
-# judges the round by: whether the reset succeeded, whether all readings arrived, and whether the
-# change ended. Returns nonzero when one of the three did not, which ends the rounds.
+# crossing readings. A round whose DELAY_MS is null has no reset, and so neither greetings nor crossing
+# readings. Appends to CASE_DIR/rounds.ndjson the numbers of its records and what the verdict judges the
+# round by: whether the reset succeeded, whether all readings arrived, and whether the change ended.
+# Returns nonzero when one of the three did not, which ends the rounds.
 reset_keys_round() {
     local case_dir="$1"
     local round="$2"
@@ -276,19 +285,26 @@ reset_keys_round() {
     failure_category=product
     reset_keys_cli "ALTER PARAMETRIZER by_counter_key SET PARTITIONS ${count};" >"${round_dir}/alter.txt" 2>&1 \
         || reset_keys_fail product "the change to ${count} partitions was refused; see reset-moving-keys/round-${round}/alter.txt"
-    local greeting="${reset_keys_sequence}"
-    reset_keys_greet "${case_dir}" "${round}" "${count}" \
-        || reset_keys_fail product "the greetings of round ${round} did not arrive; see reset-moving-keys/greetings.ndjson"
-
-    reset_keys_phase "round ${round}, reset"
-    failure_category=product
-    local crossing="${reset_keys_sequence}"
-    local reset=true
-    reset_keys_cross "${round_dir}" "${count}" "${delay_ms}" || reset=false
+    local greeting=null
+    local crossing=null
+    local reset=null
     local delivered=true
-    reset_keys_settle "${case_dir}" "${reset_keys_settle_bound}" || delivered=false
+    if [[ "${delay_ms}" == null ]]; then
+        reset_keys_phase "round ${round}, readings after the change"
+    else
+        greeting="${reset_keys_sequence}"
+        reset_keys_greet "${case_dir}" "${round}" "${count}" \
+            || reset_keys_fail product "the greetings of round ${round} did not arrive; see reset-moving-keys/greetings.ndjson"
 
-    reset_keys_phase "round ${round}, readings after the reset"
+        reset_keys_phase "round ${round}, reset"
+        failure_category=product
+        crossing="${reset_keys_sequence}"
+        reset=true
+        reset_keys_cross "${round_dir}" "${count}" "${delay_ms}" || reset=false
+        reset_keys_settle "${case_dir}" "${reset_keys_settle_bound}" || delivered=false
+
+        reset_keys_phase "round ${round}, readings after the reset"
+    fi
     local after="${reset_keys_sequence}"
     reset_keys_send "${count}"
     local ended=true
@@ -306,7 +322,7 @@ reset_keys_round() {
         --argjson reset "${reset}" --argjson delivered "${delivered}" --argjson ended "${ended}" \
         '{round: $round, count: $count, delay_ms: $delay_ms, greeting: $greeting, crossing: $crossing,
           after: $after, reset: $reset, delivered: $delivered, ended: $ended}' >>"${case_dir}/rounds.ndjson"
-    [[ "${reset}" == true && "${delivered}" == true && "${ended}" == true ]]
+    [[ "${reset}" != false && "${delivered}" == true && "${ended}" == true ]]
 }
 
 # Judges the rounds so far into CASE_DIR/judged-rounds.json, from the readings the run last read.
@@ -317,8 +333,8 @@ reset_keys_judge() {
         || reset_keys_fail observation 'could not judge the rounds of the reset-moving-keys evidence'
 }
 
-# Makes rounds until enough resets came while customers moved, a round broke, or the run made as many
-# as it may.
+# Makes rounds with a reset until enough of them came while customers moved, a round broke, or the run
+# made as many as it may.
 reset_keys_make_rounds() {
     local case_dir="$1"
     local delay_ms="${reset_keys_first_delay_ms}"
@@ -336,6 +352,25 @@ reset_keys_make_rounds() {
             too-early) delay_ms=$((delay_ms + reset_keys_correction_ms)) ;;
             too-late) delay_ms=$((delay_ms - reset_keys_correction_ms)) ;;
         esac
+    done
+}
+
+# Makes the rounds without a reset, unless a round broke before them.
+reset_keys_make_returns() {
+    local case_dir="$1"
+    local last
+    last="$(tail -n 1 "${case_dir}/rounds.ndjson")"
+    jq -e '.reset and .delivered and .ended' <<<"${last}" >/dev/null || return 0
+    local round
+    round="$(jq '.round' <<<"${last}")"
+    local in_force
+    in_force="$(jq '.count' <<<"${last}")"
+    local count
+    for count in "${reset_keys_return_counts[@]}"; do
+        ((count != in_force)) || continue
+        round=$((round + 1))
+        reset_keys_round "${case_dir}" "${round}" "${count}" null || return 0
+        in_force="${count}"
     done
 }
 
@@ -391,6 +426,7 @@ run_reset_moving_keys() {
     reset_keys_settle "${case_dir}" "${reset_keys_settle_bound}" \
         || reset_keys_fail product 'the first readings were not counted; see reset-moving-keys/counts.ndjson'
     reset_keys_make_rounds "${case_dir}"
+    reset_keys_make_returns "${case_dir}"
     sleep "${reset_keys_quiet_seconds}"
     reset_keys_negative_snapshot "${case_dir}" after
 

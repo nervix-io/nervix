@@ -333,10 +333,10 @@ new-keys  New customers after a change of a partition count ended and DRAIN NODE
           that would have held them before, with the graph, sources and strict verdict of traded-keys
           (three-node)
 reset-moving-keys  Resets of a WASM processor's state while the partitions of a changed count take
-                   customers over, fed by an acknowledged and an unacknowledged Kafka source, judged
-                   strictly: every customer's count begins again exactly once with each reset, every
-                   reading counted exactly once, and every change ended (one-node, three-node by
-                   default)
+                   customers over, and changes without a reset that bring customers back, fed by an
+                   acknowledged and an unacknowledged Kafka source, judged strictly: every customer's
+                   count begins again exactly once with each reset and never without one, every reading
+                   counted exactly once, and every change ended (one-node, three-node by default)
 backup-moving-keys  A backup with a pause while the partitions of a changed count take customers over
                     from each other, one node long before the others, and a copy restored from it,
                     judged strictly: the copy still knows every customer, both domains deliver every

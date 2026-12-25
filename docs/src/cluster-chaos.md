@@ -612,7 +612,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-moved-rows` | The option rules of [moved-rows](#moved-rows), its order generator and the orders its output must hold, where it places the graph, the statements of its change, the partitions it reads from a parametrizer's description, the drains that count as exercised, when the change counts as ended, and its verdict on an exact ledger, customers whose row was lost, a row another order replaced, a missing order, one delivered twice, a refused drain, a change that stays open and a negative answer to the source |
 | `just test-chaos-traded-keys` | The option rules of [traded-keys](#traded-keys), its record generator and the keys two partitions trade, the pairs it expects from accepted readings, when a described change counts as ended, the placement the run relies on, and its verdict on exact ledgers, partitions that wait for each other, a change that never ends, a reading delivered twice, a reading that left its former partition, and a window that lost its row |
 | `just test-chaos-new-keys` | The option rules of [new-keys](#new-keys), the partitions its late customers lie in, how it reads from the cluster status which partitions a drain moved, the order of its steps and where they end, and its verdict on new customers who wait for good |
-| `just test-chaos-reset-moving-keys` | The option rules of [reset-moving-keys](#reset-moving-keys), its records and the customers a change moves, what it waits for, how it holds its readings until the reset begins, which resets and changes it takes for done, how its rounds correct the time of the reset, and its verdict on customers who kept old state, lost new state, or began again once |
+| `just test-chaos-reset-moving-keys` | The option rules of [reset-moving-keys](#reset-moving-keys), its records and the customers a change moves, what it waits for, how it holds its readings until the reset begins, which resets and changes it takes for done, how its rounds correct the time of the reset, which rounds without a reset follow, and its verdict on customers who kept old state, lost new state, or began again once |
 | `just test-chaos-iceberg-commit-drop` | The option rules of [iceberg-commit-drop](#iceberg-commit-drop), its record generator, where it places the emitter, its summaries of the endpoint's answers and of the drop's answer, when a run caught the commit, and its verdict on posts that were all answered 200 and on refused, unanswered, unrecorded and unexpected posts, missing and repeated records, a refused drop and a drop that discarded records. Also its catalog client against a stub catalog, and the argument rules of the storage stall, without Docker |
 | `just test-chaos-backup-moving-keys` | The option rules of [backup-moving-keys](#backup-moving-keys), its record generator, the orders it expects from the domain and from a copy that reads the last two rounds itself, the placement and the archive the run relies on, when the change counts as ended, and its verdict on exact ledgers and on a copy that forgot a customer's order, its row, or both |
 | `just test-chaos-paused-subscriber` | The option rules of [paused-subscriber](#paused-subscriber), its record generator, its client against a stand-in CLI, how the client's transcript splits into rows and gaps, the freezes that count as exercised, and its verdict on exact ledgers, rows the client never received, a row delivered twice, records the graph itself lost and a subscription that ended |
@@ -1235,7 +1235,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `moved-rows` | 3 | None; 180 ms on the link from the leader to a follower while a declared parametrizer goes from 4 to 12 partitions and `DRAIN NODE` moves the new partitions of a materialized relay from the leader to that follower | 1 s, and a burst of an order for each of 4,000 customers before the change and after it | 180, 1,800 s |
 | `traded-keys` | 1 or 3 | None; a declared parametrizer goes from four to six partitions and back, so that two pairs of partitions take keys over from each other | 1 s, and bursts of one reading for each of 384 customers from an acknowledged and an unacknowledged source before and after each change | 180, 1,200 s |
 | `new-keys` | 3 | None; a declared parametrizer goes from four to twelve partitions, and once the change ended `DRAIN NODE` empties the node with most of the first four | 1 s, and bursts from the same two sources: readings of 96 customers before the change, after it and after the drain, and then of 288 customers no partition knows | 180, 1,200 s |
-| `reset-moving-keys` | 1 or 3 | None; `RESET WASM PROCESSOR` for all branches while a declared parametrizer goes from four to six partitions and back and its customers move, in three to six rounds | 1 s, and bursts of one reading for each of 384 customers from an acknowledged and an unacknowledged source, at each reset and after it | 1,000, 1,200 s |
+| `reset-moving-keys` | 1 or 3 | None; `RESET WASM PROCESSOR` for all branches while a declared parametrizer goes from four to six partitions and back and its customers move, in three to six rounds, and two or three more such changes without a reset | 1 s, and bursts of one reading for each of 384 customers from an acknowledged and an unacknowledged source, at each reset, after it, and after each change without one | 1,000, 1,200 s |
 | `backup-moving-keys` | 3 | None; 180 ms on the link from node 1 to node 3 while a declared parametrizer goes from four to six partitions and a quiesced backup is made, which is then restored as a running copy | 20 s, and two bursts of an order for each of 1,536 customers around one that repeats the first order of 256 of them | 180, 1,800 s |
 | `paused-endpoint` | 1 or 3 | None; thirty statements, one at a time, that each pause the domain of an HTTP endpoint and rebuild it | 1 s, and HTTP posts at about 200 a second, each sent once | 180, 1,200 s |
 | `stopped-requests` | 1 or 3 | None; twelve `STOP`s of the domain of an HTTP endpoint, each while every node decodes a request whose sender waits for its outcome, with a `START` after each but the last | 1 s, and one HTTP request after another from each of three senders | 1,000, 1,200 s |
@@ -5301,7 +5301,7 @@ relay of their own, past the guest. The customers are those of [traded keys](#tr
 each source, so a change between four and six partitions moves two of three.
 
 **A round.** Every customer has sent one reading before the first round. The readings and greetings a
-step sends must arrive within 60 seconds.
+step sends must arrive within two minutes.
 
 1. `ALTER PARAMETRIZER by_counter_key SET PARTITIONS` changes the count to six, or back to four.
 2. Every customer sends a greeting. The first record of a moved customer waits for two partitions: the
@@ -5318,18 +5318,24 @@ one.
 
 **Meeting the customers on their way.** How long the partitions need for their new customers depends
 on the host. So each round looks at the customers it moved. If all their readings were counted before
-the reset, the next reset begins 300 ms earlier, and if none was, 300 ms later. The run ends after
-three resets that came while customers moved, or after six rounds. A run in which no reset did shows
-nothing and fails as an observation failure.
+the reset, the next reset begins 300 ms earlier, and if none was, 300 ms later. The resets end after
+three that came while customers moved, or after six rounds. A run in which no reset did shows nothing
+and fails as an observation failure.
 
-**The verdict** (`judge-reset-rounds.jq`, `verify-reset-moving-keys.jq`) is strict. In every round the
-count of every customer begins again at one exactly once, with the reading of step 3 or of step 4, and
-otherwise goes up by one:
+**Customers who come back.** Rounds without a reset follow. The count changes to six, to four and to
+six again, without a change to the count that is already in force, and every customer sends one reading
+after each change. Partitions 4 and 5 exist only under the larger count, and each change to six adds
+them anew. So a third of the customers go to a partition that is younger than the one they leave, come
+back to an older one and go to a younger one again. What they count on the way has to go along.
+
+**The verdict** (`judge-reset-rounds.jq`, `verify-reset-moving-keys.jq`) is strict. In every round with
+a reset the count of every customer begins again at one exactly once, with the reading of step 3 or of
+step 4, and otherwise goes up by one. In a round without a reset it only goes up by one:
 
 | Symptom | When |
 | --- | --- |
 | `kept-state` | A customer's count did not begin again, although a reading sent after the reset was counted, or it fell back to an older count |
-| `lost-state` | A customer's count began again, and later did so once more or fell back, so what was counted after the reset is gone |
+| `lost-state` | A customer's count began again, and later did so once more or fell back, so what was counted after the reset is gone. Or it did one of the two in a round without a reset |
 | `reset-failed` | A reset did not report success |
 | `records-stalled` | The readings of a round were not all counted within their bound |
 | `change-not-ended` | A change still had previous partitions after its readings had arrived |
@@ -5339,11 +5345,11 @@ otherwise goes up by one:
 and on three. A few customers go on from their old count, more of them lose what was counted after the
 reset, and the source without acknowledgements loses readings.
 
-**Customers who come back.** Every other change adds partitions 4 and 5 anew, so they are younger than
-the partitions their customers return to. What a customer counts after its return has to go along when
-it leaves again. An image that keeps a returned state in [the history of the younger
-partition](./data-plane-concurrency.md#checkpoint-replication) stores nothing of it, and a later round
-ends with `lost-state`.
+An image whose resets are right, but which keeps the state of a customer who came back in [the history
+of the younger partition](./data-plane-concurrency.md#checkpoint-replication), stores nothing of what
+that customer counts afterwards. The last round ends with `lost-state` for these customers. The rounds
+with a reset show it only by chance: a customer has to come back after one reset and leave again
+before the next.
 
 `reset-moving-keys/` holds the record of each round in `rounds.ndjson`, every customer's counts around
 its reset in `judged-rounds.json`, what the reset and the parametrizer reported, the accepted and
@@ -7146,11 +7152,12 @@ A few soak entries need explanation:
   of them went to waits for readings and an end that never come there. The first runs on the CI
   worker against the image of the fix measure them again.
 - **`reset-moving-keys`.** The chaos reproduction of [Branch Ownership
-  21](https://app.clickup.com/t/1k5v1m797fq), so a reset of a WASM processor's state that misses
-  customers on their way to another partition cannot return unnoticed. It joins shard 2, one of the
-  lightest, with 12 minutes. On a developer worker, a run against an image that still has the defect
-  takes about five and a half minutes without the verifier self-check, which a suite runs once for
-  every entry. The first runs on the CI worker against the image of the fix measure it again.
+  21](https://app.clickup.com/t/1k5v1m797fq), so neither a reset of a WASM processor's state that
+  misses customers on their way to another partition, nor the loss of what customers count after they
+  came back to a partition, can return unnoticed. It joins shard 2, one of the lightest, with
+  12 minutes. On a busy developer worker, a run takes about five and a half minutes without the
+  verifier self-check, which a suite runs once for every entry. The first runs on the CI worker
+  against the image of the fix measure it again.
 - **`backup-moving-keys`.** The chaos reproduction of [Branch Ownership
   20](https://app.clickup.com/t/1k5v1m7974u), so a backup that misses keys on their way between two
   nodes cannot return unnoticed. It joins shard 16, the lightest, with 12 minutes. On a

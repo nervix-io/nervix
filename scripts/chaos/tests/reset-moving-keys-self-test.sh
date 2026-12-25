@@ -3,8 +3,9 @@ set -euo pipefail
 
 # Self-test of the reset-moving-keys scenario: its option checks, its records and the customers its
 # counts move, what it waits for, how it holds the readings until the reset begins, what it takes for a
-# reset that succeeded and a change that ended, when a reset came, how the rounds correct that, and its
-# strict verdict over synthetic ledgers. Every check runs without Docker or a product image.
+# reset that succeeded and a change that ended, when a reset came, how the rounds correct that, the
+# rounds without a reset, and its strict verdict over synthetic ledgers. Every check runs without Docker
+# or a product image.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
@@ -91,6 +92,8 @@ jq -e -s '(map(.event_id) | unique | length) == 1152 and all(.source == (.branch
 jq -e -s 'group_by(.branch_name) | length == 384 and all(map(.sequence) == [0, 2])
     and (map(select(.[0].placed_in != .[1].placed_in)) | length) == 256' "${tmp_dir}/readings.ndjson" >/dev/null \
     || fail 'the change from four to six partitions does not move two customers of three'
+jq -e -s 'map(select(.sequence == 2 and .placed_in > 3)) | length == 128' "${tmp_dir}/readings.ndjson" >/dev/null \
+    || fail 'the partitions that only the larger count has do not take a third of the customers'
 
 # A record that came out twice does not stand for one that did not.
 head -n 767 "${tmp_dir}/readings.ndjson" >"${tmp_dir}/topics/chaos_reset_counts.ndjson"
@@ -175,6 +178,38 @@ reset_keys_change_ended 6 "${tmp_dir}/answer.txt" || fail 'a change that ended g
 description+=('previous partitions: 4')
 ! reset_keys_change_ended 6 "${tmp_dir}/answer.txt" || fail 'a change that still has previous partitions ended'
 
+# --- A round without a reset ---------------------------------------------------------------------
+
+# Two readings of every customer were sent and counted so far, and everything the round sends is
+# counted at once.
+reset_keys_sequence=3
+reset_keys_readings=768
+run_cli() {
+    printf '%s\n' "$2" >>"${tmp_dir}/asked.txt"
+    [[ "$2" != DESCRIBE* ]] || printf '%s\n' "${description[@]}"
+}
+burst_load_produce() {
+    printf '%s %s\n' "$1" "${4:-at-once}" >>"${tmp_dir}/sent.txt"
+    cat "$3" >>"${tmp_dir}/topics/chaos_reset_counts.ndjson"
+}
+wait_for() {
+    shift 2
+    "$@"
+}
+description=('partitions: 4' 'partition epoch: 3')
+: >"${case_dir}/rounds.ndjson"
+reset_keys_round "${case_dir}" 4 4 null || fail 'a round without a reset broke'
+[[ "$(<"${case_dir}/rounds.ndjson")" == '{"round":4,"count":4,"delay_ms":null,"greeting":null,"crossing":null,"after":3,"reset":null,"delivered":true,"ended":true}' ]] \
+    || fail "a round without a reset left another record: $(<"${case_dir}/rounds.ndjson")"
+[[ "$(<"${tmp_dir}/asked.txt")" == 'ALTER PARAMETRIZER by_counter_key SET PARTITIONS 4;
+DESCRIBE PARAMETRIZER by_counter_key;' ]] || fail "a round without a reset asked for something else: $(<"${tmp_dir}/asked.txt")"
+[[ "$(<"${tmp_dir}/sent.txt")" == 'reset-moving-keys-ack at-once
+reset-moving-keys-no_ack at-once' ]] || fail "a round without a reset sent something else: $(<"${tmp_dir}/sent.txt")"
+description+=('previous partitions: 6')
+! reset_keys_round "${case_dir}" 5 4 null || fail 'a round whose change did not end counts as one that did'
+[[ "$(jq -c '[.reset, .delivered, .ended]' "${case_dir}/rounds.ndjson" | tail -n 1)" == '[null,true,false]' ]] \
+    || fail 'the record of a round does not say that its change did not end'
+
 # --- The judge of the rounds ---------------------------------------------------------------------
 
 # One round with the readings 0 before it, 2 across its reset and 3 after it. Every line names a
@@ -236,6 +271,27 @@ kept 0 4 0:7 2:8 3:9
 OUTPUTS
 [[ "$(symptoms_of_customers)" == 'kept null' ]] || fail 'a reset that failed has to reset nothing'
 
+# A round without a reset, with reading 3 after its change.
+return_record() {
+    jq -nc '{round: 1, count: 4, delay_ms: null, greeting: null, crossing: null, after: 3,
+        reset: null, delivered: true, ended: true}'
+}
+judged "$(return_record)" <<'OUTPUTS'
+returned 4 0 0:7 3:8
+stayed 1 1 0:7 3:8
+anew 4 0 0:7 3:1
+stood-still 4 0 0:7 3:7
+fell-back 4 0 0:7 3:5
+unheard 4 0 0:7
+OUTPUTS
+[[ "$(symptoms_of_customers)" == 'anew lost-state
+fell-back lost-state
+returned null
+stayed null
+stood-still lost-state' ]] || fail "the customers of a round without a reset were judged otherwise: $(symptoms_of_customers)"
+jq -e '.[0] | .moved == 4 and (has("reset_came") | not)' "${case_dir}/judged-rounds.json" >/dev/null \
+    || fail 'the judge counted other customers in a round without a reset'
+
 reset_came() {
     judged
     jq -r '.[0].reset_came' "${case_dir}/judged-rounds.json"
@@ -271,6 +327,26 @@ made="$(rounds_made 'too-early too-early too-early too-early too-early too-early
 made="$(rounds_made 'while-moving broken')"
 [[ "${made}" == '1:6:0 2:4:0 ' ]] || fail "a run went on after a broken round: ${made}"
 
+# The rounds without a reset after round NUMBER, which changed the count to COUNT and whose readings
+# arrived when DELIVERED says so. The round BROKEN breaks.
+returns_made() {
+    jq -nc --argjson round "$1" --argjson count "$2" --argjson delivered "$3" \
+        '{round: $round, count: $count, reset: true, delivered: $delivered, ended: true}' >"${case_dir}/rounds.ndjson"
+    comes=(fine fine fine fine fine fine fine fine fine)
+    [[ -z "${4:-}" ]] || comes[$4 - 1]=broken
+    : >"${tmp_dir}/rounds-made.txt"
+    reset_keys_make_returns "${case_dir}" || return 1
+    tr '\n' ' ' <"${tmp_dir}/rounds-made.txt"
+}
+made="$(returns_made 3 6 true)"
+[[ "${made}" == '4:4:null 5:6:null ' ]] || fail "after six partitions the customers returned in the rounds ${made}"
+made="$(returns_made 4 4 true)"
+[[ "${made}" == '5:6:null 6:4:null 7:6:null ' ]] || fail "after four partitions the customers returned in the rounds ${made}"
+made="$(returns_made 4 4 true 5)"
+[[ "${made}" == '5:6:null ' ]] || fail "a run went on after a broken round without a reset: ${made}"
+made="$(returns_made 2 4 false)"
+[[ -z "${made}" ]] || fail "a run whose resets ended with a broken round made the rounds ${made}"
+
 # --- The verdict ---------------------------------------------------------------------------------
 
 # The verdict over the rounds the judge left in judged-rounds.json and the strict delivery symptoms
@@ -297,6 +373,13 @@ verdict '[{"name": "missing-records", "sources": []}]' | jq -e '.verdict == "fai
     and .symptoms[0].customers == [{customer: "a", before: 7, counts: [8, 9]}]
     and .symptoms[1].customers == [{customer: "b", before: 7, counts: [1, 1]}]' >/dev/null \
     || fail 'a reset that customers on the move escape is not named by what became of their counts'
+judge_rounds "$(return_record)" <<<$'a 4 0 0:7 3:8\nb 1 1 0:7 3:8'
+verdict | jq -e '.verdict == "pass" and .rounds[0].moved == 1' >/dev/null \
+    || fail 'a round without a reset whose counts go on did not pass'
+judge_rounds "$(return_record)" <<<$'a 4 0 0:7 3:7\nb 1 1 0:7 3:8'
+verdict | jq -e '.verdict == "fail" and (.symptoms | map([.name, .round])) == [["lost-state", 1]]
+    and .symptoms[0].customers == [{customer: "a", before: 7, counts: [7]}]' >/dev/null \
+    || fail 'a customer whose count stands still after its return is not named'
 judge_rounds "$(round_record false true false)" <<<$'a 0 4 0:7 2:8 3:9'
 verdict | jq -e '.verdict == "fail"
     and (.symptoms | map([.name, .round])) == [["reset-failed", 1], ["change-not-ended", 1]]' >/dev/null \
