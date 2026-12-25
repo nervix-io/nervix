@@ -1698,8 +1698,8 @@ async fn an_error_route_fails_only_the_messages_whose_records_the_owner_did_not_
     let first = ArrivedPart::sent_to(&mut owner).await;
     assert_eq!(first.numbers, numbers(0..HALF));
     commit_body_bound(&runtime, &owner, NO_ROW);
+    // The records of an error arm ask for no answer beyond that.
     first.admit(&runtime);
-    first.acknowledge_all(&runtime);
     let cut = timeout(HANG_GUARD, teardown)
         .await
         .expect("a route with nothing to wait for ends")
