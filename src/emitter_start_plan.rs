@@ -28,7 +28,7 @@ use std::time::Duration;
 pub(super) use entities::*;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_connector::{ParsedRetryPolicy, ResolvedClientConfig, optional_client_config_value};
+use nervix_connector::{ClientConfigReader, ParsedRetryPolicy, ResolvedClientConfig};
 use nervix_models::{
     AckWindow, Assignment, AssignmentTarget, ClickHouseEmitter, ClickHouseTableEmitter,
     ClientConfig, ClientConfigBlock, ClientConfigEntry, ClientConsumerEmitter, ClientEmitter,
@@ -849,7 +849,13 @@ impl EmitterStartPlan<DeclaredClientConfig> {
         if let EmitterEntity::Prometheus(nervix_models::PrometheusEmitter::Exposition(exposition)) =
             connector
         {
-            let value_key = nervix_models::PROMETHEUS_EXPOSITION_VALUE_FIELDS
+            let value_key = nervix_models::defined_names(nervix_models::ConnectorKind::Prometheus)
+                .values_for(nervix_models::EmitterEntityKind::Prometheus(
+                    nervix_models::PrometheusEmitterEntity::Exposition,
+                ))
+                .assured("Prometheus exposition declares a closed VALUES contract")
+                .shapes[0]
+                .fields
                 .first()
                 .assured("Prometheus exposition declares the value field")
                 .key;
@@ -906,11 +912,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
         // store cannot hold before the write.
         let encodings = match connector.mapped_value_types() {
             Some(nervix_models::MappedValueTypes::Columns(encodings)) => Some(encodings),
-            Some(
-                nervix_models::MappedValueTypes::Fields { .. }
-                | nervix_models::MappedValueTypes::PrometheusExposition { .. },
-            )
-            | None => None,
+            Some(nervix_models::MappedValueTypes::Fields { .. }) | None => None,
         };
         let decide_values = |mappings: &[EmitterValueMapping]| {
             MappedValuesPlan::decide(&emitter.name, &label, mappings, encodings)
@@ -1471,7 +1473,15 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 client: client.clone(),
             })
         };
-        let Some(endpoint) = optional_client_config_value(config, "endpoint") else {
+        let schema = nervix_models::defined_names(ConnectorKind::Http)
+            .client_schema(ConnectorKind::Http)
+            .assured("HTTP declares a client schema");
+        let endpoint_key = schema
+            .key("endpoint")
+            .assured("HTTP declares the 'endpoint' client key");
+        let Some(endpoint) =
+            ClientConfigReader::new(ConnectorKind::Http, schema, config).optional(endpoint_key)
+        else {
             return Err(invalid());
         };
         HttpOrigin::parse(endpoint).map_err(|cause| {

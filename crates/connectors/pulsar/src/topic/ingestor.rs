@@ -45,15 +45,17 @@ use error_stack::{Report, ResultExt as _};
 use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use meticulous::ResultExt as _;
 use nervix_connector::{
-    BrokerIngestorConnector, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataRow,
-    IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest, IngestorConnector,
-    IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation, IngestorResult,
-    IngestorResume, client_config_value,
+    BrokerIngestorConnector, ClientConfigReader, ClientConfigReaderExt as _, IngestMessageHeaders,
+    IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues, IngestRowHeaders,
+    IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
+    IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume,
 };
+use nervix_connector_pulsar_declarations::{ADDR, PULSAR_TLS_SCHEME, PulsarDeclarations};
 use nervix_models::{
     ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalOutcomeDeclaration,
-    ExternalPartition, ExternalPartitionRead, PulsarSubscription, PulsarSubscriptionName,
-    PulsarSubscriptionOwnership, PulsarSubscriptionType, PulsarTopicName, Timestamp,
+    ExternalPartition, ExternalPartitionRead, IngestorEntityCapabilities, PulsarSubscription,
+    PulsarSubscriptionName, PulsarSubscriptionOwnership, PulsarSubscriptionType, PulsarTopicName,
+    Timestamp,
 };
 use nervix_primitives::time::{Instant, sleep_until, timeout_at};
 use nervix_recovery::Reported as _;
@@ -379,12 +381,14 @@ impl PulsarTopicIngestorSettings<'_> {
     }
 
     fn service_url(&self) -> PulsarTopicIngestorResult<Url> {
-        let addr = client_config_value(&self.config, "addr", PULSAR)
+        let reader = ClientConfigReader::for_connector::<PulsarDeclarations>(&self.config);
+        let addr = reader
+            .required_config(&ADDR)
             .change_context(PulsarTopicIngestorError::ClientConfig)?;
-        let mut url = Url::parse(&addr).change_context(PulsarTopicIngestorError::ClientConfig)?;
+        let mut url = Url::parse(addr).change_context(PulsarTopicIngestorError::ClientConfig)?;
         let default_port = match url.scheme() {
             "pulsar" => 6650,
-            "pulsar+ssl" => 6651,
+            PULSAR_TLS_SCHEME => 6651,
             _ => return Err(Report::new(PulsarTopicIngestorError::InvalidServiceAddress)),
         };
         if !url.has_host() {
@@ -574,8 +578,9 @@ impl PulsarIngestorSubscription {
                 // not have or a role that may not consume from it, says what a refused join would.
                 // Any other refusal leaves the subscription unverified.
                 if let Some(refusal) = PulsarRefusal::of_request(&error)
-                    && refusal.outcome(PulsarTopicIngestor::KIND.external_outcomes())
-                        == ConnectorOutcome::Misconfiguration
+                    && refusal.outcome(IngestorEntityCapabilities::external_outcomes_of(
+                        PulsarTopicIngestor::KIND,
+                    )) == ConnectorOutcome::Misconfiguration
                 {
                     return Err(self.refused(refusal));
                 }
@@ -1183,7 +1188,7 @@ impl PulsarTopicIngestor {
 /// or subscription, and transient otherwise.
 fn resume_failure(failure: Report<PulsarTopicIngestorError>) -> Report<IngestorError> {
     let connector = PULSAR.keyword();
-    let declared = PulsarTopicIngestor::KIND.external_outcomes();
+    let declared = IngestorEntityCapabilities::external_outcomes_of(PulsarTopicIngestor::KIND);
     let misconfigured = failure.frames().any(|frame| {
         let outcome = match frame.downcast_ref::<PulsarTopicIngestorError>() {
             Some(error) => error.outcome(declared),
@@ -1199,6 +1204,11 @@ fn resume_failure(failure: Report<PulsarTopicIngestorError>) -> Report<IngestorE
         IngestorError::Resume { connector }
     };
     failure.change_context(context)
+}
+
+impl nervix_connector::ConnectorDeclarations for PulsarTopicIngestor {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        PulsarDeclarations::DEFINED_NAMES;
 }
 
 #[async_trait]

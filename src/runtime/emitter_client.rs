@@ -62,6 +62,11 @@ pub(super) struct ClientConsumerConnector {
     batch: EmitterBatchPolicy,
 }
 
+impl nervix_connector::ConnectorDeclarations for ClientConsumerConnector {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_models::defined_names(nervix_models::ConnectorKind::Client);
+}
+
 impl ClientConsumerConnector {
     #[cfg_attr(
         nervix_lint,

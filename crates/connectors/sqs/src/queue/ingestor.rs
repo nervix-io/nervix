@@ -595,7 +595,8 @@ impl SqsQueueIngestor {
         let Some(answer) = SqsAnswer::beneath(&failure) else {
             return failure;
         };
-        let outcome = answer.outcome(Self::KIND.external_outcomes());
+        let outcome = answer
+            .outcome(nervix_models::IngestorEntityCapabilities::external_outcomes_of(Self::KIND));
         if answer.names_a_missing_queue() {
             self.address.mark_stale();
         }
@@ -811,6 +812,11 @@ impl QueueReceive for SdkQueue<'_> {
     }
 }
 
+impl nervix_connector::ConnectorDeclarations for SqsQueueIngestor {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_connector_sqs_declarations::SqsDeclarations::DEFINED_NAMES;
+}
+
 #[async_trait]
 impl IngestorConnector for SqsQueueIngestor {
     const KIND: nervix_models::IngestorEntityKind =
@@ -868,7 +874,7 @@ impl IngestorConnector for SqsQueueIngestor {
         Some(Box::pin(self.address.look_up(
             &self.client,
             self.queue.as_str(),
-            Self::KIND.external_outcomes(),
+            nervix_models::IngestorEntityCapabilities::external_outcomes_of(Self::KIND),
         )))
     }
 }

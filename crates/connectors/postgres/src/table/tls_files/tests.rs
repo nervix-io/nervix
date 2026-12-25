@@ -186,9 +186,11 @@ async fn open_failure(
 
 /// The options the driver connects with for a client with the entries `client`.
 fn driver_options(client: &[ClientConfigEntry]) -> PgConnectOptions {
-    let address = optional_client_config_value(client, POSTGRES_ADDRESS_KEY)
+    let reader = ClientConfigReader::for_connector::<PostgresDeclarations>(client);
+    let address = reader
+        .optional(&postgres_decl::ADDR)
         .assured("every client of these checks has an address");
-    match connect_options(address, client) {
+    match connect_options(address, reader) {
         Ok(options) => options.driver,
         Err(refusal) => panic!("the driver takes the client's options: {refusal:#}"),
     }
@@ -250,8 +252,10 @@ async fn checkout_failure_with(
     driver: PgConnectOptions,
     executor: &Executor,
 ) -> Report<EmitterWriteError> {
-    let policy =
-        PostgresPoolPolicy::read(&[]).assured("the client leaves every pool key at its default");
+    let policy = PostgresPoolPolicy::read(
+        ClientConfigReader::for_connector::<PostgresDeclarations>(&[]),
+    )
+    .assured("the client leaves every pool key at its default");
     let pool = PostgresPool {
         tls_files: PostgresTlsFiles::new(&driver, executor.clone()),
         connections: policy.pool_options(bounds()).connect_lazy_with(driver),

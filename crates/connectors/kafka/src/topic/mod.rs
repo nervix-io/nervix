@@ -67,17 +67,21 @@ pub use ingestor::{
 pub use ingestor::{earliest_message_offsets, latest_positions};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    AckConfirmation, BrokerAnswer, BrokerPublishingMode, BrokerVerdict, ConfirmationWindow,
-    EmitterFinish, EmitterFinishError, EmitterFinishResult, EmitterHost, EmitterLifecycle,
-    EmitterLifecycleError, EmitterLifecycleResult, EmitterLifecycleStep, EmitterOpenError,
-    EmitterRecord, EmitterRecordId, EmitterResume, EmitterStartResult, EmitterWriteError,
-    EmitterWriteResult, EntityVerification, EntityVerificationError, MissingExternalEntity,
-    PerRecordOutcome, RecordEmitter, RejectedEmitterMember,
+    AckConfirmation, BrokerAnswer, BrokerPublishingMode, BrokerVerdict, ClientConfigReader,
+    ConfirmationWindow, EmitterFinish, EmitterFinishError, EmitterFinishResult, EmitterHost,
+    EmitterLifecycle, EmitterLifecycleError, EmitterLifecycleResult, EmitterLifecycleStep,
+    EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterResume, EmitterStartResult,
+    EmitterWriteError, EmitterWriteResult, EntityVerification, EntityVerificationError,
+    MissingExternalEntity, PerRecordOutcome, RecordEmitter, RejectedEmitterMember,
+};
+use nervix_connector_kafka_declarations::{
+    DELIVERY_TIMEOUT, KafkaDeclarations, QUEUE_BUFFERING_MAX_KBYTES,
+    RESERVED_DELIVERY_REPORT_ONLY_ERROR, SOCKET_TIMEOUT,
 };
 use nervix_execution::{Executor, MemoryClass};
 use nervix_models::{
-    ClientConfigBlock, ClientConfigEntry, ClientConfigOwner, ClientConfigPresence, ConnectorKind,
-    ConnectorOutcome, ExternalErrorCode, KafkaTopicName, Timestamp,
+    ClientConfigBlock, ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalErrorCode,
+    KafkaTopicName, Timestamp,
 };
 use nervix_primitives::{
     sync::{StdArc, oneshot},
@@ -97,14 +101,6 @@ use tracing::warn;
 /// What a Kafka emitter calls the entity it writes to, where it names a topic that does not exist
 /// or that it may not use.
 const TOPIC: &str = "topic";
-
-/// The librdkafka property that bounds how long the producer keeps trying to deliver a record it
-/// took, its own retries included, under the one name a Kafka client accepts for it.
-const DELIVERY_TIMEOUT_PROPERTY: &str = "delivery.timeout.ms";
-
-/// The librdkafka property that, set to `true`, withholds the delivery report of every record the
-/// broker took.
-const ONLY_ERROR_REPORTS_PROPERTY: &str = "delivery.report.only.error";
 
 /// The longest `delivery.timeout.ms` librdkafka accepts, which it holds as a C `int` of
 /// milliseconds.
@@ -132,28 +128,13 @@ const NANOS_PER_MILLI: u32 = 1_000_000;
 /// Applies the shared and use-specific entries the host prepared, followed by the missing driver
 /// defaults from the same declaration. The defaults record librdkafka's current byte bounds.
 fn driver_config(entries: &[ClientConfigEntry], block: ClientConfigBlock) -> ClientConfig {
+    let reader = ClientConfigReader::for_connector::<KafkaDeclarations>(entries);
     let mut config = ClientConfig::new();
-    for entry in entries {
-        config.set(&entry.key, &entry.value);
-    }
-    let schema = ConnectorKind::Kafka
-        .client()
-        .assured("the Kafka connector declares a configured client")
-        .config;
-    for key in schema.keys() {
-        if key.owner == ClientConfigOwner::Driver
-            && (key.block == ClientConfigBlock::Global || key.block == block)
-            && let ClientConfigPresence::Defaulted(default) = key.presence
-            && config.get(key.name).is_none()
-        {
-            config.set(key.name, default);
-        }
+    for (key, value) in reader.driver_entries_with_defaults(block) {
+        config.set(key, value);
     }
     config
 }
-
-/// The native queue byte limit, expressed by librdkafka in kibibytes.
-const QUEUE_CAPACITY_PROPERTY: &str = "queue.buffering.max.kbytes";
 
 /// A delivery callback can wake its waiter before librdkafka frees the native message's queue
 /// place. Recheck that short interval cooperatively; ACK TIMEOUT bounds the complete wait.
@@ -390,7 +371,7 @@ enum KafkaTopicMetadataError {
 impl KafkaTopicMetadata {
     fn new(native: &rdkafka::config::NativeClientConfig) -> EmitterStartResult<Self> {
         let value = native
-            .get("socket.timeout.ms")
+            .get(SOCKET_TIMEOUT.name)
             .map_err(KafkaTopicEmitter::invalid_configuration)?;
         let milliseconds = value
             .parse::<u32>()
@@ -703,7 +684,7 @@ impl KafkaTopicEmitter {
             .create_native_config()
             .map_err(Self::invalid_configuration)?;
         let value = native
-            .get(QUEUE_CAPACITY_PROPERTY)
+            .get(QUEUE_BUFFERING_MAX_KBYTES.name)
             .map_err(Self::invalid_configuration)?;
         let kibibytes = value.parse::<u32>().assured(
             "librdkafka renders its validated positive C-integer queue limit as decimal digits",
@@ -782,10 +763,11 @@ impl KafkaTopicEmitter {
         // answered it with a code.
         Some(record.over_destination_limit(
             format!(
-                "{connector} record payload is {bytes} bytes, exceeding {QUEUE_CAPACITY_PROPERTY} \
-                 capacity {} bytes",
+                "{connector} record payload is {bytes} bytes, exceeding {property} capacity {} \
+                 bytes",
                 self.queue_capacity_bytes,
                 connector = ConnectorKind::Kafka,
+                property = QUEUE_BUFFERING_MAX_KBYTES.name,
             ),
             None,
         ))
@@ -805,7 +787,7 @@ impl KafkaTopicEmitter {
         mode: BrokerPublishingMode,
     ) -> EmitterStartResult<ClientConfig> {
         let mut config = driver_config(entries, ClientConfigBlock::Emitter);
-        config.set(ONLY_ERROR_REPORTS_PROPERTY, "false");
+        config.set(RESERVED_DELIVERY_REPORT_ONLY_ERROR, "false");
         let BrokerPublishingMode::Ack(settings) = mode else {
             return Ok(config);
         };
@@ -820,10 +802,7 @@ impl KafkaTopicEmitter {
                     .attach_printable(description));
             }
         };
-        config.set(
-            DELIVERY_TIMEOUT_PROPERTY,
-            message_timeout.millis.to_string(),
-        );
+        config.set(DELIVERY_TIMEOUT.name, message_timeout.millis.to_string());
         Ok(config)
     }
 
@@ -1471,6 +1450,10 @@ impl RecordEmitter for KafkaTopicEmitter {
             }
         }
     }
+}
+
+impl nervix_connector::ConnectorDeclarations for KafkaTopicEmitter {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames = KafkaDeclarations::DEFINED_NAMES;
 }
 
 impl nervix_connector::EmitterConnector for KafkaTopicEmitter {

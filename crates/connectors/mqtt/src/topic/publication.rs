@@ -14,6 +14,7 @@
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_connector::{PropertyValue, RecordProperty};
+use nervix_connector_mqtt_declarations::MqttProperty;
 use nervix_models::MqttTopicName;
 use rumqttc::{PublishOptions, PublishProperties};
 
@@ -32,30 +33,62 @@ impl MqttPublishProperties {
         let mut properties = PublishProperties::default();
         for record in records {
             let name = record.name;
-            match (name, record.value) {
-                ("content_type", PropertyValue::String(value)) => {
-                    Self::validate_text(name, &value)?;
-                    properties.content_type = Some(value);
-                }
-                ("message_expiry", PropertyValue::U32(value)) => {
-                    properties.message_expiry_interval = Some(value);
-                }
-                ("response_topic", PropertyValue::String(value)) => {
-                    Self::validate_text(name, &value)?;
-                    let topic = MqttTopicName::try_from(value)
-                        .change_context(MqttRecordError::ResponseTopic)?;
-                    properties.response_topic = Some(topic.into());
-                }
-                ("correlation_data", PropertyValue::Bytes(value)) => {
-                    Self::validate_length(name, value.len())?;
-                    properties.correlation_data = Some(value.into());
-                }
-                (name, value) => {
-                    return Err(Report::new(MqttRecordError::PropertyType {
-                        name,
-                        actual: value.ty(),
-                    }));
-                }
+            let Some(declared) = MqttProperty::from_name(name) else {
+                return Err(Report::new(MqttRecordError::PropertyType {
+                    name,
+                    actual: record.value.ty(),
+                }));
+            };
+            match declared {
+                MqttProperty::ContentType => match record.value {
+                    PropertyValue::String(value) => {
+                        Self::validate_text(name, &value)?;
+                        properties.content_type = Some(value);
+                    }
+                    value => {
+                        return Err(Report::new(MqttRecordError::PropertyType {
+                            name,
+                            actual: value.ty(),
+                        }));
+                    }
+                },
+                MqttProperty::MessageExpiry => match record.value {
+                    PropertyValue::U32(value) => {
+                        properties.message_expiry_interval = Some(value);
+                    }
+                    value => {
+                        return Err(Report::new(MqttRecordError::PropertyType {
+                            name,
+                            actual: value.ty(),
+                        }));
+                    }
+                },
+                MqttProperty::ResponseTopic => match record.value {
+                    PropertyValue::String(value) => {
+                        Self::validate_text(name, &value)?;
+                        let topic = MqttTopicName::try_from(value)
+                            .change_context(MqttRecordError::ResponseTopic)?;
+                        properties.response_topic = Some(topic.into());
+                    }
+                    value => {
+                        return Err(Report::new(MqttRecordError::PropertyType {
+                            name,
+                            actual: value.ty(),
+                        }));
+                    }
+                },
+                MqttProperty::CorrelationData => match record.value {
+                    PropertyValue::Bytes(value) => {
+                        Self::validate_length(name, value.len())?;
+                        properties.correlation_data = Some(value.into());
+                    }
+                    value => {
+                        return Err(Report::new(MqttRecordError::PropertyType {
+                            name,
+                            actual: value.ty(),
+                        }));
+                    }
+                },
             }
         }
         for (name, value) in &headers {

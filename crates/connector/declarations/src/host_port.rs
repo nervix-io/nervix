@@ -1,6 +1,6 @@
 //! A `host:port` client address.
 //!
-//! Layer: vocabulary.
+//! Layer: connector declarations.
 //! - **Owns.** The shape of an address that names a host and a port and nothing else, and whether
 //!   its host is a literal IP address.
 //! - **Depends on.** The URL parser.
@@ -8,7 +8,10 @@
 
 #![cfg_attr(
     nervix_lint,
-    nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
+    nervix::layer(
+        connector_declarations,
+        reason = "owns the host:port address shape in the declaration contract"
+    )
 )]
 
 use std::net::{AddrParseError, IpAddr, Ipv4Addr, SocketAddr};
