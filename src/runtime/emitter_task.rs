@@ -1128,9 +1128,10 @@ impl EmitterTask {
         } = build;
         let exposition_registry = match &plan.connector {
             EmitterConnectorPlan::Prometheus(PrometheusEmitterPlan::Exposition(exposition)) => {
-                endpoint_routes
-                    .get(&exposition.endpoint)
-                    .and_then(|route| route.kind.prometheus_registry().cloned())
+                match endpoint_routes.get(&exposition.endpoint) {
+                    Some(route) => route.kind.prometheus_registry().cloned(),
+                    None => None,
+                }
             }
             _ => None,
         };

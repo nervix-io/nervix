@@ -22,12 +22,8 @@
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
-#![cfg_attr(
-    nervix_lint,
-    nervix::connector(implementation, reason = "owns a concrete connector and its driver")
-)]
 
-use std::num::NonZeroU64;
+use std::{fmt, num::NonZeroU64};
 
 use ahash::HashMap;
 use arrow_array::{
@@ -36,7 +32,7 @@ use arrow_array::{
 };
 use arrow_schema::DataType;
 use async_trait::async_trait;
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_connector::{
@@ -135,10 +131,7 @@ impl ExpositionCollector {
             variable_labels,
             const_labels,
         )
-        .map_err(|error| {
-            Report::new(EmitterOpenError::InvalidConfiguration { connector })
-                .attach_printable(format!("invalid Prometheus metric descriptor: {error}"))
-        })?;
+        .change_context(EmitterOpenError::InvalidConfiguration { connector })?;
         Ok(Self(StdArc::new(ExpositionCollectorState {
             desc,
             metric_name: plan.metric.name.as_str().to_owned(),
@@ -190,7 +183,11 @@ struct CollectorRegistrationGuard {
 impl Drop for CollectorRegistrationGuard {
     fn drop(&mut self) {
         self.collector.clear();
-        let _ = self.registry.unregister(Box::new(self.collector.clone()));
+        self.registry
+            .unregister(Box::new(self.collector.clone()))
+            .assured(
+                "a Prometheus exposition emitter unregisters the collector it registered once",
+            );
     }
 }
 
@@ -225,11 +222,7 @@ impl PrometheusExpositionEmitter {
         let collector = ExpositionCollector::new(&plan)?;
         registry
             .register(Box::new(collector.clone()))
-            .map_err(|error| {
-                Report::new(EmitterOpenError::Initialize { connector }).attach_printable(format!(
-                    "failed to register Prometheus exposition collector: {error}"
-                ))
-            })?;
+            .change_context(EmitterOpenError::Initialize { connector })?;
         let value_key = PROMETHEUS_EXPOSITION_VALUE_FIELDS
             .first()
             .assured("Prometheus exposition declares the value field")
@@ -385,23 +378,18 @@ impl PrometheusExpositionEmitter {
                 [self.value_field_path.clone()],
             )));
         }
-        match self.plan.metric.kind {
-            PrometheusMetricKind::Counter => extract_counter_value(column, row).map_err(|reason| {
-                Box::new(RejectedEmitterMember::invalid(
-                    position,
-                    occurred_at,
-                    format!("{} VALUES column 'value': {reason}", Self::KIND),
-                    [self.value_field_path.clone()],
-                ))
-            }),
-            PrometheusMetricKind::Gauge => extract_gauge_value(column, row).map_err(|reason| {
-                Box::new(RejectedEmitterMember::invalid(
-                    position,
-                    occurred_at,
-                    format!("{} VALUES column 'value': {reason}", Self::KIND),
-                    [self.value_field_path.clone()],
-                ))
-            }),
+        let extracted = match self.plan.metric.kind {
+            PrometheusMetricKind::Counter => extract_counter_value(column, row),
+            PrometheusMetricKind::Gauge => extract_gauge_value(column, row),
+        };
+        match extracted {
+            RowValueOutcome::Value(value) => Ok(value),
+            RowValueOutcome::Invalid(reason) => Err(Box::new(RejectedEmitterMember::invalid(
+                position,
+                occurred_at,
+                format!("{} VALUES column 'value': {reason}", Self::KIND),
+                [self.value_field_path.clone()],
+            ))),
         }
     }
 
@@ -472,27 +460,44 @@ impl PrometheusExpositionEmitter {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-enum RowValueError {
-    #[error("counter increment must be non-negative")]
+#[derive(Debug)]
+enum RowValueRejection {
     NegativeCounterIncrement,
-    #[error("counter value must be finite")]
     NonFiniteCounterValue,
-    #[error("gauge value must be finite")]
     NonFiniteGaugeValue,
-    #[error("expected integer or F64 counter value, got {0:?}")]
     UnexpectedCounterType(DataType),
-    #[error("expected integer or F64 gauge value, got {0:?}")]
     UnexpectedGaugeType(DataType),
 }
 
-fn read_signed_non_negative(value: i64) -> Result<RowValue, RowValueError> {
-    u64::try_from(value)
-        .map(RowValue::UnsignedCounter)
-        .map_err(|_| RowValueError::NegativeCounterIncrement)
+impl fmt::Display for RowValueRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NegativeCounterIncrement => f.write_str("counter increment must be non-negative"),
+            Self::NonFiniteCounterValue => f.write_str("counter value must be finite"),
+            Self::NonFiniteGaugeValue => f.write_str("gauge value must be finite"),
+            Self::UnexpectedCounterType(ty) => {
+                write!(f, "expected integer or F64 counter value, got {ty:?}")
+            }
+            Self::UnexpectedGaugeType(ty) => {
+                write!(f, "expected integer or F64 gauge value, got {ty:?}")
+            }
+        }
+    }
 }
 
-fn extract_counter_value(column: &ArrayRef, row: usize) -> Result<RowValue, RowValueError> {
+enum RowValueOutcome {
+    Value(RowValue),
+    Invalid(RowValueRejection),
+}
+
+fn read_signed_non_negative(value: i64) -> RowValueOutcome {
+    match u64::try_from(value) {
+        Ok(unsigned) => RowValueOutcome::Value(RowValue::UnsignedCounter(unsigned)),
+        Err(_) => RowValueOutcome::Invalid(RowValueRejection::NegativeCounterIncrement),
+    }
+}
+
+fn extract_counter_value(column: &ArrayRef, row: usize) -> RowValueOutcome {
     match column.data_type() {
         DataType::Int8 => {
             let v = column
@@ -526,28 +531,28 @@ fn extract_counter_value(column: &ArrayRef, row: usize) -> Result<RowValue, RowV
                 .value(row);
             read_signed_non_negative(v)
         }
-        DataType::UInt8 => Ok(RowValue::UnsignedCounter(u64::from(
+        DataType::UInt8 => RowValueOutcome::Value(RowValue::UnsignedCounter(u64::from(
             column
                 .as_any()
                 .downcast_ref::<UInt8Array>()
                 .verified("data type narrowed to UInt8")
                 .value(row),
         ))),
-        DataType::UInt16 => Ok(RowValue::UnsignedCounter(u64::from(
+        DataType::UInt16 => RowValueOutcome::Value(RowValue::UnsignedCounter(u64::from(
             column
                 .as_any()
                 .downcast_ref::<UInt16Array>()
                 .verified("data type narrowed to UInt16")
                 .value(row),
         ))),
-        DataType::UInt32 => Ok(RowValue::UnsignedCounter(u64::from(
+        DataType::UInt32 => RowValueOutcome::Value(RowValue::UnsignedCounter(u64::from(
             column
                 .as_any()
                 .downcast_ref::<UInt32Array>()
                 .verified("data type narrowed to UInt32")
                 .value(row),
         ))),
-        DataType::UInt64 => Ok(RowValue::UnsignedCounter(
+        DataType::UInt64 => RowValueOutcome::Value(RowValue::UnsignedCounter(
             column
                 .as_any()
                 .downcast_ref::<UInt64Array>()
@@ -561,18 +566,18 @@ fn extract_counter_value(column: &ArrayRef, row: usize) -> Result<RowValue, RowV
                 .verified("data type narrowed to Float64")
                 .value(row);
             if !v.is_finite() {
-                return Err(RowValueError::NonFiniteCounterValue);
+                return RowValueOutcome::Invalid(RowValueRejection::NonFiniteCounterValue);
             }
             if v < 0.0 {
-                return Err(RowValueError::NegativeCounterIncrement);
+                return RowValueOutcome::Invalid(RowValueRejection::NegativeCounterIncrement);
             }
-            Ok(RowValue::FloatCounter(v))
+            RowValueOutcome::Value(RowValue::FloatCounter(v))
         }
-        ty => Err(RowValueError::UnexpectedCounterType(ty.clone())),
+        ty => RowValueOutcome::Invalid(RowValueRejection::UnexpectedCounterType(ty.clone())),
     }
 }
 
-fn extract_gauge_value(column: &ArrayRef, row: usize) -> Result<RowValue, RowValueError> {
+fn extract_gauge_value(column: &ArrayRef, row: usize) -> RowValueOutcome {
     let value = match column.data_type() {
         DataType::Int8 => f64::from(
             column
@@ -635,13 +640,13 @@ fn extract_gauge_value(column: &ArrayRef, row: usize) -> Result<RowValue, RowVal
                 .verified("data type narrowed to Float64")
                 .value(row);
             if !v.is_finite() {
-                return Err(RowValueError::NonFiniteGaugeValue);
+                return RowValueOutcome::Invalid(RowValueRejection::NonFiniteGaugeValue);
             }
             v
         }
-        ty => return Err(RowValueError::UnexpectedGaugeType(ty.clone())),
+        ty => return RowValueOutcome::Invalid(RowValueRejection::UnexpectedGaugeType(ty.clone())),
     };
-    Ok(RowValue::Gauge(value))
+    RowValueOutcome::Value(RowValue::Gauge(value))
 }
 
 impl EmitterConnector for PrometheusExpositionEmitter {
@@ -658,10 +663,9 @@ impl EmitterConnector for PrometheusExpositionEmitter {
     )]
     async fn open(plan: Self::Plan, host: EmitterHost) -> EmitterStartResult<Self> {
         let connector = Self::KIND.connector().keyword();
-        let registry = host.exposition_registry::<Registry>().map_err(|error| {
-            Report::new(EmitterOpenError::Initialize { connector })
-                .attach_printable(format!("{error:#}"))
-        })?;
+        let registry = host
+            .exposition_registry::<Registry>()
+            .change_context(EmitterOpenError::Initialize { connector })?;
         Self::open_with_registry(plan, registry)
     }
 }

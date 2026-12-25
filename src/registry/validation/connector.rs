@@ -491,15 +491,17 @@ fn validate_prometheus_exposition_contract(
     }
     let mut labels = std::collections::BTreeSet::new();
     for mapping in &exposition.labels {
-        nervix_models::PrometheusLabelName::parse(&mapping.column).map_err(|cause| {
-            cause.change_context(RegistryError::InvalidConnectorDeclaration {
-                domain: domain.clone(),
-                node: NodeRef::new(ModelKind::Emitter, identifier.clone()),
-                issue: ConnectorDeclarationIssue::InvalidPrometheusLabelName {
-                    key: mapping.column.clone(),
-                },
-            })
-        })?;
+        if let Err(cause) = nervix_models::PrometheusLabelName::parse(&mapping.column) {
+            return Err(
+                cause.change_context(RegistryError::InvalidConnectorDeclaration {
+                    domain: domain.clone(),
+                    node: NodeRef::new(ModelKind::Emitter, identifier.clone()),
+                    issue: ConnectorDeclarationIssue::InvalidPrometheusLabelName {
+                        key: mapping.column.clone(),
+                    },
+                }),
+            );
+        }
         if !labels.insert(mapping.column.as_str()) {
             return Err(invalid(ConnectorDeclarationIssue::DuplicateLabel {
                 key: mapping.column.clone(),

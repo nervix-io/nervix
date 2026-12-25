@@ -853,16 +853,16 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 .first()
                 .assured("Prometheus exposition declares the value field")
                 .key;
-            let value_mapping = exposition
+            let Some(value_mapping) = exposition
                 .values
                 .iter()
                 .find(|mapping| mapping.column == value_key)
-                .ok_or_else(|| {
-                    Report::new(EmitterStartPlanError::InvalidValues {
-                        connector: label.connector,
-                        emitter: emitter.name.clone(),
-                    })
-                })?;
+            else {
+                return Err(Report::new(EmitterStartPlanError::InvalidValues {
+                    connector: label.connector,
+                    emitter: emitter.name.clone(),
+                }));
+            };
             let mut label_names = Vec::with_capacity(exposition.labels.len());
             let mut combined = Vec::with_capacity(
                 exposition
