@@ -394,14 +394,18 @@ impl ProcessorPartitionMoves {
     /// that a claimant took over. The wait takes a revision of its own, which no lifecycle stored
     /// before has: the unit may have restored its branches from a lifecycle that this node only held
     /// in memory, so the revision it restored says nothing about its store.
-    fn await_forgotten(&mut self, parts: &ProcessorParts) -> StoredRevision {
+    fn await_forgotten(&mut self, parts: &mut ProcessorParts) -> StoredRevision {
         self.lifecycle.await_forget(parts.advance_version())
     }
 
     /// The same wait for the branch of `key`, which the unit just dropped for its claimant with all
     /// its state. The unit answers for the key no more, and publishes it until its node has stored
     /// the lifecycle this waits for.
-    fn await_dropped(&mut self, parts: &ProcessorParts, key: &Option<BranchKey>) -> StoredRevision {
+    fn await_dropped(
+        &mut self,
+        parts: &mut ProcessorParts,
+        key: &Option<BranchKey>,
+    ) -> StoredRevision {
         let revision = parts.advance_version();
         if self.holdings.forgot(key, revision) {
             self.publish();
