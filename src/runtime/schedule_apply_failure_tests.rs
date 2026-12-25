@@ -894,7 +894,7 @@ async fn an_emitter_swap_keeps_the_task_that_did_not_stop() {
     let result = runtime
         .apply_schedule_delta(
             &revision,
-            &ExecutionDelta::EntitySwap(swap_of(emitter.node.clone())),
+            &ExecutionDelta::EntitySwap(Box::new(swap_of(emitter.node.clone()))),
         )
         .await;
     let Err(error) = result else {

@@ -895,7 +895,7 @@ impl InstalledSchedule {
 pub(crate) enum ExecutionDelta {
     Unchanged,
     Dynamic(Vec<DynamicExecutionUpdate>),
-    EntitySwap(EntitySwapExecution),
+    EntitySwap(Box<EntitySwapExecution>),
     Rebuild,
 }
 
@@ -1045,7 +1045,7 @@ impl ExecutionDelta {
                     }
                     _ => StateLeftBehind::default(),
                 };
-                Self::EntitySwap(EntitySwapExecution {
+                Self::EntitySwap(Box::new(EntitySwapExecution {
                     entities,
                     reassignments,
                     dynamic_updates: dynamic_updates.into_iter().map(Into::into).collect(),
@@ -1054,7 +1054,7 @@ impl ExecutionDelta {
                     forced_recovery_relays,
                     stop_order,
                     state_left_behind,
-                })
+                }))
             }
             ScheduleDelta::Rebuild => Self::Rebuild,
         }
