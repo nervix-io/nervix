@@ -228,7 +228,7 @@ pub(super) async fn remote_wait_plan(
 }
 
 /// Waits until the leader's cluster status places the graph node `kind` `name` on `node`.
-async fn place(client: &Client, kind: &str, name: &str, node: &str) -> io::Result<()> {
+pub(super) async fn place(client: &Client, kind: &str, name: &str, node: &str) -> io::Result<()> {
     let placed = format!("owner={node}");
     wait_for_status_line(client, kind, name, &format!("placed on {node}"), |fields| {
         fields.contains(&placed.as_str())
@@ -280,7 +280,12 @@ async fn released_within(
 
 /// Sends one row of `tenant` with `value` through the client ingestor `ingestor`, and waits until
 /// its batch completes.
-async fn publish(client: &Client, ingestor: &str, tenant: &str, value: i64) -> io::Result<()> {
+pub(super) async fn publish(
+    client: &Client,
+    ingestor: &str,
+    tenant: &str,
+    value: i64,
+) -> io::Result<()> {
     let limits = ClientProducerLimits {
         batches: NonZeroU32::MIN,
         bytes: NonZeroU64::new(65_536).assured("the test permits one small Arrow batch"),

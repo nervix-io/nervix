@@ -17,6 +17,8 @@ mod hostname_handover;
 mod node_detection;
 #[path = "common/presented_certificate.rs"]
 mod presented_certificate;
+#[path = "whole_nodes_turmoil/relay_turns.rs"]
+mod relay_turns;
 #[path = "whole_nodes_turmoil/replanned_commit.rs"]
 mod replanned_commit;
 #[path = "whole_nodes_turmoil/required_wait.rs"]
@@ -740,6 +742,22 @@ fn whole_nodes_release_a_parked_message_through_its_held_question_across_link_lo
 }
 
 #[test]
+fn whole_nodes_give_a_relays_place_to_senders_on_two_nodes_in_the_order_they_came() {
+    Scenario {
+        name: "senders on two nodes get a branch's place in a relay on the third in turn",
+        fault_plan: "send four batches of one branch by turns from two nodes while nothing reads \
+                     the relay, then read it with every link whole, with the link to one sender \
+                     broken, and once the nodes noticed that it is",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::RelayTurns)
+    });
+}
+
+#[test]
 fn whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost() {
     Scenario {
         name: "a failover names the records no replica keeps and continues the rows one keeps",
@@ -936,6 +954,7 @@ enum Check {
     Retirement(RetirementFault),
     UnreplicatedState,
     RemoteWait(RemoteWaitFault),
+    RelayTurns,
     Listener(ListenerFault),
     ClockAttachment(AttachmentFault),
     Registry(RegistryFault),
@@ -1251,6 +1270,7 @@ impl Fixture {
             | Check::Retirement(_)
             | Check::UnreplicatedState
             | Check::RemoteWait(_)
+            | Check::RelayTurns
             | Check::Listener(_)
             | Check::ClockAttachment(_)
             | Check::Registry(_)
@@ -1624,6 +1644,16 @@ async fn exercise(
                 &faults,
                 &leader,
                 fault,
+            )
+            .await;
+        }
+        Check::RelayTurns => {
+            return relay_turns::relay_turns_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
             )
             .await;
         }
