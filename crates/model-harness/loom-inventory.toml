@@ -564,6 +564,90 @@ path = "src/runtime_drain_count.rs"
 weakened = "self.word.fetch_add(0, Ordering::Relaxed);"
 
 [[invariant]]
+claim = "A unit of a paused domain that starts a result behind a still reading of its node knows that it rests: the node puts the unit to rest before it reads the unit's admitted work by read-modify-write, the unit counts a turn as admitted work before it looks up its course, and it lets go of that work only once a row it started has a root, so either the reading holds the turn or its row, or the turn acquires the reading and with it the rest."
+id = "runtime.domain-rest.turn-behind-reading"
+package = "nervix-server"
+test = "runtime::domain_rest::loom_models::loom_a_turn_behind_a_still_reading_starts_no_row_in_time"
+
+[[qualification]]
+failure = "a turn started a result behind a reading that found its unit still"
+id = "runtime.domain-rest.reading-loads-the-work"
+invariant = "runtime.domain-rest.turn-behind-reading"
+original = "self.admitted.read()"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.admitted.load(Ordering::Acquire)"
+
+[[invariant]]
+claim = "A flush asked of a unit of a paused domain behind a still reading of its node starts no result in time: the node puts the unit to rest before it reads the flushes the unit owes by read-modify-write, and the unit owes a flush before it looks up its course for it, so either the reading holds the flush or a row it started, or the flush acquires the reading and with it the rest."
+id = "runtime.domain-rest.flush-behind-reading"
+package = "nervix-server"
+test = "runtime::domain_rest::loom_models::loom_a_flush_behind_a_still_reading_starts_no_row_in_time"
+
+[[qualification]]
+failure = "a flush started a result behind a reading that found its unit still"
+id = "runtime.domain-rest.reading-loads-the-flushes"
+invariant = "runtime.domain-rest.flush-behind-reading"
+original = "self.force_flushes.fetch_add(0, Ordering::AcqRel)"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.force_flushes.load(Ordering::Acquire)"
+
+[[invariant]]
+claim = "A result that a unit starts after one still reading of its node, and whose outcome is known before the next, shows in the rows the next one counts: the count rises within the turn that starts the row, and a reading that no longer holds the turn acquires its end before it takes the count."
+id = "runtime.domain-rest.row-between-readings"
+package = "nervix-server"
+test = "runtime::domain_rest::loom_models::loom_a_row_that_came_and_went_between_two_still_readings_shows_in_the_count"
+
+[[qualification]]
+failure = "a result came and went between two still readings that count the same rows"
+id = "runtime.domain-rest.later-reading-loads-the-work"
+invariant = "runtime.domain-rest.row-between-readings"
+original = "self.admitted.read()"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.admitted.load(Ordering::Acquire)"
+
+[[invariant]]
+claim = "No still reading counts a result whose outcome is open: a row counts only once its root has begun, and the reading takes the count before it takes the roots by read-modify-write, so a count that holds the row leaves the root for the roots' reading to find."
+id = "runtime.domain-rest.row-on-its-way"
+package = "nervix-server"
+test = "runtime::domain_rest::loom_models::loom_a_still_reading_counts_no_row_that_is_on_its_way"
+
+[[qualification]]
+failure = "a still reading counted a result whose outcome is open"
+id = "runtime.domain-rest.reading-loads-the-roots"
+invariant = "runtime.domain-rest.row-on-its-way"
+original = "self.outstanding.read()"
+path = "src/runtime_ack.rs"
+weakened = "self.outstanding.load(Ordering::Acquire)"
+
+[[invariant]]
+claim = "A reading of a domain at rest that finds a turn over also finds the share that the turn parked on REQUIRED WAIT: the turn counts the parked share before it lets go of its admitted work, and the reading acquires the end of that work before it looks for parked shares, so the count of those needs no ordering of its own."
+id = "runtime.domain-rest.record-left-parked"
+package = "nervix-server"
+test = "runtime::domain_rest::loom_models::loom_a_reading_that_finds_a_turn_over_finds_the_share_it_parked"
+
+[[qualification]]
+failure = "a reading found a turn over without the share it parked"
+id = "runtime.domain-rest.relaxed-work-before-parked-shares"
+invariant = "runtime.domain-rest.record-left-parked"
+original = "self.admitted.read()"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.admitted.load(Ordering::Relaxed)"
+
+[[invariant]]
+claim = "A reading of a domain at rest that finds a turn over also finds the record that the branch keeps for another one, as a correlator does until the partner arrives and a WASM guest until it decides: the branch publishes that it keeps one before the turn lets go of its admitted work, and the reading acquires the end of that work before it looks at what the branch published."
+id = "runtime.domain-rest.record-left-waiting"
+package = "nervix-server"
+test = "runtime::domain_rest::loom_models::loom_a_reading_that_finds_a_turn_over_finds_the_record_its_branch_keeps"
+
+[[qualification]]
+failure = "a reading found a turn over without the record its branch keeps"
+id = "runtime.domain-rest.relaxed-work-before-kept-records"
+invariant = "runtime.domain-rest.record-left-waiting"
+original = "self.admitted.read()"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.admitted.load(Ordering::Relaxed)"
+
+[[invariant]]
 claim = "The production ownership handoff counter reader sees either an unfinished flush or the admitted message it resumed, because it acquires flush completion before reading admitted work. Parked work is retained for transfer and does not hold this drain."
 id = "runtime.ownership-handoff.flush-completion"
 package = "nervix-server"
@@ -576,6 +660,28 @@ invariant = "runtime.ownership-handoff.flush-completion"
 original = "self.force_flushes.load(Ordering::Acquire)"
 path = "src/runtime/entity_gate.rs"
 weakened = "self.force_flushes.load(Ordering::Relaxed)"
+
+[[invariant]]
+claim = "The drain of a planned move sees a row on its way through a WASM guest: the row counts as admitted work, then as input its guest has yet to be asked to flush, then as admitted work again in a route's buffer, it counts at each place before it leaves the last one, and the drain reads the admitted work on both sides of the guests, each read acquiring the update it reads."
+id = "runtime.ownership-handoff.unflushed-input"
+package = "nervix-server"
+test = "runtime::local_drain::loom_models::loom_an_ownership_handoff_drain_sees_a_row_on_its_way_through_a_guest"
+
+[[qualification]]
+failure = "an ownership drain missed a row on its way through a guest"
+id = "runtime.ownership-handoff.relaxed-admitted-work"
+invariant = "runtime.ownership-handoff.unflushed-input"
+original = "self.admitted.load(Ordering::Acquire)"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.admitted.load(Ordering::Relaxed)"
+
+[[qualification]]
+failure = "an ownership drain missed a row on its way through a guest"
+id = "runtime.ownership-handoff.relaxed-unflushed-guests"
+invariant = "runtime.ownership-handoff.unflushed-input"
+original = "self.unflushed_guests.load(Ordering::Acquire)"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.unflushed_guests.load(Ordering::Relaxed)"
 
 [[invariant]]
 claim = "A captured Kafka offset checkpoint stamped with a commit's revision encodes that commit's offset after releasing the assignment barrier: the commit stores the partition's offset before it advances the revision, capture reads the revision before retaining the table and encoding its offsets, and advancing releases what reading the revision acquires."
