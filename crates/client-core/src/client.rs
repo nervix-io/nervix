@@ -1585,7 +1585,11 @@ impl Client {
             {
                 return Ok(exchange);
             }
-            // Attaching sends requests of its own, so its future is boxed.
+            #[expect(
+                clippy::unnecessary_box_pin,
+                reason = "attaching calls request, whose transaction-routed request kinds call \
+                          this method. The box breaks the recursive future type."
+            )]
             let mut attaching = Box::pin(self.restore_transaction_binding());
             cancellation.unless_requested(attaching.as_mut()).await??;
         }

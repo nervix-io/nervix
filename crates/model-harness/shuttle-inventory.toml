@@ -48,6 +48,8 @@ name = "nervix-execution"
 [[package]]
 checks = [
   "capability_publication::tests::shuttle_publication_racing_re_slicing_preserves_every_admitted_row_once",
+  "connection::announced::shuttle_checks::shuttle_a_moved_peers_announcement_ends_the_dials_to_its_earlier_address",
+  "connection::announced::shuttle_checks::shuttle_an_announcement_racing_the_failure_of_the_name_is_dialled",
   "connection::retained_slots_tests::shuttle_a_retained_pool_slot_claims_one_worker_and_retirement_is_final",
   "connection::relay_owner::tests::shuttle_peer_retirement_racing_runtime_admission_releases_the_exact_intake",
   "connection::relay_owner::tests::shuttle_a_wait_for_a_runs_end_is_never_missed_when_its_next_run_binds",
@@ -519,6 +521,7 @@ checks = [
   "runtime::processor_branch_task::tests::accepted_work_shuttle::shuttle_accepted_branch_wait_cancellation_races_worker_room_and_eviction",
   "runtime::processor_branch_task::tests::set_aside_input_shuttle::shuttle_a_units_end_takes_back_a_batch_that_waits_for_a_move",
   "runtime::processor_partition_moves::shuttle_tests::shuttle_a_claimed_keys_input_and_forget_follow_a_stored_lifecycle_that_names_it",
+  "runtime::processor_partition_moves::shuttle_tests::shuttle_an_offered_keys_holder_forgets_it_only_after_a_stored_lifecycle_names_it",
   "runtime::processor_partition_moves::shuttle_tests::shuttle_a_forget_is_confirmed_only_once_the_stored_lifecycle_no_longer_names_its_key",
   "runtime::processor_state_inspection::shuttle_tests::shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room",
   "runtime::published_generation::shuttle_tests::shuttle_a_branch_change_racing_the_snapshot_task_wait_is_never_missed",

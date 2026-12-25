@@ -4556,6 +4556,11 @@ impl Cluster {
             .block_gossip_for_node(node_name(node_id), send_delay);
     }
 
+    pub(crate) fn block_gossip_between(&self, sending_node_id: &str, receiving_node_id: &str) {
+        self.fault_injection
+            .block_gossip_between(node_name(sending_node_id), node_name(receiving_node_id));
+    }
+
     pub(crate) fn restore_gossip_for_node(&self, node_id: &str) {
         self.fault_injection
             .restore_gossip_for_node(&node_name(node_id));
@@ -6890,7 +6895,9 @@ pub(crate) async fn publish_http_uri_with_headers(
         .header(reqwest::header::CONTENT_TYPE, content_type)
         .body(payload.to_vec());
     for (name, value) in headers {
-        request = request.header(*name, *value);
+        let value =
+            reqwest::header::HeaderValue::from_bytes(value.as_bytes()).map_err(io::Error::other)?;
+        request = request.header(*name, value);
     }
     let response = request.send().await.map_err(io::Error::other)?;
 
