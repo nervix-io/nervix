@@ -15,12 +15,14 @@
 use leptos::prelude::*;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{ChoiceTarget, ChoiceValue};
-use nervix_models::{CorrelatorMatchPolicy, DomainName, FieldName, ModelKind, ModelName, NodeRef};
+use nervix_models::{
+    CorrelatorMatchPolicy, DomainName, FieldName, ModelKind, ModelName, NodeRef, SchemaName,
+};
 
 use super::{
     ChoiceControl, CreateDialog, CreateDialogProps, CreateDispatch, CreateKind, CreateSignals,
-    ingestor_route_draft::FlushDraft, processor_correlator_draft::CorrelationSide, select_choice,
-    selected_choice,
+    SelectedReference, ingestor_route_draft::FlushDraft,
+    processor_correlator_draft::CorrelationSide, select_choice, selected_choice,
 };
 
 fn node(kind: ModelKind, name: &str) -> NodeRef {
@@ -142,9 +144,13 @@ fn window_and_correlator_forms_render_their_own_sections_and_omit_what_their_rou
             "create-processor-right-input",
             "create-processor-right-collect",
             "create-processor-correlation",
+            "create-correlator-key-schema",
+            "create-correlate-left-inherit",
+            "create-correlate-left-set",
             "create-correlate-left-fields",
+            "create-correlate-right-inherit",
+            "create-correlate-right-set",
             "create-correlate-right-fields",
-            "create-correlate-where",
             "create-correlator-match",
             "create-correlator-max-time",
             "create-correlator-left-timeout-relay",
@@ -186,6 +192,19 @@ fn correlator_choices_ask_for_each_side_and_its_timeout_by_that_side_s_first_rel
         assert_eq!(
             missing(signals, ChoiceControl::ProcessorRightInputRelay),
             "Choose the correlator’s parametrization before its left and right relays"
+        );
+        let key_schema = signals
+            .choice_query(ChoiceControl::ProcessorKeySchema)
+            .assured("the key schema needs only the domain");
+        assert_eq!(key_schema.target, ChoiceTarget::Schema);
+        assert_eq!(
+            key_schema
+                .dependencies
+                .iter()
+                .map(|dependency| dependency.value.clone())
+                .collect::<Vec<_>>(),
+            vec![ChoiceValue::Domain(orders())],
+            "the key schema is any schema of the domain"
         );
         signals
             .correlator
@@ -398,18 +417,24 @@ fn scoped_pickers_insert_their_references_where_the_operator_writes() {
         );
         select_choice(
             signals,
-            ChoiceControl::ProcessorCorrelateLeftField,
-            ChoiceValue::Field(field("order_id")),
+            ChoiceControl::ProcessorKeySchema,
+            ChoiceValue::Model(node(ModelKind::Schema, "order_key")),
         );
         signals.correlator.update(|draft| {
             if let Some(correlator) = draft.correlator_mut() {
-                correlator.correlate_where.push_str(" =");
+                correlator.left_key.assignments.push_str("order_id = ");
+                correlator.right_key.assignments.push_str("order_id =");
             }
         });
         select_choice(
             signals,
-            ChoiceControl::ProcessorCorrelateRightField,
+            ChoiceControl::ProcessorCorrelateLeftField,
             ChoiceValue::Field(field("order_id")),
+        );
+        select_choice(
+            signals,
+            ChoiceControl::ProcessorCorrelateRightField,
+            ChoiceValue::Field(field("order_ref")),
         );
         signals.correlator.update(|draft| {
             if let Some(route) = draft.active_route_mut() {
@@ -423,12 +448,21 @@ fn scoped_pickers_insert_their_references_where_the_operator_writes() {
             ChoiceValue::Field(field("amount")),
         );
         let draft = signals.correlator.get_untracked();
+        let correlator = draft
+            .correlator()
+            .assured("a correlator draft holds its correlation");
         assert_eq!(
-            draft
-                .correlator()
-                .assured("a correlator draft holds its correlation")
-                .correlate_where,
-            "left.order_id = right.order_id"
+            correlator
+                .key_schema
+                .as_ref()
+                .and_then(SelectedReference::current_name)
+                .map(SchemaName::as_str),
+            Some("order_key")
+        );
+        assert_eq!(correlator.left_key.assignments, "order_id = left.order_id");
+        assert_eq!(
+            correlator.right_key.assignments,
+            "order_id = right.order_ref"
         );
         let route = draft.active_route().assured("the route exists");
         assert_eq!(route.assignments[0].expression, "");
@@ -556,7 +590,9 @@ fn window_and_correlator_submissions_render_their_canonical_statements() {
             draft.select_input(&node(ModelKind::Relay, "orders"));
             if let Some(correlator) = draft.correlator_mut() {
                 correlator.select_right_input(&node(ModelKind::Relay, "payments"));
-                correlator.correlate_where = "left.order_id = right.order_id".into();
+                correlator.select_key_schema(&node(ModelKind::Schema, "order_key"));
+                correlator.left_key.inherit = "order_id".into();
+                correlator.right_key.inherit = "order_id".into();
                 correlator.match_policy = Some(CorrelatorMatchPolicy::Latest);
                 correlator.max_time = "30s".into();
                 correlator.left_timeout.choose_send();
@@ -578,9 +614,10 @@ fn window_and_correlator_submissions_render_their_canonical_statements() {
         assert!(
             submission.presentation.contains(
                 "CREATE CORRELATOR paid_orders\n  LEFT FROM orders\n  RIGHT FROM payments\n  \
-                 ATTACHED\n  CORRELATE WHERE left.order_id = right.order_id\n  MATCH LATEST\n  \
-                 MAX TIME 30s\n  ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP\n  \
-                 UNPARAMETRIZED\n  TO paid\n    SET amount = right.amount\n    FLUSH IMMEDIATE;"
+                 ATTACHED\n  CORRELATE BY SCHEMA order_key\n    LEFT INHERIT order_id\n    RIGHT \
+                 INHERIT order_id\n  MATCH LATEST\n  MAX TIME 30s\n  ON CORRELATION TIMEOUT SEND \
+                 TO unpaid_orders, DROP\n  UNPARAMETRIZED\n  TO paid\n    SET amount = \
+                 right.amount\n    FLUSH IMMEDIATE;"
             ),
             "{}",
             submission.presentation

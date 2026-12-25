@@ -1219,6 +1219,7 @@ Feature: Domain entity labels
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( region string, sequence integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA region_key ( region STRING );
+      CREATE SCHEMA sequence_key ( sequence I64 );
       CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU
         LABELS { 'kind' = 'parametrizer' };
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_region
@@ -1247,7 +1248,7 @@ Feature: Domain entity labels
       CREATE CORRELATOR settle
         LEFT FROM incoming
         RIGHT FROM settlements
-        CORRELATE WHERE left.sequence = right.sequence
+        CORRELATE BY SCHEMA sequence_key LEFT INHERIT sequence RIGHT INHERIT sequence
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP

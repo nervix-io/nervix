@@ -335,8 +335,8 @@ pub enum MessageErrorOperation {
     Reorder,
     /// The admission or the aggregate arguments of a window processor's row.
     Window,
-    /// A correlator's comparison of a record that arrived on one side with the records waiting on
-    /// the other: its `CORRELATE WHERE`.
+    /// A correlator's `CORRELATE BY` key part that cannot be computed for the record that arrived
+    /// on one side.
     Correlate,
     Inherit,
     Set,

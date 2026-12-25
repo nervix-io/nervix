@@ -1186,7 +1186,7 @@ async fn evaluate_keys_chunk(
             ChunkColumns {
                 branch: branch_columns,
                 state: state_columns,
-                ordering_key: Vec::new(),
+                key: Vec::new(),
             },
             chunk.len(),
             where_filter.now,
@@ -1245,7 +1245,7 @@ async fn evaluate_window_rows_chunk(
             ChunkColumns {
                 branch: branch_columns,
                 state: state_columns,
-                ordering_key: Vec::new(),
+                key: Vec::new(),
             },
             chunk.len(),
             where_filter.now,
@@ -1302,7 +1302,7 @@ async fn evaluate_window_header_chunk(
             ChunkColumns {
                 branch: branch_columns,
                 state: state_columns,
-                ordering_key: Vec::new(),
+                key: Vec::new(),
             },
             chunk.len(),
             where_filter.now,
@@ -1349,7 +1349,7 @@ async fn evaluate_window_accumulators_chunk(
             ChunkColumns {
                 branch: branch_columns,
                 state: state_columns,
-                ordering_key: Vec::new(),
+                key: Vec::new(),
             },
             chunk.len(),
             where_filter.now,

@@ -37,7 +37,7 @@ use super::{
         InvocationDraft, RouteParametrizationDraft,
     },
     processor_binding_draft::ProcessorBindingDraft,
-    processor_correlator_draft::TimeoutDraft,
+    processor_correlator_draft::{SideKeyDraft, TimeoutDraft},
     processor_draft::{
         NodeParametrizationDraft, ProcessorDraft, ProcessorFamily, StateDependencyDraft,
         StatePolicyDraft,
@@ -342,6 +342,51 @@ fn window_draft(value: &CreateWindowProcessor) -> ProcessorDraft {
     draft
 }
 
+/// The inherited fields of a key, as its form's `INHERIT` text shows them.
+fn inherited_fields(
+    schema: &nervix_models::SchemaName,
+    inherit: &nervix_models::Inheritance,
+) -> String {
+    let fragment = nervix_models::ProcessorKey {
+        schema: schema.clone(),
+        inherit: Some(inherit.clone()),
+        assignments: Vec::new(),
+    }
+    .to_canonical_plexus()
+    .assured("the inherited fields render");
+    let schema = nervix_models::NamePosition::Bare.spell(schema.as_str());
+    fragment
+        .strip_prefix(&format!("SCHEMA {schema} INHERIT "))
+        .assured("the fragment is a schema and its inheritance clause")
+        .into()
+}
+
+/// One key assignment, as its form shows it.
+fn assignment(assignment: &nervix_models::Assignment) -> String {
+    format!("{} = {}", assignment.target, expression(&assignment.value))
+}
+
+/// One side's key construction, as its form shows it.
+fn side_key(
+    schema: &nervix_models::SchemaName,
+    construction: &nervix_models::KeyConstruction,
+) -> SideKeyDraft {
+    let inherit = match &construction.inherit {
+        Some(inherit) => inherited_fields(schema, inherit),
+        None => String::new(),
+    };
+    let assignments = construction
+        .assignments
+        .iter()
+        .map(assignment)
+        .collect::<Vec<_>>()
+        .join(", ");
+    SideKeyDraft {
+        inherit,
+        assignments,
+    }
+}
+
 fn timeout(value: &CorrelationTimeoutAction) -> TimeoutDraft {
     match value {
         CorrelationTimeoutAction::Drop => TimeoutDraft::Drop,
@@ -369,7 +414,10 @@ fn correlator_draft(value: &CreateCorrelator) -> ProcessorDraft {
         .correlator_mut()
         .assured("a correlator draft holds its correlation");
     correlator.right = input_list(&value.right);
-    correlator.correlate_where = expression(&value.correlate_where);
+    let key = &value.correlate_by;
+    correlator.key_schema = Some(SelectedReference::chosen(key.schema.clone()));
+    correlator.left_key = side_key(&key.schema, &key.left);
+    correlator.right_key = side_key(&key.schema, &key.right);
     correlator.match_policy = Some(value.match_policy);
     correlator.max_time = value.max_time.clone();
     correlator.left_timeout = timeout(&value.timeout_policy.left);

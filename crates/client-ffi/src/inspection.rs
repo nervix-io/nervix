@@ -24,6 +24,7 @@ pub enum NxInspectionColumnScope {
     Branch = 2,
     State = 3,
     OrderingKey = 4,
+    CorrelationKey = 5,
 }
 
 impl From<InspectionColumnScope> for NxInspectionColumnScope {
@@ -33,6 +34,7 @@ impl From<InspectionColumnScope> for NxInspectionColumnScope {
             InspectionColumnScope::Branch => Self::Branch,
             InspectionColumnScope::State => Self::State,
             InspectionColumnScope::OrderingKey => Self::OrderingKey,
+            InspectionColumnScope::CorrelationKey => Self::CorrelationKey,
         }
     }
 }

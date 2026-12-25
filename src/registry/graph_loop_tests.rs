@@ -27,6 +27,7 @@ use crate::registry::{
 const RELAYS: &str = "
     CREATE UNPACED DOMAIN loops;
     CREATE SCHEMA rec ( k STRING, v I64 );
+    CREATE SCHEMA rec_key ( k STRING );
     CREATE RELAY a SCHEMA rec UNPARAMETRIZED;
     CREATE RELAY b SCHEMA rec UNPARAMETRIZED;
     CREATE RELAY c SCHEMA rec UNPARAMETRIZED;
@@ -198,7 +199,8 @@ fn self_loop_of(kind: ModelKind) -> Option<SelfLoop> {
         }),
         ModelKind::Correlator => Some(SelfLoop {
             shape: "CREATE CORRELATOR n LEFT FROM b RIGHT FROM a
-                      CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+                      CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k
+                      MATCH EARLIEST MAX TIME 30s
                       ON CORRELATION TIMEOUT DROP, DROP
                       UNPARAMETRIZED
                       TO a SET k = left.k, v = right.v FLUSH IMMEDIATE;",
@@ -274,7 +276,8 @@ fn a_correlation_timeout_back_into_an_input_is_a_loop() {
     assert_refused(
         "correlation timeout",
         "CREATE CORRELATOR co LEFT FROM a RIGHT FROM b
-           CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+           CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k
+           MATCH EARLIEST MAX TIME 30s
            ON CORRELATION TIMEOUT SEND TO a, DROP
            UNPARAMETRIZED
            TO c SET k = left.k, v = right.v FLUSH IMMEDIATE;",

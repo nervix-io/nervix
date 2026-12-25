@@ -119,7 +119,6 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
 /// than one name. The expression grammar owns each body; the walker supplies one complete unit.
 const FREE_FORM_FILLERS: &[(&str, &str)] = &[
     ("assignment_target", "nx_out"),
-    ("correlate_expression", "left.nx_field = right.nx_field"),
     ("default_assignments", "nx_field = 1"),
     ("fifo_group_expression", "'nx_group'"),
     ("inherit_targets", "ALL"),

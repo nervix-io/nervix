@@ -221,15 +221,16 @@ Feature: Decimal values
       | 3            |
 
   @client_ingestor
-  Scenario Outline: A correlator pairs the records of a branch whose decimals are one number, whatever their digits
+  Scenario Outline: A correlator pairs the records of a branch whose decimal keys are one number, whatever digits their text wrote
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA bid (desk STRING, id STRING, price DECIMAL< 10, 2 >);
-      CREATE SCHEMA ask (desk STRING, id STRING, price DECIMAL< 40, 4 >);
-      CREATE SCHEMA matched (desk STRING, bid_id STRING, ask_id STRING, bid DECIMAL< 10, 2 >, ask DECIMAL< 40, 4 >);
+      CREATE SCHEMA ask (desk STRING, id STRING, price DECIMAL< 10, 2 >);
+      CREATE SCHEMA matched (desk STRING, bid_id STRING, ask_id STRING, bid DECIMAL< 10, 2 >, ask DECIMAL< 10, 2 >);
+      CREATE SCHEMA price_key (price DECIMAL< 10, 2 >);
       CREATE SCHEMA desk_branch (desk STRING);
       CREATE PARAMETRIZER by_desk SCHEMA desk_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY bids SCHEMA bid PARAMETRIZED BY by_desk;
@@ -250,7 +251,7 @@ Feature: Decimal values
       CREATE CORRELATOR match_prices
         LEFT FROM bids
         RIGHT FROM asks
-        CORRELATE WHERE left.price = right.price
+        CORRELATE BY SCHEMA price_key LEFT INHERIT price RIGHT INHERIT price
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP
@@ -263,7 +264,7 @@ Feature: Decimal values
       """
     And client "app" is connected to the leader node
     When client "app" opens producer "bids" on ingestor "bids_in" expecting fields "desk STRING, id STRING, price DECIMAL< 10, 2 >"
-    And client "app" opens producer "asks" on ingestor "asks_in" expecting fields "desk STRING, id STRING, price DECIMAL< 40, 4 >"
+    And client "app" opens producer "asks" on ingestor "asks_in" expecting fields "desk STRING, id STRING, price DECIMAL< 10, 2 >"
     And producer "bids" submits batch "bids" with rows
       | desk  | id | price |
       | rates | b1 | 19.90 |
@@ -278,9 +279,9 @@ Feature: Decimal values
     And batch "asks" completes
     And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"desk":"rates"} | "bid_id":"b1" | "ask_id":"a2" | "bid":19.90 | "ask":19.9000
-      key={"desk":"fx"} | "bid_id":"b2" | "ask_id":"a3" | "bid":19.90 | "ask":19.9000
-      key={"desk":"rates"} | "bid_id":"b3" | "ask_id":"a1" | "bid":-0.05 | "ask":-0.0500
+      key={"desk":"rates"} | "bid_id":"b1" | "ask_id":"a2" | "bid":19.90 | "ask":19.90
+      key={"desk":"fx"} | "bid_id":"b2" | "ask_id":"a3" | "bid":19.90 | "ask":19.90
+      key={"desk":"rates"} | "bid_id":"b3" | "ask_id":"a1" | "bid":-0.05 | "ask":-0.05
       """
 
     Examples:

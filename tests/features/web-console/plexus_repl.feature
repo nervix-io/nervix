@@ -1080,6 +1080,9 @@ Feature: Web console Plexus REPL
         operation STRING,
         tenant STRING
       );
+      CREATE SCHEMA profile_name_key (
+        first_name STRING
+      );
       CREATE WIRE JSON SCHEMA left_profile_wire MODE STRICT (
         tenant string,
         first_name string,
@@ -1106,7 +1109,9 @@ Feature: Web console Plexus REPL
       CREATE CORRELATOR correlate_profiles
         LEFT FROM left_profiles
         RIGHT FROM right_profiles
-        CORRELATE WHERE lower(left.first_name) = lower(right.first_name)
+        CORRELATE BY SCHEMA profile_name_key
+          LEFT SET first_name = lower(left.first_name)
+          RIGHT SET first_name = lower(right.first_name)
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT SEND TO uncorrelated_left_profiles, SEND TO uncorrelated_right_profiles

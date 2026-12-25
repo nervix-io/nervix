@@ -1270,9 +1270,9 @@ mod tests {
             kind: ModelKind::Correlator,
             route: None,
             statement: "CREATE CORRELATOR handling LEFT FROM readings RIGHT FROM references \
-                        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 5s ON \
-                        CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED {arms} TO totals SET id = \
-                        left.id, amount = right.amount FLUSH IMMEDIATE;",
+                        CORRELATE BY SCHEMA reading_key LEFT INHERIT id RIGHT INHERIT id MATCH \
+                        EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED \
+                        {arms} TO totals SET id = left.id, amount = right.amount FLUSH IMMEDIATE;",
         },
         ArmOwner {
             kind: ModelKind::Inferencer,
@@ -1331,9 +1331,9 @@ mod tests {
             kind: ModelKind::Correlator,
             route: Some("totals"),
             statement: "CREATE CORRELATOR handling LEFT FROM readings RIGHT FROM references \
-                        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 5s ON \
-                        CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO totals SET id = left.id, \
-                        amount = right.amount FLUSH IMMEDIATE {arms};",
+                        CORRELATE BY SCHEMA reading_key LEFT INHERIT id RIGHT INHERIT id MATCH \
+                        EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO \
+                        totals SET id = left.id, amount = right.amount FLUSH IMMEDIATE {arms};",
         },
         ArmOwner {
             kind: ModelKind::Inferencer,
@@ -1374,6 +1374,7 @@ mod tests {
     fn owner_with(owner: &ArmOwner, arms: &str) -> Vec<Model> {
         vec![
             parsed("CREATE SCHEMA reading (id STRING, amount I64, vector ARRAY<F32, 2>);"),
+            parsed("CREATE SCHEMA reading_key (id STRING);"),
             parsed("CREATE SCHEMA total (id STRING, amount I64);"),
             parsed(
                 "CREATE SCHEMA failure (id STRING, reason STRING, note STRING OPTIONAL, attempts \

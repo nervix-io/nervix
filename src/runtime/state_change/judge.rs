@@ -251,7 +251,7 @@ impl UnitCondition {
                 .filter
                 .project_mixed_branch_columns(keys, chunk.len())?,
             state: rows.state_columns(&self.filter, chunk.clone())?,
-            ordering_key: Vec::new(),
+            key: Vec::new(),
         };
         self.filter
             .judge_chunk(executor, self.partition, columns, chunk.len(), self.now)

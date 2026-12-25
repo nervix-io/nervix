@@ -167,7 +167,8 @@ fn bolero_ordering_key_inspection_keeps_the_row_its_key_and_timing_apart() {
             }
             assert_eq!(layout.complete_fields, state);
 
-            let columns = state_table_columns(false, &[], &layout.complete_fields, &layout.key);
+            let columns =
+                state_table_columns(false, &[], &layout.complete_fields, layout.table_key());
             assert_eq!(columns.len(), state.len() + key.len());
             let (state_columns, key_columns) = columns.split_at(state.len());
             for (column, field) in state_columns.iter().zip(&state) {
@@ -193,20 +194,87 @@ fn bolero_ordering_key_inspection_keeps_the_row_its_key_and_timing_apart() {
             }
             let mut page = state.clone();
             page.extend(key.iter().cloned());
-            assert_eq!(layout.pending_fields(&key_types), Ok(page));
+            assert_eq!(layout.keyed_fields(&key_types), Ok(page));
             let mut flipped = key_types.clone();
             flipped[0].1 = !flipped[0].1;
             assert_eq!(
-                layout.pending_fields(&flipped),
+                layout.keyed_fields(&flipped),
                 Err(StateInspectionRejection::NotReady)
             );
             let mut shorter = key_types.clone();
             shorter.pop();
             assert_eq!(
-                layout.pending_fields(&shorter),
+                layout.keyed_fields(&shorter),
                 Err(StateInspectionRejection::NotReady)
             );
         });
+}
+
+/// A correlator's `left` and `right` tables keep each waiting record, its timing columns and the
+/// key it waits under apart however their names coincide: the `state` columns are the record's
+/// fields, then `received_at` and `timeout_at` under the first names the record leaves free, and
+/// the `correlation_key` columns follow under the key schema's exact names, in schema order.
+#[test]
+fn correlator_sides_keep_the_record_its_key_and_timing_apart() {
+    let field = |name: &str, ty: ParseAsType, optional: bool| SchemaField {
+        name: nervix_models::FieldName::parse(name).expect("valid field name"),
+        ty,
+        optional,
+        sensitive: false,
+    };
+    let payload = vec![
+        field("order_id", ParseAsType::String, false),
+        field("received_at", ParseAsType::I64, false),
+    ];
+    let key = vec![
+        field("order_id", ParseAsType::String, false),
+        field("received_at", ParseAsType::I64, true),
+    ];
+    let cancellation = nervix_execution::Cancellation::cooperative();
+    for section in [ProcessorStateSection::Left, ProcessorStateSection::Right] {
+        let mut layout = SectionLayout {
+            section,
+            payload: payload.clone(),
+            complete_fields: Vec::new(),
+            key: key.clone(),
+            sensitive_keys: Vec::new(),
+        };
+        layout.complete_fields = section_fields(&layout, &[], &cancellation)
+            .expect("a correlator side names its state columns");
+        let mut state = payload.clone();
+        state.push(field("received_at_1", ParseAsType::Datetime, false));
+        state.push(field("timeout_at", ParseAsType::Datetime, false));
+        assert_eq!(layout.complete_fields, state);
+
+        let columns = state_table_columns(false, &[], &layout.complete_fields, layout.table_key());
+        let display: Vec<String> = columns.iter().map(|column| column.display_name()).collect();
+        assert_eq!(
+            display,
+            [
+                "state.order_id",
+                "state.received_at",
+                "state.received_at_1",
+                "state.timeout_at",
+                "correlation_key.order_id",
+                "correlation_key.received_at",
+            ]
+        );
+        for column in &columns[state.len()..] {
+            assert_eq!(column.scope, StateTableColumnScope::CorrelationKey);
+        }
+
+        let key_types: Vec<(ParseAsType, bool)> = key
+            .iter()
+            .map(|field| (field.ty.clone(), field.optional))
+            .collect();
+        let mut page = state.clone();
+        page.extend(key.iter().cloned());
+        assert_eq!(layout.keyed_fields(&key_types), Ok(page));
+        assert_eq!(
+            layout.keyed_fields(&key_types[..1]),
+            Err(StateInspectionRejection::NotReady)
+        );
+    }
 }
 
 /// A processor whose unit task has not restored its branches yet refuses the read as `not_ready`,

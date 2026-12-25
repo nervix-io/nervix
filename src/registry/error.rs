@@ -37,6 +37,9 @@ pub enum KeyedProcessorKind {
     Deduplicator,
     #[strum(serialize = "reorderer")]
     Reorderer,
+    /// One side of a correlator, which constructs the key from its own record.
+    #[strum(serialize = "correlator")]
+    Correlator(nervix_models::CorrelatorSide),
 }
 
 impl KeyedProcessorKind {
@@ -45,6 +48,8 @@ impl KeyedProcessorKind {
         match self {
             Self::Deduplicator => "DEDUPLICATE ON",
             Self::Reorderer => "BY",
+            Self::Correlator(nervix_models::CorrelatorSide::Left) => "CORRELATE BY LEFT",
+            Self::Correlator(nervix_models::CorrelatorSide::Right) => "CORRELATE BY RIGHT",
         }
     }
 }

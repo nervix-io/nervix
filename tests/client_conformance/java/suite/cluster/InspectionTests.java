@@ -254,4 +254,57 @@ public final class InspectionTests {
             // ANCHOR_END: ordering_key
         } finally { session.close(); }
     }
+
+    @Test
+    void waitingRecordsNameTheColumnsOfTheirCorrelationKey() throws Exception {
+        var cluster = new Cluster();
+        String orders = cluster.unique("orders"), payments = cluster.unique("payments"), paired = cluster.unique("paired");
+        String key = cluster.unique("pair_key"), pairs = cluster.unique("pair_row");
+        String correlator = cluster.unique("pairing"), ingestor = cluster.unique("orders_in");
+        var session = cluster.connect();
+        try {
+            completed(session, "CREATE RELAY " + orders + " SCHEMA suite_row UNPARAMETRIZED;");
+            completed(session, "CREATE RELAY " + payments + " SCHEMA suite_row UNPARAMETRIZED;");
+            completed(session, "CREATE SCHEMA " + key + " (amount I64, id U32);");
+            completed(session, "CREATE SCHEMA " + pairs + " (id U32);");
+            completed(session, "CREATE RELAY " + paired + " SCHEMA " + pairs + " UNPARAMETRIZED;");
+            completed(session, "CREATE CORRELATOR " + correlator + " LEFT FROM " + orders + " RIGHT FROM " + payments
+                + " DETACHED CORRELATE BY SCHEMA " + key
+                + " LEFT INHERIT id SET amount = -left.amount RIGHT INHERIT id SET amount = -right.amount"
+                + " MATCH EARLIEST MAX TIME 1h ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED"
+                + " TO " + paired + " SET id = left.id FLUSH EACH 1h MAX BATCH SIZE 1MiB;");
+            completed(session, "CREATE CLIENT PRODUCER INGESTOR " + ingestor + " FROM SCHEMA suite_row "
+                + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+                + "TIMESTAMP NOW TO " + orders + " INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;");
+            // The key negates the order's amount, so the waiting order's key reads -5 beside its own 5.
+            try (var writing = cluster.producer(session, ingestor); var schema = writing.schema();
+                    var batch = build(schema, 73, 5); var cancel = deadline()) {
+                long submission = writing.submit(batch, cancel);
+                try (var result = writing.rejoin(submission, cancel)) {
+                    assertEquals(Nervix.SubmissionResult.COMPLETED, result.info().result());
+                }
+            }
+            // ANCHOR: correlation_key
+            String read = "SHOW CORRELATOR " + correlator + " STATE left WHERE correlation_key.amount < 0 FORMAT JSON;";
+            waitUntil(() -> {
+                try (var cancel = deadline(); var outcome = session.command(read, cancel);
+                        var inspection = outcome.stateInspection(); var table = inspection.table()) {
+                    return table.rows() == 1;
+                } catch (Exception failure) {
+                    throw new IllegalStateException(failure);
+                }
+            }, "the correlator did not hold the order");
+            try (var cancel = deadline(); var outcome = session.command(read, cancel);
+                    var inspection = outcome.stateInspection(); var table = inspection.table()) {
+                var columns = table.columns();
+                // The key's fields keep their declared names, in the key schema's order, beside
+                // the waiting order's own amount and id.
+                assertEquals(List.of("correlation_key.amount", "correlation_key.id"), columns.stream()
+                    .filter(column -> column.scope() == Nervix.InspectionColumnScope.CORRELATION_KEY)
+                    .map(Nervix.InspectionColumn::displayName).toList());
+                assertTrue(columns.stream().anyMatch(column -> column.displayName().equals("state.amount")));
+            }
+            // ANCHOR_END: correlation_key
+        } finally { session.close(); }
+    }
 }
