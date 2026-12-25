@@ -1444,10 +1444,9 @@ fn shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed()
     );
 }
 
-/// The partition's owner is out of reach, and this node has not heard that beta began. The owner's
-/// complete table, which names beta, reaches the node before beta's first batch reaches the relay's
-/// unit, beside it or after it. The unit keeps the row in any case. Whoever finds the row finds a
-/// table that names beta, or finds that the node lists no branches by its table yet.
+/// The partition's owner is out of reach, and this node has not heard that beta began. The relay's
+/// unit keeps beta's first row in any case. Whoever finds that row finds that the node lists no
+/// branches by its table, until the owner's next table settles it and names beta.
 #[cfg(feature = "shuttle")]
 #[test]
 fn shuttle_a_kept_row_is_never_found_beside_a_table_that_lacks_its_branch() {
@@ -1496,7 +1495,6 @@ fn shuttle_a_kept_row_is_never_found_beside_a_table_that_lacks_its_branch() {
                 let domain = domain.clone();
                 let read = read.clone();
                 let beta = beta.clone();
-                let concrete = concrete.clone();
                 async move {
                     loop {
                         nervix_primitives::task::consume_budget().await;
@@ -1506,18 +1504,22 @@ fn shuttle_a_kept_row_is_never_found_beside_a_table_that_lacks_its_branch() {
                         }
                         read.held_branches_changed_since(seen).await;
                     }
-                    let listed =
-                        runtime.settled_branch_table(&domain, &named("by_tenant"), Unit::SINGLE);
-                    if let Ok(table) = listed {
-                        assert!(
-                            table.entry(&concrete).is_some(),
-                            "the unit holds a row of a branch that the node's table leaves out"
-                        );
-                    }
+                    let by_tenant = named("by_tenant");
+                    let listed = runtime.settled_branch_table(&domain, &by_tenant, Unit::SINGLE);
+                    assert!(
+                        listed.is_err(),
+                        "the unit holds a row of a branch that the node's table leaves out"
+                    );
+                    // The owner's table comes only now. An owner that ran beside the unit would
+                    // nearly always have sent it before the row is stored.
+                    let branches = [(concrete.clone(), 1)];
+                    partition.receive_complete_table(2, branches).await;
+                    let table = runtime
+                        .settled_branch_table(&domain, &by_tenant, Unit::SINGLE)
+                        .assured("the owner's table answers what the unit asked before it came");
+                    assert!(table.entry(&concrete).is_some());
                 }
             });
-            let owner =
-                spawn(async move { partition.receive_complete_table(2, [(concrete, 1)]).await });
             let batch = RelayRecordBatch::single(
                 schema.clone(),
                 beta.clone(),
@@ -1531,7 +1533,6 @@ fn shuttle_a_kept_row_is_never_found_beside_a_table_that_lacks_its_branch() {
                 read.record(&beta).is_some(),
                 "the unit keeps the row of a branch it cannot ask the owner about"
             );
-            owner.await.assured(MODEL_TASK_JOINS);
             reader.await.assured(MODEL_TASK_JOINS);
         });
     });
