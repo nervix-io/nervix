@@ -240,13 +240,19 @@ Feature: A returned server takes over with the current list of branches
       {"tenant":"beta","sequence":2}
       """
     Then within "60s" client "reader" sees deduplicator "seen_payments" hold 2 rows
+    # The relay is looked at before the news of the lists stops. For its new replica node-2 starts the
+    # relay's unit again, and a read of that unit waits for the present list too.
+    And within "60s" node "node-1" eventually reports materialized state for relay "first_payments" containing
+      """
+      {"branch":{"tenant":"alpha"},"fields":{"tenant":"alpha","sequence":1}}
+      {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","sequence":2}}
+      """
     When no node hears of a change in a list of branches
     And gossip exchanges involving node "node-3" are restored
     And application health probes from node "node-1" to node "node-3" are restored
     And application health probes from node "node-3" to node "node-1" are restored
     Then within "60s" node "node-1" eventually reports status containing "kind=deduplicator name=seen_payments owner=node-2 replicas=node-3"
     And within "60s" node "node-1" eventually reports status containing "kind=relay name=first_payments owner=node-2 replicas=node-3"
-    And within "60s" a client of every node sees relay "first_payments" hold 2 materialized rows
     When physical time passes for "5s"
     # From here node-3 keeps the copy it holds, so nothing node-2 does as it stops reaches it.
     And runtime state replicas stop following their owners

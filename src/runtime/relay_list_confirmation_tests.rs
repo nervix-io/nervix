@@ -33,6 +33,8 @@ struct ReturnedNode {
     acme: Option<BranchKey>,
     beta: Option<BranchKey>,
     read: MaterializedRelayStateRead,
+    /// The unit's input. A unit whose input ends stops before it asks anybody anything.
+    input: RelayBroadcast<RelayRecordBatch>,
     /// Kept so that the unit's rows stay assigned to this node for as long as the test runs.
     _persistence: MaterializedRelayStatePersistence,
 }
@@ -88,6 +90,7 @@ impl ReturnedNode {
             acme,
             beta,
             read: state.read().clone(),
+            input: RelayBroadcast::with_capacity(nonzero_capacity(2)),
             _persistence: assignment.persistence,
         };
         (node, state)
@@ -95,7 +98,6 @@ impl ReturnedNode {
 
     /// Starts the unit with the rows of `state`.
     fn start(&self, state: MaterializedRelayStateOriginator) -> RelayStateTask {
-        let input = RelayBroadcast::with_capacity(nonzero_capacity(2));
         self.runtime.spawn_relay_state_task(
             &self.domain,
             RelayStateTaskSpec {
@@ -104,7 +106,7 @@ impl ReturnedNode {
                 partitioning: RelayPartitioning::Whole,
                 state,
                 parametrizer: Some(named("by_tenant")),
-                receiver: RelayRuntimeFanIn::new(input.new_receiver()),
+                receiver: RelayRuntimeFanIn::new(self.input.new_receiver()),
                 transition: None,
                 parked_capacity: 2,
             },

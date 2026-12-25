@@ -641,7 +641,7 @@ async fn a_condition_reads_the_key_that_held_rows_carry() {
         let table = node.section(held.section);
         let mut read = node.read(&table, &layout(&held.columns));
         read.condition = Some(node.keyed_condition(condition, state, key));
-        let page = node.next_page(&mut read).await;
+        let page = node.page(node.runtime.inspection_executor(), &read).await;
         let batch = page
             .batches
             .first()
