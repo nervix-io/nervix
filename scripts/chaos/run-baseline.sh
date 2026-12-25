@@ -80,6 +80,9 @@ Options:
                          thousands of branches (deduplicator), or a junction together with the
                          reader of the relay its own error arm sends to (error-arm)
                          (default: deduplicator).
+  --kept-records-session persistent|clean
+                         Whether the MQTT broker keeps messages without a connected ingestor
+                         during kept-records (default: persistent).
   --growth KIND          How an inherited repartition grows its two Kafka sources: together, in
                          one administration request, or sequential, one after the other, with the
                          fault and its restart while their partition counts disagree (default:
@@ -283,6 +286,8 @@ repartition_state_replicas=1
 repartition_state_replicas_set=false
 alteration_replaces=deduplicator
 alteration_replaces_set=false
+kept_records_session=persistent
+kept_records_session_set=false
 inspect_state=false
 fault_option_set=false
 degradation_profile=all
@@ -542,6 +547,12 @@ while [[ "$#" -gt 0 ]]; do
             alteration_replaces_set=true
             shift 2
             ;;
+        --kept-records-session)
+            [[ "$#" -ge 2 ]] || setup_error '--kept-records-session requires a session kind'
+            kept_records_session="$2"
+            kept_records_session_set=true
+            shift 2
+            ;;
         --growth)
             [[ "$#" -ge 2 ]] || setup_error '--growth requires a kind'
             repartition_growth="$2"
@@ -784,6 +795,13 @@ fi
 case "${alteration_replaces}" in
     deduplicator | error-arm) ;;
     *) setup_error '--replaces must be deduplicator or error-arm' ;;
+esac
+if [[ "${kept_records_session_set}" == true && "${scenario}" != kept-records ]]; then
+    setup_error '--kept-records-session applies only to kept-records'
+fi
+case "${kept_records_session}" in
+    persistent | clean) ;;
+    *) setup_error '--kept-records-session must be persistent or clean' ;;
 esac
 if [[ "${repartition_growth_set}" == true && "${scenario}" != repartition ]]; then
     setup_error '--growth applies only to repartition'
@@ -2367,6 +2385,9 @@ finish() {
             fi
             if [[ "${alteration_replaces_set}" == true ]]; then
                 reproducer+="$(printf ' --replaces %q' "${alteration_replaces}")"
+            fi
+            if [[ "${kept_records_session_set}" == true ]]; then
+                reproducer+="$(printf ' --kept-records-session %q' "${kept_records_session}")"
             fi
             if ((${#expected_failure_symptoms[@]} > 0)); then
                 reproducer+="$(printf ' --expect-failure %q' "$(IFS=,; printf '%s' "${expected_failure_symptoms[*]}")")"
