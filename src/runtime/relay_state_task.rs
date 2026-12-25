@@ -563,7 +563,7 @@ impl RelayStateRun {
         if !self.state.read().holds_row(&branch) {
             return;
         }
-        let Some(last) = newest.copies.clone().to_forget(self.unit).pop() else {
+        let Some(last) = newest.copies.clone().into_forget_order(self.unit).pop() else {
             return;
         };
         self.state.note_move(&branch, RecordMove::Newest { last });

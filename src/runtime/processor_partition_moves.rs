@@ -921,7 +921,7 @@ impl ProcessorPartitionMoves {
             holder: own,
             outdated,
         }
-        .to_forget(own);
+        .into_forget_order(own);
         let since = Self::next_lifecycle(instances);
         let stored = self.lifecycle.await_claim(since);
         nervix_primitives::task::spawn(async move {
@@ -949,7 +949,7 @@ impl ProcessorPartitionMoves {
         let Some(forgets) = self.forgets_of_claimed_keys(runtime, domain) else {
             return;
         };
-        let holders = copies.to_forget(self.transition.unit);
+        let holders = copies.into_forget_order(self.transition.unit);
         nervix_primitives::task::spawn(async move {
             forgets
                 .runtime

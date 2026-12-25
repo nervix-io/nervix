@@ -774,7 +774,7 @@ impl MaterializedPartitionMoves {
             }
             // Its copies go in a fixed order, so this row shares no request with others.
             let mut in_order = Vec::new();
-            for holder in copies.to_forget(self.transition.unit) {
+            for holder in copies.into_forget_order(self.transition.unit) {
                 in_order.push(ForgetPage::of(&key, holder));
             }
             self.spawn_forgets(runtime, in_order, taken.clone());

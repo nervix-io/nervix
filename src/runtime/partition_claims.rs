@@ -279,7 +279,7 @@ impl LocatedKey {
     /// The units that `claimant` has forget the key once it has the newest copy itself, in the
     /// order it asks them. The oldest copy goes first, so whoever looks for the key in between
     /// never finds an outdated copy alone.
-    pub(super) fn to_forget(self, claimant: Unit) -> Vec<Unit> {
+    pub(super) fn into_forget_order(self, claimant: Unit) -> Vec<Unit> {
         let mut holders = self.outdated;
         holders.reverse();
         holders.push(self.holder);
@@ -1893,11 +1893,17 @@ mod tests {
             outdated: vec![older, oldest],
         };
         assert_eq!(
-            copies.clone().to_forget(claimant),
+            copies.clone().into_forget_order(claimant),
             vec![oldest, older, newest]
         );
-        assert_eq!(copies.clone().to_forget(older), vec![oldest, newest]);
-        assert_eq!(copies.clone().to_forget(newest), vec![oldest, older]);
+        assert_eq!(
+            copies.clone().into_forget_order(older),
+            vec![oldest, newest]
+        );
+        assert_eq!(
+            copies.clone().into_forget_order(newest),
+            vec![oldest, older]
+        );
 
         let left = copies
             .without_newest()

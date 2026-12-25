@@ -2127,7 +2127,7 @@ impl Runtime {
             key.clone(),
             last_activity,
             released.branch.incarnation,
-            released.copies.to_forget(service.subject.unit),
+            released.copies.into_forget_order(service.subject.unit),
         );
         if accepted_at.is_none()
             && let Some(transition) = owner.transition.as_mut()

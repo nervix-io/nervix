@@ -251,7 +251,7 @@ impl ChangingRelay {
                 checkpoint_owners: Some(CheckpointOwners {
                     primary: Some(node.clone()),
                     executors: BTreeSet::from([node]),
-                    replicas: replicas.iter().map(|replica| named(*replica)).collect(),
+                    replicas: replicas.iter().map(|replica| named(replica)).collect(),
                 }),
                 checkpoint_lineage: RUNNING_IN,
             },
