@@ -704,6 +704,7 @@ impl Runtime {
                 })
                 .change_context(failure()));
             }
+            let mut started = false;
             while let Some(chunk) = body.next_chunk().await.change_context_lazy(failure)? {
                 nervix_primitives::task::consume_budget().await;
                 if u64::try_from(chunk.len()).verified("a received chunk fits u64")
@@ -719,6 +720,19 @@ impl Runtime {
                     .write(chunk.as_ref())
                     .await
                     .change_context_lazy(failure)?;
+                if !started {
+                    started = true;
+                    self.inner
+                        .fault_injection
+                        .interrupt_started_state_transfer_if_armed(
+                            dispatcher.local_node_id(),
+                            target,
+                            placement.unit,
+                            into.placement.unit,
+                            &body,
+                        )
+                        .await;
+                }
             }
             receiver
         };

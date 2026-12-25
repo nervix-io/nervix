@@ -74,6 +74,7 @@ checks = [
   "connection::links::shuttle_checks::shuttle_a_connection_established_around_the_wait_sends_the_request_again",
   "connection::links::shuttle_checks::shuttle_a_member_leaving_ends_a_request_waiting_for_its_link",
   "connection::links::shuttle_checks::shuttle_a_member_leaving_ends_an_envelope_sent_or_waiting_to_be_sent_again",
+  "connection::links::shuttle_checks::shuttle_a_target_replaced_around_the_wait_is_dialed_for_the_request",
   "connection::links::shuttle_checks::shuttle_an_envelope_whose_connection_broke_goes_again_once_over_the_new_connection",
   "connection::stream_slots::shuttle_checks::management_drain_stops_leasing_and_waits_for_every_leased_slot",
   "connection::stream_slots::shuttle_checks::relay_drain_stops_leasing_and_waits_for_every_leased_slot",
