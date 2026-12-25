@@ -645,7 +645,7 @@ impl<I> PartitionClaimant<I> {
             if claiming.contains_key(key) {
                 return true;
             }
-            abandoned.extend(inputs.drain(..));
+            abandoned.append(inputs);
             false
         });
         self.parked_inputs = self
