@@ -863,6 +863,8 @@ pub(super) enum PartitionClaimError {
     Restore { branch: BranchScope },
     #[error("the released row of {branch} is not a row of the relay's schema")]
     ReleasedRow { branch: BranchScope },
+    #[error("the unit's moves ended before the claim completed")]
+    Ended,
 }
 
 /// The interconnect request that carries a step of a claim, and with it the streams the step can
@@ -1425,6 +1427,7 @@ impl Runtime {
                 holder.wait.arm();
             }
             let error = match attempt().await {
+                Ok(_) if ended.is_cancelled() => return None,
                 Ok(done) => return Some(Ok(done)),
                 Err(error) => error,
             };
@@ -1515,10 +1518,14 @@ impl Runtime {
         error: &Report<PartitionClaimError>,
     ) -> ClaimStepWait {
         match error.current_context() {
+            PartitionClaimError::Ended => ClaimStepWait::Ended,
             PartitionClaimError::TopologyChanged { .. }
             | PartitionClaimError::UnitUnowned { .. } => ClaimStepWait::Revision,
             PartitionClaimError::Install { .. } if error.contains::<StateIdentityError>() => {
                 ClaimStepWait::Assignment
+            }
+            PartitionClaimError::Fetch { unit, .. } if is_checkpoint_precondition_change(error) => {
+                ClaimStepWait::Holders(BTreeSet::from([*unit]))
             }
             PartitionClaimError::Request { unit, .. } | PartitionClaimError::Fetch { unit, .. } => {
                 match RetryEnd::of(error) {
@@ -1611,6 +1618,20 @@ impl Runtime {
         }
         joined
     }
+}
+
+/// Whether `error` is a typed refusal from a holder whose assignment, revision, or history changed
+/// before the checkpoint transfer opened.
+fn is_checkpoint_precondition_change(error: &Report<PartitionClaimError>) -> bool {
+    error
+        .downcast_ref::<nervix_interconnect::RequestError>()
+        .is_some_and(nervix_interconnect::RequestError::is_stream_precondition_change)
+        || matches!(
+            error.downcast_ref::<super::state_checkpoint_transfer::CheckpointTransferError>(),
+            Some(
+                super::state_checkpoint_transfer::CheckpointTransferError::PreconditionChanged { .. }
+            )
+        )
 }
 
 /// Resolves once the domain installs a revision after the subscription was taken or last seen;

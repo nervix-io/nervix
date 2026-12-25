@@ -3546,7 +3546,7 @@ elif [[ "${scenario}" == moved-rows ]]; then
 elif [[ "${scenario}" == interrupted-copy ]]; then
     scenario_topics=(chaos_interrupted_input chaos_interrupted_output)
 elif [[ "${scenario}" == stale-claim ]]; then
-    scenario_topics=(chaos_stale_claim_input chaos_stale_claim_output)
+    scenario_topics=(chaos_stale_claim_input chaos_stale_claim_trigger chaos_stale_claim_output)
 elif [[ "${scenario}" == traded-keys ]]; then
     scenario_topics=(chaos_traded_ack_input chaos_traded_no_ack_input chaos_traded_readings chaos_traded_pairs)
     # One partition for each partition of the parametrizer's larger count.

@@ -905,7 +905,7 @@ containers keep their routes. Five scenarios install rules that are not a partit
   one netem rule while it copies a state there, and drops everything the other one sends back with a
   second rule, on that node's own interface, for 15 seconds at a time. The leader's links to both
   stay whole.
-- [Stale Claim](#stale-claim) caps the egress of the holder toward the claimant at 512 kbit/s with
+- [Stale Claim](#stale-claim) delays the egress of the holder toward the claimant by 1.2 s with
   one netem rule while a partition claim fetches state, and drops traffic both ways between the
   leader and the claimant with one netem rule on each of those two nodes so the leader takes over
   the claimant's partition while the slow fetch stays open.
@@ -1249,7 +1249,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `moved-partition` | 3 | None; 25 ms on every link between two nodes while `DRAIN NODE` moves the partition that owns the branches of a stream, three times | 1 s, and before every drain a burst of 400 new customers' payments per source, all of them sent again at the end | 180, 1,200 s |
 | `moved-rows` | 3 | None; 180 ms on the link from the leader to a follower while a declared parametrizer goes from 4 to 12 partitions and `DRAIN NODE` moves the new partitions of a materialized relay from the leader to that follower | 1 s, and a burst of an order for each of 4,000 customers before the change and after it | 180, 1,800 s |
 | `interrupted-copy` | 3 | The link between a deduplicator's node and its replica drops while the replica's first copy is on its way, and again under each further copy that starts, up to four times; then SIGKILL of the deduplicator's node, with one state replica | 1 s, and a burst of 4,000 payments before the first copy, all of them sent again after the loss with 200 new ones | 180, 1,200 s |
-| `stale-claim` | 3 | A holder's egress toward a claiming follower is capped at 512 kbit/s while a partition claim fetches state; the claimant is isolated from the leader until the leader takes over its partition and processes 200 new payments, returns as a replica to copy that newer state, the rate cap heals so any stale fetch finishes, and SIGKILL takes the leader | 1 s, and 4,000 payments before partition growth, 1 trigger payment, 200 takeover payments, and those 200 repeated with 50 fresh ones | 180, 1,200 s |
+| `stale-claim` | 3 | A holder's egress toward a claiming follower is delayed by 1.2 s while a partition claim fetches state; the claimant is isolated from the leader until the leader takes over its partition and processes 200 new payments, returns as a replica to copy that newer state, the delay heals so any stale fetch finishes, and SIGKILL takes the leader | 1 s, and 6,000 payments before partition growth, 1 trigger payment, 200 takeover payments, and those 200 repeated with 50 fresh ones | 180, 1,200 s |
 | `traded-keys` | 1 or 3 | None; a declared parametrizer goes from four to six partitions and back, so that two pairs of partitions take keys over from each other | 1 s, and bursts of one reading for each of 384 customers from an acknowledged and an unacknowledged source before and after each change | 180, 1,200 s |
 | `new-keys` | 3 | None; a declared parametrizer goes from four to twelve partitions, and once the change ended `DRAIN NODE` empties the node with most of the first four | 1 s, and bursts from the same two sources: readings of 96 customers before the change, after it and after the drain, and then of 288 customers no partition knows | 180, 1,200 s |
 | `backup-moving-keys` | 3 | None; 180 ms on the link from node 1 to node 3 while a declared parametrizer goes from four to six partitions and a quiesced backup is made, which is then restored as a running copy | 20 s, and two bursts of an order for each of 1,536 customers around one that repeats the first order of 256 of them | 180, 1,800 s |
@@ -5288,24 +5288,24 @@ replica copy with the older fetched snapshot.
 
 **The graph.** `fixtures/stale-claim.plexus` runs in its own domain, `chaos_stale_claim`. An
 acknowledged Kafka source feeds a partitioned deduplicator (`PARTITIONS 4`, later grown to `8`)
-that remembers each payment of branch `beta` by an 8,192-byte key, so 4,000 payments build a state
-of at least 32 MiB. Under four partitions `beta` lies in partition 1 (on the holder follower), and
+that remembers each payment of branch `beta` by an 8,192-byte key, so 6,000 payments build a state
+of at least 48 MiB. Under four partitions `beta` lies in partition 1 (on the holder follower), and
 under eight in partition 5 (initially on the claimant follower, with its one state replica on the
 leader). The source, the emitter, partition 5's relays and the baseline relay run on the leader.
 
 **The steps.**
 
-1. Partition 1 on the holder sees 4,000 payments for `beta` and snapshots them.
+1. Partition 1 on the holder sees 6,000 payments for `beta` and snapshots them.
 2. The holder is cordoned, `ALTER PARAMETRIZER` grows partitions from 4 to 8, and partition 5 is
    placed on the claimant with its replica on the leader.
-3. The holder's egress toward the claimant is capped at 512 kbit/s, and one trigger payment starts
+3. The holder's egress toward the claimant is delayed by 1.2 s, and one trigger payment starts
    the claimant's fetch of `beta` from the holder. Once at least 256 KiB has arrived while the copy
    is still in flight, traffic between the leader and the claimant is dropped both ways.
 4. After the 15-second unavailability timeout, the leader takes over partition 5, claims `beta` from
    the holder at full speed, processes 200 new payments and snapshots them.
-5. The link between the leader and the claimant heals while the holder's rate cap stays in place.
-   The claimant returns as partition 5's replica and copies the leader's newer state. Then the rate
-   cap heals so any still-open stale fetch completes.
+5. The link between the leader and the claimant heals while the holder's delay stays in place.
+   The claimant returns as partition 5's replica and copies the leader's newer state. Then the delay
+   heals so any still-open stale fetch completes.
 6. SIGKILL takes the leader, the claimant promotes partition 5 from its replica copy, and the 200
    takeover payments are sent a second time alongside 50 fresh ones.
 

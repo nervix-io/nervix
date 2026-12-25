@@ -70,7 +70,6 @@ Feature: A processor partition move fetches a branch's state from the holder's n
       """
       ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
       RELOCATE WINDOW PROCESSOR pair_window PARTITION 5 ONTO NODE node-1 IGNORE PREFERENCES;
-      CREATE SUBSCRIPTION summaries_after_change TO summaries;
       """
     And the next partition install of window processor "pair_window" is held
     And http payload is posted to node "node-1" with host "holder-move-{{test_id}}.example.com" path "/metrics"

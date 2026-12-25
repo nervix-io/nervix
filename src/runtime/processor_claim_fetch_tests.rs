@@ -217,10 +217,27 @@ impl ClaimFromAnotherNode {
             )
         })
         .await?;
-        Some(claimed.map(|claimed| match claimed {
-            ClaimedKey::Installed { .. } => true,
-            ClaimedKey::Absent => false,
-        }))
+        let installed = match claimed {
+            Ok(ClaimedKey::Installed { checkpoints, .. }) => {
+                if ended.is_cancelled() {
+                    return None;
+                }
+                for (placement, received) in checkpoints {
+                    self.runtime
+                        .install_claimed_checkpoint(&placement, received)
+                        .await
+                        .change_context_lazy(|| PartitionClaimError::Install {
+                            branch: BranchScope::from(&Some(self.key.clone())),
+                        })
+                        .ok()
+                        .expect("installing a claimed checkpoint on a healthy test store succeeds");
+                }
+                Ok(true)
+            }
+            Ok(ClaimedKey::Absent) => Ok(false),
+            Err(error) => Err(error),
+        };
+        Some(installed)
     }
 
     /// The state the claimant's node stores for the key.
@@ -325,7 +342,6 @@ impl HolderMovedBeforeFetch {
         let holder_cluster_transport = claim.authority.interconnect("test", &old_holder_id).await;
         attach_loopback_cluster_over(&holder_runtime, &old_holder_id, holder_cluster_transport)
             .await;
-        connect_transports(&claim.transport, &holder_transport);
 
         let next = claim.start_next_holder("node-4").await;
         let all = BTreeSet::from([
@@ -337,6 +353,7 @@ impl HolderMovedBeforeFetch {
         claim.transport.replace_live_nodes(&all);
         holder_transport.replace_live_nodes(&all);
         next.transport.replace_live_nodes(&all);
+        connect_transports(&claim.transport, &holder_transport);
 
         let PartitionClaimSubject { domain, entity, .. } = &claim.subject;
         if publish_holder_assignment {
@@ -641,5 +658,54 @@ async fn a_claim_whose_own_unit_left_while_its_fetch_was_in_flight_installs_noth
         claim.stored(),
         Some(newer_copy),
         "a stale claim must not overwrite a newer copy stored after its unit left"
+    );
+}
+
+/// Even when a claim's fetch completes right before its unit leaves (so `claim_processor_key`
+/// already returned `ClaimedKey::Installed` carrying the fetched copy), dropping the result
+/// without handing it to the unit supervisor leaves a newer replica copy untouched.
+#[nervix_primitives::test]
+async fn a_fetched_claim_dropped_before_supervisor_install_leaves_newer_copy_untouched() {
+    let claim = ClaimFromAnotherNode::start().await;
+    let newer_copy = b"newer replica copy from next owner".to_vec();
+    claim
+        .runtime
+        .inner
+        .state_store
+        .as_ref()
+        .expect("claimant has state store")
+        .persist_captured_snapshot(
+            &claim.placement,
+            &PersistedRuntimeStateEntry {
+                lineage: CheckpointLineage::new(1),
+                lsm: 9,
+                payload: newer_copy.clone(),
+            },
+        )
+        .expect("stores newer replica copy");
+
+    claim.holder.finish_streams();
+    let ended = CancellationToken::new();
+    let fetched = timeout(
+        PATIENCE,
+        claim.runtime.claim_processor_key(
+            &claim.subject,
+            RuntimeStateKind::Deduplicator,
+            &claim.key,
+            PartitionReleaseTime::WorkFinished,
+            &ended,
+        ),
+    )
+    .await
+    .expect("the fetch finishes")
+    .expect("the fetch succeeds");
+    assert!(matches!(fetched, ClaimedKey::Installed { .. }));
+
+    // The unit supervisor exited or discarded the claim without installing it.
+    drop(fetched);
+    assert_eq!(
+        claim.stored(),
+        Some(newer_copy),
+        "a fetched claim must not mutate the store before the owning supervisor installs it"
     );
 }

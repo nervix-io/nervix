@@ -49,13 +49,12 @@ source "${script_dir}/burst-load.sh"
 stale_claim_domain=chaos_stale_claim
 stale_claim_group=chaos_stale_claim
 stale_claim_input_topic=chaos_stale_claim_input
+stale_claim_trigger_topic=chaos_stale_claim_trigger
 stale_claim_output_topic=chaos_stale_claim_output
 stale_claim_parametrizer=by_stale_claim_customer
 stale_claim_deduplicator=stale_claim_dedup
 stale_claim_payments_relay=stale_claim_payments
-stale_claim_unique_relay=stale_claim_unique
-stale_claim_initial_payments=4000
-stale_claim_trigger_payments=1
+stale_claim_initial_payments=6000
 stale_claim_takeover_payments=200
 stale_claim_fresh_payments=50
 # Each payment key is padded to 8 KiB in fixtures/stale-claim.plexus.
@@ -63,9 +62,10 @@ stale_claim_key_bytes=8192
 stale_claim_state_bytes=$((stale_claim_initial_payments * stale_claim_key_bytes))
 # Proves the throttled fetch from holder to claimant is open and streaming chunks.
 stale_claim_started_bytes=262144
-# 512 kbit/s (~64 KiB/s) stretches a 32 MiB checkpoint to ~500 s while keepalive pings stay fast.
-stale_claim_link_rate=512kbit
-stale_claim_link_rate_expected='rate 512Kbit'
+# 1200 ms one-way delay stretches a 48 MiB fetch to ~95 s while keeping gossip and keepalive pings
+# well below their timeouts.
+stale_claim_link_delay_ms=1200
+stale_claim_link_delay_expected="delay 1.2s"
 stale_claim_fault_lifetime=900
 # Hold after the leader processes the 200 takeover payments so the 1 s snapshot interval persists.
 stale_claim_snapshot_seconds=3
@@ -156,15 +156,16 @@ stale_claim_fixture() {
 stale_claim_step_fixture() {
     local step="$1"
     local file="$2"
-    local trigger_first=$((stale_claim_initial_payments + 1))
-    local takeover_first=$((stale_claim_initial_payments + stale_claim_trigger_payments + 1))
+    local takeover_first=$((stale_claim_initial_payments + 1))
     local fresh_first=$((takeover_first + stale_claim_takeover_payments))
     case "${step}" in
         first)
             stale_claim_fixture 1 "${stale_claim_initial_payments}" false "${file}"
             ;;
         trigger)
-            stale_claim_fixture "${trigger_first}" "${stale_claim_trigger_payments}" false "${file}"
+            # Repeat payment #1 through the separate NO ACK trigger ingestor so claimant starts
+            # claiming `beta` without parking any ACK-mode batch on stale_claim_reader.
+            stale_claim_fixture 1 1 true "${file}"
             ;;
         takeover)
             stale_claim_fixture "${takeover_first}" "${stale_claim_takeover_payments}" false "${file}"
@@ -281,9 +282,6 @@ stale_claim_grow() {
     stale_claim_cli "RELOCATE RELAY ${stale_claim_payments_relay} PARTITION 5 ONTO NODE ${stale_claim_relaying} IGNORE PREFERENCES;" \
         >"${case_dir}/place-payments-p5.txt" 2>&1 \
         || recovery_fail product 'partition 5 input relay could not move onto relaying'
-    stale_claim_cli "RELOCATE RELAY ${stale_claim_unique_relay} PARTITION 5 ONTO NODE ${stale_claim_relaying} IGNORE PREFERENCES;" \
-        >"${case_dir}/place-unique-p5.txt" 2>&1 \
-        || recovery_fail product 'partition 5 output relay could not move onto relaying'
     stale_claim_cli "RELOCATE DEDUPLICATOR ${stale_claim_deduplicator} PARTITION 5 ONTO NODE ${stale_claim_claimant} IGNORE PREFERENCES;" \
         >"${case_dir}/place-claimant.txt" 2>&1 \
         || recovery_fail product 'partition 5 could not move onto claimant; see stale-claim/place-claimant.txt'
@@ -301,11 +299,13 @@ stale_claim_start_slow_fetch() {
     node_fault_netem_start "${case_dir}" "${run_id}-slow-fetch" \
         "$(stale_claim_host "${stale_claim_holder}")" node \
         "$(node_address "$(stale_claim_host "${stale_claim_claimant}")")" \
-        "${stale_claim_fault_lifetime}" "${stale_claim_link_rate_expected}" \
-        rate --rate "${stale_claim_link_rate}"
+        "${stale_claim_fault_lifetime}" "${stale_claim_link_delay_expected}" \
+        delay --time "${stale_claim_link_delay_ms}" --jitter 0 --correlation 0
     stale_claim_scrape_claimant "${case_dir}/metrics-before-claim.txt" \
         || recovery_fail observation "the metrics of ${stale_claim_claimant} could not be read before the claim"
-    stale_claim_send "${case_dir}" trigger 0
+    local trigger_fixture="${artifact_dir}/fixtures/stale-claim-trigger.ndjson"
+    stale_claim_step_fixture trigger "${trigger_fixture}"
+    burst_load_produce stale-claim-trigger "${stale_claim_trigger_topic}" "${trigger_fixture}"
     wait_for 'slow claim fetch in flight on claimant' "${stale_claim_start_bound}" \
         stale_claim_received_since "${case_dir}/metrics-before-claim.txt" \
         "${stale_claim_started_bytes}" "${case_dir}/metrics-claim-started.txt" \
@@ -337,7 +337,7 @@ stale_claim_takeover() {
         || recovery_fail product "relaying did not take over partition 5 while claimant was isolated; see stale-claim/status-takeover.txt"
 
     stale_claim_phase 'process 200 new payments on relaying after takeover'
-    local expected=$((stale_claim_initial_payments + stale_claim_trigger_payments + stale_claim_takeover_payments))
+    local expected=$((stale_claim_initial_payments + stale_claim_takeover_payments))
     stale_claim_send "${case_dir}" takeover "${expected}"
     sleep "${stale_claim_snapshot_seconds}"
     stale_claim_observe "${case_dir}" after-takeover
@@ -393,7 +393,7 @@ stale_claim_while_lost() {
         || recovery_fail product "partition 5 did not promote onto ${stale_claim_claimant}; see stale-claim/status-promoted.txt"
     stale_claim_observe "${case_dir}" promoted
     stale_claim_phase 'repeat the 200 takeover payments alongside 50 fresh ones'
-    local expected=$((stale_claim_initial_payments + stale_claim_trigger_payments + stale_claim_takeover_payments + stale_claim_fresh_payments))
+    local expected=$((stale_claim_initial_payments + stale_claim_takeover_payments + stale_claim_fresh_payments))
     stale_claim_send "${case_dir}" again "${expected}"
     stale_claim_observe "${case_dir}" repeated
 }
@@ -486,7 +486,7 @@ run_stale_claim() {
 
     stale_claim_install "${case_dir}"
     stale_claim_negative_snapshot "${case_dir}" before
-    stale_claim_phase 'initial 4,000 payments on partition 1'
+    stale_claim_phase 'initial 6,000 payments on partition 1'
     stale_claim_send "${case_dir}" first "${stale_claim_initial_payments}"
     sleep "${stale_claim_snapshot_seconds}"
     stale_claim_observe "${case_dir}" first

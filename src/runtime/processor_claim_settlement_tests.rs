@@ -111,6 +111,7 @@ fn installed_claim(key: &BranchKey, incarnation: u64) -> ClaimProgress {
             },
             incarnation,
             last_activity: Timestamp::from_unix_nanos(1_000),
+            checkpoints: Vec::new(),
         }),
         offer: None,
     }

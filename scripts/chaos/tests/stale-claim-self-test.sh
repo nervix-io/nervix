@@ -48,7 +48,6 @@ mkdir -p "${artifact_dir}/results" "${artifact_dir}/public"
 # shellcheck source=../stale-claim-scenario.sh
 source "${chaos_dir}/stale-claim-scenario.sh"
 stale_claim_initial_payments=4
-stale_claim_trigger_payments=1
 stale_claim_takeover_payments=3
 stale_claim_fresh_payments=2
 
@@ -58,21 +57,21 @@ stale_claim_step_fixture first "${tmp_dir}/first.ndjson"
 stale_claim_step_fixture trigger "${tmp_dir}/trigger.ndjson"
 stale_claim_step_fixture takeover "${tmp_dir}/takeover.ndjson"
 stale_claim_step_fixture again "${tmp_dir}/again.ndjson"
-cat "${tmp_dir}/first.ndjson" "${tmp_dir}/trigger.ndjson" "${tmp_dir}/takeover.ndjson" \
+cat "${tmp_dir}/first.ndjson" "${tmp_dir}/takeover.ndjson" \
     "${tmp_dir}/again.ndjson" >"${case_dir}/accepted.ndjson"
 jq -e -s 'map(.sequence) == [1, 2, 3, 4] and .[0] == {event_id: "run-stale-claim-1",
     branch_name: "beta", sequence: 1, content: "payment 1"}' "${tmp_dir}/first.ndjson" >/dev/null \
     || fail 'the first step does not emit initial payments for beta in order'
-jq -e -s 'map(.sequence) == [5]' "${tmp_dir}/trigger.ndjson" >/dev/null \
-    || fail 'the trigger step does not emit payment 5'
-jq -e -s 'map(.sequence) == [6, 7, 8]' "${tmp_dir}/takeover.ndjson" >/dev/null \
-    || fail 'the takeover step does not emit payments 6..8'
-jq -e -s 'map(.sequence) == [6, 7, 8, 9, 10]
+jq -e -s 'map(.sequence) == [1] and .[0].event_id == "run-stale-claim-1-again"' "${tmp_dir}/trigger.ndjson" >/dev/null \
+    || fail 'the trigger step does not repeat payment 1 on the separate NO ACK topic'
+jq -e -s 'map(.sequence) == [5, 6, 7]' "${tmp_dir}/takeover.ndjson" >/dev/null \
+    || fail 'the takeover step does not emit payments 5..7'
+jq -e -s 'map(.sequence) == [5, 6, 7, 8, 9]
     and (map(.event_id | endswith("-again")) == [true, true, true, false, false])' \
     "${tmp_dir}/again.ndjson" >/dev/null \
     || fail 'the repeat step does not repeat the takeover payments before the fresh ones'
 jq -sc -f "${chaos_dir}/first-payments.jq" "${case_dir}/accepted.ndjson" >"${tmp_dir}/passed.ndjson"
-jq -e -s 'map(.event_id) == [range(1; 11) | "run-stale-claim-\(.)"]' "${tmp_dir}/passed.ndjson" >/dev/null \
+jq -e -s 'map(.event_id) == [range(1; 10) | "run-stale-claim-\(.)"]' "${tmp_dir}/passed.ndjson" >/dev/null \
     || fail 'the expected output is not the first payment of every number'
 
 # --- The nodes' parts and partition placement ----------------------------------------------------
@@ -139,7 +138,7 @@ verdict "${tmp_dir}/passed.ndjson" \
 jq -c 'select(.event_id | endswith("-again"))' "${tmp_dir}/again.ndjson" >"${tmp_dir}/second.ndjson"
 cat "${tmp_dir}/passed.ndjson" "${tmp_dir}/second.ndjson" >"${tmp_dir}/forgotten.ndjson"
 verdict "${tmp_dir}/forgotten.ndjson" \
-    | jq -e '.verdict == "fail" and .symptoms == [{name: "payments-forgotten", count: 3, payments: [6, 7, 8]}]' \
+    | jq -e '.verdict == "fail" and .symptoms == [{name: "payments-forgotten", count: 3, payments: [5, 6, 7]}]' \
         >/dev/null || fail 'the forgotten takeover payments are not reported as payments-forgotten'
 
 sed '$d' "${tmp_dir}/passed.ndjson" >"${tmp_dir}/missing.ndjson"

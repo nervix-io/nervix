@@ -76,6 +76,8 @@ pub(super) enum CheckpointTransferError {
     NoStore { lsm: u64 },
     #[error("checkpoint revision {lsm} could not be read where it is held")]
     Read { lsm: u64 },
+    #[error("checkpoint revision {lsm} is no longer available on the holder")]
+    PreconditionChanged { lsm: u64 },
 }
 
 /// The checkpoint this node describes or sends. Neither form is a copy made for the transfer: the
@@ -331,9 +333,8 @@ impl Runtime {
         let admitted = self
             .resolve_state_replication_request(&placement)
             .ok_or_else(|| {
-                Report::new(StreamHandlerError::new(format!(
-                    "this node is not assigned {placement}"
-                )))
+                Report::new(StreamHandlerError::PreconditionChanged)
+                    .attach_printable(format!("this node is not assigned {placement}"))
             })?
             .asked_by(node);
         let source = self
@@ -346,15 +347,19 @@ impl Runtime {
             .await
             .map_err(StreamHandlerError::with_cause)?;
         let Some(source) = source else {
-            return Err(Report::new(StreamHandlerError::new(format!(
-                "{placement} no longer holds checkpoint revision {}",
-                request.lsm
-            ))));
+            return Err(
+                Report::new(StreamHandlerError::PreconditionChanged).attach_printable(format!(
+                    "{placement} no longer holds checkpoint revision {}",
+                    request.lsm
+                )),
+            );
         };
         if source.revision().lineage != request.lineage {
-            return Err(Report::new(StreamHandlerError::new(format!(
-                "{placement} no longer holds the requested checkpoint history"
-            ))));
+            return Err(
+                Report::new(StreamHandlerError::PreconditionChanged).attach_printable(format!(
+                    "{placement} no longer holds the requested checkpoint history"
+                )),
+            );
         }
         tracing::debug!(%placement, lsm = request.lsm, length = source.length(), "streaming runtime checkpoint");
         Ok(self.stream_checkpoint_source(source))
@@ -590,9 +595,19 @@ impl Runtime {
             Some(dispatcher) => dispatcher.local_node_id() == holder,
             None => true,
         };
-        let mut source = None;
-        if local && let Some(admitted) = self.resolve_state_replication_request(placement) {
-            source = self
+        if local {
+            let failure = || StateReplicationError::Request {
+                target: holder.clone(),
+                placement: placement.clone(),
+            };
+            let Some(admitted) = self.resolve_state_replication_request(placement) else {
+                return Err(Report::new(CheckpointTransferError::PreconditionChanged {
+                    lsm: descriptor.lsm,
+                })
+                .attach_printable(format!("this node is not assigned {placement}"))
+                .change_context(failure()));
+            };
+            let source = self
                 .owned_checkpoint_source(
                     &self.inner.executor,
                     admitted,
@@ -600,6 +615,35 @@ impl Runtime {
                     descriptor.revision(),
                 )
                 .await?;
+            let Some(source) = source else {
+                return Err(Report::new(CheckpointTransferError::PreconditionChanged {
+                    lsm: descriptor.lsm,
+                })
+                .attach_printable(format!(
+                    "{placement} no longer holds checkpoint revision {}",
+                    descriptor.lsm
+                ))
+                .change_context(failure()));
+            };
+            if source.revision().lineage != descriptor.lineage {
+                return Err(Report::new(CheckpointTransferError::PreconditionChanged {
+                    lsm: descriptor.lsm,
+                })
+                .attach_printable(format!(
+                    "{placement} no longer holds the requested checkpoint history"
+                ))
+                .change_context(failure()));
+            }
+            return self
+                .receive_checkpoint_from(
+                    holder,
+                    placement,
+                    into,
+                    descriptor,
+                    StateCheckpointRead::Published,
+                    Some(source),
+                )
+                .await;
         }
         self.receive_checkpoint_from(
             holder,
@@ -607,7 +651,7 @@ impl Runtime {
             into,
             descriptor,
             StateCheckpointRead::Published,
-            source,
+            None,
         )
         .await
     }
