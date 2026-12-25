@@ -188,27 +188,66 @@ capability, so each node applies its own, and the cluster's `DOMAIN_DRAIN_TIMEOU
 
 ## Fatal Shutdown
 
+A fatal failure ends the affected node's run so its supervisor can observe the failure and peers
+can recover from the last trustworthy durable state. Every fatal trigger enters one of three
+dispositions: a **bounded fatal shutdown** (when saving what the node holds is still safe), an
+**immediate controlled exit** (when local state or storage can no longer be trusted, or a startup
+probe is stuck), or an **operating-system signal abort** (when a native cryptographic provider
+aborts inside itself).
+
+| Fatal cause | Disposition | Exit status or signal | What can be lost or left uncertain | How to identify locally | Owning chapter |
+| --- | --- | --- | --- | --- | --- |
+| Unexpected ending of gossip or a public listener | Bounded fatal shutdown (`--shutdown-fatal-timeout`, default `30s`; `0s` exits immediately) | `1` | If cleanup finishes within the deadline, behaves like graceful shutdown; if the deadline expires, work in flight and unsaved volatile state are lost | Shutdown records naming the failed service, then either `shutdown terminal-teardown phase finished` or forced-exit record on stderr | [Cluster Interconnect](./interconnect.md), [Node Settings](./node-settings.md#the-shutdown-timeout), [Kubernetes Operator](./installation-kubernetes.md#shutdown-and-grace-periods) |
+| Local node or consensus database open, read, iterate, write, sync, close or background failure | Immediate exit (no save, drain, handoff or ACK wait) | `1` | Work after the last durable checkpoint is lost; a write or sync that reported failure may still have reached disk and stays uncertain until recovery reads durable state | `fatal failure requires immediate process exit: cause=local node database failed ...` or `local consensus database failed ...` | [Errors And Diagnostics](./errors-and-diagnostics.md#local-database-failures), [Consensus Storage And Replication](./consensus-storage-and-replication.md#appended-batches), [External Cluster Chaos](./cluster-chaos.md#database-failure) |
+| Storage fault (`EIO`, `ENOSPC`, `EDQUOT`, `EROFS`, `ENXIO`, `ENODEV`, `ESTALE`, `EFBIG`, `EUCLEAN`, `EREMOTEIO`) on a node-owned resource store, staging or installed-resource consumer file | Immediate exit (no save) | `1` | Staged files and retained backups in staging are lost; in-flight work behaves as after a crash; committed models and previously verified resource versions survive on healthy storage | `fatal failure requires immediate process exit: cause=node-owned file failed: <operation> of <file>: <os error>` | [Errors And Diagnostics](./errors-and-diagnostics.md#node-owned-files), [Resource Versions And Bindings](./resource-versions.md#failure-semantics-and-recovery), [Backup And Restore Architecture](./backup-and-restore-architecture.md) |
+| Native panic on any thread, async task, blocking job or during shutdown; or a typed broken host invariant in resumed leader work | Immediate exit (no save, drain, handoff or teardown) | `1` | Work in motion and state modified after the last durable checkpoint are lost; acknowledged committed state survives | `fatal failure requires immediate process exit: cause=native panic ...` or `cause=broken invariant in <work>` on stderr | [Panics End The Process](./errors-and-diagnostics.md#panics-end-the-process), [Data-Plane Concurrency](./data-plane-concurrency.md) |
+| Startup property probe still running when the detection timeout passes | Immediate exit during startup preflight | `1` | Nothing served yet; no store opened or listener bound | Detailed stuck-probe refusal written directly to stderr | [Node Settings](./node-settings.md#detected-properties), [Process Exit](#process-exit) |
+| Mandatory ONNX Runtime library fails to load at startup (missing, environment/session creation fails, or FIPS image refuses an unqualified path) | Startup refusal before serving | `1` | Nothing served yet; no store opened or listener bound | Startup preflight error `this node cannot start without ONNX Runtime, which every node loads before it serves` | [Node Settings](./node-settings.md#native-libraries), [Runtime Nodes](./processors.md#inferencer), [Inferencer State And Recovery](./inferencer-state.md) |
+| Secure random fill returns an error to Rust | Immediate exit | `1` | Work in motion and unsaved state are lost | `fatal failure requires immediate process exit: cause=...` on stderr | [Cryptography](./cryptography.md#digests-and-randomness) |
+| Secure random fill aborts inside AWS-LC (`RAND_bytes`) | Provider abort (no application handler runs) | Terminated by OS signal (no exit status) | Same as `SIGKILL`; no local log line can be promised | Supervisor observes termination by OS signal | [Cryptography](./cryptography.md#digests-and-randomness) |
+
+### Bounded Fatal Shutdown, Escalation And Simultaneous Faults
+
 A fatal service failure starts a single deadline for the whole process. Nervix starts the clock
-when it detects the first failure. Closing admission, saving, moving work, tearing down and
-exiting all use that budget. A fatal failure during an ordinary stop adds the fatal deadline to
-the stop already in progress. Later reports keep the first cause and deadline.
+on the process monotonic clock when it detects the first failure. Closing admission, saving, moving
+work, tearing down and exiting all share that one budget.
 
-The default is 30 seconds. Set `--shutdown-fatal-timeout` or `NERVIX_SHUTDOWN_FATAL_TIMEOUT` when
-starting a node to change it. The startup log and `DESCRIBE CLUSTER` show the resolved value.
-Use `0s` to request immediate exit on a vital service failure. Managed Kubernetes nodes get this
-setting through [their cluster configuration](installation-kubernetes.md#shutdown-and-grace-periods).
-
-When it is safe to save, a node follows the usual shutdown phases and exits with status `1`
-as soon as it finishes. When the deadline expires, a watchdog on its own operating-system thread
-ends the process with status `1`. A short diagnostic handoff of up to 25 milliseconds lets the
-node report the forced exit when the output can take it. A blocked logger, runtime worker or
-library exit handler cannot hold the process open. An unsafe failure, such as a stuck startup
-probe or a secure generator failure returned to the process, takes the immediate exit path.
-An abort inside the native provider is visible as the operating system's termination signal.
-
-Peers recover work using the usual liveness, placement and durable state rules. The failing node's
-local output records the cause. A forced ending leaves the last trustworthy durable state for
-recovery and may interrupt work in flight.
+- **Default and override.** The default is `30s`. Set `--shutdown-fatal-timeout` or
+  `NERVIX_SHUTDOWN_FATAL_TIMEOUT` when starting a node to change it. The startup log and
+  `DESCRIBE CLUSTER` show the resolved value. Use `0s` to request immediate exit on a vital
+  service failure. Managed Kubernetes nodes set `spec.fatalShutdownTimeoutSeconds` through
+  [their cluster configuration](installation-kubernetes.md#shutdown-and-grace-periods), independent
+  of the ordinary move timeout and Kubernetes `terminationGracePeriodSeconds`.
+- **Early completion versus escalation.** When saving is safe and cleanup finishes before the
+  deadline, the node exits promptly with status `1` (the supervisor still observes failure, never
+  status `0`). When the deadline expires, a watchdog on its own operating-system thread ends the
+  process with status `1`. A short diagnostic handoff of up to 25 milliseconds lets the node report
+  the forced exit when output can take it. A blocked logger, stalled runtime worker, or library
+  exit handler cannot hold the process open.
+- **Simultaneous faults and signals.** The first fatal cause and earliest monotonic deadline
+  survive every later report: a second fatal service failure never extends or replaces the first
+  deadline. A fatal failure during an ordinary `SIGINT`/`SIGTERM` stop adds the fatal deadline to
+  the stop already in progress. An immediate fatal condition (local database failure, node-owned
+  file storage fault, native panic, broken host invariant, or secure randomness failure) interrupts
+  every phase immediately, including an ordinary or bounded fatal shutdown already in progress. A
+  repeated `SIGINT` or `SIGTERM` during a bounded fatal shutdown abandons cleanup immediately with
+  status `130` or `143`. `SIGHUP` never stops a node and reloads nothing once any stop has begun
+  ([Node File Reload](./node-file-reload.md)).
+- **Startup-only native capabilities.** Every node loads ONNX Runtime once during startup preflight
+  before opening stores or binding listeners, and optional GPU/CUDA capabilities (NVML and the CUDA
+  execution provider) are probed once at startup with their outcome fixed for the run
+  ([Native Libraries](./node-settings.md#native-libraries)). Graph binding, execution, recovery,
+  relocation and placement never open native libraries after startup, so a missing or stalled
+  library can never hang a serving node.
+- **Recovery and peers.** Peers detect the stopped node through ordinary liveness and recover work
+  using existing placement and durable state rules; fatal stops add no peer notification or
+  replicated fatal-reason record. Acknowledged control-plane writes survive; writes whose storage
+  call reported failure stay uncertain until recovery reads durable state; unacknowledged work in
+  flight and volatile hot-path state are lost and redelivered according to each source's
+  acknowledgement contract ([What Survives](#what-survives), [Restart And Recovery](#restart-and-recovery)).
+  Real-process fault injection and packaged volume-failure evidence live in
+  [Integration Test Lifecycle](./integration-test-lifecycle.md) and
+  [External Cluster Chaos](./cluster-chaos.md#database-failure).
 
 ### Local Database Failures
 
@@ -286,9 +325,7 @@ Files the operator supplies are not node-owned either: certificates and keys, th
 [storage keys](./storage-keys.md), and a configuration candidate a reload reads keep their
 configuration errors and refusals. Files a connector keeps for itself, such as an emitter's
 staging files or a client identity it writes for its driver, remain that connector's own errors.
-Loads of installed resource content by the graph's consumers, such as a lookup's file, a WASM
-module, an ONNX model, protobuf sources or a VHOST's TLS bundle, still report an ordinary
-activation or load failure. The node's local databases follow their own [failure rules](#local-database-failures).
+The node's local databases follow their own [failure rules](#local-database-failures).
 
 ### Panics And Broken Invariants
 
@@ -2520,6 +2557,25 @@ Start from the outcome on each phase record.
   [Releasing The Drain Cordon](#releasing-the-drain-cordon).
 - **Work reappears after a restart.** That is redelivery, not duplication of committed work: the
   save cut those records before they were acknowledged, so their ingestor offered them again.
+- **`fatal failure requires immediate process exit: cause=...`, exit status `1`.** The node
+  stopped immediately without saving because continuing or saving was unsafe. The `cause=` field
+  identifies the exact local fault without sensitive data: a `local node database` or
+  `local consensus database` failure (inspect and repair disk health before restarting), a
+  `node-owned file failed: <operation> of <file>` storage fault (repair the data or temporary
+  volume before restarting; startup removes abandoned staging trees and reclaims or refetches
+  resource versions), a `native panic` (defect in Nervix; keep the thread, location and message
+  for bug triage), or `broken invariant in <work>` (defect in resumed leader work).
+- **Bounded fatal shutdown reached its deadline, exit status `1`, `shutdown terminal-teardown phase
+  finished` absent.** A vital service (gossip or a public listener) failed and cleanup did not
+  finish within `--shutdown-fatal-timeout` (default `30s`), so the native watchdog ended the
+  process. Check the earlier log records for which vital service stopped and which phase stalled.
+- **Process refused to start with exit status `1` naming ONNX Runtime or a stuck startup probe.**
+  Every node loads ONNX Runtime before serving; verify `libonnxruntime.so` (and the packaged FIPS
+  path when running a FIPS image) or inspect the driver/library that stalled during startup
+  preflight ([Native Libraries](./node-settings.md#native-libraries)).
+- **Process terminated by an operating-system signal without a fatal log record.** Either the
+  supervisor sent `SIGKILL` (check deployment grace periods) or a native library such as AWS-LC
+  `RAND_bytes` aborted inside native code ([Cryptography](./cryptography.md#digests-and-randomness)).
 
 ## Deployment Grace Periods
 

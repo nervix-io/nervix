@@ -495,8 +495,8 @@ impl StreamingService<VerifiedFrame<UploadFrame>> for InstallUpload {
     }
 }
 
-struct TestServer {
-    address: SocketAddr,
+pub(super) struct TestServer {
+    pub(super) address: SocketAddr,
     exchanges: mpsc::Receiver<ServerExchange>,
     exchange_hold: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     uploads: mpsc::Receiver<ReceivedUpload>,
@@ -515,7 +515,7 @@ impl Drop for TestServer {
 }
 
 impl TestServer {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         Self::start_at(SocketAddr::from(([127, 0, 0, 1], 0))).await
     }
 

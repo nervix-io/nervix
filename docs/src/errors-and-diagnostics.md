@@ -966,19 +966,23 @@ authority.
 
 ### Node-Owned Files
 
-The resource store and snapshot staging run every storage operation on their files through the
-node's file boundary, `NodeFiles`, which belongs to the engines layer. The operation keeps its
-ordinary typed report: a failed manifest read still returns `ResourceStoreError::ReadFile` with the
-operating system's error beneath it, and a failed staged write `SnapshotStagingError::Write`. When
-that operating-system error, found directly or beneath an error that wraps it with a path, is a
-fault of the storage itself, the boundary also hands a `NodeFileFault` to the node's owner before
-the report returns. The fault is a typed value: the file family, the operation and the operating
-system's error code, with no path or name. The control plane converts it once, into the fatal cause
+The resource store, snapshot staging, and consumers that read installed resource content (lookup
+files, WASM modules, protobuf sources and imports, and VHOST TLS material, plus the leader's
+lookup path check) run every storage operation on their files through the node's file boundary,
+`NodeFiles`, which belongs to the engines layer. The operation keeps its ordinary typed report: a
+failed manifest read still returns `ResourceStoreError::ReadFile` with the operating system's error
+beneath it, and a failed staged write `SnapshotStagingError::Write`. When that operating-system
+error, found directly or beneath an error that wraps it with a path, is a fault of the storage
+itself, the boundary also hands a `NodeFileFault` to the node's owner before the report returns.
+The fault is a typed value: the file family, the operation and the operating system's error code,
+with no path or name. The control plane converts it once, into the fatal cause
 `node-owned file failed: <operation> of <file>: <error>`, and the process ends at once, as
 [Storage Faults In Node-Owned Files](./shutdown.md#storage-faults-in-node-owned-files) describes.
-Errors that Nervix raises itself, such as a quota, a cancellation or an invalid archive, carry no
-operating-system code and never reach the owner; a decision about them still reads the typed
-context.
+Errors that Nervix raises itself, such as a quota, a cancellation, a missing lookup file or an
+invalid archive, schema, WASM module or certificate, carry no storage-fault operating-system code
+and never reach the owner; a decision about them still reads the typed context. ONNX model and
+weights loads keep their ordinary inferencer error because ONNX Runtime can report a disk read
+failure with the same parse error it uses for a damaged model.
 
 ### Name Resolution
 

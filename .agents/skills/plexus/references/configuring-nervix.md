@@ -39,7 +39,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Parametrization, branch keys and boundaries | Follow `Relay` → `Parametrization` in the selected documentation version |
 | Relay capacity, TTL and materialized state | `Relay` |
 | Resources, uploads, mounts, and TLS files | `Resources` |
-| Nervix node shutdown after a vital service fails, the server's fatal timeout and Kubernetes overrides | `Shutdown And Recovery` → `Fatal Shutdown`, then `Kubernetes Operator` → `Shutdown And Grace Periods` |
+| Fatal node stops (vital service loss, local database failures, node-owned file storage faults, native panics, startup-only ONNX Runtime), the server's fatal timeout (`--shutdown-fatal-timeout`) and Kubernetes overrides | `Shutdown And Recovery` → `Fatal Shutdown`, then `Kubernetes Operator` → `Shutdown And Grace Periods` |
 | Syslog wire schema, codec fields, UDP/TCP/TLS framing and frame limits, buffer bounds, per-direction client keys, listener quiesce and collector delivery | `Common` → `Syslog`, then `Ingestors` → `Syslog`, `Emitters` → `Syslog` and `Connector Capabilities` |
 | Ingestor transports, delivery modes, headers, and routes | `Ingestors` |
 | HTTP polling requests and client secrets, responses, failed polls, the response bound, and the `HTTP CLIENT` keys, redirects and proxy both directions share | `Ingestors` → `HTTP REQUEST`, then `Emitters` → `HTTP client transport` |
