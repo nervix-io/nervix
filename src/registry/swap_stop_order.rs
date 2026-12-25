@@ -1,20 +1,33 @@
-//! The order in which an entity swap stops the parts it replaces.
+//! The order in which an entity swap holds relays and stops the parts it replaces.
 //!
 //! Layer: decisions.
 //!
-//! - **Owns.** Which ingestors a swap stops before it holds any relay, and the order in which it
-//!   stops the reingestors it replaces or moves, decided from the schedule whose parts it stops. How
-//!   rows travel through one schedule, which every order that follows them reads.
+//! - **Owns.** Which ingestors a swap stops before it holds any relay, and the stages in which it
+//!   then holds its relays and stops the reingestors, processors and emitters that have to end
+//!   between two holds, decided from the schedule whose parts it stops. How rows travel through one
+//!   schedule, which every order that follows them reads.
 //! - **Depends on.** The vocabulary's schedules, its one answer to which relays a Model reads and
 //!   writes, and the relays the swap holds.
 //! - **Must not know.** How a part stops, how a relay is held, or which cluster node runs what.
 //!
 //! A swap holds the input relays of every part it replaces until it ends, and a part that stops
 //! delivers what it holds before it ends. A stopping part whose rows reach a relay the swap
-//! already holds would wait for the swap while the swap waits for it, so the swap stops parts
-//! upstream first: the ingestors whose rows reach a relay it holds before it holds any, and the
-//! reingestors in the order rows flow through them, each after holding its own input relays and
-//! before the holds downstream of it. A domain's graph has no loops, so that order always exists.
+//! already holds would wait for the swap while the swap waits for it, so the swap follows the rows:
+//! it stops the ingestors whose rows reach a relay it holds before it holds any, and then goes
+//! through the graph upstream first, in stages.
+//!
+//! A stage holds its relays together. Once nothing is on its way into or out of them any more, it
+//! stops its parts. A relay is held one stage after the last one in which something that writes
+//! into it still has rows to deliver, whether along a route, an error arm or a correlation timeout.
+//! That is a part a stage stops, and also a node the swap leaves in place: what an earlier stage's
+//! relay still hands on to it needs the relays further down open. An emitter writes into relays
+//! along its error arms only. A domain's graph has no loops, so the stages always exist.
+//!
+//! A processor or emitter whose rows reach no relay the swap holds can deliver under every hold, so
+//! it has no stop here. It ends where the swap replaces it, and its inputs go without a reader for
+//! no longer than that takes.
+//!
+//! The stages come from the committed schedule alone, so they are the same on every node.
 
 #![cfg_attr(
     nervix_lint,
@@ -28,16 +41,28 @@ use nervix_models::{
     DomainSchedule, IngestorName, ModelKind, NodeRef, RelayAccess, RelayName, RowAcknowledgement,
 };
 
-/// The order in which one entity swap stops the parts it replaces, so that no stopping part
-/// delivers into a relay the same swap already holds.
+/// The order in which one entity swap holds relays and stops parts it replaces, so that no stopping
+/// part delivers into a relay the same swap already holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SwapStopOrder {
     /// The ingestors whose rows reach a relay the swap holds. The swap stops their units before
     /// it holds any relay; every other ingestor unit it stops keeps its place under the swap's
     /// hold, so its intake ends no sooner than it has to.
     ingestors_before_holds: BTreeSet<IngestorName>,
-    /// The reingestors the swap replaces or moves, in the order rows flow through them.
-    reingestors: Vec<NodeRef>,
+    /// Every relay the swap holds, and every part that ends between two holds, upstream first.
+    stages: Vec<SwapStopStage>,
+}
+
+/// One stage in which a swap closes the graph around the parts it replaces.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SwapStopStage {
+    /// The relays the swap holds together, in name order. Everything that writes into one of them
+    /// had its last turn in an earlier stage.
+    pub(crate) holds: Vec<RelayName>,
+    /// The reingestors, processors and emitters the swap stops once nothing moves through any relay
+    /// held so far, each after every one among them whose rows reach it. The swap holds every relay
+    /// they take their rows from, and none their rows reach.
+    pub(crate) stops: Vec<NodeRef>,
 }
 
 impl SwapStopOrder {
@@ -51,17 +76,62 @@ impl SwapStopOrder {
                 ingestors_before_holds.insert(IngestorName::from(&node.identifier));
             }
         }
+        let leading = flow.relays_leading_into(held);
         let gated = gated.iter().collect::<BTreeSet<_>>();
-        let mut reingestors = Vec::new();
+        let held = held.iter().collect::<BTreeSet<_>>();
+        // Stages count from one. Nothing writes into a relay this lacks once the first stage
+        // begins.
+        let mut written_until = BTreeMap::<&RelayName, usize>::new();
+        let mut stages = BTreeMap::<usize, SwapStopStage>::new();
         for node in flow.upstream_first() {
-            if node.kind == ModelKind::Reingestor && gated.contains(&node) {
-                reingestors.push(node);
+            let access = flow.access(&node);
+            // The stage after which no relay hands the node rows any more. The node delivers what
+            // it took in until then, so the relays it writes into stay open that long.
+            let mut last_turn = 0;
+            for relay in &access.record_inputs {
+                let mut quiet_from = written_until.get(relay).copied().unwrap_or_default();
+                if held.contains(relay) {
+                    quiet_from = Self::stage_after(quiet_from);
+                }
+                last_turn = last_turn.max(quiet_from);
             }
+            let ends_between_holds = match node.kind {
+                ModelKind::Reingestor => true,
+                kind if Self::orders(kind) => access
+                    .writes
+                    .iter()
+                    .any(|write| leading.contains(write.relay)),
+                _ => false,
+            };
+            if ends_between_holds && gated.contains(&node) {
+                last_turn = last_turn.max(Self::stage_after(0));
+                stages
+                    .entry(last_turn)
+                    .or_default()
+                    .stops
+                    .push(node.clone());
+            }
+            for write in &access.writes {
+                let until = written_until.entry(write.relay).or_default();
+                *until = (*until).max(last_turn);
+            }
+        }
+        for relay in held {
+            let written = written_until.get(relay).copied().unwrap_or_default();
+            let stage = stages.entry(Self::stage_after(written)).or_default();
+            stage.holds.push(relay.clone());
         }
         Self {
             ingestors_before_holds,
-            reingestors,
+            stages: stages.into_values().collect(),
         }
+    }
+
+    /// The number of the stage that follows `stage`.
+    fn stage_after(stage: usize) -> usize {
+        stage
+            .checked_add(1)
+            .assured("an order has at most one stage for each node and relay of a schedule")
     }
 
     /// Whether the swap stops the units of `ingestor` before it holds any relay, because rows the
@@ -70,9 +140,16 @@ impl SwapStopOrder {
         self.ingestors_before_holds.contains(ingestor)
     }
 
-    /// The reingestors the swap replaces or moves, upstream first.
-    pub(crate) fn reingestors(&self) -> &[NodeRef] {
-        &self.reingestors
+    /// The stages in which the swap holds its relays and stops the parts that end between two
+    /// holds, upstream first.
+    pub(crate) fn stages(&self) -> &[SwapStopStage] {
+        &self.stages
+    }
+
+    /// Whether a part of `kind` can have a stop in this order: one that takes rows from relays. A
+    /// source stops before the swap holds any relay, or under all of its holds.
+    fn orders(kind: ModelKind) -> bool {
+        matches!(kind, ModelKind::Reingestor | ModelKind::Emitter) || kind.is_processor()
     }
 }
 

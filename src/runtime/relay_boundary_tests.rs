@@ -124,9 +124,11 @@ async fn relay_task_stops_classify_cancelled_joins_by_task_kind() {
     ));
     assert!(state_error.contains::<nervix_primitives::task::Cancelled>());
 
-    let (owner_shutdown, _owner_shutdown_rx) = watch::channel(false);
+    let (orders, _followed) = watch::channel(RelayOwnerOrder::Serve);
+    let (tenure, _tenure_rx) = watch::channel(UnitTenure::Stays);
     let owner = RelayOwnerTask {
-        shutdown: owner_shutdown,
+        orders,
+        tenure,
         task: aborted_task(),
     };
     let owner_error = owner
@@ -1950,11 +1952,10 @@ async fn a_detached_consumer_joining_during_attached_backpressure_receives_the_b
     .expect("the fixture batch preserves its branch");
     let mut attached = services.add_local_unit_runtime_consumer(AckMode::Attached, unit);
     services
-        .dispatch_local_runtime_consumers(RuntimeConsumerDispatch::Owner, unit, &batch)
+        .dispatch_local_runtime_consumers(unit, &batch)
         .await
         .expect("the first batch fills the attached queue");
-    let pending =
-        services.dispatch_local_runtime_consumers(RuntimeConsumerDispatch::Owner, unit, &batch);
+    let pending = services.dispatch_local_runtime_consumers(unit, &batch);
     tokio::pin!(pending);
     assert!(futures_util::poll!(pending.as_mut()).is_pending());
     let mut detached = if common {

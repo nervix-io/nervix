@@ -733,6 +733,7 @@ mod peer_retry;
 mod peer_rotation;
 mod relay_body_queue;
 mod relay_grant_capacity;
+mod relay_membership;
 mod relay_owners;
 mod relay_row_descriptions;
 mod relay_send_progress;
