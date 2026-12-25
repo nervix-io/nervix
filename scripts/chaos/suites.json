@@ -350,7 +350,7 @@
         },
         {
           "id": "moved-timers",
-          "shard": 15,
+          "shard": 5,
           "budget_minutes": 12,
           "note": "the chaos reproduction of results that both servers of a moved window sent",
           "run": ["moved-timers", "--nodes", "3"]
@@ -669,6 +669,13 @@
           "budget_minutes": 12,
           "note": "a chaos reproduction of Branch Ownership 14; budget estimated before the first CI measurement",
           "run": ["traded-keys", "--nodes", "3"]
+        },
+        {
+          "id": "interrupted-copy",
+          "shard": 15,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a replica that never asked again for a copy whose connection broke on the way; budget estimated before the first CI measurement",
+          "run": ["interrupted-copy"]
         },
         {
           "id": "database-failure-node-volume",
