@@ -45,9 +45,7 @@ use super::{
     },
     *,
 };
-use crate::runtime::{
-    remote_dispatch::RemoteDispatchError, test_fixtures::loopback_cluster::start_loopback_member,
-};
+use crate::runtime::{remote_dispatch::RemoteDispatchError, test_fixtures::start_loopback_member};
 
 /// Rows a [`small_node`] sends in one delivery while nothing else needs its relay memory. While
 /// [`UnfinishedWork`] does, they go in two, and the second finds no room before the records of the
