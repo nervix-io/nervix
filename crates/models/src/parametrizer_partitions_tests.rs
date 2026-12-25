@@ -5,7 +5,7 @@
 //!
 //! - **Owns.** Coverage of what each declaration kind writes, and of the shares: exact totals, the
 //!   order of the remainder, every partition count up to the total, a count above the total, units
-//!   and the rendered groups.
+//!   and the rendered groups; and of the units a key can move between when the count changes.
 //! - **Depends on.** Partition declarations and their kinds, resolved partition layouts, execution
 //!   units and the shares.
 //! - **Must not know.** Where the shares are enforced, how a layout is resolved or who offers the
@@ -16,7 +16,10 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::num::{NonZeroU16, NonZeroU64};
+use std::{
+    collections::BTreeSet,
+    num::{NonZeroU16, NonZeroU64},
+};
 
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -25,7 +28,7 @@ use strum::IntoEnumIterator as _;
 use super::{
     BranchShareGroup, BranchShares, ParametrizerPartitionsKind, ResolvedParametrizerPartitions,
 };
-use crate::Unit;
+use crate::{PartitionSeed, Unit};
 
 fn total(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).assured("the tests name positive totals")
@@ -220,5 +223,30 @@ fn each_declaration_kind_writes_the_count_and_text_of_its_declaration() {
             kind.writes_count(),
             "{kind:?} reads a count only when it writes one"
         );
+    }
+}
+
+#[test]
+fn a_key_moves_between_two_units_exactly_when_one_seed_belongs_to_both() {
+    for previous in 1..=12_u16 {
+        for next in 1..=12_u16 {
+            let before = ResolvedParametrizerPartitions::Direct(count(previous));
+            let after = ResolvedParametrizerPartitions::Direct(count(next));
+            // The remainders of a seed repeat after the product of the two counts at the latest.
+            let mut moves = BTreeSet::new();
+            for number in 0..u64::from(previous) * u64::from(next) {
+                let seed = PartitionSeed::from_le_bytes(number.to_le_bytes());
+                moves.insert((before.unit_of(seed), after.unit_of(seed)));
+            }
+            for unit in before.units() {
+                for target in after.units() {
+                    assert_eq!(
+                        before.may_move(unit, after, target),
+                        moves.contains(&(unit, target)),
+                        "from {unit:?} of {previous} to {target:?} of {next}",
+                    );
+                }
+            }
+        }
     }
 }

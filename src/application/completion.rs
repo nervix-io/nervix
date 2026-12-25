@@ -686,6 +686,28 @@ impl<L: ObservedLeadership, A: ObservedAvailability> BarrierNode<'_, L, A> {
         self.wait_through_failures(revision, phase).await;
     }
 
+    /// Waits until every live node of `nodes` has prepared `revision` or a newer revision, with no
+    /// limit of its own: whoever asked for the wait gives it up. It ends early only when one of the
+    /// nodes failed to prepare the revision and has not prepared it since. A node that leaves the
+    /// live set is waited for no longer.
+    pub(in crate::application) async fn wait_until_runtime_revision_prepared_on(
+        self,
+        nodes: &BTreeSet<ClusterNodeName>,
+        revision: u64,
+    ) -> Result<(), ApplicationRevisionIncomplete> {
+        let target = RevisionTarget {
+            revision,
+            reads: ApplicationRevisionPhase::RuntimePrepared,
+            participants: ApplicationRevisionParticipants::LiveAmong(nodes),
+        };
+        // Only a deadline reports the nodes that are still pending, and this wait has none.
+        let mut pending_nodes = Vec::new();
+        let wait = RevisionWait::ReportIncomplete {
+            pending_nodes: &mut pending_nodes,
+        };
+        self.wait(target, wait).await
+    }
+
     /// Waits for every live participant to reach `revision` or a newer revision in `phase`,
     /// however many failures they report before.
     async fn wait_through_failures(self, revision: u64, phase: ApplicationRevisionPhase) {

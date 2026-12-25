@@ -26,9 +26,7 @@ use nervix_models::{
 use nervix_primitives::time::timeout;
 
 use super::{
-    drop_tests::{
-        DeliveredRow, EmitterSetup, OBSERVATION, PLAIN, RunningEmitter, on_a_node_worker_stack,
-    },
+    drop_tests::{DeliveredRow, EmitterSetup, OBSERVATION, PLAIN, RunningEmitter},
     *,
 };
 use crate::{
@@ -37,7 +35,10 @@ use crate::{
         RelayOwnerBatchCompletion,
         client_emitter::{ClientEmitterAnswer, ClientEmitterConsumer, ClientEmitterDelivery},
         domain_stop::StopTeardown,
-        test_fixtures::{FilledCpuPlace, named, offloaded_vm_settings, unpaced_domain_state},
+        test_fixtures::{
+            FilledCpuPlace, named, node_worker_stack::on_a_node_worker_stack,
+            offloaded_vm_settings, unpaced_domain_state,
+        },
     },
     runtime_ack::AckOutcome,
     runtime_schema::RuntimeRecordMetadata,

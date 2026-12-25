@@ -1222,8 +1222,6 @@ impl LatestSnapshotWriter {
     /// Select `entry` as the checkpoint of `placement_key` in place of `current`: stored whole
     /// when it fits one chunk, otherwise as chunks that its header selects only once they are
     /// written. Runs under the installation barrier.
-    ///
-    /// Non-security BLAKE3: names and checks node-owned checkpoint chunks.
     fn select_payload(
         &self,
         placement_key: &[u8],
@@ -1240,12 +1238,7 @@ impl LatestSnapshotWriter {
                 None,
             );
         }
-        let metadata = CheckpointMetadata {
-            lineage: entry.lineage,
-            lsm: entry.lsm,
-            length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
-            digest: *blake3::hash(&entry.payload).as_bytes(),
-        };
+        let metadata = CheckpointMetadata::of(&entry);
         copies::write_chunks(
             &self.failures,
             &self.checkpoint_chunks,
@@ -1492,6 +1485,15 @@ impl ForcedRuntimeStateRecoveryTransition<'_> {
 }
 
 impl RuntimeStatePlacement {
+    /// Whether this places what one branch keeps of the state `unit` places, or `unit` itself.
+    pub(in crate::runtime) fn is_of_unit(&self, unit: &Self) -> bool {
+        self.domain == unit.domain
+            && self.state == unit.state
+            && self.kind == unit.kind
+            && self.identifier == unit.identifier
+            && self.unit == unit.unit
+    }
+
     pub(in crate::runtime) fn as_storage_key(&self) -> Vec<u8> {
         let mut key = Vec::new();
         key.extend_from_slice(self.domain.as_str().as_bytes());
@@ -2271,10 +2273,24 @@ impl RuntimeStateStore {
         snapshot: PersistedRuntimeStateEntry,
         reservation: Reservation,
     ) -> error_stack::Result<bool, RuntimePersistenceError> {
+        self.persist_owned_snapshot_in_turn(placement, snapshot, reservation, ())
+            .await
+    }
+
+    /// [`Self::persist_owned_snapshot`] under `turn`, which ends with the write. A write that has
+    /// begun goes on after its caller left, so what waits for the turn finds that write landed.
+    pub(in crate::runtime) async fn persist_owned_snapshot_in_turn<T: Send + 'static>(
+        &self,
+        placement: &RuntimeStatePlacement,
+        snapshot: PersistedRuntimeStateEntry,
+        reservation: Reservation,
+        turn: T,
+    ) -> error_stack::Result<bool, RuntimePersistenceError> {
         let writer = self.latest_snapshot_writer();
         let placement = placement.clone();
         self.executor
             .run_blocking(reservation, move |_charge, cancellation| {
+                let _turn = turn;
                 cancellation
                     .check()
                     .change_context(RuntimePersistenceError::Cancelled)?;

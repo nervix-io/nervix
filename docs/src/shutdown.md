@@ -190,27 +190,66 @@ capability, so each node applies its own, and the cluster's `DOMAIN_DRAIN_TIMEOU
 
 ## Fatal Shutdown
 
+A fatal failure ends the affected node's run so its supervisor can observe the failure and peers
+can recover from the last trustworthy durable state. Every fatal trigger enters one of three
+dispositions: a **bounded fatal shutdown** (when saving what the node holds is still safe), an
+**immediate controlled exit** (when local state or storage can no longer be trusted, or a startup
+probe is stuck), or an **operating-system signal abort** (when a native cryptographic provider
+aborts inside itself).
+
+| Fatal cause | Disposition | Exit status or signal | What can be lost or left uncertain | How to identify locally | Owning chapter |
+| --- | --- | --- | --- | --- | --- |
+| Unexpected ending of gossip or a public listener | Bounded fatal shutdown (`--shutdown-fatal-timeout`, default `30s`; `0s` exits immediately) | `1` | If cleanup finishes within the deadline, behaves like graceful shutdown; if the deadline expires, work in flight and unsaved volatile state are lost | Shutdown records naming the failed service, then either `shutdown terminal-teardown phase finished` or forced-exit record on stderr | [Cluster Interconnect](./interconnect.md), [Node Settings](./node-settings.md#the-shutdown-timeout), [Kubernetes Operator](./installation-kubernetes.md#shutdown-and-grace-periods) |
+| Local node or consensus database open, read, iterate, write, sync, close or background failure | Immediate exit (no save, drain, handoff or ACK wait) | `1` | Work after the last durable checkpoint is lost; a write or sync that reported failure may still have reached disk and stays uncertain until recovery reads durable state | `fatal failure requires immediate process exit: cause=local node database failed ...` or `local consensus database failed ...` | [Errors And Diagnostics](./errors-and-diagnostics.md#local-database-failures), [Consensus Storage And Replication](./consensus-storage-and-replication.md#appended-batches), [External Cluster Chaos](./cluster-chaos.md#database-failure) |
+| Storage fault (`EIO`, `ENOSPC`, `EDQUOT`, `EROFS`, `ENXIO`, `ENODEV`, `ESTALE`, `EFBIG`, `EUCLEAN`, `EREMOTEIO`) on a node-owned resource store, staging or installed-resource consumer file | Immediate exit (no save) | `1` | Staged files and retained backups in staging are lost; in-flight work behaves as after a crash; committed models and previously verified resource versions survive on healthy storage | `fatal failure requires immediate process exit: cause=node-owned file failed: <operation> of <file>: <os error>` | [Errors And Diagnostics](./errors-and-diagnostics.md#node-owned-files), [Resource Versions And Bindings](./resource-versions.md#failure-semantics-and-recovery), [Backup And Restore Architecture](./backup-and-restore-architecture.md) |
+| Native panic on any thread, async task, blocking job or during shutdown; or a typed broken host invariant in resumed leader work | Immediate exit (no save, drain, handoff or teardown) | `1` | Work in motion and state modified after the last durable checkpoint are lost; acknowledged committed state survives | `fatal failure requires immediate process exit: cause=native panic ...` or `cause=broken invariant in <work>` on stderr | [Panics End The Process](./errors-and-diagnostics.md#panics-end-the-process), [Data-Plane Concurrency](./data-plane-concurrency.md) |
+| Startup property probe still running when the detection timeout passes | Immediate exit during startup preflight | `1` | Nothing served yet; no store opened or listener bound | Detailed stuck-probe refusal written directly to stderr | [Node Settings](./node-settings.md#detected-properties), [Process Exit](#process-exit) |
+| Mandatory ONNX Runtime library fails to load at startup (missing, environment/session creation fails, or FIPS image refuses an unqualified path) | Startup refusal before serving | `1` | Nothing served yet; no store opened or listener bound | Startup preflight error `this node cannot start without ONNX Runtime, which every node loads before it serves` | [Node Settings](./node-settings.md#native-libraries), [Runtime Nodes](./processors.md#inferencer), [Inferencer State And Recovery](./inferencer-state.md) |
+| Secure random fill returns an error to Rust | Immediate exit | `1` | Work in motion and unsaved state are lost | `fatal failure requires immediate process exit: cause=...` on stderr | [Cryptography](./cryptography.md#digests-and-randomness) |
+| Secure random fill aborts inside AWS-LC (`RAND_bytes`) | Provider abort (no application handler runs) | Terminated by OS signal (no exit status) | Same as `SIGKILL`; no local log line can be promised | Supervisor observes termination by OS signal | [Cryptography](./cryptography.md#digests-and-randomness) |
+
+### Bounded Fatal Shutdown, Escalation And Simultaneous Faults
+
 A fatal service failure starts a single deadline for the whole process. Nervix starts the clock
-when it detects the first failure. Closing admission, saving, moving work, tearing down and
-exiting all use that budget. A fatal failure during an ordinary stop adds the fatal deadline to
-the stop already in progress. Later reports keep the first cause and deadline.
+on the process monotonic clock when it detects the first failure. Closing admission, saving, moving
+work, tearing down and exiting all share that one budget.
 
-The default is 30 seconds. Set `--shutdown-fatal-timeout` or `NERVIX_SHUTDOWN_FATAL_TIMEOUT` when
-starting a node to change it. The startup log and `DESCRIBE CLUSTER` show the resolved value.
-Use `0s` to request immediate exit on a vital service failure. Managed Kubernetes nodes get this
-setting through [their cluster configuration](installation-kubernetes.md#shutdown-and-grace-periods).
-
-When it is safe to save, a node follows the usual shutdown phases and exits with status `1`
-as soon as it finishes. When the deadline expires, a watchdog on its own operating-system thread
-ends the process with status `1`. A short diagnostic handoff of up to 25 milliseconds lets the
-node report the forced exit when the output can take it. A blocked logger, runtime worker or
-library exit handler cannot hold the process open. An unsafe failure, such as a stuck startup
-probe or a secure generator failure returned to the process, takes the immediate exit path.
-An abort inside the native provider is visible as the operating system's termination signal.
-
-Peers recover work using the usual liveness, placement and durable state rules. The failing node's
-local output records the cause. A forced ending leaves the last trustworthy durable state for
-recovery and may interrupt work in flight.
+- **Default and override.** The default is `30s`. Set `--shutdown-fatal-timeout` or
+  `NERVIX_SHUTDOWN_FATAL_TIMEOUT` when starting a node to change it. The startup log and
+  `DESCRIBE CLUSTER` show the resolved value. Use `0s` to request immediate exit on a vital
+  service failure. Managed Kubernetes nodes set `spec.fatalShutdownTimeoutSeconds` through
+  [their cluster configuration](installation-kubernetes.md#shutdown-and-grace-periods), independent
+  of the ordinary move timeout and Kubernetes `terminationGracePeriodSeconds`.
+- **Early completion versus escalation.** When saving is safe and cleanup finishes before the
+  deadline, the node exits promptly with status `1` (the supervisor still observes failure, never
+  status `0`). When the deadline expires, a watchdog on its own operating-system thread ends the
+  process with status `1`. A short diagnostic handoff of up to 25 milliseconds lets the node report
+  the forced exit when output can take it. A blocked logger, stalled runtime worker, or library
+  exit handler cannot hold the process open.
+- **Simultaneous faults and signals.** The first fatal cause and earliest monotonic deadline
+  survive every later report: a second fatal service failure never extends or replaces the first
+  deadline. A fatal failure during an ordinary `SIGINT`/`SIGTERM` stop adds the fatal deadline to
+  the stop already in progress. An immediate fatal condition (local database failure, node-owned
+  file storage fault, native panic, broken host invariant, or secure randomness failure) interrupts
+  every phase immediately, including an ordinary or bounded fatal shutdown already in progress. A
+  repeated `SIGINT` or `SIGTERM` during a bounded fatal shutdown abandons cleanup immediately with
+  status `130` or `143`. `SIGHUP` never stops a node and reloads nothing once any stop has begun
+  ([Node File Reload](./node-file-reload.md)).
+- **Startup-only native capabilities.** Every node loads ONNX Runtime once during startup preflight
+  before opening stores or binding listeners, and optional GPU/CUDA capabilities (NVML and the CUDA
+  execution provider) are probed once at startup with their outcome fixed for the run
+  ([Native Libraries](./node-settings.md#native-libraries)). Graph binding, execution, recovery,
+  relocation and placement never open native libraries after startup, so a missing or stalled
+  library can never hang a serving node.
+- **Recovery and peers.** Peers detect the stopped node through ordinary liveness and recover work
+  using existing placement and durable state rules; fatal stops add no peer notification or
+  replicated fatal-reason record. Acknowledged control-plane writes survive; writes whose storage
+  call reported failure stay uncertain until recovery reads durable state; unacknowledged work in
+  flight and volatile hot-path state are lost and redelivered according to each source's
+  acknowledgement contract ([What Survives](#what-survives), [Restart And Recovery](#restart-and-recovery)).
+  Real-process fault injection and packaged volume-failure evidence live in
+  [Integration Test Lifecycle](./integration-test-lifecycle.md) and
+  [External Cluster Chaos](./cluster-chaos.md#database-failure).
 
 ### Local Database Failures
 
@@ -288,9 +327,7 @@ Files the operator supplies are not node-owned either: certificates and keys, th
 [storage keys](./storage-keys.md), and a configuration candidate a reload reads keep their
 configuration errors and refusals. Files a connector keeps for itself, such as an emitter's
 staging files or a client identity it writes for its driver, remain that connector's own errors.
-Loads of installed resource content by the graph's consumers, such as a lookup's file, a WASM
-module, an ONNX model, protobuf sources or a VHOST's TLS bundle, still report an ordinary
-activation or load failure. The node's local databases follow their own [failure rules](#local-database-failures).
+The node's local databases follow their own [failure rules](#local-database-failures).
 
 ### Panics And Broken Invariants
 
@@ -734,15 +771,19 @@ pre-commit drain leaves the previous task responsible for it. These buffers and 
 volatile; terminal cancellation never treats an unanswered member as delivered.
 
 Window processors are the one exception to that release. A force flush purges timed-out aggregate
-state but emits only windows that have met their declared `WIDTH`. A partially filled window is not
-emitted early by a shutdown, so its rows do not reach the emitter. The window confirmed each row
-as it admitted it, so its retained rows hold no acknowledgement for the drain to wait for and
-nothing about them is cut. The branch's final checkpoint, a final copy of the window, keeps the
-retained rows for the next task of the branch to restore, and no source sends them again.
+state but emits only windows that have met their declared `WIDTH`. The last flush of a stopping
+branch emits none, because the relays end beside it: a window that is due by then stays in its final
+checkpoint, and the next task of the branch sends the result. A partially filled window is not
+emitted early by a shutdown, so its rows do not reach the emitter. The window confirmed each row as
+it admitted it, so its retained rows hold no acknowledgement for the drain to wait for and nothing
+about them is cut. The branch's final checkpoint, a final copy of the window, keeps the retained
+rows for the next task of the branch to restore, and no source sends them again.
 
 An ownership handoff publishes the remaining window for the destination to restore. Evicting a
-branch has a different endpoint: it drops the branch's retained rows and aggregate state
-before the final checkpoint, so a later branch with the same key begins with an empty window.
+branch has a different endpoint: the branch sends a result it [still
+owes](./data-plane-concurrency.md#ownership-handoff-drain-before-freeze), if there is one, and then
+drops its retained rows and aggregate state before the final checkpoint, so a later branch with the
+same key begins with an empty window.
 The lifecycle checkpoint carries each branch incarnation; window restore accepts retained state
 only from that same incarnation. A restarted owner resumes those incarnations before it accepts any
 input; see [Restoring Processor Branches](#restoring-processor-branches). A lifecycle checkpoint can
@@ -1789,9 +1830,10 @@ acknowledges its revision. Native conversion checks cancellation between entries
 publication; the replica's assignment token still fences installation if ownership changed.
 
 A replica task of any other state finishes the round it is in before it ends, so it still takes the
-copies a live owner is sending it. An owner that is gone holds up no stop: once membership drops it,
-every request to it ends, the opening of a copy's stream included, and a task that was told to stop
-does not wait for the owner's return, as [Liveness And
+copies a live owner is sending it, and one whose connection broke on the way once a connection to
+the owner can carry it again. An owner that is gone holds up no stop: once membership drops it,
+every request to it ends, the opening of a copy's stream and the wait for a connection to it
+included, and a task that was told to stop does not wait for the owner's return, as [Liveness And
 Deadlines](./interconnect.md#liveness-and-deadlines) describes.
 
 A replica that has to acknowledge a copy to an owner that left the cluster waits for the owner's
@@ -2152,11 +2194,13 @@ after it starts the tasks.
 
 A restored branch of a parametrized reorderer releases none of the rows it continued with until its
 unit has found the branch in the list of the parametrizer partition that owns it. The two are
-recovered apart, so a copy can belong to a branch the partition has since evicted. The unit compares
-its branches with that list as soon as the list is known here, and again whenever it changes. A
-branch the list names releases what is due, and a branch it does not name ends with its rows. Input
-that reaches the branch also proves that the partition has it. An unparametrized reorderer has one
-branch, which nothing removes, and waits for nothing.
+recovered apart, so a copy can belong to a branch the partition has since evicted. This node can also
+have missed that the branch began. So the unit first has the partition's owner
+[confirm](branch-owned-runtime.md) the list that this node holds. It then compares its branches with
+that list, and does so again whenever the list changes. A branch the list names releases what is due,
+and a branch it does not name ends with its rows. Input that reaches the branch also proves that the
+partition has it. An unparametrized reorderer has one branch, which nothing removes, and waits for
+nothing.
 
 A window reopens in the node's state-read memory, which it takes whole before it opens anything and
 gives back once its rows are the running window's. The held rows of a reorderer branch reopen the
@@ -2190,7 +2234,12 @@ An attempt that fails because what it reads has not arrived on this node yet wai
 timer: an unpublished state identity waits for the node's next published state assignment, and a
 handed-over branch whose lifecycle is missing, or older than the branch, waits for the next lifecycle
 the node installs. Each attempt subscribes to both before it reads anything, so one that arrives
-while the attempt runs starts the next attempt at once. Every other failure fails the same way
+while the attempt runs starts the next attempt at once. While a partition count changes, the
+checkpoint can also name a key that the change moves to the unit, and the node cannot always tell
+whether the unit has taken the key over or only holds an outdated copy of it. Such a restore waits
+for the word of the node that owns the unit's partition, and no longer than that node is a member, as
+[Settling an installed claim](data-plane-concurrency.md#settling-an-installed-claim) describes. Every
+other failure fails the same way
 however often it is tried: a checkpoint that does not decode, a window larger than the whole
 state-read pool, or an inferencer session or domain clock that cannot be bound. The task then
 installs nothing, logs `failed to restore processor branches; this node makes no further attempt,
@@ -2219,17 +2268,17 @@ keeps the processor waiting, unrestored, and logs its error once.
 A restart reopens a runtime-state checkpoint only under the identity the committed schedule
 publishes for its scheduled unit. Kafka domain offsets and the metric summaries behind `DESCRIBE`
 output depend on no schema: they are keyed by their entity and unit alone and survive a restart
-whatever schemas changed while the node was down. Every other checkpoint, including deduplicator, window, and
-materialized relay state, branch lifecycle records, and WASM guest state, is keyed by the
-fingerprint of the schemas its entity lays records out by, and WASM guest state also by its
-generation. Window state additionally includes the current window model in its identity, so a
-replacement that changes `WIDTH`, `STEP`, or aggregate expressions begins with an empty window even
-when its schemas are unchanged. Inferencer state additionally names an `InferencerModelFingerprint`
-over the resource, pinned version, file, state declaration and the inputs that read state, so a
-different binding
-cannot reopen its tensors. Its frame records the snapshot revision, tensor shapes, exact float
-bits and branch incarnation. A checkpoint written under a replaced fingerprint is never restored
-as the new layout, served, replicated, handed over, or selected by a forced recovery. Applying the
+whatever schemas changed while the node was down. Every other checkpoint, including deduplicator,
+window, and materialized relay state, branch lifecycle records, and WASM guest state, is keyed by
+the fingerprint of the schemas its entity lays records out by, and WASM guest state also by its
+generation. Window state additionally includes the current window model, without its error arms, in
+its identity, so a replacement that changes `WIDTH`, `STEP`, or aggregate expressions begins with an
+empty window even when its schemas are unchanged, and a change of its error arms keeps the open
+window. Inferencer state additionally names an `InferencerModelFingerprint` over the resource,
+pinned version, file, state declaration and the inputs that read state, so a different binding
+cannot reopen its tensors. Its frame records the snapshot revision, tensor shapes, exact float bits
+and branch incarnation. A checkpoint written under a replaced fingerprint is never restored as the
+new layout, served, replicated, handed over, or selected by a forced recovery. Applying the
 committed schedule of a running domain removes it, and with it everything the node holds in memory
 under that fingerprint: the unit's list of branches, its states and their replication. A later
 change can bring the fingerprint back, as dropping a field that an earlier change added does. The
@@ -2510,6 +2559,25 @@ Start from the outcome on each phase record.
   [Releasing The Drain Cordon](#releasing-the-drain-cordon).
 - **Work reappears after a restart.** That is redelivery, not duplication of committed work: the
   save cut those records before they were acknowledged, so their ingestor offered them again.
+- **`fatal failure requires immediate process exit: cause=...`, exit status `1`.** The node
+  stopped immediately without saving because continuing or saving was unsafe. The `cause=` field
+  identifies the exact local fault without sensitive data: a `local node database` or
+  `local consensus database` failure (inspect and repair disk health before restarting), a
+  `node-owned file failed: <operation> of <file>` storage fault (repair the data or temporary
+  volume before restarting; startup removes abandoned staging trees and reclaims or refetches
+  resource versions), a `native panic` (defect in Nervix; keep the thread, location and message
+  for bug triage), or `broken invariant in <work>` (defect in resumed leader work).
+- **Bounded fatal shutdown reached its deadline, exit status `1`, `shutdown terminal-teardown phase
+  finished` absent.** A vital service (gossip or a public listener) failed and cleanup did not
+  finish within `--shutdown-fatal-timeout` (default `30s`), so the native watchdog ended the
+  process. Check the earlier log records for which vital service stopped and which phase stalled.
+- **Process refused to start with exit status `1` naming ONNX Runtime or a stuck startup probe.**
+  Every node loads ONNX Runtime before serving; verify `libonnxruntime.so` (and the packaged FIPS
+  path when running a FIPS image) or inspect the driver/library that stalled during startup
+  preflight ([Native Libraries](./node-settings.md#native-libraries)).
+- **Process terminated by an operating-system signal without a fatal log record.** Either the
+  supervisor sent `SIGKILL` (check deployment grace periods) or a native library such as AWS-LC
+  `RAND_bytes` aborted inside native code ([Cryptography](./cryptography.md#digests-and-randomness)).
 
 ## Deployment Grace Periods
 

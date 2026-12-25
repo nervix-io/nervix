@@ -48,6 +48,9 @@ fn never() -> impl Future<Output = RetryEnd> {
     std::future::pending()
 }
 
+/// The dial of a class the transport connects ahead of any request.
+fn dialed() {}
+
 /// A member whose `CLASS` link is usable, and a subscription to it.
 struct Member {
     links: MemberLinks,
@@ -93,6 +96,7 @@ async fn a_request_whose_link_is_down_waits_with_no_timer_and_goes_at_once_when_
         &mut subscription,
         &sent,
         CLASS,
+        dialed,
         &mut backoff,
         &options,
         never(),
@@ -152,6 +156,7 @@ async fn a_request_failing_over_a_link_that_stays_waits_pauses_doubling_to_the_c
             &mut subscription,
             &sent,
             CLASS,
+            dialed,
             &mut backoff,
             &options,
             never(),
@@ -173,6 +178,7 @@ async fn a_connection_established_during_the_pause_sends_at_once_and_restarts_th
         &mut subscription,
         &sent,
         CLASS,
+        dialed,
         &mut backoff,
         &options,
         never(),
@@ -186,6 +192,7 @@ async fn a_connection_established_during_the_pause_sends_at_once_and_restarts_th
             &mut subscription,
             &sent,
             CLASS,
+            dialed,
             &mut backoff,
             &options,
             never(),
@@ -213,6 +220,7 @@ async fn a_connection_established_during_the_pause_sends_at_once_and_restarts_th
         &mut subscription,
         &sent,
         CLASS,
+        dialed,
         &mut backoff,
         &options,
         never(),
@@ -234,6 +242,7 @@ async fn a_change_of_another_class_keeps_the_pause() {
         &mut subscription,
         &sent,
         CLASS,
+        dialed,
         &mut backoff,
         &options,
         never(),
@@ -261,6 +270,7 @@ async fn a_link_lost_during_the_pause_drops_the_timer_until_the_link_returns() {
         &mut subscription,
         &sent,
         CLASS,
+        dialed,
         &mut backoff,
         &options,
         never(),
@@ -287,6 +297,59 @@ async fn a_link_lost_during_the_pause_drops_the_timer_until_the_link_returns() {
     assert_eq!(returned.elapsed(), Duration::ZERO);
 }
 
+/// The transport opens the connections of some classes only for a request, and no request leases one
+/// while it waits. A target that takes the place of the one the request was sent to has dialed none
+/// of them, so the wait dials for every link it reads that is down, and for none that is not.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_wait_dials_its_class_for_every_link_that_is_down() {
+    let member = Member::connected();
+    let mut subscription = member.subscribe();
+    let options = TransportOptions::default();
+    let mut backoff = RetryBackoff::new(&options);
+    let dials = Cell::new(0_u32);
+    let dial = || {
+        let next = dials.get().checked_add(1);
+        dials.set(next.assured("the test reads a few links"));
+    };
+    let sent = *subscription.borrow_and_update();
+    let wait = wait_to_send_again(
+        &mut subscription,
+        &sent,
+        CLASS,
+        dial,
+        &mut backoff,
+        &options,
+        never(),
+    );
+    let mut wait = std::pin::pin!(wait);
+    assert!(
+        timeout(Duration::from_millis(100), &mut wait)
+            .await
+            .is_err(),
+        "the pause is still running"
+    );
+    assert_eq!(dials.get(), 0, "a link that carries requests needs no dial");
+
+    member.lose();
+    assert!(
+        timeout(AN_HOUR, &mut wait).await.is_err(),
+        "a request whose link is down waits for it"
+    );
+    assert_eq!(dials.get(), 1, "the lost link is dialed");
+
+    // The target that came connects the classes it dials ahead, and none of them is this one.
+    member.establish(PoolClass::Relay);
+    assert!(
+        timeout(AN_HOUR, &mut wait).await.is_err(),
+        "a connection of another class does not carry the request"
+    );
+    assert_eq!(dials.get(), 2, "the target that came is dialed too");
+
+    member.establish(CLASS);
+    assert_eq!(wait.await, NextSend::Now);
+    assert_eq!(dials.get(), 2);
+}
+
 #[nervix_primitives::test(start_paused = true)]
 async fn what_ends_the_retries_ends_the_wait_whether_or_not_a_pause_runs() {
     let member = Member::connected();
@@ -307,6 +370,7 @@ async fn what_ends_the_retries_ends_the_wait_whether_or_not_a_pause_runs() {
             &mut subscription,
             &sent,
             CLASS,
+            dialed,
             &mut backoff,
             &options,
             ended,
@@ -868,6 +932,87 @@ fn a_stream_opening_reset_by_a_full_connection_is_opened_again_and_any_other_res
             RetryEnd::after(&reset(reason)),
             Some(RetryEnd::Unavoidable),
             "{reason}"
+        );
+    }
+}
+
+/// A lost connection leaves open how much of a stream's opening the peer took. A one-way stream only
+/// reads, so it is requested again. What the opening of a duplex stream did at the peer is its
+/// caller's to find out.
+#[test]
+fn a_lost_connection_requests_a_one_way_stream_again_and_ends_the_opening_of_a_duplex_one() {
+    let losses = || {
+        [
+            TransportError::Io(io::Error::from(io::ErrorKind::ConnectionReset)),
+            TransportError::Closed(NodeEndpoint::new("node-b", 7000)),
+        ]
+    };
+    for loss in losses() {
+        let error = RequestError::one_way_stream_with_cause(Report::new(loss), node_b(), "fetch");
+        assert_eq!(RetryEnd::after(&error), None, "{error:?}");
+        assert!(
+            matches!(
+                error.current_context(),
+                RequestError::StreamConnectionLost { .. }
+            ),
+            "{error:?}"
+        );
+    }
+    for loss in losses() {
+        let error = RequestError::stream_with_cause(Report::new(loss), node_b(), "drain");
+        assert_eq!(
+            RetryEnd::after(&error),
+            Some(RetryEnd::Unavoidable),
+            "{error:?}"
+        );
+    }
+}
+
+/// A later fetch of a one-way stream meets these failures the same way: the peer's own answer or
+/// reset, and a stream that breaks the bounds it declared.
+#[test]
+fn a_one_way_stream_that_is_refused_reset_or_damaged_ends_its_retries() {
+    let transport_failures = [
+        TransportError::from(h2::Error::from(h2::Reason::INTERNAL_ERROR)),
+        TransportError::Decode(String::from("no content length")),
+        TransportError::RemoteRejected {
+            status: http::StatusCode::BAD_REQUEST.as_u16(),
+            message: String::from("refused"),
+        },
+    ];
+    for failure in transport_failures {
+        let error =
+            RequestError::one_way_stream_with_cause(Report::new(failure), node_b(), "fetch");
+        assert_eq!(
+            RetryEnd::after(&error),
+            Some(RetryEnd::Unavoidable),
+            "{error:?}"
+        );
+    }
+    let damages = [
+        RequestError::StreamLengthMismatch {
+            node: node_b(),
+            request: "fetch",
+            declared: 2,
+            received: 1,
+        },
+        RequestError::StreamChunkBound {
+            node: node_b(),
+            request: "fetch",
+            received: 2,
+            limit: 1,
+        },
+        RequestError::StreamPreconditionChanged {
+            node: node_b(),
+            request: "fetch",
+        },
+    ];
+    for damage in damages {
+        let error = request_failure(damage);
+        assert_eq!(
+            RetryEnd::after(&error),
+            Some(RetryEnd::Unavoidable),
+            "{error:?}"
         );
     }
 }

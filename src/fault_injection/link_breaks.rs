@@ -2,8 +2,9 @@
 //!
 //! Layer: test harness, outside the product layer order.
 //!
-//! - **Owns.** The link break a scenario arms under the next request of one kind sent to one
-//!   node, and whether a sender took it and its link broke.
+//! - **Owns.** The link breaks a scenario arms under the next requests of one kind sent to one
+//!   node, before a request leaves or while its answer arrives, and whether senders took them and
+//!   their links broke.
 //! - **Depends on.** Typed node names and cancellation tokens.
 //! - **Must not know.** How a transport closes a connection, or what the request asks.
 
@@ -18,7 +19,8 @@ use nervix_primitives::{collections::DashMap, sync::CancellationToken};
 
 use super::FaultInjection;
 
-/// The kind of request under which a scenario breaks a link.
+/// The kind of request under which a scenario breaks a link: before a request is sent, and once a
+/// part of it has arrived for a fetch, whose answer is a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LinkBreakRequest {
     /// The check that a node sees a subscriber's interest.
@@ -29,13 +31,17 @@ pub enum LinkBreakRequest {
     RecordAcknowledgement,
     /// A node's report of its application progress to the leader it observes.
     ApplicationProgressReport,
+    /// The fetch of a copy a node keeps of what a graph node remembers, as a replica does.
+    StateCopy,
+    /// The fetch of what a graph node remembers of a key that moves to another partition.
+    MovedKeyState,
 }
 
-/// One-shot link breaks under the next request of one kind sent to a node, each keeping whether a
-/// sender took it and its link broke, so a scenario proves the break happened.
+/// Link breaks under the next requests of one kind sent to a node, each for one request, keeping
+/// whether a sender took it and its link broke, so a scenario proves the breaks happened.
 #[derive(Debug, Default)]
 pub(super) struct LinkBreaks {
-    breaks: DashMap<LinkBreakKey, LinkBreak, RandomState>,
+    breaks: DashMap<LinkBreakKey, ArmedLinkBreaks, RandomState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -44,49 +50,81 @@ struct LinkBreakKey {
     request: LinkBreakRequest,
 }
 
-/// Whether a link break is still armed, or which sender took it: the sender's transport cancels
-/// the token once the link broke.
-#[derive(Debug, Clone)]
-enum LinkBreak {
-    Armed,
-    Taken(CancellationToken),
+/// The link breaks a scenario armed for one node and request kind.
+#[derive(Debug)]
+struct ArmedLinkBreaks {
+    /// How many no sender has taken yet.
+    waiting: usize,
+    /// The ones senders took, each cancelled once its link broke.
+    taken: Vec<CancellationToken>,
+}
+
+impl ArmedLinkBreaks {
+    /// How many links broke so far.
+    fn broken(&self) -> usize {
+        self.taken
+            .iter()
+            .filter(|broken| broken.is_cancelled())
+            .count()
+    }
 }
 
 impl FaultInjection {
     /// Breaks the link under the next `request` any node sends to `receiver`: the sender's
-    /// transport closes the connection that request leased, before the request is sent.
+    /// transport closes the connection that request leased, before the request is sent, or once
+    /// the first chunk of a fetch has arrived.
     pub fn break_link_under_next(&self, receiver: ClusterNodeName, request: LinkBreakRequest) {
-        self.inner
-            .link_breaks
-            .breaks
-            .insert(LinkBreakKey { receiver, request }, LinkBreak::Armed);
+        self.break_link_under_each_of_next(receiver, request, 1);
+    }
+
+    /// Breaks the link under each of the next `count` requests of kind `request` to `receiver`, as
+    /// [`Self::break_link_under_next`] does under one.
+    pub fn break_link_under_each_of_next(
+        &self,
+        receiver: ClusterNodeName,
+        request: LinkBreakRequest,
+        count: usize,
+    ) {
+        self.inner.link_breaks.breaks.insert(
+            LinkBreakKey { receiver, request },
+            ArmedLinkBreaks {
+                waiting: count,
+                taken: Vec::new(),
+            },
+        );
     }
 
     /// Whether a sender took the link break armed for `request` to `receiver`, and its link broke.
     pub fn link_broke_under(&self, receiver: &ClusterNodeName, request: LinkBreakRequest) -> bool {
+        self.links_broken_under(receiver, request) > 0
+    }
+
+    /// Under how many requests of kind `request` to `receiver` links broke since the scenario
+    /// armed them.
+    pub fn links_broken_under(
+        &self,
+        receiver: &ClusterNodeName,
+        request: LinkBreakRequest,
+    ) -> usize {
         let key = LinkBreakKey {
             receiver: receiver.clone(),
             request,
         };
-        self.inner
-            .link_breaks
-            .breaks
-            .get(&key)
-            .is_some_and(|link_break| match &*link_break {
-                LinkBreak::Armed => false,
-                LinkBreak::Taken(broken) => broken.is_cancelled(),
-            })
+        match self.inner.link_breaks.breaks.get(&key) {
+            Some(armed) => armed.broken(),
+            None => 0,
+        }
     }
 
-    /// Takes the link break armed for `request` to `receiver` when one is still armed, and returns
-    /// the token the sender's transport cancels once the link broke.
+    /// Takes a link break armed for `request` to `receiver` when one is left, and returns the token
+    /// to cancel once the link broke.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             bounded,
-            reason = "a sender takes the one link break a scenario armed under its next request",
+            reason = "a sender takes one link break a scenario armed under its next requests",
             key = "one test receiver and request kind",
-            bound = "one keyed write and a one-shot transition; no guard across await"
+            bound = "one keyed write per armed break; no guard across await"
         )
     )]
     pub(crate) fn take_link_break(
@@ -98,12 +136,10 @@ impl FaultInjection {
             receiver: receiver.clone(),
             request,
         };
-        let mut link_break = self.inner.link_breaks.breaks.get_mut(&key)?;
-        let LinkBreak::Armed = *link_break else {
-            return None;
-        };
+        let mut armed = self.inner.link_breaks.breaks.get_mut(&key)?;
+        armed.waiting = armed.waiting.checked_sub(1)?;
         let broken = CancellationToken::new();
-        *link_break = LinkBreak::Taken(broken.clone());
+        armed.taken.push(broken.clone());
         Some(broken)
     }
 }

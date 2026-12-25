@@ -202,6 +202,29 @@ impl ResolvedParametrizerPartitions {
                 .assured("a remainder modulo a 16-bit count is below that count"),
         )
     }
+
+    /// Whether a key this layout gives to `unit` can be one that `next` gives to `target`.
+    ///
+    /// Each layout places a key by the remainder its seed leaves when it is divided by the number
+    /// of partitions. Two remainders belong to one seed exactly when they agree in the greatest
+    /// common divisor of the two numbers.
+    pub fn may_move(self, unit: Unit, next: Self, target: Unit) -> bool {
+        let mut shared = u32::from(self.count().get());
+        let mut divisor = u32::from(next.count().get());
+        while divisor != 0 {
+            (shared, divisor) = (divisor, shared % divisor);
+        }
+        Self::remainder(unit) % shared == Self::remainder(target) % shared
+    }
+
+    /// The remainder the seeds of the keys of `unit` leave: its partition number, and none for the
+    /// one unit of a parametrizer that divides nothing.
+    fn remainder(unit: Unit) -> u32 {
+        match unit.kind() {
+            crate::UnitKind::Partition(index) => index,
+            crate::UnitKind::Single | crate::UnitKind::Instance(_) => 0,
+        }
+    }
 }
 
 /// A parametrizer's `MAX BRANCHES` divided among the partitions of a resolved layout.

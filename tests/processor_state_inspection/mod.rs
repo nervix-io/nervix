@@ -21,6 +21,7 @@ use serde_json::Value;
 use crate::{
     ScenarioWorld, docstring, expand_placeholders,
     materialized_state_inspection::{DescribedCounts, describe_entity, table_cell_json},
+    state_reads_in_key_order::reply,
 };
 
 /// Columns whose values are domain times decided when the processor received or will release a
@@ -46,7 +47,29 @@ struct DisplayedRow {
     partition: Option<u32>,
     branch: Value,
     fields: serde_json::Map<String, Value>,
-    ordering_key: Option<serde_json::Map<String, Value>>,
+    /// The key the row carries after its `state` columns, under the name of its scope:
+    /// `ordering_key` or `correlation_key`.
+    key: Option<(&'static str, serde_json::Map<String, Value>)>,
+}
+
+/// The name a key column's scope displays under, or `None` for a column outside every key.
+fn key_scope_name(scope: StateTableColumnScope) -> Option<&'static str> {
+    match scope {
+        StateTableColumnScope::OrderingKey => Some(nervix_models::ORDERING_KEY_SCOPE),
+        StateTableColumnScope::CorrelationKey => Some(nervix_models::CORRELATION_KEY_SCOPE),
+        StateTableColumnScope::Partition
+        | StateTableColumnScope::Branch
+        | StateTableColumnScope::State => None,
+    }
+}
+
+/// The key column scope a step names by its role: `ordering` or `correlation`.
+fn key_column_scope(role: &str) -> StateTableColumnScope {
+    match role {
+        "ordering" => StateTableColumnScope::OrderingKey,
+        "correlation" => StateTableColumnScope::CorrelationKey,
+        other => panic!("unknown key role {other:?}; use ordering or correlation"),
+    }
 }
 
 fn statement_kind(kind: &str) -> &'static str {
@@ -159,13 +182,14 @@ fn displayed_table_rows(table: &StateTablePage) -> Vec<DisplayedRow> {
         .filter(|(_, column)| column.scope == StateTableColumnScope::State)
         .map(|(index, column)| (index, column.field.name.as_str()))
         .collect();
-    let key_indices: Vec<(usize, &str)> = table
-        .columns
-        .iter()
-        .enumerate()
-        .filter(|(_, column)| column.scope == StateTableColumnScope::OrderingKey)
-        .map(|(index, column)| (index, column.field.name.as_str()))
-        .collect();
+    let mut key_scope = None;
+    let mut key_indices: Vec<(usize, &str)> = Vec::new();
+    for (index, column) in table.columns.iter().enumerate() {
+        if let Some(scope) = key_scope_name(column.scope) {
+            key_scope = Some(scope);
+            key_indices.push((index, column.field.name.as_str()));
+        }
+    }
     let mut rows = Vec::new();
     for frame in &table.frames {
         assert!(
@@ -204,27 +228,28 @@ fn displayed_table_rows(table: &StateTablePage) -> Vec<DisplayedRow> {
                     );
                 }
             }
-            let ordering_key = if key_indices.is_empty() {
-                None
-            } else {
-                let mut key = serde_json::Map::new();
-                for &(index, name) in &key_indices {
-                    if let Some(cell) = row.get(index)
-                        && !matches!(cell, CellView::Null)
-                    {
-                        key.insert(
-                            name.to_owned(),
-                            table_cell_json(cell, &table.columns[index].field.ty),
-                        );
+            let key = match key_scope {
+                None => None,
+                Some(scope) => {
+                    let mut key = serde_json::Map::new();
+                    for &(index, name) in &key_indices {
+                        if let Some(cell) = row.get(index)
+                            && !matches!(cell, CellView::Null)
+                        {
+                            key.insert(
+                                name.to_owned(),
+                                table_cell_json(cell, &table.columns[index].field.ty),
+                            );
+                        }
                     }
+                    Some((scope, key))
                 }
-                Some(key)
             };
             rows.push(DisplayedRow {
                 partition,
                 branch,
                 fields,
-                ordering_key,
+                key,
             });
         }
     }
@@ -296,34 +321,32 @@ fn section_rows(state: &StateInspection, name: &str) -> Vec<Value> {
                 row.fields.remove(column);
             }
         }
-        let displayed = match row.ordering_key {
-            Some(key) => {
-                serde_json::json!({"branch": row.branch, "fields": row.fields, "ordering_key": key})
-            }
-            None => serde_json::json!({"branch": row.branch, "fields": row.fields}),
-        };
+        let mut displayed = serde_json::json!({"branch": row.branch, "fields": row.fields});
+        if let Some((scope, key)) = row.key {
+            displayed[scope] = Value::Object(key);
+        }
         rows.push(displayed);
     }
     rows
 }
 
 /// Every row of the table, in page order and with all of its columns.
-fn complete_rows(state: &StateInspection) -> Vec<String> {
+pub(crate) fn complete_rows(state: &StateInspection) -> Vec<String> {
     let StateInspectionResult::Table(table) = &state.result else {
         panic!("expected a flat state table: {state:?}");
     };
     let mut rows = Vec::new();
     for row in displayed_table_rows(table) {
-        rows.push(
-            serde_json::to_string(&serde_json::json!({
-                "table": table.table.as_str(),
-                "partition": row.partition,
-                "branch": row.branch,
-                "fields": row.fields,
-                "ordering_key": row.ordering_key,
-            }))
-            .assured("a displayed row serializes"),
-        );
+        let mut displayed = serde_json::json!({
+            "table": table.table.as_str(),
+            "partition": row.partition,
+            "branch": row.branch,
+            "fields": row.fields,
+        });
+        if let Some((scope, key)) = row.key {
+            displayed[scope] = Value::Object(key);
+        }
+        rows.push(serde_json::to_string(&displayed).assured("a displayed row serializes"));
     }
     rows
 }
@@ -425,10 +448,7 @@ async fn execute(world: &ScenarioWorld, client: &str, statement: String) -> Comm
         .get(client)
         .unwrap_or_else(|| panic!("client {client:?} must be connected"))
         .clone();
-    client
-        .execute(statement.clone())
-        .await
-        .unwrap_or_else(|error| panic!("the public read completes: {statement}: {error}"))
+    reply(&client, &statement).await
 }
 
 fn record(world: &mut ScenarioWorld, outcome: CommandOutcome) {
@@ -572,12 +592,17 @@ fn rows_by_branch(rows: &[Value]) -> BTreeMap<String, Vec<String>> {
     branches
 }
 
-/// The table's `ordering_key` columns are the named fields of the key, in the key schema's order,
-/// each under its declared name, after every `state` column.
-#[then(
-    expr = "the last processor state section {string} ends with the ordering key fields {string}"
-)]
-async fn ends_with_ordering_key_fields(world: &mut ScenarioWorld, name: String, expected: String) {
+/// The table's key columns, `ordering_key` or `correlation_key` by the key's `role`, are the named
+/// fields of the key, in the key schema's order, each under its declared name, after every `state`
+/// column.
+#[then(expr = "the last processor state section {string} ends with the {word} key fields {string}")]
+async fn ends_with_key_fields(
+    world: &mut ScenarioWorld,
+    name: String,
+    role: String,
+    expected: String,
+) {
+    let scope = key_column_scope(&role);
     let state = read_last_entity_table(world, &name).await;
     let StateInspectionResult::Table(table) = &state.result else {
         panic!("expected a flat state table: {state:?}");
@@ -587,11 +612,7 @@ async fn ends_with_ordering_key_fields(world: &mut ScenarioWorld, name: String, 
     let first_key = table.columns.len() - expected.len();
     let mut names = Vec::with_capacity(expected.len());
     for column in &table.columns[first_key..] {
-        assert_eq!(
-            column.scope,
-            StateTableColumnScope::OrderingKey,
-            "{column:?}"
-        );
+        assert_eq!(column.scope, scope, "{column:?}");
         names.push(column.field.name.as_str());
     }
     assert_eq!(
@@ -601,23 +622,26 @@ async fn ends_with_ordering_key_fields(world: &mut ScenarioWorld, name: String, 
     assert!(
         table.columns[..first_key]
             .iter()
-            .all(|column| column.scope != StateTableColumnScope::OrderingKey),
-        "the key's fields are the table's only ordering key columns: {:?}",
+            .all(|column| key_scope_name(column.scope).is_none()),
+        "the key's fields are the table's only key columns: {:?}",
         table.columns
     );
 }
 
-/// How many rows hold a typed null in one optional field of their ordering key.
+/// How many rows hold a typed null in one optional field of their key, `ordering` or
+/// `correlation` by its role.
 #[then(
-    expr = "the last processor state section {string} has {int} null cells in ordering key field \
+    expr = "the last processor state section {string} has {int} null cells in {word} key field \
             {string}"
 )]
-async fn null_ordering_key_cells(
+async fn null_key_cells(
     world: &mut ScenarioWorld,
     name: String,
     expected: usize,
+    role: String,
     field: String,
 ) {
+    let scope = key_column_scope(&role);
     let state = read_last_entity_table(world, &name).await;
     let StateInspectionResult::Table(table) = &state.result else {
         panic!("expected a flat state table: {state:?}");
@@ -625,11 +649,8 @@ async fn null_ordering_key_cells(
     let index = table
         .columns
         .iter()
-        .position(|column| {
-            column.scope == StateTableColumnScope::OrderingKey
-                && column.field.name.as_str() == field
-        })
-        .unwrap_or_else(|| panic!("table {name:?} has no ordering_key.{field} column"));
+        .position(|column| column.scope == scope && column.field.name.as_str() == field)
+        .unwrap_or_else(|| panic!("table {name:?} has no {role} key field {field:?}"));
     assert!(
         table.columns[index].field.optional,
         "only an optional key field holds a null"
@@ -783,6 +804,8 @@ fn never_carries(world: &ScenarioWorld, secrets: &[&String]) {
     assert!(frames > 0, "the inspection returned rows to check");
 }
 
+/// Reads the state one row per page. Only the page that ends the read may find no row left: a page
+/// that leaves partitions unread carries a continuation whether or not they hold a row.
 #[then(
     expr = "client {string} reads {word} {string} state one row per page with unchanged complete \
             counts"
@@ -835,7 +858,10 @@ async fn pages(world: &mut ScenarioWorld, client: String, kind: String, name: St
             panic!("expected a table: {state:?}");
         };
         let rows = complete_rows(state);
-        assert_eq!(rows.len(), 1, "every page returns exactly one row");
+        assert!(
+            rows.len() == 1 || (rows.is_empty() && table.continuation.is_none()),
+            "every page that goes on returns exactly one row, got {rows:?}"
+        );
         observed.extend(rows);
         assert!(
             observed.len() <= expected.len(),
@@ -849,17 +875,16 @@ async fn pages(world: &mut ScenarioWorld, client: String, kind: String, name: St
     assert_eq!(sorted(observed), expected);
 }
 
-/// What reading every page of a processor's state at the node's default row bound returned.
+/// What reading a processor's state to its end at the node's default row bound returned.
 struct DefaultLimitRead {
-    pages: usize,
-    /// Every returned retained row, in page order.
+    /// Every returned retained row, in the order of the read.
     rows: Vec<String>,
     /// The complete row count reported by DESCRIBE.
     total: u64,
 }
 
 impl DefaultLimitRead {
-    /// Requires the pages to have returned every row the read holds, each once.
+    /// Requires the read to have returned every row the processor holds, each once.
     fn assert_every_row_once(&self, client: &str) {
         let mut distinct = sorted(self.rows.clone());
         distinct.dedup();
@@ -871,27 +896,31 @@ impl DefaultLimitRead {
         assert_eq!(
             u64::try_from(self.rows.len()).assured("bounded rows"),
             self.total,
-            "the pages returned every row to client {client:?}"
+            "the read returned every row to client {client:?}"
         );
     }
 }
 
-/// Reads every page of a processor's state at the node's default row bound. Every page must answer
-/// with at least one row, so a page that ends early still returns what fits and a continuation.
+/// The rows one reply takes when a node starts without a bound of its own.
+fn default_row_bound() -> usize {
+    nervix_models::StateInspectionSettings::default()
+        .max_rows
+        .value()
+        .get()
+}
+
+/// Reads a processor's state to its end at the node's default row bound. Every reply that goes on
+/// must carry at least one row. The reply that ends the read may find no row left.
 async fn read_at_default_limit(
     world: &ScenarioWorld,
     client: &str,
     kind: &str,
     name: &str,
 ) -> DefaultLimitRead {
-    let limit = nervix_models::StateInspectionSettings::default()
-        .max_rows
-        .value()
-        .get();
+    let limit = default_row_bound();
     let stmt_kind = statement_kind(kind);
     let table_name = primary_table(kind);
     let mut rows = Vec::new();
-    let mut pages = 0_usize;
     let mut after = None::<String>;
     let entity = loop {
         nervix_primitives::task::consume_budget().await;
@@ -906,7 +935,7 @@ async fn read_at_default_limit(
         let outcome = execute(world, client, statement).await;
         assert!(
             outcome.succeeded(),
-            "every page of the read answers client {client:?}: {}",
+            "every reply of the read answers client {client:?}: {}",
             outcome.message
         );
         let state = outcome
@@ -917,9 +946,11 @@ async fn read_at_default_limit(
             panic!("expected a table: {state:?}");
         };
         let returned = complete_rows(state);
-        assert!(!returned.is_empty(), "every page returns at least one row");
+        assert!(
+            !returned.is_empty() || table.continuation.is_none(),
+            "every reply that goes on returns at least one row"
+        );
         rows.extend(returned);
-        pages += 1;
         match &table.continuation {
             Some(token) => after = Some(token.clone()),
             None => break state.entity.clone(),
@@ -931,12 +962,12 @@ async fn read_at_default_limit(
     } else {
         described.rows
     };
-    DefaultLimitRead { pages, rows, total }
+    DefaultLimitRead { rows, total }
 }
 
 /// The client that reads from `node` for a step every node takes, connected on first use and named
 /// after the node.
-async fn node_reader(world: &mut ScenarioWorld, node: &str) -> String {
+pub(crate) async fn node_reader(world: &mut ScenarioWorld, node: &str) -> String {
     let client = format!("{node}-reader");
     if !world.transaction_clients.contains_key(&client) {
         crate::connect_named_client_to_node(
@@ -976,29 +1007,36 @@ async fn every_node_holds(
     }
 }
 
-/// Reads every page of a processor's state from a client of each cluster node at the node's
-/// default row bound, and requires each node's read to take more than one page, so a page whose
-/// rows the owner's bulk memory cannot hold whole still returns what fits and a continuation,
-/// whether the owner presents it or sends it to another node.
+/// Reads a processor's state from a client of each cluster node at the node's default row bound,
+/// and requires each read to return every row once although its owner answered it in several pages.
+/// A page whose rows the owner's bulk memory cannot hold whole carries what fits, and the read goes
+/// on with the next page, whether the owner presents the rows or sends them to another node.
 #[then(
-    expr = "a client of every node reads {word} {string} state at the default limit in more than \
-            one page with unchanged complete counts"
+    expr = "a client of every node reads {word} {string} state at the default limit with every \
+            row once from more than one page of its owner"
 )]
-async fn every_node_reads_in_pages(world: &mut ScenarioWorld, kind: String, name: String) {
+async fn every_node_reads_in_owner_pages(world: &mut ScenarioWorld, kind: String, name: String) {
     let name = expand_placeholders(world, &name);
+    let entity = last_state(world)
+        .entity
+        .domain_node()
+        .assured("a processor inspection names a domain node")
+        .clone();
     for node in world.cluster().node_ids() {
         let client = node_reader(world, &node).await;
+        world.fault_injection.count_examined_state(entity.clone());
         let read = read_at_default_limit(world, &client, &kind, &name).await;
+        let examined = world.fault_injection.examined_state(&entity);
         assert!(
-            read.pages > 1,
-            "client {client:?} read every row in one page"
+            examined.pages > 1,
+            "one page of the owner held every row for client {client:?}"
         );
         read.assert_every_row_once(&client);
     }
 }
 
-/// Reads every page of a processor's state from a client of each cluster node at the node's
-/// default row bound, and requires each node's pages to return every row once.
+/// Reads a processor's state to its end from a client of each cluster node at the node's default row
+/// bound, and requires each node's read to return every row once.
 #[then(
     expr = "a client of every node reads {word} {string} state at the default limit with every \
             row once"
@@ -1016,6 +1054,10 @@ async fn every_node_reads_every_row(world: &mut ScenarioWorld, kind: String, nam
 #[then(expr = "the owner reads {word} {string} state in one page with every row once")]
 async fn owner_reads_in_one_page(world: &mut ScenarioWorld, kind: String, name: String) {
     let entity = last_state(world).entity.clone();
+    let read_entity = entity
+        .domain_node()
+        .assured("a processor inspection names a domain node")
+        .clone();
     let owner = describe_entity(world, &entity)
         .await
         .single_or_first_owner()
@@ -1023,8 +1065,12 @@ async fn owner_reads_in_one_page(world: &mut ScenarioWorld, kind: String, name: 
         .to_owned();
     let name = expand_placeholders(world, &name);
     let client = node_reader(world, &owner).await;
+    world
+        .fault_injection
+        .count_examined_state(read_entity.clone());
     let read = read_at_default_limit(world, &client, &kind, &name).await;
-    assert_eq!(read.pages, 1, "the complete page fits on its owner");
+    let examined = world.fault_injection.examined_state(&read_entity);
+    assert_eq!(examined.pages, 1, "the complete page fits on its owner");
     read.assert_every_row_once(&client);
 }
 
@@ -1086,19 +1132,36 @@ async fn save_page(world: &mut ScenarioWorld, client: String, kind: String, name
 
 #[when(expr = "client {string} resumes the saved {word} {string} state page")]
 async fn resume(world: &mut ScenarioWorld, client: String, kind: String, name: String) {
+    read_behind_saved_page(world, &client, &kind, &name, 1).await;
+}
+
+#[when(expr = "client {string} reads everything behind the saved {word} {string} state page")]
+async fn read_the_rest(world: &mut ScenarioWorld, client: String, kind: String, name: String) {
+    // A continuation resumes only behind an explicit LIMIT, here the node's default bound.
+    read_behind_saved_page(world, &client, &kind, &name, default_row_bound()).await;
+}
+
+/// Reads at most `limit` rows behind the saved page.
+async fn read_behind_saved_page(
+    world: &mut ScenarioWorld,
+    client: &str,
+    kind: &str,
+    name: &str,
+    limit: usize,
+) {
     let token = world
         .processor_state_observations
         .continuation
         .clone()
         .assured("a page was saved before it is resumed");
     let statement = format!(
-        "SHOW {} {} STATE {} LIMIT 1 AFTER '{}' FORMAT JSON;",
-        statement_kind(&kind),
-        expand_placeholders(world, &name),
-        primary_table(&kind),
+        "SHOW {} {} STATE {} LIMIT {limit} AFTER '{}' FORMAT JSON;",
+        statement_kind(kind),
+        expand_placeholders(world, name),
+        primary_table(kind),
         token.replace('\'', "''")
     );
-    let outcome = execute(world, &client, statement).await;
+    let outcome = execute(world, client, statement).await;
     record(world, outcome);
 }
 

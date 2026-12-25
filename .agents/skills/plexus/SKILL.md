@@ -80,6 +80,11 @@ pull consumer an operator provisioned, which acknowledges each delivery. Give th
 ingestor's client a positive `max_pull_bytes` in its `INGESTOR` block. Read
 [Ingestors → NATS](../../../docs/src/ingestors.md#nats) for the client's authentication and TLS
 keys, the consumer checks, the pull byte limit, redelivery and what a stream keeps.
+For an alteration that pauses a push ingestor, read
+[Quiesce Modes](../../../docs/src/ingestors.md#quiesce-modes).
+A graph-only change can reuse its subscription or socket on the same node when the original
+listener has no rate limit. A change that needs a new subscription closes the old one first,
+so check whether the source retains input while neither listener is connected.
 For NATS publication, choose `NATS SUBJECT EMITTER` with `MODE NO ACK` and a required
 `ON LOST IN FLIGHT` action after its retry policy for Core NATS. Choose `RESEND`,
 `ASSUME DELIVERED` or `FAIL`. Choose `NATS STREAM EMITTER` with a provisioned `STREAM`, a literal
@@ -244,33 +249,41 @@ Creation Coverage section for which form creates each statement.
 
 For materialized relay inspection, read [Relay → Inspect Materialized State](../../../docs/src/relay.md#inspect-materialized-state)
 for required table name (`record`), `WHERE` filtering over `partition` (`U32`), `branch.<field>`,
-and `state.<column>`, `LIMIT/AFTER` and `FORMAT` clause order, typed flat-table rows, sensitivity
-and stale continuations. Use `DESCRIBE RELAY <relay>` for per-unit branch, row, byte and resident
-memory counts.
+and `state.<column>`, `LIMIT/AFTER` and `FORMAT` clause order, typed flat-table rows and their
+order, sensitivity and continuations. Use `DESCRIBE RELAY <relay>` for per-unit branch, row, byte
+and resident memory counts.
 Before explaining a refusal (including `unknown_table`, `unknown_column`, `invalid_condition`), a
 count or a continuation of any `SHOW ... STATE` read, read
 [State Inspection](../../../docs/src/state-inspection.md) for how the read is answered. A
-continuation is sealed: pass it back verbatim, never decode or build one, and expect
-`stale_continuation` after `ROTATE CONTINUATION SECRET;`, which [State Inspection →
-Continuations](../../../docs/src/state-inspection.md#continuations) describes.
+continuation is sealed: pass it back verbatim, never decode or build one. To read a whole table, go
+on with `AFTER` until a reply carries no continuation, also after a reply with few rows or none. A
+change of the state does not end a read; a change of the schema or of the partition count and
+`ROTATE CONTINUATION SECRET;` do, with `stale_continuation`, as [State Inspection →
+Continuations](../../../docs/src/state-inspection.md#continuations) describes. For a cheap question
+about part of a branch key, fix the key's first fields, as [Filtering with WHERE and
+seeks](../../../docs/src/state-inspection.md#filtering-with-where-and-seeks) explains.
 For stateful processor tables (`keys`, `pending`, `left`/`right`, `rows`/`header`/`accumulators`,
 `header`/`state`), read [Processors → Inspect Held Rows](../../../docs/src/processors.md#inspect-held-rows)
 and sibling inspection sections; all six non-WASM statements use `STATE <table> [WHERE <condition>]`
 and reject `FOR` clauses (only `SHOW WASM PROCESSOR` and `RESET WASM PROCESSOR` use `FOR`). A
-reorderer's `pending` table carries each row's key as `ordering_key.<field>` columns, under the key
-schema's exact field names, beside the row's own `state.<column>` columns even when the names
-coincide, and `WHERE` reads them the same way. Read the CLI chapter for one-shot JSON output;
-programs consume `CommandOutcome.state` directly.
+reorderer's `pending` table carries each row's key as `ordering_key.<field>` columns, and a
+correlator's `left` and `right` tables carry the key each record waits under as
+`correlation_key.<field>` columns, under the key schema's exact field names, beside the row's own
+`state.<column>` columns even when the names coincide, and `WHERE` reads them the same way. Read
+the CLI chapter for one-shot JSON output; programs consume `CommandOutcome.state` directly.
 
 To remove wrong rows from a running graph, use `DELETE DEDUPLICATOR <name> STATE keys [WHERE
-<condition>] [CANCEL AFTER <duration>];` or `DELETE RELAY <name> MATERIALIZED STATE record ...;`. Run
-the `SHOW` with the same condition first, because without `WHERE` every row of every branch goes. No
-other state table accepts a change. Send the statement outside a transaction. Read [Processors →
+<condition>] [CANCEL AFTER <duration>];` or `DELETE RELAY <name> MATERIALIZED STATE record ...;`. To
+correct a relay's record in place, use `UPDATE RELAY <name> MATERIALIZED STATE record SET <field> =
+<expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`. Run the `SHOW` with the same
+condition first, because without `WHERE` the statement changes every row of every branch. No other
+state table accepts a change. Send the statement outside a transaction. Read [Processors →
 Delete Remembered Keys](../../../docs/src/processors.md#delete-remembered-keys), [Relay → Delete
-Materialized Records](../../../docs/src/relay.md#delete-materialized-records) and [State Inspection →
-Changing State](../../../docs/src/state-inspection.md#changing-state) for partial results, lost
-owners, alterations during the statement and what consumers do without a record. Programs read
-`CommandOutcome.state_change`, which is present on a failed command too.
+Materialized Records](../../../docs/src/relay.md#delete-materialized-records), [Relay → Correct A
+Materialized Record](../../../docs/src/relay.md#correct-a-materialized-record) and [State Inspection →
+Changing State](../../../docs/src/state-inspection.md#changing-state) for what a `SET` list reads and
+sets, partial results, lost owners, alterations during the statement and what consumers do without a
+record. Programs read `CommandOutcome.state_change`, which is present on a failed command too.
 
 For Model, domain, logical resource and user metadata, read [Entity Labels](../../../docs/src/entity-labels.md)
 for supported targets, limits, staged resource and Model reads, and administrative admission.
@@ -488,8 +501,8 @@ statement must select that same domain. Transactions and commit progress are rep
 resumable, but their content is deliberately limited to that domain's model mutations, domain
 configuration/lifecycle, `CREATE RESOURCE`, and `RESET WASM PROCESSOR ... STATE`. Keep
 `CREATE DOMAIN`, `CREATE USER`, other read-only statements, subscriptions, `USE`,
-`ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, `DELETE ... STATE`, resource uploads, backups, restores,
-and node administration outside the transaction. Plan restore capacity for independently admitted archive
+`ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, `DELETE ... STATE`, `UPDATE ... STATE`, resource uploads,
+backups, restores, and node administration outside the transaction. Plan restore capacity for independently admitted archive
 metadata and streamed checkpoint I/O, following the backup guidance in `references/configuring-nervix.md`.
 Size node memory for every execution pool, including active snapshots and optional retained materialized-source reads;
 the default startup requirement is 2,787 MiB, including both database caches but not their memtables, which need
@@ -769,7 +782,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     `CASE` without `ELSE`) reaches a required field only through `coalesce`;
   - every route whose functions can fail has an `ON EVALUATION ERROR` arm, or one that covers it,
     which also receives a failed ingestor `PARAMETRIZED BY ... SET`, and expressions that can fail
-    stay out of deduplication and reorderer keys, `CORRELATE WHERE`, inferencer `INPUTS`, and a
+    stay out of deduplication, reorderer and correlator keys, inferencer `INPUTS`, and a
     reingestor's `PARAMETRIZED BY ... SET`, which have no error route;
   - equality and membership return required `BOOL`. Two `NULL` values compare equal, a simple
     `CASE` can match `WHEN NULL`, and `IN` sets can contain `NULL` alongside constants of the
@@ -874,6 +887,15 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   whatever order the construction writes them in; nulls first, lists element by element with a
   proper prefix first, and equal keys in arrival order. A change to the key, including an edit of the
   key schema's fields, releases the held rows under the old key before the new one applies.
+- Pair correlator records by a key: `CORRELATE BY SCHEMA <schema> LEFT <construction> RIGHT
+  <construction>`, where each side writes `INHERIT`, ordered `SET` assignments, or both, from its
+  own record only. A left `SET` reads `left.field` and a right `SET` reads `right.field`; either
+  may read `output.field` it set earlier, and neither reads a bare name, `input` or the other side.
+  Put every rule that must hold between a pair, such as an equal amount, into the key as a field
+  both sides write; normalize references with functions on each side, such as `lower`. Two records
+  pair only when every key field is equal: two nulls are equal, lists compare element by element in
+  order. A key that cannot be computed fails only the arriving record. See [Processors →
+  Correlator](../../../docs/src/processors.md#correlator).
 - Treat JSON, CBOR, and AVRO wire schemas as distinct entity kinds. Their names may coincide, so
   creation, alteration and addressing must select the exact format. For codec reference syntax,
   follow `Schemas And Codecs` → `Codecs`; its head supplies the wire format.
@@ -1311,7 +1333,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `WASM Processor Guests` for the meaning of each revision.
 - Write error arms as `ON <class> ERROR [WHERE <condition>] <action> ... [RETHROW]` after a route's
   `FLUSH`, or an emitter's, or once before a node's first `TO` for the node's own failures before
-  any route (codec, `RATE LIMIT`, admission, `FILTER WHERE`, keys, `CORRELATE WHERE`, window
+  any route (codec, `RATE LIMIT`, admission, `FILTER WHERE`, keys, `CORRELATE BY` keys, window
   admission, WASM guest failures); a generator has no list of its own. The two lists are
   independent: what a route's arms rethrow or miss never reaches the node's arms. Always write the
   class: `ANY`, `REJECTED`, `FAILED` or one error

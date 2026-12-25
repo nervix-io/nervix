@@ -228,6 +228,7 @@ impl UnfoldingDomain {
             parametrized_senders: entrypoints.senders,
             quiesce,
             shutdown,
+            shutdown_sender: nervix_primitives::sync::StdWeak::new(),
             cut: self.cut.clone(),
             unit: Unit::SINGLE,
             readiness: self.runtime.prepare_ingestor_readiness(
