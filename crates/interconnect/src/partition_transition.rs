@@ -514,8 +514,8 @@ pub struct ChangedUnitHoldings {
     pub holdings: UnitHoldingsRevision,
 }
 
-/// The units of a [`PartitionHoldingsAwaitedRequest`] whose holdings changed. Empty when the
-/// answering node stops before any changed, so the asking node asks its next run instead.
+/// The units of a [`PartitionHoldingsAwaitedRequest`] whose holdings changed. A node that stops
+/// answers too, as long as it runs.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PartitionHoldingsAwaitedResponse {
     pub changed: Vec<ChangedUnitHoldings>,

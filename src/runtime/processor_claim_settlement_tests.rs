@@ -4,10 +4,10 @@
 //!
 //! - **Owns.** Tests of the order an installed claim follows (the branch begins, a stored lifecycle
 //!   names its key, the key's input runs, its holder is asked to forget it), of what the unit's
-//!   stop, handoff and drop do with a claim that still waits, of the forgets a restored unit still
-//!   owes, and of the keys a restored unit leaves out because it gave them away; and the partitioned
-//!   window unit, driven or running, that the tests of a holder's forgets and of outdated copies
-//!   share.
+//!   stop, handoff and drop do with a claim that still waits, of the input it refuses once a node
+//!   that a claim needs is lost, of the forgets a restored unit still owes, and of the keys a
+//!   restored unit leaves out because it gave them away; and the partitioned window unit, driven or
+//!   running, that the tests of a holder's forgets and of outdated copies share.
 //! - **Depends on.** The window fixture of the processor restore tests, the production partition
 //!   moves and supervisor loop, and the runtime's executor fixtures.
 //! - **Must not know.** How a holder releases or forgets a key, or how state travels between nodes.
@@ -40,7 +40,10 @@ use crate::runtime::{
     branch_runtime::persist_branch_lru_snapshot,
     claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
     entity_drop::DiscardedWorkCounts,
-    partition_claims::{CatalogedKey, ForgetPage, ReadCatalog, UnitPartitionTransition},
+    lost_owners::LOST_OWNER_REFUSAL,
+    partition_claims::{
+        CatalogedKey, ForgetPage, PartitionClaimError, ReadCatalog, UnitPartitionTransition,
+    },
     partition_holdings::HolderReply,
     processor_branch_task::ProcessorBranchInput,
     processor_partition_moves::{
@@ -686,6 +689,15 @@ async fn seek(
         .await
         .expect("the unit takes the lookup");
     found
+}
+
+/// Asserts that an input goes back to its source because a node that has to help move the input's
+/// key is lost.
+async fn assert_refused_for_a_lost_owner(completion: AckCompletion) {
+    assert_eq!(
+        ack_outcome(completion).await,
+        AckOutcome::NoAck(LOST_OWNER_REFUSAL.to_string())
+    );
 }
 
 /// Reports `progress` to the unit's task, as one of its claim tasks does.
@@ -1609,6 +1621,51 @@ async fn a_unit_that_claimed_nothing_before_reads_no_catalog_at_its_start() {
             ClaimProgress::CatalogRead(Err(_))
         ))
     ));
+}
+
+/// While every node stops, a node that has to help move a key can be gone for good. The unit then
+/// refuses the input that waits for the key, which its source sends again. The key's holder stays
+/// known, so the next input asks for the key's state again instead of beginning without it.
+#[nervix_primitives::test]
+async fn a_unit_refuses_the_input_of_a_key_once_a_node_that_has_to_help_move_it_is_lost() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let beta = tenant("beta");
+    let lost = || {
+        Report::new(PartitionClaimError::OwnerLost {
+            entity: unit.fixture.template.owner.node.clone(),
+        })
+    };
+
+    let unread = unit.send(&input, &beta, 10).await;
+    // A checkpoint takes every queued input before it answers.
+    processor
+        .checkpoint()
+        .await
+        .expect("the processor checkpoints its branches");
+    report(&processor, ClaimProgress::CatalogRead(Err(lost()))).await;
+    assert_refused_for_a_lost_owner(unread).await;
+    unit.until_counts(UnitPartitionCounts::default()).await;
+
+    let unclaimed = unit.send(&input, &beta, 20).await;
+    report_catalog(&processor, &[&beta]).await;
+    unit.until_counts(ONE_CLAIM).await;
+    let failed = ClaimProgress::Claimed {
+        key: beta.clone(),
+        result: Err(lost()),
+        offer: None,
+    };
+    report(&processor, failed).await;
+    assert_refused_for_a_lost_owner(unclaimed).await;
+    unit.until_counts(UnitPartitionCounts::default()).await;
+
+    let next = unit.send(&input, &beta, 30).await;
+    unit.until_counts(ONE_CLAIM).await;
+    report(&processor, installed_claim(&beta, 4)).await;
+    unit.until_window_holds(&beta, &[30]).await;
+    assert_eq!(ack_outcome(next).await, AckOutcome::Ack);
+    processor.stop().await;
 }
 
 /// The unit's loop saves the lifecycle beside its other work. While the save waits for memory the

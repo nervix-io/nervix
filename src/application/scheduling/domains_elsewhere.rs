@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** Judging which domains other nodes go on running once this one is gone, and telling
 //!   this node's save of every change for as long as the save runs.
-//! - **Depends on.** The member runs placement counts on, the live nodes, the committed schedule
-//!   and the save the runtime runs.
+//! - **Depends on.** The member runs placement counts on, the live nodes, the voters that stay, the
+//!   committed schedule and the save the runtime runs.
 //! - **Must not know.** What the save does with the answer, or how a unit moves.
 
 #![cfg_attr(
@@ -24,7 +24,7 @@ use nervix_models::{ClusterNodeName, ClusterSchedule, DomainName};
 use nervix_primitives::sync::watch;
 use tracing::info;
 
-use super::SessionServiceImpl;
+use super::{SessionServiceImpl, ShutdownReleaseQuorum};
 use crate::{
     cluster::ClusterStateWatcher,
     runtime::{DomainsElsewhere, LocalSaveReport},
@@ -126,10 +126,14 @@ impl SessionServiceImpl {
     /// interval shows that it is gone, which costs the save that time at most.
     async fn domains_elsewhere(&self) -> DomainsElsewhere {
         let local_node_id = self.inner.consensus.local_node_id();
-        if self
-            .shutdown_replacement_exists(local_node_id, &BTreeSet::new())
-            .await
-        {
+        let none_departed = BTreeSet::new();
+        let replacement_exists = self
+            .shutdown_replacement_exists(local_node_id, &none_departed)
+            .await;
+        let quorum = self
+            .shutdown_release_quorum(local_node_id, &none_departed)
+            .await;
+        if units_find_next_owners(replacement_exists, quorum) {
             return DomainsElsewhere::Every;
         }
         let availability = self.inner.cluster.availability_state().await;
@@ -137,6 +141,18 @@ impl SessionServiceImpl {
         staying_node_ids.remove(local_node_id);
         let schedule = self.inner.consensus.current_schedule().await;
         DomainsElsewhere::Only(domains_run_on(&schedule, &staying_node_ids))
+    }
+}
+
+/// Whether units of nodes that leave with this stopping one still find another owner: a node has to
+/// stay that can take new work, and enough voters to commit that it does.
+pub(super) fn units_find_next_owners(
+    replacement_exists: bool,
+    quorum: ShutdownReleaseQuorum,
+) -> bool {
+    match quorum {
+        ShutdownReleaseQuorum::Staying => replacement_exists,
+        ShutdownReleaseQuorum::Leaving => false,
     }
 }
 

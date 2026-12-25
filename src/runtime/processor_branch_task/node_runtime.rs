@@ -68,13 +68,8 @@ impl FinalLifecycle {
     }
 }
 
-/// Refuses input whose key's claim did not settle before its unit ended: its source sends it again.
-fn refuse_unsettled_input(input: ProcessorBranchInput) {
-    for ack in input.batch.acks.iter() {
-        ack.no_ack("the processor unit stopped before its key's claim settled");
-    }
-    drop(input.work);
-}
+/// Why input whose key's claim did not settle before its unit ended is refused.
+const UNSETTLED_INPUT_REFUSAL: &str = "the processor unit stopped before its key's claim settled";
 
 #[cfg_attr(
     nervix_lint,
@@ -1623,7 +1618,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         )
                         .await;
                         if let Some(input) = undelivered {
-                            refuse_unsettled_input(input);
+                            input.refuse(UNSETTLED_INPUT_REFUSAL);
                         }
                     }
                 }
@@ -1639,7 +1634,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         // Input still waiting for its key's claim cannot be handed over with the key's state,
         // which stays in its holder: it is refused, and its source sends it again.
         for input in moves.drain_parked() {
-            refuse_unsettled_input(input);
+            input.refuse(UNSETTLED_INPUT_REFUSAL);
         }
     }
     let final_lifecycle = nervix_primitives::expect_lint!(

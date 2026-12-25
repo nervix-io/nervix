@@ -8,9 +8,9 @@
 //!   none that a table names, and which tables this node reads from their owners before it can tell.
 //!   Whether a copy that a unit gave out stays with it after all. The key as the partition that goes
 //!   on with the copy's branch names it.
-//! - **Depends on.** The installed partition services, the tables they show and how one is read from
-//!   its owner, the transition a unit's plan carries, and the numbers of the lifetimes that begin in
-//!   a partition epoch.
+//! - **Depends on.** The installed partition services, the tables they show, how one is read from its
+//!   owner and whether that owner is lost, the transition a unit's plan carries, and the numbers of
+//!   the lifetimes that begin in a partition epoch.
 //! - **Must not know.** How a copy moves, who waits for it, or Plexus text.
 
 #![cfg_attr(
@@ -370,6 +370,21 @@ impl Runtime {
     ) -> error_stack::Result<(), BranchOwnershipError> {
         let service = self.branch_partition_service(&transition.partition_of(domain, unit))?;
         self.refresh_view_of(&service).await
+    }
+
+    /// Whether the table of the partition `unit` cannot be read any more before this node ends,
+    /// because the owner of the partition is lost.
+    pub(in crate::runtime) fn table_is_lost(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        unit: Unit,
+    ) -> bool {
+        match self.branch_partition_owner(&transition.partition_of(domain, unit)) {
+            Ok(owner) => self.owner_is_lost(&owner),
+            // The partition is not installed here, so its next owner is not known yet.
+            Err(_) => false,
+        }
     }
 
     /// `key` as the table of the partition `unit` names it, while that partition has it.

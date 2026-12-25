@@ -101,6 +101,16 @@ impl NodeSave {
         }
     }
 
+    /// Whether a unit whose owner left the cluster may still get another owner. None gets one once
+    /// this node saves what it holds and no other node can take its work: nobody else could take
+    /// that unit either.
+    pub(in crate::runtime) fn may_name_next_owners(&self) -> bool {
+        match self {
+            Self::Serving | Self::Saving(DomainsElsewhere::Every) => true,
+            Self::Saving(DomainsElsewhere::Only(_)) => false,
+        }
+    }
+
     /// Where `domain` stops on account of this node's save, whatever its committed status.
     pub(in crate::runtime) fn stopping_of(&self, domain: &DomainName) -> DomainStopping {
         match self {
@@ -120,10 +130,12 @@ impl NodeSave {
 /// The domains that other nodes go on running while this one saves what it holds to stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DomainsElsewhere {
-    /// Another node can take this node's work, so every domain goes on.
+    /// Another node can take this node's work, and enough voters stay to commit that it does, so
+    /// every domain goes on.
     Every,
-    /// No other node can take this node's work. A node that goes on serving still runs a part of
-    /// each of these domains, and every other domain ends with this node.
+    /// No other node can take this node's work, or too few voters stay to commit that one does. A
+    /// node that goes on serving still runs a part of each of these domains, and every other domain
+    /// ends with this node.
     Only(BTreeSet<DomainName>),
 }
 

@@ -27,15 +27,16 @@ use nervix_primitives::{sync::mpsc, task::spawn, time::timeout};
 use super::*;
 use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_interconnect},
+    registry::ExecutionRevision,
     runtime::{
-        DomainRoutingSnapshot, RelayPartitioning,
+        DomainRoutingSnapshot, DomainsElsewhere, RelayPartitioning,
         parametrizer_partition::TestBranchPartition,
         partition_holdings::HoldingsTracker,
         relay_interaction::RELAY_INTERACTION_COMMAND_CAPACITY,
         test_fixtures::{
             attach_loopback_cluster_over, domain, inherited_tenant_key,
-            install_test_domain_revision, install_unpaced_test_domain, named, place_test_units,
-            scheduled_unit_without_reads, test_repartitioning_revision,
+            install_test_domain_revision, install_unpaced_test_domain, leave_test_units_unowned,
+            named, place_test_units, scheduled_unit_without_reads, test_repartitioning_revision,
         },
     },
 };
@@ -161,8 +162,27 @@ impl GrownTopic {
 
     /// Installs a revision that places the claimant's unit on `node`, in place of the one before it.
     fn install_revision(&self, node: &ClusterNodeName) {
+        self.install_units([(CLAIMANT, node.clone())]);
+    }
+
+    /// Installs a revision that places each of `units` on its node, in place of the one before it.
+    fn install_units(&self, units: impl IntoIterator<Item = (Unit, ClusterNodeName)>) {
         let mut revision = test_repartitioning_revision(&self.domain, &self.grown, []);
-        place_test_units(&mut revision, &self.entity, [CLAIMANT], node);
+        for (unit, node) in units {
+            place_test_units(&mut revision, &self.entity, [unit], &node);
+        }
+        self.install(revision);
+    }
+
+    /// Installs a revision of a leader that found no node for the claimant's unit, as after its
+    /// owner left while no other node could take units over.
+    fn leave_claimant_unowned(&self) {
+        let mut revision = test_repartitioning_revision(&self.domain, &self.grown, []);
+        leave_test_units_unowned(&mut revision, &self.entity, [CLAIMANT]);
+        self.install(revision);
+    }
+
+    fn install(&self, revision: Arc<ExecutionRevision>) {
         install_test_domain_revision(
             &self.runtime,
             &self.domain,
@@ -300,6 +320,22 @@ fn older_beta() -> BranchKey {
     inherited_tenant_key("beta", 1, PartitionEpochNumber::FIRST)
 }
 
+/// How the holder's wait for `beta` ended.
+fn ended(end: HandoverEnd) -> EndedHandover {
+    EndedHandover {
+        key: older_beta(),
+        end,
+    }
+}
+
+/// Expects that `wait` ends at once, because nobody is sure to take the key over any more.
+async fn assert_abandoned(wait: impl Future<Output = EndedHandover>) {
+    let given_up = timeout(AT_ONCE, wait)
+        .await
+        .expect("the holder does not wait for a node that no other one replaces");
+    assert_eq!(given_up, ended(HandoverEnd::Abandoned));
+}
+
 /// The next demand among the claimant's commands.
 async fn next_demand(received: &mut mpsc::Receiver<ProcessorNodeCommand>) -> DemandedKey {
     let command = timeout(AT_ONCE, received.recv())
@@ -343,7 +379,7 @@ async fn a_held_key_is_demanded_from_the_unit_it_belongs_to_until_the_key_left()
     let finished = timeout(AT_ONCE, wait)
         .await
         .expect("the wait ends once the branch left the holder");
-    assert_eq!(finished, older_beta());
+    assert_eq!(finished, ended(HandoverEnd::GoesOn));
     assert!(
         received.try_recv().is_err(),
         "the claimant was asked only once"
@@ -417,9 +453,10 @@ async fn a_wait_ends_once_no_partition_goes_on_with_the_held_branch() {
     topic
         .claimant_table
         .publish(2, [(topic.newer_beta(), MOVED, BranchDecisionKind::Remove)]);
-    timeout(AT_ONCE, wait)
+    let finished = timeout(AT_ONCE, wait)
         .await
         .expect("the wait ends once the branch ended in the partition that took it over");
+    assert_eq!(finished, ended(HandoverEnd::GoesOn));
 }
 
 /// The claimant's unit starts again under each new revision that moves it, and has then lost the
@@ -519,4 +556,117 @@ async fn a_key_waits_while_a_table_that_may_name_its_branch_cannot_be_read() {
         _ = wait => panic!("the holder still has a branch that goes on elsewhere"),
     };
     assert_eq!(demanded.holder, HOLDER);
+}
+
+/// When every node stops at once, the claimant's one can leave before its unit took the key over. No
+/// other node takes that unit, so the holder's records would wait for it without end.
+#[nervix_primitives::test]
+async fn a_wait_is_given_up_once_the_claimants_node_left_while_every_node_stops() {
+    let (topic, beside) = GrownTopic::with_the_claimant_beside().await;
+    let mut wait = std::pin::pin!(topic.handover().finished());
+    topic.runtime.mark_node_saving(DomainsElsewhere::NONE);
+    assert!(
+        wait.as_mut().now_or_never().is_none(),
+        "the claimant's node can still take the key over"
+    );
+
+    beside.leaves();
+    assert_abandoned(wait).await;
+}
+
+/// The claimant's node can also have left before the holder's one learns that no other node takes
+/// units over. A cordoned node that goes on running a part of the domain takes none either.
+#[nervix_primitives::test]
+async fn a_wait_is_given_up_once_no_node_can_take_the_claimants_unit_over() {
+    let (topic, beside) = GrownTopic::with_the_claimant_beside().await;
+    beside.leaves();
+    let mut wait = std::pin::pin!(topic.handover().finished());
+    assert!(wait.as_mut().now_or_never().is_none());
+    topic.runtime.mark_node_saving(DomainsElsewhere::Every);
+    assert!(
+        wait.as_mut().now_or_never().is_none(),
+        "another node can still take the claimant's unit over"
+    );
+
+    let runs_on_a_cordoned_node = BTreeSet::from([topic.domain.clone()]);
+    topic
+        .runtime
+        .mark_node_saving(DomainsElsewhere::Only(runs_on_a_cordoned_node));
+    assert_abandoned(wait).await;
+}
+
+/// The plan that follows the departure of the claimant's node names no owner for its unit when no
+/// other node could take it. The next plan can still name one, until every node stops.
+#[nervix_primitives::test]
+async fn a_wait_is_given_up_once_no_node_is_left_that_can_own_the_claimants_unit() {
+    let (topic, beside) = GrownTopic::with_the_claimant_beside().await;
+    let mut wait = std::pin::pin!(topic.handover().finished());
+    assert!(wait.as_mut().now_or_never().is_none());
+    beside.leaves();
+    topic.leave_claimant_unowned();
+    topic.runtime.mark_node_saving(DomainsElsewhere::Every);
+    assert!(
+        wait.as_mut().now_or_never().is_none(),
+        "the next plan can still place the claimant's unit"
+    );
+
+    topic.runtime.mark_node_saving(DomainsElsewhere::NONE);
+    assert_abandoned(wait).await;
+}
+
+/// The claimant asks the owner of every unit for the key before it takes it over. So the wait is
+/// given up as well once the node of any other unit left.
+#[nervix_primitives::test]
+async fn a_wait_is_given_up_once_a_node_left_that_the_claimant_has_to_ask() {
+    const ANOTHER: Unit = Unit::partition(7);
+    let (topic, beside) = GrownTopic::with_the_claimant_beside().await;
+    topic.install_units([(CLAIMANT, holders_node()), (ANOTHER, node_beside())]);
+    let mut wait = std::pin::pin!(topic.handover().finished());
+    topic.runtime.mark_node_saving(DomainsElsewhere::NONE);
+    assert!(wait.as_mut().now_or_never().is_none());
+
+    beside.leaves();
+    assert_abandoned(wait).await;
+}
+
+/// A node that stops alone goes on waiting: another one takes the claimant's unit over, and the key
+/// is demanded there.
+#[nervix_primitives::test]
+async fn a_saving_node_waits_for_the_next_owner_of_the_unit_a_key_belongs_to() {
+    let (topic, beside) = GrownTopic::with_the_claimant_beside().await;
+    topic.runtime.mark_node_saving(DomainsElsewhere::Every);
+    beside.leaves();
+    let mut wait = std::pin::pin!(topic.handover().finished());
+    assert!(wait.as_mut().now_or_never().is_none());
+
+    topic.install_revision(&holders_node());
+    let mut received = topic.schedule_claimant();
+    let _claimant = topic.begin_claimant();
+    assert!(wait.as_mut().now_or_never().is_none());
+    let demanded = next_demand(&mut received).await;
+    assert_eq!(demanded.key, topic.newer_beta());
+}
+
+/// The table that may name the held branch can be on a node that left. While every node stops,
+/// nothing says any more where the branch goes on, so the wait is given up.
+#[nervix_primitives::test]
+async fn a_wait_is_given_up_once_a_table_it_needs_left_with_its_node() {
+    let (topic, beside) = GrownTopic::with_the_claimant_beside().await;
+    // The partition's owner is the node beside, and this node has not seen the table yet.
+    let _unread = topic.runtime.install_test_branch_partition_of_epoch(
+        &topic.domain,
+        &topic.transition.parametrizer,
+        CLAIMANT,
+        topic.transition.epoch,
+        node_beside(),
+    );
+    beside.leaves();
+    let mut wait = std::pin::pin!(topic.handover().finished());
+    assert!(
+        wait.as_mut().now_or_never().is_none(),
+        "the partition can still get another owner, who answers"
+    );
+
+    topic.runtime.mark_node_saving(DomainsElsewhere::NONE);
+    assert_abandoned(wait).await;
 }

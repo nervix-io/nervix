@@ -534,6 +534,7 @@ checks = [
   "runtime::materialized_partition_moves::tests::shuttle_a_claimed_row_is_forgotten_whenever_its_node_stores_it",
   "runtime::materialized_state::tests::shuttle_checks::shuttle_materialized_capture_names_exactly_its_branch_generation",
   "runtime::materialized_state::tests::shuttle_checks::shuttle_replica_synchronization_preserves_the_restored_materialized_revision",
+  "runtime::partition_claims::shuttle_tests::shuttle_a_claim_step_ends_once_no_node_can_own_the_unit_it_needs",
   "runtime::partition_claims::shuttle_tests::shuttle_a_claim_step_waits_for_the_revision_that_ends_its_failure",
   "runtime::partition_claims::shuttle_tests::shuttle_a_claimed_key_runs_its_input_once_in_arrival_order_after_its_state_installs",
   "runtime::partition_holdings::shuttle_tests::shuttle_a_successor_unit_owner_keeps_its_holdings_when_its_predecessor_withdraws",

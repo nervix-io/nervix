@@ -58,13 +58,14 @@ use super::{
     branch_runtime::branch_lru_placement,
     capacity_attempt::CapacityAttempt,
     claimed_lifecycle::{ClaimedLifecycle, ClaimedLifecycleSave, LifecycleSaveEnd},
+    lost_owners::LOST_OWNER_REFUSAL,
     parametrizer_partition::{PartitionClaimStep, copy_home::HeldCopy},
     partition_claims::{
         CatalogResolution, CatalogedKey, ClaimAdmission, ClaimStart, ForgetAwaitedBy, ForgetPage,
         ForgetPages, PartitionClaimError, PartitionClaimant, ReadCatalog, UnitPartitionTransition,
     },
     partition_holdings::{ForgetAdmission, HolderReply, HoldingsTracker},
-    partition_key_handover::KeyHandovers,
+    partition_key_handover::{EndedHandover, HandoverEnd, KeyHandovers},
     processor_branch_task::{
         PreparedProcessorBranch, ProcessorBranchInput, ProcessorBranchStopMode,
         ProcessorBranchTaskError, hand_off_processor_branch, stop_processor_branch_task,
@@ -252,9 +253,8 @@ pub(super) enum ClaimProgress {
         install: ClaimedBranchInstall,
         built: Box<ClaimedBranchBuild>,
     },
-    /// The unit may go on with `key` itself: the unit that the key's branch belongs to has taken it
-    /// over, or none does any more.
-    HandedOver { key: BranchKey },
+    /// The wait of a key for the unit that the key's branch belongs to ended.
+    HandedOver(EndedHandover),
 }
 
 impl ClaimProgress {
@@ -276,7 +276,7 @@ impl ClaimProgress {
             | Self::CatalogRead(_)
             | Self::Recorded { .. }
             | Self::Forgotten { .. }
-            | Self::HandedOver { .. } => false,
+            | Self::HandedOver(_) => false,
         }
     }
 }
@@ -968,6 +968,19 @@ impl ProcessorPartitionMoves {
                 key,
                 result: Err(error),
                 ..
+            }
+            | ClaimProgress::Claimed {
+                key,
+                result: Err(error),
+                ..
+            } if error.current_context().is_a_lost_owner() => {
+                let inputs = self.claimant.claim_abandoned(&key);
+                self.refuse_waiting(domain, inputs);
+            }
+            ClaimProgress::Located {
+                key,
+                result: Err(error),
+                ..
             } => {
                 // Nothing announces the end of the failure: the key's input stays parked.
                 error!(
@@ -989,6 +1002,10 @@ impl ProcessorPartitionMoves {
                 }
                 self.publish();
                 self.settle_owed_forgets(runtime, domain, instances, confirmation);
+            }
+            ClaimProgress::CatalogRead(Err(error)) if error.current_context().is_a_lost_owner() => {
+                let inputs = self.claimant.catalog_abandoned();
+                self.refuse_waiting(domain, inputs);
             }
             ClaimProgress::CatalogRead(Err(error)) => {
                 error!(
@@ -1049,11 +1066,21 @@ impl ProcessorPartitionMoves {
             ClaimProgress::Recorded { key, holder } => {
                 released.extend(self.settle_claim(runtime, domain, key, holder));
             }
-            ClaimProgress::HandedOver { key } => {
-                let holder = Some(self.transition.unit);
-                return self.settle_located(context, template, instances, key, holder, None);
-            }
+            ClaimProgress::HandedOver(EndedHandover { key, end }) => match end {
+                HandoverEnd::GoesOn => {
+                    let holder = Some(self.transition.unit);
+                    return self.settle_located(context, template, instances, key, holder, None);
+                }
+                HandoverEnd::Abandoned => {
+                    let inputs = self.claimant.claim_abandoned(&key);
+                    self.refuse_waiting(domain, inputs);
+                }
+            },
             ClaimProgress::Forgotten { result: Ok(()), .. } => {}
+            // The holder's node stopped with the copies, as it does when it fails before a forget.
+            ClaimProgress::Forgotten {
+                result: Err(error), ..
+            } if error.current_context().is_a_lost_owner() => {}
             ClaimProgress::Forgotten {
                 page,
                 result: Err(error),
@@ -1071,6 +1098,21 @@ impl ProcessorPartitionMoves {
             released,
             install: None,
         }
+    }
+
+    /// Refuses `inputs`, which wait here for a unit whose owner is lost: a source with
+    /// acknowledgements sends them again. What this unit has of their keys stays for its next start.
+    fn refuse_waiting(&self, domain: &DomainName, inputs: VecDeque<ProcessorBranchInput>) {
+        debug!(
+            domain = domain.as_str(),
+            processor = self.entity.identifier.as_str(),
+            inputs = inputs.len(),
+            "a stopping processor unit refuses the input that waits for a unit whose owner left"
+        );
+        for input in inputs {
+            input.refuse(LOST_OWNER_REFUSAL);
+        }
+        self.publish();
     }
 
     /// Takes up where `key` lies. Input of a key whose branch lies here but goes on in another unit
@@ -2150,20 +2192,11 @@ impl Runtime {
                 }));
             }
         };
-        let stays = self
-            .copy_stays_with(
-                &subject.domain,
-                transition,
-                subject.holder,
-                key,
-                HeldCopy::Branch(released.incarnation),
-            )
-            .await
-            .change_context_lazy(|| PartitionClaimError::HolderTable {
-                entity: subject.entity.clone(),
-                unit: subject.holder,
-            })?;
-        if stays {
+        let copy = HeldCopy::Branch(released.incarnation);
+        if self
+            .released_copy_stays(subject, transition, key, copy)
+            .await?
+        {
             return Ok(ClaimedKey::Absent);
         }
         let holder_owner =

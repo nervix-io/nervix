@@ -224,6 +224,9 @@ impl EntityGatePlan {
 /// participant hand on what it holds before any of them freezes, since the rows of such a move pass
 /// between cluster nodes. One participant that runs all of them reads them as one part, which
 /// drains only once the records are finished.
+///
+/// A relay hands a record on as soon as its readers take it, so a moved relay counts only where a
+/// record can wait in one of its units until another one has taken the record's key over.
 fn moved_ingestor_turn(running: &ScheduledDomain, moved: &[NodeUnitRef]) -> MovedIngestorTurn {
     let mut ingestors = BTreeSet::new();
     for unit in moved {
@@ -234,20 +237,25 @@ fn moved_ingestor_turn(running: &ScheduledDomain, moved: &[NodeUnitRef]) -> Move
     if ingestors.is_empty() {
         return MovedIngestorTurn::WithTheHold;
     }
-    let holders = RecordFlow::of(&running.schedule)
-        .unanswered_rows_of(&ingestors)
-        .holders;
+    let unanswered = RecordFlow::of(&running.schedule).unanswered_rows_of(&ingestors);
     let mut participants = BTreeSet::new();
     let mut a_moved_node_can_hold_records = false;
     for unit in moved {
-        if holders.contains(&unit.node) {
+        let Some(placed) = running.node(&unit.node) else {
+            continue;
+        };
+        let can_hold_records = if unit.node.kind == ModelKind::Relay {
+            let relay = RelayName::from(&unit.node.identifier);
+            unanswered.relays.contains(&relay)
+                && running.schedule.units_wait_for_moved_keys(placed.node)
+        } else {
+            unanswered.holders.contains(&unit.node)
+        };
+        if can_hold_records {
             a_moved_node_can_hold_records = true;
         } else if unit.node.kind != ModelKind::Ingestor {
             continue;
         }
-        let Some(placed) = running.node(&unit.node) else {
-            continue;
-        };
         match placed.unit_execution_node(unit.unit) {
             Some(cluster_node) => {
                 participants.insert(cluster_node.clone());
@@ -335,6 +343,10 @@ pub(crate) fn entity_pause_relays_for_schedule(
 /// move holds. Once that one is closed the node takes nothing more in, and the relay it reads can
 /// hand nothing on to its moved reader either. So the move holds that relay as well, and empties it
 /// before it closes the one further down.
+///
+/// Nor does a relay stay open that leads records straight to a moved node in which they can wait for
+/// a moved unit of another partition. It has to be empty before the first of those units stops for its
+/// copy, and only a closed relay stays empty.
 pub(crate) fn ownership_handoff_relays(
     current: &ScheduledDomain,
     moved: &[NodeUnitRef],
@@ -346,14 +358,15 @@ pub(crate) fn ownership_handoff_relays(
     nodes.sort();
     nodes.dedup();
     let planned = PlannedMove::new(current, moved);
+    let flow = RecordFlow::of(&current.schedule);
+    let awaiting = EntityHoldOrder::relays_awaiting_moved_units(&current.schedule, &flow, moved);
     let relays = entity_pause_relays_for_schedule(&current.schedule, &nodes);
     let mut held = Vec::new();
     for relay in &relays {
-        if !planned.leaves_open(relay) {
+        if awaiting.contains(relay) || !planned.leaves_open(relay) {
             held.push(relay.clone());
         }
     }
-    let flow = RecordFlow::of(&current.schedule);
     loop {
         let carried = flow.relays_carried_into(&held, |node, relay| planned.stays(node, relay));
         let closed = held.iter().collect::<BTreeSet<_>>();
@@ -932,10 +945,14 @@ fn relay_producers<'schedule>(
 
 #[cfg(test)]
 mod tests {
+    use meticulous::ResultExt as _;
     use nervix_models::{
-        DomainName, EndpointIngestMode, HttpEndpointIngestor, HttpIngestor, IngestQuiesceMode,
-        IngestorEntity, IngestorInput, ModelName, NodeSchedule, PlacementGroup, SchemaFingerprint,
+        CreateSchema, DomainName, EndpointIngestMode, HttpEndpointIngestor, HttpIngestor,
+        IngestQuiesceMode, IngestorEntity, IngestorInput, ModelName, NodeSchedule,
+        ParametrizerPartitionEpoch, PlacementGroup, ResolvedParametrization,
+        ResolvedParametrizerPartitions, SchemaFingerprint, UnitKind,
     };
+    use nonzero_ext::nonzero;
 
     use super::{
         super::entity_hold_order::{EntityHoldDrain, EntityHoldPhase},
@@ -1839,6 +1856,492 @@ mod tests {
                 )]),
                 "{case}"
             );
+        }
+    }
+
+    /// Graph nodes whose four partitions follow those of an external topic. The deduplicator
+    /// `changed` keeps something for every key, and so does the relay `rows`.
+    const FOLLOWED_TOPIC: &str = "
+        CREATE UNPACED DOMAIN followed;
+        CREATE SCHEMA rec ( k STRING, v I64 );
+        CREATE SCHEMA rec_key ( k STRING );
+        CREATE SCHEMA seen ( v I64 );
+        CREATE PARAMETRIZER by_key SCHEMA rec_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 16
+          EVICT LRU;
+        CREATE RELAY arriving SCHEMA rec PARAMETRIZED BY by_key;
+        CREATE RELAY input SCHEMA rec PARAMETRIZED BY by_key;
+        CREATE RELAY aside SCHEMA rec PARAMETRIZED BY by_key;
+        CREATE RELAY result SCHEMA rec PARAMETRIZED BY by_key;
+        CREATE RELAY rows SCHEMA rec PARAMETRIZED BY by_key
+          WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+        CREATE JUNCTION feeder FROM arriving PARAMETRIZED BY by_key
+          TO input INHERIT ALL FLUSH IMMEDIATE;
+        CREATE DEDUPLICATOR changed FROM input DEDUPLICATE ON SCHEMA seen INHERIT v MAX TIME 10m
+          PARAMETRIZED BY by_key TO aside INHERIT ALL FLUSH IMMEDIATE;
+        CREATE JUNCTION reader FROM aside PARAMETRIZED BY by_key
+          TO result INHERIT ALL FLUSH IMMEDIATE;
+    ";
+
+    /// The ingestor of the topic, whose instance `p` reads the topic's partition `p` into partition
+    /// `p` of `rows`.
+    const SOURCE_OF_ROWS: &str = "
+        CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( k string, v integer );
+        CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
+        CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = 'localhost:9092' };
+        CREATE KAFKA TOPIC INGESTOR source FROM broker TOPIC 'events'
+          OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+          ON QUIESCE SUSPEND DECODE USING rec_codec
+          TO rows INHERIT ALL PARAMETRIZED BY by_key SET k = message.k FLUSH IMMEDIATE;
+    ";
+
+    /// A domain that runs `FOLLOWED_TOPIC` and `nodes` in `epoch`, every even partition on node-1 and
+    /// every odd one on node-2.
+    fn followed_topic(
+        case: &str,
+        nodes: &str,
+        epoch: Option<ParametrizerPartitionEpoch>,
+    ) -> ScheduledDomain {
+        let (domain, models) = example_graph_models(case, &format!("{FOLLOWED_TOPIC}{nodes}"));
+        let partitions = match &epoch {
+            Some(epoch) => epoch.partitions,
+            None => ResolvedParametrizerPartitions::Inherited(nonzero!(4u16)),
+        };
+        let by_key = ResolvedParametrization::parametrized(
+            named("by_key"),
+            CreateSchema {
+                labels: Default::default(),
+                name: named("rec_key"),
+                fields: Vec::new(),
+            },
+            partitions,
+        );
+        let instances = (0..partitions.count().get()).map(|instance| {
+            Unit::try_instance(u64::from(instance)).assured("four instances are within the range")
+        });
+        let instances = instances.collect::<Vec<_>>();
+        let mut scheduled = Vec::new();
+        for model in models {
+            let kind = model.kind();
+            let node = NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]));
+            scheduled.push(match kind {
+                ModelKind::Ingestor => node.with_units(&instances),
+                ModelKind::Relay | ModelKind::Junction | ModelKind::Deduplicator => {
+                    node.with_resolved_parametrization(Some(by_key.clone()))
+                }
+                _ => node,
+            });
+        }
+        let mut running = ScheduledDomain::new(domain, scheduled, Vec::new());
+        if let Some(epoch) = epoch {
+            running = running.with_partition_epochs(BTreeMap::from([(named("by_key"), epoch)]));
+        }
+        let units = running.placement.units().map(|(unit, _)| unit);
+        for unit in units.collect::<Vec<_>>() {
+            let ordinal = match unit.unit.kind() {
+                UnitKind::Single => 0,
+                UnitKind::Partition(partition) => u64::from(partition),
+                UnitKind::Instance(instance) => instance,
+            };
+            let home: ClusterNodeName = if ordinal.is_multiple_of(2) {
+                named("node-1")
+            } else {
+                named("node-2")
+            };
+            let placed = running.placement.unit_mut(&unit);
+            let placed = placed.assured("the domain just named the unit");
+            placed.primary_node = Some(home.clone());
+            placed.assigned_nodes = vec![home];
+        }
+        running
+    }
+
+    /// The units `names` names in `running`: an instance of an ingestor, a partition of every other
+    /// node.
+    fn units_named(running: &ScheduledDomain, names: &[(&str, u32)]) -> BTreeSet<NodeUnitRef> {
+        let mut units = BTreeSet::new();
+        for (name, ordinal) in names {
+            let mut nodes = running.schedule.nodes.keys();
+            let node = nodes.find(|node| node.identifier.as_str() == *name);
+            let node = node.assured("the test names nodes of its own domain");
+            let unit = if node.kind == ModelKind::Ingestor {
+                Unit::try_instance(u64::from(*ordinal)).assured("the ordinal is within the range")
+            } else {
+                Unit::partition(*ordinal)
+            };
+            units.insert(NodeUnitRef::new(node.clone(), unit));
+        }
+        units
+    }
+
+    /// What a planned move holds, and what it waits for before the whole hold.
+    struct ExpectedHold {
+        relays: &'static [&'static str],
+        phases: &'static [ExpectedPhase],
+        whole: EntityHoldDrain,
+    }
+
+    struct ExpectedPhase {
+        closes: &'static [&'static str],
+        targets: &'static [(&'static str, u32)],
+        drain: EntityHoldDrain,
+    }
+
+    /// The move of `moved` in a domain that runs `FOLLOWED_TOPIC` and `nodes`.
+    struct FollowedMove {
+        case: &'static str,
+        nodes: &'static str,
+        moved: &'static [(&'static str, u32)],
+        /// While keys still move because the topic grew.
+        growing: ExpectedHold,
+        /// While none does, or while a declared count changes.
+        otherwise: ExpectedHold,
+    }
+
+    impl FollowedMove {
+        fn assert(&self) {
+            let two = nonzero!(2u16);
+            let four = nonzero!(4u16);
+            let grown = ParametrizerPartitionEpoch::changed(
+                None,
+                ResolvedParametrizerPartitions::Inherited(two),
+                ResolvedParametrizerPartitions::Inherited(four),
+            );
+            let declared = ParametrizerPartitionEpoch::changed(
+                None,
+                ResolvedParametrizerPartitions::Direct(two),
+                ResolvedParametrizerPartitions::Direct(four),
+            );
+            let settled = grown.retired();
+            for (state, epoch, expected) in [
+                ("the topic grew", Some(grown), &self.growing),
+                ("the topic never grew", None, &self.otherwise),
+                ("every key has moved", Some(settled), &self.otherwise),
+                ("a declared count grew", Some(declared), &self.otherwise),
+            ] {
+                let running = followed_topic(self.case, self.nodes, epoch);
+                let moved = units_named(&running, self.moved);
+                let gate =
+                    EntityGatePlan::for_ownership_handoff(Some(&running), Some(&running), moved);
+                let relays = expected
+                    .relays
+                    .iter()
+                    .map(|relay| named::<RelayName>(relay));
+                assert_eq!(
+                    gate.relays(),
+                    relays.collect::<Vec<_>>(),
+                    "{}, {state}",
+                    self.case
+                );
+                let phases = expected.phases.iter().map(|phase| {
+                    EntityHoldPhase::new(
+                        phase.closes.iter().map(|relay| named(relay)).collect(),
+                        EntityGateTargets::Units(
+                            units_named(&running, phase.targets).into_iter().collect(),
+                        ),
+                        phase.drain,
+                    )
+                });
+                assert_eq!(
+                    gate.hold_order(Some(&running)),
+                    EntityHoldOrder::of_phases(phases.collect(), expected.whole),
+                    "{}, {state}",
+                    self.case
+                );
+            }
+        }
+    }
+
+    /// While keys move because an external topic grew, records of a key wait in one unit of a graph
+    /// node until another unit of it has taken the key over, which a frozen unit never does. So a
+    /// move of both units first closes and empties whatever leads such records there, on every
+    /// cluster node, and only then lets the first of them freeze. A move of one partition waits for
+    /// no such record and holds no more than it does otherwise.
+    #[test]
+    fn a_move_empties_what_leads_to_units_that_wait_for_one_another_before_one_of_them_freezes() {
+        for planned in [
+            FollowedMove {
+                case: "two partitions of a node others write to",
+                nodes: "",
+                moved: &[("changed", 1), ("changed", 2)],
+                growing: ExpectedHold {
+                    relays: &["input"],
+                    phases: &[ExpectedPhase {
+                        closes: &["input"],
+                        targets: &[("changed", 1), ("changed", 2)],
+                        drain: EntityHoldDrain::RelaysEmptiedEverywhere,
+                    }],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+                otherwise: ExpectedHold {
+                    relays: &["input"],
+                    phases: &[],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+            },
+            FollowedMove {
+                case: "one partition of a node others write to",
+                nodes: "",
+                moved: &[("changed", 2)],
+                growing: ExpectedHold {
+                    relays: &["input"],
+                    phases: &[],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+                otherwise: ExpectedHold {
+                    relays: &["input"],
+                    phases: &[],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+            },
+            FollowedMove {
+                case: "one partition of everything on the way",
+                nodes: "",
+                moved: &[("feeder", 2), ("input", 2), ("changed", 2)],
+                growing: ExpectedHold {
+                    relays: &["arriving"],
+                    phases: &[],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+                otherwise: ExpectedHold {
+                    relays: &["arriving"],
+                    phases: &[],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+            },
+            FollowedMove {
+                case: "two partitions with everything on the way",
+                nodes: "",
+                moved: &[
+                    ("feeder", 1),
+                    ("input", 1),
+                    ("changed", 1),
+                    ("feeder", 2),
+                    ("input", 2),
+                    ("changed", 2),
+                ],
+                growing: ExpectedHold {
+                    relays: &["arriving", "input"],
+                    phases: &[
+                        ExpectedPhase {
+                            closes: &["arriving"],
+                            targets: &[("feeder", 1), ("feeder", 2)],
+                            drain: EntityHoldDrain::RelaysEmptiedEverywhere,
+                        },
+                        ExpectedPhase {
+                            closes: &[],
+                            targets: &[("feeder", 1), ("feeder", 2)],
+                            drain: EntityHoldDrain::EmptiedOnceHandedOn,
+                        },
+                        ExpectedPhase {
+                            closes: &["input"],
+                            targets: &[("input", 1), ("input", 2), ("changed", 1), ("changed", 2)],
+                            drain: EntityHoldDrain::RelaysEmptiedEverywhere,
+                        },
+                    ],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+                otherwise: ExpectedHold {
+                    relays: &["arriving"],
+                    phases: &[],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+            },
+            FollowedMove {
+                case: "another moved node reads the partition the records wait in",
+                nodes: "CREATE JUNCTION onlooker FROM input PARAMETRIZED BY by_key
+                          TO result INHERIT ALL FLUSH IMMEDIATE;",
+                moved: &[("changed", 2), ("onlooker", 1), ("reader", 1)],
+                growing: ExpectedHold {
+                    relays: &["aside", "input"],
+                    phases: &[
+                        ExpectedPhase {
+                            closes: &["input"],
+                            targets: &[("changed", 2), ("onlooker", 1)],
+                            drain: EntityHoldDrain::RelaysEmptiedEverywhere,
+                        },
+                        ExpectedPhase {
+                            closes: &[],
+                            targets: &[("changed", 2)],
+                            drain: EntityHoldDrain::EmptiedOnceHandedOn,
+                        },
+                    ],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+                otherwise: ExpectedHold {
+                    relays: &["aside", "input"],
+                    phases: &[ExpectedPhase {
+                        closes: &["input"],
+                        targets: &[("changed", 2)],
+                        drain: EntityHoldDrain::EmptiedOnceHandedOn,
+                    }],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+            },
+            FollowedMove {
+                case: "another moved node reads a relay further up",
+                nodes: "CREATE JUNCTION onlooker FROM arriving PARAMETRIZED BY by_key
+                          TO result INHERIT ALL FLUSH IMMEDIATE;",
+                moved: &[
+                    ("feeder", 2),
+                    ("changed", 2),
+                    ("onlooker", 1),
+                    ("reader", 1),
+                ],
+                growing: ExpectedHold {
+                    relays: &["arriving", "aside", "input"],
+                    phases: &[
+                        ExpectedPhase {
+                            closes: &["arriving"],
+                            targets: &[("feeder", 2), ("onlooker", 1)],
+                            drain: EntityHoldDrain::RelaysEmptiedEverywhere,
+                        },
+                        ExpectedPhase {
+                            closes: &[],
+                            targets: &[("feeder", 2)],
+                            drain: EntityHoldDrain::EmptiedOnceHandedOn,
+                        },
+                        ExpectedPhase {
+                            closes: &["input"],
+                            targets: &[("changed", 2)],
+                            drain: EntityHoldDrain::RelaysEmptiedEverywhere,
+                        },
+                        ExpectedPhase {
+                            closes: &[],
+                            targets: &[("changed", 2)],
+                            drain: EntityHoldDrain::EmptiedOnceHandedOn,
+                        },
+                    ],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+                otherwise: ExpectedHold {
+                    relays: &["arriving", "aside"],
+                    phases: &[
+                        ExpectedPhase {
+                            closes: &["arriving"],
+                            targets: &[("feeder", 2)],
+                            drain: EntityHoldDrain::EmptiedOnceHandedOn,
+                        },
+                        ExpectedPhase {
+                            closes: &[],
+                            targets: &[("changed", 2)],
+                            drain: EntityHoldDrain::EmptiedOnceHandedOn,
+                        },
+                    ],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+            },
+            FollowedMove {
+                case: "two partitions of a materialized relay with what writes them",
+                nodes: "CREATE JUNCTION keeper FROM input PARAMETRIZED BY by_key
+                          TO rows INHERIT ALL FLUSH IMMEDIATE;",
+                moved: &[("keeper", 1), ("rows", 1), ("keeper", 2), ("rows", 2)],
+                growing: ExpectedHold {
+                    relays: &["input", "rows"],
+                    phases: &[
+                        ExpectedPhase {
+                            closes: &["input"],
+                            targets: &[("keeper", 1), ("keeper", 2)],
+                            drain: EntityHoldDrain::RelaysEmptiedEverywhere,
+                        },
+                        ExpectedPhase {
+                            closes: &[],
+                            targets: &[("keeper", 1), ("keeper", 2)],
+                            drain: EntityHoldDrain::EmptiedOnceHandedOn,
+                        },
+                        ExpectedPhase {
+                            closes: &["rows"],
+                            targets: &[("rows", 1), ("rows", 2)],
+                            drain: EntityHoldDrain::RelaysEmptiedEverywhere,
+                        },
+                    ],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+                otherwise: ExpectedHold {
+                    relays: &["input"],
+                    phases: &[],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+            },
+        ] {
+            planned.assert();
+        }
+    }
+
+    /// While keys move because an external topic grew, a batch can wait in one unit of a
+    /// materialized relay until another unit has taken over the row of one of its keys, and its
+    /// source waits for the acknowledgement meanwhile. So a moved ingestor whose records travel
+    /// through such a relay drains, until they are acknowledged, before a moved unit of that relay
+    /// freezes on another cluster node.
+    #[test]
+    fn a_moved_ingestor_drains_before_a_relay_elsewhere_that_takes_rows_over_freezes() {
+        for planned in [
+            FollowedMove {
+                case: "one instance and another partition of the relay",
+                nodes: SOURCE_OF_ROWS,
+                moved: &[("source", 1), ("rows", 2)],
+                growing: ExpectedHold {
+                    relays: &["rows"],
+                    phases: &[ExpectedPhase {
+                        closes: &[],
+                        targets: &[("source", 1)],
+                        drain: EntityHoldDrain::Acknowledged,
+                    }],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+                otherwise: ExpectedHold {
+                    relays: &["rows"],
+                    phases: &[ExpectedPhase {
+                        closes: &[],
+                        targets: &[("source", 1)],
+                        drain: EntityHoldDrain::HandedOn,
+                    }],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+            },
+            FollowedMove {
+                case: "two instances, each with its partition of the relay",
+                nodes: SOURCE_OF_ROWS,
+                moved: &[("source", 1), ("rows", 1), ("source", 2), ("rows", 2)],
+                growing: ExpectedHold {
+                    relays: &["rows"],
+                    phases: &[
+                        ExpectedPhase {
+                            closes: &[],
+                            targets: &[("source", 1), ("source", 2)],
+                            drain: EntityHoldDrain::Acknowledged,
+                        },
+                        ExpectedPhase {
+                            closes: &["rows"],
+                            targets: &[("rows", 1), ("rows", 2)],
+                            drain: EntityHoldDrain::RelaysEmptiedEverywhere,
+                        },
+                    ],
+                    whole: EntityHoldDrain::EmptiedOnceHandedOn,
+                },
+                otherwise: ExpectedHold {
+                    relays: &[],
+                    phases: &[],
+                    whole: EntityHoldDrain::Emptied,
+                },
+            },
+            FollowedMove {
+                case: "one instance with its partition of the relay",
+                nodes: SOURCE_OF_ROWS,
+                moved: &[("source", 2), ("rows", 2)],
+                growing: ExpectedHold {
+                    relays: &[],
+                    phases: &[],
+                    whole: EntityHoldDrain::Emptied,
+                },
+                otherwise: ExpectedHold {
+                    relays: &[],
+                    phases: &[],
+                    whole: EntityHoldDrain::Emptied,
+                },
+            },
+        ] {
+            planned.assert();
         }
     }
 

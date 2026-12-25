@@ -9,7 +9,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of the former partition's unit from the moment both partitions name the key
-//!   until the older record has written its row.
+//!   until the older record has written its row, or until nobody can take the row that moved over any
+//!   more.
 //! - **Depends on.** The holding unit of the relay state task tests and the tables of the
 //!   parametrizer's partitions.
 //! - **Must not know.** How a partition takes a key over, or how a row travels between nodes.
@@ -19,7 +20,10 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use super::*;
+use super::{
+    partition_key_handover::{EndedHandover, HandoverEnd},
+    *,
+};
 use crate::runtime_schema::RuntimeRecordMetadata;
 
 /// How long the tests wait for a unit that has nothing left to wait for.
@@ -47,35 +51,56 @@ impl FormerUnit {
         }
     }
 
-    /// Hands the unit an older record of `alpha`, of value 2.
-    async fn hand_older_record(&self) {
-        let batch = RelayRecordBatch::single(
+    /// An older record of `alpha`, of value 2.
+    fn older_record(&self, acks: AckSet) -> RelayRecordBatch {
+        RelayRecordBatch::single(
             self.holder.schema.clone(),
             Some(self.alpha.clone()),
             relay_row(2, 2),
-            AckSet::empty(),
+            acks,
         )
-        .assured("the row builds");
+        .assured("the row builds")
+    }
+
+    /// Hands the unit an older record.
+    async fn hand_older_record(&self) {
         self.holder
             .input
-            .broadcast(batch)
+            .broadcast(self.older_record(AckSet::empty()))
             .await
             .assured("the state task takes the row");
+    }
+
+    /// Hands the unit an older record, which the unit parks until it knows where the row of `alpha`
+    /// lies. Returns what the record's source learns of it.
+    async fn park_older_record(&self) -> AckCompletion {
+        let subject = &self.holder.subject;
+        let entity = subject.entity.in_domain(&subject.domain);
+        let unit = DomainNodeUnitRef::new(entity, subject.holder);
+        let (acks, completion) = AckSet::root();
+        let record = self.older_record(acks);
+        hand_in(&self.runtime, &unit, &self.holder.input, record).await;
+        completion
+    }
+
+    /// Reports `progress` to the unit, as one of its claim tasks does.
+    async fn report(&self, progress: RowClaimProgress) {
+        self.holder
+            .task
+            .commands
+            .send(RelayStateCommand::PartitionClaim(progress))
+            .await
+            .assured("the state task takes the report");
     }
 
     /// Tells the unit what the lookup of `alpha` finds: this unit alone holds a row of it. No other
     /// unit runs here to answer one.
     async fn locate(&self) {
-        let located = RowClaimProgress::Located {
+        self.report(RowClaimProgress::Located {
             key: self.alpha.clone(),
             result: Ok(Some(self.holder.subject.holder)),
-        };
-        self.holder
-            .task
-            .commands
-            .send(RelayStateCommand::PartitionClaim(located))
-            .await
-            .assured("the state task takes the key's location");
+        })
+        .await;
     }
 
     /// Asks the unit to release the row, as the claimant does.
@@ -193,6 +218,40 @@ async fn an_older_record_waits_for_no_claimant_whose_branch_has_ended() {
         Some(former.holder.subject.epoch),
         "the row is the one of the branch that the older record began here"
     );
+    former.stop().await;
+}
+
+/// Every node stops at once, and one that has to help move the row left before it did. The older
+/// record goes back to its source, whether the unit still looked for the row or waited for its
+/// claimant. The row that moved stays in the unit as it was, so its claimant can take it after the
+/// restart.
+#[nervix_primitives::test]
+async fn an_older_record_is_refused_and_the_moved_row_stays_once_a_node_it_needs_is_lost() {
+    let former = FormerUnit::start(FormerBranch::TakenOverAndBegunAnew).await;
+
+    let looked_for = former.park_older_record().await;
+    let lost = Report::new(PartitionClaimError::OwnerLost {
+        entity: former.holder.subject.entity.clone(),
+    });
+    former
+        .report(RowClaimProgress::Located {
+            key: former.alpha.clone(),
+            result: Err(lost),
+        })
+        .await;
+    assert_refused_for_a_lost_owner(looked_for).await;
+
+    let handed_over = former.park_older_record().await;
+    former.locate().await;
+    former
+        .report(RowClaimProgress::HandedOver(EndedHandover {
+            key: former.alpha.clone(),
+            end: HandoverEnd::Abandoned,
+        }))
+        .await;
+    assert_refused_for_a_lost_owner(handed_over).await;
+
+    assert_eq!(former.claim_row().await, Some(RuntimeValue::I64(1)));
     former.stop().await;
 }
 

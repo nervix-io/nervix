@@ -71,10 +71,10 @@ impl MaterializedPartitionMoves {
             .releases
             .child_token()
             .run_until_cancelled_owned(async move {
-                let key = handover.finished().await;
+                let ended = handover.finished().await;
                 commands
                     .send(RelayStateCommand::PartitionClaim(
-                        RowClaimProgress::HandedOver { key },
+                        RowClaimProgress::HandedOver(ended),
                     ))
                     .await
                     .means_shutdown("materialized relay unit awaiting the hand-over of a key");

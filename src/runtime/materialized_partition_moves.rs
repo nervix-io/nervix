@@ -29,6 +29,8 @@
     )
 )]
 
+use std::collections::VecDeque;
+
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_branches::ClaimOrigin;
@@ -48,6 +50,7 @@ use super::{
     BranchKey, BranchScope, DomainClockLifecycle, MaterializedRelayStateOriginator,
     MaterializedRelayStateRead, NodeQuiesceWorkGuard, OwnershipHandoffFreezeWatch,
     RelayInteractionCommand, RelayRecordBatch, Runtime,
+    lost_owners::LOST_OWNER_REFUSAL,
     materialized_state::{PublishedMaterializedRow, RecordMove, SaveProgress},
     parametrizer_partition::{PartitionClaimStep, copy_home::HeldCopy},
     partition_claims::{
@@ -55,7 +58,7 @@ use super::{
         ForgetPages, PartitionClaimError, PartitionClaimant, ReadCatalog, UnitPartitionTransition,
     },
     partition_holdings::{ForgetAdmission, HolderReply, HoldingsTracker, ask_holder},
-    partition_key_handover::{DemandedKey, KeyHandovers},
+    partition_key_handover::{DemandedKey, EndedHandover, HandoverEnd, KeyHandovers},
     state_change::records::RecordsChange,
     stored_revision::{StoredRevision, StoredRevisions},
 };
@@ -155,9 +158,8 @@ pub(super) enum RowClaimProgress {
         page: ForgetPage,
         result: error_stack::Result<(), PartitionClaimError>,
     },
-    /// The unit may go on with `key` itself: the unit that the key's row belongs to has taken it
-    /// over, or none does any more.
-    HandedOver { key: BranchKey },
+    /// The wait of a key for the unit that the key's row belongs to ended.
+    HandedOver(EndedHandover),
 }
 
 impl RowClaimProgress {
@@ -173,7 +175,7 @@ impl RowClaimProgress {
             | Self::Located { .. }
             | Self::CatalogRead(_)
             | Self::Forgotten { .. }
-            | Self::HandedOver { .. } => false,
+            | Self::HandedOver(_) => false,
         }
     }
 }
@@ -183,6 +185,16 @@ impl RowClaimProgress {
 pub(super) struct ParkedRowBatch {
     pub(super) batch: RelayRecordBatch,
     pub(super) work: Option<NodeQuiesceWorkGuard>,
+}
+
+impl ParkedRowBatch {
+    /// Refuses every row of the batch for `reason`: a source with acknowledgements sends them again.
+    pub(super) fn refuse(self, reason: &str) {
+        for ack in self.batch.acks.iter() {
+            ack.no_ack(reason);
+        }
+        drop(self.work);
+    }
 }
 
 /// What a batch does next once its unit's moves saw it.
@@ -262,7 +274,7 @@ pub(super) struct MaterializedPartitionMoves {
     /// Whether this unit is one of the current count's, and so claims the rows its catalog names.
     claims_catalog: bool,
     /// The cataloged rows waiting for room among the claims in flight.
-    queued: std::collections::VecDeque<CatalogedKey>,
+    queued: VecDeque<CatalogedKey>,
     /// How many claims may be in flight at once.
     claims_bound: usize,
     holdings: HoldingsTracker,
@@ -337,7 +349,7 @@ impl MaterializedPartitionMoves {
             schema,
             claimant,
             claims_catalog,
-            queued: std::collections::VecDeque::new(),
+            queued: VecDeque::new(),
             claims_bound: capacity.max(1),
             holdings,
             forgets,
@@ -815,6 +827,23 @@ impl MaterializedPartitionMoves {
         self.publish();
     }
 
+    /// Refuses `batches`, which wait here for a unit whose owner is lost: a source with
+    /// acknowledgements sends them again. What this unit has of their keys stays for its next start.
+    fn refuse_waiting(&mut self, runtime: &Runtime, batches: VecDeque<ParkedRowBatch>) {
+        debug!(
+            domain = self.domain.as_str(),
+            relay = self.entity.identifier.as_str(),
+            batches = batches.len(),
+            "a stopping materialized relay unit refuses the batches that wait for a unit whose \
+             owner left"
+        );
+        for parked in batches {
+            parked.refuse(LOST_OWNER_REFUSAL);
+        }
+        self.claim_queued(runtime);
+        self.publish();
+    }
+
     /// Applies one claim task's progress to the moves of the unit that has `state`, returning what
     /// it settled for the state task to apply.
     pub(super) fn progress(
@@ -839,9 +868,27 @@ impl MaterializedPartitionMoves {
                     self.settle_located(runtime, key, holder, &mut settled);
                 }
             }
-            RowClaimProgress::HandedOver { key } => {
-                let holder = Some(self.transition.unit);
-                self.settle_located(runtime, key, holder, &mut settled);
+            RowClaimProgress::HandedOver(EndedHandover { key, end }) => match end {
+                HandoverEnd::GoesOn => {
+                    let holder = Some(self.transition.unit);
+                    self.settle_located(runtime, key, holder, &mut settled);
+                }
+                HandoverEnd::Abandoned => {
+                    let batches = self.claimant.claim_abandoned(&key);
+                    self.refuse_waiting(runtime, batches);
+                }
+            },
+            RowClaimProgress::Located {
+                key,
+                result: Err(error),
+            }
+            | RowClaimProgress::Claimed {
+                key,
+                result: Err(error),
+                ..
+            } if error.current_context().is_a_lost_owner() => {
+                let batches = self.claimant.claim_abandoned(&key);
+                self.refuse_waiting(runtime, batches);
             }
             RowClaimProgress::Located {
                 key,
@@ -871,6 +918,12 @@ impl MaterializedPartitionMoves {
                     self.claim_queued(runtime);
                 }
                 self.publish();
+            }
+            RowClaimProgress::CatalogRead(Err(error))
+                if error.current_context().is_a_lost_owner() =>
+            {
+                let batches = self.claimant.catalog_abandoned();
+                self.refuse_waiting(runtime, batches);
             }
             RowClaimProgress::CatalogRead(Err(error)) => {
                 error!(
@@ -917,6 +970,10 @@ impl MaterializedPartitionMoves {
             } => {
                 settled.forgotten = Some(page);
             }
+            // The holder's node stopped with the copies, as it does when it fails before a forget.
+            RowClaimProgress::Forgotten {
+                result: Err(error), ..
+            } if error.current_context().is_a_lost_owner() => {}
             RowClaimProgress::Forgotten {
                 page,
                 result: Err(error),
@@ -1315,20 +1372,10 @@ impl Runtime {
         };
         // A released row names no lifetime. Its holder gave it out as one that no record of the
         // current epoch had reached.
-        let stays = self
-            .copy_stays_with(
-                &subject.domain,
-                transition,
-                subject.holder,
-                key,
-                HeldCopy::Former,
-            )
-            .await
-            .change_context_lazy(|| PartitionClaimError::HolderTable {
-                entity: subject.entity.clone(),
-                unit: subject.holder,
-            })?;
-        if stays {
+        if self
+            .released_copy_stays(subject, transition, key, HeldCopy::Former)
+            .await?
+        {
             return Ok(None);
         }
         self.inner

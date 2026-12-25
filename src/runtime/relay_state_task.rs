@@ -560,10 +560,7 @@ impl RelayStateRun {
             return;
         };
         for parked in moves.drain_parked() {
-            for ack in parked.batch.acks.iter() {
-                ack.no_ack("the materialized relay unit stopped before its key's claim settled");
-            }
-            drop(parked.work);
+            parked.refuse("the materialized relay unit stopped before its key's claim settled");
         }
     }
 }

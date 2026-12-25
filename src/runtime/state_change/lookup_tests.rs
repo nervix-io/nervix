@@ -26,6 +26,7 @@ const HOLDER: Unit = Unit::partition(1);
 struct FewKeys {
     keys: BTreeMap<String, Key>,
     takes_part: bool,
+    gives_claims_up: bool,
     /// The keys the lookup asked for, in order.
     demanded: Vec<String>,
 }
@@ -44,6 +45,7 @@ impl FewKeys {
         let mut few = Self {
             keys: BTreeMap::new(),
             takes_part: true,
+            gives_claims_up: false,
             demanded: Vec::new(),
         };
         for (number, key) in keys {
@@ -89,6 +91,10 @@ impl StateKeeper for FewKeys {
     fn demand(&mut self, key: &BranchKey) {
         self.demanded.push(key.as_str().to_string());
         self.keys.insert(key.as_str().to_string(), Key::Moving);
+    }
+
+    fn gives_claims_up(&self) -> bool {
+        self.gives_claims_up
     }
 }
 
@@ -200,6 +206,28 @@ fn a_key_that_left_its_holder_and_did_not_arrive_is_asked_for_once() {
     assert!(lookup.is_none());
     assert_eq!(unit.demanded.len(), 2);
     assert_eq!(answered(places), ["seven", "absent", "absent"]);
+}
+
+/// A unit gives the claim of a key up when the key's state lies on a node that is gone for now. Such
+/// a key is not one without state, and the statement has to look for it again after the restart.
+#[test]
+fn a_key_whose_claim_was_given_up_is_not_taken_for_one_without_state() {
+    let mut unit = FewKeys::having(&[]);
+    let (page, mut places) = lookup(left(&[7]), &[9, 7]);
+    let page = page.advance(&mut unit);
+    assert_eq!(unit.demanded, [text(&key_of(7))]);
+
+    unit.gives_claims_up = true;
+    unit.keys.remove(&text(&key_of(7)));
+    let page = page.and_then(|page| page.advance(&mut unit));
+    assert!(page.is_some(), "the page waits for its unit to end");
+    assert!(places.try_recv().is_err());
+    assert_eq!(unit.demanded.len(), 1, "a key is asked for once");
+
+    // A key that no holder gave away has no state anywhere, whatever becomes of claims.
+    let (other, places) = lookup(left(&[7]), &[9]);
+    assert!(other.advance(&mut unit).is_none());
+    assert_eq!(answered(places), ["absent"]);
 }
 
 /// A transition that ended has every key in its own unit, so there is no unit to ask.

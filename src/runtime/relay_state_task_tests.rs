@@ -33,8 +33,10 @@ use nervix_primitives::{
 };
 
 use super::{
+    lost_owners::LOST_OWNER_REFUSAL,
     materialized_partition_moves::{RowClaimProgress, RowHolderRequest, RowHolderStep, TakenRow},
     materialized_state::MaterializedRelayStateRead,
+    partition_claims::{CatalogedKey, PartitionClaimError, ReadCatalog},
     partition_holdings::ask_holder,
     stored_revision::StoredRevision,
     *,
@@ -46,7 +48,7 @@ use crate::{
         single_worker_executor,
         test_fixtures::{TestUnitFreeze, holder_start, inherited_tenant_key},
     },
-    runtime_ack::AckSet,
+    runtime_ack::{AckCompletion, AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
@@ -248,6 +250,115 @@ async fn a_frozen_materialized_unit_takes_in_a_claimed_row_only_once_its_freeze_
         .assured("the state task stops");
 }
 
+/// While every node stops, a node that has to help move a row can be gone for good. The unit then
+/// refuses the batches that wait for the row, which their source sends again. The row's holder stays
+/// known, so the next batch asks for the row again instead of writing one without it.
+#[nervix_primitives::test]
+async fn a_materialized_unit_refuses_the_batches_of_a_row_once_a_node_that_has_to_help_move_it_is_lost()
+ {
+    let runtime = Runtime::default();
+    let claimant = start_claimant(&runtime).await;
+    let holder = Unit::partition(1);
+    let beta = string_branch_key("tenant", "beta").assured("a tenant forms a branch key");
+    let lost = || {
+        Report::new(PartitionClaimError::OwnerLost {
+            entity: claimant.unit.entity.node.clone(),
+        })
+    };
+
+    let unread = claimant.park_row(&runtime, &beta, 1).await;
+    claimant
+        .report(RowClaimProgress::CatalogRead(Err(lost())))
+        .await;
+    assert_refused_for_a_lost_owner(unread).await;
+
+    let catalog = ReadCatalog::naming([CatalogedKey {
+        key: beta.clone(),
+        holder,
+    }]);
+    claimant
+        .report(RowClaimProgress::CatalogRead(Ok(catalog)))
+        .await;
+    let unclaimed = claimant.park_row(&runtime, &beta, 2).await;
+    let failed = RowClaimProgress::Claimed {
+        key: beta.clone(),
+        holder,
+        result: Err(lost()),
+    };
+    claimant.report(failed).await;
+    assert_refused_for_a_lost_owner(unclaimed).await;
+    assert_eq!(
+        value_of(&claimant.read, &beta),
+        None,
+        "the key has no row here without the one its holder has"
+    );
+
+    let next = claimant.park_row(&runtime, &beta, 3).await;
+    let taken = RowClaimProgress::Claimed {
+        key: beta.clone(),
+        holder,
+        result: Ok(Some(TakenRow {
+            row: relay_row(41, 1),
+            start: holder_start(1),
+        })),
+    };
+    claimant.report(taken).await;
+    timeout(Duration::from_secs(30), async {
+        while value_of(&claimant.read, &beta) != Some(RuntimeValue::I64(3)) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .assured("the next batch writes its row over the one the unit took");
+    drop(next);
+    claimant
+        .task
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        })
+        .await
+        .assured("the state task stops");
+}
+
+/// Asserts that a batch goes back to its source because a node that has to help move the batch's
+/// row is lost.
+async fn assert_refused_for_a_lost_owner(completion: AckCompletion) {
+    let outcome = timeout(Duration::from_secs(30), completion.wait())
+        .await
+        .assured("a unit refuses at once what waits for a lost owner");
+    assert_eq!(outcome, AckOutcome::NoAck(LOST_OWNER_REFUSAL.to_string()));
+}
+
+/// Hands `batch` to the state task of `unit`, which reads `input`, and waits until the task has
+/// taken it. The batch is applied or parked before the task takes another command.
+async fn hand_in(
+    runtime: &Runtime,
+    unit: &DomainNodeUnitRef,
+    input: &RelayBroadcast<RelayRecordBatch>,
+    batch: RelayRecordBatch,
+) {
+    let counters = runtime.unit_quiesce_counters(
+        &unit.entity.domain,
+        NodeUnitRef::new(unit.entity.node.clone(), unit.unit),
+    );
+    assert_eq!(
+        counters.outstanding_work(),
+        0,
+        "nothing of an earlier batch holds up the unit's node"
+    );
+    input
+        .broadcast(batch)
+        .await
+        .assured("the state task accepts the row");
+    timeout(Duration::from_secs(30), async {
+        while counters.outstanding_work() == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .assured("the unit takes the batch");
+}
+
 /// A running unit that takes over rows from the units of a smaller partition count.
 struct ClaimantFixture {
     unit: DomainNodeUnitRef,
@@ -256,6 +367,28 @@ struct ClaimantFixture {
     input: RelayBroadcast<RelayRecordBatch>,
     read: MaterializedRelayStateRead,
     schema: Arc<CompiledSchema>,
+}
+
+impl ClaimantFixture {
+    /// Hands the unit a row of `value` for `key`, whose row may lie in another unit, so the batch
+    /// waits. Returns what its source learns of it.
+    async fn park_row(&self, runtime: &Runtime, key: &BranchKey, value: i64) -> AckCompletion {
+        let (acks, completion) = AckSet::root();
+        let row = relay_row(value, value);
+        let batch = RelayRecordBatch::single(self.schema.clone(), Some(key.clone()), row, acks)
+            .assured("the row builds");
+        hand_in(runtime, &self.unit, &self.input, batch).await;
+        completion
+    }
+
+    /// Reports `progress` to the unit, as one of its claim tasks does.
+    async fn report(&self, progress: RowClaimProgress) {
+        self.task
+            .commands
+            .send(RelayStateCommand::PartitionClaim(progress))
+            .await
+            .assured("the unit takes the report");
+    }
 }
 
 /// Starts unit 5 of a parametrizer growing from four partitions to eight, without a row, and waits

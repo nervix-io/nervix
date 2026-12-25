@@ -10,7 +10,8 @@
 //!
 //! - **Owns.** Tests of the former partition's unit from the moment its partition names the key
 //!   anew until the claimant has the branch that moved, or that branch ended, and the older record
-//!   has run; and of the claimant's unit whose own partition began the key anew.
+//!   has run, or until nobody can take the branch over any more; and of the claimant's unit whose
+//!   own partition began the key anew.
 //! - **Depends on.** The repartitioned unit of the claim settlement tests and the tables of the
 //!   parametrizer's partitions.
 //! - **Must not know.** How a partition takes a key over, or how state travels between nodes.
@@ -25,6 +26,7 @@ use nervix_interconnect::{BranchDecisionKind, ReleasedBranch, ReleasedKey};
 use super::*;
 use crate::runtime::{
     parametrizer_partition::TestBranchPartition,
+    partition_key_handover::{EndedHandover, HandoverEnd},
     test_fixtures::{
         attach_loopback_cluster, inherited_tenant_key, scheduled_unit_without_reads,
         test_repartitioning_revision,
@@ -202,15 +204,22 @@ impl FormerUnit {
             .expect("the processor checkpoints its branches");
     }
 
-    /// Hands the unit the placed record, as a row of `latency`, and tells it what the lookup of its
-    /// key finds: this unit alone has a branch of it.
-    async fn hand_older_record(&self, latency: i64) -> AckCompletion {
+    /// Hands the unit the placed record, as a row of `latency`. The unit parks it until it knows
+    /// where the record's key lies.
+    async fn park_older_record(&self, latency: i64) -> AckCompletion {
         let done = self.unit.send(&self.input, &self.beta, latency).await;
         // A checkpoint takes every queued input before it answers.
         self.processor
             .checkpoint()
             .await
             .expect("the processor checkpoints its branches");
+        done
+    }
+
+    /// Hands the unit the placed record, as a row of `latency`, and tells it what the lookup of its
+    /// key finds: this unit alone has a branch of it.
+    async fn hand_older_record(&self, latency: i64) -> AckCompletion {
+        let done = self.park_older_record(latency).await;
         report(
             &self.processor,
             ClaimProgress::Located {
@@ -315,6 +324,46 @@ async fn an_older_record_waits_no_longer_once_the_branch_that_moved_ended() {
         .publish(2, [(moved, MOVED, BranchDecisionKind::Remove)]);
     former.until_renewed_window_holds(renewed, &[20]).await;
     drop(done);
+    former.processor.stop().await;
+}
+
+/// Every node stops at once, and one that has to help move the key left before it did. The older
+/// record goes back to its source, whether the unit still looked for the key or waited for its
+/// claimant, and no longer holds up the unit's node. The branch that moved stays in the unit, so its
+/// claimant can take it after the restart.
+#[nervix_primitives::test]
+async fn an_older_record_is_refused_and_the_moved_branch_stays_once_a_node_it_needs_is_lost() {
+    let former = FormerUnit::start().await;
+    former.place_older_record().await;
+    let work = former.unit.runtime.unit_quiesce_counters(
+        &former.unit.domain,
+        former.unit.fixture.template.owner.clone(),
+    );
+
+    let looked_for = former.park_older_record(20).await;
+    assert_ne!(work.outstanding_work(), 0);
+    let lost = Report::new(PartitionClaimError::OwnerLost {
+        entity: former.unit.fixture.template.owner.node.clone(),
+    });
+    let unlocated = ClaimProgress::Located {
+        key: former.beta.clone(),
+        result: Err(lost),
+        offer: None,
+    };
+    report(&former.processor, unlocated).await;
+    assert_refused_for_a_lost_owner(looked_for).await;
+    assert_eq!(work.outstanding_work(), 0);
+
+    let handed_over = former.hand_older_record(30).await;
+    let abandoned = ClaimProgress::HandedOver(EndedHandover {
+        key: former.beta.clone(),
+        end: HandoverEnd::Abandoned,
+    });
+    report(&former.processor, abandoned).await;
+    assert_refused_for_a_lost_owner(handed_over).await;
+    assert_eq!(work.outstanding_work(), 0);
+
+    former.claim_moved_branch().await;
     former.processor.stop().await;
 }
 

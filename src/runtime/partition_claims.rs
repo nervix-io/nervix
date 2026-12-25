@@ -11,7 +11,8 @@
 //!   and naming where a claimed key's state came from.
 //! - **Depends on.** Branch keys, execution-unit identity, the partition epoch an execution plan
 //!   carries, the installed revision's unit owners, the owners the installed partition services
-//!   name, and the interconnect claim exchange.
+//!   name, which of these owners are lost, where a released copy belongs by the partitions' branch
+//!   tables, and the interconnect claim exchange.
 //! - **Must not know.** Plexus text, consensus, transaction planning, how a key's state is stored
 //!   or transferred, or when a transition retires.
 
@@ -50,7 +51,8 @@ use tracing::debug;
 
 use super::{
     BranchKey, BranchScope, RelayPartitioning, RemoteDispatcher, Runtime, StateIdentityError,
-    branch_key::BranchKeyPageBudget, partition_holdings::PartitionHoldingsQuestion,
+    branch_key::BranchKeyPageBudget, lost_owners::AwaitedOwners,
+    parametrizer_partition::copy_home::HeldCopy, partition_holdings::PartitionHoldingsQuestion,
     remote_unit_watch::RemoteUnitWait,
 };
 use crate::registry::ExecutionNode;
@@ -621,6 +623,38 @@ impl<I> PartitionClaimant<I> {
         inputs
     }
 
+    /// Gives up finding or claiming `key`, because the owner of a unit that has to take part is
+    /// lost. The key's state stays with its holder, which a read catalog goes on naming, so the next
+    /// input of the key asks again and nothing of the key begins here without that state. Returns
+    /// the input the key parked, which the caller refuses.
+    pub(super) fn claim_abandoned(&mut self, key: &BranchKey) -> VecDeque<I> {
+        self.claiming.shift_remove(key);
+        self.release(key)
+    }
+
+    /// Gives up every key that waits for the catalog, because the owner of a peer unit is lost, and
+    /// returns the input they parked, in the order each key's first input arrived. The next input of
+    /// an unresolved key reads the catalog again.
+    pub(super) fn catalog_abandoned(&mut self) -> VecDeque<I> {
+        self.catalog_failed();
+        let Self {
+            parked, claiming, ..
+        } = self;
+        let mut abandoned = VecDeque::new();
+        parked.retain(|key, inputs| {
+            if claiming.contains_key(key) {
+                return true;
+            }
+            abandoned.extend(inputs.drain(..));
+            false
+        });
+        self.parked_inputs = self
+            .parked_inputs
+            .checked_sub(abandoned.len())
+            .verified("the parked count includes every input a key parked");
+        abandoned
+    }
+
     /// The holder that a key in flight is claimed from, while its claim runs.
     pub(super) fn claim_holder(&self, key: &BranchKey) -> Option<Unit> {
         self.claiming.get(key).copied()
@@ -775,15 +809,18 @@ impl ForgetPages {
 enum ClaimStepWait {
     /// Nothing: it is taken again at once, as the next run of a holder's owner is asked.
     Now,
-    /// The domain's next installed revision, which changes the topology and the units' owners.
+    /// The domain's next installed revision, which changes the topology.
     Revision,
     /// The return of this owner of a holder, which left the membership, or the domain's next
-    /// installed revision, which names the holder's next owner.
+    /// installed revision, which names the holder's next owner. The wait ends without either once
+    /// the owner is lost, as [`Runtime::owner_is_lost`] says.
     Owner(ClusterNodeName),
     /// The next state assignment this node publishes, which publishes the identities of states.
     Assignment,
     /// A change of what one of these holding units publishes about the transition, or the
-    /// domain's next installed revision, which can move them.
+    /// domain's next installed revision, which can move them and gives one that no node owns an
+    /// owner. The wait ends without either once the owner of one of them is lost, or no node can take
+    /// one that has none.
     Holders(BTreeSet<Unit>),
     /// The declared retry interval, or the domain's next installed revision: nothing announces that
     /// the owner of a branch table can be read again.
@@ -876,6 +913,23 @@ pub(super) enum PartitionClaimError {
          could not be read"
     )]
     HolderTable { entity: NodeRef, unit: Unit },
+    #[error("a unit of {entity:?} lost its owner while no other node can take it over")]
+    OwnerLost { entity: NodeRef },
+}
+
+impl PartitionClaimError {
+    /// How a step of `entity` ends that failed with `error` and waited for an owner which is lost.
+    fn owner_lost(entity: &NodeRef, error: Report<Self>) -> Report<Self> {
+        error.change_context(Self::OwnerLost {
+            entity: entity.clone(),
+        })
+    }
+
+    /// Whether the step ended because the owner of a unit it needs is lost. That happens only while
+    /// this node stops, together with every other node that could go on, and is no defect.
+    pub(super) fn is_a_lost_owner(&self) -> bool {
+        matches!(self, Self::OwnerLost { .. })
+    }
 }
 
 /// The interconnect request that carries a step of a claim, and with it the streams the step can
@@ -986,6 +1040,28 @@ impl Runtime {
         let node = execution.revision.nodes.get(entity).ok_or_else(unowned)?;
         let placement = node.units.get(&unit).ok_or_else(unowned)?;
         placement.primary_node.clone().ok_or_else(unowned)
+    }
+
+    /// Who owns those units of `entity` that `awaited` names, in the installed revision of `domain`.
+    /// Before a claimant takes a key over, it asks the owner of every unit which copy of the key is
+    /// the latest one.
+    pub(super) fn partition_unit_owners(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        awaited: impl Fn(Unit) -> bool,
+    ) -> AwaitedOwners {
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return AwaitedOwners::default();
+        };
+        let Some(node) = execution.revision.nodes.get(entity) else {
+            return AwaitedOwners::default();
+        };
+        node.units
+            .iter()
+            .filter(|(unit, _)| awaited(**unit))
+            .map(|(_, placement)| placement.primary_node.clone())
+            .collect()
     }
 
     /// The node whose unit answers a claim about `subject`: the owner of the unit that may hold the
@@ -1100,6 +1176,42 @@ impl Runtime {
                 }))
             }
         }
+    }
+
+    /// Whether the `copy` of `key`'s state that the holder `subject` names released to the claimant,
+    /// whose unit executes in `transition`, stays with that holder after all.
+    pub(super) async fn released_copy_stays(
+        &self,
+        subject: &PartitionClaimSubject,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        copy: HeldCopy,
+    ) -> error_stack::Result<bool, PartitionClaimError> {
+        let PartitionClaimSubject {
+            domain,
+            entity,
+            holder,
+            ..
+        } = subject;
+        let unread = match self
+            .copy_stays_with(domain, transition, *holder, key, copy)
+            .await
+        {
+            Ok(stays) => return Ok(stays),
+            Err(error) => error,
+        };
+        let entity = entity.clone();
+        let failure = if self.table_is_lost(domain, transition, *holder) {
+            // Nobody can say any more which partition goes on with the copy's branch, so the copy
+            // stays where it is.
+            PartitionClaimError::OwnerLost { entity }
+        } else {
+            PartitionClaimError::HolderTable {
+                entity,
+                unit: *holder,
+            }
+        };
+        Err(unread.change_context(failure))
     }
 
     /// Waits until no capture of this node holds `domain`, after which a key's former holder may be
@@ -1425,6 +1537,8 @@ impl Runtime {
     /// reaches here ended with its owner's run, taken again at once, or with its membership.
     /// Membership can drop an owner for a moment and list it again while it stays the owner, so
     /// such a step waits for the owner's return or for a revision that names the unit's next owner.
+    /// Neither comes once every node stops. A step that waits for such an owner, for what one of its
+    /// units publishes or for a unit with no owner then ends with [`PartitionClaimError::OwnerLost`].
     /// Every other failure fails the same way however often it is tried, so the step returns it.
     #[cfg_attr(
         nervix_lint,
@@ -1490,11 +1604,15 @@ impl Runtime {
                             None => std::future::pending::<()>().await,
                         }
                     };
+                    let asked = || AwaitedOwners::from_iter([Some(owner.clone())]);
                     nervix_primitives::select! {
                         biased;
                         () = ended.cancelled() => false,
                         () = revision_changed(&mut revisions) => true,
                         () = returned => true,
+                        () = self.until_owner_is_lost(asked) => {
+                            return Some(Err(PartitionClaimError::owner_lost(entity, error)));
+                        }
                     }
                 }
                 ClaimStepWait::Assignment => {
@@ -1524,11 +1642,16 @@ impl Runtime {
                         }
                         futures_util::future::select_all(changes.iter_mut()).await;
                     };
+                    let owners =
+                        || self.partition_unit_owners(domain, entity, |unit| units.contains(&unit));
                     nervix_primitives::select! {
                         biased;
                         () = ended.cancelled() => false,
                         () = revision_changed(&mut revisions) => true,
                         () = any_holder => true,
+                        () = self.until_owner_is_lost(owners) => {
+                            return Some(Err(PartitionClaimError::owner_lost(entity, error)));
+                        }
                     }
                 }
                 ClaimStepWait::Table => {
@@ -1566,8 +1689,10 @@ impl Runtime {
         error: &Report<PartitionClaimError>,
     ) -> ClaimStepWait {
         match error.current_context() {
-            PartitionClaimError::TopologyChanged { .. }
-            | PartitionClaimError::UnitUnowned { .. } => ClaimStepWait::Revision,
+            PartitionClaimError::TopologyChanged { .. } => ClaimStepWait::Revision,
+            PartitionClaimError::UnitUnowned { unit, .. } => {
+                ClaimStepWait::Holders(BTreeSet::from([*unit]))
+            }
             PartitionClaimError::Install { .. } if error.contains::<StateIdentityError>() => {
                 ClaimStepWait::Assignment
             }
@@ -1577,8 +1702,8 @@ impl Runtime {
                     Some(RetryEnd::MemberLeft) => {
                         match self.partition_unit_owner(domain, entity, *unit) {
                             Ok(owner) => ClaimStepWait::Owner(owner),
-                            // Only a revision can give the unit an owner again.
-                            Err(_) => ClaimStepWait::Revision,
+                            // No node owns the unit any more.
+                            Err(_) => ClaimStepWait::Holders(BTreeSet::from([*unit])),
                         }
                     }
                     Some(RetryEnd::CallerStopped) => ClaimStepWait::Ended,
@@ -1614,7 +1739,8 @@ impl Runtime {
                 ClaimStepWait::Holders(node.units.keys().copied().collect())
             }
             PartitionClaimError::HolderTable { .. } => ClaimStepWait::Table,
-            PartitionClaimError::LookupAdmission { .. }
+            PartitionClaimError::OwnerLost { .. }
+            | PartitionClaimError::LookupAdmission { .. }
             | PartitionClaimError::UnexpectedAnswer { .. }
             | PartitionClaimError::CatalogKey { .. }
             | PartitionClaimError::ReleasedPlacement
@@ -2163,6 +2289,68 @@ mod tests {
             ClaimAdmission::Parked {
                 start: ClaimStart::CatalogRead
             }
+        );
+    }
+
+    #[test]
+    fn a_claim_that_is_given_up_returns_its_input_and_leaves_the_key_with_its_holder() {
+        let beta = tenant("beta");
+        let eta = tenant("eta");
+        let holder = Unit::partition(1);
+        let mut cataloged = PartitionClaimant::new(2);
+        cataloged.catalog_read(BTreeMap::from([(beta.fingerprint(), holder)]));
+        cataloged.admit(beta.clone(), 1);
+        cataloged.admit(beta.clone(), 2);
+        assert!(cataloged.is_full());
+        assert_eq!(cataloged.claim_abandoned(&beta), VecDeque::from([1, 2]));
+        assert!(!cataloged.is_full());
+        assert!(!cataloged.is_moving(&beta));
+        assert_eq!(
+            cataloged.admit(beta.clone(), 3),
+            ClaimAdmission::Parked {
+                start: ClaimStart::Claim { holder }
+            },
+            "the key does not begin here without the state its holder has"
+        );
+
+        let mut inherited = PartitionClaimant::new(4);
+        inherited.catalog = ClaimCatalog::Lookup;
+        inherited.admit(beta.clone(), 1);
+        inherited.admit(eta.clone(), 2);
+        assert_eq!(inherited.claim_abandoned(&beta), VecDeque::from([1]));
+        assert!(
+            inherited.is_parked(&eta),
+            "input of another key goes on waiting"
+        );
+        assert_eq!(
+            inherited.admit(beta, 3),
+            ClaimAdmission::Parked {
+                start: ClaimStart::Locate
+            }
+        );
+    }
+
+    #[test]
+    fn a_catalog_that_is_given_up_returns_the_input_that_waits_for_it_alone() {
+        let mut claimant = PartitionClaimant::new(8);
+        let beta = tenant("beta");
+        let eta = tenant("eta");
+        let offered = tenant("zeta");
+        claimant.admit(beta.clone(), 1);
+        claimant.admit(eta.clone(), 2);
+        claimant.admit(beta, 3);
+        // A claim that its holder offered waits for no catalog.
+        claimant.claim_offered(offered.clone(), Unit::partition(1));
+        claimant.admit(offered.clone(), 4);
+        assert_eq!(claimant.catalog_abandoned(), VecDeque::from([1, 3, 2]));
+        assert_eq!(claimant.waiting(), 1);
+        assert_eq!(claimant.claim_settled(&offered), VecDeque::from([4]));
+        assert_eq!(
+            claimant.admit(eta, 5),
+            ClaimAdmission::Parked {
+                start: ClaimStart::CatalogRead
+            },
+            "the next input asks every holder again"
         );
     }
 

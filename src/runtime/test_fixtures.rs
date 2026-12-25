@@ -2204,44 +2204,62 @@ pub(super) fn test_tenant_relay(
 }
 
 /// Adds `entity` to `revision`, a revision built here and not yet installed, with each of `units`
-/// running on `node`. A partition claim step that asks one of those units then finds its owner.
+/// running on `node`. A partition claim step that asks one of those units then finds its owner. An
+/// entity that was added before keeps its other units where they run.
 pub(super) fn place_test_units(
     revision: &mut Arc<ExecutionRevision>,
     entity: &NodeRef,
     units: impl IntoIterator<Item = Unit>,
     node: &ClusterNodeName,
 ) {
-    let units = units
-        .into_iter()
-        .map(|unit| {
-            let placement = crate::registry::ExecutionUnit {
-                primary_node: Some(node.clone()),
-                assigned_nodes: vec![node.clone()],
-                ownership_transition: None,
-                wasm_state_generations: None,
-                wasm_state_reset: None,
-            };
-            (unit, placement)
-        })
-        .collect();
-    let placed = crate::registry::ExecutionNode {
-        identifier: entity.identifier.clone(),
-        identity: entity.clone(),
-        resolved_parametrization: None,
-        schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
-        inferencer_model: None,
-        units,
-        materialized_relay: false,
-        parametrizer: None,
-        ownership_state_components: Vec::new(),
-        gate_relays: Vec::new(),
-        executes_on_every_cluster_node: false,
-        partition_transition: None,
-    };
-    Arc::get_mut(revision)
+    add_test_units(revision, entity, units, Some(node));
+}
+
+/// Adds units of `entity` to `revision` as [`place_test_units`] does, but with no node to run them,
+/// as in a plan whose leader found none that could take them.
+pub(super) fn leave_test_units_unowned(
+    revision: &mut Arc<ExecutionRevision>,
+    entity: &NodeRef,
+    units: impl IntoIterator<Item = Unit>,
+) {
+    add_test_units(revision, entity, units, None);
+}
+
+fn add_test_units(
+    revision: &mut Arc<ExecutionRevision>,
+    entity: &NodeRef,
+    units: impl IntoIterator<Item = Unit>,
+    owner: Option<&ClusterNodeName>,
+) {
+    let units = units.into_iter().map(|unit| {
+        let placement = crate::registry::ExecutionUnit {
+            primary_node: owner.cloned(),
+            assigned_nodes: owner.into_iter().cloned().collect(),
+            ownership_transition: None,
+            wasm_state_generations: None,
+            wasm_state_reset: None,
+        };
+        (unit, placement)
+    });
+    let placed = Arc::get_mut(revision)
         .assured("the revision was built here and is not shared yet")
         .nodes
-        .insert(entity.clone(), placed);
+        .entry(entity.clone())
+        .or_insert_with(|| crate::registry::ExecutionNode {
+            identifier: entity.identifier.clone(),
+            identity: entity.clone(),
+            resolved_parametrization: None,
+            schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
+            inferencer_model: None,
+            units: Default::default(),
+            materialized_relay: false,
+            parametrizer: None,
+            ownership_state_components: Vec::new(),
+            gate_relays: Vec::new(),
+            executes_on_every_cluster_node: false,
+            partition_transition: None,
+        });
+    placed.units.extend(units);
 }
 
 pub(super) fn junction_branch_template(

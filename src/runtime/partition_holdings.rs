@@ -62,7 +62,6 @@ use tracing::debug;
 use super::{
     BranchKey, NodeQuiesceCounters, NodeQuiesceWorkGuard, OwnershipHandoffFreezeWatch,
     ProcessorNodeCommand, RelayUnitRef, Runtime, ScheduledNodeTask, WeakRuntime,
-    local_save::NodeSave,
     materialized_partition_moves::{RelayStateCommand, RowHolderRequest, RowHolderStep},
     parametrizer_partition::{
         PartitionClaimStep,
@@ -1357,24 +1356,21 @@ impl RemoteUnitQuestion for PartitionHoldingsQuestion {
 
 impl Runtime {
     /// Answers another node's `partition_holdings_awaited` request: once what one of its units
-    /// publishes here differs from what it names, at once when it does now. A request answered
-    /// while this node stops names no unit, so the asking node asks this node's next run instead.
+    /// publishes here differs from what it names, at once when it does now.
+    ///
+    /// A node that saves what it holds to stop goes on answering. Its save waits for input that a
+    /// unit on the asking node can hold up until that unit hears of the change. A question that is
+    /// still open when the node ends fails with the node's connections.
     pub(crate) async fn partition_holdings_changed(
         &self,
         request: PartitionHoldingsAwaitedRequest,
     ) -> PartitionHoldingsAwaitedResponse {
         let registry = &self.inner.partition_holdings;
         let mut changes = registry.subscribe();
-        let mut saves = self.inner.node_save.subscribe();
         loop {
             nervix_primitives::task::consume_budget().await;
             // Marked seen before the units are read, so a change after the read wakes the wait.
             changes.mark_unchanged();
-            if *saves.borrow_and_update() != NodeSave::Serving {
-                return PartitionHoldingsAwaitedResponse {
-                    changed: Vec::new(),
-                };
-            }
             let changed = request
                 .units
                 .iter()
@@ -1395,20 +1391,10 @@ impl Runtime {
             if !changed.is_empty() {
                 return PartitionHoldingsAwaitedResponse { changed };
             }
-            nervix_primitives::select! {
-                biased;
-                change = changes.changed() => change.verified(
-                    "the waiting question borrows the registry, which keeps the sender it \
-                     subscribed to",
-                ),
-                save = saves.changed() => {
-                    if save.is_err() {
-                        // The runtime that announces is gone with its node, whose stop ends the
-                        // request that waits here.
-                        std::future::pending::<()>().await;
-                    }
-                }
-            }
+            changes.changed().await.verified(
+                "the waiting question borrows the registry, which keeps the sender it subscribed \
+                 to",
+            );
         }
     }
 }
@@ -1417,8 +1403,12 @@ impl Runtime {
 mod tests {
     use std::collections::BTreeMap;
 
+    use futures_util::FutureExt as _;
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_interconnect::{PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime};
+    use nervix_interconnect::{
+        AwaitedUnitHoldings, PartitionClaimOutcome, PartitionClaimSubject,
+        PartitionHoldingsAwaitedRequest, PartitionReleaseTime, UnitHoldingsRevision,
+    };
     use nervix_models::{
         CheckpointLineage, ClusterSchedule, DomainName, DomainNodeRef, DomainNodeUnitRef,
         ModelKind, ModelName, NodeRef, ParametrizerName, PartitionEpochNumber, Unit,
@@ -1433,10 +1423,45 @@ mod tests {
     use crate::{
         registry::PlannedClusterRevision,
         runtime::{
+            DomainsElsewhere,
             relay_interaction::RELAY_INTERACTION_COMMAND_CAPACITY,
             test_fixtures::{named, scheduled_single_partition},
         },
     };
+
+    /// The unit that holds a key outside its partition, as another node names it.
+    fn holding_unit() -> DomainNodeUnitRef {
+        DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(
+                DomainName::parse("payments").assured("the test domain name is valid"),
+                ModelKind::Deduplicator,
+                ModelName::parse("distinct_events").assured("the test entity name is valid"),
+            ),
+            Unit::partition(1),
+        )
+    }
+
+    /// Publishes that [`holding_unit`] takes part in a change on the node of `runtime`.
+    fn publish_holding_unit(runtime: &Runtime) -> UnitHoldingsPublication {
+        UnitHoldingsPublication::register(
+            runtime,
+            holding_unit(),
+            UnitHoldings {
+                parametrizer: ParametrizerName::parse("by_tenant")
+                    .assured("the test parametrizer name is valid"),
+                epoch: PartitionEpochNumber::FIRST.next(),
+                start: HolderStart {
+                    lineage: CheckpointLineage::new(1),
+                    sequence: 0,
+                },
+                misplaced: MisplacedKeys::new(),
+                claimed: 0,
+                claiming: 1,
+                waiting: 0,
+                revision: 0,
+            },
+        )
+    }
 
     /// Any number of claimants can ask a unit for a step at once, and a command that comes after all
     /// of them is taken third at the latest. Every claimant still gets its answer.
@@ -1516,31 +1541,7 @@ mod tests {
     fn a_holdings_publication_does_not_keep_its_node_state_alive() {
         let runtime = Runtime::new();
         let state = runtime.downgrade();
-        let publication = UnitHoldingsPublication::register(
-            &runtime,
-            DomainNodeUnitRef::new(
-                DomainNodeRef::node_in(
-                    DomainName::parse("payments").assured("the test domain name is valid"),
-                    ModelKind::Deduplicator,
-                    ModelName::parse("distinct_events").assured("the test entity name is valid"),
-                ),
-                Unit::partition(1),
-            ),
-            UnitHoldings {
-                parametrizer: ParametrizerName::parse("by_tenant")
-                    .assured("the test parametrizer name is valid"),
-                epoch: PartitionEpochNumber::FIRST.next(),
-                start: HolderStart {
-                    lineage: CheckpointLineage::new(1),
-                    sequence: 0,
-                },
-                misplaced: MisplacedKeys::new(),
-                claimed: 0,
-                claiming: 1,
-                waiting: 0,
-                revision: 0,
-            },
-        );
+        let publication = publish_holding_unit(&runtime);
         drop(runtime);
         assert!(
             state.upgrade().is_none(),
@@ -1548,6 +1549,41 @@ mod tests {
         );
         // Ending after its node's state, the publication finds nothing left to withdraw.
         drop(publication);
+    }
+
+    /// A claim on another node can wait for what a unit here publishes, while the save of this
+    /// node waits for input that this claim holds up. So a node that saves what it holds goes on
+    /// telling what its units publish.
+    #[nervix_primitives::test]
+    async fn a_node_that_saves_what_it_holds_still_tells_what_its_units_publish() {
+        let runtime = Runtime::default();
+        let unit = holding_unit();
+        let ask = |known: Option<UnitHoldingsRevision>| {
+            runtime.partition_holdings_changed(PartitionHoldingsAwaitedRequest {
+                units: vec![AwaitedUnitHoldings {
+                    domain: unit.entity.domain.clone(),
+                    entity: unit.entity.node.clone(),
+                    unit: unit.unit,
+                    known,
+                }],
+            })
+        };
+        runtime.mark_node_saving(DomainsElsewhere::NONE);
+        let mut waiting = std::pin::pin!(ask(Some(UnitHoldingsRevision::Unpublished)));
+        assert!(
+            waiting.as_mut().now_or_never().is_none(),
+            "the unit published nothing yet"
+        );
+
+        let _publication = publish_holding_unit(&runtime);
+        let answer = waiting
+            .now_or_never()
+            .expect("the change answers the question at once");
+        let [change] = answer.changed.as_slice() else {
+            panic!("the answer names the one unit that changed, found {answer:?}");
+        };
+        assert_eq!(change.unit, unit.unit);
+        assert_ne!(change.holdings, UnitHoldingsRevision::Unpublished);
     }
 
     /// A node learns that another one owns its unit before it stops its own run of it. A part the

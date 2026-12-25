@@ -215,6 +215,17 @@ pub(super) struct ProcessorBranchInput {
     pub(super) work: NodeQuiesceWorkGuard,
 }
 
+impl ProcessorBranchInput {
+    /// Refuses every record of the input for `reason`: a source with acknowledgements sends them
+    /// again.
+    pub(super) fn refuse(self, reason: &str) {
+        for ack in self.batch.acks.iter() {
+            ack.no_ack(reason);
+        }
+        drop(self.work);
+    }
+}
+
 pub(super) struct ProcessorBranchRunIdentity {
     pub(super) processor: ModelName,
     pub(super) incarnation: u64,

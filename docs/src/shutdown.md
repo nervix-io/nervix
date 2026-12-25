@@ -677,7 +677,8 @@ depends on whether the domain goes on without this node:
 
 Every domain goes on elsewhere while another node can take new work. When none can, because each of
 them is cordoned, lost or stopping too, or there is none, a domain goes on only where a node that
-stays runs a part of it, as a cordoned node goes on running the units it has. An ingestor that every
+stays runs a part of it, as a cordoned node goes on running the units it has. The same holds when
+too few of the cluster's voters stay to commit which node takes the work. An ingestor that every
 node runs, such as an endpoint's, is no such part, since the relays it fills end with this node. A
 request another node's endpoint takes in while this node saves therefore reaches those relays as
 usual, and the save cuts it with the rest.
@@ -810,8 +811,19 @@ majority, because only the majority can say whether the move was committed. A re
 answer of another node waits while the connection to that node is broken, until it returns or the
 node leaves the cluster. The same holds for a partition of this node that takes a key over from
 another node, whichever node the key's record waits on: the save stores the partition's branches
-only after that. Two more kinds of record hold the save today, and each has a task that ends the
-wait:
+only after that.
+
+While a change of a Kafka or Pulsar topic's partition count moves keys, a record can also wait in a
+graph node until every node that runs a unit of it has said whether it has the record's key, and
+then until [the unit the key belongs
+to](data-plane-concurrency.md#records-of-one-key-in-two-partitions) has taken it over. The save
+waits for such a record as long as each of those nodes is there, or another one can still take its
+units over. Once one of them has left and no other node can, as when every node stops at once,
+nobody is sure to answer any more. The node then refuses the record: an ingestor with external
+acknowledgements redelivers it after the restart, and an ingestor in `MODE NO ACK` loses it. What
+the node remembers of the key is saved with the rest, so the key can still move after the restart.
+
+Two more kinds of record hold the save today, and each has a task that ends the wait:
 
 - **A record of a branch whose partition's owner has left, while no other node takes the partition
   over.** This happens when every node stops at once: what is left of the cluster names no next

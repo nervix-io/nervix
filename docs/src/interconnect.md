@@ -3761,8 +3761,11 @@ nothing yet, no holdings published, or the revision of the holdings published th
 registration and publication of a unit's holdings advances. A unit that refused a forget because a
 planned move froze it publishes its holdings once more when the freeze ends, so the refused step is
 taken again even when the move was cancelled and nothing else changed. The owner answers as soon as
-what a named unit publishes differs from what the request names, at once when it differs now, and
-answers with no unit when it stops. A step waits at the node that owned the holder when it joined.
+what a named unit publishes differs from what the request names, at once when it differs now. It
+goes on answering while it [saves what it holds](shutdown.md#saving-what-the-node-holds) to stop,
+because the save can wait for a record that only the asking node's claim lets go on. A question
+still open when the owner ends fails with its connection, and the asking node then asks the owner's
+next run. A step waits at the node that owned the holder when it joined.
 Once a planned move gave the holder to another node and that one refuses the step as well, the step
 joins the wait there. The request has the lifetime, the retries and the one-per-pair bound of
 [Awaited Materialized Units](#awaited-materialized-units); a holder this node owns is waited for on

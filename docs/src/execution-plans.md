@@ -625,6 +625,11 @@ order names only nodes the domain runs, since a node the change creates has deli
 ([Planned Ownership Handoffs And
 Failover](control-plane.md#planned-ownership-handoffs-and-failover)).
 
+While the partition count of an external topic changes, the moved units of one node can wait for
+each other. A relay that leads records to such units is then always held, and it empties in a phase
+of its own before one of them drains. A moved unit of a materialized relay can hold an ingestor's
+records then as well.
+
 The same answer also says what a node does with the acknowledgement of a row it reads. The relay
 answers for a row as it hands it to a `DETACHED` node, a terminal node answers for each row itself,
 and the rows a pass-through node writes carry the acknowledgement on, apart from a record an error

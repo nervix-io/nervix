@@ -47,6 +47,11 @@ pub(in crate::runtime) trait StateKeeper {
     /// Asks for the state of `key`, which another unit gave away. The key moves from then on,
     /// unless no unit has it.
     fn demand(&mut self, key: &BranchKey);
+
+    /// Whether the unit gives up the claim of a key once the node that has the key's state left, as
+    /// it does while its own node stops and no other one can take units over. A key it asked for
+    /// and does not have can still have state on that node then.
+    fn gives_claims_up(&self) -> bool;
 }
 
 /// Where a unit has the state of one branch of a page.
@@ -164,6 +169,9 @@ impl VisitedKeys {
             match visits.step(keeper.unit(), hold, may_demand) {
                 KeyStep::Change(state) => return Some(StatePlace::Here { state, own }),
                 KeyStep::LeaveAlone => return Some(StatePlace::Elsewhere),
+                // The unit ends before anything more is known of such a key, and with it this
+                // lookup: the statement asks again once the unit runs anew.
+                KeyStep::Absent if sought.demanded && keeper.gives_claims_up() => return None,
                 KeyStep::Absent => return Some(StatePlace::Absent),
                 KeyStep::Wait => return None,
                 KeyStep::Demand => {
@@ -342,6 +350,10 @@ impl StateKeeper for UnitBranches<'_> {
             moves.demand(self.runtime, self.domain, self.template, key);
         }
     }
+
+    fn gives_claims_up(&self) -> bool {
+        self.takes_part() && !self.runtime.may_name_next_owners()
+    }
 }
 
 /// The lookup of branches of a materialized relay's unit, whose state is the record each keeps.
@@ -408,6 +420,10 @@ impl StateKeeper for UnitRecords<'_> {
         if let Some(moves) = &mut self.moves {
             moves.demand(self.runtime, key);
         }
+    }
+
+    fn gives_claims_up(&self) -> bool {
+        self.takes_part() && !self.runtime.may_name_next_owners()
     }
 }
 

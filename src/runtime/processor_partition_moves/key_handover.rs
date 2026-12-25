@@ -87,10 +87,10 @@ impl ProcessorPartitionMoves {
             .builds
             .child_token()
             .run_until_cancelled_owned(async move {
-                let key = handover.finished().await;
+                let ended = handover.finished().await;
                 commands
                     .send(ProcessorNodeCommand::PartitionClaim(
-                        ClaimProgress::HandedOver { key },
+                        ClaimProgress::HandedOver(ended),
                     ))
                     .await
                     .means_shutdown("processor unit awaiting the hand-over of a key");
