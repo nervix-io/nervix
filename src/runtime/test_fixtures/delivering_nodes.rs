@@ -33,7 +33,7 @@ use crate::{
         relay_ask::{OutboundBatch, OutboundShares, SharedRelayBody},
         relay_boundary::{RelayDeliveryChannel, RelayOutboundSlot},
         relay_part::RelayPart,
-        relay_slicing::{DeliveryEnd, OutboundDelivery},
+        relay_slicing::{AdmittedRows, DeliveryEnd, OutboundDelivery},
     },
 };
 
@@ -192,6 +192,18 @@ impl DeliveringNode {
         slot: &RelayOutboundSlot,
         batch: &LeavingBatch,
     ) -> DeliveryEnd {
+        self.deliver_counting(receiver, slot, batch, &AdmittedRows::default())
+            .await
+    }
+
+    /// [`Self::deliver`], which counts the rows `receiver` admitted in `admitted`.
+    pub(in crate::runtime) async fn deliver_counting(
+        &self,
+        receiver: &ClusterNodeName,
+        slot: &RelayOutboundSlot,
+        batch: &LeavingBatch,
+        admitted: &AdmittedRows,
+    ) -> DeliveryEnd {
         let _turn = slot
             .lock_for_delivery()
             .await
@@ -201,6 +213,7 @@ impl DeliveringNode {
                 node: receiver,
                 batch: batch.outbound(),
                 channel: RelayDeliveryChannel::new(slot, None),
+                admitted,
                 deadline: self.dispatcher.delivery_deadline(batch.timing),
             })
             .await

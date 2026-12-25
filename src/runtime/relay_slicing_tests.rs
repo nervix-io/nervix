@@ -85,6 +85,7 @@ fn undelivered(end: DeliveryEnd) -> (usize, Report<RemoteDispatchError>) {
         DeliveryEnd::Undelivered {
             admitted_rows,
             error,
+            ..
         } => (admitted_rows, error),
     }
 }
@@ -472,6 +473,7 @@ async fn a_delivery_that_finds_no_memory_ends_at_its_bound() {
             node: &receiver,
             batch: batch.outbound(),
             channel: RelayDeliveryChannel::new(&slot, None),
+            admitted: &AdmittedRows::default(),
             deadline: Instant::now()
                 .checked_add(bound)
                 .expect("a short bound fits the clock"),

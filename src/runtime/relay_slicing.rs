@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** One delivery of a batch from its first ask until its receiver admitted every row or
 //!   the delivery ended: which rows the next ask names, the position on the branch's channel that
-//!   each ask uses, when a delivery that was held back asks again, and how many of the batch's
-//!   leading rows the receiver admitted.
+//!   each ask uses, when a delivery that was held back asks again, when the next part of a batch
+//!   follows the one before, and how many of the batch's leading rows the receiver admitted.
 //! - **Depends on.** Prepared asks and what became of each, the cursor over the batch's rows, the
 //!   channel's positions and the resend policy.
 //! - **Must not know.** Models, placement decisions, connector protocols, how an ask is encoded or
@@ -14,6 +14,13 @@
 //! A delivery that is held back keeps its rows and its turn on the branch's channel, which is what
 //! keeps the batches of a branch in order. Everything else it holds belongs to one ask, and goes back
 //! as soon as the receiver holds nothing of that ask.
+//!
+//! The parts of a batch follow each other as the receiver admits them. One kind of batch is different:
+//! when this node could not ask for the whole batch even with all of its relay memory, the records of
+//! one part and the ask for the next may not fit beside each other either. So the next part is asked
+//! for once the records of the one before it returned. Until then the delivery holds no relay memory
+//! and has no place in the line for it, so whatever has to pass that line before those records are
+//! answered passes it.
 
 #![cfg_attr(
     nervix_lint,
@@ -24,14 +31,20 @@ use error_stack::Report;
 use meticulous::ResultExt as _;
 use nervix_interconnect::RelayDelivery;
 use nervix_models::ClusterNodeName;
-use nervix_primitives::time::Instant;
+use nervix_primitives::{
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Instant,
+};
 use nervix_recovery::Discarded as _;
 use nervix_relay_slicing::{RelayPartFit, RelaySliceCursor};
 
 use super::{
+    reconnect_backoff::AcknowledgementKeepalive,
     relay_ask::{AskedRows, OutboundBatch, PreparedAsk},
+    relay_batch::RelayRecordBatch,
     relay_boundary::{RelayDeliveryChannel, UnusedRelayPosition},
     relay_send_attempts::{RelaySendAttempts, RelaySendEnd, RelaySendFailure, RelaySendStep},
+    remote_ack_owner::RecordsReturn,
     remote_dispatch::{AskEnd, HeldBackEnd, RemoteDispatchError, RemoteDispatcher},
 };
 
@@ -42,8 +55,28 @@ pub(super) struct OutboundDelivery<'a> {
     pub(super) batch: OutboundBatch<'a>,
     /// The branch's channel to the node. The delivery has the turn on it.
     pub(super) channel: RelayDeliveryChannel<'a>,
-    /// The instant by which the node must have admitted the batch, whatever its asks wait for.
+    /// Where the delivery counts the rows the node admitted.
+    pub(super) admitted: &'a AdmittedRows,
+    /// The instant by which the node must have admitted the batch, whatever its asks wait for. Parts
+    /// that wait for the answers to the part before them have one of their own each.
     pub(super) deadline: Instant,
+}
+
+/// How many of a batch's leading rows its receiver has admitted so far.
+///
+/// The delivery counts them, and the task that runs the delivery reads the count as it reports the
+/// other rows alive.
+#[derive(Debug, Default)]
+pub(super) struct AdmittedRows(AtomicUsize);
+
+/// The rows of a batch that its receiver has not admitted yet, while a delivery takes them there.
+///
+/// The receiver reports a row alive to its source from the row's admission on, and for as long as the
+/// row makes progress there. This node must not speak for such a row any more: a row that is stuck at
+/// the receiver would never reach its source's `ACK TIMEOUT`.
+pub(super) struct UnadmittedRows<'a> {
+    pub(super) batch: &'a RelayRecordBatch,
+    pub(super) admitted: &'a AdmittedRows,
 }
 
 /// How a delivery ended.
@@ -55,8 +88,20 @@ pub(super) enum DeliveryEnd {
     /// The receiver admitted the first `admitted_rows` rows and none of the others.
     Undelivered {
         admitted_rows: usize,
+        /// The instant by which the next of the others had to be admitted.
+        deadline: Instant,
         error: Report<RemoteDispatchError>,
     },
+}
+
+/// When a delivery asks for the next part of its batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartOrder {
+    /// As soon as the receiver admitted the part before.
+    OnceAdmitted,
+    /// Once the receiver answered every row of the part before, whose records are gone then. This
+    /// node can never ask for the whole batch, because of its own relay memory.
+    OnceAnswered,
 }
 
 /// A delivery between two of its asks.
@@ -70,6 +115,7 @@ struct DeliveryUnderWay<'a> {
     unused: UnusedRelayPosition<'a>,
     /// Whether an ask under that position reached the receiver, which then gave it back.
     given_back: bool,
+    order: PartOrder,
     attempts: RelaySendAttempts,
 }
 
@@ -77,6 +123,29 @@ struct DeliveryUnderWay<'a> {
 enum Progress {
     GoesOn,
     Delivered,
+}
+
+impl AdmittedRows {
+    fn count(&self) -> usize {
+        // One task writes and reads the count, so it orders nothing else.
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn are_now(&self, rows: usize) {
+        self.0.store(rows, Ordering::Relaxed);
+    }
+}
+
+impl AcknowledgementKeepalive for UnadmittedRows<'_> {
+    fn needs_keepalive(&self) -> bool {
+        self.batch.needs_keepalive()
+    }
+
+    fn keep_alive(&self) {
+        for acks in &self.batch.acks[self.admitted.count()..] {
+            acks.ack_alive();
+        }
+    }
 }
 
 impl OutboundDelivery<'_> {
@@ -105,8 +174,9 @@ impl RemoteDispatcher {
     ///
     /// The delivery asks for the whole batch first. A batch that is too much at once goes in parts:
     /// for the receiver, which takes, keeps and reads about so many rows, or for this node, which
-    /// writes and describes them. Each part is an ask of its own with its own position on the
-    /// channel, and the rows the receiver admitted stay admitted whatever becomes of the rest.
+    /// writes and describes them and keeps their records. Each part is an ask of its own with its
+    /// own position on the channel, and the rows the receiver admitted stay admitted whatever becomes
+    /// of the rest.
     pub(super) async fn deliver(&self, delivery: OutboundDelivery<'_>) -> DeliveryEnd {
         let mut under_way = DeliveryUnderWay::begin(self, delivery);
         #[cfg(feature = "testing")]
@@ -126,6 +196,7 @@ impl RemoteDispatcher {
                 Err(error) => {
                     return DeliveryEnd::Undelivered {
                         admitted_rows: under_way.cursor.admitted_rows(),
+                        deadline: under_way.delivery.deadline,
                         error,
                     };
                 }
@@ -150,6 +221,7 @@ impl<'a> DeliveryUnderWay<'a> {
             position,
             unused: UnusedRelayPosition::new(channel.slot, position),
             given_back: false,
+            order: PartOrder::OnceAdmitted,
             attempts: RelaySendAttempts::new(deadline, batch.timing),
         }
     }
@@ -187,6 +259,12 @@ impl<'a> DeliveryUnderWay<'a> {
                 return Err(Report::new(self.row_above_receive_bounds()));
             }
         }
+        // Taken before the ask, because its receiver can answer every row before this node learns
+        // that the receiver admitted them.
+        let records = match self.order {
+            PartOrder::OnceAdmitted => None,
+            PartOrder::OnceAnswered => prepared.records_return(),
+        };
         // The ask has the position from here on.
         self.unused.disarm();
         let end = self
@@ -205,10 +283,14 @@ impl<'a> DeliveryUnderWay<'a> {
                         body_bytes,
                     );
                 self.cursor.admit();
+                self.delivery.admitted.are_now(self.cursor.admitted_rows());
                 if self.cursor.admitted_rows() == self.cursor.total_rows() {
                     return Ok(Progress::Delivered);
                 }
                 self.next_position();
+                if let PartOrder::OnceAnswered = self.order {
+                    self.wait_for_answers(records).await?;
+                }
                 self.attempts =
                     RelaySendAttempts::new(self.delivery.deadline, self.delivery.batch.timing);
                 Ok(Progress::GoesOn)
@@ -290,6 +372,9 @@ impl<'a> DeliveryUnderWay<'a> {
             self.cursor.refuse(*bounds);
         }
         if self.cursor.shrink() {
+            if let RemoteDispatchError::ExceedsRelayMemory { .. } = refusal.current_context() {
+                self.follow_answers();
+            }
             return Ok(());
         }
         if self.cursor.total_rows() == 0 {
@@ -307,6 +392,43 @@ impl<'a> DeliveryUnderWay<'a> {
             _ => return Err(refusal),
         };
         Err(refusal.change_context(row_too_large))
+    }
+
+    /// The rest of the batch goes in parts from here on that each follow the answers to the one
+    /// before, no larger than this node keeps the records of beside everything else it does.
+    fn follow_answers(&mut self) {
+        self.order = PartOrder::OnceAnswered;
+        let rows = self.dispatcher.rows_in_a_part(self.delivery.node);
+        while self.cursor.part_rows() > rows {
+            if !self.cursor.shrink() {
+                return;
+            }
+        }
+    }
+
+    /// Waits until the records of the part that the receiver admitted last returned, so the next
+    /// part has their memory. `records` is `None` when nobody waits for an answer to that part.
+    ///
+    /// The receiver's graph decides how long that takes, so no bound of the delivery covers it, and
+    /// the next part has a bound of its own from here on. The records of a receiver that left return
+    /// as well. The wait ends with the channel, and the rest of the batch goes on elsewhere then.
+    async fn wait_for_answers(
+        &mut self,
+        records: Option<RecordsReturn>,
+    ) -> Result<(), Report<RemoteDispatchError>> {
+        if let Some(records) = records {
+            nervix_primitives::select! {
+                biased;
+                () = self.delivery.channel.cancelled() => {
+                    return Err(self.delivery.evicted(self.position));
+                }
+                () = records.returned() => {}
+            }
+        }
+        self.delivery.deadline = self
+            .dispatcher
+            .delivery_deadline(self.delivery.batch.timing);
+        Ok(())
     }
 
     /// Why a delivery ends that came down to one row above what its receiver takes at once.
@@ -332,6 +454,7 @@ impl<'a> DeliveryUnderWay<'a> {
             batch,
             channel,
             deadline,
+            admitted: _,
         } = &self.delivery;
         nervix_primitives::select! {
             biased;

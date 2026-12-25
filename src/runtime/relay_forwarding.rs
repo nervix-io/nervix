@@ -34,7 +34,7 @@ use super::{
     relay_part::{
         Forward, ForwardedBatch, NextForward, PartUse, Recipients, RelayEnd, RelayPart, RunsToStart,
     },
-    relay_slicing::{DeliveryEnd, OutboundDelivery},
+    relay_slicing::{AdmittedRows, DeliveryEnd, OutboundDelivery, UnadmittedRows},
     remote_dispatch::RemoteDispatchError,
     *,
 };
@@ -125,17 +125,22 @@ impl ForwardRun {
         batch: ForwardedBatch,
         slot: &RelayOutboundSlot,
     ) -> Option<ForwardedBatch> {
+        let admitted = AdmittedRows::default();
         match &batch.recipients {
             Recipients::Readers { .. } => match batch.recipients.mode() {
                 // The other node reports the records alive to their sources once it admitted them,
                 // and not before, so this node does while their delivery waits.
                 AckMode::Attached => {
                     let stored = batch.stored.clone();
+                    let unadmitted = UnadmittedRows {
+                        batch: stored.batch(),
+                        admitted: &admitted,
+                    };
                     self.timing
-                        .keep_alive_while_pending(stored.batch(), self.send(batch, slot))
+                        .keep_alive_while_pending(&unadmitted, self.send(batch, slot, &admitted))
                         .await
                 }
-                AckMode::Detached => self.send(batch, slot).await,
+                AckMode::Detached => self.send(batch, slot, &admitted).await,
             },
             // A node that withdrew its interest takes nothing more, so its delivery is given up
             // where it stands. The transport asks that node on its own to cancel what the delivery
@@ -157,7 +162,7 @@ impl ForwardRun {
                         );
                         None
                     }
-                    left = self.send(batch, slot) => left,
+                    left = self.send(batch, slot, &admitted) => left,
                 }
             }
         }
@@ -167,6 +172,7 @@ impl ForwardRun {
         &self,
         mut batch: ForwardedBatch,
         slot: &RelayOutboundSlot,
+        admitted_so_far: &AdmittedRows,
     ) -> Option<ForwardedBatch> {
         let stored = batch.stored.clone();
         let records = stored.batch();
@@ -200,7 +206,6 @@ impl ForwardRun {
             return Some(batch);
         };
         let timing = self.dispatcher.registry.timing();
-        let deadline = self.dispatcher.delivery_deadline(timing);
         let shares = match batch.recipients.mode() {
             AckMode::Attached => OutboundShares::Own(&records.acks),
             AckMode::Detached => OutboundShares::Unanswered,
@@ -220,11 +225,13 @@ impl ForwardRun {
                     timing,
                 },
                 channel,
-                deadline,
+                admitted: admitted_so_far,
+                deadline: self.dispatcher.delivery_deadline(timing),
             })
             .await;
         let DeliveryEnd::Undelivered {
             admitted_rows: admitted,
+            deadline,
             error,
         } = end
         else {

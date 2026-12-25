@@ -218,6 +218,12 @@ pub(super) enum RemoteDispatchError {
     /// relay memory, so no wait makes room for them.
     #[error("a relay batch for node '{target}' takes more relay memory than this node has")]
     ExceedsRelayMemory { target: ClusterNodeName },
+    /// The ask names several rows and takes more relay memory than such an ask waits for, and the
+    /// node had no room for all of it at once.
+    #[error(
+        "a relay batch for node '{target}' takes more relay memory than this node has free now"
+    )]
+    NoRoomAtOnce { target: ClusterNodeName },
     #[error("relay branch delivery {sequence} to node '{target}' was evicted before admission")]
     BranchEvicted {
         target: ClusterNodeName,
@@ -332,6 +338,7 @@ impl RemoteDispatchError {
             | Self::Encoding { .. }
             | Self::ExceedsEncodedLimit { .. }
             | Self::ExceedsRelayMemory { .. }
+            | Self::NoRoomAtOnce { .. }
             | Self::AdmissionRejected { .. }
             | Self::BodyInterrupted { .. }
             | Self::AdmissionCancelled { .. }
@@ -370,8 +377,8 @@ impl RemoteDispatchError {
     }
 
     /// Whether rows that an ask failed for can go in smaller parts: the ask as a whole was too large
-    /// for one of the two nodes, and the receiver holds nothing of it, so the first part takes its
-    /// position on the channel.
+    /// for one of the two nodes, or for the room this node had at once, and the receiver holds
+    /// nothing of it, so the first part takes its position on the channel.
     pub(super) fn asks_for_parts(&self) -> bool {
         matches!(
             self,
@@ -379,6 +386,7 @@ impl RemoteDispatchError {
                 | Self::DescriptionLimit { .. }
                 | Self::ExceedsEncodedLimit { .. }
                 | Self::ExceedsRelayMemory { .. }
+                | Self::NoRoomAtOnce { .. }
         )
     }
 

@@ -68,7 +68,10 @@ impl Table {
     pub(super) fn held_by(service: &ParametrizerPartitionService) -> Option<Self> {
         let view = service.view.load_full();
         view.owner.as_ref()?;
-        Some(Self::of(view.version, view.decided()))
+        Some(Self::of(
+            view.version,
+            view.decided().map(|(key, entry)| (key, entry.clone())),
+        ))
     }
 
     fn of<'table>(

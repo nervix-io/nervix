@@ -403,6 +403,7 @@ async fn assert_a_row_too_long_to_describe_fails(
     let DeliveryEnd::Undelivered {
         admitted_rows: 0,
         error,
+        ..
     } = refused.end
     else {
         panic!("a single row under the key outgrows the limit");

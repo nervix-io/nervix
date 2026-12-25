@@ -372,6 +372,7 @@ async fn a_batch_the_ended_run_may_have_admitted_ends_as_indeterminate() {
     let DeliveryEnd::Undelivered {
         admitted_rows: 0,
         error,
+        ..
     } = end
     else {
         panic!("no run can tell what became of the batch: {end:?}");

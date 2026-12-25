@@ -20,9 +20,8 @@ use std::time::Duration;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_branches::{KeyHold, StateOrigin};
 use nervix_interconnect::{
-    BranchDecisionKind, BranchExchangeRefusal, BranchOwnershipAnswer, BranchOwnershipResponse,
-    BranchTableEntryWire, BranchTablePageRequest, EntityGatePurpose, RemoteOperationFailure,
-    RemoteOperationSubject,
+    BranchExchangeRefusal, BranchOwnershipAnswer, BranchOwnershipResponse, BranchTableEntryWire,
+    BranchTablePageRequest, EntityGatePurpose, RemoteOperationFailure, RemoteOperationSubject,
 };
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
@@ -190,7 +189,6 @@ impl PlayedUnit {
         let counters = runtime.unit_quiesce_counters(&domain, template.owner.clone());
         let turn = ChangeTurn::default();
         let running = turn.held_by_task();
-        let parts = ProcessorParts::new(&runtime, &domain, &template);
         Self {
             unit: StateChangeUnit {
                 runtime: runtime.clone(),
@@ -212,7 +210,6 @@ impl PlayedUnit {
                 runtime,
                 domain,
                 template,
-                parts,
                 partition,
                 reads: supervised,
                 _running: running,

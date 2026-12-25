@@ -121,7 +121,7 @@ pub use crate::{
         ADMISSION_TOKEN_BYTES, CpuForm, DeferredBlockingCleanup, ExecutionFailure, Executor,
         ExecutorSnapshot, INLINE_JOB_BYTES,
     },
-    growing::{Attempt, GrownBeside},
+    growing::{Attempt, ChargeBeside, GrownBeside},
     held::{HeldBytes, HeldClaim, HeldGrowth, HeldLine, HeldMemory},
     limits::{
         CpuPermitCounts, ExecutionConfig, ExecutionConfigError, MemoryBudgets, MemoryClass,

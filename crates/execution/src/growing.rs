@@ -12,6 +12,8 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_recovery::Discarded as _;
 
+#[cfg(doc)]
+use crate::AdmissionError;
 use crate::{
     Cancellation, CpuForm, ExecutionFailure, Executor, INLINE_JOB_BYTES, MemoryClass, Reservation,
     Shortfall, memory::GrowthCeiling,
@@ -39,6 +41,19 @@ impl<T, C, I> Attempt<Result<T, Report<C>>, I> {
             None => Self::Finished(outcome),
         }
     }
+}
+
+/// What a job run through [`Executor::run_growing_beside`] takes of its class.
+#[derive(Clone, Copy, Debug)]
+pub struct ChargeBeside {
+    /// What the job's owner goes on with once the job has ended.
+    pub kept: u64,
+    /// What the job's first attempt runs under.
+    pub initial: u64,
+    /// The largest charge the job waits for, with what its owner keeps. It takes a larger one only
+    /// when the class has the room at once. Without a limit it waits for any charge that the class
+    /// can grant.
+    pub longest_wait: Option<u64>,
 }
 
 /// What a job run through [`Executor::run_growing_beside`] left to its owner.
@@ -170,19 +185,24 @@ impl Executor {
         }
     }
 
-    /// [`Self::run_growing`] for a job whose owner goes on with `kept` more bytes of `memory` once
-    /// the job has ended, such as the records that wait for the answer to an encoded message.
+    /// [`Self::run_growing`] for a job whose owner goes on with more bytes of `memory` once the job
+    /// has ended, such as the records that wait for the answer to an encoded message.
     ///
     /// Each attempt takes both in one charge, so the owner never waits for room for one of them
     /// while it holds the other. The job runs under its own part of the charge alone: what its
     /// owner keeps is no work of the job, so it decides neither where the job runs nor how far the
     /// job may grow while it runs inline.
+    ///
+    /// An owner that can go on with less instead, such as a sender with fewer rows, says how large a
+    /// charge the job waits for. The charge at the head of a class's line takes every byte that
+    /// comes back until it has them all, so a large one holds up everything behind it, and some of
+    /// that has to finish before it gives back what it holds. A charge beyond the limit that finds
+    /// no room at once fails with [`AdmissionError::BudgetExhausted`] and leaves nothing in line.
     pub async fn run_growing_beside<I, T, J>(
         &self,
         form: CpuForm,
         memory: MemoryClass,
-        kept: u64,
-        initial: u64,
+        charge: ChargeBeside,
         input: I,
         job: J,
     ) -> Result<GrownBeside<T>, Report<ExecutionFailure>>
@@ -191,6 +211,11 @@ impl Executor {
         T: Send + 'static,
         J: FnMut(I, Reservation, &Cancellation) -> Attempt<T, I> + Send + 'static,
     {
+        let ChargeBeside {
+            kept,
+            initial,
+            longest_wait,
+        } = charge;
         let mut charge = initial;
         let mut input = input;
         let mut job = job;
@@ -198,10 +223,11 @@ impl Executor {
             nervix_primitives::task::consume_budget().await;
             // A sum past what the integer holds is larger than any class, which refuses it.
             let both = kept.saturating_add(charge);
-            let reservation = self
-                .reserve(memory, both)
-                .await
-                .change_context(ExecutionFailure::Admission)?;
+            let reserved = match longest_wait {
+                Some(longest) if both > longest => self.try_reserve(memory, both),
+                Some(_) | None => self.reserve(memory, both).await,
+            };
+            let reservation = reserved.change_context(ExecutionFailure::Admission)?;
             let (kept, reservation) = reservation
                 .split(kept)
                 .assured("the charge was taken for what is kept and the job together");

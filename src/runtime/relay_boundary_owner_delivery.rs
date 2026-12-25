@@ -37,7 +37,7 @@ use super::*;
 use crate::runtime::{
     relay_ask::{OutboundBatch, OutboundShares, SharedRelayBody},
     relay_sending::Sending,
-    relay_slicing::{DeliveryEnd, OutboundDelivery},
+    relay_slicing::{AdmittedRows, DeliveryEnd, OutboundDelivery, UnadmittedRows},
     relay_unit::{OwnerRoute, RelayUnit},
     remote_dispatch::RemoteDispatchError,
 };
@@ -94,12 +94,22 @@ impl RelayBoundaryServices {
         sending: Sending<'_>,
         route: &StdArc<OwnerRoute>,
     ) -> OwnerDelivery {
+        let admitted = AdmittedRows::default();
+        let unadmitted = UnadmittedRows {
+            batch: sending.batch,
+            admitted: &admitted,
+        };
         self.remote_ack_timing
-            .keep_alive_while_pending(sending.batch, self.send_to_owner(sending, route))
+            .keep_alive_while_pending(&unadmitted, self.send_to_owner(sending, route, &admitted))
             .await
     }
 
-    async fn send_to_owner(&self, sending: Sending<'_>, way: &StdArc<OwnerRoute>) -> OwnerDelivery {
+    async fn send_to_owner(
+        &self,
+        sending: Sending<'_>,
+        way: &StdArc<OwnerRoute>,
+        admitted_so_far: &AdmittedRows,
+    ) -> OwnerDelivery {
         let Sending {
             runtime,
             domain,
@@ -151,7 +161,6 @@ impl RelayBoundaryServices {
         // batch at a time.
         sending.depart();
         let timing = dispatcher.registry.timing();
-        let deadline = dispatcher.delivery_deadline(timing);
         // The owner answers one further share of each row. The batch keeps its own, which its next
         // delivery or its failure decides if this owner does not take the row.
         let end = dispatcher
@@ -170,11 +179,13 @@ impl RelayBoundaryServices {
                     timing,
                 },
                 channel,
-                deadline,
+                admitted: admitted_so_far,
+                deadline: dispatcher.delivery_deadline(timing),
             })
             .await;
         let DeliveryEnd::Undelivered {
             admitted_rows: admitted,
+            deadline,
             mut error,
         } = end
         else {

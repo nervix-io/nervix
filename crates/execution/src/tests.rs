@@ -8,8 +8,8 @@ use ubyte::ByteUnit;
 
 use crate::{
     ADMISSION_TOKEN_BYTES, AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded,
-    CpuPermitCounts, CpuSemaphore, ExecutionConfig, ExecutionConfigError, Executor, MemoryBudgets,
-    MemoryClass, OperationLimits,
+    ChargeBeside, CpuPermitCounts, CpuSemaphore, ExecutionConfig, ExecutionConfigError, Executor,
+    MemoryBudgets, MemoryClass, OperationLimits,
 };
 
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
@@ -914,6 +914,15 @@ async fn a_growing_job_that_outgrows_an_inline_job_runs_again_behind_its_semapho
     assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
 }
 
+/// The charge of a job that waits for any room its class can grant.
+fn waiting_for_room(kept: u64, initial: u64) -> ChargeBeside {
+    ChargeBeside {
+        kept,
+        initial,
+        longest_wait: None,
+    }
+}
+
 /// What an owner keeps beside a growing job is charged together with the job and stays with the
 /// owner, and it makes no larger job of a small one.
 #[cfg(not(feature = "turmoil"))]
@@ -925,8 +934,7 @@ async fn what_an_owner_keeps_beside_a_growing_job_is_no_work_of_the_job() {
         .run_growing_beside(
             crate::CpuForm::BySize(CpuSemaphore::DataPath),
             MemoryClass::Relay,
-            kept,
-            4096,
+            waiting_for_room(kept, 4096),
             vec![7_u8; 1024],
             |input, charge, _cancellation| write_growing(input, charge),
         )
@@ -951,8 +959,7 @@ async fn what_an_owner_keeps_beside_a_growing_job_is_no_work_of_the_job() {
         .run_growing_beside(
             crate::CpuForm::BySize(CpuSemaphore::DataPath),
             MemoryClass::Relay,
-            kept,
-            4096,
+            waiting_for_room(kept, 4096),
             vec![7_u8; output_bytes],
             |input, charge, _cancellation| write_growing(input, charge),
         )
@@ -991,8 +998,7 @@ async fn a_growing_job_that_ran_short_waits_without_what_its_owner_keeps() {
         .run_growing_beside(
             crate::CpuForm::Behind(CpuSemaphore::DataPath),
             MemoryClass::Relay,
-            kept,
-            4096,
+            waiting_for_room(kept, 4096),
             (),
             move |(), charge, _cancellation| {
                 seen.fetch_max(charge.bytes(), Ordering::AcqRel);
@@ -1013,8 +1019,7 @@ async fn a_growing_job_that_ran_short_waits_without_what_its_owner_keeps() {
         .run_growing_beside(
             crate::CpuForm::Behind(CpuSemaphore::DataPath),
             MemoryClass::Relay,
-            kept,
-            needed + 1,
+            waiting_for_room(kept, needed + 1),
             (),
             |(), _charge, _cancellation| crate::Attempt::<(), ()>::Finished(()),
         )
@@ -1024,6 +1029,85 @@ async fn a_growing_job_that_ran_short_waits_without_what_its_owner_keeps() {
         failure.downcast_ref::<AdmissionError>(),
         Some(AdmissionError::ExceedsBudget { .. })
     ));
+    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+}
+
+/// A job whose owner has a smaller one to put in its place never stands at the head of its class's
+/// line with a large charge. It takes one when the class has the room at once, and otherwise says so
+/// and leaves nothing in line. What the owner keeps counts too, and so does growth.
+#[nervix_primitives::test]
+async fn a_growing_job_takes_more_than_it_waits_for_only_when_there_is_room_at_once() {
+    use futures_util::FutureExt as _;
+
+    let executor = small_executor();
+    let capacity = executor.memory(MemoryClass::Relay).capacity_bytes;
+    let longest_wait = capacity / 4;
+    let kept = longest_wait / 2;
+    let start = |initial: u64, needed: u64| {
+        executor.run_growing_beside(
+            crate::CpuForm::Behind(CpuSemaphore::DataPath),
+            MemoryClass::Relay,
+            ChargeBeside {
+                kept,
+                initial,
+                longest_wait: Some(longest_wait),
+            },
+            (),
+            move |(), charge, _cancellation| {
+                if charge.bytes() < needed {
+                    return crate::Attempt::Short { input: (), needed };
+                }
+                crate::Attempt::Finished(charge.bytes())
+            },
+        )
+    };
+    let within = longest_wait - kept;
+    let beyond = within + 1;
+
+    let others = executor
+        .reserve(MemoryClass::Relay, capacity - within)
+        .await
+        .expect("the class is empty");
+    let failure = start(beyond, beyond)
+        .await
+        .expect_err("the class has no room for so much at once");
+    assert!(matches!(
+        failure.downcast_ref::<AdmissionError>(),
+        Some(AdmissionError::BudgetExhausted { .. })
+    ));
+    let behind = executor
+        .try_reserve(MemoryClass::Relay, within)
+        .expect("nothing is in line for the room that is left");
+    drop(behind);
+
+    let mut waiting = std::pin::pin!(start(within, within));
+    assert!(
+        waiting.as_mut().now_or_never().is_none(),
+        "a charge within the limit waits for its room like any other"
+    );
+    drop(others);
+    let waited = waiting.await.expect("the room came back");
+    assert_eq!(waited.outcome, within);
+    drop(waited);
+
+    let others = executor
+        .reserve(MemoryClass::Relay, capacity - longest_wait)
+        .await
+        .expect("the class is empty again");
+    let failure = start(4096, beyond)
+        .await
+        .expect_err("the job outgrows the limit and finds no room for that at once");
+    assert!(matches!(
+        failure.downcast_ref::<AdmissionError>(),
+        Some(AdmissionError::BudgetExhausted { .. })
+    ));
+    drop(others);
+
+    let grown = start(4096, beyond)
+        .await
+        .expect("an empty class has the room at once");
+    assert_eq!(grown.outcome, beyond);
+    drop(grown);
     assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
 }
 

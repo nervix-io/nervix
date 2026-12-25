@@ -16,6 +16,11 @@
 //! An ask takes relay memory in one charge, as the last thing it waits for, and holds none while it
 //! waits. Whoever holds relay memory for a delivery therefore waits only for the receiver's streams
 //! and its answer, and never for memory, a place or a turn that another delivery holds.
+//!
+//! The charge at the head of the line for relay memory takes every byte that comes back until it has
+//! them all, and work behind it may have to finish first before it gives back what it holds. So an
+//! ask for several rows waits there for no more than comes back without such work. It takes a larger
+//! charge only when the node has the room at once, and otherwise its rows go in smaller parts.
 
 #![cfg_attr(
     nervix_lint,
@@ -34,8 +39,8 @@ use std::mem::size_of;
 use arrow_buffer::BooleanBuffer;
 use error_stack::ResultExt as _;
 use nervix_execution::{
-    AdmissionError, Attempt, Cancellation, CpuForm, CpuSemaphore, GrownBeside, HeldLine,
-    MemoryClass, Reservation,
+    AdmissionError, Attempt, Cancellation, ChargeBeside, CpuForm, CpuSemaphore, GrownBeside,
+    HeldLine, MemoryClass, Reservation,
 };
 use nervix_interconnect::{
     RelayAsk, RelayAskWriter, RelayDelivery, RelayMetadata, RelayPayloadBranch, RelayPayloadRoute,
@@ -46,7 +51,7 @@ use nervix_primitives::sync::{Mutex, MutexGuard, StdWeak, blocking::OnceLock};
 
 use super::{
     relay_part::RelayPart,
-    remote_ack_owner::ReservedPosition,
+    remote_ack_owner::{RecordsReturn, ReservedPosition},
     remote_dispatch::{RelayAdmissionUpdate, RemoteDispatchError},
     *,
 };
@@ -631,6 +636,12 @@ impl PreparedAsk {
         self.body.len()
     }
 
+    /// The return of the records the ask stored, or `None` when none of them is there.
+    pub(super) fn records_return(&self) -> Option<RecordsReturn> {
+        let records = self.undecided.records.as_ref()?;
+        records.registry.records_return(records.rows.start)
+    }
+
     /// The receiver has the whole ask. What only the sending needed goes back.
     pub(super) fn taken(self) -> UndecidedAsk {
         self.undecided
@@ -657,9 +668,10 @@ impl RemoteDispatcher {
     ///
     /// Rows whose ask is too large for this node end the preparation with an error that
     /// [asks for parts](RemoteDispatchError::asks_for_parts): the ask takes more relay memory than
-    /// the node has altogether, or its encoded batch or its request outgrows what the node writes
-    /// for one relay operation. Dropping the future gives everything back, and the caller bounds the
-    /// waits by that.
+    /// the node has altogether, or more than [it waits for](Self::longest_charge_waited_for) and than
+    /// the node has at once, or its encoded batch or its request outgrows what the node writes for
+    /// one relay operation. A single row has no smaller part, so its ask waits for any charge the node
+    /// can grant. Dropping the future gives everything back, and the caller bounds the waits by that.
     pub(super) async fn prepare_ask(
         &self,
         node: &ClusterNodeName,
@@ -702,19 +714,26 @@ impl RemoteDispatcher {
                 None => StdWeak::new(),
             },
         )?;
-        let charge = content
-            .parts
-            .need
-            .charge(content.parts.encoded.strong_count() > 0);
+        let charge = ChargeBeside {
+            kept: match &records {
+                Some(place) => place.bytes,
+                None => 0,
+            },
+            initial: content
+                .parts
+                .need
+                .charge(content.parts.encoded.strong_count() > 0),
+            longest_wait: if asked.count() > 1 {
+                Some(self.longest_charge_waited_for())
+            } else {
+                None
+            },
+        };
         let written = self
             .executor
             .run_growing_beside(
                 CpuForm::BySize(CpuSemaphore::DataPath),
                 MemoryClass::Relay,
-                match &records {
-                    Some(place) => place.bytes,
-                    None => 0,
-                },
                 charge,
                 content,
                 AskContent::write,
@@ -727,6 +746,9 @@ impl RemoteDispatcher {
                 let context = match failure.downcast_ref::<AdmissionError>() {
                     Some(AdmissionError::ExceedsBudget { .. }) => {
                         RemoteDispatchError::ExceedsRelayMemory { target }
+                    }
+                    Some(AdmissionError::BudgetExhausted { .. }) => {
+                        RemoteDispatchError::NoRoomAtOnce { target }
                     }
                     _ => RemoteDispatchError::Encoding { target },
                 };
@@ -765,6 +787,26 @@ impl RemoteDispatcher {
                 },
             },
         })
+    }
+
+    /// How many rows of a batch that this node can never ask for whole go to `node` at a time: as
+    /// many as have their records in what an ask waits for, and at least one.
+    ///
+    /// The records of a part are there until the node answered every one of its rows. As few as
+    /// these leave the rest of the relay memory to what other nodes send here meanwhile, the part's
+    /// own rows included when their way leads back.
+    pub(super) fn rows_in_a_part(&self, node: &ClusterNodeName) -> usize {
+        RemoteDispatchRegistry::rows_recorded_within(node, self.longest_charge_waited_for()).max(1)
+    }
+
+    /// The largest charge an ask for several rows waits for: what this node takes to decode one batch
+    /// another node sends it, beside the encoded batch. The node has that much back after every batch
+    /// it took in, however many of the rows it still has to work through.
+    fn longest_charge_waited_for(&self) -> u64 {
+        self.executor
+            .limits()
+            .relay_decoding_bytes()
+            .assured("a node starts only with relay limits whose sum fits in u64")
     }
 
     /// Waits for the place in which the records of the rows `asked` are going to wait for the
