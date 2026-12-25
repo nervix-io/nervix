@@ -2700,8 +2700,8 @@ the run holds and saves follows its owner into a later history. A node installs 
 newly committed schedule before it stops the units that schedule gives to other nodes. From then on
 the two differ, until the node runs the unit again: the committed owner's goes on, and the run
 stays in its own. A parametrizer partition's owner keeps the handle of its run beside its registry,
-because the service of the partition epoch before still decides and saves when the next epoch has
-begun, possibly on another node.
+because the service of the partition epoch before still decides when the next epoch has begun. It
+still saves too if the next owner is on another node.
 
 Every lifecycle is saved in one place, whichever task saves it: a unit's loop, an entry point, a
 handover, a backup or a partition's owner. The save writes the store, then replaces the lifecycle
@@ -2722,6 +2722,28 @@ back to an earlier history, so a route published at that moment is not left behi
 confirmed belongs to the earlier history, and so does an offer that was just starting. A unit saves
 and offers its lifecycle only when the lifecycle's number changes, so the node offers the one it
 holds again in the later history.
+
+Within one history a number of a lifecycle belongs to one content. A replica takes no second copy of
+a number it has. A [forced recovery](./shutdown.md#when-the-former-owner-is-gone) that finds two
+copies of one number which differ trusts neither, and the unit would go on without any branch. So
+whatever changes what a lifecycle says also gives it the next number. A branch that comes, leaves or
+is active does that by itself. Four other things do it too, although no branch of the unit needs to
+change for them:
+
+- A change of the partition count [is named in the lifecycle](#claimed-keys-and-outdated-copies).
+  The number goes on as the unit begins its part in the change and as it ends it, so a quiet unit
+  stores and offers its lifecycle once more at each of the two.
+- A unit starts from the lifecycle its node stored, and compares it with the one it would store now,
+  byte by byte. They differ after a restart in another change of the count, and when a branch [lost
+  the copy it was claimed with](#copies-a-key-left-behind).
+- An alteration gives a unit's running branches to the unit's next task, where they count as active
+  from then on. The same comparison finds that.
+- A parametrizer partition can have two owners on one node for a moment. While the cluster switches
+  to the next partition epoch, the owner of the epoch before decides for the nodes that have yet to
+  switch, and the next one goes on from the same registry and counts on from the same number. Only
+  the next one stores and offers the registry then. The other one tells its followers what it
+  decides and settles no claim. If the switch fails, the node puts the former owner back, which
+  stores its registry at once, under a number after every one that the other owner used.
 
 Branch-aggregate byte capture keeps the narrow `lifecycle_call` expectation for scanning the
 metrics inventory at an explicit snapshot boundary. Each placement retains one encoded snapshot

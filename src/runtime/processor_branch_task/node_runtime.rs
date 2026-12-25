@@ -1180,7 +1180,11 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     // its partition, so a claim still in flight finds no state: the input it
                     // parked begins its key here, in arrival order. A claimant still in the
                     // transition elsewhere is told this unit is not ready until it retires too.
-                    Arc::make_mut(&mut template).partition_transition = None;
+                    let retired = Arc::make_mut(&mut template).partition_transition.take();
+                    if retired.is_some() {
+                        // The unit's lifecycle named the transition, so it says something else now.
+                        instances.set_version(instances.next_incarnation());
+                    }
                     // Without claims the supervisor keeps no sender of its own commands, so they
                     // close with its handle as any supervisor's do.
                     claim_reports = None;

@@ -78,6 +78,13 @@ mod replica_confirmation;
 #[path = "processor_outdated_copy_tests.rs"]
 mod outdated_copies;
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_list_revision_tests.rs"]
+mod list_revisions;
+
 /// The unit whose claims the tests follow.
 const CLAIMANT: Unit = Unit::partition(5);
 
@@ -325,13 +332,17 @@ impl RepartitionedUnit {
         stored_branches(&self.fixture, &self.runtime, &self.domain)
     }
 
-    /// The partition transition in which the unit stored the lifecycle its store holds.
-    fn stored_during(&self) -> Option<PartitionEpochNumber> {
-        let stored = self
-            .runtime
+    /// The lifecycle the unit's store holds, which the unit or a test has stored before.
+    fn stored_list(&self) -> PersistedRuntimeStateEntry {
+        self.runtime
             .stored_runtime_state_snapshot(&self.lifecycle_placement())
             .expect("the state store reads the lifecycle")
-            .expect("the unit stored a lifecycle");
+            .expect("the unit stored a lifecycle")
+    }
+
+    /// The partition transition in which the unit stored the lifecycle its store holds.
+    fn stored_during(&self) -> Option<PartitionEpochNumber> {
+        let stored = self.stored_list();
         StoredLifecycle::decode(&stored.payload)
             .expect("the stored lifecycle decodes")
             .transition

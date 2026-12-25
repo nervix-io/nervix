@@ -4,11 +4,12 @@
 //!
 //! - **Owns.** Installing every branch a processor's branch lifecycle checkpoint or its previous
 //!   task's handoff names, all of them or none, except a branch the checkpoint names although
-//!   another unit has its newest state; releasing that lifecycle only once they are installed;
-//!   building them on executor work that waits for capacity instead of being refused, while telling
-//!   the task when it waits so that the task answers its commands meanwhile; when the owners of the
-//!   lists that decide about the restored branches are asked about them; and what a failed attempt
-//!   waits for before the next one.
+//!   another unit has its newest state; releasing that lifecycle only once they are installed, and
+//!   giving the unit's own its next revision where it says something else than that one; building
+//!   them on executor work that waits for capacity instead of being refused, while telling the task
+//!   when it waits so that the task answers its commands meanwhile; when the owners of the lists
+//!   that decide about the restored branches are asked about them; and what a failed attempt waits
+//!   for before the next one.
 //! - **Depends on.** Planned processor templates, processor branch startup, the runtime's
 //!   restorable branch lifecycle with the partition transition it was stored in, the confirmation of
 //!   the unit's branch lists, the bounded executor's capacity waits and the runtime's announcements
@@ -41,6 +42,7 @@ use error_stack::ResultExt as _;
 use nervix_execution::CapacityWaits;
 
 use super::{
+    branch_runtime::branch_lru_snapshot,
     capacity_attempt::CapacityAttempt,
     reorderer::held_copy::{report_continued_branches, report_lost_branches},
     *,
@@ -603,10 +605,12 @@ impl BuiltBranches {
         report_continued_branches(&context.domain, &processor, continued_with_rows);
         let offered = lifecycle.offered_lsm(template.may_have_given_keys_away());
         instances.set_version(lifecycle.lsm());
+        if !still_form(&lifecycle, template, instances) {
+            // The unit's next snapshot stores what its lifecycle says now.
+            instances.set_version(instances.next_incarnation());
+        }
         runtime.release_restored_branch_lru_snapshot(lifecycle);
         if moved_away > 0 {
-            // The unit's next snapshot stores a lifecycle that names them no longer.
-            instances.set_version(instances.next_incarnation());
             info!(
                 domain = context.domain.as_str(),
                 processor = template.owner.node.identifier.as_str(),
@@ -619,6 +623,25 @@ impl BuiltBranches {
             offered,
             copies_await_list: recoveries.any() || continued_with_rows > 0,
         }
+    }
+}
+
+/// Whether the lifecycle that `instances` form in the unit that runs `template` is still `resumed`,
+/// the one they were restored from.
+///
+/// It is not when the restore left out a key that had moved away, when the unit takes part in
+/// another partition transition than as it stored `resumed`, or in none any more, and when the state
+/// of a branch began anew since a claim brought the branch here. Nor is it when the unit's previous
+/// task handed its branches over, which count as active from then on.
+fn still_form(
+    resumed: &RestorableBranchLifecycle,
+    template: &BranchTemplate,
+    instances: &ProcessorBranches,
+) -> bool {
+    match branch_lru_snapshot(template, instances) {
+        Ok(formed) => resumed.is_stored_as(&formed.payload),
+        // The unit's next snapshot meets the same failure, and reports it.
+        Err(_) => false,
     }
 }
 

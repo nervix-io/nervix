@@ -108,6 +108,11 @@ impl RestorableBranchLifecycle {
         }
     }
 
+    /// Whether the unit stored exactly `payload`.
+    pub(in crate::runtime) fn is_stored_as(&self, payload: &[u8]) -> bool {
+        self.snapshot.payload == payload
+    }
+
     /// The branches the lifecycle names, least recently active first.
     pub(in crate::runtime) fn branches(
         &self,

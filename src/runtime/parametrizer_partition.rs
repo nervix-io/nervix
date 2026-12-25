@@ -127,6 +127,10 @@ pub(super) struct ParametrizerPartition {
     /// What became of the last save of this owner's registry, or nothing before the first. The one
     /// a restarted owner began with was offered to no replica since.
     last_save: Option<RegistrySave>,
+    /// Whether the partition's owner in the next epoch has gone on from this one on this node. Both
+    /// count the revisions of the registry on from the same one, so only the later owner stores it
+    /// from then on. This one decides for the nodes that still run the schedule before.
+    has_successor: bool,
     /// A changed share, a restored registry or a branch that could not leave yet needs one capacity
     /// pass before its next publication.
     pub(super) limit_needs_trim: bool,
@@ -274,9 +278,26 @@ impl ParametrizerPartition {
             checkpoint_lineage,
             last_persisted_lsm: 0,
             last_save: None,
+            has_successor: false,
             limit_needs_trim: false,
             transition: None,
         }
+    }
+
+    /// The partition transition this owner takes part in, which each checkpoint of its registry
+    /// names.
+    fn transition_epoch(&self) -> Option<PartitionEpochNumber> {
+        let transition = self.transition.as_ref()?;
+        Some(transition.unit.epoch)
+    }
+
+    /// Gives the registry as it stands a revision of its own, which no checkpoint of it has yet.
+    ///
+    /// Whatever changes something that a checkpoint says does this, also where no branch changed:
+    /// `branch_lru_snapshot` says why every copy of one revision has to be the same.
+    fn renew_registry(&mut self) {
+        let revision = self.registry.next_incarnation();
+        self.registry.set_version(revision);
     }
 
     /// The registry as it stands, as a checkpoint of the history this owner forms it in.
@@ -295,10 +316,7 @@ impl ParametrizerPartition {
             .collect::<Vec<_>>();
         // A claim takes a key over into the registry, which is one state of the whole partition,
         // and stores no copy for the key alone.
-        let transition = self
-            .transition
-            .as_ref()
-            .map(|transition| StoredTransition::during(transition.unit.epoch));
+        let transition = self.transition_epoch().map(StoredTransition::during);
         let payload = encode_branch_lru_snapshot(&entries, transition)
             .change_context(BranchOwnershipError::Encode)?;
         Ok(PersistedRuntimeStateEntry {
@@ -2202,11 +2220,16 @@ impl Runtime {
     }
 
     /// Store the registry of `owner` and offer it to the partition's replicas, unless it is stored as
-    /// it stands. `owner` itself says which history it forms the registry in.
+    /// it stands. `owner` itself says which history it forms the registry in, and nothing is stored of
+    /// one that another owner on this node has gone on from.
     fn persist_partition_registry(
         &self,
         owner: &mut ParametrizerPartition,
     ) -> error_stack::Result<RegistrySave, BranchOwnershipError> {
+        if owner.has_successor {
+            owner.last_save = Some(RegistrySave::Superseded);
+            return Ok(RegistrySave::Superseded);
+        }
         let lsm = owner.registry.version();
         if lsm <= owner.last_persisted_lsm {
             return Ok(RegistrySave::Stored);

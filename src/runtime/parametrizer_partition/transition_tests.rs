@@ -85,7 +85,7 @@ pub(super) fn elsewhere() -> ClusterNodeName {
     named("node-2")
 }
 
-fn by_tenant() -> ParametrizerName {
+pub(super) fn by_tenant() -> ParametrizerName {
     named("by_tenant")
 }
 

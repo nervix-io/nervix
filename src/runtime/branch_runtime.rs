@@ -2800,7 +2800,13 @@ pub(super) fn handoff_branch_lru_snapshot<V: ListedBranch>(
 }
 
 /// The lifecycle that `instances` form in the unit that runs `template`.
-fn branch_lru_snapshot<V: ListedBranch>(
+///
+/// Every copy of one revision of it has to be the same. A replica takes no second copy of a
+/// revision it has, and a recovery that finds two copies of one revision that differ trusts neither
+/// of them and goes on without any branch. So whatever changes something that the lifecycle says
+/// also gives it its next revision: a branch that comes, goes or is active does, and so does a
+/// partition transition that begins or ends, because the lifecycle names it.
+pub(super) fn branch_lru_snapshot<V: ListedBranch>(
     template: &BranchTemplate,
     instances: &BranchRegistry<Option<BranchKey>, V>,
 ) -> error_stack::Result<PersistedRuntimeStateEntry, BranchLruSnapshotError> {

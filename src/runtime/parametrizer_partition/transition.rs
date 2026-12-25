@@ -405,6 +405,8 @@ impl Runtime {
             if let Some(owner) = service.owner.lock().await.as_mut()
                 && owner.transition.take().is_some()
             {
+                // The checkpoints of its registry named the transition.
+                owner.renew_registry();
                 left_transition = true;
             }
         }

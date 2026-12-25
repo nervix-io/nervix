@@ -312,6 +312,11 @@ impl Runtime {
         let restored = self
             .restorable_branch_lru_snapshot(&placement)
             .change_context(BranchOwnershipError::Restore)?;
+        // The transition that the owner's own checkpoints of the registry are going to name.
+        let transition = partition
+            .transition
+            .as_ref()
+            .map(|transition| transition.epoch);
         if let Some(former) = former {
             for BranchSnapshotEntry {
                 key,
@@ -324,9 +329,11 @@ impl Runtime {
                 };
                 owner.restore_entry(key, last_ingestion, incarnation);
             }
-            let version = former.registry.version();
-            owner.registry.set_version(version);
-            owner.table.version = version;
+            owner.registry.set_version(former.registry.version());
+            if former.transition_epoch() != transition {
+                owner.renew_registry();
+            }
+            owner.table.version = owner.registry.version();
             if let Some(restored) = restored {
                 self.release_restored_branch_lru_snapshot(restored);
             }
@@ -358,11 +365,11 @@ impl Runtime {
             }
             owner.registry.set_version(lsm);
             owner.last_persisted_lsm = lsm;
+            if moved_away > 0 || stored_during != transition {
+                // The owner's next save stores what its registry says now.
+                owner.renew_registry();
+            }
             if moved_away > 0 {
-                // The owner's next save stores a registry that names them no longer.
-                owner
-                    .registry
-                    .set_version(owner.registry.next_incarnation());
                 tracing::info!(
                     domain = subject.domain.as_str(),
                     parametrizer = subject.parametrizer.as_str(),
@@ -475,7 +482,12 @@ impl Runtime {
         } else {
             None
         };
-        drop(former);
+        if let Some(mut former) = former
+            && let Some(former) = former.as_mut()
+        {
+            // The next owner is sure to take its place by now, and stores the registry from here on.
+            former.has_successor = true;
+        }
         if let Some(existing) = &existing
             && existing.subject != partition.subject
         {

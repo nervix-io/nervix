@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** The services a domain had before the change, and the order in which they return.
+//! - **Owns.** The services a domain had before the change, the order in which they return, and the
+//!   first registry that each of their owners stores then.
 //! - **Depends on.** The installed and the staged partition services of this node.
 //! - **Must not know.** Why the change failed, or how its other steps are taken back.
 
@@ -14,6 +15,44 @@
 use super::*;
 
 impl Runtime {
+    /// Has the owner of `service` store the partition's registry again, now that the change which
+    /// had put `replaced` in its place has failed.
+    ///
+    /// The owner there counted the revisions of the registry on from this one's, in one history, and
+    /// the replicas can have taken any that it stored. They take only a later one, so this owner
+    /// goes on with a revision that neither of the two has used. It stores that one right away: no
+    /// stored registry names the branches that began here while the other owner was in its place.
+    async fn return_partition_registry(
+        &self,
+        service: &ParametrizerPartitionService,
+        replaced: &ParametrizerPartitionService,
+    ) {
+        let reached = match replaced.owner.lock().await.as_ref() {
+            Some(replaced) => replaced.registry.version(),
+            // The change had another node decide about the partition, in a history of its own.
+            None => 0,
+        };
+        let mut guard = service.owner.lock().await;
+        let Some(owner) = guard.as_mut() else {
+            return;
+        };
+        let latest = owner.registry.version().max(reached);
+        owner.registry.set_version(latest);
+        owner.renew_registry();
+        owner.has_successor = false;
+        let _backup_publication = self.backup_publication(&owner.subject.domain);
+        if let Err(error) = self.persist_partition_registry(owner) {
+            // The partition's maintenance stores it.
+            tracing::warn!(
+                domain = owner.subject.domain.as_str(),
+                parametrizer = owner.subject.parametrizer.as_str(),
+                unit = ?owner.subject.unit,
+                error = %format_args!("{error:#}"),
+                "failed to store a parametrizer partition's branches after a failed change"
+            );
+        }
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -76,8 +115,9 @@ impl Runtime {
                 if Arc::ptr_eq(&installed, &service) {
                     continue;
                 }
-                self.retire_parametrizer_partition_service_handle(installed, false)
+                self.retire_parametrizer_partition_service_handle(installed.clone(), false)
                     .await;
+                self.return_partition_registry(&service, &installed).await;
             }
             let staged = (key, service.subject.epoch);
             let was_staged = self

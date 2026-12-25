@@ -92,12 +92,7 @@ impl ParametrizerPartition {
             }
             None => {
                 if self.last_save.is_none() && self.registry.version() <= self.last_persisted_lsm {
-                    self.registry.set_version(
-                        self.registry
-                            .version()
-                            .checked_add(1)
-                            .verified("a restored registry has room for its next revision"),
-                    );
+                    self.renew_registry();
                 }
                 OwedForget {
                     holders: vec![*holder],

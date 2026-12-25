@@ -674,10 +674,17 @@ async fn a_state_that_began_after_the_claim_is_taken_over_whatever_its_number() 
         .next()
         .expect("a tenant moves in");
     let server = TakeOver::during(&ParametrizerPartitionEpoch::changed(None, EIGHT, FOUR)).await;
-    let mut claimed = server.filed_under(&tenant, CLAIMED);
-    claimed.state = RuntimeState::Deduplicator {
-        schema: SchemaFingerprint::from_digest([1; 32]),
+    let present = server.filed_under(&tenant, CLAIMED);
+    let claimed = ClaimedCopy {
+        state: RuntimeState::Deduplicator {
+            schema: SchemaFingerprint::from_digest([2; 32]),
+        },
+        ..present
     };
+    assert_ne!(
+        claimed.state, present.state,
+        "the schema was altered since the claim"
+    );
     server.has_list_with_claims(&[(&tenant, Some(claimed))]);
     server.has_copy_of(&tenant).await;
 

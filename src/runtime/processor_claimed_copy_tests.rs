@@ -45,14 +45,6 @@ fn claimed_copies(lifecycle: &PersistedRuntimeStateEntry) -> BTreeMap<String, Cl
 }
 
 impl RepartitionedUnit {
-    /// The list that the unit's node stored last.
-    fn stored_list(&self) -> PersistedRuntimeStateEntry {
-        self.runtime
-            .stored_runtime_state_snapshot(&self.lifecycle_placement())
-            .expect("the state store reads the unit's list")
-            .expect("the unit's node stored a list")
-    }
-
     /// What a list says of `key` alone, whose window a claim filed under the number `lsm`.
     fn claimed_with(&self, key: &BranchKey, lsm: u64) -> BTreeMap<String, ClaimedCopy> {
         let copy = ClaimedCopy {
@@ -144,7 +136,8 @@ async fn a_units_lists_say_which_copy_a_branch_was_claimed_with_while_it_stays_i
     );
     let row = unit.send(&input, &beta, 30).await;
     assert_eq!(ack_outcome(row).await, AckOutcome::Ack);
-    unit.until_window_holds(&beta, &[10, 20, 30]).await;
+    // The third row completes the window. A branch that began anew would hold it back.
+    unit.until_window_holds(&beta, &[]).await;
     let before = unit.stored_list().lsm;
     successor.stop().await;
     let last = unit.stored_list();
@@ -159,9 +152,10 @@ async fn a_units_lists_say_which_copy_a_branch_was_claimed_with_while_it_stays_i
     );
 }
 
-/// The external partition of a key can change again, so that another unit asks for the key. Its
-/// state waits here until that unit has it, and the key goes on here once the other unit's claim
-/// came to nothing. A server that takes this unit over has to tell the two states apart all along.
+/// A unit that starts again cannot tell which of its external keys go on here until their next
+/// records arrive, so another unit that gets a record of one asks for the key. Its state waits here
+/// until that unit has it, and the key goes on here once the other unit's claim came to nothing. A
+/// server that takes this unit over has to tell the two states apart all along.
 #[nervix_primitives::test]
 async fn a_released_branch_keeps_the_copy_it_was_claimed_with() {
     let mut unit = RepartitionedUnit::replicated(&[]).await;
@@ -169,7 +163,8 @@ async fn a_released_branch_keeps_the_copy_it_was_claimed_with() {
     let beta = inherited_tenant_key("beta", 5, PartitionEpochNumber::FIRST);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let claimed = unit.claimed_with(&beta, LEFT_BEHIND + 1);
-    let claimant = unit.claim_back(&input, &beta).await;
+    unit.claim_back(&input, &beta).await.stop().await;
+    let claimant = unit.start(&input).await;
 
     let released = unit
         .answer_claimant(&claimant, &beta, |reply| HolderStep::Release {
@@ -202,7 +197,8 @@ async fn a_released_branch_keeps_the_copy_it_was_claimed_with() {
     };
     report(&claimant, here).await;
     assert_eq!(ack_outcome(row).await, AckOutcome::Ack);
-    unit.until_window_holds(&beta, &[10, 20, 30]).await;
+    // The third row completes the window. A branch that began anew would hold it back.
+    unit.until_window_holds(&beta, &[]).await;
     claimant.stop().await;
     assert_eq!(
         claimed_copies(&unit.stored_list()),

@@ -1,11 +1,13 @@
-//! Which keys a parametrizer partition has once its owner starts from a registry its node kept.
+//! Which keys a parametrizer partition has once its owner starts from a registry its node kept, and
+//! which revision its next registry gets.
 //!
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of a partition that starts again in the middle of a change of the partition
 //!   count or after one, from a registry of an earlier time or of the present change: which keys it
 //!   leaves to the partition that has them, which it goes on with, and that the next registry it
-//!   stores names none it left out.
+//!   stores names none it left out. Also that a registry gets a new revision whenever it says
+//!   something else, as it does when its partition enters or leaves a change.
 //! - **Depends on.** The production partition owner services and schedule application of one node.
 //! - **Must not know.** How a registry comes to the node a partition starts on, or what the units of
 //!   a processor or relay do with their own lists.
@@ -23,8 +25,8 @@ use nervix_models::{
 use super::super::{
     tests::at,
     transition_tests::{
-        TestNode, changed_epoch, direct, first_epoch, inherited, inherited_tenant, moved_tenants,
-        scheduled,
+        TestNode, by_tenant, changed_epoch, direct, first_epoch, inherited, inherited_tenant,
+        moved_tenants, scheduled,
     },
     *,
 };
@@ -95,6 +97,13 @@ impl TestNode {
             named.push((branch.lifetime.key, branch.lifetime.incarnation));
         }
         named
+    }
+
+    /// The registry of partition `unit` as its owner would store it now.
+    async fn present_registry(&self, unit: Unit) -> PersistedRuntimeStateEntry {
+        self.owner(unit, |owner| owner.registry_checkpoint())
+            .await
+            .assured("a registry of a few branches encodes")
     }
 
     /// The lifetime of the branch of `key` in partition `unit`, if the partition has one.
@@ -228,24 +237,109 @@ async fn a_registry_from_before_a_finished_change_leaves_out_the_keys_the_change
 }
 
 /// Where an external producer places the keys, no count tells which partition has one. So the
-/// partition goes on with every key its registry names, in a change and outside one, and has no new
-/// registry to store for that.
+/// partition goes on with every key its registry names, in a change and outside one, whenever it
+/// stored the registry.
 #[nervix_primitives::test]
 async fn a_registry_of_inherited_partitions_leaves_no_key_out() {
     let grown = changed_epoch(inherited(4), inherited(8));
-    for epoch in [first_epoch(inherited(8)), grown] {
+    for (epoch, stored_during) in [
+        (first_epoch(inherited(8)), None),
+        (grown.clone(), None),
+        (grown.clone(), Some(grown.number)),
+    ] {
         let elsewhere = inherited_tenant("acme", 5, &epoch);
         let node = TestNode::start().await;
         let schedule = scheduled(&epoch);
         node.apply(&schedule).await;
         node.stop_partition(RETURNING).await;
-        node.leave_registry(RETURNING, None, &[(&elsewhere, 3)]);
+        node.leave_registry(RETURNING, stored_during, &[(&elsewhere, 3)]);
 
         node.start_partitions(&schedule).await;
         assert_eq!(node.named_lifetime(RETURNING, &elsewhere).await, Some(3));
-        let revision = node
-            .owner(RETURNING, |owner| owner.registry.version())
-            .await;
-        assert_eq!(revision, LATER_REVISION, "the registry stays as it is");
+    }
+}
+
+/// A registry names the change of the count that its partition took part in as it stored it. So a
+/// partition that starts from one of another time says something else from then on, although it goes
+/// on with the same branches. Its registry then gets the next revision, because a replica takes no
+/// second copy of a revision it has. A partition that goes on where it was has nothing to store.
+#[nervix_primitives::test]
+async fn a_partition_gives_the_registry_of_another_change_its_next_revision() {
+    for (from, to) in [(direct(4), direct(8)), (inherited(4), inherited(8))] {
+        let change = changed_epoch(from, to);
+        let key = if to.is_inherited() {
+            inherited_tenant("acme", 1, &change)
+        } else {
+            tenant_from(RETURNING, from, to)
+        };
+        for (epoch, present) in [
+            (change.clone(), Some(change.number)),
+            (change.retired(), None),
+        ] {
+            for stored_during in [None, Some(PartitionEpochNumber::FIRST), Some(change.number)] {
+                let node = TestNode::start().await;
+                let schedule = scheduled(&epoch);
+                node.apply(&schedule).await;
+                node.stop_partition(RETURNING).await;
+                node.leave_registry(RETURNING, stored_during, &[(&key, 3)]);
+
+                node.start_partitions(&schedule).await;
+                let registry = node.present_registry(RETURNING).await;
+                let next = LATER_REVISION
+                    .checked_add(1)
+                    .assured("a test's revisions are small");
+                let expected = if stored_during == present {
+                    LATER_REVISION
+                } else {
+                    next
+                };
+                assert_eq!(
+                    registry.lsm, expected,
+                    "stored during {stored_during:?}, started during {present:?}"
+                );
+                assert_eq!(node.named_lifetime(RETURNING, &key).await, Some(3));
+            }
+        }
+    }
+}
+
+/// A partition that no record reaches still takes part in a change of the count, and its registry
+/// names the change. So the registry gets a revision of its own as the change begins and as it ends.
+/// A schedule that is applied again changes nothing, and the registry stays as it is.
+#[nervix_primitives::test]
+async fn a_quiet_partitions_registry_gets_a_new_revision_as_a_change_begins_and_as_it_ends() {
+    for (from, to) in [(direct(4), direct(8)), (inherited(4), inherited(8))] {
+        let before = first_epoch(from);
+        let key = if to.is_inherited() {
+            inherited_tenant("acme", 1, &before)
+        } else {
+            tenant_from(RETURNING, from, to)
+        };
+        let moving = scheduled(&changed_epoch(from, to));
+        let node = TestNode::start().await;
+        node.apply(&scheduled(&before)).await;
+        node.place(&key, at(1))
+            .await
+            .assured("the partition places a key of its own");
+
+        let mut last = node.present_registry(RETURNING).await;
+        for schedule in [
+            &moving,
+            &moving.with_partition_transition_retired(&by_tenant()),
+        ] {
+            node.apply(schedule).await;
+            let registry = node.present_registry(RETURNING).await;
+            assert_ne!(registry.payload, last.payload, "it names another change");
+            assert!(
+                registry.lsm > last.lsm,
+                "{} after {}",
+                registry.lsm,
+                last.lsm
+            );
+
+            node.apply(schedule).await;
+            assert_eq!(node.present_registry(RETURNING).await, registry);
+            last = registry;
+        }
     }
 }

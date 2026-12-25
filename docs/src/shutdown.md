@@ -1389,10 +1389,10 @@ that place and reports no reset for it. It leaves the branch out of the list, be
 [keeps the branch until every replica of this one has
 it](data-plane-concurrency.md#a-forget-waits-for-the-claimants-replicas). The new owner takes it
 over from there with the next record of its key, as if nobody had begun to. If no unit holds the
-branch any more, it begins anew with that record. The new owner's node logs at `warn` how many
-branches the list named and how many of them it recovered. A copy that exists and cannot be used,
-because it is damaged or because two copies contradict each other, is reported as a reset also for
-such a branch.
+branch any more, it begins anew with that record. The recovery cannot know that yet, so only the log
+tells of such a branch: the new owner's node logs at `warn` how many branches the list named and how
+many of them it recovered. A copy that exists and cannot be used, because it is damaged or because
+two copies contradict each other, is reported as a reset also for such a branch.
 
 Some state a graph node keeps lives only in its owner's memory: nothing saves it and no replica
 copies it. It is the records a correlator holds, the messages a `REQUIRED WAIT` retains, the records
