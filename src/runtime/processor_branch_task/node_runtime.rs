@@ -1234,11 +1234,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 // unit takes the key as it takes one whose input waits here.
                 ProcessorNodeCommand::PartitionDemand(demanded) => {
                     if let Some(moves) = moves.as_mut() {
-                        nervix_primitives::expect_lint!(
-                            nervix::lifecycle_call,
-                            "the holder of a key whose branch belongs here asks for its move once",
-                            moves.take_demand(&restore_context, &template, &instances, demanded)
-                        );
+                        moves.take_demand(&restore_context, &template, &instances, demanded);
                     }
                     continue;
                 }

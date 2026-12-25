@@ -1021,16 +1021,19 @@ impl MaterializedPartitionMoves {
         let Some(key) = key else {
             return Ok(false);
         };
-        self.keeps_row(runtime, state, key, step).map_err(|error| {
-            // Another assignment has the rows by now, and its unit answers the claimant.
-            debug!(
-                domain = self.domain.as_str(),
-                relay = self.entity.identifier.as_str(),
-                error = %format_args!("{error:#}"),
-                "a materialized relay unit lost its assignment while a claimant asked for a row"
-            );
-            RemoteOperationFailure::not_ready(self.operation())
-        })
+        match self.keeps_row(runtime, state, key, step) {
+            Ok(keeps) => Ok(keeps),
+            Err(error) => {
+                // Another assignment has the rows by now, and its unit answers the claimant.
+                debug!(
+                    domain = self.domain.as_str(),
+                    relay = self.entity.identifier.as_str(),
+                    error = %format_args!("{error:#}"),
+                    "a materialized relay unit lost its assignment while a claimant asked for a row"
+                );
+                Err(RemoteOperationFailure::not_ready(self.operation()))
+            }
+        }
     }
 
     /// Deletes the rows of `keys` and answers with the wait for a stored revision of the unit's
