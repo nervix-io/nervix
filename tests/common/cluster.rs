@@ -6889,7 +6889,9 @@ pub(crate) async fn publish_http_uri_with_headers(
         .header(reqwest::header::CONTENT_TYPE, content_type)
         .body(payload.to_vec());
     for (name, value) in headers {
-        request = request.header(*name, *value);
+        let value =
+            reqwest::header::HeaderValue::from_bytes(value.as_bytes()).map_err(io::Error::other)?;
+        request = request.header(*name, value);
     }
     let response = request.send().await.map_err(io::Error::other)?;
 

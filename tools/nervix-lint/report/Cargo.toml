@@ -13,7 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 syn.workspace = true
 thiserror.workspace = true
-toml = "1.1"
+toml = "1.2.3"
 
 [dev-dependencies]
 bolero.workspace = true
