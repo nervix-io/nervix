@@ -1659,6 +1659,39 @@ Only `nervix-scenarios` under `tests/` depends on `httparse`.
   field values. Parse errors report precise expected and found tokens with renderable source spans,
   and messages prefer semantic labels to generic ones.
 
+### Fatal stops
+
+- **Immediate local database and node-owned file failures.** Route every local node and consensus
+  database call (open, read, iterate, write, sync, close and engine background poison) through the
+  storage-failure owners (`src/local_database.rs`, `crates/consensus/src/local_database.rs`) and
+  every node-owned file operation (resource store, snapshot staging, and consumer reads of
+  installed lookup files, WASM modules, protobuf sources/imports and VHOST TLS material) through
+  `NodeFiles` (`src/node_files.rs`). A genuine storage fault ends the process immediately with
+  status `1` before returning to callers and never enters save, drain, handoff or retry. Keep
+  typed non-fatal errors for absent keys/files, validation or decode refusals, quotas,
+  cancellations, operator-supplied files (including SIGHUP reload candidates and storage-key
+  inputs), connector-held files and ONNX model/weights load errors
+  ([Local Database Failures](docs/src/shutdown.md#local-database-failures),
+  [Storage Faults In Node-Owned Files](docs/src/shutdown.md#storage-faults-in-node-owned-files)).
+- **No lower-level panic catches and fatal host invariants.** Every native panic and broken host
+  invariant ends the affected process immediately (or poisons the session in the embeddable client
+  library, using `Poison::run_to_its_end` so callers never wake before poison is recorded, and
+  stopping reconnect loops immediately on `ClientError::Fatal`). See [Panics and
+  recovery](#panics-and-recovery) for `nervix::panic_boundary`, `nervix::caught_panic` and
+  `just validate-panic-boundaries`.
+- **Preload native libraries before serving.** Load mandatory ONNX Runtime and probe optional
+  CUDA/NVML capabilities once during startup preflight under its detection timeout; refuse to start
+  if ONNX Runtime fails to load, and exit immediately if a startup probe stalls. Graph binding,
+  validation, execution, recovery, relocation and placement reuse startup's outcome and never open
+  a native library after readiness ([Native Libraries](docs/src/node-settings.md#native-libraries)).
+- **One bounded fatal shutdown owner.** Route unexpected vital-service endings (gossip, public
+  listeners) and fatal reports through the single shutdown coordinator
+  (`--shutdown-fatal-timeout` / `NERVIX_SHUTDOWN_FATAL_TIMEOUT`, default `30s`, monotonic deadline
+  armed at first detection, OS-thread watchdog with 25 ms diagnostic handoff). The earliest fatal
+  deadline survives later reports; immediate fatal exits interrupt every phase without waiting on
+  blocked loggers, stalled workers or peer coordination
+  ([Fatal Shutdown](docs/src/shutdown.md#fatal-shutdown)).
+
 ### Panics and recovery
 
 - A panic ends the process where it starts. Each executable calls

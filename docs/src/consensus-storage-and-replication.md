@@ -725,9 +725,9 @@ construction, a correlator Model its named key schema and each side's constructi
 Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_f23e53118f9e9246_logs`,
-`raft_f23e53118f9e9246_meta`, `raft_f23e53118f9e9246_state` and
-`raft_f23e53118f9e9246_snapshots`, named by the stored-shape marker `f23e53118f9e9246` ([Keyspace
+owns exactly four current keyspaces: `raft_54b7b4c2bc1aa73c_logs`,
+`raft_54b7b4c2bc1aa73c_meta`, `raft_54b7b4c2bc1aa73c_state` and
+`raft_54b7b4c2bc1aa73c_snapshots`, named by the stored-shape marker `54b7b4c2bc1aa73c` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
