@@ -50,6 +50,10 @@ For statement heads, endpoint and codec kinds, addressing and input acknowledgem
 `Plexus Overview` → `Statement catalog`, `Schemas And Codecs` → `Codecs` and the processor or
 emitter input synopsis. Select the full kinded head before assembling its body; use only the
 alteration operations that the owning chapter supports.
+For a domain address that Prometheus can scrape, use `CREATE PROMETHEUS ENDPOINT <name> ON <vhost>
+PATH '<path>'`. Declare the VHOST in the same domain. Each running node answers the address, and
+it serves an empty response until measurements are registered. See [Domain Prometheus
+endpoints](../../../docs/src/metrics-and-observability.md#domain-prometheus-endpoints).
 For MQTT ingestors, read [Ingestors → MQTT](../../../docs/src/ingestors.md#mqtt) for the session/QoS/mode
 pairings and the broker's shared-subscription requirement, including with one instance. Read its
 session and identity rules before sharing a client between entities or promising recovery after an

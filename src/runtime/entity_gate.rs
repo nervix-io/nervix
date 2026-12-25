@@ -1013,6 +1013,13 @@ impl BranchQuiesceGauges {
         self.publish(depths);
     }
 
+    /// Whether the branch held nothing when its last event ended: no batch it has to finish, no
+    /// message parked on required materialized state, and no row that waits for its time or its
+    /// partner.
+    pub(super) fn holds_nothing(&self) -> bool {
+        self.published.total() == 0 && self.published.held == 0
+    }
+
     /// Replaces this processor's contribution to its node's quiesce accounting with `depths`.
     ///
     /// The depths are published together because a batch that left an input collector for an
@@ -1962,6 +1969,23 @@ impl Runtime {
             }
         }
         holds
+    }
+
+    /// Whether an operation keeps a gate in front of `unit` of `domain` on this node: a planned
+    /// move, a change of the model or a WASM state reset. The operation is registered before it
+    /// drains, so a unit that counts its work first and reads this afterwards starts nothing the
+    /// drain does not see.
+    pub(super) fn gates_unit(&self, domain: &DomainName, unit: &NodeUnitRef) -> bool {
+        let mut holds = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one offered key reads the operations that keep a gate on this node, at most twice \
+             per expiry scan, and releases the map before it goes on",
+            self.inner.entity_gate_holds.iter()
+        );
+        holds.any(|entry| {
+            let scope = entry.value().scope();
+            scope.domain == *domain && scope.targets.contains(unit)
+        })
     }
 
     /// The hold the planned move of `coordination` keeps on this node, when it keeps one.

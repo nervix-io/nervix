@@ -16,7 +16,6 @@ use cucumber::when;
 use futures_util::{SinkExt as _, StreamExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{net::TcpStream, task::consume_budget, time::timeout};
-use prost::Message as _;
 use pulsar::message::{
     Codec, Message, Payload,
     proto::{
@@ -24,6 +23,7 @@ use pulsar::message::{
         KeyValue, MessageMetadata, SingleMessageMetadata, base_command::Type as CommandType,
     },
 };
+use pulsar_prost::Message as _;
 use tokio_util::codec::Framed;
 
 use super::{ScenarioWorld, expand_placeholders};
