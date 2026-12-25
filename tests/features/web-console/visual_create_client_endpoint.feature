@@ -53,6 +53,36 @@ Feature: Web console visual client, vhost and endpoint creation
       | 1            |
       | 3            |
 
+  @visual_client_endpoint_create
+  Scenario: The console previews and creates a Prometheus endpoint
+    Given a 1 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE VHOST visual_edge scrape-{{test_id}}.example.com;
+      """
+    When the web console is opened on the leader node
+    Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
+    When selector ".create-menu-button" is clicked
+    And selector ".create-menu [data-create-kind='endpoint']" is clicked
+    And selector ".create-name" is filled with "readings"
+    And selector ".create-endpoint-vhost .create-choice-search" is filled with "visual_edge"
+    Then selector ".create-endpoint-vhost [data-value='visual_edge']" exists
+    When selector ".create-endpoint-vhost [data-value='visual_edge']" is clicked
+    And selector ".create-endpoint-path" is filled with "/metrics"
+    And selector ".create-endpoint-kind [data-kind='websockets']" is clicked
+    Then selector ".create-endpoint-signaling" exists
+    When selector ".create-endpoint-kind [data-kind='prometheus']" is clicked
+    Then selector ".create-endpoint-signaling" does not exist
+    And selector ".create-preview" contains "CREATE PROMETHEUS ENDPOINT readings ON visual_edge PATH '/metrics'"
+    When selector ".create-submit" is clicked
+    Then selector ".create-status" contains "Completed"
+    When selector ".create-close" is clicked
+    And selector ".prompt-row input" is filled with "SHOW CREATE ENDPOINT readings;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    Then selector ".terminal" contains "CREATE PROMETHEUS ENDPOINT readings ON visual_edge PATH '/metrics'"
+
   @visual_client_pool_create
   Scenario Outline: A pooled client preserves its explicit bounds and redacts credential addresses
     Given a <cluster_size> node nervix cluster is started

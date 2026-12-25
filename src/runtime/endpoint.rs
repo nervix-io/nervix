@@ -1,8 +1,8 @@
-//! HTTP endpoint ingestion boundary: the request path of the endpoint ingestor.
+//! Server endpoint routes and the request path of endpoint ingestors.
 //!
 //! Layer: data plane.
-//! - **Owns.** Resolving a request's host and path to the endpoint routes and the ingestors bound
-//!   to them, the metadata a request or a WebSocket frame hands those ingestors, request admission,
+//! - **Owns.** Resolving a request's host and path to a route, its exposition registry or its bound
+//!   ingestors, the metadata a request or a WebSocket frame hands those ingestors, request admission,
 //!   the endpoint buffer, rejection with a retry delay, per-request dispatch, response disposition,
 //!   and the outcome each bound ingestor counts a request under.
 //! - **Depends on.** The request intakes endpoint ingestors bind, their retained request counters,
@@ -20,8 +20,8 @@ use std::{borrow::Cow, net::SocketAddr};
 use nervix_connector::{
     IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues, physical_time::actual_utc_now,
 };
-use nervix_models::{ConnectorKind, WebsocketsFrameType};
-use nervix_primitives::{task::TaskTrackerToken, time::Instant};
+use nervix_models::{ConnectorKind, EndpointKind, WebsocketsFrameType};
+use nervix_primitives::{sync::StdArc, task::TaskTrackerToken, time::Instant};
 
 use super::{
     endpoint_acknowledgement::{
@@ -49,7 +49,7 @@ pub(super) struct HttpRouteKey {
 pub(super) struct EndpointRoute {
     pub(super) path: String,
     pub(super) hostnames: Vec<String>,
-    pub(super) kind: nervix_models::EndpointKind<InstalledSignalingProtocol>,
+    pub(super) kind: RoutedEndpoint,
 }
 
 impl EndpointRoute {
@@ -58,15 +58,19 @@ impl EndpointRoute {
     pub(super) fn declared(
         planned: &PlannedEndpoint,
         protocols: &DomainSignalingProtocols,
+        exposition_registry: Option<StdArc<prometheus::Registry>>,
     ) -> Option<Self> {
         let kind = match &planned.kind {
-            nervix_models::EndpointKind::Http => nervix_models::EndpointKind::Http,
-            nervix_models::EndpointKind::Websockets { signaling_protocol } => {
+            EndpointKind::Http => RoutedEndpoint::Http,
+            EndpointKind::Websockets { signaling_protocol } => {
                 let signaling_protocol = match signaling_protocol {
                     None => None,
                     Some(name) => Some(protocols.installed(name)?.clone()),
                 };
-                nervix_models::EndpointKind::Websockets { signaling_protocol }
+                RoutedEndpoint::Websockets { signaling_protocol }
+            }
+            EndpointKind::Prometheus => {
+                RoutedEndpoint::Prometheus(exposition_registry.unwrap_or_default())
             }
         };
         Some(Self {
@@ -84,21 +88,65 @@ impl EndpointRoute {
                     host: host.clone(),
                     path: self.path.clone(),
                 },
-                RoutedEndpoint {
-                    kind: self.kind.clone(),
-                },
+                self.kind.clone(),
             )
         })
     }
 }
 
-/// One instantiated endpoint route as inbound HTTP and WebSocket routing sees it, without the
-/// configuration a request never consults. Two are equal when a client finds the same transport and
-/// signaling behind both.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct RoutedEndpoint {
-    pub(super) kind: nervix_models::EndpointKind<InstalledSignalingProtocol>,
+/// The installed behavior of a route, shared by all names through which its endpoint is reached.
+#[derive(Debug, Clone)]
+pub(super) enum RoutedEndpoint {
+    Http,
+    Websockets {
+        signaling_protocol: Option<InstalledSignalingProtocol>,
+    },
+    Prometheus(StdArc<prometheus::Registry>),
 }
+
+impl RoutedEndpoint {
+    pub(super) fn endpoint_type(&self) -> EndpointType {
+        match self {
+            Self::Http => EndpointType::Http,
+            Self::Websockets { .. } => EndpointType::Websockets,
+            Self::Prometheus(_) => EndpointType::Prometheus,
+        }
+    }
+
+    pub(super) fn signaling_protocol(&self) -> Option<&InstalledSignalingProtocol> {
+        match self {
+            Self::Websockets { signaling_protocol } => signaling_protocol.as_ref(),
+            Self::Http | Self::Prometheus(_) => None,
+        }
+    }
+
+    pub(super) fn prometheus_registry(&self) -> Option<&StdArc<prometheus::Registry>> {
+        match self {
+            Self::Prometheus(registry) => Some(registry),
+            Self::Http | Self::Websockets { .. } => None,
+        }
+    }
+}
+
+impl PartialEq for RoutedEndpoint {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Http, Self::Http) => true,
+            (
+                Self::Websockets {
+                    signaling_protocol: left,
+                },
+                Self::Websockets {
+                    signaling_protocol: right,
+                },
+            ) => left == right,
+            (Self::Prometheus(left), Self::Prometheus(right)) => StdArc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for RoutedEndpoint {}
 
 /// The intake one ingestor admits an endpoint's requests through, bound to every route the
 /// endpoint publishes. While no copy of the ingestor runs, a stand-in has its place: the same
@@ -454,6 +502,7 @@ impl EndpointShare {
         match client {
             EndpointType::Http => !decided,
             EndpointType::Websockets => !decided || (retired_answers && !decided_answers),
+            EndpointType::Prometheus => false,
         }
     }
 }

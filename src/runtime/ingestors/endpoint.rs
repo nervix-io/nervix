@@ -587,6 +587,7 @@ pub(super) mod tests {
                     EndpointType::Websockets => nervix_models::EndpointKind::Websockets {
                         signaling_protocol: Some(handshake.clone()),
                     },
+                    EndpointType::Prometheus => nervix_models::EndpointKind::Prometheus,
                 },
             })),
         ];
@@ -620,6 +621,7 @@ pub(super) mod tests {
                         quiesce: fixture.quiesce.clone(),
                     })
                 }
+                EndpointType::Prometheus => panic!("a Prometheus endpoint has no ingestor"),
             };
             let ingestor = scheduled_model(Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
