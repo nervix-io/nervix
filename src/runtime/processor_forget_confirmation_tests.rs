@@ -31,7 +31,7 @@ use crate::runtime::{
     },
     processor_unit_steps::{StepDone, UnitSteps},
     stored_revision::StoredRevision,
-    test_fixtures::{FreezingMove, inherited_tenant_key},
+    test_fixtures::inherited_tenant_key,
 };
 
 #[cfg_attr(
@@ -601,9 +601,9 @@ async fn a_holder_frozen_by_a_planned_move_forgets_no_key_until_the_move_is_give
     let holder = Holder::start(SNAPSHOTS_LATER).await;
     let [beta, zeta, gamma] = ["beta", "zeta", "gamma"].map(tenant);
     assert!(holder.release(&beta).await.is_ok());
-    let owner = &holder.unit.fixture.template.owner;
-    let moved = DomainNodeUnitRef::new(owner.node.in_domain(&holder.unit.domain), owner.unit);
-    let planned_move = FreezingMove::begin(&holder.unit.runtime, &moved)
+    let planned_move = holder
+        .unit
+        .begin_planned_move()
         .expect("an idle unit has no work its move waits for");
     let stored = holder.unit.stored_revision();
 

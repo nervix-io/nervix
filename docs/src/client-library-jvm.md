@@ -276,6 +276,15 @@ keeps its key schema's field name even when the held row has a field of the same
 {{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:ordering_key}}
 ```
 
+A correlator's `left` and `right` tables end with the key each waiting record waits under, in
+columns of scope `InspectionColumnScope.CORRELATION_KEY`. Their `displayName()` is `correlation_key.<field>`, kept apart
+from the record's own `state.<field>` columns in the same way, and a `WHERE` condition reads them
+the same way. See [Inspect Pending Records](processors.md#inspect-pending-records).
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:correlation_key}}
+```
+
 
 ## Complete A Statement
 

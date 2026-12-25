@@ -1107,10 +1107,10 @@ impl Arbitrary<'_> {
         (table, where_clause, page, format)
     }
 
-    /// A condition over the state-table scopes (`partition`, `branch.`, `state.` and a reorderer's
-    /// `ordering_key.`).
+    /// A condition over the state-table scopes (`partition`, `branch.`, `state.`, a reorderer's
+    /// `ordering_key.` and a correlator's `correlation_key.`).
     fn state_table_condition(&mut self) -> Expression {
-        match self.entropy.byte() % 5 {
+        match self.entropy.byte() % 6 {
             0 => Expression::Binary {
                 operator: BinaryOperator::Equal,
                 left: Box::new(Expression::Field(FieldReference::bare(
@@ -1149,6 +1149,16 @@ impl Arbitrary<'_> {
                 right: Box::new(Expression::Literal(Literal::I64(i64::from(
                     self.entropy.byte(),
                 )))),
+            },
+            4 => Expression::Binary {
+                operator: BinaryOperator::Equal,
+                left: Box::new(Expression::Field(FieldReference::scoped(
+                    FieldScope::CorrelationKey,
+                    self.expression_name(),
+                ))),
+                right: Box::new(Expression::Literal(Literal::String(
+                    self.non_empty_string(),
+                ))),
             },
             _ => self.expression(),
         }

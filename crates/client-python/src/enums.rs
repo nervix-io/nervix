@@ -186,6 +186,7 @@ host_enum! { InspectionColumnScope from InspectionColumnScope {
     Branch = 2 as "BRANCH",
     State = 3 as "STATE",
     OrderingKey = 4 as "ORDERING_KEY",
+    CorrelationKey = 5 as "CORRELATION_KEY",
 } }
 
 host_enum! { InspectionStage from InspectionStage {

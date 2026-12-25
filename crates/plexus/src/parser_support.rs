@@ -60,7 +60,9 @@ pub(crate) use error_arms::{
     alter_error_arms, alter_error_arms_operations, error_arms, error_arms_alteration,
 };
 pub(crate) use http_responses::response_arms;
-pub(crate) use processor_key::{ProcessorKeyCompletion, processor_key, processor_key_completion};
+pub(crate) use processor_key::{
+    ProcessorKeyCompletion, key_construction, processor_key, processor_key_completion,
+};
 pub(crate) use reference_role::{RelayRole, codec_direction, codec_for, relay_in_role};
 
 /// Whether source text fits the integer literal's declared range. The grammar supplies its

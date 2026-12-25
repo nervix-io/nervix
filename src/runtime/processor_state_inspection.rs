@@ -63,6 +63,8 @@ pub(crate) enum BranchStateReadError {
     Row,
     #[error("a held row's order key does not have the type its ordering expression produces")]
     OrderKey,
+    #[error("a correlator's key program does not produce every field of its key")]
+    CorrelationKey,
 }
 
 /// What one read copied of a branch's answer: the complete counts of everything the branch held at
@@ -99,6 +101,8 @@ pub(super) enum HeldRowsKind {
     Correlator {
         /// How many of the branch's held rows are pending on the left side; the rest are right.
         left: u64,
+        /// The key's fields as the key programs type them, in key schema order.
+        key_fields: Vec<FieldRef>,
         rows: Vec<HeldCorrelatorRow>,
     },
 }
@@ -121,7 +125,9 @@ impl HeldRowsKind {
             Self::Reorderer { key_fields, rows } => {
                 reorderer_row_cost(&rows[index], key_fields, counts, remote)
             }
-            Self::Correlator { rows, .. } => correlator_row_cost(&rows[index], counts, remote),
+            Self::Correlator {
+                key_fields, rows, ..
+            } => correlator_row_cost(&rows[index], key_fields, counts, remote),
         }
     }
 
@@ -131,6 +137,44 @@ impl HeldRowsKind {
             Self::Reorderer { rows: held, .. } => held.truncate(rows),
             Self::Correlator { rows: held, .. } => held.truncate(rows),
         }
+    }
+}
+
+/// What a held row's key adds to a page: its gathered columns, and its parts in the body that
+/// carries the row to another node when the read is remote.
+struct KeyCost {
+    columns: u64,
+    body: u64,
+}
+
+impl KeyCost {
+    /// The cost of `parts`, typed as `fields` declare, or a refusal when the two disagree in
+    /// length.
+    fn of(
+        parts: &[ReorderKeyPart],
+        fields: &[FieldRef],
+        first: bool,
+        remote: bool,
+    ) -> error_stack::Result<Self, ProcessorStatePageError> {
+        if fields.len() != parts.len() {
+            return Err(Report::new(ProcessorStatePageError::Columns));
+        }
+        let mut cost = Self {
+            columns: 0,
+            body: 0,
+        };
+        for (field, part) in fields.iter().zip(parts) {
+            if remote {
+                let values = memory::add(memory::slots::<u64>(1)?, part.value_bytes())?;
+                // A decimal's column is wider than the one slot any other scalar takes.
+                cost.body = memory::add(cost.body, values.max(part.projected_bytes()))?;
+            }
+            cost.columns = memory::add(
+                cost.columns,
+                memory::key_part(part, field.data_type(), first)?,
+            )?;
+        }
+        Ok(cost)
     }
 }
 
@@ -156,11 +200,12 @@ pub(super) struct HeldReordererRow {
     pub(super) release_at: Timestamp,
 }
 
-/// One row a correlator holds waiting for its match.
+/// One row a correlator holds waiting for its match, with the key it waits under.
 #[derive(Debug)]
 pub(super) struct HeldCorrelatorRow {
     pub(super) side: CorrelatorSide,
     pub(super) row: RuntimeRow,
+    pub(super) key: CorrelationKeyValue,
     pub(super) received_at: Timestamp,
     pub(super) timeout_at: Timestamp,
 }
@@ -263,6 +308,8 @@ impl HeldReordererBatch {
 pub(super) struct HeldCorrelatorRecord {
     pub(super) row: RuntimeRow,
     pub(super) received_at: Timestamp,
+    /// The key the record waits under, sharing the allocation of its group's key.
+    pub(super) key: CorrelationKeyValue,
 }
 
 /// What an inspection of one branch reads: what the branch held at the end of one of its events, as
@@ -349,6 +396,10 @@ impl RouteFlush {
 pub(super) struct CorrelatorHeldRows {
     pending_bytes: u64,
     side_input_bytes: u64,
+    key_bytes: u64,
+    /// A key program and how many key fields its output starts with; the fields name and type the
+    /// parts of the keys records wait under. Both sides construct the same schema.
+    key: Option<(Arc<VmCompiledProgram>, usize)>,
     left: HeldRowsSnapshot<HeldCorrelatorRecord>,
     right: HeldRowsSnapshot<HeldCorrelatorRecord>,
     max_time: Duration,
@@ -403,8 +454,17 @@ impl RelayProcessorNode {
                 })
             }
             RelayProcessorOperationNode::Correlator {
-                max_time, state, ..
-            } => HeldRowsView::correlator(state, *max_time),
+                max_time,
+                compiled_key_programs,
+                state,
+                ..
+            } => HeldRowsView::correlator(
+                state,
+                compiled_key_programs
+                    .as_deref()
+                    .map(|programs| (programs.left.program.clone(), programs.left.key_count)),
+                *max_time,
+            ),
             RelayProcessorOperationNode::Deduplicator { .. }
             | RelayProcessorOperationNode::WindowProcessor { .. }
             | RelayProcessorOperationNode::Junction { .. }
@@ -415,11 +475,17 @@ impl RelayProcessorNode {
 }
 
 impl HeldRowsView {
-    pub(super) fn correlator(state: &mut super::CorrelatorBranchState, max_time: Duration) -> Self {
+    pub(super) fn correlator(
+        state: &mut super::CorrelatorBranchState,
+        key: Option<(Arc<VmCompiledProgram>, usize)>,
+        max_time: Duration,
+    ) -> Self {
         let (left, right) = state.held_snapshots();
         Self::Correlator(CorrelatorHeldRows {
             pending_bytes: state.pending_storage_bytes(),
             side_input_bytes: state.retained_side_input_bytes(),
+            key_bytes: state.retained_key_bytes(),
+            key,
             left,
             right,
             max_time,
@@ -472,6 +538,7 @@ impl HeldRowsView {
             }
             Self::Correlator(correlator) => {
                 memory.add_private(correlator.side_input_bytes);
+                memory.add_private(correlator.key_bytes);
                 for entry in correlator
                     .left
                     .entries()
@@ -494,7 +561,7 @@ impl HeldRowsView {
     ) -> error_stack::Result<HeldBranchRows, BranchStateReadError> {
         match self {
             Self::Reorderer(held) => held.copy(read),
-            Self::Correlator(held) => Ok(held.copy(read, side)),
+            Self::Correlator(held) => held.copy(read, side),
             Self::Unsupported => Err(Report::new(BranchStateReadError::Unsupported)),
         }
     }
@@ -617,7 +684,26 @@ pub(super) fn copy_held_route(
 }
 
 impl CorrelatorHeldRows {
-    fn copy(&self, read: BranchStateRead, side: Option<CorrelatorSide>) -> HeldBranchRows {
+    /// The fields that name and type the parts of the keys this branch's records wait under, in
+    /// key schema order; none while the branch holds no record.
+    fn key_fields(&self) -> error_stack::Result<Vec<FieldRef>, BranchStateReadError> {
+        let Some((program, count)) = &self.key else {
+            return Ok(Vec::new());
+        };
+        let fields = program
+            .output_schema
+            .fields()
+            .get(..*count)
+            .ok_or_else(|| Report::new(BranchStateReadError::CorrelationKey))?;
+        Ok(fields.to_vec())
+    }
+
+    fn copy(
+        &self,
+        read: BranchStateRead,
+        side: Option<CorrelatorSide>,
+    ) -> error_stack::Result<HeldBranchRows, BranchStateReadError> {
+        let key_fields = self.key_fields()?;
         let left = self.left.entries();
         let right = self.right.entries();
         let left_rows = u64::try_from(left.len()).assured("an addressable count fits u64");
@@ -638,6 +724,7 @@ impl CorrelatorHeldRows {
         let mut resident = super::state_memory::StateMemoryMeasure::default();
         resident.add_private(self.pending_bytes);
         resident.add_private(self.side_input_bytes);
+        resident.add_private(self.key_bytes);
         for held in left.iter().chain(&right) {
             let batch = held.row.batch();
             if batches.insert(Arc::as_ptr(batch).addr()) {
@@ -665,12 +752,13 @@ impl CorrelatorHeldRows {
                 copied.push(HeldCorrelatorRow {
                     side: entry_side,
                     row,
+                    key: entry.key.clone(),
                     received_at: entry.received_at,
                     timeout_at: checked_add_duration_to_timestamp(entry.received_at, self.max_time),
                 });
             }
         }
-        HeldBranchRows {
+        Ok(HeldBranchRows {
             rows,
             bytes,
             memory: resident,
@@ -680,9 +768,10 @@ impl CorrelatorHeldRows {
                     Some(CorrelatorSide::Right) => 0,
                     _ => left_rows,
                 },
+                key_fields,
                 rows: copied,
             },
-        }
+        })
     }
 }
 
@@ -1133,9 +1222,11 @@ pub(crate) struct ProcessorStateSectionColumns {
     /// The returned rows' payload columns.
     pub(crate) payload: Vec<ArrayRef>,
     /// The returned rows' appended columns: a reorderer's output, its order keys, the received time
-    /// and the release deadline; a correlator side's received time and timeout deadline.
+    /// and the release deadline; a correlator side's key fields, received time and timeout
+    /// deadline.
     pub(crate) appended: Vec<ArrayRef>,
-    /// A reorderer's order-key fields as its key program types them; empty for a correlator side.
+    /// A reorderer's order-key fields, or a correlator side's key fields, as the key programs type
+    /// them.
     pub(crate) key_fields: Vec<FieldRef>,
 }
 
@@ -1845,14 +1936,19 @@ fn correlator_sections(
     let mut runs = Vec::with_capacity(admitted.runs);
     let mut left = Vec::<&HeldCorrelatorRow>::with_capacity(admitted.rows.left);
     let mut right = Vec::<&HeldCorrelatorRow>::with_capacity(admitted.rows.right);
+    let mut key_fields = Vec::new();
     for copy in &copies {
         let HeldRowsKind::Correlator {
             left: held_left,
+            key_fields: fields,
             rows: held,
         } = &copy.held.kind
         else {
             return Err(Report::new(ProcessorStatePageError::Columns));
         };
+        if key_fields.is_empty() {
+            key_fields.clone_from(fields);
+        }
         let held_right = copy
             .held
             .rows
@@ -1886,20 +1982,42 @@ fn correlator_sections(
             continue;
         }
         let payload = payload_columns(rows.iter().map(|row| &row.row))?;
-        let appended = if rows.is_empty() {
-            Vec::new()
-        } else {
-            vec![
-                timestamp_column(rows.iter().map(|row| row.received_at)),
-                timestamp_column(rows.iter().map(|row| row.timeout_at)),
-            ]
-        };
+        // The received time and the timeout deadline, then the key the records wait under, every
+        // field in key schema order: the table's `correlation_key` columns, after every `state`
+        // column.
+        let mut appended = Vec::new();
+        if !rows.is_empty() {
+            if rows
+                .iter()
+                .any(|row| row.key.parts().len() != key_fields.len())
+            {
+                return Err(Report::new(ProcessorStatePageError::Columns));
+            }
+            appended.reserve_exact(
+                key_fields
+                    .len()
+                    .checked_add(2)
+                    .assured("a key schema's fields are far fewer than usize::MAX"),
+            );
+            appended.push(timestamp_column(rows.iter().map(|row| row.received_at)));
+            appended.push(timestamp_column(rows.iter().map(|row| row.timeout_at)));
+            for (index, field) in key_fields.iter().enumerate() {
+                let parts = rows.iter().map(|row| &row.key.parts()[index]);
+                let column = super::processor_key_columns::named_key_column(
+                    field.data_type(),
+                    parts,
+                    rows.len(),
+                )
+                .change_context(ProcessorStatePageError::Columns)?;
+                appended.push(column);
+            }
+        }
         sections.push(ProcessorStateSectionColumns {
             section,
             rows: held_rows,
             payload,
             appended,
-            key_fields: Vec::new(),
+            key_fields: key_fields.clone(),
         });
     }
     Ok(GatheredSections { runs, sections })
@@ -1922,17 +2040,9 @@ fn reorderer_row_cost(
     let mut columns = memory::payload_row(&row.row, first)?;
     columns = memory::add(columns, memory::fixed_columns(metadata, 3, first)?)?;
     columns = memory::add(columns, memory::slots::<&HeldReordererRow>(1)?)?;
-    if key_fields.len() != row.key.len() {
-        return Err(Report::new(ProcessorStatePageError::Columns));
-    }
-    for (field, part) in key_fields.iter().zip(&row.key) {
-        if remote {
-            let values = memory::add(memory::slots::<u64>(1)?, part.value_bytes())?;
-            // A decimal's column is wider than the one slot any other scalar takes.
-            body = memory::add(body, values.max(part.projected_bytes()))?;
-        }
-        columns = memory::add(columns, memory::key_part(part, field.data_type(), first)?)?;
-    }
+    let key = KeyCost::of(&row.key, key_fields, first, remote)?;
+    body = memory::add(body, key.body)?;
+    columns = memory::add(columns, key.columns)?;
     Ok(HeldRowCost {
         section: ProcessorStateSection::Pending,
         columns,
@@ -1943,6 +2053,7 @@ fn reorderer_row_cost(
 
 fn correlator_row_cost(
     row: &HeldCorrelatorRow,
+    key_fields: &[FieldRef],
     counts: &HeldSectionRows,
     remote: bool,
 ) -> error_stack::Result<HeldRowCost, ProcessorStatePageError> {
@@ -1951,14 +2062,17 @@ fn correlator_row_cost(
         CorrelatorSide::Left => (ProcessorStateSection::Left, counts.left == 0),
         CorrelatorSide::Right => (ProcessorStateSection::Right, counts.right == 0),
     };
-    let body = if remote {
+    let mut body = if remote {
         memory::add(held_row_bytes(&row.row), timing)?
     } else {
         0
     };
-    let columns = memory::payload_row(&row.row, first)?;
-    let columns = memory::add(columns, memory::fixed_columns(timing, 2, first)?)?;
-    let columns = memory::add(columns, memory::slots::<&HeldCorrelatorRow>(1)?)?;
+    let mut columns = memory::payload_row(&row.row, first)?;
+    columns = memory::add(columns, memory::fixed_columns(timing, 2, first)?)?;
+    columns = memory::add(columns, memory::slots::<&HeldCorrelatorRow>(1)?)?;
+    let key = KeyCost::of(row.key.parts(), key_fields, first, remote)?;
+    body = memory::add(body, key.body)?;
+    columns = memory::add(columns, key.columns)?;
     Ok(HeldRowCost {
         section,
         columns,
@@ -2042,7 +2156,7 @@ async fn evaluate_reorderer_chunk(
             ChunkColumns {
                 branch: branch_columns,
                 state: state_columns,
-                ordering_key: key_columns,
+                key: key_columns,
             },
             chunk.len(),
             where_filter.now,
@@ -2461,6 +2575,7 @@ struct CorrelatorChunkAdmit<'a> {
     slice: &'a [&'a HeldCorrelatorRecord],
     matched: &'a [usize],
     wanted_side: CorrelatorSide,
+    key_fields: &'a [FieldRef],
     max_time: Duration,
     examined: u64,
     fingerprint: Option<BranchKeyFingerprint>,
@@ -2482,10 +2597,16 @@ fn admit_correlator_matched_chunk(
         let held_row = HeldCorrelatorRow {
             side: chunk.wanted_side,
             row: entry.row.clone(),
+            key: entry.key.clone(),
             received_at: entry.received_at,
             timeout_at: checked_add_duration_to_timestamp(entry.received_at, chunk.max_time),
         };
-        let cost = correlator_row_cost(&held_row, &state.admitted.rows, state.remote)?;
+        let cost = correlator_row_cost(
+            &held_row,
+            chunk.key_fields,
+            &state.admitted.rows,
+            state.remote,
+        )?;
         let new_run = !*branch_opened_run;
         if !state
             .memory
@@ -2535,6 +2656,9 @@ async fn filter_correlator_branch(
     held: CorrelatorHeldRows,
     state: &mut FilteredHeldPageState,
 ) -> error_stack::Result<HeldBranchRows, ProcessorStatePageError> {
+    let key_fields = held
+        .key_fields()
+        .change_context(ProcessorStatePageError::Columns)?;
     let left = held.left.entries();
     let right = held.right.entries();
     let entries = match wanted_side {
@@ -2568,6 +2692,7 @@ async fn filter_correlator_branch(
                             executor,
                             where_filter,
                             branch_key,
+                            &key_fields,
                             slice,
                             held.max_time,
                         )
@@ -2579,6 +2704,7 @@ async fn filter_correlator_branch(
                         slice,
                         matched: &matched,
                         wanted_side,
+                        key_fields: &key_fields,
                         max_time: held.max_time,
                         examined,
                         fingerprint,
@@ -2606,6 +2732,7 @@ async fn filter_correlator_branch(
                 CorrelatorSide::Left => branch_rows,
                 CorrelatorSide::Right => 0,
             },
+            key_fields,
             rows: kept,
         },
     })
@@ -2675,6 +2802,7 @@ async fn evaluate_correlator_chunk(
     executor: &Executor,
     where_filter: &ProcessorStateTableFilter,
     branch: Option<&BranchKey>,
+    key_fields: &[FieldRef],
     chunk: &[&HeldCorrelatorRecord],
     max_time: Duration,
 ) -> error_stack::Result<Vec<usize>, ProcessorStatePageError> {
@@ -2687,8 +2815,10 @@ async fn evaluate_correlator_chunk(
         .filter
         .project_single_branch_columns(branch, chunk.len())
         .map_err(map_processor_filter_error)?;
+    // The `state` columns are the record's own, then its received time and timeout deadline; the
+    // key it waits under is the `correlation_key` columns.
     let received_col = payload_cols;
-    let timeout_col = payload_cols
+    let timeout_col = received_col
         .checked_add(1)
         .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
     let mut state_columns = Vec::with_capacity(where_filter.filter.state_columns().len());
@@ -2712,6 +2842,10 @@ async fn evaluate_correlator_chunk(
         };
         state_columns.push(column);
     }
+    let mut key_columns = Vec::with_capacity(where_filter.filter.key_columns().len());
+    for &key_pos in where_filter.filter.key_columns() {
+        key_columns.push(correlation_key_filter_column(key_fields, chunk, key_pos)?);
+    }
     where_filter
         .filter
         .evaluate_chunk(
@@ -2720,13 +2854,40 @@ async fn evaluate_correlator_chunk(
             ChunkColumns {
                 branch: branch_columns,
                 state: state_columns,
-                ordering_key: Vec::new(),
+                key: key_columns,
             },
             chunk.len(),
             where_filter.now,
         )
         .await
         .map_err(map_processor_filter_error)
+}
+
+/// The `position`th field of the keys `chunk`'s records wait under, as a filter reads it.
+fn correlation_key_filter_column(
+    key_fields: &[FieldRef],
+    chunk: &[&HeldCorrelatorRecord],
+    position: usize,
+) -> error_stack::Result<nervix_vm::TypedArray, ProcessorStatePageError> {
+    let field = key_fields
+        .get(position)
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
+    let mut parts = Vec::with_capacity(chunk.len());
+    for entry in chunk {
+        let part = entry
+            .key
+            .parts()
+            .get(position)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
+        parts.push(part);
+    }
+    let array = super::processor_key_columns::named_key_column(
+        field.data_type(),
+        parts.iter().copied(),
+        chunk.len(),
+    )
+    .change_context(ProcessorStatePageError::Columns)?;
+    typed_array_from_arrow(array).map_err(map_processor_filter_error)
 }
 
 /// Takes the selected rows' payload values column by column from the shared batches they live in.
