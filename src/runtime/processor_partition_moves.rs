@@ -1290,7 +1290,6 @@ impl ProcessorPartitionMoves {
         install: ClaimedBranchInstall,
         built: ClaimedBranchBuild,
     ) {
-        let runtime = &context.runtime_handle;
         let domain = &context.domain;
         let ClaimedBranchInstall {
             key,

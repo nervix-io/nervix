@@ -694,7 +694,7 @@ impl Runtime {
                 }
                 false
             });
-            let mut confirmation = match &followed_parametrizer {
+            let mut confirmation = match &run.parametrizer {
                 Some(parametrizer) if starts_with_branches => {
                     let transition = run.moves.as_ref().map(|moves| moves.transition());
                     ListConfirmation::ask(&runtime, &domain, parametrizer, unit, transition)

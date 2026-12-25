@@ -99,13 +99,6 @@ pub(super) fn scheduled_unit_without_reads(
     }
 }
 
-/// The course of a unit that runs on for good, for a test that dispatches a unit's input without the
-/// unit's handle: nothing publishes on it, so a branch reads `RunsOn` and stops watching.
-pub(super) fn course_that_runs_on() -> watch::Receiver<UnitCourse> {
-    let (_unit, course) = watch::channel(UnitCourse::RunsOn);
-    course
-}
-
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
 /// a duration holds, and fractions of exactly one more second.
 pub(super) const TOO_LONG_DURATION_TEXT: &str = "18446744073709551615s 1000000000ns";
