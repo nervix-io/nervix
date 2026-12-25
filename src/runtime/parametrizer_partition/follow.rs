@@ -2,8 +2,8 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Which installed service of one partition unit a processor or generator unit
-//!   follows, and the revision of its view the unit has seen.
+//! - **Owns.** Which installed service of one partition unit a unit follows, which of its
+//!   announcements wake the unit, and the revision of its view the unit has seen.
 //! - **Depends on.** The partition services installed on this node.
 //! - **Must not know.** What a unit keeps in its branches' parts, or how the owner decides.
 
@@ -16,6 +16,24 @@ use meticulous::ResultExt as _;
 
 use super::*;
 
+/// Which announcements of its partition wake a follower.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FollowedNews {
+    /// Every decision, a creation included.
+    Decisions,
+    /// Only what can end a branch.
+    Endings,
+}
+
+impl FollowedNews {
+    fn of(self, service: &ParametrizerPartitionService) -> watch::Receiver<u64> {
+        match self {
+            Self::Decisions => service.changes(),
+            Self::Endings => service.endings(),
+        }
+    }
+}
+
 /// One unit's following of its partition. It holds no branch: every branch is read from the
 /// partition's view, whose entries hold the parts this node runs.
 pub(in crate::runtime) struct FollowedPartition {
@@ -23,6 +41,7 @@ pub(in crate::runtime) struct FollowedPartition {
     domain: DomainName,
     parametrizer: ParametrizerName,
     unit: Unit,
+    news: FollowedNews,
     followed: Option<FollowedService>,
 }
 
@@ -32,17 +51,29 @@ struct FollowedService {
 }
 
 impl FollowedPartition {
+    /// Follow every decision of the partition.
     pub(in crate::runtime) fn new(
         runtime: &Runtime,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
         unit: Unit,
     ) -> Self {
+        Self::following(runtime, domain, parametrizer, unit, FollowedNews::Decisions)
+    }
+
+    fn following(
+        runtime: &Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+        news: FollowedNews,
+    ) -> Self {
         let mut partition = Self {
             runtime: runtime.clone(),
             domain: domain.clone(),
             parametrizer: parametrizer.clone(),
             unit,
+            news,
             followed: None,
         };
         partition.follow_installed();
@@ -64,7 +95,7 @@ impl FollowedPartition {
         else {
             return;
         };
-        let changes = service.changes();
+        let changes = self.news.of(&service);
         self.followed = Some(FollowedService { service, changes });
     }
 
@@ -128,3 +159,40 @@ impl FollowedPartition {
         }
     }
 }
+
+/// What a unit's partition ends, for a unit that keeps its branches outside the partition's view.
+/// Such a unit visits every branch it holds once one may have ended, so a creation does not wake
+/// it.
+pub(in crate::runtime) struct FollowedEndings {
+    /// Absent for a unit without a parametrizer, whose one branch no partition ends.
+    partition: Option<FollowedPartition>,
+}
+
+impl FollowedEndings {
+    pub(in crate::runtime) fn new(
+        runtime: &Runtime,
+        domain: &DomainName,
+        parametrizer: Option<&ParametrizerName>,
+        unit: Unit,
+    ) -> Self {
+        let partition = parametrizer.map(|parametrizer| {
+            FollowedPartition::following(runtime, domain, parametrizer, unit, FollowedNews::Endings)
+        });
+        Self { partition }
+    }
+
+    /// Wait until the partition may have ended a branch, since this unit began to follow it or
+    /// since the last wait. The unit follows the service installed by then, so its look at the
+    /// branches afterwards misses nothing that a later wait would not announce.
+    pub(in crate::runtime) async fn changed(&mut self) {
+        let Some(partition) = self.partition.as_mut() else {
+            return std::future::pending().await;
+        };
+        partition.changed().await;
+        partition.follow_installed();
+    }
+}
+
+#[cfg(test)]
+#[path = "follow_tests.rs"]
+mod tests;

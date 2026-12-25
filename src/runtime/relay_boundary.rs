@@ -1536,31 +1536,6 @@ impl Runtime {
     }
 }
 
-/// Waits for the parametrizer partition of `unit` to publish a removal or a drain, or to replace
-/// this node's view of its table. A schedule change can replace the partition's service while the
-/// relay unit's task keeps running; the task then follows the service that replaced it, and acts
-/// on the replacement as on a change. An unparametrized relay follows nothing.
-pub(super) async fn until_branch_partition_change(
-    runtime: &Runtime,
-    domain: &DomainName,
-    parametrizer: Option<&ParametrizerName>,
-    unit: Unit,
-    changes: &mut Option<watch::Receiver<u64>>,
-) {
-    let Some(receiver) = changes.as_mut() else {
-        std::future::pending::<()>().await;
-        return;
-    };
-    if receiver.changed().await.is_ok() {
-        return;
-    }
-    *changes = parametrizer
-        .and_then(|parametrizer| runtime.branch_partition_changes(domain, parametrizer, unit));
-    if changes.is_none() {
-        std::future::pending::<()>().await;
-    }
-}
-
 /// The ordered channel shared by senders and the optional lifetime of this particular sender.
 #[derive(Clone, Copy)]
 pub(super) struct RelayDeliveryChannel<'a> {

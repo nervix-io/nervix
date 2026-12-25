@@ -58,6 +58,17 @@ pub enum BranchDecisionKind {
     Record,
 }
 
+impl BranchDecisionKind {
+    /// Whether the decision ends a lifetime of the branch, or begins to end it. Whoever holds
+    /// something of that lifetime then has to look at it again.
+    pub fn ends_lifetime(self) -> bool {
+        match self {
+            Self::Drain | Self::Remove => true,
+            Self::Create | Self::Keep | Self::Record => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
 pub struct BranchDecisionChange {
     pub key: RemoteBranchKey,

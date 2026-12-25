@@ -46,7 +46,7 @@ mod wasm_records;
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-pub(super) use follow::FollowedPartition;
+pub(super) use follow::{FollowedEndings, FollowedPartition};
 use imbl::{GenericHashMap, GenericOrdMap, shared_ptr::DefaultSharedPtr};
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
@@ -1221,7 +1221,14 @@ pub(super) struct ParametrizerPartitionService {
     /// decisions changed the view so far, by which a table that took a while to fetch finds out
     /// whether later news arrived in the meantime.
     deciding: blocking::Mutex<u64>,
+    /// Announces every change of `view`, a created branch included. Whoever waits on it looks only
+    /// at what changed: it compares the view with the one it followed last, or reads one key.
     changed: watch::Sender<u64>,
+    /// Announces only a change of `view` that can end a branch: a removal, a drain, a whole table,
+    /// or a newer service in this one's place. Whoever visits every branch it holds waits on this
+    /// one. A creation ends nothing, and visiting them all for each would make admitting many
+    /// distinct keys quadratic.
+    endings: watch::Sender<u64>,
     /// Set once a newer service of the same partition unit took this one's place on the node.
     /// Its followers then follow the newer one, whose view holds the same parts.
     superseded: AtomicBool,
@@ -1276,6 +1283,7 @@ impl ParametrizerPartitionService {
             structure: blocking::Mutex::new(()),
             deciding: blocking::Mutex::new(0),
             changed: watch::channel(version).0,
+            endings: watch::channel(version).0,
             superseded: AtomicBool::new(false),
             created: watch::channel(0).0,
             maintenance: blocking::Mutex::new(None),
@@ -1283,15 +1291,21 @@ impl ParametrizerPartitionService {
         })
     }
 
+    /// Every change of this node's view.
     pub(super) fn changes(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
+    }
+
+    /// The changes of this node's view that can end a branch.
+    pub(super) fn endings(&self) -> watch::Receiver<u64> {
+        self.endings.subscribe()
     }
 
     /// Mark this service as replaced by a newer one of the same partition unit, and wake its
     /// followers so that they follow the newer one.
     pub(super) fn supersede(&self) {
         self.superseded.store(true, Ordering::Release);
-        self.announce_view();
+        self.announce_endings();
     }
 
     pub(super) fn is_superseded(&self) -> bool {
@@ -1343,8 +1357,17 @@ impl ParametrizerPartitionService {
         }
         // Every decision changes the parts a follower holds: a creation instantiates them, a
         // drain or removal stops them. A follower compares the view it last followed with this
-        // one, which visits only what changed, so admitting many keys stays linear.
-        self.announce_view();
+        // one, which visits only what changed, so admitting many keys stays linear. A follower
+        // that visits all its branches learns only of a decision that ends one.
+        if publication
+            .changes
+            .iter()
+            .any(|change| change.kind.ends_lifetime())
+        {
+            self.announce_endings();
+        } else {
+            self.announce_view();
+        }
         self.count_created(
             publication
                 .changes
@@ -1358,6 +1381,13 @@ impl ParametrizerPartitionService {
     /// Wake whoever follows this node's view, to compare it with the one it followed last.
     fn announce_view(&self) {
         self.changed.send_replace(self.view.load().version);
+    }
+
+    /// [`Self::announce_view`] of a view that may name a branch no longer, so it also wakes
+    /// whoever visits every branch it holds.
+    fn announce_endings(&self) {
+        self.announce_view();
+        self.endings.send_replace(self.view.load().version);
     }
 
     /// Count `branches` more branches the published table created. A replica of the partition

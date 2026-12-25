@@ -160,7 +160,7 @@ impl ParametrizerPartitionService {
             let decisions = self.decisions_taken();
             let table = fetch().await?;
             if self.take_fetched_table(&table, decisions) {
-                self.announce_view();
+                self.announce_endings();
                 return Ok(HeldBranchTable {
                     version: Some(table.version),
                 });

@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** Focused tests that a delivery to another node reports its records alive while it
 //!   waits, before the receiving node admits it and takes over the reports, and which records of a
-//!   batch that goes in parts it reports between two of them.
+//!   batch that goes in parts are reported between two of them, also once the rest stays here.
 //! - **Depends on.** The runtime relay boundary, authenticated loopback transports between two nodes
 //!   and the runtime test fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -21,8 +21,9 @@ use nervix_interconnect::{RelayPayload, TransportOptions};
 use nervix_models::{AckMode, ParseAsType, RelayName};
 use nervix_primitives::{
     task::{JoinHandle, spawn, unconstrained},
-    time::timeout,
+    time::{sleep, timeout},
 };
+use nervix_relay_channel::TryTake;
 
 use super::*;
 use crate::{
@@ -239,6 +240,7 @@ const ROWS_IN_PARTS: usize = 2_000;
 /// relay, as every producer does.
 struct BetweenTwoParts {
     node: DeliveringNode,
+    services: Arc<RelayBoundaryServices>,
     receiver: ReceivingRun,
     first: RelayPayload,
     completions: Vec<AckCompletion>,
@@ -258,12 +260,13 @@ impl BetweenTwoParts {
         let (leaving, completions) = LeavingBatch::acknowledged(ROWS_IN_PARTS, 1);
         let batch = leaving.records;
         let runtime = node.runtime.clone();
+        let relay = services.clone();
         let producer = spawn(async move {
             runtime
                 .ingest_stream_boundary_message(
                     &domain("default"),
                     &named("orders"),
-                    &services,
+                    &relay,
                     &batch,
                 )
                 .await
@@ -274,6 +277,7 @@ impl BetweenTwoParts {
         assert!(first.metadata.len() < ROWS_IN_PARTS);
         Self {
             node,
+            services,
             receiver,
             first,
             completions,
@@ -366,5 +370,42 @@ async fn between_two_parts_a_batch_on_its_way_to_the_relay_owner_reports_every_r
         batch.reported(row);
         batch.until_reported_again(row).await;
     }
+    batch.finish().await;
+}
+
+/// The unit of a batch's relay moves to this node after its former owner took a part of the batch,
+/// and the rest waits here for the relay's one place. The producer answers its own share of every
+/// row only once the rest has that place. Until then nobody else speaks for the rows the former
+/// owner is done with, so this node reports them beside the others.
+#[nervix_primitives::test]
+async fn a_batch_whose_unit_moves_here_reports_every_row_while_the_rest_waits_for_a_place() {
+    let mut batch = BetweenTwoParts::of_relay_owned_by("node-2").await;
+    let bound = batch
+        .services
+        .bind_part(&None, None)
+        .expect("an undivided relay has one part for every batch");
+    let TryTake::Reserved(place) = bound.part().try_take_turn() else {
+        panic!("no batch took the relay's place on this node yet");
+    };
+    batch.services.replace_owner_routes(
+        &RelayOwnerRoutes::single(named("node-1")),
+        RouteChange::Planned,
+    );
+    timeout(HANG_GUARD, async {
+        while bound.part().usage().waiting == 0 {
+            nervix_primitives::task::consume_budget().await;
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the rest of the batch follows its unit and waits for the place here");
+    batch.node.complete_rows(&batch.first.acks);
+
+    for row in [0, ROWS_IN_PARTS - 1] {
+        // What the node reported while the batch was on its way to the former owner.
+        batch.reported(row);
+        batch.until_reported_again(row).await;
+    }
+    drop(place);
     batch.finish().await;
 }

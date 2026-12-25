@@ -1704,13 +1704,15 @@ the owner to a consumer on another node. A delivery admitted within its first in
 nothing. When a batch goes in parts, the two differ in the rows a receiver has already admitted. The
 relay's owner leaves them to the node of the consumer, which reports them from then on. A producer
 that sends to an owner on another node answers its own share of every row only once the whole batch
-is in the relay, so its node goes on reporting all of them until then. A delivery reads the interval
-once it waits and keeps it until it ends, as the receiver keeps the interval the delivery carries,
-so a committed change reaches the next delivery. An ingestor's `ACK TIMEOUT` therefore measures how
-long its records make no progress, not how long their delivery takes to reach the next node. A
-record still on its way when that timeout would have passed is not read again and emitted twice. The
-endings above still end a delivery: when its receiver leaves or its granting run ends, or when its
-admission bound passes, it fails, and the ingestor's retry takes over.
+is in the relay, so its node goes on reporting all of them until then. It does so as well when the
+relay's unit moves to that very node meanwhile, and the rest of the batch waits there for its place.
+A delivery reads the interval once it waits and keeps it until it ends, as the receiver keeps the
+interval the delivery carries, so a committed change reaches the next delivery. An ingestor's `ACK
+TIMEOUT` therefore measures how long its records make no progress, not how long their delivery takes
+to reach the next node. A record still on its way when that timeout would have passed is not read
+again and emitted twice. The endings above still end a delivery: when its receiver leaves or its
+granting run ends, or when its admission bound passes, it fails, and the ingestor's retry takes
+over.
 
 Progress and terminal acknowledgements share the bounded application receive queue. The application
 keeps consuming progress while terminal delivery waits for queue capacity. The one-slot transport

@@ -223,7 +223,7 @@ impl ParametrizerPartitionService {
                 StdArc::new(view.clone().adopting_parts(current))
             }
         });
-        self.announce_view();
+        self.announce_endings();
     }
 
     /// Bring the view of the owner's own node to the owner's table after the view missed a change.

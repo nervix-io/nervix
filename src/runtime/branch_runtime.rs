@@ -24,7 +24,7 @@
 
 use error_stack::ResultExt as _;
 
-use super::{relay_sending::Departure, *};
+use super::{parametrizer_partition::FollowedEndings, relay_sending::Departure, *};
 
 #[cfg_attr(
     nervix_lint,
@@ -96,17 +96,6 @@ pub(super) const ENFORCED_ROUTE_STOP: &str =
 /// Why a route that is ending refuses a batch whose branch this node's table does not name.
 pub(super) const UNNAMED_BRANCH_AT_ROUTE_STOP: &str =
     "the parametrized route stopped before it knew the branch of this batch";
-
-async fn wait_for_entrypoint_branch_table_change(receiver: &mut Option<watch::Receiver<u64>>) {
-    match receiver {
-        Some(receiver) => {
-            if receiver.changed().await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        }
-        None => std::future::pending::<()>().await,
-    }
-}
 
 /// Every way a parametrized entrypoint fails to take one input into the branch it belongs to,
 /// before the input's routes buffer it. The ingestor or reingestor names itself when it reports
@@ -2010,9 +1999,12 @@ impl BranchExecutionRuntime {
                 )
             )]
             let mut instances = EntrypointBranches::new();
-            let mut branch_changes = template.parametrizer.as_ref().and_then(|parametrizer| {
-                runtime_handle.branch_partition_changes(&domain, parametrizer, template.owner.unit)
-            });
+            let mut endings = FollowedEndings::new(
+                &runtime_handle,
+                &domain,
+                template.parametrizer.as_ref(),
+                template.owner.unit,
+            );
             let mut last_persisted_lru_lsm = match nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "task startup restores one branch lifecycle generation before accepting batches",
@@ -2186,7 +2178,7 @@ impl BranchExecutionRuntime {
                 };
                 nervix_primitives::select! {
                     biased;
-                    () = wait_for_entrypoint_branch_table_change(&mut branch_changes) => {
+                    () = endings.changed() => {
                         Self::remove_branches_absent_from_owner(
                             &runtime_handle, &domain, &template, &mut instances, &mut lanes,
                         ).await;

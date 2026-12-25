@@ -3,9 +3,8 @@
 //!
 //! Layer: test harness, outside the product layer order.
 //!
-//! - **Owns.** Which part a sender is bound to, what becomes of a part whose branch ended, the batches
-//!   of branches nothing is left of, and how a task that follows a partition meets the service that
-//!   replaced it.
+//! - **Owns.** Which part a sender is bound to, what becomes of a part whose branch ended, and the
+//!   batches of branches nothing is left of.
 //! - **Depends on.** The production relay boundary, the branch table test partition and the shared
 //!   relay test helpers.
 //! - **Must not know.** How a publication crosses nodes, materialized rows or metric labels.
@@ -327,59 +326,4 @@ async fn a_relay_binds_no_batch_without_its_partition_or_a_key() {
     );
     assert!(refused(&None));
     assert_eq!(bound(&services, "acme", None).part().incarnation(), Some(1));
-}
-
-/// A schedule change can replace the partition's service while a task that follows the partition
-/// keeps running. The task then wakes as on a change and follows the service that replaced it.
-#[nervix_primitives::test]
-async fn a_task_follows_the_partition_service_that_replaces_its_own() {
-    let runtime = Runtime::default();
-    let domain = domain("default");
-    let parametrizer = named::<ParametrizerName>("by_tenant");
-    let replaced = runtime.install_test_branch_partition(
-        &domain,
-        &parametrizer,
-        Unit::SINGLE,
-        named("node-1"),
-        [(concrete("acme"), 1)],
-    );
-    let mut changes = runtime.branch_partition_changes(&domain, &parametrizer, Unit::SINGLE);
-    assert!(
-        changes.is_some(),
-        "the installed partition publishes changes"
-    );
-    let replacement = runtime.install_test_branch_partition(
-        &domain,
-        &parametrizer,
-        Unit::SINGLE,
-        named("node-2"),
-        [(concrete("acme"), 1)],
-    );
-    drop(replaced);
-
-    timeout(
-        Duration::from_secs(5),
-        until_branch_partition_change(
-            &runtime,
-            &domain,
-            Some(&parametrizer),
-            Unit::SINGLE,
-            &mut changes,
-        ),
-    )
-    .await
-    .expect("the replaced service's end wakes its follower");
-    replacement.publish(2, [(concrete("acme"), 1, BranchDecisionKind::Remove)]);
-    timeout(
-        Duration::from_secs(5),
-        until_branch_partition_change(
-            &runtime,
-            &domain,
-            Some(&parametrizer),
-            Unit::SINGLE,
-            &mut changes,
-        ),
-    )
-    .await
-    .expect("the follower now wakes on the replacement's publications");
 }

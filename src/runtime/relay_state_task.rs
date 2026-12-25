@@ -35,9 +35,8 @@ use super::{
         RowAdmission, RowClaimProgress, SettledRows,
     },
     materialized_state::RecordMove,
-    parametrizer_partition::FollowedBranch,
+    parametrizer_partition::{FollowedBranch, FollowedEndings},
     partition_claims::UnitPartitionTransition,
-    relay_boundary::until_branch_partition_change,
     relay_interaction::RELAY_INTERACTION_COMMAND_CAPACITY,
     state_change::{
         ChangeTurn,
@@ -578,7 +577,8 @@ enum StateTaskWake<T> {
     /// The unit's ownership freeze ended, or the unit went on with moves that waited for this node:
     /// the task looks again at what it waits for.
     LookAgain,
-    /// The parametrizer partition published a removal or a drain, or replaced its table here.
+    /// The parametrizer partition may have ended a branch: it published a removal or a drain, or
+    /// replaced its table here.
     PartitionChanged,
     /// The unit's relay interaction delivered its next event.
     Interaction(T),
@@ -604,10 +604,7 @@ impl Runtime {
         let domain = domain.clone();
         // The task subscribes before it reads the table for any batch, so no removal published
         // after that read goes unseen.
-        let mut partition_changes = parametrizer
-            .as_ref()
-            .and_then(|parametrizer| self.branch_partition_changes(&domain, parametrizer, unit));
-        let followed_parametrizer = parametrizer.clone();
+        let mut endings = FollowedEndings::new(self, &domain, parametrizer.as_ref(), unit);
         // While its parametrizer's keys move between units, another unit's partition removes the
         // branch of a row this unit holds for it without waking this unit, so the unit looks again
         // on the branch expiry scan's cadence.
@@ -692,7 +689,7 @@ impl Runtime {
                 if let Some(moves) = run.moves.as_mut() {
                     moves.observe_freeze(frozen);
                 }
-                let rechecks_holdings = run.moves.is_some() && followed_parametrizer.is_some();
+                let rechecks_holdings = run.moves.is_some() && run.parametrizer.is_some();
                 if !frozen && rechecks_holdings && Instant::now() >= next_holdings_recheck {
                     if run.follow_partition().is_break() {
                         break 'state_task;
@@ -741,13 +738,7 @@ impl Runtime {
                         run.go_on_with_moves().await;
                         StateTaskWake::LookAgain
                     }
-                    () = until_branch_partition_change(
-                        &runtime,
-                        &domain,
-                        followed_parametrizer.as_ref(),
-                        unit,
-                        &mut partition_changes,
-                    ), if !frozen => StateTaskWake::PartitionChanged,
+                    () = endings.changed(), if !frozen => StateTaskWake::PartitionChanged,
                     next = interaction.next_with_input(wake, !parked_full) => {
                         StateTaskWake::Interaction(next)
                     }

@@ -1246,12 +1246,13 @@ release that fails leaves the key's branch where it was. While a step runs, the 
   and so does one that needs the whole unit or a reset's scope. A command that needs what a running
   step holds waits for that step, and the loop takes no further command until that one has started.
   A claim's report and a retired transition install branches and let them read, so they wait for a
-  running checkpoint or reset. - It wakes only for maintenance it can do now. A due wake comes
-  before the loop's look at waiting batches, so a deadline whose work waits for a step would keep
-  the loop from looking at any until that step ended. A WASM reset takes the branches it selects out
-  of the unit, and a lifecycle taken meanwhile would leave them out, so from its preparation until
-  its fresh branches have started the unit's lifecycle snapshot and offers set no wake, and the
-  reset's end wakes the unit to take the snapshot it skipped. The owner test
+  running checkpoint or reset.
+- It wakes only for maintenance it can do now. A due wake comes before the loop's look at waiting
+  batches, so a deadline whose work waits for a step would keep the loop from looking at any until
+  that step ended. A WASM reset takes the branches it selects out of the unit, and a lifecycle taken
+  meanwhile would leave them out, so from its preparation until its fresh branches have started the
+  unit's lifecycle snapshot and offers set no wake, and the reset's end wakes the unit to take the
+  snapshot it skipped. The owner test
   `a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_taking_sibling_input` holds a
   reset's preparation for several snapshot intervals while a sibling branch's batch arrives.
 
@@ -2822,15 +2823,25 @@ visibility of an unplaced graph read whether the partition's table on the node h
 draining or not, and the console lists the branches of the units the node owns from the same
 table. None of them keeps a copy of it.
 
-A materialized relay's state task keeps no registry of its own either. It follows its unit's
-parametrizer partition the same way: on each change it walks the rows it holds and deletes the row
-of every key of its unit whose branch the table no longer holds, while a row it holds for another
-unit's key during a partition transition stays with its moves. Before it writes the first row of a
-key, it asks the partition whether the branch exists, reading the table again from the partition's
-owner when its node's view does not hold the key yet, so a value is never lost because a decision
-had not reached the node; a batch of a removed branch writes no row, and an owner nobody can reach
-keeps the batch. A frozen unit deletes nothing while its ownership hands off and follows the
-changes once the freeze ends. Restored rows stay until the partition removes their branches.
+A partition's service announces every decision. Apart from that it announces whatever can end a
+branch: a removal, a drain, a whole table, or a newer service in its place. A unit whose parts lie
+in the view waits for every decision. It compares the view it followed last with the current one,
+which visits only what changed. Two tasks keep something for each branch outside the view, and visit
+all of it when they look: an entry point's supervisor visits its routes' branches, and a
+materialized relay's state task its rows. They wait only for what can end a branch, because a look
+at everything for each created branch would make admitting many keys quadratic. Both follow the
+service installed on the node. They move on as soon as another one takes its place, even while a
+relay's unit still holds the replaced one.
+
+A materialized relay's state task keeps no registry of its own either. When a branch may have ended,
+it walks the rows it holds and deletes the row of every key of its unit whose branch the table no
+longer holds, while a row it holds for another unit's key during a partition transition stays with
+its moves. Before it writes the first row of a key, it asks the partition whether the branch exists,
+reading the table again from the partition's owner when its node's view does not hold the key yet,
+so a value is never lost because a decision had not reached the node; a batch of a removed branch
+writes no row, and an owner nobody can reach keeps the batch. A frozen unit deletes nothing while
+its ownership hands off and follows the changes once the freeze ends. Restored rows stay until the
+partition removes their branches.
 
 ### Materialized relay entries
 
