@@ -28,7 +28,8 @@
 #                    and falls back to a second before the crash, so every window and every row is
 #                    saved. The new partitions must come back knowing that they took the branches
 #                    over: one that does not asks for the former window again and loses the reading
-#                    it added to its own.
+#                    it added to its own. On three nodes the last one starts a few seconds after the
+#                    others, once they were told that its name does not exist.
 #   holder-crash     only the node that holds every former partition, while the other two nodes hold
 #                    the new ones. Those stay up, so they never ask again for what they settled, and
 #                    the former partitions must come back without the branches they gave up. The
@@ -41,7 +42,9 @@
 # The verdict is strict: the result ledger is exactly what the accepted readings produce, three at a
 # time per branch. readings-lost names the readings a window passed over, branches-returned the
 # partitions that hold more branches after the crash than right before it, and change-unfinished a
-# change that did not finish although every moving branch sent a reading.
+# change that did not finish although every moving branch sent a reading. node-recorded-lost says that
+# a leader gave a node up. Every killed node is back long before the cluster may do that, and what
+# such a node keeps for its branches is dropped with it.
 
 # shellcheck source=branch-saves.sh
 source "${script_dir}/branch-saves.sh"
@@ -317,6 +320,26 @@ moved_branch_await_change() {
     jq -n --argjson finished "${finished}" '{finished: $finished}' >"${case_dir}/change.json"
 }
 
+# Reads into CASE_DIR/losses.json how many times a leader recorded a node's run lost, by the counters
+# of every node. A counter starts with its process, so it leaves out what a killed node recorded
+# before the crash.
+moved_branch_read_losses() {
+    local case_dir="$1"
+    local recorded=0
+    local host counted
+    capture_all_metrics "${case_dir}/metrics-completed" \
+        || recovery_fail observation 'the metrics after the change could not be read'
+    for host in "${node_hosts[@]}"; do
+        counted="$(metric_value "${case_dir}/metrics-completed/metrics-${host}.txt" \
+            nervix_control_plane_node_loss_proposals_total 'ruling="record"' 'outcome="applied"')"
+        [[ "${counted}" =~ ^[0-9]+$ ]] \
+            || recovery_fail observation "${host} does not report how many runs it recorded lost" \
+            || return 1
+        recorded=$((recorded + counted))
+    done
+    jq -n --argjson recorded "${recorded}" '{recorded: $recorded}' >"${case_dir}/losses.json"
+}
+
 # Judges the run into CASE_DIR/verdict.json and records each symptom as a finding.
 moved_branch_verify() {
     local case_dir="$1"
@@ -326,8 +349,10 @@ moved_branch_verify() {
     jq -nc --slurpfile accepted "${case_dir}/accepted.ndjson" --slurpfile totals "${case_dir}/totals.ndjson" \
         -f "${script_dir}/window-readings-lost.jq" >"${case_dir}/lost.json" \
         || recovery_fail observation 'the readings the window passed over could not be read'
+    moved_branch_read_losses "${case_dir}"
     jq -n --slurpfile totals "${case_dir}/totals.json" --slurpfile lost "${case_dir}/lost.json" \
         --slurpfile holdings "${case_dir}/holdings.ndjson" --slurpfile change "${case_dir}/change.json" \
+        --slurpfile losses "${case_dir}/losses.json" \
         -f "${script_dir}/verify-moved-branch.jq" >"${case_dir}/verdict.json" \
         || recovery_fail observation 'could not judge the moved-branch evidence'
     branch_saves_report "${case_dir}"

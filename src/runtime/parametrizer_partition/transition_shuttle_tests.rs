@@ -23,7 +23,8 @@ use std::num::NonZeroU16;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{
-    PartitionCatalogKey, PartitionTransitionAnswer, PartitionTransitionRequest,
+    PartitionCatalogKey, PartitionReleaseTime, PartitionTransitionAnswer,
+    PartitionTransitionRequest,
 };
 use nervix_model_harness::shuttle::{check_interleavings, check_pct, check_random};
 use nervix_models::{DomainStatus, ResolvedParametrizerPartitions};
@@ -149,6 +150,7 @@ fn a_leaving_partition_answers_its_claimant(
             .answer_partition_transition(PartitionTransitionRequest::Release {
                 subject: subject.clone(),
                 key: BranchKey::to_remote_key(&Some(key.clone())),
+                time: PartitionReleaseTime::WorkFinished,
             })
             .await;
         assert_eq!(

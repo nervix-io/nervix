@@ -25,8 +25,8 @@ use std::{collections::BTreeMap, num::NonZeroU16, pin::pin, time::Duration};
 use futures_util::FutureExt as _;
 use meticulous::ResultExt as _;
 use nervix_interconnect::{
-    BranchPublicationResponse, PartitionCatalogKey, PartitionTransitionAnswer,
-    PartitionTransitionRequest, Transport,
+    BranchPublicationResponse, PartitionCatalogKey, PartitionReleaseTime,
+    PartitionTransitionAnswer, PartitionTransitionRequest, Transport,
 };
 use nervix_models::{
     AckMode, CheckpointLineage, ClusterSchedule, CreateParametrizer, CreateRelay, CreateSchema,
@@ -730,6 +730,7 @@ impl KeyToMove {
         PartitionTransitionRequest::Release {
             subject: self.claim_subject(),
             key: BranchKey::to_remote_key(&Some(self.key.clone())),
+            time: PartitionReleaseTime::WorkFinished,
         }
     }
 
@@ -1006,6 +1007,7 @@ async fn an_owner_that_ended_its_transition_holds_nothing_for_a_late_claimant() 
             .ask(PartitionTransitionRequest::Release {
                 subject: subject.clone(),
                 key: BranchKey::to_remote_key(&Some(demanded.clone())),
+                time: PartitionReleaseTime::WorkFinished,
             })
             .await;
         assert_eq!(
@@ -1948,6 +1950,7 @@ async fn a_retired_shrink_sets_its_dropped_partitions_aside_until_activation() {
             .ask(PartitionTransitionRequest::Release {
                 subject,
                 key: BranchKey::to_remote_key(&Some(demanded)),
+                time: PartitionReleaseTime::WorkFinished,
             })
             .await;
         assert_eq!(

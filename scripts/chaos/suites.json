@@ -968,6 +968,13 @@
           "run": ["many-rows"]
         },
         {
+          "id": "crowded-links",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of a client's confirmations and batches that a server forgot while it waited for memory; budget estimated before the first CI measurement",
+          "run": ["crowded-links"]
+        },
+        {
           "id": "inferencer-errors",
           "shard": 18,
           "budget_minutes": 8,
@@ -1010,14 +1017,14 @@
         },
         {
           "id": "missed-move",
-          "shard": 14,
+          "shard": 18,
           "budget_minutes": 15,
           "note": "the chaos reproduction of the new partitions that asked a former one to forget a branch while the node with the branch's state was out of reach",
           "run": ["missed-move"]
         },
         {
           "id": "grown-topic",
-          "shard": 10,
+          "shard": 15,
           "budget_minutes": 15,
           "note": "the chaos reproduction of a node that deleted the state of branches which had moved, with their producer's records, to partitions it could not hear of yet",
           "run": ["grown-topic"]

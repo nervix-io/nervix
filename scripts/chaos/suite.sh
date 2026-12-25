@@ -771,8 +771,11 @@ run_suite() {
         suite_error "${refusal}"
     fi
 
-    if jq -e 'any(.entries[]; .run[0] == "binding-endpoints")' "${suite_dir}/suite.json" >/dev/null; then
-        [[ -n "${binding_image_ref}" ]] || suite_error 'binding-endpoints entries require --binding-image'
+    local binding_scenarios
+    binding_scenarios="$(printf '%s\n' "${binding_image_scenarios[@]}" | jq -Rnc '[inputs]')"
+    if jq -e --argjson scenarios "${binding_scenarios}" 'any(.entries[]; .run[0] | IN($scenarios[]))' \
+        "${suite_dir}/suite.json" >/dev/null; then
+        [[ -n "${binding_image_ref}" ]] || suite_error "entries of ${binding_image_scenarios[*]} require --binding-image"
         if ! timeout --kill-after=5s 30s docker image inspect "${binding_image_ref}" >/dev/null 2>&1; then
             timeout --kill-after=10s 180s docker pull "${binding_image_ref}" >"${suite_dir}/binding-image-pull.txt" 2>&1 \
                 || suite_error 'the prepared binding image is unavailable'
@@ -801,12 +804,13 @@ run_suite() {
                      cpus: ($cpus | tonumber), memory_bytes: ($memory | tonumber)}
         | .entries |= map(. + {command: (["just", "chaos", "run"] + .run
                                          + ["--image", $run_image, "--timeout", (.budget_minutes * 60 | tostring)]
-                                         + (if .run[0] == "binding-endpoints" and $binding_image != ""
+                                         + (if (.run[0] | IN($binding_scenarios[])) and $binding_image != ""
                                             then ["--binding-image", $binding_image] else [] end))}
                           | .display = (.command | map(if test("^[A-Za-z0-9_./:=@-]+$") then . else @sh end) | join(" ")))' \
         --arg id "${image_id}" --arg digests "${repo_digests}" --arg run_image "${run_image}" \
         --arg kernel "${kernel}" --arg docker "${docker_version}" --arg compose "${compose_version}" \
-        --arg cpus "${cpus}" --arg memory "${memory_bytes}" --arg binding_image "${binding_image_id}"
+        --arg cpus "${cpus}" --arg memory "${memory_bytes}" --arg binding_image "${binding_image_id}" \
+        --argjson binding_scenarios "${binding_scenarios}"
 
     # Every run judges with the same external verifiers on this worker; the suite proves them once
     # here rather than in every run's own budget.
@@ -824,7 +828,7 @@ run_suite() {
         budget_seconds="$(jq -r --argjson index "${entry_index}" '.entries[$index].budget_minutes * 60' "${suite_dir}/suite.json")"
         local run_arguments=()
         mapfile -t run_arguments < <(jq -r --argjson index "${entry_index}" '.entries[$index].run[]' "${suite_dir}/suite.json")
-        if [[ "${run_arguments[0]}" == binding-endpoints && -n "${binding_image_id}" ]]; then
+        if [[ -n "${binding_image_id}" ]] && binding_image_used_by "${run_arguments[0]}"; then
             run_arguments+=(--binding-image "${binding_image_id}")
         fi
         printf '\n==> chaos suite %s: %s (%d of %d)\n' "${suite_name}" "${entry_id}" \
