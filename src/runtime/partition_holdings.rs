@@ -767,7 +767,7 @@ impl HoldingsTracker {
         nervix::dispatch(reason = "the owner's predicate reads only its own branch registry, \
                                    which it holds exclusively")
     )]
-    fn retain(&mut self, holds: impl Fn(&BranchKey) -> bool) -> bool {
+    pub(super) fn retain(&mut self, holds: impl Fn(&BranchKey) -> bool) -> bool {
         #[cfg_attr(
             nervix_lint,
             expect(
