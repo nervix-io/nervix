@@ -266,6 +266,7 @@ impl TakenBatch {
 
     /// Hands the batch to `runtime`, which runs the graphs of the receiving node, as the node's
     /// application does.
+    #[cfg(feature = "testing")]
     pub(in crate::runtime) async fn hand_to(
         self,
         runtime: &Runtime,

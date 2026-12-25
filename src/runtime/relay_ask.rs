@@ -48,7 +48,6 @@ use nervix_interconnect::{
 };
 use nervix_models::{RemoteAckTiming, RemoteRuntimeRecordMetadata};
 use nervix_primitives::sync::{Mutex, MutexGuard, StdWeak, blocking::OnceLock};
-use nervix_recovery::Discarded as _;
 
 use super::{
     relay_part::RelayPart,
