@@ -5,12 +5,13 @@
 //!   with state of the key confirmed a table that names the key in its new partition, whatever took
 //!   the key over; that a partition which starts again meanwhile keeps the key and still has it
 //!   forgotten, that neither partition of the key ends a branch then for want of room, and that a
-//!   key which cannot move yet keeps no other one from leaving; that the wait ends with the return
-//!   of such a node; that it holds back nothing else, neither a record nor a takeover, nor a key it
-//!   has no state of, nor an older record that still arrives in the former partition; that a node
-//!   without state of the key holds nothing back; that the schedule which replaces such a node names
-//!   whom the partition waits for from then on; and that a key counts only in the partition it lives
-//!   in.
+//!   key which cannot move yet keeps no other one from leaving; that a former partition which starts
+//!   again from an older copy forgets a key once more, and ends no key only because it was asked for
+//!   it; that the wait ends with the return of such a node; that it holds back nothing else, neither
+//!   a record nor a takeover, nor a key it has no state of, nor an older record that still arrives in
+//!   the former partition; that a node without state of the key holds nothing back; that the schedule
+//!   which replaces such a node names whom the partition waits for from then on; and that a key
+//!   counts only in the partition it lives in.
 //! - **Depends on.** The production schedule application and partition owner services of one node,
 //!   and the transports of two more.
 //! - **Must not know.** How a node tells from its tables that a key's state may go.
@@ -23,7 +24,7 @@
 use std::num::NonZeroU64;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_interconnect::{BranchPublicationResponse, Transport};
+use nervix_interconnect::{BranchPublicationResponse, PartitionTransitionAnswer, Transport};
 use nervix_models::{
     CoordinationIdentity, MaterializedRelayState, Model, NodeEndpoint, NodeSchedule,
     ParametrizerPartitionEpoch, ScheduledDomain,
@@ -38,8 +39,9 @@ use super::{
     follower_tests::{NO_MAINTENANCE_TICK, runtime_looking_every},
     tests::at,
     transition_tests::{
-        HANG_GUARD, KeyToMove, TestNode, direct, lifetimes_after, local, moved_tenants,
-        scheduled_with, takes_the_table_of, tenant_relay,
+        HANG_GUARD, KeyToMove, TestNode, direct, first_epoch, inherited, inherited_tenant,
+        let_others_wait, lifetimes_after, local, moved_tenants, scheduled, scheduled_with,
+        takes_the_table_of, tenant_relay,
     },
     *,
 };
@@ -242,8 +244,8 @@ async fn a_node_out_of_reach_holds_back_the_forget_of_a_key_its_partition_finds(
     moving.moves_once_every_follower_knows_it(node).await;
 }
 
-/// The return of the node is enough for the former partition to forget the key. No record comes for it
-/// then, and the partitions look at themselves only long after.
+/// The return of the node is enough for the former partition to forget the key. No record comes for
+/// it then, and the partitions look at themselves only long after.
 #[nervix_primitives::test]
 async fn the_return_of_a_node_ends_the_wait_for_it() {
     let cluster = Cluster::start_in(runtime_looking_every(NO_MAINTENANCE_TICK)).await;
@@ -332,6 +334,123 @@ async fn a_node_out_of_reach_holds_back_the_forget_of_a_key_a_restarted_partitio
         !node.holds(moving.holder, &moving.key).await,
         "the node that keeps the key's state knows where the key lies"
     );
+}
+
+/// The node that takes a former partition over may have an older copy of its keys, which still names
+/// one that the partition forgot. The partition keeps such a key, since it cannot tell whether its
+/// new partition has it. So the schedule that names the new node has that one ask once more.
+/// Otherwise the change would never end.
+#[nervix_primitives::test]
+async fn a_former_partition_that_starts_from_an_older_copy_forgets_a_key_once_more() {
+    let (node, moving) = KeyToMove::start().await;
+    let before_the_forget = node.copy_registry(moving.holder).await;
+    moving.moves_once_every_follower_knows_it(&node).await;
+
+    node.keep_older_registry(moving.holder, before_the_forget)
+        .await;
+    node.restart_partition(moving.holder).await;
+    assert!(
+        node.holds(moving.holder, &moving.key).await,
+        "the older copy still names the key"
+    );
+    moving.moves_once_every_follower_knows_it(&node).await;
+}
+
+/// Such a schedule can arrive while the new partition takes keys over. It has read already which
+/// keys the former partitions hold, before one of them started again. So it reads that once more.
+#[nervix_primitives::test]
+async fn a_schedule_that_arrives_during_a_takeover_has_the_former_partitions_asked_again() {
+    let (node, moving) = KeyToMove::start().await;
+    let before_the_forget = node.copy_registry(moving.holder).await;
+    let former = node.service(moving.holder);
+    let busy = former.owner.lock().await;
+    let schedule_arrives = async {
+        let_others_wait().await;
+        node.reschedule(|unit| unit == moving.claimant).await;
+        drop(busy);
+    };
+    timeout(HANG_GUARD, async {
+        tokio::join!(node.take_keys_over(moving.claimant), schedule_arrives)
+    })
+    .await
+    .assured("a takeover that waits for another partition holds back no schedule");
+    assert!(
+        !node.holds(moving.holder, &moving.key).await,
+        "the takeover went on under the new schedule"
+    );
+
+    node.keep_older_registry(moving.holder, before_the_forget)
+        .await;
+    node.restart_partition_alone(moving.holder).await;
+    moving.moves_once_every_follower_knows_it(&node).await;
+}
+
+/// A host that loses power loses what it stored last. A former partition can be back there with a
+/// key that it forgot, and no schedule tells of that. The return of the node does.
+#[nervix_primitives::test]
+async fn the_return_of_a_node_has_its_partitions_forget_a_key_once_more() {
+    let cluster = Cluster::start_in(runtime_looking_every(NO_MAINTENANCE_TICK)).await;
+    let node = &cluster.node;
+    let [moving] = KeyToMove::start_on(node, [(1, 5)], scheduled).await;
+    let before_the_forget = node.copy_registry(moving.holder).await;
+    moving.moves_once_every_follower_knows_it(node).await;
+    node.keep_older_registry(moving.holder, before_the_forget)
+        .await;
+    node.restart_partition_alone(moving.holder).await;
+
+    node.runtime
+        .start_parametrizer_partition_maintenance(&node.service(moving.claimant));
+    cluster.reaches(&[&cluster.second]);
+    let forgotten = timeout(HANG_GUARD, node.until_forgotten(moving.holder, &moving.key)).await;
+    assert!(
+        forgotten.is_ok(),
+        "the partition asked again at once, without waiting for its next look"
+    );
+}
+
+/// What is stored of a former partition does not say which of its keys another one asked for. In a
+/// grown topic such a key can still stay where it is. So a partition that starts again and has more
+/// keys than its share ends the least recently active one, as ever, and not the one that was asked
+/// for.
+#[nervix_primitives::test]
+async fn a_restarted_partition_of_a_grown_topic_ends_its_oldest_key_first() {
+    let node = TestNode::start().await;
+    let schedule = |epoch: &ParametrizerPartitionEpoch| {
+        scheduled_with_room_for(nonzero!(16u64), epoch, |_| local())
+    };
+    let before = first_epoch(inherited(4));
+    node.apply(&schedule(&before)).await;
+    let oldest = inherited_tenant("oldest", 1, &before);
+    node.place(&oldest, at(0))
+        .await
+        .assured("the partition places a key of its own");
+    let moving = KeyToMove::start_inherited_on(&node, schedule).await;
+    let asked = node.ask(moving.release()).await;
+    assert!(
+        matches!(
+            asked,
+            Ok(PartitionTransitionAnswer::Claim(
+                PartitionClaimOutcome::Released { .. }
+            ))
+        ),
+        "the partition gives the key to the one that asks, found {asked:?}"
+    );
+    let newest = inherited_tenant("newest", 1, &moving.epoch);
+    node.place(&newest, at(2))
+        .await
+        .assured("the partition has room for two keys besides the one it gives away");
+
+    node.save_and_restart_partition(moving.holder).await;
+    assert!(
+        !node.holds(moving.holder, &oldest).await,
+        "two keys are the partition's share"
+    );
+    for key in [&moving.key, &newest] {
+        assert!(
+            node.holds(moving.holder, key).await,
+            "a key that was active later stays"
+        );
+    }
 }
 
 /// A partition that gave a key away while the node with the key's state is out of reach, and has as

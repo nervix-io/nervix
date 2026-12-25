@@ -584,7 +584,37 @@ impl Runtime {
             expected.push(key);
         }
         self.move_stale_partition_services(domain, &expected);
+        // The revision can give a partition to a node that starts it from an older copy. A claimant
+        // asks the owner that this node's service of a partition names, so it can ask the new ones
+        // only now that all of these services are in place.
+        for key in expected {
+            nervix_primitives::task::consume_budget().await;
+            if !kept.contains(&key) {
+                self.read_claim_catalog_again(&key).await;
+            }
+        }
         Ok(())
+    }
+
+    /// Has the owner of `partition` read its claim catalog again, if this node runs it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "an installed schedule has each partition of the node read its catalog again"
+        )
+    )]
+    async fn read_claim_catalog_again(&self, partition: &DomainNodeUnitRef) {
+        let service = match self.inner.parametrizer_partitions.get(partition) {
+            Some(service) => service.value().clone(),
+            None => return,
+        };
+        let mut owner = service.owner.lock().await;
+        if let Some(owner) = owner.as_mut()
+            && let Some(transition) = owner.transition.as_mut()
+        {
+            transition.read_catalog_again();
+        }
     }
 
     /// The partitions whose service on this node names another owner than `revision` does, in the

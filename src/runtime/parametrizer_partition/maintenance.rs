@@ -200,15 +200,21 @@ impl Runtime {
         clock: &DomainClockLifecycle,
     ) {
         let transition = {
-            let owner = nervix_primitives::expect_lint!(
+            let mut owner = nervix_primitives::expect_lint!(
                 nervix::sync_acquisition,
                 "one short owner lock per maintenance tick of a transition reads whether this \
-                 owner's catalog is still unread",
+                 owner has to read its catalog",
                 service.owner.lock().await,
             );
-            match owner.as_ref().and_then(|owner| owner.transition.as_ref()) {
-                Some(transition) if !transition.catalog_done => transition.unit.clone(),
-                _ => return,
+            let Some(owner) = owner.as_mut() else {
+                return;
+            };
+            let Some(transition) = owner.transition.as_mut() else {
+                return;
+            };
+            match transition.begin_catalog() {
+                Some(transition) => transition,
+                None => return,
             }
         };
         let entity = partition_key(&service.subject).entity.node;
@@ -303,9 +309,12 @@ impl Runtime {
         }
     }
 
-    /// Brings the followers that are back to the table of `service`'s owner. What the owner decided
-    /// while a follower was out of reach passed it over, and such a follower may be the next one to
-    /// run what the partition divides.
+    /// Has `service`'s owner do what the return of a node calls for.
+    ///
+    /// What the owner decided while a follower was out of reach passed it over, and such a follower
+    /// may be the next one to run what the partition divides. So it gets the owner's table now.
+    /// Another partition can be back with that node as well, but without what its host stored last
+    /// before it lost power. So the owner reads its claim catalog again.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -313,13 +322,16 @@ impl Runtime {
             reason = "one round for each time membership lists a node again"
         )
     )]
-    async fn tell_returned_followers(&self, service: &ParametrizerPartitionService) {
+    async fn meet_returned_nodes(&self, service: &ParametrizerPartitionService) {
         // The table stays as it is while its followers learn it. An owner that rests tells them as
         // well, because it decides nothing here.
         let Some(mut installed) = self.installed_partition_owner(service).await else {
             return;
         };
         let owner = &mut *installed;
+        if let Some(transition) = owner.transition.as_mut() {
+            transition.read_catalog_again();
+        }
         let _backup_publication = self.backup_publication(&owner.subject.domain);
         if let Err(error) = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
@@ -456,8 +468,9 @@ impl Runtime {
                         continue;
                     }
                     MaintenanceWake::MembersReturned => {
-                        runtime.tell_returned_followers(&service).await;
-                        // A former partition may keep a key until such a node knows where it is.
+                        runtime.meet_returned_nodes(&service).await;
+                        // A former partition may keep a key until such a node knows where it is, or
+                        // have one again there that it forgot.
                         runtime.claim_moved_keys(&service, &lifecycle).await;
                         continue;
                     }

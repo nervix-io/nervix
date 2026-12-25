@@ -451,11 +451,34 @@ impl TestNode {
     /// runs again. Whatever else the owner knew is gone. No scan or claim of a partition runs by
     /// itself afterwards.
     pub(super) async fn restart_partition(&self, unit: Unit) {
-        let partition = partition_key(&self.service(unit).subject);
+        self.end_partition(unit);
+        self.reschedule(|_| true).await;
+    }
+
+    /// [`Self::restart_partition`] while this node applies no schedule, so that no other partition
+    /// hears of it.
+    pub(super) async fn restart_partition_alone(&self, unit: Unit) {
+        self.end_partition(unit);
+        self.reschedule(|reached| reached == unit).await;
+    }
+
+    fn end_partition(&self, unit: Unit) {
         self.runtime
             .inner
             .parametrizer_partitions
-            .remove(&partition);
+            .remove(&partition_key(&self.service(unit).subject));
+    }
+
+    /// Applies the domain's schedule again to the partitions that `reaches` names. An installed one
+    /// goes on, as under a new schedule that leaves it here, and any other starts from what is stored
+    /// of it. No scan or claim of a partition runs by itself afterwards.
+    pub(super) async fn reschedule(&self, reaches: impl Fn(Unit) -> bool) {
+        let mut left_alone = BTreeSet::new();
+        for service in &self.runtime.inner.parametrizer_partitions {
+            if !reaches(service.subject.unit) {
+                left_alone.insert(service.key().clone());
+            }
+        }
         let revision = self
             .runtime
             .inner
@@ -465,10 +488,40 @@ impl TestNode {
             .revision
             .clone();
         self.runtime
-            .install_parametrizer_partitions(&domain("default"), &revision, &local())
+            .install_parametrizer_partitions_except(
+                &domain("default"),
+                &revision,
+                &local(),
+                &left_alone,
+            )
             .await
-            .assured("this node installs the partition again");
+            .assured("this node installs the partitions again");
         self.end_maintenance();
+    }
+
+    /// A copy of the registry partition `unit` has now.
+    pub(super) async fn copy_registry(&self, unit: Unit) -> PersistedRuntimeStateEntry {
+        self.owner(unit, |owner| owner.registry_checkpoint())
+            .await
+            .assured("a registry of a few branches encodes")
+    }
+
+    /// Leaves this node `older` as all it has of partition `unit`'s registry, a copy from before the
+    /// partition's last changes. A node that takes a partition over can have such a copy, and so can
+    /// one whose host lost power.
+    pub(super) async fn keep_older_registry(&self, unit: Unit, older: PersistedRuntimeStateEntry) {
+        let version = self.owner(unit, |owner| owner.registry.version()).await;
+        keep_registry(
+            &self.runtime,
+            unit,
+            PersistedRuntimeStateEntry {
+                // An owner that starts from it is never behind what the partition published.
+                lsm: version
+                    .checked_add(1)
+                    .assured("a test changes a registry a handful of times"),
+                ..older
+            },
+        );
     }
 
     /// [`Self::restart_partition`] once the partition's regular save stored its registry. Before
@@ -643,23 +696,14 @@ impl TestNode {
     /// Leaves this node the registry that a later owner of partition `unit` formed, as the replica
     /// of that owner holds it. The partition's service here has yet to end.
     fn keep_later_owners_registry(&self, unit: Unit) {
-        let placement = self
-            .runtime
-            .owner_state_placement_for_unit(
-                &domain("default"),
-                RuntimeStateKind::BranchLru,
-                ModelKind::Parametrizer,
-                ModelName::from(&by_tenant()),
-                unit,
-                None,
-            )
-            .assured("the applied schedule places the partition's registry");
-        self.runtime
-            .replicated_branch_lifecycle(&placement)
-            .publish(PersistedRuntimeStateEntry {
+        keep_registry(
+            &self.runtime,
+            unit,
+            PersistedRuntimeStateEntry {
                 lineage: CheckpointLineage::new(11),
                 ..branch_lifecycle_snapshot(1, &[])
-            });
+            },
+        );
     }
 
     /// How many live branches of `by_tenant` this node reports.
@@ -701,6 +745,23 @@ impl TestNode {
     ) -> Result<PartitionTransitionAnswer, RemoteOperationFailure> {
         self.runtime.answer_partition_transition(request).await
     }
+}
+
+/// Leaves the node of `runtime` `registry` as the newest one it has of partition `unit`.
+pub(super) fn keep_registry(runtime: &Runtime, unit: Unit, registry: PersistedRuntimeStateEntry) {
+    let placement = runtime
+        .owner_state_placement_for_unit(
+            &domain("default"),
+            RuntimeStateKind::BranchLru,
+            ModelKind::Parametrizer,
+            ModelName::from(&by_tenant()),
+            unit,
+            None,
+        )
+        .assured("the installed schedule places the partition's registry");
+    runtime
+        .replicated_branch_lifecycle(&placement)
+        .publish(registry);
 }
 
 /// What a follower answers that has the table `news` brings.

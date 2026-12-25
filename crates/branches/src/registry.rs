@@ -38,6 +38,16 @@ struct BranchEntry<V> {
     state: Arc<V>,
 }
 
+impl<V> BranchEntry<V> {
+    fn recorded<K: Clone>(&self, key: &K) -> BranchSnapshotEntry<K> {
+        BranchSnapshotEntry {
+            key: key.clone(),
+            last_ingestion: self.last_ingestion,
+            incarnation: self.incarnation,
+        }
+    }
+}
+
 /// The branch lifetime recorded by the lifecycle checkpoint, independent of later LRU touches.
 #[derive(Debug, Clone)]
 pub struct BranchSnapshotEntry<K> {
@@ -130,20 +140,27 @@ where
         self.version = version;
     }
 
-    /// What a checkpoint records of every branch, the least recently active first. The pinned ones
-    /// come before the others, where [`Self::unpin`] puts them.
+    /// What a checkpoint records of every branch, the least recently active first.
+    ///
+    /// It says nothing of the pins. So it lists a pinned branch where its own activity places it,
+    /// and whoever starts from it lets the same branches leave first.
     pub fn snapshot_entries(&self) -> Vec<BranchSnapshotEntry<K>> {
         let mut pinned = self.pinned.iter().collect::<Vec<_>>();
         pinned.sort_by_key(|(_, entry)| entry.last_ingestion);
-        pinned
-            .into_iter()
-            .chain(&self.entries)
-            .map(|(key, entry)| BranchSnapshotEntry {
-                key: key.clone(),
-                last_ingestion: entry.last_ingestion,
-                incarnation: entry.incarnation,
-            })
-            .collect()
+        let mut pinned = pinned.into_iter().peekable();
+        let mut listed = Vec::with_capacity(self.len());
+        for (key, entry) in &self.entries {
+            while let Some((key, earlier)) =
+                pinned.next_if(|(_, pinned)| pinned.last_ingestion <= entry.last_ingestion)
+            {
+                listed.push(earlier.recorded(key));
+            }
+            listed.push(entry.recorded(key));
+        }
+        for (key, entry) in pinned {
+            listed.push(entry.recorded(key));
+        }
+        listed
     }
 
     pub fn contains_key(&self, key: &K) -> bool {
@@ -351,8 +368,8 @@ where
     /// part in what [`Self::unpinned_len`] counts, and costs nothing where branches are selected by
     /// their activity. That lasts until its next activity or [`Self::unpin`].
     ///
-    /// A snapshot lists the branches in another order from then on. So this advances the version, as
-    /// every other change of that order does: two copies of one version are one and the same.
+    /// A snapshot can list the branches in another order from then on. So this advances the version,
+    /// as every other change of that order does: two copies of one version are one and the same.
     pub fn pin(&mut self, keys: &[K]) {
         let taken = self.take_ordered(keys);
         if taken.is_empty() {
@@ -1133,22 +1150,29 @@ mod tests {
         assert_eq!(registry.least_recent(2, |_| false), [1, 4]);
     }
 
-    /// Whichever pinned branches come back meanwhile, a snapshot lists the others as they left the
-    /// activity order.
+    /// Whoever starts from a snapshot knows of no pin. If the pinned branches came first, one that
+    /// was active a moment ago would make room before all the others.
     #[test]
-    fn a_snapshot_lists_the_pinned_branches_by_their_activity() {
-        let mut registry = numbered(5);
-        registry.pin(&[1, 2, 3, 4]);
-        registry.touch(&1, timestamp(9, 0));
-        let listed = registry
-            .snapshot_entries()
-            .into_iter()
-            .map(|entry| entry.key)
-            .collect::<Vec<_>>();
-        assert_eq!(listed, [2, 3, 4, 5, 1]);
+    fn a_snapshot_lists_a_pinned_branch_where_its_activity_places_it() {
+        for pinned_bits in 0_u8..32 {
+            let mut registry = numbered(5);
+            for key in 1..=5 {
+                if pinned_bits >> (key - 1) & 1 == 1 {
+                    registry.pin(&[key]);
+                }
+            }
+            assert_eq!(
+                listed(&registry),
+                [1, 2, 3, 4, 5],
+                "{pinned_bits:05b} pinned"
+            );
+        }
 
-        registry.unpin(&[4, 3, 2]);
-        assert_eq!(registry.ordered_keys(), listed);
+        let mut registry = numbered(5);
+        registry.pin(&[4, 1, 2]);
+        registry.touch(&1, timestamp(8, 0));
+        registry.touch(&3, timestamp(9, 0));
+        assert_eq!(listed(&registry), [2, 4, 5, 1, 3]);
     }
 
     #[test]
@@ -1216,25 +1240,29 @@ mod tests {
     #[test]
     fn the_version_advances_with_every_change_of_the_order_a_snapshot_lists() {
         let mut registry = numbered(3);
-        let created = registry.version();
-        registry.pin(&[2]);
-        assert_eq!(listed(&registry), [2, 1, 3]);
+        // The clock was set back, so the branch that was active last has the earliest activity.
+        registry.touch(&1, timestamp(0, 0));
+        assert_eq!(listed(&registry), [2, 3, 1]);
+        let ordered = registry.version();
+        registry.pin(&[1]);
+        assert_eq!(listed(&registry), [1, 2, 3]);
         let pinned = registry.version();
-        assert!(pinned > created);
+        assert!(pinned > ordered);
 
         // Nothing of this changes the order.
         registry.pin(&[]);
-        registry.pin(&[2]);
+        registry.pin(&[1]);
         registry.unpin(&[]);
-        registry.unpin(&[1]);
+        registry.unpin(&[2]);
         registry.remove_all(&[9]);
-        assert_eq!(listed(&registry), [2, 1, 3]);
+        assert_eq!(listed(&registry), [1, 2, 3]);
         assert_eq!(registry.version(), pinned);
 
         registry.pin(&[3]);
-        registry.unpin(&[2]);
-        assert_eq!(listed(&registry), [3, 2, 1]);
-        assert!(registry.version() > pinned);
+        let both = registry.version();
+        registry.unpin(&[3]);
+        assert_eq!(listed(&registry), [1, 3, 2]);
+        assert!(registry.version() > both);
     }
 
     #[test]

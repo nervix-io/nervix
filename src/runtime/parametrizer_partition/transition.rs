@@ -83,15 +83,28 @@ pub(super) struct OwnerTransition {
     /// Who may keep state of the keys this partition takes over, as the applied schedule has it.
     keepers: Arc<BranchStateKeepers>,
     holdings: HoldingsTracker,
-    /// Whether this owner took over every key its claim catalog named, and noted for each one it
-    /// already had that the other partition has yet to forget it. Also where it has no catalog to
-    /// read.
-    pub(super) catalog_done: bool,
+    catalog: ClaimCatalog,
     /// When this owner first scanned for idle branches in the transition.
     first_scan: Option<Timestamp>,
     /// Whether a claimant took a key over from this partition since its last expiry scan.
     gave_since_scan: bool,
     past_claims: PastClaims,
+}
+
+/// How far a partition's owner is with the keys that its claim catalog names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimCatalog {
+    /// It has no catalog. A partition only the previous count has takes over no key. An inherited key
+    /// is taken over once its producer shows where it lies, since no catalog can name its partition.
+    None,
+    /// It has yet to read its catalog, or to read it again.
+    Unread,
+    /// It goes through the keys of the catalog it read. A pass that ends before the last one, or
+    /// that leaves a key where it is, has the next pass read the catalog again.
+    Read,
+    /// It took over every key the catalog named, and noted for each one it already had that the
+    /// other partition has yet to forget it.
+    Settled,
 }
 
 /// What a partition's owner knows of the claims that the partition took part in before this owner.
@@ -156,14 +169,16 @@ impl OwnerTransition {
             &unit,
             registry.branches().map(|(key, _)| Some(key.clone())),
         );
-        // A partition only the previous count has takes over no key. An inherited key is taken
-        // over once its producer shows where it lies, since no catalog can name its partition.
-        let catalog_done = !unit.is_current_unit() || unit.needs_key_lookup();
+        let catalog = if unit.is_current_unit() && !unit.needs_key_lookup() {
+            ClaimCatalog::Unread
+        } else {
+            ClaimCatalog::None
+        };
         Self {
             unit,
             keepers,
             holdings,
-            catalog_done,
+            catalog,
             first_scan: None,
             gave_since_scan: false,
             past_claims: PastClaims::None,
@@ -176,20 +191,53 @@ impl OwnerTransition {
     /// the previous count has took no key over. For an inherited key nothing waits for a node out of
     /// reach.
     pub(super) fn resumed(mut self) -> Self {
-        self.past_claims = if self.catalog_done {
-            PastClaims::OwedForgetsKnown
-        } else {
-            PastClaims::Unknown
+        self.past_claims = match self.catalog {
+            ClaimCatalog::None => PastClaims::OwedForgetsKnown,
+            ClaimCatalog::Unread | ClaimCatalog::Read | ClaimCatalog::Settled => {
+                PastClaims::Unknown
+            }
         };
         self
+    }
+
+    /// The transition whose claim catalog this owner has to read, if it has to read one. It counts
+    /// as read from then on, although the answers are still to come. So what
+    /// [`Self::read_catalog_again`] says meanwhile holds for the next pass.
+    pub(super) fn begin_catalog(&mut self) -> Option<UnitPartitionTransition> {
+        match self.catalog {
+            ClaimCatalog::Unread | ClaimCatalog::Read => {
+                self.catalog = ClaimCatalog::Read;
+                Some(self.unit.clone())
+            }
+            ClaimCatalog::None | ClaimCatalog::Settled => None,
+        }
     }
 
     /// Notes that this owner went through every key its claim catalog named. It marked each one it
     /// had already, and took over the others, unless `every_key_settled` says that one is left.
     pub(super) fn went_through_catalog(&mut self, every_key_settled: bool) {
-        self.catalog_done = every_key_settled;
+        if every_key_settled && self.catalog == ClaimCatalog::Read {
+            self.catalog = ClaimCatalog::Settled;
+        }
         if self.past_claims == PastClaims::Unknown {
             self.past_claims = PastClaims::OwedForgetsKnown;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_settled_catalog(&self) -> bool {
+        self.catalog == ClaimCatalog::Settled
+    }
+
+    /// Has this owner go through its claim catalog once more, if it has one.
+    ///
+    /// Another partition can have started again from a copy of its branches that is older than the
+    /// last forget it confirmed. It keeps the keys that this copy still names, and the change cannot
+    /// end, until it is asked to forget them once more.
+    pub(super) fn read_catalog_again(&mut self) {
+        match self.catalog {
+            ClaimCatalog::Read | ClaimCatalog::Settled => self.catalog = ClaimCatalog::Unread,
+            ClaimCatalog::None | ClaimCatalog::Unread => {}
         }
     }
 

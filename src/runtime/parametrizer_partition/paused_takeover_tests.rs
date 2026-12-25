@@ -369,7 +369,7 @@ async fn a_takeover_under_way_ends_with_the_forget_in_hand_when_its_node_begins_
             let transition = owner.transition.as_ref();
             transition
                 .assured("the count change has not ended")
-                .catalog_done
+                .has_settled_catalog()
         })
         .await;
     assert!(

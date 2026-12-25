@@ -318,6 +318,7 @@ checks = [
   "runtime::parametrizer_partition::lifecycle_offers::shuttle_tests::shuttle_a_creation_racing_the_partition_offers_is_never_left_unoffered",
   "runtime::handoff_releases::shuttle_tests::shuttle_a_release_reaches_a_waiter_that_joined_while_another_left",
   "runtime::handoff_releases::shuttle_tests::shuttle_a_release_reaches_a_waiter_through_a_node_that_follows_for_it",
+  "runtime::parametrizer_partition::install::shuttle_tests::shuttle_a_key_that_a_schedule_brings_back_is_forgotten_whenever_its_partition_looks",
   "runtime::parametrizer_partition::install::shuttle_tests::shuttle_a_service_put_back_by_a_failed_schedule_is_found_all_along",
   "runtime::parametrizer_partition::moving_branches::shuttle_tests::shuttle_a_look_that_a_move_interrupts_never_takes_the_branch_for_ended",
   "runtime::parametrizer_partition::moving_branches::shuttle_tests::shuttle_a_node_that_misses_news_of_a_move_never_takes_the_branch_for_ended",
