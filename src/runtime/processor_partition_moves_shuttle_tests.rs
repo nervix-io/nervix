@@ -354,9 +354,13 @@ impl ClaimantUnit {
 
     /// Takes `progress`, and returns the key whose branch it installed.
     async fn install(&mut self, progress: ClaimProgress) -> Option<BranchKey> {
-        let outcome =
-            self.moves
-                .progress(&self.context, &self.template, &mut self.instances, progress);
+        let outcome = self.moves.progress(
+            &self.context,
+            &self.template,
+            &mut self.instances,
+            &ListConfirmation::without_restored_branches(),
+            progress,
+        );
         for input in outcome.released {
             let key = input.batch.key.clone().assured("every model row has a key");
             assert!(

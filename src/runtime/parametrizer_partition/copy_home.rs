@@ -56,6 +56,8 @@ pub(in crate::runtime) enum CopyHome {
 pub(in crate::runtime) struct KeyInUse {
     pub(in crate::runtime) unit: Unit,
     pub(in crate::runtime) key: BranchKey,
+    /// The lifetime the table names the key in.
+    pub(super) incarnation: u64,
 }
 
 /// A key's branch that goes on in a partition.
@@ -382,10 +384,11 @@ impl Runtime {
             .branch_partition_service(&transition.partition_of(domain, unit))
             .ok()?;
         let view = service.view.load();
-        let (stored, _) = view.branches.get_key_value(key)?;
+        let (stored, entry) = view.branches.get_key_value(key)?;
         Some(KeyInUse {
             unit,
             key: stored.clone(),
+            incarnation: entry.incarnation,
         })
     }
 

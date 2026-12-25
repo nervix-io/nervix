@@ -6,9 +6,10 @@
 //!   both counts place a key, the keys the owner holds outside their partition and publishes for
 //!   claimants, whether they may leave once they are idle, and whether it took over every key its
 //!   claim catalog named. How the partition services of a node leave a retired transition, and
-//!   whether an owner left the one a claimant still asks it about.
-//! - **Depends on.** The installed partition services and the tables they show, the transition a
-//!   unit's plan carries and the holdings a unit publishes.
+//!   whether an owner left the one a claimant still asks it about. Whether every node knows the
+//!   branches that a partition's table names.
+//! - **Depends on.** The installed partition services and the tables they show, the question to a
+//!   partition's owner, the transition a unit's plan carries and the holdings a unit publishes.
 //! - **Must not know.** How the leader finds a transition settled, how a claimed key's lifetime moves
 //!   between partitions, or Plexus text.
 
@@ -21,7 +22,7 @@ use std::collections::BTreeMap;
 
 use nervix_branches::EpochLifetimes;
 
-use super::*;
+use super::{copy_home::KeyInUse, *};
 
 /// An owner's part in its parametrizer's partition transition. Every field serves only the
 /// transition, so they begin together and end together.
@@ -34,6 +35,27 @@ pub(super) struct OwnerTransition {
     first_scan: Option<Timestamp>,
     /// Whether a claimant took a key over from this partition since its last expiry scan.
     gave_since_scan: bool,
+}
+
+/// A partition's table as this node held it when it asked the partition's owner, which has answered
+/// since.
+///
+/// An owner tells its followers of a branch in one round, which can reach this node before another
+/// one, and it answers no question during a round. So every node that round got to knows each branch
+/// this table names. One it did not get to, because the node was out of reach or the round ended
+/// early, gets the complete table before the owner answers that node's next question.
+pub(in crate::runtime) struct AnnouncedTable {
+    table: StdArc<BranchTableView>,
+}
+
+impl AnnouncedTable {
+    /// Whether the table names the lifetime in which `used` is in use.
+    pub(in crate::runtime) fn names(&self, used: &KeyInUse) -> bool {
+        match self.table.entry(&used.key) {
+            Some(entry) => entry.incarnation == used.incarnation,
+            None => false,
+        }
+    }
 }
 
 impl OwnerTransition {
@@ -138,6 +160,42 @@ impl OwnerTransition {
 }
 
 impl Runtime {
+    /// This node's table of the partition `unit` under the current count of `transition`, once every
+    /// node knows what it names. It asks the partition's owner once, and fails when that owner does
+    /// not answer.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a unit that offers the keys it holds outside their partition asks once per \
+                      partition and expiry scan, and again only for a key that came in since"
+        )
+    )]
+    pub(in crate::runtime) async fn announced_table(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        unit: Unit,
+    ) -> error_stack::Result<AnnouncedTable, BranchOwnershipError> {
+        let service = self.branch_partition_service(&BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: transition.parametrizer.clone(),
+            unit,
+            epoch: transition.epoch,
+        })?;
+        let table = service.view.load_full();
+        if service.decides_here {
+            // A round keeps the owner locked until it ends.
+            let owner = self.installed_partition_owner(&service).await;
+            if owner.is_none() {
+                return Err(Report::new(BranchOwnershipError::Unavailable));
+            }
+        } else {
+            self.request_table_confirmation(&service).await?;
+        }
+        Ok(AnnouncedTable { table })
+    }
+
     /// Takes the partitions of `parametrizer` out of its retired transition on this node, where
     /// `kept` are the partitions the retired schedule still holds.
     ///
@@ -239,45 +297,5 @@ impl Runtime {
         owner
             .as_ref()
             .is_some_and(|owner| owner.transition.is_none())
-    }
-}
-
-#[cfg(test)]
-impl Runtime {
-    /// Installs the service of `parametrizer`'s partition `unit` of the count that `epoch` began, as
-    /// this node, `owner`, owns it, with an empty registry of up to 64 branches.
-    pub(in crate::runtime) fn install_test_owned_branch_partition_of_epoch(
-        &self,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-        unit: Unit,
-        epoch: PartitionEpochNumber,
-        owner: ClusterNodeName,
-    ) -> TestBranchPartition {
-        let subject = BranchPartitionSubject {
-            domain: domain.clone(),
-            parametrizer: parametrizer.clone(),
-            unit,
-            epoch,
-        };
-        let registry = ParametrizerPartition::new(
-            subject.clone(),
-            NonZeroUsize::new(64).expect("64 is positive"),
-            std::time::Duration::from_secs(3600),
-            Vec::new(),
-            BranchRegistry::new(),
-            nervix_models::CheckpointLineage::new(1).into(),
-        );
-        let freeze = OwnershipHandoffFreezeState::of_unit(self, partition_key(&subject));
-        let service = ParametrizerPartitionService::new(
-            subject,
-            Some(registry),
-            owner,
-            RelayPartitioning::Whole,
-            1,
-            freeze,
-        );
-        self.install_partition_service(&service);
-        TestBranchPartition { service }
     }
 }

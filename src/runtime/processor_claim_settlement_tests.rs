@@ -6,7 +6,8 @@
 //!   names its key, the key's input runs, its holder is asked to forget it), of what the unit's
 //!   stop, handoff and drop do with a claim that still waits, of the forgets a restored unit still
 //!   owes, and of the keys a restored unit leaves out because it gave them away; and the partitioned
-//!   window unit, driven or running, that the tests of a holder's forgets share.
+//!   window unit, driven or running, that the tests of a holder's forgets and of outdated copies
+//!   share.
 //! - **Depends on.** The window fixture of the processor restore tests, the production partition
 //!   moves and supervisor loop, and the runtime's executor fixtures.
 //! - **Must not know.** How a holder releases or forgets a key, or how state travels between nodes.
@@ -34,6 +35,7 @@ use nervix_models::{
 use super::*;
 use crate::runtime::{
     ExecutionRevision, NodeQuiesceWorkGuard,
+    branch_listing::ListConfirmation,
     branch_lru_state::BranchLruSnapshotError,
     branch_runtime::persist_branch_lru_snapshot,
     claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
@@ -60,6 +62,13 @@ use crate::runtime::{
 )]
 #[path = "processor_forget_confirmation_tests.rs"]
 mod forget_confirmation;
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_outdated_copy_tests.rs"]
+mod outdated_copies;
 
 /// The unit whose claims the tests follow.
 const CLAIMANT: Unit = Unit::partition(5);
@@ -317,6 +326,30 @@ impl RepartitionedUnit {
     /// Makes the unit's branches follow the partition their parametrizer's new count places them
     /// in, on a node no table of that partition has reached yet.
     fn follow_partition(&mut self) -> TestBranchPartition {
+        self.follow_partition_of(named("node-1"))
+    }
+
+    /// The same for a partition that `owner` decides.
+    fn follow_partition_of(&mut self, owner: ClusterNodeName) -> TestBranchPartition {
+        self.route_by_the_new_count();
+        self.fixture.template.parametrizer = Some(self.transition.parametrizer.clone());
+        self.runtime.install_test_branch_partition_of_epoch(
+            &self.domain,
+            &self.transition.parametrizer,
+            self.transition.unit,
+            self.transition.epoch,
+            owner,
+        )
+    }
+
+    /// The same on the node that decides that partition, which names no branch yet.
+    fn decide_partition(&mut self) -> TestBranchPartition {
+        self.route_by_the_new_count();
+        self.decide_own_partition()
+    }
+
+    /// Publishes the revision of the new count.
+    fn route_by_the_new_count(&self) {
         let mut epoch = ParametrizerPartitionEpoch::changed(
             None,
             ResolvedParametrizerPartitions::Direct(FORMER_PARTITIONS),
@@ -326,12 +359,12 @@ impl RepartitionedUnit {
             epoch = epoch.retired();
         }
         self.route_by(PARTITIONS, Some(epoch));
-        self.install_own_partition()
     }
 
-    /// The same while an activation of the new count starts the unit: the node still routes by the
-    /// revision of the previous count, whose partition names `key` as the lifetime `incarnation`.
-    fn follow_partition_before_its_revision_is_published(
+    /// The same as [`Self::decide_partition`] while an activation of the new count starts the unit:
+    /// the node still routes by the revision of the previous count, whose partition names `key` as
+    /// the lifetime `incarnation`.
+    fn decide_partition_before_its_revision_is_published(
         &mut self,
         key: &BranchKey,
         incarnation: u64,
@@ -344,13 +377,13 @@ impl RepartitionedUnit {
             named("node-1"),
             [(key.clone(), incarnation)],
         );
-        self.install_own_partition()
+        self.decide_own_partition()
     }
 
-    /// Installs the unit's partition in the epoch the unit runs in, without a table.
-    fn install_own_partition(&mut self) -> TestBranchPartition {
+    /// Installs the unit's partition in the epoch the unit runs in, on the node that decides it.
+    fn decide_own_partition(&mut self) -> TestBranchPartition {
         self.fixture.template.parametrizer = Some(self.transition.parametrizer.clone());
-        self.runtime.install_test_branch_partition_of_epoch(
+        self.runtime.install_test_owned_branch_partition_of_epoch(
             &self.domain,
             &self.transition.parametrizer,
             self.transition.unit,
@@ -690,6 +723,8 @@ struct DrivenClaims<'unit> {
     instances: ProcessorBranches,
     moves: ProcessorPartitionMoves,
     save: ClaimedLifecycleSave,
+    /// Whether the partition's owner confirmed the table that decides about `instances`.
+    confirmation: ListConfirmation,
     /// What the unit's claim tasks report.
     reports: mpsc::Receiver<ProcessorNodeCommand>,
 }
@@ -715,6 +750,7 @@ impl<'unit> DrivenClaims<'unit> {
             instances,
             moves,
             save: ClaimedLifecycleSave::default(),
+            confirmation: ListConfirmation::without_restored_branches(),
             reports,
         }
     }
@@ -743,8 +779,13 @@ impl<'unit> DrivenClaims<'unit> {
     }
 
     fn progress(&mut self, progress: ClaimProgress) -> ClaimProgressOutcome {
-        self.moves
-            .progress(&self.context, &self.template, &mut self.instances, progress)
+        self.moves.progress(
+            &self.context,
+            &self.template,
+            &mut self.instances,
+            &self.confirmation,
+            progress,
+        )
     }
 
     /// Where the branch of `key` came from, as the unit tells a statement, while it has the branch
@@ -757,6 +798,7 @@ impl<'unit> DrivenClaims<'unit> {
             instances: &self.instances,
             restoring: false,
             building: None,
+            confirmation: &self.confirmation,
             moves: Some(&mut self.moves),
         };
         match branches.hold(&Some(key.clone())) {
@@ -801,8 +843,12 @@ impl<'unit> DrivenClaims<'unit> {
     /// Settles what the unit owes for the keys it restored, as the unit's loop does whenever it
     /// compared its branches with its partition's table.
     fn settle_owed(&mut self) {
-        self.moves
-            .settle_owed_forgets(&self.unit.runtime, &self.unit.domain, &mut self.instances);
+        self.moves.settle_owed_forgets(
+            &self.unit.runtime,
+            &self.unit.domain,
+            &mut self.instances,
+            &self.confirmation,
+        );
     }
 
     /// Takes the end of the running save.
@@ -1269,8 +1315,7 @@ async fn a_restored_unit_ends_a_copy_its_partition_does_not_name_before_it_takes
     let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
     let beta = tenant("beta");
     unit.store_crashed_unit(&beta).await;
-    let partition = unit.follow_partition();
-    partition.replace(1, []);
+    let _partition = unit.decide_partition();
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     processor.until_it_runs(&[]).await;
@@ -1293,8 +1338,7 @@ async fn a_unit_started_before_its_revision_is_published_goes_by_its_own_partiti
     let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
     let beta = tenant("beta");
     unit.store_crashed_unit(&beta).await;
-    let partition = unit.follow_partition_before_its_revision_is_published(&beta, 4);
-    partition.replace(1, []);
+    let _partition = unit.decide_partition_before_its_revision_is_published(&beta, 4);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     processor.until_it_runs(&[]).await;
@@ -1307,8 +1351,7 @@ async fn a_unit_started_before_its_revision_is_published_goes_by_its_own_partiti
 async fn a_unit_started_before_its_revision_is_published_owes_nothing_for_a_stale_copy() {
     let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
     let beta = tenant("beta");
-    let partition = unit.follow_partition_before_its_revision_is_published(&beta, 4);
-    partition.replace(1, []);
+    let _partition = unit.decide_partition_before_its_revision_is_published(&beta, 4);
     let instances = unit.restored_branches(&[(&beta, 4)]).await;
     let mut claims = DrivenClaims::begin(&unit, instances);
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
@@ -1320,22 +1363,26 @@ async fn a_unit_started_before_its_revision_is_published_owes_nothing_for_a_stal
     assert!(!claims.moves.may_owe_forgets());
 }
 
-/// The partition's table can reach the node after the catalog was read. Until it does, nothing says
-/// where a restored key's newest state lies, so no holder is told to forget the key. Once the table
-/// names the copy, the unit stores a list of its own before it tells the holder.
+/// The partition's table can reach the node after the catalog was read. Until its owner confirmed
+/// it, nothing says where a restored key's newest state lies, so no holder is told to forget the
+/// key. Once the confirmed table names the copy, the unit stores a list of its own before it tells
+/// the holder.
 #[nervix_primitives::test]
 async fn a_restored_unit_settles_its_claims_once_its_partitions_table_arrives() {
     let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
     let beta = tenant("beta");
     unit.store_crashed_unit(&beta).await;
-    let partition = unit.follow_partition();
+    let mut owner = SilentOwner::beside(&unit.runtime).await;
+    let partition = unit.follow_partition_of(owner.node.clone());
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     report_catalog(&processor, &[&beta]).await;
     processor.until_it_runs(&[(Some(beta.clone()), 4)]).await;
     assert_eq!(unit.stored_revision(), Some(5));
 
+    owner.until_asked_about_its_table().await;
     partition.replace(1, [(beta.clone(), 4)]);
+    owner.confirm_table();
     timeout(WAIT, async {
         while unit.stored_revision() == Some(5) {
             sleep(Duration::from_millis(5)).await;
