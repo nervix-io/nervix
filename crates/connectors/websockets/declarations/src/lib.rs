@@ -92,3 +92,23 @@ impl ConnectorDeclarations for WebsocketsDeclarations {
         values: &[],
     };
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defined_names_expose_websockets_client_schema_and_empty_properties_and_values() {
+        let names = WebsocketsDeclarations::DEFINED_NAMES;
+        assert_eq!(names.connector, ConnectorKind::Websockets);
+        assert_eq!(names.clients.len(), 1);
+        assert_eq!(names.clients[0].schema, CLIENT_CONFIG);
+        assert_eq!(names.clients[0].schema.keys().len(), 11);
+        assert!(names.properties.is_empty());
+        assert!(names.values.is_empty());
+    }
+}

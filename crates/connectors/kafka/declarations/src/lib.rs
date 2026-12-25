@@ -284,3 +284,35 @@ impl ConnectorDeclarations for KafkaDeclarations {
         values: &[],
     };
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use nervix_connector_declarations::ClientConfigOwner;
+
+    use super::*;
+
+    #[test]
+    fn defined_names_declare_driver_only_keys_pass_through_and_reserved_keys() {
+        let names = KafkaDeclarations::DEFINED_NAMES;
+        assert_eq!(names.connector, ConnectorKind::Kafka);
+        assert_eq!(names.clients.len(), 1);
+        let schema = names.clients[0].schema;
+        assert_eq!(schema, CLIENT_CONFIG);
+        assert!(
+            schema
+                .keys()
+                .iter()
+                .all(|key| key.owner == ClientConfigOwner::Driver)
+        );
+        assert_eq!(schema.namespaces(), &[ClientConfigNamespace::All]);
+        assert!(schema.reserved().contains(&RESERVED_GROUP_ID));
+        assert_eq!(schema.aliases(), LIBRDKAFKA_ALIASES);
+        assert_eq!(schema.stripped_prefix(), Some(LIBRDKAFKA_TOPIC_PREFIX));
+        assert!(names.properties.is_empty());
+        assert!(names.values.is_empty());
+    }
+}

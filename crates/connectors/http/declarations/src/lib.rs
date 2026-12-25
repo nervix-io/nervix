@@ -79,3 +79,27 @@ impl ConnectorDeclarations for HttpDeclarations {
         values: &[],
     };
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defined_names_expose_http_client_schema_and_secret_prefix() {
+        let names = HttpDeclarations::DEFINED_NAMES;
+        assert_eq!(names.connector, ConnectorKind::Http);
+        assert_eq!(names.clients.len(), 1);
+        assert_eq!(names.clients[0].connector, ConnectorKind::Http);
+        assert_eq!(names.clients[0].schema, CLIENT_CONFIG);
+        assert_eq!(
+            names.clients[0].schema.secret_key_prefix(),
+            Some(HTTP_CLIENT_SECRET_KEY_PREFIX)
+        );
+        assert!(names.properties.is_empty());
+        assert!(names.values.is_empty());
+    }
+}

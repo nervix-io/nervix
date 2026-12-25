@@ -388,3 +388,26 @@ impl ConnectorDeclarations for OtelDeclarations {
         values: &[LOGS_VALUES, TRACES_VALUES, METRICS_VALUES],
     };
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defined_names_expose_otel_client_schema_and_all_three_closed_value_contracts() {
+        let names = OtelDeclarations::DEFINED_NAMES;
+        assert_eq!(names.connector, ConnectorKind::Otel);
+        assert_eq!(names.clients.len(), 1);
+        assert_eq!(names.clients[0].schema, CLIENT_CONFIG);
+        assert!(names.properties.is_empty());
+        assert_eq!(names.values.len(), 3);
+        assert_eq!(log_fields::ALL.len(), 6);
+        assert_eq!(trace_fields::ALL.len(), 9);
+        assert_eq!(number_fields::ALL.len(), 3);
+        assert_eq!(histogram_fields::ALL.len(), 8);
+    }
+}

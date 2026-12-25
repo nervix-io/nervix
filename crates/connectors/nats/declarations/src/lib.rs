@@ -98,3 +98,26 @@ impl ConnectorDeclarations for NatsDeclarations {
         values: &[],
     };
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defined_names_expose_nats_client_schema_and_auth_exclusion_group() {
+        let names = NatsDeclarations::DEFINED_NAMES;
+        assert_eq!(names.connector, ConnectorKind::Nats);
+        assert_eq!(names.clients.len(), 1);
+        assert_eq!(names.clients[0].schema, CLIENT_CONFIG);
+        assert_eq!(
+            names.clients[0].schema.mutually_exclusive_keys(),
+            Some([CREDENTIALS_FILE.name, NKEY_SEED.name, TOKEN.name].as_slice())
+        );
+        assert!(names.properties.is_empty());
+        assert!(names.values.is_empty());
+    }
+}

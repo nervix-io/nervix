@@ -85,3 +85,25 @@ impl ConnectorDeclarations for ClickHouseDeclarations {
         values: &[],
     };
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defined_names_expose_clickhouse_client_schema_and_empty_properties_and_values() {
+        let names = ClickHouseDeclarations::DEFINED_NAMES;
+        assert_eq!(names.connector, ConnectorKind::ClickHouse);
+        assert_eq!(names.clients.len(), 1);
+        assert_eq!(names.clients[0].connector, ConnectorKind::ClickHouse);
+        assert_eq!(names.clients[0].schema, CLIENT_CONFIG);
+        assert_eq!(names.clients[0].schema.keys().len(), 10);
+        assert!(names.properties.is_empty());
+        assert!(names.values.is_empty());
+        assert_eq!(TLS_FILES, [TLS_CA, TLS_CERT, TLS_KEY]);
+    }
+}
