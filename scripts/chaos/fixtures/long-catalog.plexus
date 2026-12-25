@@ -1,0 +1,71 @@
+BEGIN;
+
+CREATE SCHEMA long_catalog_payment (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+CREATE SCHEMA long_catalog_customer (
+  customer STRING
+);
+CREATE SCHEMA long_catalog_seen (
+  sequence I64
+);
+
+CREATE WIRE JSON SCHEMA long_catalog_payment_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+CREATE WIRE JSON CODEC long_catalog_payment_json
+  FROM WIRE SCHEMA long_catalog_payment_wire
+  TO SCHEMA long_catalog_payment;
+
+CREATE PARAMETRIZER by_catalog_customer SCHEMA long_catalog_customer TTL 1h MAX BRANCHES 1024 EVICT LRU;
+
+CREATE RELAY long_catalog_payments SCHEMA long_catalog_payment PARAMETRIZED BY by_catalog_customer CAPACITY 16;
+CREATE RELAY long_catalog_unique SCHEMA long_catalog_payment PARAMETRIZED BY by_catalog_customer CAPACITY 16;
+
+CREATE KAFKA CLIENT long_catalog_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT long_catalog_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR long_catalog_reader
+  FROM long_catalog_source TOPIC 'chaos_long_catalog_input' OFFSET BY CONSUMER GROUP 'chaos_long_catalog' START AT EARLIEST MODE ACK PARALLEL MAX 1024 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING long_catalog_payment_json
+  TO long_catalog_payments
+    INHERIT ALL
+    PARAMETRIZED BY by_catalog_customer SET customer = rpad(message.branch_name, 4096, '.')
+    FLUSH IMMEDIATE;
+
+CREATE DEDUPLICATOR long_catalog_dedup
+  FROM long_catalog_payments
+  ATTACHED
+  DEDUPLICATE ON SCHEMA long_catalog_seen
+  INHERIT sequence
+  MAX TIME 1h
+  PARAMETRIZED BY by_catalog_customer
+  TO long_catalog_unique
+    INHERIT ALL
+    FLUSH IMMEDIATE;
+
+CREATE PLACEMENT long_catalog_pair FROM long_catalog_dedup TO long_catalog_unique REQUIRE COLOCATION;
+
+CREATE KAFKA TOPIC EMITTER long_catalog_writer
+  FROM long_catalog_unique
+  ATTACHED
+  TO long_catalog_destination TOPIC 'chaos_long_catalog_output'
+    MODE ACK PARALLEL MAX 16 ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING long_catalog_payment_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;
