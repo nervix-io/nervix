@@ -264,9 +264,11 @@ impl ChangedWindow {
         let acme = string_branch_key("tenant", "acme");
         let node = Self::node_at(&fixture, &domain, opened_at());
         let output = fixture.build_output(&node, &domain);
+        let lsm = 1;
         let payload = fixture
             .open_window(
                 node.executor(),
+                lsm,
                 &OpenBranch {
                     key: acme.clone(),
                     incarnation: INCARNATION,
@@ -276,7 +278,7 @@ impl ChangedWindow {
             .await;
         let opened = PersistedRuntimeStateEntry {
             lineage: CheckpointLineage::new(0),
-            lsm: 1,
+            lsm,
             payload,
         };
         node.resumed_window_processor_state(
