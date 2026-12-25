@@ -27,8 +27,10 @@ use std::{
 
 use ahash::HashMap;
 use apache_avro::{
-    Schema as AvroSchema, from_avro_datum, to_avro_datum,
+    Schema as AvroSchema,
+    reader::datum::GenericDatumReader,
     types::{Value as AvroValue, ValueKind as AvroValueKind},
+    writer::datum::GenericDatumWriter,
 };
 use arch_into::ArchInto as _;
 use arrow_array::{
@@ -1297,12 +1299,16 @@ impl CompiledCodecBatchEncoder<'_> {
             }
             CompiledWireSchema::Avro(wire_schema) => {
                 let value = row.to_avro_record(wire_schema)?;
-                let datum = to_avro_datum(&wire_schema.schema, value).map_err(|source| {
+                let encode_error = |source| {
                     Report::new(CodecError::AvroEncode {
                         codec: codec.to_string(),
                         source,
                     })
-                })?;
+                };
+                let writer = GenericDatumWriter::builder(&wire_schema.schema)
+                    .build()
+                    .map_err(encode_error)?;
+                let datum = writer.write_value_to_vec(value).map_err(encode_error)?;
                 write_payload(codec, output, &datum)?;
             }
             CompiledWireSchema::JaqNative(native) => {
@@ -4616,12 +4622,16 @@ fn decode_avro(
     builder: &mut RuntimeRecordBatchBuilder,
 ) -> error_stack::Result<(), CodecError> {
     let mut cursor = Cursor::new(payload);
-    let value = from_avro_datum(&wire_schema.schema, &mut cursor, None).map_err(|source| {
+    let decode_error = |source| {
         Report::new(CodecError::AvroDecode {
             codec: codec.name.as_str().to_string(),
             source,
         })
-    })?;
+    };
+    let reader = GenericDatumReader::builder(&wire_schema.schema)
+        .build()
+        .map_err(decode_error)?;
+    let value = reader.read_value(&mut cursor).map_err(decode_error)?;
     let AvroValue::Record(values) = value else {
         return Err(Report::new(CodecError::ExpectedObject {
             codec: codec.name.as_str().to_string(),
@@ -8892,7 +8902,10 @@ mod tests {
                 "payload".to_string(),
                 AvroValue::String(encoded.to_string()),
             )]);
-            let avro_payload = to_avro_datum(&avro_schema, avro_value)
+            let avro_payload = GenericDatumWriter::builder(&avro_schema)
+                .build()
+                .assured("the independent Avro schema resolves")
+                .write_value_to_vec(avro_value)
                 .assured("the invalid base64 is a valid Avro string datum");
             for (codec, payload) in [(&codec, json_payload), (&avro_codec, avro_payload)] {
                 let error = decode_one(codec, &payload)

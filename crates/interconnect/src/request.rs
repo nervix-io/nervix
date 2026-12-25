@@ -15,7 +15,10 @@
     )
 )]
 
-use std::{collections::BTreeSet, future::Future, marker::PhantomData, pin::Pin, time::Duration};
+use std::{
+    collections::BTreeSet, future::Future, marker::PhantomData, num::NonZeroUsize, pin::Pin,
+    time::Duration,
+};
 
 use ahash::HashMap;
 use arch_into::ArchInto as _;
@@ -209,6 +212,13 @@ impl RequestContext {
 
 /// A value that the transport can validate and encode as bounded rkyv. A small message is encoded or
 /// decoded inline, a larger one behind the data-path semaphore.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "every request and every answer between nodes is encoded once and decoded once"
+    )
+)]
 #[doc(hidden)]
 pub trait RkyvMessage: Archive + Sized + Send + 'static {
     fn encode_rkyv(
@@ -414,6 +424,31 @@ impl RequestFitError {
     }
 }
 
+/// Which stream of its peer's connection carries a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestStream {
+    /// One of its own, which the request keeps until it is answered. As many requests of a kind wait
+    /// for an answer as its subquota has streams, and the next one waits for a stream.
+    Own,
+    /// The one that all of this node's requests of the kind to the peer share. It is for a kind whose
+    /// answers wait for something that needs a stream too: on streams of their own, the waiting
+    /// requests could hold every one of them. One task answers the requests of a stream, so a handler
+    /// of such a kind waits for its work rather than doing it.
+    Joint(UnansweredRequests),
+}
+
+/// How many requests of a kind may wait for their answers on the stream they share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnansweredRequests {
+    /// As many as callers ask. It is for a kind whose answer can wait for the answer to another
+    /// request of the kind, which must then reach the peer whatever waits there before it. The peer
+    /// holds a handler for each, so the kind says what bounds its callers.
+    AsManyAsAsked,
+    /// At most this many, and the next caller waits on its own node until one of them is answered.
+    /// It is for a kind for whose answer no other request waits.
+    AtMost(NonZeroUsize),
+}
+
 /// One typed request message and the response type its handler produces.
 pub trait InterconnectRequest: RkyvMessage {
     type Response: RkyvMessage;
@@ -431,6 +466,9 @@ pub trait InterconnectRequest: RkyvMessage {
     /// When the receiving node answers: at once, or once what it would answer changes. A request
     /// whose answer may be held counts apart from the latency of the requests answered at once.
     const ANSWER: RequestAnswer = RequestAnswer::Immediate;
+
+    /// Whether a request has a stream of its own or shares one with the others of its kind.
+    const STREAM: RequestStream = RequestStream::Own;
 
     /// Coordination requests name their issuer so the transport can bind the identity to the
     /// authenticated connection before application code sees the request.
@@ -1775,6 +1813,12 @@ impl Transport {
         M: InterconnectRequest
             + for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RkyvError>>,
     {
+        const {
+            assert!(
+                matches!(M::STREAM, RequestStream::Own),
+                "this measures the body of a stream that carries one request"
+            );
+        }
         let executor = self.inner.executor();
         let payload = rkyv::to_bytes::<RkyvError>(message)
             .map_err(|error| RequestFitError::archive(error, M::NAME))?
@@ -1971,6 +2015,14 @@ impl Transport {
         M: InterconnectRequest,
         F: PeerProcessFence,
     {
+        const {
+            assert!(
+                matches!(M::STREAM, RequestStream::Own)
+                    || !(M::CAPACITY_NOTICE || F::NAMES_PROCESS),
+                "a joint stream holds no capacity refusal open and outlives any one request, so \
+                 it is not bound to the process a single request names"
+            );
+        }
         if self.inner.is_shutting_down() {
             return Err(Report::new(RequestError::ShuttingDown {
                 node: node.clone(),
@@ -1986,6 +2038,9 @@ impl Transport {
         let operation = async {
             // Counted in flight until the request resolves.
             let _admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
+            if let RequestStream::Joint(unanswered) = M::STREAM {
+                return self.inner.request_jointly(node, message, unanswered).await;
+            }
             // The payload's copy goes uncharged while the envelope's encoding waits for room, and so
             // does the answer's payload while its typed decoding waits. The request therefore
             // leases its stream before it encodes its payload and keeps it until its answer is

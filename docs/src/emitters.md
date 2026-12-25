@@ -1109,15 +1109,16 @@ Changing only `FLUSH` is `DYNAMIC`, while adding or removing a source relay uses
 Changing the `CLIENT` definition itself follows the domain-pause configuration lifecycle.
 
 `ALTER` retains construction and error clauses when a replacement omits construction, so a body-mode
-change must remain valid with them. A complete `SET TO` body may replace construction along with
-the destination. The complete candidate is
-validated before the transaction commits and has the same effective drain obligation as an
-`ALTER` replacement. A destination that remains unavailable can prevent that drain. The operator
-can repair it, or `STOP` the domain, change the emitter while stopped, and `START` again. A graceful
-`STOP` does not wait for a destination that stays unavailable: records the emitter holds for a retry
-are cut and listed in the stop's answer, while a publish attempt already on the wire runs to its
-outcome, so a destination that accepts a request and never answers needs `STOP ENFORCE AFTER
-<duration>`. Stopping discards prepared requests and retry state; attached work depends on its
+change must remain valid with them. A complete `SET TO` body may replace construction along with the
+destination. The complete candidate is validated before the transaction commits and has the same
+effective drain obligation as an `ALTER` replacement. A destination that remains unavailable can
+prevent that drain. The operator can repair it, or `STOP` the domain, change the emitter while
+stopped, and `START` again. A graceful `STOP` does not wait for a destination that stays
+unavailable: records the emitter holds for a retry and those that waited behind them are cut and
+listed in the stop's answer, while a publish attempt already on the wire runs to its outcome, so a
+destination that accepts a request and never answers needs `STOP ENFORCE AFTER <duration>`. An
+emitter with a `REQUIRED WAIT` dependency is the exception: the stop waits for the records behind
+its retry. Stopping discards prepared requests and retry state; attached work depends on its
 ingestor's redelivery contract, and an endpoint that applied a request before losing its response
 may see a duplicate.
 
@@ -1126,6 +1127,13 @@ relays and keeps upstream ACK leases alive. `FLUSH` still controls when and how 
 flush; `MODE` controls when each record in that flush counts as published. `ATTACHED` and
 `DETACHED` are orthogonal: a detached emitter acknowledges upstream immediately but still performs
 its declared confirmations and retries for error visibility and backpressure.
+
+A stopping domain changes that. Once its domain [stops](domains-and-time.md#stopping-a-domain), such
+an emitter takes the rest of its input too, so nothing waits behind an unavailable destination. It
+does the same when its node shuts down and no other node goes on running the domain. While one does,
+it leaves that input to [its next owner](shutdown.md#saving-what-the-node-holds). An emitter with a
+`REQUIRED WAIT` dependency leaves its input in its relays in every case, because the wait for
+missing state would hold up the retry too.
 
 #### HTTP inspection and metrics
 
@@ -1716,9 +1724,20 @@ the converted value is then stored exactly.
 
 ### Decimal columns
 
-Map a `DECIMAL<p, s>` field directly, for example `VALUES { 'price' = input.price }`. ClickHouse,
-MongoDB and Iceberg write native decimal values. Their native lists use the same rules at every
-level, and a nullable destination holds the field's null.
+Map a `DECIMAL<p, s>` field directly, for example `VALUES { 'price' = input.price }`. The
+destination column determines which numbers it can hold. A nullable destination holds the
+field's null.
+
+- **PostgreSQL.** Use `numeric` for a scalar and `numeric[]` for a list. An unconstrained
+  `numeric` holds any Plexus decimal. With `numeric(10,2)`, `2.340` is stored as `2.34`.
+  A value such as `2.349` would round, so Nervix sends its row to the emitter's validation
+  error arms and names the column. A value with too many whole digits also refuses its row.
+  The same precision and scale checks apply to each element of a numeric array.
+- **MySQL and MariaDB.** Use `DECIMAL` or `NUMERIC` for a scalar. The emitter checks the
+  actual column's precision, scale and sign. For a list, use a text column such as `LONGTEXT`
+  or MariaDB's text-backed `JSON` alias. Nervix writes JSON numbers with every digit and
+  preserves nested lists and null elements. Native MySQL `JSON` cannot accept this mapping.
+  The emitter reports the incompatible column when it opens.
 
 - **ClickHouse.** The destination's `Decimal(P, S)` determines the precision, scale and 32-, 64-,
   128- or 256-bit storage width. A column with scale 2 holds `19.900` as `19.90`. A value such as
@@ -1731,8 +1750,6 @@ level, and a nullable destination holds the field's null.
 - **Iceberg.** A type of up to 38 digits can be mapped. When the emitter opens the table, its
   decimal column must have the exact mapped precision and scale. A `DECIMAL<10, 2>` mapping needs
   a `decimal(10, 2)` column. The emitter reports a mismatch by column as a misconfiguration.
-
-PostgreSQL and MySQL refuse `DECIMAL` mappings.
 
 ## Header invocations
 
@@ -4390,7 +4407,7 @@ An insert binds scalar values and list elements with their native types.
 | `BYTES` | `bytea` |
 | `DATETIME` | `timestamptz`. An instant finer than a whole microsecond rejects its row |
 | `DURATION` | Refused at `CREATE` or `ALTER`, including as a list element |
-| `DECIMAL<p, s>` | Refused at `CREATE` or `ALTER`, including as a list element |
+| `DECIMAL<p, s>` | Native `numeric` for scalars and list elements. A value that does not fit the column exactly refuses its row |
 
 Give every `ARRAY` or `VEC` mapping a PostgreSQL array column. For example, a `VEC<BYTES>` maps
 to `bytea[]` and each element preserves its original octets. A nested list can have up to six
@@ -4402,8 +4419,10 @@ rows using that mapping and names the column. The same integer and timestamp lim
 every depth.
 
 The insert casts its bound values using the column types reported by PostgreSQL. The database then
-applies the column's constraints and modifiers. For example, `varchar(n)` can reject longer text
-and `numeric(p, s)` sets the stored scale. A scalar `timestamp without time zone` column receives
+applies the column's constraints and modifiers. For example, `varchar(n)` can reject longer text.
+For decimal values, Nervix checks precision and scale before sending the row. The insert compares
+both against the current column and retries with current metadata if the definition changed.
+A scalar `timestamp without time zone` column receives
 a `DATETIME` as its UTC wall-clock time. A mapping needs a concrete supported Plexus type at
 `CREATE` and `ALTER`. An untyped `NULL` cannot infer one.
 
@@ -4446,8 +4465,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Network waits | room in the client pool: unbounded<br>name resolution, connection, TLS, authentication and the borrow test after a pool place is granted: `pool_acquire_timeout_ms`; 30s when omitted<br>each catalog query and each insert: `timeout_ms`; unbounded when omitted<br>closing an interrupted query connection: driver default, SQLx close-on-drop timeout, 5 s<br>testing a connection returned to the pool, which keeps its place until the server answers: unbounded |
 | Driver limits | timeout_ms accepts at most 2147483647 milliseconds, PostgreSQL's statement_timeout maximum.<br>Without timeout_ms, catalog queries and inserts have no Nervix response deadline.<br>The pool tries again to open a connection the server refuses, by refusing the TCP connection or answering SQLSTATE 53300 (too_many_connections) or 57P03 (cannot_connect_now), after 10 ms and then twice as long each time, at most a fifth of what remained of pool_acquire_timeout_ms at its first try, and stops when pool_acquire_timeout_ms has passed since the checkout or the pool's opening began. Any other failure to connect ends that checkout or opening at once. A publish whose checkout ends without a connection fails, and RETRY POLICY decides the next attempt. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER pool_acquire_timeout_ms` |
-| VALUES held at the top level | `BOOL`: boolean; every value<br>`U8`, `I8`: smallint; every value<br>`U16`: integer; every value<br>`I16`: smallint; every value<br>`U32`: bigint; every value<br>`I32`: integer; every value<br>`U64`: bigint; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: bigint; every value<br>`F32`: real, including NaN and infinities; every value<br>`F64`: double precision, including NaN and infinities; every value<br>`STRING`: UTF-8 text; every value<br>`BYTES`: bytea; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no PostgreSQL column holds a DURATION losslessly<br>`DECIMAL`: refused when the statement is created: a PostgreSQL emitter writes no DECIMAL |
-| VALUES held in a list (native PostgreSQL array) | `BOOL`: boolean; every value<br>`U8`, `I8`: smallint; every value<br>`U16`: integer; every value<br>`I16`: smallint; every value<br>`U32`: bigint; every value<br>`I32`: integer; every value<br>`U64`: bigint; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: bigint; every value<br>`F32`: real, including NaN and infinities; every value<br>`F64`: double precision, including NaN and infinities; every value<br>`STRING`: UTF-8 text; every value<br>`BYTES`: bytea; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no PostgreSQL column holds a DURATION losslessly<br>`DECIMAL`: refused when the statement is created: a PostgreSQL emitter writes no DECIMAL |
+| VALUES held at the top level | `BOOL`: boolean; every value<br>`U8`, `I8`: smallint; every value<br>`U16`: integer; every value<br>`I16`: smallint; every value<br>`U32`: bigint; every value<br>`I32`: integer; every value<br>`U64`: bigint; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: bigint; every value<br>`F32`: real, including NaN and infinities; every value<br>`F64`: double precision, including NaN and infinities; every value<br>`STRING`: UTF-8 text; every value<br>`BYTES`: bytea; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no PostgreSQL column holds a DURATION losslessly<br>`DECIMAL`: numeric; values that fit the destination column's precision and scale exactly. A value outside that range refuses its row |
+| VALUES held in a list (native PostgreSQL array) | `BOOL`: boolean; every value<br>`U8`, `I8`: smallint; every value<br>`U16`: integer; every value<br>`I16`: smallint; every value<br>`U32`: bigint; every value<br>`I32`: integer; every value<br>`U64`: bigint; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: bigint; every value<br>`F32`: real, including NaN and infinities; every value<br>`F64`: double precision, including NaN and infinities; every value<br>`STRING`: UTF-8 text; every value<br>`BYTES`: bytea; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no PostgreSQL column holds a DURATION losslessly<br>`DECIMAL`: numeric; values that fit the destination column's precision and scale exactly. A value outside that range refuses its row |
 
 See the [POSTGRES TABLE capability and mirror reference](connector-capabilities.md#postgres-table-emit).
 <!-- connector-matrix:emit-postgres-table:end -->
@@ -4646,11 +4665,11 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `1153`: record rejection<br>`1265`: record rejection<br>`1366`: record rejection<br>`3819`: record rejection<br>`1044`: misconfigured<br>`1045`: misconfigured<br>`1049`: misconfigured<br>`1054`: misconfigured<br>`1142`: misconfigured<br>`1143`: misconfigured<br>`1146`: misconfigured<br>`1364`: misconfigured<br>`1471`: misconfigured<br>`1862`: misconfigured<br>`3105`: misconfigured<br>`3118`: misconfigured<br>`1205`: transient<br>`1213`: transient<br>`class 22`: record rejection<br>`class 23`: record rejection<br>`class 08`: transient |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
-| Network waits | room in the client pool: unbounded<br>opening or testing a connection after a pool place is granted, including authentication; timeout_ms also applies when shorter: `pool_acquire_timeout_ms`; when omitted, the client's declared pool_acquire_timeout_ms default<br>initial validation, preparing the insert and reading the table's columns in the table check, and each insert; also bounds opening or testing a connection when shorter: `timeout_ms`; unbounded when omitted |
-| Driver limits | Without timeout_ms, initial validation after checkout, the table check and inserts have no operation deadline.<br>Maximum connection age is checked on reuse, return and the driver's idle scan; active inserts are not interrupted.<br>TLS identity keys use the driver's RSA PKCS#1 private-key format.<br>A prepared insert binds at most 65,535 placeholders; mapped column count narrows its row limit. |
+| Network waits | room in the client pool: unbounded<br>opening or testing a connection after a pool place is granted, including authentication; timeout_ms also applies when shorter: `pool_acquire_timeout_ms`; when omitted, the client's declared pool_acquire_timeout_ms default<br>initial validation, preparing the insert, reading the table's columns, each insert and each command that holds decimal column definitions through a write; also bounds opening or testing a connection when shorter: `timeout_ms`; unbounded when omitted |
+| Driver limits | Without timeout_ms, initial validation after checkout, the table check and commands of an insert have no operation deadline.<br>Maximum connection age is checked on reuse, return and the driver's idle scan; active inserts are not interrupted.<br>TLS identity keys use the driver's RSA PKCS#1 private-key format.<br>A prepared insert binds at most 65,535 placeholders; mapped column count narrows its row limit. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER pool_acquire_timeout_ms` |
-| VALUES held at the top level | `BOOL`: integer 0 or 1; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`: signed 64-bit integer; every value<br>`U64`: signed integer through i64::MAX, unsigned integer above it; every value<br>`I64`: signed 64-bit integer; every value<br>`F32`: double, widened from F32; finite values; NaN and infinities are refused<br>`F64`: double; finite values; NaN and infinities are refused<br>`STRING`: UTF-8 bytes; every value<br>`BYTES`: original octets; every value<br>`DATETIME`: MySQL datetime in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no MySQL column holds a DURATION losslessly<br>`DECIMAL`: refused when the statement is created: a MySQL emitter writes no DECIMAL |
-| VALUES held in a list (recursive JSON text) | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, through the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: JSON string; every value<br>`BYTES`: padded base64 JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; every value<br>`DURATION`: refused when the statement is created: no JSON value holds a DURATION losslessly<br>`DECIMAL`: refused when the statement is created: no DECIMAL is written as a JSON value |
+| VALUES held at the top level | `BOOL`: integer 0 or 1; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`: signed 64-bit integer; every value<br>`U64`: signed integer through i64::MAX, unsigned integer above it; every value<br>`I64`: signed 64-bit integer; every value<br>`F32`: double, widened from F32; finite values; NaN and infinities are refused<br>`F64`: double; finite values; NaN and infinities are refused<br>`STRING`: UTF-8 bytes; every value<br>`BYTES`: original octets; every value<br>`DATETIME`: MySQL datetime in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no MySQL column holds a DURATION losslessly<br>`DECIMAL`: decimal; values that fit the destination column's precision and scale exactly. A value outside that range refuses its row |
+| VALUES held in a list (recursive JSON text) | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, through the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: JSON string; every value<br>`BYTES`: padded base64 JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; every value<br>`DURATION`: refused when the statement is created: no JSON value holds a DURATION losslessly<br>`DECIMAL`: exact JSON number in a text column; every value |
 
 See the [MYSQL TABLE capability and mirror reference](connector-capabilities.md#mysql-table-emit).
 <!-- connector-matrix:emit-mysql-table:end -->
@@ -4722,8 +4741,13 @@ is UTC.
 | `BYTES` | The original octets |
 | `DATETIME` | Native MySQL datetime at whole-microsecond precision; a finer value refuses its row |
 | `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
-| `DECIMAL<p, s>`, alone or as a list element | Refused when the emitter is created or altered |
-| `ARRAY`, `VEC` | JSON text, recursively; byte elements use padded base64 and datetime elements use RFC 3339 strings; null elements become JSON `null`, and a NaN or infinite element, which JSON cannot carry, refuses its row |
+| `DECIMAL<p, s>` | Exact decimal text for a `DECIMAL` column that can hold the value |
+| `ARRAY`, `VEC` | JSON text, recursively. Decimal elements use exact JSON numbers in a text column. Byte elements use padded base64 and datetime elements use RFC 3339 strings. Null elements become JSON `null`. A NaN or infinite element refuses its row. |
+
+Nervix reads decimal column definitions again for a decimal insert. It holds those definitions
+through the insert so a concurrent table change cannot make the database round a value after
+the check. A decimal list whose JSON text exceeds the column's character limit refuses its row.
+See [Decimal columns](#decimal-columns) for the supported destinations.
 
 Other Arrow representations are outside the declared direct-value contract. Mapped expressions
 are checked at `CREATE` and `ALTER`; duplicate `VALUES` keys are refused before execution.
