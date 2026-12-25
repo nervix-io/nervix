@@ -62,6 +62,7 @@ Usage:
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-partition --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run interrupted-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run traded-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run new-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run backup-moving-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -328,6 +329,10 @@ moved-rows  The rows of a materialized relay move to the partitions a new count 
             moves those partitions over a slow link, judged strictly: the relay still knows every
             customer, every order is delivered exactly once, the drain is not refused, and the
             change ends (three-node)
+interrupted-copy  A deduplicator's first copy to its replica, cut again and again while a part of it
+                  is on its way and no payment comes in, then a SIGKILL of the deduplicator's node
+                  and every payment a second time, judged strictly: the first payment of each number
+                  exactly once and no second one (three-node)
 traded-keys  Changes of a partition count in which two partitions take keys over from each other,
              fed by an acknowledged and an unacknowledged Kafka source, judged strictly: every
              reading delivered exactly once from its own partition, every window whole across a
@@ -438,7 +443,7 @@ case "${command_name}" in
             stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            slow-replica)
+            slow-replica | interrupted-copy)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             hostname-handover)
