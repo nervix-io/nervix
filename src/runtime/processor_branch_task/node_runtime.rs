@@ -96,6 +96,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         commands: command_rx,
         mut reads,
         mut claim_reports,
+        restore: restore_state,
         told_to_end,
     } = channels;
     let ProcessorRuntimeContext {
@@ -334,6 +335,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 Ok(restored) => {
                     pending_restore = None;
                     confirmation = restored.confirmation;
+                    restore_state.send_replace(UnitRestore::Finished);
                     lifecycle_offers.resumed(instances.appearances());
                     if restored.copies_await_list && template.parametrizer.is_some() {
                         copies_await_list = true;
@@ -769,16 +771,12 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             }
         };
         let taken = match event {
-            UnitEvent::Read(Some(ProcessorUnitRead::SelectStateBranches {
-                selection,
-                response,
-            })) => {
-                SelectedStateBranches::answer(
-                    response,
-                    &instances,
-                    selection,
-                    pending_restore.is_some(),
-                );
+            UnitEvent::Read(Some(ProcessorUnitRead::ListStateBranches { response })) => {
+                SelectedStateBranch::answer_all(response, &instances, pending_restore.is_some());
+                continue;
+            }
+            UnitEvent::Read(Some(ProcessorUnitRead::FindStateBranch { key, response })) => {
+                SelectedStateBranch::answer(response, &instances, key, pending_restore.is_some());
                 continue;
             }
             UnitEvent::Read(Some(ProcessorUnitRead::LocateBranches(lookup))) => {

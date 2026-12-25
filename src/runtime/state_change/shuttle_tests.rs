@@ -618,6 +618,7 @@ impl DeduplicatorNode {
             transition: None,
             owner: StateOwner::Deduplicator {
                 reads: running.task.reads.clone(),
+                restore: running.task.restore.clone(),
                 key: key.fields().to_vec(),
             },
             freeze: OwnershipHandoffFreezeWatch::for_unit(&self.runtime, entity),

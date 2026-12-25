@@ -1130,7 +1130,9 @@ optional `FORMAT TEXT | JSON`. `<wasm state clauses>` keep the optional `FOR ALL
 `FOR UNPARAMETRIZED` or `FOR BRANCH KEY { <field> = <literal>, ... }` selector, `LIMIT` and
 `FORMAT TEXT | JSONL`. Every state read returns one typed envelope; see
 [Inspect Materialized State](relay.md#inspect-materialized-state) for the clauses and
-[State Inspection](state-inspection.md) for how a read is answered. The continuation a read returns
+[State Inspection](state-inspection.md) for how a read is answered. The rows of a table come in one
+[fixed order](state-inspection.md#the-order-of-a-read), so a read goes on where its last reply
+ended, whatever changed in the state since. The continuation a read returns
 is sealed with a secret only the cluster keeps, so a client passes it back without reading or
 changing it. `ROTATE CONTINUATION SECRET;` replaces that secret on every node without a selected
 domain, outside domain transactions; continuations issued before it are refused as

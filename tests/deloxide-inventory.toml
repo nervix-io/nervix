@@ -5737,6 +5737,32 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The listed workloads take the pause buffer's lock here when an ingestor unit ends for good: its ingestor is dropped, its domain stops or its node no longer runs it. None of them ends a unit while a listener between two copies is still filling that buffer; the Shuttle check shuttle_a_listener_keeps_reading_between_copies_and_hands_on_in_order covers that ending."
+path = "src/runtime/ingestor_quiesce_replacement.rs"
+workloads = [
+  "scenario.mqtt-session-drop",
+  "stress.mqtt-session-drop",
+  "scenario.pulsar-subscription-drop",
+  "stress.pulsar-subscription-drop",
+  "scenario.websocket-source-drop",
+  "stress.websocket-source-drop",
+  "scenario.websocket-source-move",
+  "stress.websocket-source-move",
+  "scenario.mqtt-retirement-across-stop-start",
+  "stress.mqtt-retirement-across-stop-start",
+]
+
+[[owner]]
+gap = "The listed workloads change only the decoder of a Redis or WebSocket ingestor that stays connected through its pause, so they reach the lock when the change asks for the listener, when the ending copy leaves it and when the next copy takes it. They end no unit and change no subscription while a listener waits between two copies; the Shuttle check shuttle_a_listener_keeps_reading_between_copies_and_hands_on_in_order and ingestor_listener_replacement.feature, outside the lane, cover those. The connection's reads and the signal that ends the listener are async and untracked."
+path = "src/runtime/ingestors/connector_replacement.rs"
+workloads = [
+  "scenario.redis-subscription-quiesce",
+  "stress.redis-subscription-quiesce",
+  "scenario.websocket-declaration-buffer",
+  "stress.websocket-declaration-buffer",
+]
+
+[[owner]]
 path = "src/runtime/materialized_state.rs"
 workloads = [
   "scenario.runtime-settings-materialized-capacity",
@@ -8355,7 +8381,7 @@ coverage = "Inference inspection captures replica confirmations through the chec
 examples = 6
 feature = "tests/features/runtime/inferencer_state_inspection.feature"
 id = "scenario.inferencer-inspection"
-invariant = "Stateful inference publishes typed named-field inspection pages with complete branch headers, exact values or field redaction, bounded paging and stale-cut refusal."
+invariant = "Stateful inference publishes typed named-field inspection pages with complete branch headers, exact values or field redaction, and bounded paging that goes on from its position after the state changed."
 invocation = "scenarios"
 scenario = "Stateful inference publishes typed named-field inspection pages"
 selections = ["deloxide", "deloxide-order"]
@@ -8365,7 +8391,7 @@ coverage = "Under scheduling stress: inference inspection captures replica confi
 examples = 6
 feature = "tests/features/runtime/inferencer_state_inspection.feature"
 id = "stress.inferencer-inspection"
-invariant = "Stateful inference publishes typed named-field inspection pages with complete branch headers, exact values or field redaction, bounded paging and stale-cut refusal."
+invariant = "Stateful inference publishes typed named-field inspection pages with complete branch headers, exact values or field redaction, and bounded paging that goes on from its position after the state changed."
 invocation = "stress-scenarios"
 scenario = "Stateful inference publishes typed named-field inspection pages"
 selections = ["deloxide-stress"]

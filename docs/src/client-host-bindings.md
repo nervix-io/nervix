@@ -328,7 +328,8 @@ preserved. They are distinct from the Arrow IPC exposed by batches.
 Refusals retain their typed reason and have no page counts, units or continuation. Empty pages
 remain successful pages. Unit classification is `Single`, `Partition` or `Instance`; its optional
 index preserves the current unit identity. JVM unsigned 64-bit metadata stays in Java `long`
-bits. A continuation remains opaque to every binding; server selection and fencing rules own it.
+bits. A continuation remains opaque to every binding;
+[State Inspection](state-inspection.md#continuations) owns what it means and when it is refused.
 
 The native owner tests compare complete JSON, exact frame bytes and schema metadata while testing
 independent close/GC lifetimes. The host's registered bounded inspection property checks the
