@@ -4366,8 +4366,8 @@ unit fetches the newest copy first, ends its own branch then, and starts the cla
 unit puts the claimed row in the place of its own.
 
 Until the last older row in another unit is gone, the relay's record remembers that one is left. A
-statement that would drop the record waits until then. A read that found no record here would show
-the older one there.
+statement that [changes the record](#state-changes) waits until then. Once a `DELETE` had removed the
+record here, a read would show the older one there.
 
 A partition of the parametrizer remembers with the branch every partition that still has a copy of
 it. A partition that gave the branch on while it still owed such a forget has the older copy
