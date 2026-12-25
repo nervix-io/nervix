@@ -78,7 +78,10 @@ values, including each inferencer's state declaration, with its state schema, `I
 values and `SAVE` outputs, and the `INPUTS` bindings that read a state field, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `raft_4e81fc7a83f74bb5_` consensus namespace identifies the current Model layout before decoding. The HTTP entity generator
+The `raft_3fe8495dc9cb9405_` consensus namespace identifies the current Model layout before decoding.
+The endpoint generator covers HTTP, WebSockets with optional signaling, and Prometheus. The Model
+archive and canonical Plexus properties compare the complete kind and the endpoint's name, VHOST
+and path. The HTTP entity generator
 writes ordered `ON RESPONSE` arms, with and without a body condition, a code program and the clauses
 that read a body, and the required `ANY` action. The expression generator
 draws each conversion function, and each `JSON_VALUE` and `TRY_JSON_VALUE` read, with and without
@@ -116,7 +119,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_4e81fc7a83f74bb5_` consensus namespace identifies the
+and the `raft_3fe8495dc9cb9405_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -124,7 +127,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_4e81fc7a83f74bb5_` namespace and `ClusterState` encoding 112
+`raft_3fe8495dc9cb9405_` namespace and `ClusterState` encoding 113
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
@@ -202,7 +205,7 @@ contain synthetic data and describe the current shapes.
 | Malformed identity records | `runtime-state-identity-records-malformed` | Arbitrary bytes fail with the typed decode failure, or decode to a record whose placements convert back and which stores back unchanged |
 | Kafka offset, branch lifecycle, deduplicator and branch-aggregated metrics snapshots in the inline checkpoint envelope | `runtime-state-snapshots` | Each owner's complete oracle: offsets with their exact optional applied-start generation, lifecycle keys with activity and incarnations, keyspaces with the incarnation of their branch and their parts bit for bit in arrival order, and every metrics series |
 | Malformed snapshot payloads | `runtime-state-snapshots-malformed` | Each kind's typed decode failure, or a value that stores back to the same payload |
-| Inline, chunked and restored checkpoints in the runtime-state store, and a backup cut's listing of them | `runtime-state-store-checkpoints` | The exact payload at its revision through the latest-snapshot read and the streaming reader; a cut of the domain lists exactly its checkpoints in key order, filtered by kind and ignoring an unpublished generation and another domain, each with its stored size: a whole inline value or a chunked payload, and its exact payload and revision through the aligned, entry and bounded readers; before and after the database reopens, at, beside and between the chunk boundaries |
+| Inline, chunked and restored checkpoints in the runtime-state store, those written from a buffer their readers share included, and a backup cut's listing of them | `runtime-state-store-checkpoints` | The exact payload at its revision through the latest-snapshot read and the streaming reader; a cut of the domain lists exactly its checkpoints in key order, filtered by kind and ignoring an unpublished generation and another domain, each with its stored size: a whole inline value or a chunked payload, and its exact payload and revision through the aligned, entry and bounded readers; before and after the database reopens, at, beside and between the chunk boundaries |
 | Native Kafka offset checkpoints and the retained capture used by canonical-start coordination | `runtime-kafka-offset-captures` | Every partition offset and optional applied-start generation, the captured revision, written lengths within the retained topology's bound, and cancellation before every encoded and decoded entry |
 | Canonical Kafka start candidates, pending seeds and redistributed instance offsets | `runtime-kafka-unit-layouts` | The complete candidate positions and generation; newest-generation owner progress wins over an unclaimed seed, and repeated grow/shrink retains every position exactly once |
 | Historical ingestor metric series under repeated instance layouts | `runtime-ingestor-metric-layouts` | Every original label, counter, float bit, timestamp, rate and histogram bucket occurs exactly once; a repeated source history is refused |

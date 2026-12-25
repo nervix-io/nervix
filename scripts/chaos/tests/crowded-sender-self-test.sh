@@ -103,10 +103,6 @@ for ((relay = 1; relay <= crowded_sender_relays; relay++)); do
     grep -Eq "sender_relay_${relay}(,|\$)" <(sed -n '/^CREATE KAFKA TOPIC EMITTER/,/ATTACHED/p' "${graph}") \
         || fail "the emitter does not read relay ${relay}"
 done
-# The receiver's emitter holds what it takes for up to five seconds, longer than a sender's longest
-# wait between two asks, so the receiver turns deliveries away while it waits.
-grep -Fq ' INHERIT ALL FLUSH EACH 5s MAX BATCH SIZE 64MiB; COMMIT;' <<<"${graph_words}" \
-    || fail "the receiver's emitter does not hold its rows long enough to turn deliveries away"
 grep -Fq "TOPIC 'chaos_sender_unacked_input' OFFSET BY CONSUMER GROUP 'chaos_sender_unacked' START AT EARLIEST MODE NO ACK " \
     <<<"${graph_words}" || fail 'the second source is not one without acknowledgements'
 # Every Kafka message holds a JSON array of records, which the sources' codec unfolds.
@@ -153,6 +149,23 @@ crowded_sender_oversubscribed "${deliveries}" || fail 'the burst fits in the 64 
 ! crowded_sender_oversubscribed '{"capacity": 201326592}' || fail 'the burst does not fit in 192 MiB'
 crowded_sender_crowd_held '{"held": 39}' "${deliveries}" || fail 'a delivery held back for want of room is not a crowd'
 ! crowded_sender_crowd_held '{"held": 40}' "${deliveries}" || fail 'a sender that was never held back counts as crowded'
+
+# --- The slowed link -------------------------------------------------------------------------------
+
+[[ "$(crowded_sender_link_ms 4000000)" == 1000 ]] || fail 'a link at 32 Mbit/s does not carry 4 MB in a second'
+[[ "$(crowded_sender_link_effect)" == 'rate 32Mbit' ]] \
+    || fail "the slowed link is checked for '$(crowded_sender_link_effect)', not the rate tc shows"
+crowded_sender_link_paces_the_crowd || fail 'the slowed link does not crowd the receiver within the delivery bound'
+# A faster link brings two batches in before a sender asks again, so the receiver turns nothing away.
+! (crowded_sender_link_mbit=128 && crowded_sender_link_paces_the_crowd) \
+    || fail 'a link at 128 Mbit/s counts as crowding the receiver'
+# A slower link holds the burst so long that its last deliveries reach the bound a sender that stops
+# asking runs into.
+! (crowded_sender_link_mbit=8 && crowded_sender_link_paces_the_crowd) \
+    || fail 'a link at 8 Mbit/s counts as carrying the burst within the delivery bound'
+# The slowed link may outlast the settle bound, but never the run.
+((crowded_sender_link_lifetime > crowded_sender_settle_bound)) \
+    || fail 'the slowed link may heal on its own before the output had its bound to settle'
 
 # --- When the output has settled -------------------------------------------------------------------
 

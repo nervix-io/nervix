@@ -57,10 +57,6 @@ observed_handoff_cli() {
     run_cli "${observed_handoff_domain}" "$1"
 }
 
-observed_handoff_link_name() {
-    printf '%s-link-%s\n' "${run_id}" "$1"
-}
-
 # The records every partition of the input topic holds, summed.
 observed_handoff_input_end() {
     local listing
@@ -149,29 +145,6 @@ observed_handoff_observed_after() {
     local current
     current="$(observed_handoff_epoch "${file}")" || return 1
     ((current > epoch))
-}
-
-# Slows every node's egress toward the two other nodes. The broker's links keep their speed.
-observed_handoff_slow_links() {
-    local case_dir="$1"
-    local host other
-    for host in "${node_hosts[@]}"; do
-        local addresses=()
-        for other in "${node_hosts[@]}"; do
-            [[ "${other}" == "${host}" ]] || addresses+=("$(node_address "${other}")")
-        done
-        node_fault_netem_start "${case_dir}" "$(observed_handoff_link_name "${host}")" "${host}" node \
-            "${addresses[*]}" "${observed_handoff_link_lifetime}" "delay ${observed_handoff_link_delay_ms}ms" \
-            delay --time "${observed_handoff_link_delay_ms}" --jitter 0 --correlation 0
-    done
-}
-
-observed_handoff_heal_links() {
-    local case_dir="$1"
-    local host
-    for host in "${node_hosts[@]}"; do
-        node_fault_netem_heal "${case_dir}" "$(observed_handoff_link_name "${host}")" "${host}"
-    done
 }
 
 # Puts every relay partition and reader instance on NODE and keeps new work off that node.
@@ -325,7 +298,7 @@ run_observed_handoff() {
         || observed_handoff_fail product 'the first burst did not arrive; see observed-handoff/settle.ndjson'
 
     phase 'observed handoff: slow links'
-    observed_handoff_slow_links "${case_dir}"
+    node_fault_slow_links "${case_dir}" "${observed_handoff_link_delay_ms}" "${observed_handoff_link_lifetime}"
     local leader
     leader="$(observed_handoff_leader "${case_dir}/leader.txt")" \
         || observed_handoff_fail observation 'the cluster reported no leader'
@@ -340,7 +313,7 @@ run_observed_handoff() {
         observed_handoff_change "${case_dir}" "${change}" "${followers[$(((change - 1) % ${#followers[@]}))]}"
         [[ "${observed_handoff_broken}" == false ]] || break
     done
-    observed_handoff_heal_links "${case_dir}"
+    node_fault_heal_links "${case_dir}"
     sleep "${observed_handoff_quiet_seconds}"
 
     observed_handoff_verify "${case_dir}"

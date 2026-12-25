@@ -68,8 +68,7 @@ enum DepartedOwnerWait {
     /// Membership lists the owner live again.
     OwnerReturned,
     /// This node is stopping. No route that replaces the owner is awaited: when every node stops,
-    /// failover publishes none, and a stopping node's save holds its installation turn, so none
-    /// would reach the node while it saves.
+    /// failover publishes none, and the node's save would wait for it without end.
     NodeStopping,
     /// The delivery's admission bound passed first.
     BoundPassed,
@@ -431,12 +430,15 @@ impl RelayBoundaryServices {
             // Rows on their way to the relay's owner on another node wait for that owner to take
             // them, through every gate, encoding and attempt, until the delivery ends.
             let waiting = self.fanout.held_messages().wait_for_room(pending);
-            let round = {
-                let round = std::pin::pin!(self.deliver_owner_round(route, pending, earlier));
-                self.remote_ack_timing
-                    .keep_alive_while_pending(pending, round)
-                    .await
-            };
+            // The round waits on the heap. Through its gates, its one charge and its question it
+            // keeps more than any other step of a producer that hands a batch to a relay, so held
+            // inline it would enlarge the future of every producer that can reach a relay on
+            // another node, an emitter's or a processor's error arms included.
+            let round = Box::pin(self.deliver_owner_round(route, pending, earlier));
+            let round = self
+                .remote_ack_timing
+                .keep_alive_while_pending(pending, round)
+                .await;
             drop(waiting);
             match round {
                 OwnerRound::Ended(delivery) => return delivery,

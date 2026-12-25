@@ -330,6 +330,7 @@ async fn a_delivery_takes_its_body_records_and_question_in_one_charge_while_it_h
             "a prepared delivery that ends unsent fails each row it stored"
         );
     }
+    // The second batch keeps its body for a next destination until it is dropped.
     drop(second_body);
     drop(others);
     assert_eq!(fixture.reserved(), 0);

@@ -141,6 +141,7 @@ use super::{
         REDIS_ADDR, REDIS_SMALL_BULK_LIMIT_ADDR, SQS_ENDPOINT, SQS_TLS_ENDPOINT,
     },
     kafka_group_member::ExternalKafkaGroupMember,
+    kafka_group_report::describe_scenario_groups,
     nats_observer::NatsObserver,
     node_liveness::{
         NodeStartupError, NodeTaskState, NodeTaskTerminalOutcome, NodeTaskWaitOutcome,
@@ -3037,6 +3038,23 @@ impl Cluster {
         Ok(member)
     }
 
+    /// What the Kafka broker says until `answers` passes about the consumer groups and topics named
+    /// after `test_id`, or `None` when the scenario started no Kafka broker.
+    pub(crate) async fn describe_kafka_groups(
+        &self,
+        test_id: &str,
+        answers: PhaseDeadline,
+    ) -> Option<String> {
+        let Ok(config) = kafka_client_config(&self.dependencies) else {
+            return None;
+        };
+        let test_id = test_id.to_owned();
+        let described = crate::common::runner_offload::off_the_runner(move || {
+            describe_scenario_groups(&config, &test_id, answers)
+        });
+        Some(described.await)
+    }
+
     /// Whether the Kafka broker knows `topic`. The metadata request names the topic from a
     /// consumer, which never lets the broker create it.
     pub(crate) fn kafka_topic_exists(&self, topic: &str) -> io::Result<bool> {
@@ -4172,6 +4190,41 @@ impl Cluster {
         publish_http(&handle.spec, host, path, payload).await
     }
 
+    /// Sends a request through the public endpoint listener and leaves its full reply to the test.
+    pub(crate) async fn request_endpoint(
+        &self,
+        node_id: &str,
+        method: reqwest::Method,
+        host: &str,
+        path: &str,
+        ca_pem: Option<&str>,
+    ) -> io::Result<reqwest::Response> {
+        let handle = self
+            .nodes
+            .get(node_id)
+            .unwrap_or_else(|| panic!("unknown node '{node_id}'"));
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+        let uri = if let Some(ca_pem) = ca_pem {
+            let certificate =
+                reqwest::Certificate::from_pem(ca_pem.as_bytes()).map_err(io::Error::other)?;
+            builder = builder
+                .add_root_certificate(certificate)
+                .resolve(host, parse_addr(&handle.spec.https_addr())?);
+            handle.spec.https_uri(host, path)
+        } else {
+            handle.spec.http_uri(path)
+        };
+        let client = builder.build().map_err(io::Error::other)?;
+        client
+            .request(method, uri)
+            .header(reqwest::header::HOST, host)
+            .send()
+            .await
+            .map_err(io::Error::other)
+    }
+
     /// A publisher to the acknowledged HTTP endpoint at `host` and `path` on `node_id`, which
     /// waits at most `wait` for each payload's graph acknowledgement.
     pub(crate) fn acknowledged_http_publisher(
@@ -4650,6 +4703,13 @@ impl Cluster {
             nervix_models::DomainName::parse(domain).expect("a scenario domain is valid"),
             std::num::NonZeroUsize::new(count).expect("a refusal count is positive"),
         );
+    }
+
+    pub(crate) fn fail_next_wasm_reset_readiness_publication(&self, domain: &str) {
+        self.fault_injection
+            .fail_next_wasm_reset_readiness_publication(
+                nervix_models::DomainName::parse(domain).expect("a scenario domain is valid"),
+            );
     }
 
     pub(crate) fn fail_wasm_reset_publications(&self, domain: &str) {

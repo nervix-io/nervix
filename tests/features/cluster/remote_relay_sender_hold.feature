@@ -360,16 +360,18 @@ Feature: Remote relay senders held back while relay memory is full
       {"event_id":"held-7-2"}
       {"event_id":"held-8-2"}
       """
-    # The ingestor waits once for all the messages it read together, and counts that as one.
-    And node "node-1" observability metric "nervix_ingestor_ack_outcomes_total" with labels eventually reaches at least 1
-      """
-      ingestor="full_sender_ingestor"
-      outcome="acknowledged"
-      """
+    # The source settles what it read in batches, so it counts no outcome per record: its consumer
+    # group commits past all 24 positions only once every record was acknowledged.
+    And within "60s" Kafka consumer group "full_sender_group_{{test_id}}" next offset for topic "full_sender_in_{{test_id}}" partition 0 is "at least 24"
     And node "node-1" observability metric "nervix_ingestor_ack_outcomes_total" with labels eventually equals 0
       """
       ingestor="full_sender_ingestor"
       outcome="failed"
+      """
+    And node "node-1" observability metric "nervix_ingestor_ack_outcomes_total" with labels eventually equals 0
+      """
+      ingestor="full_sender_ingestor"
+      outcome="timed_out"
       """
     And node "node-1" observability metric "nervix_execution_memory_rejections_total" with labels eventually equals 0
       """

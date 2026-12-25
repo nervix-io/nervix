@@ -15,29 +15,21 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::convert::Infallible;
-
 use nervix_connector::{NoIngestHeaders, NoIngestMetadata};
-use nervix_connector_fake::{FakeIngestor, IngestorObservations};
+use nervix_connector_fake::{FakeIngestor, FakeMessage, IngestorObservations};
 use nervix_models::{
     DataPlaneSettingOverrides, DataPlaneSettings, IngestQuiesceMode, IngestQuiesceOverflow,
-    IngestorPayloadField, RateLimitHandling,
 };
 use nervix_primitives::sync::blocking::Mutex;
-use nervix_rate_limit::Quota;
 
 use super::{
-    data_path_tests::{
-        PACED_INTAKE, RecordingHold, UnfoldingDomain, eventually, ingest_bytes, quiesce_control,
-    },
+    super::composition_fixture::byte_allowance,
+    data_path_tests::{PACED_INTAKE, UnfoldingDomain, eventually, ingest_bytes, quiesce_control},
     poll_tests::{arriving_intake, handed_poll},
     tests::{SingleOccurrenceCadence, cadence_of, empty_ingestor},
     *,
 };
-use crate::{
-    registry::{RateLimitCharge, RateLimitClausePlan},
-    runtime::reconnect_backoff::reconnect_policy,
-};
+use crate::runtime::reconnect_backoff::reconnect_policy;
 
 /// The intake of an ingestor whose pause only suspends it and whose input nothing acknowledges, as
 /// a Kafka topic declares it.
@@ -222,87 +214,101 @@ async fn a_stop_waits_for_no_loop_between_a_failed_read_and_its_next_attempt() {
     }
 }
 
-/// The clauses of a unit that admits [`PAYLOAD_BYTES`] bytes each hour and holds back the rest, so
-/// what it holds back outlasts every test.
-fn one_payload_an_hour() -> Arc<BoundRateLimit> {
-    let bytes: u64 = PAYLOAD_BYTES.arch_into();
-    let quota = Quota::new(bytes, Duration::from_secs(3_600), bytes)
-        .verified("the bytes of one payload each hour are a valid quota");
-    let clause = RateLimitClausePlan {
-        quota,
-        charge: RateLimitCharge::PayloadFact(IngestorPayloadField::Bytes),
-    };
-    let Ok(bound) = BoundRateLimit::bind(
-        &[clause],
-        RateLimitHandling::Hold,
-        None,
-        |_measure| -> Result<CompiledProgramWithMaterializedInterest, Infallible> {
-            panic!("a clause that charges the payload's bytes runs no program")
-        },
-    );
-    Arc::new(bound)
-}
-
-/// A stop waits for no payload the unit's allowance holds back, because the allowance may take far
-/// longer to return than the stop. Once it has returned, what it held back enters the graph next,
-/// so the stop waits for the read again.
+/// A stop waits for the in-progress read and its admitted row. The excess payload finishes
+/// intake without waiting for the allowance to refill.
 #[nervix_primitives::test]
-async fn a_stop_waits_for_no_payload_the_allowance_holds_back() {
+async fn a_stop_finishes_the_read_that_contains_an_excess_payload() {
     let mut fixture = UnfoldingDomain::start().await;
-    fixture.rate_limit = Some(one_payload_an_hour());
+    fixture.rate_limit = Some(byte_allowance(PAYLOAD_BYTES));
     let quiesce = registered_control(&fixture, IngestQuiesceMode::Suspend);
-    let (shutdown_tx, shutdown) = watch::channel(false);
+    let (_shutdown_tx, shutdown) = watch::channel(false);
     let mut host = fixture.host(quiesce, shutdown, SUSPENDED_INTAKE).await;
     assert!(host.begin_read(), "nothing suspends the ingestor yet");
     fixture.runtime.engage_domain_stop_intake(&fixture.domain);
     assert!(stop_waits(&fixture), "the read is underway");
 
-    host.hold_intake(Instant::now(), None)
-        .await
-        .expect("a hold ends once its allowance has room");
-    assert!(
-        stop_waits(&fixture),
-        "the read goes on once the allowance has returned"
-    );
-
-    let (services, mut serviced) = watch::channel(Vec::new());
-    let intake = nervix_primitives::task::spawn(async move {
-        let mut hold = RecordingHold { services };
-        let payloads = [br#"{"user_id":7}"#, br#"{"user_id":8}"#];
-        let mut messages = Vec::with_capacity(payloads.len());
-        for payload in &payloads {
-            messages.push(IngestorIntakeMessage {
-                payload: payload.as_slice(),
-                metadata: IngestMetadataRow::headers(
-                    &NoIngestHeaders,
-                    &NoIngestMetadata(PAYLOAD_BYTES),
-                ),
-            });
-        }
-        host.intake_unacknowledged(messages, Some(&mut hold)).await
-    });
+    let payloads = [br#"{"user_id":7}"#, br#"{"user_id":8}"#];
+    let mut messages = Vec::with_capacity(payloads.len());
+    for payload in &payloads {
+        messages.push(IngestorIntakeMessage {
+            payload: payload.as_slice(),
+            metadata: IngestMetadataRow::headers(
+                &NoIngestHeaders,
+                &NoIngestMetadata(PAYLOAD_BYTES),
+            ),
+        });
+    }
     nervix_primitives::time::timeout(
         Duration::from_secs(10),
-        serviced.wait_for(|services| !services.is_empty()),
+        host.intake_unacknowledged(messages, None),
     )
     .await
-    .expect("the host services the transport while the allowance holds the second payload back")
-    .expect("the hold publishes its services while the payload is held back");
+    .expect("intake completes before the spent allowance refills")
+    .expect("the ingestor finishes the whole read");
+    host.end_read();
+    assert!(
+        stop_waits(&fixture),
+        "the admitted row still needs to flush"
+    );
+    host.flush()
+        .await
+        .expect("the suspended broker loop flushes its open group");
     assert_eq!(
         fixture.delivered_user_ids(1).await,
         vec![Some(RuntimeValue::I64(7))]
     );
-    eventually(
-        "the stop finds nothing in motion beside the held payload",
-        || !stop_waits(&fixture),
-    )
-    .await;
-    assert!(!intake.is_finished(), "the payload is still held back");
+    eventually("the admitted row finishes", || !stop_waits(&fixture)).await;
+    fixture.finish().await;
+}
 
+/// The connector settles a whole mixed batch once, including the excess position, after the graph
+/// delivers what the allowance admitted.
+#[nervix_primitives::test]
+async fn a_parallel_broker_batch_settles_its_excess_position_with_the_admitted_rows() {
+    let mut fixture = UnfoldingDomain::start().await;
+    fixture.rate_limit = Some(byte_allowance(PAYLOAD_BYTES));
+    let quiesce = registered_control(&fixture, IngestQuiesceMode::Suspend);
+    let (shutdown_tx, shutdown) = watch::channel(false);
+    let kind = nervix_models::IngestorEntityKind::Kafka(nervix_models::KafkaIngestorEntity::Topic);
+    let acknowledgement = IngestorAckPolicy::Parallel {
+        max_in_flight: NonZeroUsize::new(2).assured("the fixture reads two positions per batch"),
+        batch_timeout: Duration::from_millis(10),
+        timeout: Duration::from_secs(10),
+        retry: nervix_connector::ParsedRetryPolicy {
+            backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+        },
+    };
+    let intake = IngestorIntakePolicy::declared(kind.capabilities(), acknowledgement);
+    let host = fixture.host(quiesce, shutdown.clone(), intake).await;
+    let observations = Arc::new(Mutex::new(IngestorObservations::default()));
+    let mut connector = empty_ingestor(observations.clone());
+    connector.queued().extend([
+        FakeMessage::new(7, br#"{"user_id":7}"#.to_vec()),
+        FakeMessage::new(8, br#"{"user_id":8}"#.to_vec()),
+    ]);
+    let running = nervix_primitives::task::spawn(run_ingestor_instance_with_retry(
+        connector,
+        IngestorLoopHost::new(host),
+        BrokerIngestorPolicy::new(
+            acknowledgement,
+            PositionClass::Replayable,
+            DataPlaneSettings::default(),
+        ),
+        shutdown,
+        nervix_connector::RetryBackoffSettings::default(),
+    ));
+    assert_eq!(
+        fixture.delivered_user_ids(1).await,
+        vec![Some(RuntimeValue::I64(7))]
+    );
+    eventually("the transport confirms the mixed batch", || {
+        !observations.lock().acknowledged.is_empty()
+    })
+    .await;
     shutdown_tx.send_replace(true);
-    let taken = intake.await.expect("the intake does not panic");
-    let ended = taken.expect_err("the ingestor's stop ends the intake");
-    assert!(ended.current_context().stopped(), "{ended:?}");
+    running.await.expect("the intake loop stops");
+    assert_eq!(observations.lock().acknowledged, [vec![7, 8]]);
     fixture.finish().await;
 }
 

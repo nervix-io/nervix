@@ -3,10 +3,11 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** The unit's question to the parametrizer partition's owner about the lifetime a batch
-//!   belongs to, asked again until it is answered, whether the batch's activity report then travels
-//!   on a task of its own, and how the unit's stop ends that question.
-//! - **Depends on.** The partition's owner, this node's table of the partition and the domain's
-//!   shutdown.
+//!   belongs to, asked again until it is answered or a planned move of the partition keeps the
+//!   owner from answering, whether the batch's activity report then travels on a task of its own,
+//!   and how the unit's end or its stop ends that question.
+//! - **Depends on.** The partition's owner, the wait for a planned move of the partition, this
+//!   node's table of it, the domain's shutdown and what tells the unit to end.
 //! - **Must not know.** Branch task lifecycles, processor state, acknowledgements, Plexus text or
 //!   placement computation.
 
@@ -16,10 +17,7 @@
 )]
 
 use super::*;
-use crate::runtime::{
-    parametrizer_partition::{BranchOwnershipError, LiveBranch},
-    relay_interaction::wait_for_shutdown,
-};
+use crate::runtime::parametrizer_partition::{BranchOwnershipError, LiveBranch};
 
 /// What a unit learned about the branch of a batch.
 pub(super) enum BatchBranch {
@@ -35,6 +33,9 @@ pub(super) enum BatchBranch {
     /// The partition's owner ended the branch while the batch was in flight. The ended lifetime
     /// cannot take the batch.
     Ended(Report<ProcessorBranchTaskError>),
+    /// A planned move takes the partition to another node, and its owner records nothing until the
+    /// move ends. The batch waits for that beside the unit's reads, its steps and its maintenance.
+    Resting(PartitionMoveWait),
     /// The unit is stopping, and this node's table of the partition does not name the branch.
     UnnamedAtStop(Report<BranchOwnershipError>),
 }
@@ -43,12 +44,13 @@ impl ProcessorNodeDispatchContext<'_> {
     /// Learns which lifetime of `key`'s branch a batch accepted at `accepted_at` belongs to, and
     /// tells the partition's owner that the branch is active.
     ///
-    /// While the unit runs it asks until it knows, however long the owner is away. When the branch
-    /// already runs here in the lifetime the unit follows, `held`, and the owner runs on another
-    /// node, the unit waits for no answer: the report travels on a task of its own
-    /// ([`BatchBranch::Owed`]). A teardown removes the domain's plan before it stops the domain's
-    /// units, and without the plan no owner can be asked, so a stopping unit waits for no answer:
-    /// this node's own table decides, which the node keeps until its units have ended.
+    /// While the unit runs it asks until it knows, however long the owner is away, or until it
+    /// finds the partition moving. When the branch already runs here in the lifetime the unit
+    /// follows, `held`, and the owner runs on another node, the unit waits for no answer: the
+    /// report travels on a task of its own ([`BatchBranch::Owed`]), which waits out a move itself.
+    /// A teardown removes the domain's plan before it stops the domain's units, and without the
+    /// plan no owner can be asked, so a stopping unit waits for no answer: this node's own table
+    /// decides, which the node keeps until its units have ended.
     pub(super) async fn learn_branch(
         &self,
         parametrizer: &ParametrizerName,
@@ -78,9 +80,11 @@ impl ProcessorNodeDispatchContext<'_> {
         wait_for_shutdown(&mut stop).await;
     }
 
-    /// Asks until the partition's owner has taken the activity of the batch, or has ended the
-    /// batch's branch. It has no end of its own. A branch that already runs here in the lifetime
-    /// `held`, under an owner on another node, has its report sent on a task of its own instead.
+    /// Asks until the partition's owner has taken the activity of the batch, has ended the batch's
+    /// branch, or rests for a planned move, or until the unit's end settles the question
+    /// ([`ActivityQuestion::ask`]). It has no end of its own. A branch that already runs here in
+    /// the lifetime `held`, under an owner on another node, has its report sent on a task of its
+    /// own instead.
     async fn ask_owner(
         &self,
         parametrizer: &ParametrizerName,
@@ -103,15 +107,29 @@ impl ProcessorNodeDispatchContext<'_> {
             incarnation: followed.incarnation,
             accepted_at,
         };
+        let ending = UnitEndSignals::new(self.told_to_end, self.stop);
         if followed.owner_elsewhere && held == Some(followed.incarnation) {
             return BatchBranch::Owed {
                 incarnation: followed.incarnation,
-                report: OwedActivityReport::send(self.runtime_handle, &activity),
+                report: OwedActivityReport::send(self.runtime_handle, &activity, ending),
             };
         }
-        match activity.record(self.runtime_handle).await {
-            BranchActivityRecord::Recorded => BatchBranch::Held(followed.incarnation),
-            BranchActivityRecord::Refused(failure) => BatchBranch::Ended(failure),
+        let mut question = ActivityQuestion::new(activity, ending);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            match question.ask(self.runtime_handle).await {
+                ActivityStep::Settled(
+                    BranchActivityRecord::Recorded | BranchActivityRecord::Unrecorded,
+                ) => return BatchBranch::Held(followed.incarnation),
+                ActivityStep::Settled(BranchActivityRecord::Refused(failure)) => {
+                    return BatchBranch::Ended(failure);
+                }
+                ActivityStep::Resting(partition_move) => {
+                    return BatchBranch::Resting(partition_move);
+                }
+                ActivityStep::Again => {}
+                ActivityStep::Later => wait_to_ask_again(self.runtime_handle).await,
+            }
         }
     }
 

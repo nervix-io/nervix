@@ -286,21 +286,23 @@ An expired outer command reference is refused at admission rather than starting 
 A coordinated WASM state reset stores its command execution reference, exact branch scope, phase,
 and advanced guest-state generation in the record of each unit the scope selects. The first applied
 phase, `Publishing`, is the irreversible authority boundary: after that applied response, restart and
-leader failover continue the new generation even when its fresh initial checkpoint is not usable
+leader failover continue the new generation even when its fresh guest state is not usable
 yet. Repeating the same request rejoins that publication rather than appending another generation.
 
-The initial guest checkpoint is runtime state and follows its separate local and replica
-synchronization path. Live replicas install the published generation before the owner starts its
-initial checkpoint. Reset preparation never publishes the temporary absence of a selected branch
-through the branch-lifecycle checkpoint, and reinserting the branch advances that checkpoint's
-revision before the new guest checkpoint is offered. Once the guest checkpoint is durable on the
-owner and every assigned replica, a second consensus mutation changes the same reset to `Ready`.
-Success is returned only after every live node applies that phase while the selected relay scope
-remains fenced. A follower or offline replica that skips the intermediate runtime activation still
-catches up through the ordered unit records and cannot accept a checkpoint from the replaced
-generation. Thus a pre-publication failure leaves the old schedule authoritative, while a
-post-publication failure is recovered as committed but not yet usable rather than rolled back or
-acknowledged early. See [Coordinated Reset](./wasm-state.md#coordinated-reset).
+A fresh guest's first save is runtime state: the owner holds it in memory, and its copies follow to
+the replicas and the disk like those of every later save. Live replicas install the published
+generation before the owner starts the fresh branches. Reset preparation never publishes the
+temporary absence of a selected branch through the branch-lifecycle checkpoint, and reinserting the
+branch advances that checkpoint's revision. Once the owner holds the first save of every selected
+branch in memory, a second consensus mutation changes the same reset to `Ready`; it waits for no
+replica and no disk, because an owner lost before the first copy leaves the new generation without
+state, which is where a fresh guest starts. Success is returned only after every live node applies
+that phase while the selected relay scope remains fenced. A follower or offline replica that skips
+the intermediate runtime activation still catches up through the ordered unit records and cannot
+accept a checkpoint from the replaced generation. Thus a pre-publication failure leaves the old
+schedule authoritative, while a post-publication failure is recovered as committed but not yet
+usable rather than rolled back or acknowledged early. See [Coordinated
+Reset](./wasm-state.md#coordinated-reset).
 
 ## Replication Pacing
 
@@ -722,9 +724,9 @@ expression-only SQS FIFO groups. A deduplicator Model carries its named key sche
 construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_4e81fc7a83f74bb5_logs`,
-`raft_4e81fc7a83f74bb5_meta`, `raft_4e81fc7a83f74bb5_state` and
-`raft_4e81fc7a83f74bb5_snapshots`, named by the stored-shape marker `4e81fc7a83f74bb5` ([Keyspace
+owns exactly four current keyspaces: `raft_3fe8495dc9cb9405_logs`,
+`raft_3fe8495dc9cb9405_meta`, `raft_3fe8495dc9cb9405_state` and
+`raft_3fe8495dc9cb9405_snapshots`, named by the stored-shape marker `3fe8495dc9cb9405` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -770,7 +772,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 112. It retains the ordered `ON RESPONSE` arms of HTTP
+requires the current `ClusterState` encoding, 113. It retains the ordered `ON RESPONSE` arms of HTTP
 poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
 `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
 expressions carry the conversion function
@@ -908,6 +910,15 @@ with it. A definition of a node, or an observation of an ingestor's source, neve
 move of its units that it was not planned for, so what a move prepared stays good. A transaction's
 commit plan keeps what each of its steps depends on, each derived from what the steps before it
 write, and a resumed commit is refused only when one of those inputs changed.
+
+A change of the Models is also judged by the hostnames its vhosts claim, compared in ASCII
+lowercase. A hostname a vhost of the domain did not serve before is a claim, and the change is
+refused whole with the typed `Hostname` conflict, which names both vhosts and both domains, when a
+vhost of another domain serves it: in that domain's Models, or in the Models an applying transaction
+step of that domain found, which undoing the step gives back. A hostname the domain served before is
+no claim, so a change that keeps a hostname where it was is never refused by it. The registry refuses
+such a claim before the change is proposed; this check settles two domains that claim one hostname
+at the same moment, so only the claim that commits first takes it.
 
 An observed partition topology changes the generation of the Models. Consensus therefore defers
 that publication while an admitted transaction for the same domain has an uncommitted step.

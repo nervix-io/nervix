@@ -30,7 +30,7 @@ use crate::{
     registry::InferencerStatePlan,
 };
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct InferencerSnapshotCodec;
 pub(super) type ReplicatedInferencerState = ReplicatedBranchState<InferencerSnapshotCodec>;
 

@@ -1,9 +1,11 @@
 //! Whole revisions, switches, seats and intake lifetimes over the production endpoint table.
 //!
 //! Layer: test harness.
-//! - **Owns.** The reference that derives from scratch, after every generated change, what a request
-//!   finds on each route, what a connection that opened earlier still reaches, and what a hostname
-//!   must keep while it waits for its next owners or for a domain that does not run the revision.
+//! - **Owns.** The reference that derives from scratch, after every generated change, which domain
+//!   owns each route and what a request finds there, what a connection that opened earlier still
+//!   reaches, and what a hostname must keep while it waits for its next owners or for a domain that
+//!   does not run the revision. Each generated revision gives a hostname to one domain at most, as
+//!   the registry does.
 //! - **Depends on.** The production endpoint table and typed domain identities.
 //! - **Must not know.** HTTP transport, decoding, how a plan chooses the hostnames it holds, or why
 //!   a pass failed.
@@ -211,19 +213,18 @@ fn chosen_keys(bits: u8) -> Vec<HttpRouteKey> {
 
 /// One of the endpoints a client can tell apart, by the lowest two bits of `selection`.
 fn definition(selection: u8) -> RoutedEndpoint {
-    let kind = match selection % 4 {
-        0 => nervix_models::EndpointKind::Http,
-        1 => nervix_models::EndpointKind::Websockets {
+    match selection % 4 {
+        0 => RoutedEndpoint::Http,
+        1 => RoutedEndpoint::Websockets {
             signaling_protocol: None,
         },
-        2 => nervix_models::EndpointKind::Websockets {
+        2 => RoutedEndpoint::Websockets {
             signaling_protocol: Some(signaling("first")),
         },
-        _ => nervix_models::EndpointKind::Websockets {
+        _ => RoutedEndpoint::Websockets {
             signaling_protocol: Some(signaling("second")),
         },
-    };
-    RoutedEndpoint { kind }
+    }
 }
 
 /// A JSON signaling protocol without steps, compiled anew as every domain execution does.
@@ -242,22 +243,11 @@ fn signaling(name: &str) -> InstalledSignalingProtocol {
     InstalledSignalingProtocol::new(Arc::new(planned), compiled)
 }
 
-/// The endpoints the domains have on one route's place, by domain.
-type Definitions = BTreeMap<DomainName, RoutedEndpoint>;
-
-/// The endpoint of `definitions` that decides a route's transport and signaling: WebSockets before
-/// HTTP, and then the first domain's.
-fn selected(definitions: &Definitions) -> Option<&RoutedEndpoint> {
-    let mut selected = None;
-    for definition in definitions.values() {
-        if definition.kind.endpoint_type() == EndpointType::Websockets {
-            return Some(definition);
-        }
-        if selected.is_none() {
-            selected = Some(definition);
-        }
-    }
-    selected
+/// The domain a route belongs to, with what it declares there.
+#[derive(Clone)]
+struct RouteOwner {
+    domain: DomainName,
+    definition: RoutedEndpoint,
 }
 
 /// What the reference knows of one domain in the installed revision.
@@ -293,8 +283,8 @@ enum ReferenceHold {
 struct ReferenceStay {
     /// The domains whose routes stay.
     domains: BTreeSet<DomainName>,
-    /// What these domains have on each route of the hostname.
-    definitions: HashMap<HttpRouteKey, Definitions>,
+    /// The route of these domains on each path of the hostname that has one.
+    owners: HashMap<HttpRouteKey, RouteOwner>,
     /// Every ingestor that the routes of these domains do not reach.
     barred: BTreeSet<DomainNodeRef>,
 }
@@ -403,21 +393,35 @@ struct Reference {
 }
 
 impl Reference {
-    fn definitions(&self, key: &HttpRouteKey) -> Definitions {
+    /// The domain that owns the route of `key`: the one whose route stays there, or else the one
+    /// domain that publishes it.
+    fn owner(&self, key: &HttpRouteKey) -> Option<RouteOwner> {
         let stay = self.stays.get(&key.host);
-        let mut definitions = Definitions::new();
+        if let Some(stayed) = stay.and_then(|stay| stay.owners.get(key)) {
+            return Some(stayed.clone());
+        }
+        let mut owner = None;
         for (domain, declared) in &self.domains {
             if !declared.published || stay.is_some_and(|stay| stay.domains.contains(domain)) {
                 continue;
             }
             if let Some(definition) = declared.endpoints.get(key) {
-                definitions.insert(domain.clone(), definition.clone());
+                assert!(
+                    owner.is_none(),
+                    "a generated revision gives {key:?} to one domain at most"
+                );
+                owner = Some(RouteOwner {
+                    domain: domain.clone(),
+                    definition: definition.clone(),
+                });
             }
         }
-        if let Some(stayed) = stay.and_then(|stay| stay.definitions.get(key)) {
-            definitions.extend(stayed.clone());
-        }
-        definitions
+        owner
+    }
+
+    /// Whether the route of `key` belongs to `domain`.
+    fn owns(&self, key: &HttpRouteKey, domain: &DomainName) -> bool {
+        self.owner(key).is_some_and(|owner| owner.domain == *domain)
     }
 
     /// Whether a route of `host` may reach `ingestor`.
@@ -430,14 +434,17 @@ impl Reference {
         }
     }
 
-    /// The seats a new client finds on `key`, in the order the table created them.
+    /// The seats a new client finds on `key`, in the order the table created them: only seats of
+    /// the ingestors of the route's owner.
     fn reached(&self, key: &HttpRouteKey) -> Vec<usize> {
-        let definitions = self.definitions(key);
+        let Some(owner) = self.owner(key) else {
+            return Vec::new();
+        };
         let mut reached = Vec::new();
         for (index, seat) in self.seats.iter().enumerate() {
             if seat.is_kept()
                 && &seat.key == key
-                && definitions.contains_key(&seat.ingestor.domain)
+                && seat.ingestor.domain == owner.domain
                 && self.admits(&key.host, &seat.ingestor)
             {
                 reached.push(index);
@@ -470,9 +477,8 @@ impl Reference {
             }
             (ReferenceOccupancy::Reseated(_), EndpointType::Websockets) => Found::Reseated,
             (ReferenceOccupancy::Departed(_), EndpointType::Websockets)
-            | (ReferenceOccupancy::Vacated, EndpointType::Http | EndpointType::Websockets) => {
-                Found::Ended
-            }
+            | (ReferenceOccupancy::Vacated, EndpointType::Http | EndpointType::Websockets)
+            | (_, EndpointType::Prometheus) => Found::Ended,
         }
     }
 
@@ -480,11 +486,11 @@ impl Reference {
     fn publishing(&self) -> BTreeMap<String, BTreeSet<DomainName>> {
         let mut publishing = BTreeMap::<String, BTreeSet<DomainName>>::new();
         for key in every_key() {
-            for domain in self.definitions(&key).into_keys() {
+            if let Some(owner) = self.owner(&key) {
                 publishing
                     .entry(key.host.clone())
                     .or_default()
-                    .insert(domain);
+                    .insert(owner.domain);
             }
         }
         publishing
@@ -522,9 +528,13 @@ impl Reference {
         if !seat.is_kept() || !self.admits(&seat.key.host, &seat.ingestor) {
             return;
         }
-        let Some(definition) = self.definitions(&seat.key).remove(&seat.ingestor.domain) else {
+        let Some(owner) = self.owner(&seat.key) else {
             return;
         };
+        if owner.domain != seat.ingestor.domain {
+            return;
+        }
+        let definition = owner.definition;
         let differs = seat
             .opened_with
             .as_ref()
@@ -732,9 +742,7 @@ impl TableCheck {
                     .end_each(|seat| seat.ingestor.domain == domain);
                 self.reference.domains.remove(&domain);
                 for stay in self.reference.stays.values_mut() {
-                    for stayed in stay.definitions.values_mut() {
-                        stayed.remove(&domain);
-                    }
+                    stay.owners.retain(|_, owner| owner.domain != domain);
                 }
             }
             TableChange::Switch => self.switch(),
@@ -798,6 +806,7 @@ impl TableCheck {
             .unfinished
             .as_ref()
             .map(GeneratedUnfinished::as_pass);
+        self.give_each_hostname_to_one_domain(&mut domains, &held, unfinished.as_ref());
         let mut revision = RevisionRoutes {
             domains: BTreeMap::new(),
             held: held.clone(),
@@ -829,16 +838,8 @@ impl TableCheck {
         let mut stays = BTreeMap::new();
         for index in 0..HOSTS {
             let host = host(index);
-            let mut staying = behind.clone();
-            if let Some(unfinished) = &unfinished
-                && let Some(parties) = unfinished.passing.get(&host)
-            {
-                staying.extend(parties.iter().cloned());
-            }
+            let staying = staying_on(&host, &held, unfinished.as_ref());
             let hostname = held.get(&host);
-            if let Some(hostname) = hostname {
-                staying.extend(hostname.parties.iter().cloned());
-            }
             stays.insert(host.clone(), self.stay(&host, staying, hostname, &domains));
         }
         // What each domain whose routes stay on a hostname answers there is what it answered
@@ -870,7 +871,7 @@ impl TableCheck {
                 .domains
                 .get(domain)
                 .is_some_and(|declared| declared.endpoints.contains_key(&seat.key));
-            if !declared && !self.reference.definitions(&seat.key).contains_key(domain) {
+            if !declared && !self.reference.owns(&seat.key, domain) {
                 self.reference.seats[index].occupancy = ReferenceOccupancy::Vacated;
             }
         }
@@ -885,6 +886,45 @@ impl TableCheck {
         }
     }
 
+    /// Leaves each hostname of `domains` to one domain, as the registry gives it to one: where the
+    /// routes of a domain stay on it as they were, the revision declares it for none but the domains
+    /// whose routes stay there, and of the domains left that declare a route on it, the first in name
+    /// order keeps it.
+    fn give_each_hostname_to_one_domain(
+        &self,
+        domains: &mut BTreeMap<DomainName, ReferenceDomain>,
+        held: &BTreeMap<String, HeldHostname>,
+        unfinished: Option<&UnfinishedPass>,
+    ) {
+        for index in 0..HOSTS {
+            let host = host(index);
+            let staying = staying_on(&host, held, unfinished);
+            let mut kept = false;
+            for key in every_key() {
+                if key.host == host
+                    && let Some(owner) = self.reference.owner(&key)
+                    && staying.contains(&owner.domain)
+                {
+                    kept = true;
+                }
+            }
+            let mut owner = None;
+            for (domain, declared) in domains.iter_mut() {
+                let may_declare = match &owner {
+                    Some(_) => false,
+                    None => !kept || staying.contains(domain),
+                };
+                if may_declare {
+                    if declared.endpoints.keys().any(|key| key.host == host) {
+                        owner = Some(domain.clone());
+                    }
+                } else {
+                    declared.endpoints.retain(|key, _| key.host != host);
+                }
+            }
+        }
+    }
+
     /// What stays of `host` for the domains `staying`, before a revision that plans `hostname`
     /// there, if it holds it, and that declares `domains`.
     fn stay(
@@ -894,7 +934,7 @@ impl TableCheck {
         hostname: Option<&HeldHostname>,
         domains: &BTreeMap<DomainName, ReferenceDomain>,
     ) -> ReferenceStay {
-        let mut definitions = HashMap::new();
+        let mut owners = HashMap::new();
         let mut answering = BTreeSet::new();
         for key in every_key() {
             if key.host != host {
@@ -903,20 +943,22 @@ impl TableCheck {
             for index in self.reference.reached(&key) {
                 answering.insert(self.reference.seats[index].ingestor.clone());
             }
-            let mut stayed = self.reference.definitions(&key);
-            stayed.retain(|domain, _| staying.contains(domain));
-            for (domain, definition) in &mut stayed {
-                // A route the revision declares too is served as the revision does, unless that is
-                // over another transport.
-                if let Some(next) = domains.get(domain)
-                    && next.published
-                    && let Some(next) = next.endpoints.get(&key)
-                    && next.kind.endpoint_type() == definition.kind.endpoint_type()
-                {
-                    *definition = next.clone();
-                }
+            let Some(mut stayed) = self.reference.owner(&key) else {
+                continue;
+            };
+            if !staying.contains(&stayed.domain) {
+                continue;
             }
-            definitions.insert(key, stayed);
+            // A route the revision declares too is served as the revision does, unless that is
+            // over another transport.
+            if let Some(next) = domains.get(&stayed.domain)
+                && next.published
+                && let Some(next) = next.endpoints.get(&key)
+                && next.endpoint_type() == stayed.definition.endpoint_type()
+            {
+                stayed.definition = next.clone();
+            }
+            owners.insert(key, stayed);
         }
         // An ingestor that answered nothing there before is barred where the revision brings it to
         // the hostname, and so is every one that the routes did not reach.
@@ -937,7 +979,7 @@ impl TableCheck {
         }
         ReferenceStay {
             domains: staying,
-            definitions,
+            owners,
             barred,
         }
     }
@@ -945,10 +987,10 @@ impl TableCheck {
     /// What `domains` answer on `key` in the reference.
     fn answered_by(&self, key: &HttpRouteKey, domains: &BTreeSet<DomainName>) -> Answered {
         let mut transports = BTreeMap::new();
-        for (domain, definition) in self.reference.definitions(key) {
-            if domains.contains(&domain) {
-                transports.insert(domain, definition.kind.endpoint_type());
-            }
+        if let Some(owner) = self.reference.owner(key)
+            && domains.contains(&owner.domain)
+        {
+            transports.insert(owner.domain, owner.definition.endpoint_type());
         }
         let mut intakes = BTreeSet::new();
         for index in self.reference.reached(key) {
@@ -1001,8 +1043,8 @@ impl TableCheck {
         }
         let mut serving = BTreeMap::<String, BTreeSet<DomainNodeRef>>::new();
         for key in every_key() {
-            let definitions = self.reference.definitions(&key);
-            let expected = selected(&definitions);
+            let owner = self.reference.owner(&key);
+            let expected = owner.as_ref().map(|owner| &owner.definition);
             let route = match self.table.resolve(&key.host, &key.path) {
                 EndpointResolution::Routed(route) => route,
                 EndpointResolution::Unrouted => {
@@ -1016,12 +1058,10 @@ impl TableCheck {
                     continue;
                 }
             };
-            let expected = expected.assured("a published route has a definition");
-            assert_eq!(route.endpoint_type(), expected.kind.endpoint_type());
-            match (
-                route.signaling_protocol(),
-                expected.kind.signaling_protocol(),
-            ) {
+            let owner = owner.assured("a published route has an owner");
+            let expected = &owner.definition;
+            assert_eq!(route.endpoint_type(), expected.endpoint_type());
+            match (route.signaling_protocol(), expected.signaling_protocol()) {
                 (Some(actual), Some(expected)) => {
                     assert!(Arc::ptr_eq(actual, expected.compiled()), "{key:?}");
                 }
@@ -1036,13 +1076,14 @@ impl TableCheck {
                         .or_default()
                         .insert(seat.ingestor.clone());
                 }
+                assert_eq!(
+                    seat.ingestor.domain, owner.domain,
+                    "a route reaches only the ingestors of the domain that owns it"
+                );
                 seats.push(RetainedSeat {
                     index,
                     replies: seat.replies,
-                    definition: definitions
-                        .get(&seat.ingestor.domain)
-                        .assured("a route reaches only ingestors whose domain declares it")
-                        .clone(),
+                    definition: expected.clone(),
                 });
             }
             let retained = Retained { route, seats };
@@ -1096,9 +1137,12 @@ impl TableCheck {
             if let Found::Intake(_) = found(actual, EndpointType::Websockets) {
                 assert_eq!(seat.replies, opened.replies);
                 let on_route = self.reference.reached(&seat.key).contains(&opened.index);
-                let current = self.reference.definitions(&seat.key);
                 if on_route {
-                    assert_eq!(current.get(&seat.ingestor.domain), Some(&opened.definition));
+                    let current = self
+                        .reference
+                        .owner(&seat.key)
+                        .map(|owner| owner.definition);
+                    assert_eq!(current.as_ref(), Some(&opened.definition));
                 }
             }
         }
@@ -1153,10 +1197,32 @@ impl TableCheck {
     }
 }
 
+/// The domains whose routes on `host` stay as they were when a revision that holds `held` is
+/// installed by a pass that leaves `unfinished` as it is: the ones the pass did not reach, and the
+/// ones the hostname passes between.
+fn staying_on(
+    host: &str,
+    held: &BTreeMap<String, HeldHostname>,
+    unfinished: Option<&UnfinishedPass>,
+) -> BTreeSet<DomainName> {
+    let mut staying = BTreeSet::new();
+    if let Some(unfinished) = unfinished {
+        staying.extend(unfinished.behind.iter().cloned());
+        if let Some(parties) = unfinished.passing.get(host) {
+            staying.extend(parties.iter().cloned());
+        }
+    }
+    if let Some(hostname) = held.get(host) {
+        staying.extend(hostname.parties.iter().cloned());
+    }
+    staying
+}
+
 /// Any sequence of whole revisions, passes that failed, switches, source starts and source ends
-/// leaves each route with exactly the endpoints and seats the reference derives: the revision's, or
-/// what was there before, on a held hostname for the domains that pass it on and after a failed pass
-/// for each domain that does not run the revision. A held hostname switches only once every next
+/// leaves each route with exactly the owner, endpoint and seats the reference derives: the
+/// revision's, or what was there before, on a held hostname for the domains that pass it on and
+/// after a failed pass for each domain that does not run the revision. A route reaches only the
+/// ingestors of the one domain that owns it. A held hostname switches only once every next
 /// owner has a source on it, never after a failed pass, and nothing changes on the others when it
 /// does. A connection follows its ingestor from source to source, and only while the address, the
 /// signaling and the replies it opened with stay.
