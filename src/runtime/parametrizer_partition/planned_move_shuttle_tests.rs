@@ -27,7 +27,7 @@ use nervix_models::{CoordinationIdentity, EntityGateTargets, NodeUnitRef};
 use nervix_primitives::task::JoinHandle;
 
 use super::super::{
-    tests::{at, subject, tenant},
+    tests::{at, clock_at, subject, tenant},
     *,
 };
 use crate::runtime::decode_branch_lru_snapshot;
