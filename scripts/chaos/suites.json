@@ -337,7 +337,7 @@
         },
         {
           "id": "moved-timers",
-          "shard": 10,
+          "shard": 14,
           "budget_minutes": 12,
           "note": "the chaos reproduction of results that both servers of a moved window sent",
           "run": ["moved-timers", "--nodes", "3"]
@@ -973,6 +973,13 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of Node Memory 38",
           "run": ["many-rows"]
+        },
+        {
+          "id": "crowded-links",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of a client's confirmations and batches that a server forgot while it waited for memory; budget estimated before the first CI measurement",
+          "run": ["crowded-links"]
         },
         {
           "id": "inferencer-errors",
