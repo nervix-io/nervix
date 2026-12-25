@@ -1130,33 +1130,6 @@ impl IngestorQuiesceControl {
             rejected_total: self.rejected_total.load(Ordering::Relaxed),
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn terminate(&self, end: IngestorQuiesceEnd) -> usize {
-        let (dropped, close) = self.terminate_and_take_listener(end);
-        drop(close);
-        dropped
-    }
-
-    /// Ends admission and drops retained payloads immediately. Await the returned close before
-    /// teardown finishes so a later start cannot pass the old listener's close.
-    pub(super) fn terminate_and_take_listener(
-        &self,
-        end: IngestorQuiesceEnd,
-    ) -> (usize, impl Future<Output = ()> + use<>) {
-        let close = self.listener_replacement.terminate();
-        let dropped = {
-            let mut buffer = self.buffer.lock();
-            let dropped = buffer.retained_records();
-            buffer.end(end);
-            self.buffered_records.store(0, Ordering::SeqCst);
-            self.buffered_bytes.store(0, Ordering::Relaxed);
-            dropped
-        };
-        self.sync_buffered_metrics();
-        self.record_dropped(dropped.arch_into());
-        (dropped, close)
-    }
 }
 
 pub(super) fn quiesce_max_size_bytes(value: &str) -> usize {
@@ -1486,26 +1459,24 @@ impl Runtime {
             DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone()),
             unit,
         );
-        let close = self
-            .inner
-            .ingestor_quiescence
-            .remove(&key)
-            .map(|(_, control)| {
-                if control.listener_replacement.retains_listener() {
-                    self.inner.ingestor_statuses.remove(&key);
-                }
-                let (discarded, close) = control.terminate_and_take_listener(end);
-                if discarded > 0 {
-                    warn!(
-                        domain = domain.as_str(),
-                        ingestor = ingestor.as_str(),
-                        unit = ?unit,
-                        payloads = discarded,
-                        "an ended ingestor unit discarded the payloads its pause buffer retained"
-                    );
-                }
-                close
-            });
+        let close = if let Some((_, control)) = self.inner.ingestor_quiescence.remove(&key) {
+            if control.listener_replacement.retains_listener() {
+                self.inner.ingestor_statuses.remove(&key);
+            }
+            let (discarded, close) = control.terminate_and_take_listener(end);
+            if discarded > 0 {
+                warn!(
+                    domain = domain.as_str(),
+                    ingestor = ingestor.as_str(),
+                    unit = ?unit,
+                    payloads = discarded,
+                    "an ended ingestor unit discarded the payloads its pause buffer retained"
+                );
+            }
+            Some(close)
+        } else {
+            None
+        };
         self.inner.endpoint_intake_routes.retire(&key.entity);
         async move {
             if let Some(close) = close {
