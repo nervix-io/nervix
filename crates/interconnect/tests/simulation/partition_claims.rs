@@ -11,9 +11,9 @@
 
 use nervix_interconnect::{
     PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject, PartitionHoldingsRequest,
-    PartitionHoldingsResponse, PartitionTransitionAnswer, PartitionTransitionRequest,
-    PartitionTransitionResponse, ReleasedKey, ReleasedRow, StateClaimRequest,
-    UnitPartitionHoldings,
+    PartitionHoldingsResponse, PartitionReleaseTime, PartitionTransitionAnswer,
+    PartitionTransitionRequest, PartitionTransitionResponse, ReleasedKey, ReleasedRow,
+    StateClaimRequest, UnitPartitionHoldings,
 };
 use nervix_models::{
     BranchKeyFingerprint, CheckpointLineage, HolderStart, NodeRef, ParametrizerName,
@@ -87,6 +87,7 @@ fn release() -> StateClaimRequest {
     StateClaimRequest(PartitionTransitionRequest::Release {
         subject: subject(),
         key: key(),
+        time: PartitionReleaseTime::WorkFinished,
     })
 }
 
@@ -244,7 +245,19 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                                                 "this scenario sends direct-layout claim requests"
                                             )
                                         }
-                                        PartitionTransitionRequest::Release { .. } => {
+                                        PartitionTransitionRequest::Release {
+                                            time: PartitionReleaseTime::AtRest,
+                                            ..
+                                        } => {
+                                            panic!(
+                                                "this scenario claims a row, which no holder \
+                                                 offers"
+                                            )
+                                        }
+                                        PartitionTransitionRequest::Release {
+                                            time: PartitionReleaseTime::WorkFinished,
+                                            ..
+                                        } => {
                                             let mut kept = false;
                                             holding.send_modify(|holding| {
                                                 holding.releases += 1;

@@ -6,11 +6,9 @@
 //! validation followed by a `chars().all(..)` over an SQS body. Both arms read the same bytes in
 //! the same process, so a round compares them under the same conditions.
 
-use std::ops::RangeInclusive;
+use std::{hint::black_box, ops::RangeInclusive};
 
-use criterion::{
-    BatchSize, BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
-};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use meticulous::ResultExt as _;
 use nervix_simd_kernels::{ByteClass, ByteScanner, XmlChars};
 

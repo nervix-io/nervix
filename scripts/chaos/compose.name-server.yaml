@@ -1,0 +1,37 @@
+# Added to the deployment of a run that starts its last node late, so that what a node is told about
+# a name never depends on the host's name servers. Docker answers for the containers that run, and
+# asks this run's own name server for every other name. That server always knows nervix-1 and
+# nervix-2, and says of any other name that it does not exist, as the public DNS does, so nervix-3 has
+# an address exactly while its container runs. The nodes take no search list from the host. The
+# server logs every question with who asked and what it answered, which name-server.sh reads.
+x-asks-name-server: &asks-name-server
+  dns:
+    - ${CHAOS_NAME_SERVER_ADDRESS:?CHAOS_NAME_SERVER_ADDRESS is required}
+  dns_search:
+    - .
+
+services:
+  name-server:
+    image: ${CHAOS_NAME_SERVER_IMAGE:?CHAOS_NAME_SERVER_IMAGE is required}
+    command: ["-conf", "/etc/coredns/Corefile"]
+    environment:
+      CHAOS_NODE_1_ADDRESS: ${CHAOS_NODE_1_ADDRESS:?CHAOS_NODE_1_ADDRESS is required}
+      CHAOS_NODE_2_ADDRESS: ${CHAOS_NODE_2_ADDRESS:?CHAOS_NODE_2_ADDRESS is required}
+    restart: "no"
+    labels:
+      io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
+      io.nervix.chaos.role: name-server
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/fixtures/name-server.corefile:/etc/coredns/Corefile:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 2m
+    networks:
+      chaos:
+        ipv4_address: ${CHAOS_NAME_SERVER_ADDRESS}
+
+  nervix-1: *asks-name-server
+  nervix-2: *asks-name-server
+  nervix-3: *asks-name-server
