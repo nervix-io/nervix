@@ -84,8 +84,9 @@ pub(in crate::runtime) trait StateTableSource:
         rows: impl ExactSizeIterator<Item = &'a Self::Row> + Clone,
     ) -> ReadResult<TypedArray>;
 
-    /// The column of the ordering key's field at `index`, which only a reorderer has.
-    fn ordering_key_column<'a>(
+    /// The column of the field at `index` of the key the rows carry beside their state, as those of
+    /// a reorderer and of a correlator do.
+    fn key_column<'a>(
         &'a self,
         _index: usize,
         _rows: impl ExactSizeIterator<Item = &'a Self::Row> + Clone,
@@ -94,7 +95,7 @@ pub(in crate::runtime) trait StateTableSource:
     }
 
     /// Gathers the page's rows, of which there is at least one, into the table's columns: those of
-    /// its state in the order the table declares them, then those of an ordering key.
+    /// its state in the order the table declares them, then those of a key its rows carry.
     fn columns(self, rows: Vec<Self::Row>, cancellation: &Cancellation) -> ReadResult<PageColumns>;
 
     /// Whether the branches the unit was found without really have no state in it. A unit whose
@@ -855,15 +856,11 @@ impl<S: StateTableSource> Examination<'_, S> {
         for index in filter.state_columns() {
             state.push(source.state_column(*index, values.clone())?);
         }
-        let mut ordering_key = Vec::with_capacity(filter.key_columns().len());
+        let mut key = Vec::with_capacity(filter.key_columns().len());
         for index in filter.key_columns() {
-            ordering_key.push(source.ordering_key_column(*index, values.clone())?);
+            key.push(source.key_column(*index, values.clone())?);
         }
-        let columns = ChunkColumns {
-            branch,
-            state,
-            ordering_key,
-        };
+        let columns = ChunkColumns { branch, state, key };
         let chunk = filter
             .chunk(condition.partition, columns, rows)
             .map_err(map_processor_filter_error)?;
@@ -902,7 +899,7 @@ impl<S: StateTableSource> Examination<'_, S> {
         let columns = ChunkColumns {
             branch,
             state: Vec::new(),
-            ordering_key: Vec::new(),
+            key: Vec::new(),
         };
         let chunk = condition
             .filter

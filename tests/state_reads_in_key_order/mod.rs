@@ -194,7 +194,9 @@ impl ReadTable {
             match column.scope {
                 StateTableColumnScope::Partition => partition_column = Some(index),
                 StateTableColumnScope::Branch => branch_columns.push(index),
-                StateTableColumnScope::State | StateTableColumnScope::OrderingKey => {}
+                StateTableColumnScope::State
+                | StateTableColumnScope::OrderingKey
+                | StateTableColumnScope::CorrelationKey => {}
             }
         }
         let partition_column = partition_column.assured("the scenario reads parametrized tables");

@@ -119,8 +119,8 @@ mod tests {
     use crate::{client_statement::suggest_client_statement, statement::parse_statement};
 
     const CORRELATOR: &str = "CREATE CORRELATOR pairs LEFT FROM readings RIGHT FROM labels \
-                              CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 5s ON \
-                              CORRELATION TIMEOUT";
+                              CORRELATE BY SCHEMA id_key LEFT INHERIT id RIGHT INHERIT id MATCH \
+                              EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT";
 
     #[test]
     fn every_role_label_names_its_role_and_no_kind_label_names_one() {

@@ -39,7 +39,7 @@ facts.
 | --- | --- | --- |
 | Vocabulary | State inspection models | Complete counts for `DESCRIBE` and WASM reads, flat state-table column scopes (`Partition`, `Branch`, `State`, `OrderingKey`), the positions of a state table (its lane, a branch by the order of its key's values, and a row in the order of its kind), the read origin and its `live` or `stored` stage, the typed refusal reasons (including `unknown_table`, `unknown_column`, `invalid_condition` with optional detail), the section/table identities of every processor kind, a WASM read's resolved selector, which keeps only a branch fingerprint, the key catalog a materialized relay's counts compare while keys move, and the three inspection capabilities' setting definitions. |
 | Language | Plexus | The `SHOW ... STATE` heads and the clauses they share: required `<table>`, optional `WHERE <condition>`, `LIMIT` with its `AFTER` continuation and `FORMAT` for the six flat state-table kinds (`ShowRelayMaterializedState`, `ShowProcessorState`), and the `FOR` selector for `ShowWasmProcessorState`. |
-| Engines and infrastructure | The VM frontend and runtime | Lowering `WHERE <condition>` under the state-table scope policy (`partition: U32`, `branch.<field>`, `state.<column>`, `ordering_key.<field>`) with Rust-style numeric literal type inference, compiling once before planning, and applying the predicate over the projected Arrow columns of at most 1,024 rows and keys at a time. |
+| Engines and infrastructure | The VM frontend and runtime | Lowering `WHERE <condition>` under the state-table scope policy (`partition: U32`, `branch.<field>`, `state.<column>`, `ordering_key.<field>`, `correlation_key.<field>`) with Rust-style numeric literal type inference, compiling once before planning, and applying the predicate over the projected Arrow columns of at most 1,024 rows and keys at a time. |
 | Engines and infrastructure | The client wire | The `StateInspection` FlatBuffers tables (`StateInspectionPage`, `StateTablePage`, and `StateInspectionRefused` with optional detail), the Row sections written straight from Arrow columns by the shared Row encoder, and the text and JSON projections of the same value. |
 | Engines and infrastructure | The interconnect | The operations a coordinator asks a unit's owner with: one bounded page of a state table for every kind that has one, the WASM state page, and the counts and key catalogs of `DESCRIBE`. |
 | Engines and infrastructure | The continuation codec | The canonical encoding of a read's cursor, per inspected kind, and the sealing that binds it to its read: the key each node derives from the cluster's continuation secret, the sealed token's layout, and opening a token only for the read it was sealed for. |
@@ -78,20 +78,20 @@ The head names the inspected entity by its Model kind, as every addressing state
 adds `MATERIALIZED` because materialized state is the one state a relay has. The six non-WASM
 statements require the table name (even for a kind with one table), accept an optional `WHERE`
 condition in place of `FOR`, and return one flat `StateTablePage`. Completion offers the tables of
-the named kind and the `WHERE` scopes (`partition`, `branch.`, `state.`, and `ordering_key.` on a
-reorderer's `pending` table). A statement reads the
-session's active domain and fails without one. Any node serves it: the node a session is attached
-to coordinates the read and asks the owners, so a state read is never forwarded to the leader.
-`DESCRIBE LICENSE` returns `StateInspectionPage` on the same envelope for the cluster's licensing
-state, and `SHOW OPERATIONS` for its waiting operations, both with no domain and no clauses.
-`SHOW OPERATIONS` is served by the leader.
+the named kind and the `WHERE` scopes (`partition`, `branch.`, `state.`, `ordering_key.` on a
+reorderer's `pending` table, and `correlation_key.` on a correlator's `left` and `right` tables). A
+statement reads the session's active domain and fails without one. Any node serves it: the node a
+session is attached to coordinates the read and asks the owners, so a state read is never forwarded
+to the leader. `DESCRIBE LICENSE` returns `StateInspectionPage` on the same envelope for the
+cluster's licensing state, and `SHOW OPERATIONS` for its waiting operations, both with no domain and
+no clauses. `SHOW OPERATIONS` is served by the leader.
 
 | Statement | State it reads | Tables / sections |
 | --- | --- | --- |
 | `SHOW RELAY ... MATERIALIZED STATE <table>` | The materialized row of every branch group | `record`: the relay's fields, then the row's low and high ingestion watermarks |
 | `SHOW DEDUPLICATOR ... STATE <table>` | The keys each branch remembers | `keys` |
 | `SHOW REORDERER ... STATE <table>` | The rows each route of a branch holds back | `pending` |
-| `SHOW CORRELATOR ... STATE <table>` | The records each side of a branch waits to match | `left`, `right` |
+| `SHOW CORRELATOR ... STATE <table>` | The records each side of a branch waits to match, each with the key it waits under | `left`, `right` |
 | `SHOW WINDOW PROCESSOR ... STATE <table>` | The inputs and metadata each branch's window retains | `rows`, `header`, `accumulators` |
 | `SHOW INFERENCER ... STATE <table>` | The record of state schema fields each branch carries | `header`; `state`, one row per branch with one typed column per state field |
 | `SHOW WASM PROCESSOR ... STATE` | The guest-state facts of each branch, with the revisions of its newest save and of the copies on the disk and each replica, and the guest's description of that save | None: typed WASM facts on `StateInspectionPage` |
@@ -119,6 +119,10 @@ Model against these scopes:
   ordered by, under the key schema's declared names, which may equal a `state.` column's name.
   Another table has no such column, so a condition reading one there is refused as
   `unknown_column`.
+- `correlation_key.<field>`: on a correlator's `left` and `right` tables, the fields of the key
+  each waiting record waits under, under the key schema's declared names, which may equal a
+  `state.` column's name. Another table has no such column, so a condition reading one there is
+  refused as `unknown_column`.
 
 Unadorned integer and float literals infer their exact width from surrounding context with
 compile-time range checking (defaulting to `I64` and `F64` when unconstrained), while typed field
@@ -408,11 +412,12 @@ again once `START` runs its branches.
   waiting operations, which have neither a domain nor a Model name.
 - **Table (`StateTablePage`).** Returned by `SHOW ... STATE <table>` for materialized relays,
   deduplicators, reorderers, correlators, window processors and inferencers. Carries the `table`
-  name, ordered flat `columns` (each pairing a typed scope — `Partition`, `Branch`, `State` or
-  `OrderingKey` — with its unmodified `SchemaField`, rendered as `partition`, `branch.<field>`,
-  `state.<column>` or `ordering_key.<field>`), verified unparametrized `NXRB` Row frames matching those columns positionally,
-  `rows` counting the rows returned in this reply, and an optional `continuation`. Unfiltered
-  totals, branch counts and resident memory live in `DESCRIBE`.
+  name, ordered flat `columns` (each pairing a typed scope — `Partition`, `Branch`, `State`,
+  `OrderingKey` or `CorrelationKey` — with its unmodified `SchemaField`, rendered as `partition`,
+  `branch.<field>`, `state.<column>`, `ordering_key.<field>` or `correlation_key.<field>`), verified
+  unparametrized `NXRB` Row frames matching those columns positionally, `rows` counting the rows
+  returned in this reply, and an optional `continuation`. Unfiltered totals, branch counts and
+  resident memory live in `DESCRIBE`.
 - **Page (`StateInspectionPage`).** Returned by `DESCRIBE LICENSE`, `SHOW OPERATIONS`, and
   `SHOW WASM PROCESSOR ... STATE`. Carries complete counts, unit count, ordered unit entries
   (owner, replicas, read origin, counts, sections or WASM facts), an optional continuation, and
@@ -423,11 +428,11 @@ again once `START` runs its branches.
 
 The text projection for `StateTablePage` prints the entity, `table: <name>`, `rows: <count>`, one
 compact JSON line per row keyed by each column's scoped display name (`partition`, `branch.<field>`,
-`state.<column>`, `ordering_key.<field>`), and `continuation: <token>` when the read has not come to
-its end. The JSON projection serializes the same value with `outcome: "table"`, `table`, `columns`,
-`frames`, `rows`, and `continuation`, with every cell typed identically to `StateInspectionPage`.
-Neither projection is a second report: both are rendered from the verified envelope, on the server,
-for the command's message.
+`state.<column>`, `ordering_key.<field>`, `correlation_key.<field>`), and `continuation: <token>`
+when the read has not come to its end. The JSON projection serializes the same value with `outcome:
+"table"`, `table`, `columns`, `frames`, `rows`, and `continuation`, with every cell typed
+identically to `StateInspectionPage`. Neither projection is a second report: both are rendered from
+the verified envelope, on the server, for the command's message.
 
 ## Continuations
 
@@ -651,7 +656,9 @@ schedule's output schemas for any result conversion whose type comes from the as
 - A field declared sensitive, and a sensitive field of a branch key, is a redacted cell in every
   read, local or remote; text renders it as `"<masked>"`.
 - A value derived from a sensitive field is redacted like it: a deduplicator key expression, a
-  reorderer order key or a window argument that reads one. An inferencer's state field declared
+  reorderer order key or a window argument that reads one. A correlator's `correlation_key.<field>`
+  columns carry the sensitivity the key schema declares, and a key field that can hold a value derived from
+  a sensitive field must be declared sensitive. An inferencer's state field declared
   sensitive is a redacted cell, and every state field's cell is redacted when any input or
   branch-key field is sensitive, while the lifecycle facts of its `header` stay visible.
 - The columns an inspection adds, watermarks, sequences, arrival and deadline times and the metadata

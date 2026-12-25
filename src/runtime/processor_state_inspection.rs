@@ -53,6 +53,8 @@ pub(crate) enum BranchStateReadError {
     Row,
     #[error("a held row's order key does not have the type its ordering expression produces")]
     OrderKey,
+    #[error("a correlator's key program does not produce every field of its key")]
+    CorrelationKey,
 }
 
 /// The logical Arrow payload bytes of one row view, as the row carrier measures payload.
@@ -93,6 +95,8 @@ impl HeldReordererBatch {
 pub(super) struct HeldCorrelatorRecord {
     pub(super) row: RuntimeRow,
     pub(super) received_at: Timestamp,
+    /// The key the record waits under, sharing the allocation of its group's key.
+    pub(super) key: CorrelationKeyValue,
 }
 
 /// What an inspection of one branch reads: what the branch held at the end of one of its events, as
@@ -179,6 +183,10 @@ impl RouteFlush {
 pub(super) struct CorrelatorHeldRows {
     pending_bytes: u64,
     side_input_bytes: u64,
+    key_bytes: u64,
+    /// A key program and how many key fields its output starts with; the fields name and type the
+    /// parts of the keys records wait under. Both sides construct the same schema.
+    key: Option<(Arc<VmCompiledProgram>, usize)>,
     left: HeldRowsSnapshot<HeldCorrelatorRecord>,
     right: HeldRowsSnapshot<HeldCorrelatorRecord>,
     max_time: Duration,
@@ -233,8 +241,17 @@ impl RelayProcessorNode {
                 })
             }
             RelayProcessorOperationNode::Correlator {
-                max_time, state, ..
-            } => HeldRowsView::correlator(state, *max_time),
+                max_time,
+                compiled_key_programs,
+                state,
+                ..
+            } => HeldRowsView::correlator(
+                state,
+                compiled_key_programs
+                    .as_deref()
+                    .map(|programs| (programs.left.program.clone(), programs.left.key_count)),
+                *max_time,
+            ),
             RelayProcessorOperationNode::Deduplicator { .. }
             | RelayProcessorOperationNode::WindowProcessor { .. }
             | RelayProcessorOperationNode::Junction { .. }
@@ -245,11 +262,17 @@ impl RelayProcessorNode {
 }
 
 impl HeldRowsView {
-    pub(super) fn correlator(state: &mut super::CorrelatorBranchState, max_time: Duration) -> Self {
+    pub(super) fn correlator(
+        state: &mut super::CorrelatorBranchState,
+        key: Option<(Arc<VmCompiledProgram>, usize)>,
+        max_time: Duration,
+    ) -> Self {
         let (left, right) = state.held_snapshots();
         Self::Correlator(CorrelatorHeldRows {
             pending_bytes: state.pending_storage_bytes(),
             side_input_bytes: state.retained_side_input_bytes(),
+            key_bytes: state.retained_key_bytes(),
+            key,
             left,
             right,
             max_time,
@@ -297,6 +320,7 @@ impl HeldRowsView {
         memory.add_private(self.pending_bytes());
         if let Self::Correlator(correlator) = self {
             memory.add_private(correlator.side_input_bytes);
+            memory.add_private(correlator.key_bytes);
         }
     }
 
@@ -533,6 +557,23 @@ fn reorderer_key_fields(
         return Err(Report::new(ProcessorStatePageError::Columns));
     };
     Ok(slice.to_vec())
+}
+
+/// The fields that name and type the parts of the keys a correlator's records wait under, in key
+/// schema order.
+fn correlator_key_fields(
+    held: &CorrelatorHeldRows,
+) -> error_stack::Result<Vec<FieldRef>, ProcessorStatePageError> {
+    let Some((program, count)) = &held.key else {
+        return Ok(Vec::new());
+    };
+    let fields = program
+        .output_schema
+        .fields()
+        .get(..*count)
+        .ok_or_else(|| Report::new(BranchStateReadError::CorrelationKey))
+        .change_context(ProcessorStatePageError::Columns)?;
+    Ok(fields.to_vec())
 }
 
 /// Takes the selected rows' payload values column by column from the shared batches they live in.

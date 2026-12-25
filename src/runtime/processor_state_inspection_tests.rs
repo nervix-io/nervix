@@ -30,9 +30,12 @@ use nonzero_ext::nonzero;
 
 use super::*;
 use crate::{
-    runtime::state_table_read::{
-        StateTablePage,
-        fixtures::{TableNode, column, layout, read_to_end, row_tenants, tenant},
+    runtime::{
+        state_table_filter::StateTableKey,
+        state_table_read::{
+            StateTablePage,
+            fixtures::{TableNode, column, layout, read_to_end, row_tenants, tenant},
+        },
     },
     runtime_ack::AckSet,
     runtime_schema::{RuntimeRecordMetadata, RuntimeValue, test_runtime_row},
@@ -269,18 +272,49 @@ fn pending_rows(page: &StateTablePage) -> Vec<PendingListed> {
     rows
 }
 
-/// The columns of one side of a correlator: the records' own, and the two the table adds.
-fn waiting_columns() -> [SchemaField; 4] {
+/// The columns of one side of a correlator: the records' own, the two the table adds, and the one
+/// field of the key the records wait under.
+fn waiting_columns() -> [SchemaField; 5] {
     [
         column("sequence", ParseAsType::U64),
         column("note", ParseAsType::String),
         column("received_at", ParseAsType::Datetime),
         column("timeout_at", ParseAsType::Datetime),
+        column("order_id", ParseAsType::String),
     ]
 }
 
+/// The key the record numbered `sequence` waits under.
+fn order_id(sequence: u64) -> String {
+    format!("o{sequence}")
+}
+
+/// What a correlator branch in `state` answers an inspection with. The key of its records is one
+/// text, `order_id`.
+fn waiting_view(state: &mut CorrelatorBranchState) -> HeldRowsView {
+    let programs = compile_correlator_key_programs(
+        &named("held_notifications"),
+        &test_correlation_key_plan(
+            "SET order_id = left.note",
+            "SET order_id = right.note",
+            &[OptionalTestField {
+                name: "order_id",
+                ty: ParseAsType::String,
+                optional: false,
+            }],
+        ),
+        &row_schema(),
+        &row_schema(),
+        None,
+        nervix_vm::VmSettings::default(),
+    )
+    .assured("the fixture's correlation key compiles");
+    let key = (programs.left.program.clone(), programs.left.key_count);
+    HeldRowsView::correlator(state, Some(key), MAX_TIME)
+}
+
 /// The numbers the records of a correlator's `page` carry themselves. The record numbered `n`
-/// arrived at `n` ns and waits for [`MAX_TIME`].
+/// arrived at `n` ns, waits for [`MAX_TIME`] and shows the key it waits under.
 fn waiting_records(page: &StateTablePage) -> Vec<u64> {
     let Some(batch) = page.batches.first() else {
         return Vec::new();
@@ -288,12 +322,14 @@ fn waiting_records(page: &StateTablePage) -> Vec<u64> {
     let sequences = batch.column(0).as_primitive::<UInt64Type>();
     let received = batch.column(2).as_primitive::<TimestampNanosecondType>();
     let timeouts = batch.column(3).as_primitive::<TimestampNanosecondType>();
+    let orders = batch.column(4).as_string::<i32>();
     for (row, sequence) in sequences.values().iter().enumerate() {
         assert_eq!(at(received.value(row)), arrived(*sequence));
         assert_eq!(
             at(timeouts.value(row)),
             checked_add_duration_to_timestamp(arrived(*sequence), MAX_TIME)
         );
+        assert_eq!(orders.value(row), order_id(*sequence));
     }
     sequences.values().to_vec()
 }
@@ -321,7 +357,8 @@ fn wait_on(
         };
         let waiting =
             CorrelatorPendingMessage::arriving(arrived(sequence), message, inputs.clone());
-        state.wait_on(side, waiting);
+        let key = CorrelationKeyValue::new(vec![ReorderKeyPart::Utf8(order_id(sequence))]);
+        state.wait_on(side, key, waiting);
     }
 }
 
@@ -543,10 +580,10 @@ async fn a_read_of_one_side_goes_on_while_its_records_come_and_go() {
     let mut acme = CorrelatorBranchState::default();
     wait_on(&mut acme, CorrelatorSide::Left, 1..5, NOTE);
     wait_on(&mut acme, CorrelatorSide::Right, 5..6, NOTE);
-    let shown = unit.run("acme", HeldRowsView::correlator(&mut acme, MAX_TIME));
+    let shown = unit.run("acme", waiting_view(&mut acme));
     let mut beta = CorrelatorBranchState::default();
     wait_on(&mut beta, CorrelatorSide::Right, 7..9, NOTE);
-    let _beta = unit.run("beta", HeldRowsView::correlator(&mut beta, MAX_TIME));
+    let _beta = unit.run("beta", waiting_view(&mut beta));
 
     for rows in 1..=4 {
         let right = unit
@@ -575,7 +612,7 @@ async fn a_read_of_one_side_goes_on_while_its_records_come_and_go() {
     let given_up = acme.take_timed_out(MAX_TIME, at(603));
     assert_eq!(given_up.len(), 3);
     wait_on(&mut acme, CorrelatorSide::Left, 10..12, NOTE);
-    shown.send_replace(HeldRowsView::correlator(&mut acme, MAX_TIME));
+    shown.send_replace(waiting_view(&mut acme));
     read.bounds.rows = NonZeroUsize::MAX;
     let executor = unit.node.runtime.inspection_executor();
     let pages = unit.node.pages(executor, read).await;
@@ -587,6 +624,36 @@ async fn a_read_of_one_side_goes_on_while_its_records_come_and_go() {
         rest.positions,
         StateTableRowPositions::HeldRecords(vec![4, 5, 6])
     );
+}
+
+/// A condition reads the key that a row is ordered by or waits under, which its table keeps apart
+/// from the row's state.
+#[nervix_primitives::test]
+async fn a_condition_reads_the_key_that_held_rows_carry() {
+    let conditions = ["ordering_key.rank = 10", "correlation_key.order_id = 'o1'"];
+    for (held, condition) in holding(NOTE).into_iter().zip(conditions) {
+        let node = &held.unit.node;
+        let (_, state) = held
+            .columns
+            .split_last()
+            .assured("the last column of either table is its key");
+        let key = StateTableKey::of_section(held.section, &held.columns[state.len()..]);
+        let table = node.section(held.section);
+        let mut read = node.read(&table, &layout(&held.columns));
+        read.condition = Some(node.keyed_condition(condition, state, key));
+        let page = node.next_page(&mut read).await;
+        let batch = page
+            .batches
+            .first()
+            .assured("both branches hold such a row");
+        let sequences = batch.column(0).as_primitive::<UInt64Type>().values();
+        let kept: Vec<_> = row_tenants(&page)
+            .into_iter()
+            .zip(sequences.iter().copied())
+            .collect();
+        let expected = [("acme", 1), ("beta", 1)];
+        assert_eq!(kept, expected.map(|(name, row)| (name.to_owned(), row)));
+    }
 }
 
 /// A unit that still restores its branches refuses a page and a count without asking any of them,
@@ -725,6 +792,37 @@ async fn a_key_part_outside_its_column_type_fails_the_page() {
     );
 }
 
+/// A record whose key lacks a field that its table announces fails the page.
+#[nervix_primitives::test]
+async fn a_key_without_every_field_fails_the_page() {
+    let unit = HoldingUnit::of_tenants(ModelKind::Correlator, ["acme"]);
+    let mut acme = CorrelatorBranchState::default();
+    let message = RelayMessage {
+        key: None,
+        record: batch(0..1, NOTE)
+            .0
+            .runtime_row(0)
+            .assured("the batch was built with one row"),
+        acks: AckSet::empty(),
+    };
+    let inputs = acme.side_inputs(ahash::HashMap::default());
+    let waiting = CorrelatorPendingMessage::arriving(arrived(0), message, inputs);
+    acme.wait_on(
+        CorrelatorSide::Left,
+        CorrelationKeyValue::new(Vec::new()),
+        waiting,
+    );
+    let _acme = unit.run("acme", waiting_view(&mut acme));
+    let refused = unit
+        .node
+        .section_refusal(ProcessorStateSection::Left, &waiting_columns())
+        .await;
+    assert!(
+        matches!(refused.current_context(), ProcessorStatePageError::Columns),
+        "the record names no order, found {refused:?}"
+    );
+}
+
 /// A count covers what every branch holds on every route, and the memory behind it once, however
 /// many routes hold the same rows.
 #[nervix_primitives::test]
@@ -774,9 +872,9 @@ async fn a_count_takes_the_batch_that_waiting_records_share_once() {
     wait_on(&mut acme, CorrelatorSide::Right, 20..21, NOTE);
     let given_up = acme.take_timed_out(MAX_TIME, at(602));
     assert_eq!(given_up.len(), 2);
-    let _acme = unit.run("acme", HeldRowsView::correlator(&mut acme, MAX_TIME));
+    let _acme = unit.run("acme", waiting_view(&mut acme));
     let mut beta = CorrelatorBranchState::default();
-    let _beta = unit.run("beta", HeldRowsView::correlator(&mut beta, MAX_TIME));
+    let _beta = unit.run("beta", waiting_view(&mut beta));
 
     let counts = unit
         .node
@@ -857,7 +955,7 @@ fn holding(width: usize) -> [Holding; 2] {
         reorderer.run(name, held_view(&mut taken(one_batch(0..EACH), width)));
         let mut state = CorrelatorBranchState::default();
         wait_on(&mut state, CorrelatorSide::Left, 0..EACH, width);
-        correlator.run(name, HeldRowsView::correlator(&mut state, MAX_TIME));
+        correlator.run(name, waiting_view(&mut state));
     }
     [
         Holding {

@@ -2034,6 +2034,7 @@ impl Runtime {
                 placement: placement.clone(),
                 state,
                 owner: true,
+                asked_by: None,
             },
             after_lsm.map(|lsm| {
                 nervix_models::CheckpointRevision::new(placement.checkpoint_lineage.current(), lsm)
@@ -2045,7 +2046,8 @@ impl Runtime {
     /// What the live state `state` publishes for `placement` when its revision is after
     /// `after_lsm`, encoded from its current generation. Materialized state travels as a sealed
     /// stream, a guest's save is copied as the bytes the guest returned, a lifecycle is already held,
-    /// and a reorderer's held rows are read from the store, so none of them has one.
+    /// an inferencer's tensors are encoded as they are stored, and a reorderer's held rows are read
+    /// from the store, so none of them has one.
     async fn live_state_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2065,10 +2067,6 @@ impl Runtime {
                     .change_context_lazy(capture)?;
                 Ok(snapshot.after(after_lsm))
             }
-            ReplicatedState::Inferencer(state) => state
-                .snapshot_after(after_lsm, &self.inner.executor)
-                .await
-                .change_context_lazy(capture),
             ReplicatedState::WindowProcessor(state) => state
                 .snapshot_after(after_lsm, &self.inner.executor)
                 .await
@@ -2086,6 +2084,7 @@ impl Runtime {
             // Held rows can exceed what one memory class holds, so they are stored in pieces and
             // never encoded here.
             ReplicatedState::WasmProcessor(_)
+            | ReplicatedState::Inferencer(_)
             | ReplicatedState::MaterializedRelay(_)
             | ReplicatedState::Reorderer(_)
             | ReplicatedState::BranchLru(_) => Ok(None),
@@ -2708,6 +2707,7 @@ impl Runtime {
         let state = Arc::new(
             ReplicatedInferencerState::new(placement.clone(), initial, plan, executor)
                 .await?
+                .assigned(self.state_assignment_for_unit(&placement.unit_ref()))
                 .account(self, |generation, memory| {
                     if let Some(generation) = &generation.value {
                         memory.add_private(generation.generation.held_bytes());

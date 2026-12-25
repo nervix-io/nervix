@@ -57,7 +57,7 @@ impl Runtime {
             (ModelKind::Reorderer, ProcessorStateSection::Pending) => {
                 let source = PendingTable {
                     unit,
-                    key_fields: None,
+                    key: RowKeyFields::default(),
                 };
                 read_page(executor, source, branches, read, progress).await
             }
@@ -65,6 +65,7 @@ impl Runtime {
                 let source = WaitingTable {
                     unit,
                     side: CorrelatorSide::Left,
+                    key: RowKeyFields::default(),
                 };
                 read_page(executor, source, branches, read, progress).await
             }
@@ -72,6 +73,7 @@ impl Runtime {
                 let source = WaitingTable {
                     unit,
                     side: CorrelatorSide::Right,
+                    key: RowKeyFields::default(),
                 };
                 read_page(executor, source, branches, read, progress).await
             }
@@ -240,11 +242,99 @@ fn unanswered_unit(error: Report<BranchStateReadError>) -> Report<ProcessorState
     error.change_context(context)
 }
 
+/// The fields of the key that each row of a table carries beside its state, as the first branch the
+/// page opened names them.
+#[derive(Default)]
+struct RowKeyFields(Option<Vec<FieldRef>>);
+
+impl RowKeyFields {
+    /// Takes the fields the next branch names, and tells how many they are. One unit runs one
+    /// program for all of its branches, so they agree on the key's fields.
+    fn agree(&mut self, fields: Vec<FieldRef>) -> ReadResult<usize> {
+        let parts = fields.len();
+        match &self.0 {
+            Some(named) if *named != fields => {
+                return Err(Report::new(ProcessorStatePageError::Columns));
+            }
+            Some(_) => {}
+            None => self.0 = Some(fields),
+        }
+        Ok(parts)
+    }
+
+    /// The fields. A page has no row before it has opened a branch.
+    fn named(&self) -> &[FieldRef] {
+        self.0.as_deref().unwrap_or_default()
+    }
+
+    /// Adds to `charge` what a page allocates for the `key` of a row.
+    fn charge(
+        &self,
+        key: &[ReorderKeyPart],
+        mut charge: RowCharge,
+        first: bool,
+    ) -> ReadResult<RowCharge> {
+        for (field, part) in self.named().iter().zip(key) {
+            let values = page_memory::add(page_memory::slots::<u64>(1)?, part.value_bytes())?;
+            // A decimal's column is wider than the one slot any other scalar takes.
+            charge.body = page_memory::add(charge.body, values.max(part.projected_bytes()))?;
+            charge.columns = page_memory::add(
+                charge.columns,
+                page_memory::key_part(part, field.data_type(), first)?,
+            )?;
+        }
+        Ok(charge)
+    }
+
+    /// The field at `index` of each of `keys`, for a condition that reads it.
+    fn column<'a>(
+        &self,
+        index: usize,
+        keys: impl ExactSizeIterator<Item = &'a [ReorderKeyPart]> + Clone,
+    ) -> ReadResult<TypedArray> {
+        let field = self
+            .named()
+            .get(index)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
+        let column = key_values(index, field, keys)?;
+        typed_array_from_arrow(column).map_err(map_processor_filter_error)
+    }
+
+    /// Appends every field of `keys` to a page's `columns`.
+    fn append<'a>(
+        &self,
+        columns: &mut Vec<ArrayRef>,
+        keys: impl ExactSizeIterator<Item = &'a [ReorderKeyPart]> + Clone,
+        cancellation: &Cancellation,
+    ) -> ReadResult<()> {
+        for (index, field) in self.named().iter().enumerate() {
+            cancellation
+                .check()
+                .change_context(ProcessorStatePageError::Admission)?;
+            columns.push(key_values(index, field, keys.clone())?);
+        }
+        Ok(())
+    }
+}
+
+/// The part at `index` of each of `keys`, as a column of `field`. A table lists no row whose key
+/// has other than one part for each field.
+fn key_values<'a>(
+    index: usize,
+    field: &FieldRef,
+    keys: impl ExactSizeIterator<Item = &'a [ReorderKeyPart]> + Clone,
+) -> ReadResult<ArrayRef> {
+    let count = keys.len();
+    let parts = keys.map(|key| &key[index]);
+    named_key_column(field.data_type(), parts, count)
+        .change_context(ProcessorStatePageError::Columns)
+}
+
 /// The rows a reorderer holds back.
 struct PendingTable {
     unit: HeldUnit,
-    /// The fields of the ordering key, as the first branch the page opened names them.
-    key_fields: Option<Vec<FieldRef>>,
+    /// The key the rows are ordered by.
+    key: RowKeyFields,
 }
 
 /// What one branch of a reorderer holds back.
@@ -448,12 +538,7 @@ impl StateTableSource for PendingTable {
             Opened::Absent => return Ok(Opened::Absent),
             Opened::Full => return Ok(Opened::Full),
         };
-        let fields = reorderer_key_fields(&held)?;
-        let key_parts = fields.len();
-        // One unit runs one program for all of its branches, so they agree on the key's fields.
-        if *self.key_fields.get_or_insert_with(|| fields.clone()) != fields {
-            return Err(Report::new(ProcessorStatePageError::Columns));
-        }
+        let key_parts = self.key.agree(reorderer_key_fields(&held)?)?;
         let mut listing = 0;
         for route in held.routes.as_deref().unwrap_or_default() {
             listing = listing.max(listing_charge(&route.batches)?);
@@ -487,21 +572,14 @@ impl StateTableSource for PendingTable {
     fn charge(&self, row: &PendingRow, bytes: u64, first: bool) -> ReadResult<RowCharge> {
         let timing = page_memory::slots::<i64>(2)?;
         let metadata = page_memory::add(timing, page_memory::slots::<u32>(1)?)?;
-        let mut columns = page_memory::add(
-            page_memory::payload_row(&row.row, first)?,
-            page_memory::fixed_columns(metadata, 3, first)?,
-        )?;
-        let mut body = page_memory::add(bytes, metadata)?;
-        for (field, part) in self.named_key_fields().iter().zip(row.key()) {
-            let values = page_memory::add(page_memory::slots::<u64>(1)?, part.value_bytes())?;
-            // A decimal's column is wider than the one slot any other scalar takes.
-            body = page_memory::add(body, values.max(part.projected_bytes()))?;
-            columns = page_memory::add(
-                columns,
-                page_memory::key_part(part, field.data_type(), first)?,
-            )?;
-        }
-        Ok(RowCharge { columns, body })
+        let charge = RowCharge {
+            columns: page_memory::add(
+                page_memory::payload_row(&row.row, first)?,
+                page_memory::fixed_columns(metadata, 3, first)?,
+            )?,
+            body: page_memory::add(bytes, metadata)?,
+        };
+        self.key.charge(row.key(), charge, first)
     }
 
     /// The columns of the rows' own schema, then their route, received time and release deadline.
@@ -528,20 +606,12 @@ impl StateTableSource for PendingTable {
         column.map_err(map_processor_filter_error)
     }
 
-    fn ordering_key_column<'a>(
+    fn key_column<'a>(
         &'a self,
         index: usize,
         rows: impl ExactSizeIterator<Item = &'a PendingRow> + Clone,
     ) -> ReadResult<TypedArray> {
-        let field = self
-            .named_key_fields()
-            .get(index)
-            .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
-        let count = rows.len();
-        let parts = rows.map(|row| &row.key()[index]);
-        let column = named_key_column(field.data_type(), parts, count)
-            .change_context(ProcessorStatePageError::Columns)?;
-        typed_array_from_arrow(column).map_err(map_processor_filter_error)
+        self.key.column(index, rows.map(PendingRow::key))
     }
 
     /// Appends the output route, the received time and the release deadline, then every field of
@@ -559,23 +629,9 @@ impl StateTableSource for PendingTable {
         columns.push(StdArc::new(output));
         columns.push(timestamp_column(rows.iter().map(|row| row.received_at)));
         columns.push(timestamp_column(rows.iter().map(|row| row.release_at)));
-        for (index, field) in self.named_key_fields().iter().enumerate() {
-            cancellation
-                .check()
-                .change_context(ProcessorStatePageError::Admission)?;
-            let parts = rows.iter().map(|row| &row.key()[index]);
-            let column = named_key_column(field.data_type(), parts, rows.len())
-                .change_context(ProcessorStatePageError::Columns)?;
-            columns.push(column);
-        }
+        self.key
+            .append(&mut columns, rows.iter().map(PendingRow::key), cancellation)?;
         Ok(columns.into())
-    }
-}
-
-impl PendingTable {
-    /// The fields of the ordering key. A page has no row before it has opened a branch.
-    fn named_key_fields(&self) -> &[FieldRef] {
-        self.key_fields.as_deref().unwrap_or_default()
     }
 }
 
@@ -583,12 +639,16 @@ impl PendingTable {
 struct WaitingTable {
     unit: HeldUnit,
     side: CorrelatorSide,
+    /// The key the records wait under, which both sides construct from one schema.
+    key: RowKeyFields,
 }
 
 /// What waits on that side in one branch.
 struct WaitingBranch {
     records: HeldRowsSnapshot<HeldCorrelatorRecord>,
     max_time: Duration,
+    /// How many parts the key of a record has.
+    key_parts: usize,
     /// Holds the list of the records while the page goes through them.
     _listing: Reservation,
 }
@@ -596,6 +656,8 @@ struct WaitingBranch {
 /// One record that waits for a partner.
 struct WaitingRow {
     row: RuntimeRow,
+    /// The key the record waits under, shared with the correlator's group of that key.
+    key: CorrelationKeyValue,
     received_at: Timestamp,
     timeout_at: Timestamp,
 }
@@ -617,6 +679,7 @@ impl StateTableSource for WaitingTable {
             Opened::Absent => return Ok(Opened::Absent),
             Opened::Full => return Ok(Opened::Full),
         };
+        let key_fields = correlator_key_fields(&held)?;
         let records = match self.side {
             CorrelatorSide::Left => held.left,
             CorrelatorSide::Right => held.right,
@@ -624,6 +687,7 @@ impl StateTableSource for WaitingTable {
         if records.is_empty() {
             return Ok(Opened::Absent);
         }
+        let key_parts = self.key.agree(key_fields)?;
         let listing = limits
             .charging
             .reserve(executor, MemoryClass::Bulk, listing_charge(&records)?)
@@ -632,6 +696,7 @@ impl StateTableSource for WaitingTable {
             Some(listing) => Opened::Held(WaitingBranch {
                 records,
                 max_time: held.max_time,
+                key_parts,
                 _listing: listing,
             }),
             None => Opened::Full,
@@ -650,11 +715,16 @@ impl StateTableSource for WaitingTable {
             records.drain(..passed);
         }
         records.into_iter().map(move |(entry, held)| {
+            if held.key.parts().len() != branch.key_parts {
+                let incomplete = Report::new(BranchStateReadError::CorrelationKey);
+                return Err(incomplete.change_context(ProcessorStatePageError::Columns));
+            }
             let timeout_at = checked_add_duration_to_timestamp(held.received_at, branch.max_time);
             Ok(RowStep::Row {
                 position: HeldRecordNumber(entry.number()),
                 row: WaitingRow {
                     row: held.row.clone(),
+                    key: held.key.clone(),
                     received_at: held.received_at,
                     timeout_at,
                 },
@@ -668,13 +738,14 @@ impl StateTableSource for WaitingTable {
 
     fn charge(&self, row: &WaitingRow, bytes: u64, first: bool) -> ReadResult<RowCharge> {
         let timing = page_memory::slots::<i64>(2)?;
-        Ok(RowCharge {
+        let charge = RowCharge {
             columns: page_memory::add(
                 page_memory::payload_row(&row.row, first)?,
                 page_memory::fixed_columns(timing, 2, first)?,
             )?,
             body: page_memory::add(bytes, timing)?,
-        })
+        };
+        self.key.charge(row.key.parts(), charge, first)
     }
 
     /// The columns of the records' own schema, then when each arrived and stops waiting.
@@ -698,6 +769,16 @@ impl StateTableSource for WaitingTable {
         column.map_err(map_processor_filter_error)
     }
 
+    fn key_column<'a>(
+        &'a self,
+        index: usize,
+        rows: impl ExactSizeIterator<Item = &'a WaitingRow> + Clone,
+    ) -> ReadResult<TypedArray> {
+        self.key.column(index, rows.map(|row| row.key.parts()))
+    }
+
+    /// Appends when each record arrived and stops waiting, then every field of the key it waits
+    /// under, which the table names in its `correlation_key` scope.
     fn columns(
         self,
         rows: Vec<WaitingRow>,
@@ -709,6 +790,8 @@ impl StateTableSource for WaitingTable {
         let mut columns = payload_columns(rows.iter().map(|row| &row.row))?;
         columns.push(timestamp_column(rows.iter().map(|row| row.received_at)));
         columns.push(timestamp_column(rows.iter().map(|row| row.timeout_at)));
+        let keys = rows.iter().map(|row| row.key.parts());
+        self.key.append(&mut columns, keys, cancellation)?;
         Ok(columns.into())
     }
 }

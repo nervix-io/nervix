@@ -21,6 +21,7 @@ Feature: A failover names every state no replica keeps
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( tenant string, sequence integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE SCHEMA sequence_key ( sequence I64 );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_tenant;
       CREATE RELAY settlements SCHEMA notification PARAMETRIZED BY by_tenant;
@@ -43,7 +44,7 @@ Feature: A failover names every state no replica keeps
       CREATE CORRELATOR settle_notifications
         LEFT FROM incoming
         RIGHT FROM settlements
-        CORRELATE WHERE left.sequence = right.sequence
+        CORRELATE BY SCHEMA sequence_key LEFT INHERIT sequence RIGHT INHERIT sequence
         MATCH EARLIEST
         MAX TIME 1h
         ON CORRELATION TIMEOUT DROP, DROP

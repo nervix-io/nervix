@@ -27,7 +27,7 @@ use nervix_models::{
 use ordered_float::OrderedFloat;
 use serde_json::{Number as JsonNumber, Value as JsonValue};
 
-use crate::runtime_schema::RuntimeValue;
+use crate::{runtime::state_table_filter::StateTableKey, runtime_schema::RuntimeValue};
 
 /// Which partition owner(s) a state-table read must contact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -429,16 +429,21 @@ pub(super) fn extract_decimal(expr: &Expression, digits: DecimalDigits) -> Optio
 /// - when parametrized: `partition` (`U32`), every `branch.<field>`, then every `state.<column>`.
 /// - when unparametrized: every `state.<column>`.
 ///
-/// A reorderer's `pending` table ends with every `ordering_key.<field>` of `ordering_key`, the
-/// fields of the key its rows are ordered by, which every other table leaves empty.
+/// A keyed table ends with every field of `key`, the key its rows carry: a reorderer's `pending`
+/// table its `ordering_key.<field>` columns and a correlator's `left` and `right` tables their
+/// `correlation_key.<field>` columns. Every other table has no key.
 pub(crate) fn state_table_columns(
     parametrized: bool,
     branch_fields: &[SchemaField],
     state_fields: &[SchemaField],
-    ordering_key: &[SchemaField],
+    key: Option<StateTableKey<'_>>,
 ) -> Vec<StateTableColumn> {
+    let key_fields = match key {
+        Some(key) => key.fields,
+        None => &[],
+    };
     let capacity =
-        usize::from(parametrized) + branch_fields.len() + state_fields.len() + ordering_key.len();
+        usize::from(parametrized) + branch_fields.len() + state_fields.len() + key_fields.len();
     let mut columns = Vec::with_capacity(capacity);
     if parametrized {
         columns.push(StateTableColumn {
@@ -463,11 +468,13 @@ pub(crate) fn state_table_columns(
             field: field.clone(),
         });
     }
-    for field in ordering_key {
-        columns.push(StateTableColumn {
-            scope: StateTableColumnScope::OrderingKey,
-            field: field.clone(),
-        });
+    if let Some(key) = key {
+        for field in key.fields {
+            columns.push(StateTableColumn {
+                scope: key.scope.column_scope(),
+                field: field.clone(),
+            });
+        }
     }
     columns
 }
@@ -886,7 +893,7 @@ mod tests {
         let branch = vec![field("tenant", ParseAsType::String)];
         let state = vec![field("txn_id", ParseAsType::I64)];
 
-        let param_cols = state_table_columns(true, &branch, &state, &[]);
+        let param_cols = state_table_columns(true, &branch, &state, None);
         assert_eq!(
             param_cols
                 .iter()
@@ -895,7 +902,7 @@ mod tests {
             vec!["partition", "branch.tenant", "state.txn_id"]
         );
 
-        let unparam_cols = state_table_columns(false, &[], &state, &[]);
+        let unparam_cols = state_table_columns(false, &[], &state, None);
         assert_eq!(
             unparam_cols
                 .iter()

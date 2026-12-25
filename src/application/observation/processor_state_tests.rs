@@ -13,9 +13,16 @@
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 
-use nervix_models::StateTableColumnScope;
+use nervix_models::{StateTableColumn, StateTableColumnScope};
 
 use super::{super::state_table_plan::state_table_columns, *};
+use crate::runtime::state_table_filter::StateTableKey;
+
+/// The columns the table of `layout` shows when its processor is unparametrized.
+fn unparametrized_columns(layout: &SectionLayout) -> Vec<StateTableColumn> {
+    let key = StateTableKey::of_section(layout.section, &layout.key);
+    state_table_columns(false, &[], &layout.complete_fields, key)
+}
 
 #[test]
 fn bolero_named_key_inspection_preserves_declared_fields_and_timestamp() {
@@ -167,7 +174,7 @@ fn bolero_ordering_key_inspection_keeps_the_row_its_key_and_timing_apart() {
             }
             assert_eq!(layout.complete_fields, state);
 
-            let columns = state_table_columns(false, &[], &layout.complete_fields, &layout.key);
+            let columns = unparametrized_columns(&layout);
             assert_eq!(columns.len(), state.len() + key.len());
             let (state_columns, key_columns) = columns.split_at(state.len());
             for (column, field) in state_columns.iter().zip(&state) {
@@ -187,6 +194,61 @@ fn bolero_ordering_key_inspection_keeps_the_row_its_key_and_timing_apart() {
                 );
             }
         });
+}
+
+/// A correlator's `left` and `right` tables keep each waiting record, its timing columns and the
+/// key it waits under apart however their names coincide: the `state` columns are the record's
+/// fields, then `received_at` and `timeout_at` under the first names the record leaves free, and
+/// the `correlation_key` columns follow under the key schema's exact names, in schema order.
+#[test]
+fn correlator_sides_keep_the_record_its_key_and_timing_apart() {
+    let field = |name: &str, ty: ParseAsType, optional: bool| SchemaField {
+        name: nervix_models::FieldName::parse(name).expect("valid field name"),
+        ty,
+        optional,
+        sensitive: false,
+    };
+    let payload = vec![
+        field("order_id", ParseAsType::String, false),
+        field("received_at", ParseAsType::I64, false),
+    ];
+    let key = vec![
+        field("order_id", ParseAsType::String, false),
+        field("received_at", ParseAsType::I64, true),
+    ];
+    let cancellation = nervix_execution::Cancellation::cooperative();
+    for section in [ProcessorStateSection::Left, ProcessorStateSection::Right] {
+        let mut layout = SectionLayout {
+            section,
+            payload: payload.clone(),
+            complete_fields: Vec::new(),
+            key: key.clone(),
+            sensitive_keys: Vec::new(),
+        };
+        layout.complete_fields = section_fields(&layout, &[], &cancellation)
+            .expect("a correlator side names its state columns");
+        let mut state = payload.clone();
+        state.push(field("received_at_1", ParseAsType::Datetime, false));
+        state.push(field("timeout_at", ParseAsType::Datetime, false));
+        assert_eq!(layout.complete_fields, state);
+
+        let columns = unparametrized_columns(&layout);
+        let display: Vec<String> = columns.iter().map(|column| column.display_name()).collect();
+        assert_eq!(
+            display,
+            [
+                "state.order_id",
+                "state.received_at",
+                "state.received_at_1",
+                "state.timeout_at",
+                "correlation_key.order_id",
+                "correlation_key.received_at",
+            ]
+        );
+        for column in &columns[state.len()..] {
+            assert_eq!(column.scope, StateTableColumnScope::CorrelationKey);
+        }
+    }
 }
 
 /// A processor whose unit task has not restored its branches yet refuses the read as `not_ready`,

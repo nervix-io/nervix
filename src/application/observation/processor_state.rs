@@ -47,15 +47,15 @@ pub(super) mod partition;
 
 /// One section of a processor's state: which section it is, the payload fields its rows carry, the
 /// complete disambiguated `state` columns for `WHERE` and flat-table presentation, for a reorderer
-/// the fields of its ordering key, which its rows carry after every `state` column, and for a
-/// window whether each evaluated argument carries sensitive input.
+/// or a correlator side the fields of its key, which its rows carry after every `state` column, and
+/// for a window whether each evaluated argument carries sensitive input.
 #[derive(Debug, Clone)]
 pub(super) struct SectionLayout {
     pub(super) section: ProcessorStateSection,
     payload: Vec<SchemaField>,
     pub(super) complete_fields: Vec<SchemaField>,
-    /// The fields of a reorderer's key, as its key schema declares them: the table's
-    /// `ordering_key` columns, under their declared names.
+    /// The fields of a reorderer's or a correlator side's key, as its key schema declares them:
+    /// the table's `ordering_key` or `correlation_key` columns, under their declared names.
     pub(super) key: Vec<SchemaField>,
     sensitive_keys: Vec<bool>,
 }
@@ -134,6 +134,8 @@ fn section_fields(
         | ProcessorStateSection::Accumulators
         | ProcessorStateSection::State => {}
         ProcessorStateSection::Left | ProcessorStateSection::Right => {
+            // The timing columns; the key a record waits under is the table's `correlation_key`
+            // columns, which keep their declared names apart from these.
             appended.push((
                 "received_at".to_string(),
                 ParseAsType::Datetime,
@@ -205,11 +207,16 @@ fn processor_layout(
                 .ok_or(StateInspectionRejection::UnknownEntity)?;
             let left = relay_schema_fields(schedule, correlator.config.left.relays())?;
             let right = relay_schema_fields(schedule, correlator.config.right.relays())?;
+            let key = schedule
+                .configured::<CreateSchema>(&correlator.config.correlate_by.schema)
+                .ok_or(StateInspectionRejection::NotReady)?
+                .fields
+                .clone();
             let mut left_section = SectionLayout {
                 section: ProcessorStateSection::Left,
                 payload: left,
                 complete_fields: Vec::new(),
-                key: Vec::new(),
+                key: key.clone(),
                 sensitive_keys: Vec::new(),
             };
             left_section.complete_fields = section_fields(&left_section, &[], &cancellation)?;
@@ -217,7 +224,7 @@ fn processor_layout(
                 section: ProcessorStateSection::Right,
                 payload: right,
                 complete_fields: Vec::new(),
-                key: Vec::new(),
+                key,
                 sensitive_keys: Vec::new(),
             };
             right_section.complete_fields = section_fields(&right_section, &[], &cancellation)?;

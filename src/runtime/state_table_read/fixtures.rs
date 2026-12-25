@@ -69,7 +69,7 @@ use crate::{
         publish_state_identity,
         state_inspection_exchange::stream_state_table_page,
         state_store::generation::CheckpointMetadata,
-        state_table_filter::{CompiledStateTableFilter, StateTableScopes},
+        state_table_filter::{CompiledStateTableFilter, StateTableKey, StateTableScopes},
         string_branch_key, test_execution_revision,
         test_fixtures::CpuPlace,
         test_parametrization, test_schema,
@@ -671,6 +671,17 @@ impl TableNode {
         condition: &str,
         state: &[SchemaField],
     ) -> ProcessorStateTableFilter {
+        self.keyed_condition(condition, state, None)
+    }
+
+    /// Compiles `condition` over the branches of the node, the state columns `state` and the `key`
+    /// that the table's rows carry beside their state.
+    pub(in crate::runtime) fn keyed_condition(
+        &self,
+        condition: &str,
+        state: &[SchemaField],
+        key: Option<StateTableKey<'_>>,
+    ) -> ProcessorStateTableFilter {
         let mut branch = Vec::new();
         if self.partition.is_some() {
             branch.push(column("tenant", ParseAsType::String));
@@ -679,7 +690,7 @@ impl TableNode {
             parametrized: self.partition.is_some(),
             branch: &branch,
             state,
-            ordering_key: &[],
+            key,
         };
         let filter = CompiledStateTableFilter::compile(&expression(condition), scopes, None)
             .assured("the test's condition reads columns of the table");

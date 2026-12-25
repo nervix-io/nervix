@@ -59,7 +59,7 @@ Feature: State reads in key order
       CREATE CORRELATOR match_orders
         LEFT FROM incoming
         RIGHT FROM payments
-        CORRELATE WHERE left.txn_id = right.txn_id
+        CORRELATE BY SCHEMA txn LEFT INHERIT txn_id RIGHT INHERIT txn_id
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP
@@ -124,6 +124,199 @@ Feature: State reads in key order
       | CORRELATOR match_orders STATE left        | txn_id | received_at |
       | WINDOW PROCESSOR recent_events STATE rows | txn_id | sequence    |
       | INFERENCER running STATE state            |        |             |
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: The accumulators of a window and the times and keys of held rows are read piece by piece on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, user_id I64, txn_id I64 );
+      CREATE SCHEMA payment ( tenant STRING, user_id I64, txn_id I64, amount I64 );
+      CREATE SCHEMA paid ( txn_id I64, amount I64 );
+      CREATE SCHEMA summary ( samples I64, highest I64, lowest I64, total I64 );
+      CREATE SCHEMA txn ( txn_id I64 );
+      CREATE SCHEMA user_key ( tenant STRING, user_id I64 );
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE JAQ JSON CODEC payment_codec TO SCHEMA payment
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE PARAMETRIZER by_user SCHEMA user_key TTL 5m PARTITIONS 3 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_user;
+      CREATE RELAY payments SCHEMA payment PARAMETRIZED BY by_user;
+      CREATE RELAY ordered_events SCHEMA event PARAMETRIZED BY by_user;
+      CREATE RELAY paid_orders SCHEMA paid PARAMETRIZED BY by_user;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_user;
+      CREATE VHOST edge held-times-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT payment_ingress ON edge PATH '/payments';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO incoming INHERIT ALL
+        PARAMETRIZED BY by_user SET tenant = message.tenant, user_id = message.user_id
+        FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR payment_ingestor FROM payment_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
+        TO payments INHERIT ALL
+        PARAMETRIZED BY by_user SET tenant = message.tenant, user_id = message.user_id
+        FLUSH IMMEDIATE;
+      CREATE REORDERER held_events FROM incoming
+        BY SCHEMA txn INHERIT txn_id
+        MAX TIME 10m PARAMETRIZED BY by_user
+        TO ordered_events INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      CREATE CORRELATOR match_orders
+        LEFT FROM incoming
+        RIGHT FROM payments
+        CORRELATE BY SCHEMA txn LEFT INHERIT txn_id RIGHT INHERIT txn_id
+        MATCH EARLIEST
+        MAX TIME 10m
+        ON CORRELATION TIMEOUT DROP, DROP
+        PARAMETRIZED BY by_user
+        TO paid_orders SET txn_id = left.txn_id, amount = right.amount
+        FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR recent_events FROM incoming
+        WIDTH 100 MESSAGES 1h DURATION STEP 1 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_user
+        TO summaries SET samples = COUNT(input.txn_id), highest = MAX(input.txn_id),
+          lowest = MIN(input.txn_id), total = SUM(input.txn_id);
+      START;
+      """
+    # Two records of each of eight branches, interleaved.
+    When http payload is posted to node "node-1" with host "held-times-{{test_id}}.example.com" path "/events"
+      """
+      [
+        {"tenant":"beta","user_id":10,"txn_id":101}, {"tenant":"acme","user_id":3,"txn_id":102},
+        {"tenant":"acme-west","user_id":3,"txn_id":103}, {"tenant":"acme","user_id":10,"txn_id":104},
+        {"tenant":"beta","user_id":2,"txn_id":105}, {"tenant":"acme","user_id":-2,"txn_id":106},
+        {"tenant":"beta","user_id":1,"txn_id":107}, {"tenant":"acme","user_id":1,"txn_id":108},
+        {"tenant":"beta","user_id":10,"txn_id":109}, {"tenant":"acme","user_id":3,"txn_id":110},
+        {"tenant":"acme-west","user_id":3,"txn_id":111}, {"tenant":"acme","user_id":10,"txn_id":112},
+        {"tenant":"beta","user_id":2,"txn_id":113}, {"tenant":"acme","user_id":-2,"txn_id":114},
+        {"tenant":"beta","user_id":1,"txn_id":115}, {"tenant":"acme","user_id":1,"txn_id":116}
+      ]
+      """
+    Then within "30s" a client of every node sees reorderer "held_events" hold 16 rows
+    And within "30s" a client of every node sees correlator "match_orders" hold 16 rows
+    And within "30s" a client of every node sees window "recent_events" hold 16 rows
+    # The one route of the reorderer is number 0, and no row leaves before it came.
+    Given client "reader" is connected to node "node-1"
+    When client "reader" executes these Plexus commands
+      """
+      SHOW REORDERER held_events STATE pending WHERE state.output = 0 FORMAT JSON;
+      """
+    Then the last command output is a JSON document where
+      """
+      /outcome = "table"
+      /rows = 16
+      """
+    When client "reader" executes these Plexus commands
+      """
+      SHOW REORDERER held_events STATE pending WHERE state.output > 0 FORMAT JSON;
+      """
+    Then the last command output is a JSON document where
+      """
+      /outcome = "table"
+      /rows = 0
+      """
+    When client "reader" executes these Plexus commands
+      """
+      SHOW REORDERER held_events STATE pending WHERE state.release_at > state.received_at FORMAT JSON;
+      """
+    Then the last command output is a JSON document where
+      """
+      /outcome = "table"
+      /rows = 16
+      """
+    When client "reader" executes these Plexus commands
+      """
+      SHOW REORDERER held_events STATE pending WHERE state.release_at <= state.received_at FORMAT JSON;
+      """
+    Then the last command output is a JSON document where
+      """
+      /outcome = "table"
+      /rows = 0
+      """
+    When client "reader" executes these Plexus commands
+      """
+      SHOW CORRELATOR match_orders STATE left WHERE state.timeout_at > state.received_at FORMAT JSON;
+      """
+    Then the last command output is a JSON document where
+      """
+      /outcome = "table"
+      /rows = 16
+      """
+    When client "reader" executes these Plexus commands
+      """
+      SHOW CORRELATOR match_orders STATE left WHERE state.timeout_at <= state.received_at FORMAT JSON;
+      """
+    Then the last command output is a JSON document where
+      """
+      /outcome = "table"
+      /rows = 0
+      """
+    When client "reader" executes these Plexus commands
+      """
+      SHOW CORRELATOR match_orders STATE left WHERE correlation_key.txn_id = state.txn_id FORMAT JSON;
+      """
+    Then the last command output is a JSON document where
+      """
+      /outcome = "table"
+      /rows = 16
+      """
+    When client "reader" executes these Plexus commands
+      """
+      SHOW CORRELATOR match_orders STATE left WHERE correlation_key.txn_id > 108 FORMAT JSON;
+      """
+    Then the last command output is a JSON document where
+      """
+      /outcome = "table"
+      /rows = 8
+      """
+    When client "reader" executes these Plexus commands
+      """
+      SHOW WINDOW PROCESSOR recent_events STATE accumulators WHERE state.structure = 0 FORMAT JSON;
+      """
+    Then the last command output is a JSON document where
+      """
+      /outcome = "table"
+      /rows = 8
+      """
+    When client "reader" executes these Plexus commands
+      """
+      SHOW WINDOW PROCESSOR recent_events STATE accumulators WHERE state.structure = 1 AND state.count >= 1 FORMAT JSON;
+      """
+    Then the last command output is a JSON document where
+      """
+      /outcome = "table"
+      /rows = 8
+      """
+    # The accumulators of a window are the structures its aggregates keep, each with its own number.
+    # A line brings records to branches that were read already, to others and to new ones, and a
+    # payment takes the order it pays out of the correlator.
+    Given these records are ready to arrive at node "node-1" for host "held-times-{{test_id}}.example.com"
+      | /events                                                                                      | /payments                                                |
+      | [{"tenant":"acme","user_id":1,"txn_id":201},{"tenant":"beta","user_id":2,"txn_id":202}]      | [{"tenant":"acme","user_id":3,"txn_id":102,"amount":5}]  |
+      | [{"tenant":"acme","user_id":0,"txn_id":203},{"tenant":"zeta","user_id":4,"txn_id":204}]      |                                                          |
+      | [{"tenant":"acme","user_id":-2,"txn_id":205},{"tenant":"beta","user_id":10,"txn_id":206}]    | [{"tenant":"beta","user_id":1,"txn_id":115,"amount":5}]  |
+      | [{"tenant":"acme-west","user_id":3,"txn_id":207},{"tenant":"beta","user_id":1,"txn_id":208}] |                                                          |
+      | [{"tenant":"acme","user_id":10,"txn_id":209},{"tenant":"beta","user_id":-5,"txn_id":210}]    | [{"tenant":"acme","user_id":10,"txn_id":104,"amount":5}] |
+      | [{"tenant":"acme","user_id":3,"txn_id":211},{"tenant":"beta","user_id":2,"txn_id":212}]      |                                                          |
+      | [{"tenant":"aaron","user_id":7,"txn_id":213},{"tenant":"zeta","user_id":4,"txn_id":214}]     | [{"tenant":"beta","user_id":10,"txn_id":101,"amount":5}] |
+      | [{"tenant":"acme","user_id":1,"txn_id":215},{"tenant":"beta","user_id":10,"txn_id":216}]     |                                                          |
+      | [{"tenant":"acme","user_id":0,"txn_id":217},{"tenant":"beta","user_id":1,"txn_id":218}]      |                                                          |
+      | [{"tenant":"acme","user_id":-2,"txn_id":219},{"tenant":"zeta","user_id":4,"txn_id":220}]     |                                                          |
+      | [{"tenant":"acme","user_id":10,"txn_id":221},{"tenant":"beta","user_id":2,"txn_id":222}]     |                                                          |
+      | [{"tenant":"aaron","user_id":7,"txn_id":223},{"tenant":"beta","user_id":-5,"txn_id":224}]    |                                                          |
+      | [{"tenant":"acme","user_id":3,"txn_id":225},{"tenant":"zeta","user_id":4,"txn_id":226}]      |                                                          |
+      | [{"tenant":"acme","user_id":1,"txn_id":227},{"tenant":"beta","user_id":10,"txn_id":228}]     |                                                          |
+    Then within "2m" these state tables are read to their end in replies of 4 rows through every node in turn, while a line of those records arrives before each further reply
+      | state table                                       | row       | follows     |
+      | CORRELATOR match_orders STATE left                | txn_id    | received_at |
+      | WINDOW PROCESSOR recent_events STATE accumulators | structure | structure   |
 
     Examples:
       | cluster_size |

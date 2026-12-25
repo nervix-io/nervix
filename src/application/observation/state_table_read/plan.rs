@@ -41,7 +41,7 @@ use crate::{
         },
         session_service::SessionServiceImpl,
     },
-    runtime::state_table_filter::StateTableScopes,
+    runtime::state_table_filter::{StateTableKey, StateTableScopes},
     state_inspection_cursor::{ContinuationScope, InspectedState, StateInspectionCursor},
 };
 
@@ -51,8 +51,8 @@ pub(super) struct TableColumns {
     pub(super) table: StateTableRef,
     /// The columns of the state itself.
     pub(super) state: Vec<SchemaField>,
-    /// The columns of an ordering key, which follow those of the state.
-    pub(super) ordering_key: Vec<SchemaField>,
+    /// The columns of a key the rows carry beside their state, which follow those of the state.
+    pub(super) key_fields: Vec<SchemaField>,
 }
 
 /// The state tables of one entity at one committed revision.
@@ -141,8 +141,18 @@ impl TableColumns {
     /// The fields of a unit's rows, in their order.
     pub(super) fn fields(&self) -> Vec<SchemaField> {
         let mut fields = self.state.clone();
-        fields.extend(self.ordering_key.iter().cloned());
+        fields.extend(self.key_fields.iter().cloned());
         fields
+    }
+
+    /// The key a unit's rows carry beside their state, by what it does for them.
+    fn key(&self) -> Option<StateTableKey<'_>> {
+        match &self.table {
+            StateTableRef::Relay(_) => None,
+            StateTableRef::Processor { section, .. } => {
+                StateTableKey::of_section(*section, &self.key_fields)
+            }
+        }
     }
 }
 
@@ -193,7 +203,7 @@ impl TableQuery {
             parametrized: self.parametrization.is_some(),
             branch: self.branch_fields(),
             state: &self.columns.state,
-            ordering_key: &self.columns.ordering_key,
+            key: self.columns.key(),
         }
     }
 }
@@ -246,7 +256,7 @@ impl SessionServiceImpl {
                     section: section.section,
                 },
                 state: section.complete_fields,
-                ordering_key: section.key,
+                key_fields: section.key,
             });
         }
         let parametrization =
@@ -359,7 +369,7 @@ impl SessionServiceImpl {
             query.parametrization.is_some(),
             query.branch_fields(),
             &query.columns.state,
-            &query.columns.ordering_key,
+            query.columns.key(),
         );
         Ok(TablePlan {
             units: TableUnits {
@@ -497,6 +507,6 @@ fn relay_columns(
     Ok(TableColumns {
         table: StateTableRef::Relay(relay.name.clone()),
         state: materialized_record_fields(&schema.fields, &Cancellation::cooperative())?,
-        ordering_key: Vec::new(),
+        key_fields: Vec::new(),
     })
 }

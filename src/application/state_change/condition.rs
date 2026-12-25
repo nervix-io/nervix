@@ -65,7 +65,7 @@ impl<'a> TableColumns<'a> {
             parametrized: self.target.parametrizer.is_some(),
             branch: &self.target.branch_fields,
             state: &self.state,
-            ordering_key: &[],
+            key: None,
         }
     }
 

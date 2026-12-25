@@ -81,7 +81,8 @@ pub(crate) struct StateTableRead<'a> {
     pub(crate) placed: &'a ScheduledUnit,
     /// The identity of the state that the condition, the seek and the layout were planned for.
     pub(crate) schema: SchemaFingerprint,
-    /// The columns of the table's rows: those of the state, then those of an ordering key.
+    /// The columns of the table's rows: those of the state, then those of the key that the rows of
+    /// some tables carry beside it.
     pub(crate) layout: StdArc<Schema>,
     /// How the state was divided when the unit was chosen.
     pub(crate) partitioning: StatePartitioning,
