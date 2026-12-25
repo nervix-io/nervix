@@ -54,6 +54,7 @@ Usage:
   just chaos run replaced-state --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run surviving-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missing-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run equal-copies --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-replica-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-reset-owner-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -300,6 +301,10 @@ missing-copy  The loss of an owner whose graph was installed while no other node
               of its state, judged by the copies the cluster made once both others could, the
               complete rows of a materialized relay and an exact delivery ledger, beside a control
               domain installed after that (three-node)
+equal-copies      The loss of an owner whose two replicas both saved its newest rows, one of which
+                  joined later than the other, judged by the complete rows of a materialized relay
+                  and an exact delivery ledger, each beside a control domain whose replicas joined
+                  together (three-node)
 replaced-replica  The loss of an owner that had restarted before its replica was lost and replaced,
                   judged by the exact results of a window that must go on from what the new
                   replica was given, beside a control domain installed after the restart
@@ -430,7 +435,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | replaced-owner | replaced-state | surviving-copy | missing-copy | replaced-replica | observed-handoff | moved-partition | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | replaced-owner | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             slow-replica)

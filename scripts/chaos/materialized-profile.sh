@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Sourced by the stateful, lifetimes and surviving-copy scenarios, the last also for missing-copy.
+# Sourced by the stateful, lifetimes and surviving-copy scenarios, the last also for missing-copy and
+# equal-copies.
 # Owns their complete materialized-profile read through the public JSON envelope; version/absence
 # predicates remain with each scenario.
 

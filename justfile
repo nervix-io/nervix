@@ -6197,6 +6197,11 @@ test-chaos-missing-copy:
 test-chaos-replaced-replica:
     exec bash scripts/chaos/tests/replaced-replica-self-test.sh
 
+# Run the equal-copies option checks, the order of its steps and its strict verdict without the other
+# external harness checks.
+test-chaos-equal-copies:
+    exec bash scripts/chaos/tests/equal-copies-self-test.sh
+
 # Run the held-rows option checks, its burst generator and its strict verdict over the output of both
 # sources without the other external harness checks.
 test-chaos-held-rows:

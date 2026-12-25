@@ -1037,6 +1037,13 @@
           "run": ["replaced-replica", "--nodes", "3"]
         },
         {
+          "id": "equal-copies",
+          "shard": 18,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of equal copies Sync 01 lets a recovery use although one replica joined later",
+          "run": ["equal-copies", "--nodes", "3"]
+        },
+        {
           "id": "wasm-replica-loss",
           "shard": 1,
           "budget_minutes": 15,
