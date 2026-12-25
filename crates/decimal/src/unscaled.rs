@@ -132,12 +132,30 @@ impl Unscaled for i128 {
 
     #[inline]
     fn negated(self) -> Self {
-        self.wrapping_neg()
+        #[cfg_attr(
+            nervix_lint,
+            expect(
+                nervix::clamped_arithmetic,
+                reason = "only the least integer wraps, to itself: no decimal holds it, and the \
+                          bits of a null row that do must not fail the rows beside it"
+            )
+        )]
+        let opposite = self.wrapping_neg();
+        opposite
     }
 
     #[inline]
     fn magnitude(self) -> Self {
-        self.wrapping_abs()
+        #[cfg_attr(
+            nervix_lint,
+            expect(
+                nervix::clamped_arithmetic,
+                reason = "only the least integer wraps, to itself: no decimal holds it, and the \
+                          bits of a null row that do must not fail the rows beside it"
+            )
+        )]
+        let distance = self.wrapping_abs();
+        distance
     }
 
     #[inline]

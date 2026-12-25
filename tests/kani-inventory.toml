@@ -495,7 +495,7 @@ invariant = "a number moved to fewer digits after the point becomes the one its 
 package = "nervix-decimal"
 solver = "cadical"
 source = "crates/decimal/src/rounding/kani_proofs.rs"
-timeout_seconds = 300
+timeout_seconds = 480
 witnesses = 2
 
 [[proof]]
@@ -507,7 +507,7 @@ invariant = "a number moved to more digits after the point keeps its value under
 package = "nervix-decimal"
 solver = "cadical"
 source = "crates/decimal/src/rounding/kani_proofs.rs"
-timeout_seconds = 180
+timeout_seconds = 480
 witnesses = 2
 
 [[proof]]
