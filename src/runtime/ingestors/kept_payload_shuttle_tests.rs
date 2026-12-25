@@ -363,6 +363,15 @@ fn parked_listener_handoff<E: FakeIngestorEntity>(mode: FakeMode, terminate: boo
         let next_plan = FakeStartPlan::<E, BrokerLoop>::opening(unused);
         paused.node.start_copy(next_plan.in_mode(mode)).await;
         sending.await.assured(JOIN);
+        if let FakeMode::AckSequential = mode {
+            // Receiving a row confirms it in the graph. The live loop still has to observe that
+            // confirmation and acknowledge its transport position before the fixture stops it.
+            paused
+                .until("the listener acknowledges all three messages", |unit| {
+                    unit.observations.lock().acknowledged.len() >= 3
+                })
+                .await;
+        }
         let observations = paused.observations.clone();
         paused.delivers(&[1, 2, 3]).await;
         let observations = observations.lock();
