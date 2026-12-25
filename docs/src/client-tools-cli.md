@@ -238,8 +238,8 @@ outcome: not known yet; the command may have been admitted. Run it again with --
 ```
 
 Sending a command again under the same execution reference never applies it twice: the server
-returns the outcome it recorded, or the outcome of the admitted command once it finishes. A `SYNC`
-is not recorded, so it runs again, which is always safe. With `--command`, pass the reference back:
+returns the outcome it recorded, or the outcome of the admitted command once it finishes. With
+`--command`, pass the reference back:
 
 ```bash
 nervix-cli --domain quickstart --command "CREATE RESOURCE orders_model;" \
@@ -266,11 +266,12 @@ refused as expired, after which its outcome can no longer be recovered. An uploa
 upload identity instead, as [Session And Transaction
 Statements](#session-and-transaction-statements) describes.
 
-A `DELETE ... STATE` and an `UPDATE ... STATE` have no outcome to recover, because the server records
-nothing about them: sent again, the statement runs again, on the rows that match then. The CLI says so
-when the answer is lost, and the REPL runs a repeated one as a new statement. When the session of a
-`DELETE` is lost, the CLI itself sends it again on the next one. It never does that with an `UPDATE`,
-which could change a row twice, and ends the wait at once:
+A `SYNC`, a `DELETE ... STATE` and an `UPDATE ... STATE` have no outcome to recover, because the
+server records nothing about them: sent again, the statement runs again. For a `SYNC` that is always
+safe, and a state change runs on the rows that match then. The CLI says so when the answer is lost,
+and the REPL runs a repeated one as a new statement. When the session of a `SYNC` or a `DELETE` is
+lost, the CLI itself sends it again on the next one. It never does that with an `UPDATE`, which could
+change a row twice, and ends the wait at once:
 
 ```text
 nervix[quickstart]> UPDATE RELAY profiles MATERIALIZED STATE record SET quota = state.quota + 1;

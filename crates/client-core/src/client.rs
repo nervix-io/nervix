@@ -725,10 +725,11 @@ impl Client {
     /// recover its outcome under that identity; a session-local request may be refused after an
     /// earlier attempt succeeded.
     ///
-    /// The server keeps no outcome of a statement that changes state rows. When its session is
-    /// lost, a `DELETE ... STATE` is sent again and removes the rows that match then. An `UPDATE
-    /// ... STATE` that may have reached the server is not, because a second run would compute its
-    /// values from the ones the first one wrote: the call fails with
+    /// The server keeps no outcome of a `SYNC`. When its session is lost, it is sent again, which is
+    /// always safe. The server keeps none of a statement that changes state rows either. When its
+    /// session is lost, a `DELETE ... STATE` is sent again and removes the rows that match then. An
+    /// `UPDATE ... STATE` that may have reached the server is not, because a second run would
+    /// compute its values from the ones the first one wrote: the call fails with
     /// [`ClientError::UncertainCommand`]. An answer that leaves its outcome unknown is returned as
     /// it is.
     ///
@@ -750,12 +751,12 @@ impl Client {
     /// [`CancellationStage::BeforeAdmission`](nervix_client_wire::CancellationStage), and had no
     /// effect. One it had admitted keeps running, so the call fails with
     /// [`ClientError::UncertainCommand`] above the cancellation; a command that finished first
-    /// returns its outcome, and so does a `DELETE ... STATE` or `UPDATE ... STATE` that had begun,
-    /// which the cancellation ends. Every other wait of the call stops at once: a call cancelled
-    /// between attempts, or while it opens a session or follows a redirect, sends nothing more and
-    /// fails with [`ClientError::CallCancelled`], beneath `UncertainCommand` for a command it may
-    /// already have sent. A statement the client serves itself or streams on a call of its own
-    /// stops where it waits, as when its caller drops the future: an upload fails with
+    /// returns its outcome, and so does a `SYNC`, a `DELETE ... STATE` or an `UPDATE ... STATE`
+    /// that had begun, which the cancellation ends. Every other wait of the call stops at once: a
+    /// call cancelled between attempts, or while it opens a session or follows a redirect, sends
+    /// nothing more and fails with [`ClientError::CallCancelled`], beneath `UncertainCommand` for a
+    /// command it may already have sent. A statement the client serves itself or streams on a call
+    /// of its own stops where it waits, as when its caller drops the future: an upload fails with
     /// [`ClientError::UncertainUpload`] and a restore with `UncertainCommand` above
     /// `CallCancelled`. The archive download of a `BACKUP` that completed is not stopped.
     pub fn execute_prepared_with_cancellation(

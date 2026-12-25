@@ -462,11 +462,15 @@ impl ChangedWindow {
 
     /// Copies the frozen window for its next owner, as the move of its unit does.
     async fn copy(&self) -> PersistedRuntimeStateEntry {
+        let hand_over =
+            OwnershipHandoffFreezeWatch::for_unit(&self.node, self.fixture.unit(&self.domain))
+                .begin_hand_over(&coordination())
+                .assured("the check copies the window while its move freezes the unit");
         let (response, published) = oneshot::channel();
         self.branch()
             .commands
             .send(ProcessorBranchCommand::Checkpoint {
-                purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
+                purpose: ProcessorCheckpointPurpose::OwnershipHandoff(hand_over),
                 response,
             })
             .await
