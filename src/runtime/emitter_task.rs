@@ -1468,7 +1468,7 @@ impl EmitterTaskLoop<'_> {
             };
             let work = nervix_primitives::select! {
                 biased;
-                () = self.required_wait.until_ready(), if waiting_for_state => {
+                () = self.required_wait.until_ready(), if waiting_for_state && !resting && !self.context.cut_report.keeps_failures() => {
                     if let Some(ending) = self.drain_ready_required_wait(flush_policy_updates).await {
                         break ending;
                     }
