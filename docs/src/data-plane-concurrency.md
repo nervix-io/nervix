@@ -266,7 +266,12 @@ delivering side reports the batch's records alive from inside the delivery itsel
 runs the delivery races it against a timer of the committed alive interval and, each time the timer
 wins, publishes progress on each record's own acknowledgement root. That adds no task, no
 wait-and-notify protocol and no shared state beyond the node's installed acknowledgement timing,
-and a delivery admitted within one interval publishes nothing.
+and a delivery admitted within one interval publishes nothing. A batch that goes to its relay's owner
+in parts is one such delivery, so each beat covers all of its rows until the owner admitted the last
+part: the producer's shares of the rows in the earlier parts stay open until then, while the owner
+reports each of those rows only until it answers it. When a route change moves the unit in between,
+the producer's dispatch reports all rows of the batch in the same way until the new owner took the
+rest.
 
 Every owner of held work reports the acknowledgements it holds alive at the committed
 `REMOTE_ACK_ALIVE_INTERVAL` in the same way: a delivery waiting for admission, a processor branch's
@@ -4729,9 +4734,10 @@ consumers included. The owner delivers such a batch itself and takes no other ba
 part, so none overtakes its rows. Between two parts it waits for the records of the earlier one with
 no permit, no delivery channel and no relay memory, so a fence or a swap passes there, and the next
 part reads the routes that were published meanwhile. The owner reports the rows it still holds alive
-to their ingestors. A part that fails refuses its own rows only, and the rows after it go on as the
-next batch would. The relay counts the batch as held until its last part, so a hold that waits for
-the relay to empty waits for the answers to the earlier parts as well.
+to their ingestors, also while an earlier batch of the branch keeps a channel the first part waits
+for. A part that fails refuses its own rows only, and the rows after it go on as the next batch
+would. The relay counts the batch as held until its last part, so a hold that waits for the relay to
+empty waits for the answers to the earlier parts as well.
 
 The relay holds the two halves of a cut batch as two batches: each half's message range is published
 before the whole batch's range ends, and each counts by the bytes of its own rows. A DROP therefore

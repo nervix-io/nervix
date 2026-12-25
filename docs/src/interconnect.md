@@ -1866,16 +1866,19 @@ parked state.
 Before admission the receiver reports nothing about a delivery's records: their acknowledgement
 watches start only once it has admitted them. Until then the sending node holds the records on their
 ingestors' behalf, so it reports them alive to their ingestors itself, every committed
-`REMOTE_ACK_ALIVE_INTERVAL` (100 milliseconds by default) the delivery is still under way, whether it
-waits for the relay's dispatch gate, its channel, the storage of its records, a grant or the
+`REMOTE_ACK_ALIVE_INTERVAL` (100 milliseconds by default) the delivery is still under way, whether
+it waits for the relay's dispatch gate, its channel, the storage of its records, a grant or the
 receiver's admission. This applies to a delivery to the relay's owner and to one from the owner to a
-consumer on another node. A delivery admitted within its first interval reports nothing. A delivery
-reads the interval once it waits and keeps it until it ends, as the receiver keeps the interval the
-delivery carries, so a committed change reaches the next delivery. An ingestor's `ACK TIMEOUT` therefore measures how long its
-records make no progress, not how long their delivery takes to reach the next node. A record still
-on its way when that timeout would have passed is not read again and emitted twice. The endings
-above still end a delivery: when its receiver leaves or its granting run ends, or five minutes
-after it stored its records without being admitted, it fails, and the ingestor's retry takes over.
+consumer on another node. A delivery admitted within its first interval reports nothing. A batch
+that goes to the relay's owner in parts, as [Held Deliveries](#held-deliveries) describes, is one
+delivery here: every row of it is reported until the owner admitted the last part. A delivery reads
+the interval once it waits and keeps it until it ends, as the receiver keeps the interval the
+delivery carries, so a committed change reaches the next delivery. An ingestor's `ACK TIMEOUT`
+therefore measures how long its records make no progress, not how long their delivery takes to reach
+the next node. A record still on its way when that timeout would have passed is not read again and
+emitted twice. The endings above still end a delivery: when its receiver leaves or its granting run
+ends, or five minutes after it stored its records without being admitted, it fails, and the
+ingestor's retry takes over.
 
 Progress and terminal acknowledgements share the bounded application receive queue. The application
 keeps consuming progress while terminal delivery waits for queue capacity. The one-slot transport
@@ -2347,7 +2350,17 @@ memory. They have no place in the budget's queue either, where they would keep b
 behind them, the grants included that the answers to the earlier part can need. This wait has no
 bound of its own. It ends with the records, however the last of them ends: with its row's outcome,
 because the receiver's run ended, or because this node stops. The wait of a producer's batch also
-ends with its producer. Meanwhile the node reports the rows that wait alive to their ingestors.
+ends with its producer.
+
+The ingestors of the rows that wait hear meanwhile that the rows are still in hand. On the way to a
+relay's owner, the node reports the rows of the earlier parts alive as well, until the last part is
+admitted. The owner reports a row only until it answers it, while the batch's producer answers for
+all of its rows together, once the last one is in the relay. A row the owner answered early would
+otherwise go silent, and its ingestor could read it again. The node goes on reporting every row when
+the rest of the batch follows its unit to a new owner, on this node or another. A relay's owner that
+hands a batch on in parts answers for the rows of each part as soon as their consumers admitted
+them. So it reports only the rows after that part, and it does so too while an earlier batch still
+holds a channel the first part waits for.
 
 A part that was admitted stays delivered, whatever happens to the parts after it. When a part on its
 way to a relay's owner is refused or cancelled, its rows that the owner did not admit and all rows

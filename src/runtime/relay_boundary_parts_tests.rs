@@ -9,7 +9,8 @@
 //!   change, the end of the batch's producer or of the relay's owner, a drop of the relay and a
 //!   part that fails each reach only the rows no node admitted yet, and that the owner hands no
 //!   later batch on before the last part. That whoever handed the batch on answers each row by what
-//!   became of the row's own part. And that a batch whose records just fit goes whole.
+//!   became of the row's own part, and that until then the source of every row hears that it is
+//!   still in hand. And that a batch whose records just fit goes whole.
 //! - **Depends on.** The runtime relay boundary, authenticated loopback transports between two
 //!   nodes and the runtime test fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -56,6 +57,9 @@ use crate::{
     runtime_schema::RuntimeValue,
 };
 
+/// The alive interval the tests of reported rows commit.
+const ALIVE_INTERVAL: Duration = Duration::from_millis(100);
+
 /// How long a delivery that waits is watched to show that it waits.
 pub(super) const WAITING: Duration = Duration::from_millis(200);
 
@@ -68,6 +72,10 @@ const HALF: usize = ROWS / 2;
 /// Rows that take nearly the whole relay memory of [`small_node`], with their records, their
 /// numbers and the longest question it writes.
 const JUST_HELD: usize = 900;
+
+/// How many batches leave the relay's owner on this node, and its one consumer, no room for another:
+/// one the consumer has not taken, one the owner waits to hand on and one in the owner's buffer.
+const FILLS_THE_OWNER: usize = 3;
 
 /// A body for which the numbers of [`ROWS`] rows are too long.
 const SHORT_BODY: ByteUnit = ByteUnit::Kibibyte(8);
@@ -245,6 +253,23 @@ impl NumberedRows {
                 matches!(self.outcome(row).await, AckOutcome::NoAck(_)),
                 "row {row} was not refused"
             );
+        }
+    }
+
+    /// Asserts that every row at `rows` still owes its answer, and that its source hears time and
+    /// again from now on that the row is in hand.
+    async fn assert_reported_alive(&mut self, rows: impl IntoIterator<Item = usize>) {
+        for row in rows {
+            nervix_primitives::task::consume_budget().await;
+            let completion = &mut self.completions[row];
+            assert_eq!(answer(completion), None, "row {row} has its outcome");
+            for _ in 0..3 {
+                nervix_primitives::task::consume_budget().await;
+                let progress = timeout(HANG_GUARD, completion.wait_for_progress())
+                    .await
+                    .unwrap_or_else(|_| panic!("nothing reports row {row} alive"));
+                assert_eq!(progress, AckProgress::Alive, "row {row} got its outcome");
+            }
         }
     }
 
@@ -1011,42 +1036,161 @@ async fn a_drop_between_two_parts_leaves_the_rest_done() {
     consumer.stop_with_nothing_more().await;
 }
 
-/// Between two parts the node reports only the rows it still holds alive. The owner reports those
-/// it admitted, so a row the owner forgot can time out at its source.
+/// A batch's producer answers its rows once the whole batch is in the relay, and the owner reports
+/// a row only until it answers it. The source of a row the owner answered early would then hear
+/// nothing more, and would send the row again. So the node that delivers the batch reports every
+/// row of it alive until the owner admitted the last part, while the batch waits between two parts
+/// and while a part is on its way.
 #[nervix_primitives::test]
-async fn a_batch_between_two_parts_reports_only_the_rows_it_still_holds_alive() {
+async fn a_batch_in_parts_reports_every_row_alive_until_its_last_part_is_admitted() {
     let (runtime, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
-    let part = rows_in_a_part(&runtime, 1);
-    commit_remote_ack_alive_interval(&runtime, Duration::from_millis(100));
+    let [first_part, second_part, ..] = parts_of_all_rows(&runtime);
+    commit_remote_ack_alive_interval(&runtime, ALIVE_INTERVAL);
     let mut rows = NumberedRows::new(0..ROWS);
     let mut forward = spawn_forward(&runtime, &services, rows.batch.clone());
     let first = ArrivedPart::next(&mut owner, &mut forward).await;
     first.admit(&runtime);
-    assert_waits(&mut owner, &mut forward).await;
 
-    // What the delivery reported before the owner admitted the part.
-    assert_eq!(answer(&mut rows.completions[0]), None);
-    assert_eq!(answer(&mut rows.completions[part]), None);
-    for _ in 0..3 {
-        nervix_primitives::task::consume_budget().await;
-        let progress = timeout(HANG_GUARD, rows.completions[part].wait_for_progress())
-            .await
-            .expect("the node reports a row it still holds alive");
-        assert_eq!(progress, AckProgress::Alive);
-    }
-    assert!(
-        unconstrained(rows.completions[0].wait_for_progress())
-            .now_or_never()
-            .is_none(),
-        "the node reports no row alive that the owner admitted"
-    );
+    // The owner answered the first row and works on the last one of the part. The rows after the
+    // part wait on their own node.
+    first.acknowledge(&runtime, 0..1);
+    assert_waits(&mut owner, &mut forward).await;
+    rows.assert_reported_alive([0, first_part.end - 1, second_part.start])
+        .await;
+
+    // The owner answered the whole part and has not decided on the next one.
+    first.acknowledge(&runtime, 1..first_part.end);
+    let second = ArrivedPart::next(&mut owner, &mut forward).await;
+    rows.assert_reported_alive([0, second_part.start, ROWS - 1])
+        .await;
 
     commit_body_bound(&runtime, &owner, NO_ROW);
-    first.acknowledge_all(&runtime);
+    second.admit(&runtime);
+    second.acknowledge_all(&runtime);
     end_of(&mut forward)
         .await
         .expect_err("the owner's node takes no further row");
+    rows.assert_each_refused(second_part.end..ROWS).await;
+    rows.assert_each_answered_once(0..second_part.end).await;
     owner.stop_with_nothing_more().await;
+}
+
+/// The relay's owner answered the first part of a batch, and a change moved the relay's unit to
+/// this node, whose owner has no room for the rest yet. `forward` hands the batch to the relay as
+/// its producer does. The producer keeps its share of every row until the rest has room, so this
+/// node reports every row alive for as long, those of the first part included.
+async fn assert_reports_the_rows_a_former_owner_answered(
+    forward: fn(
+        &Runtime,
+        &Arc<RelayBoundaryServices>,
+        RelayRecordBatch,
+    ) -> JoinHandle<RelayDispatchResult>,
+) {
+    let (runtime, services, mut former) = node_forwarding_to_a_live_owner(small_node()).await;
+    let part = rows_in_a_part(&runtime, 1);
+    commit_remote_ack_alive_interval(&runtime, ALIVE_INTERVAL);
+    let mut rows = NumberedRows::new(0..ROWS);
+    let mut forward = forward(&runtime, &services, rows.batch.clone());
+    let first = ArrivedPart::next(&mut former, &mut forward).await;
+    first.admit(&runtime);
+    assert_waits(&mut former, &mut forward).await;
+
+    let mut installation = FailoverInstallation::begin(&services);
+    installation
+        .wait_quiescent("a batch between two parts holds no dispatch permit")
+        .await;
+    let mut new_owner = installation.complete(&runtime, &services);
+    for _ in 0..FILLS_THE_OWNER {
+        nervix_primitives::task::consume_budget().await;
+        enqueue(&services, &NumberedRows::new(0..1).batch).await;
+    }
+    first.acknowledge_all(&runtime);
+    assert_waits(&mut former, &mut forward).await;
+    rows.assert_reported_alive([0, part - 1, part, ROWS - 1])
+        .await;
+
+    for _ in 0..FILLS_THE_OWNER {
+        nervix_primitives::task::consume_budget().await;
+        assert_consumes_the_rest(&mut new_owner.consumer, 0..1).await;
+    }
+    assert_consumes_the_rest(&mut new_owner.consumer, part..ROWS).await;
+    end_of(&mut forward)
+        .await
+        .expect("the unit's new owner took the rest");
+    rows.assert_each_answered_once(0..ROWS).await;
+    new_owner.stop().await;
+    former.stop_with_nothing_more().await;
+}
+
+/// A batch from the ingest path follows its unit to this node after the first part. See
+/// [`assert_reports_the_rows_a_former_owner_answered`].
+#[nervix_primitives::test]
+async fn a_batch_that_follows_its_unit_reports_the_rows_the_former_owner_answered() {
+    assert_reports_the_rows_a_former_owner_answered(spawn_forward).await;
+}
+
+/// A batch of a producer that holds the relay, as a processor does, follows its unit to this node
+/// after the first part. See [`assert_reports_the_rows_a_former_owner_answered`].
+#[nervix_primitives::test]
+async fn a_producer_whose_unit_moves_reports_the_rows_the_former_owner_answered() {
+    assert_reports_the_rows_a_former_owner_answered(|runtime, services, batch| {
+        let mut producer = relay_producer(runtime, services, &CancellationToken::new());
+        spawn(async move { producer.dispatch_boundary(&batch).await })
+    })
+    .await;
+}
+
+/// An earlier batch of the branch is still on its way to the relay's consumer on another node, so
+/// the first part of the next one waits for the consumer's channel. The owner holds every row of
+/// that batch meanwhile, those after the part included, and reports each alive. It goes on
+/// reporting the rows after the part while the part is on its way and its answers are out.
+#[nervix_primitives::test]
+async fn the_owner_reports_every_row_it_holds_alive_while_the_first_part_waits() {
+    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
+    let services = orders_consumed_by(&runtime, &["orders"]);
+    let [first_part, second_part, later @ ..] = parts_of_all_rows(&runtime);
+    commit_remote_ack_alive_interval(&runtime, ALIVE_INTERVAL);
+    let channel = services.outbound_slot(
+        &named("node-2"),
+        &named("orders"),
+        RelayPayloadKind::Routed,
+        &None,
+        Unit::SINGLE,
+    );
+    let earlier_batch = channel
+        .lock_for_delivery()
+        .await
+        .expect("the open channel serves an earlier batch");
+    let mut rows = NumberedRows::new(0..ROWS);
+    let mut hand_on = spawn_hand_on(&services, &rows.batch);
+    assert_waits(&mut consumer, &mut hand_on).await;
+    rows.assert_reported_alive([0, second_part.start, ROWS - 1])
+        .await;
+
+    drop(earlier_batch);
+    let first = ArrivedPart::next(&mut consumer, &mut hand_on).await;
+    assert_eq!(first.numbers, numbers(first_part));
+    rows.assert_reported_alive([0, second_part.start, ROWS - 1])
+        .await;
+    first.admit(&runtime);
+    assert_waits(&mut consumer, &mut hand_on).await;
+    rows.assert_reported_alive([second_part.start, ROWS - 1])
+        .await;
+
+    first.acknowledge_all(&runtime);
+    for part in [second_part].into_iter().chain(later) {
+        nervix_primitives::task::consume_budget().await;
+        let arrived = ArrivedPart::next(&mut consumer, &mut hand_on).await;
+        assert_eq!(arrived.numbers, numbers(part));
+        arrived.admit(&runtime);
+        arrived.acknowledge_all(&runtime);
+    }
+    end_of(&mut hand_on)
+        .await
+        .expect("the consumer admitted every row");
+    rows.assert_each_answered_once(0..ROWS).await;
+    assert_relay_memory_is_back(&runtime).await;
+    consumer.stop_with_nothing_more().await;
 }
 
 /// The batch of a branch goes to its relay's owner in parts, and the owner's node takes only the

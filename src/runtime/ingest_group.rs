@@ -1620,6 +1620,11 @@ impl Runtime {
     /// force: the next delivery waits at the unit's dispatch gate, which the change holds until it
     /// has installed the route. Each further delivery follows another such change, so the rows go
     /// round at most once per route change that happens while they travel.
+    ///
+    /// The former owner can have admitted the first rows of `batch`, and it reports them alive to
+    /// their sources only until it answers them. Whoever handed `batch` over keeps a share of every
+    /// row until the last one is in the relay. So once rows follow their unit, every row of `batch`
+    /// is reported alive here until then.
     pub(in crate::runtime) async fn ingest_stream_boundary_message(
         &self,
         domain: &DomainName,
@@ -1647,29 +1652,48 @@ impl Runtime {
         let mut rerouted: Option<Box<RelayRecordBatch>> = None;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let pending = match &rerouted {
-                Some(rows) => rows.as_ref(),
-                None => batch,
+            let (pending, reported): (&RelayRecordBatch, &[AckSet]) = match &rerouted {
+                Some(rows) => (rows, &batch.acks),
+                None => (batch, &[]),
             };
-            if self.owns_relay_unit(services, unit) {
-                return services.enqueue_owner_batch_as(pending, unit, entry).await;
-            }
-            let delivery = match entry {
-                OwnerEntry::Produced => {
-                    services
-                        .dispatch_to_owner(domain, relay, pending, unit)
-                        .await
-                }
-                OwnerEntry::Accepted => {
-                    services
-                        .forward_accepted_to_owner(domain, relay, pending, unit)
-                        .await
-                }
+            let delivery = {
+                let delivery = std::pin::pin!(
+                    self.deliver_to_unit_owner(domain, relay, services, pending, unit, entry)
+                );
+                services
+                    .remote_ack_timing
+                    .keep_alive_while_pending(reported, delivery)
+                    .await
             };
             match delivery {
                 OwnerDelivery::Admitted => return Ok(()),
                 OwnerDelivery::Failed(rejection) => return Err(rejection),
                 OwnerDelivery::Rerouted(rows) => rerouted = Some(rows),
+            }
+        }
+    }
+
+    /// Hands `batch` to the owner the route in force names for `unit`: to this node's owner buffer
+    /// of the unit, or in a delivery to the owner on another node.
+    async fn deliver_to_unit_owner(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        services: &RelayBoundaryServices,
+        batch: &RelayRecordBatch,
+        unit: Unit,
+        entry: OwnerEntry,
+    ) -> OwnerDelivery {
+        if self.owns_relay_unit(services, unit) {
+            let entered = services.enqueue_owner_batch_as(batch, unit, entry).await;
+            return OwnerDelivery::from(entered);
+        }
+        match entry {
+            OwnerEntry::Produced => services.dispatch_to_owner(domain, relay, batch, unit).await,
+            OwnerEntry::Accepted => {
+                services
+                    .forward_accepted_to_owner(domain, relay, batch, unit)
+                    .await
             }
         }
     }

@@ -2363,35 +2363,46 @@ impl ConcreteRelayRuntime {
             }
         }
         // As Runtime::ingest_stream_boundary_message does, the rows a route change moved away from
-        // their former owner before it admitted them follow the unit to its new owner.
+        // their former owner before it admitted them follow the unit to its new owner, and from
+        // then on every row of the batch is reported alive here.
         let mut rerouted: Option<Box<RelayRecordBatch>> = None;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let pending = match &rerouted {
-                Some(rows) => rows.as_ref(),
-                None => batch,
+            let (pending, reported): (&RelayRecordBatch, &[AckSet]) = match &rerouted {
+                Some(rows) => (rows, &batch.acks),
+                None => (batch, &[]),
             };
-            if self.runtime.owns_relay_unit(&self.services, unit) {
-                let enqueued = self
-                    .delivery_lifetime
-                    .run_until_cancelled(self.services.enqueue_owner_batch(pending, unit))
-                    .await;
-                return match enqueued {
-                    Some(result) => result,
-                    None => RelayRejection::refuse(pending, RelayRefusal::ProducerLifetimeEnded),
-                };
-            }
-            let delivery = self
-                .services
-                .dispatch_to_owner_through(
-                    &self.domain,
-                    &self.relay,
-                    unit,
-                    pending,
-                    channels,
-                    Some(&self.delivery_lifetime),
-                )
-                .await;
+            let delivery = {
+                let delivery = std::pin::pin!(async {
+                    if self.runtime.owns_relay_unit(&self.services, unit) {
+                        let enqueued = self
+                            .delivery_lifetime
+                            .run_until_cancelled(self.services.enqueue_owner_batch(pending, unit))
+                            .await;
+                        return match enqueued {
+                            Some(result) => OwnerDelivery::from(result),
+                            None => OwnerDelivery::Failed(RelayRejection::refused(
+                                pending,
+                                RelayRefusal::ProducerLifetimeEnded,
+                            )),
+                        };
+                    }
+                    self.services
+                        .dispatch_to_owner_through(
+                            &self.domain,
+                            &self.relay,
+                            unit,
+                            pending,
+                            channels,
+                            Some(&self.delivery_lifetime),
+                        )
+                        .await
+                });
+                self.services
+                    .remote_ack_timing
+                    .keep_alive_while_pending(reported, delivery)
+                    .await
+            };
             match delivery {
                 OwnerDelivery::Admitted => return Ok(()),
                 OwnerDelivery::Failed(rejection) => return Err(rejection),

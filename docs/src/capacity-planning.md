@@ -413,7 +413,10 @@ The claim does not itself resize executor pools or memory budgets.
   fit the node's relay memory, one sixteenth of the node's memory by default, also goes in parts.
   With 1 GiB of memory a part has about 175,000 rows, and with 3 GiB or more about 520,000. The node
   sends the next part once the receiver has reported every row of the one before, so such a batch
-  takes as long as its parts take one after another. More relay memory,
+  takes as long as its parts take one after another, and what follows it waits as long. The
+  ingestors hear all that time that the batch's own rows are still under way, but not about the rows
+  that wait behind it on the same node. Where batches of this size follow each other, set the
+  ingestors' `ACK TIMEOUT` longer than that wait. More relay memory,
   `--execution-relay-memory-bytes`, lets a node send larger batches whole.
 - A batch that fits the relay memory can still find it full of other work, such as rows from other
   nodes that wait to be written out. A batch that takes much of that memory then goes in smaller

@@ -239,7 +239,19 @@ impl RelayBoundaryServices {
                 rest,
             };
         }
-        let Some(channels) = self.take_remote_delivery_channels(unit, &rows).await else {
+        // An earlier delivery of the branch can hold a channel for long. The owner holds the rows
+        // after these meanwhile too, so it reports them alive to their sources as well.
+        let after: &[AckSet] = match &rest {
+            Some(rest) => &rest.acks,
+            None => &[],
+        };
+        let channels = {
+            let taking = std::pin::pin!(self.take_remote_delivery_channels(unit, &rows));
+            self.remote_ack_timing
+                .keep_alive_while_pending(after, taking)
+                .await
+        };
+        let Some(channels) = channels else {
             rows.ack_success();
             return OwnerHandOn {
                 part: PartHandOn::Done(Ok(())),

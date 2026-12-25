@@ -59,6 +59,17 @@ pub(in crate::runtime) enum OwnerDelivery {
     Rerouted(Box<RelayRecordBatch>),
 }
 
+/// How the unit's owner on this node took the batch in. Its buffer sends no batch on to another
+/// owner.
+impl From<RelayDispatchResult> for OwnerDelivery {
+    fn from(taken: RelayDispatchResult) -> Self {
+        match taken {
+            Ok(()) => Self::Admitted,
+            Err(rejection) => Self::Failed(rejection),
+        }
+    }
+}
+
 /// What ended the wait of a delivery whose owner left the cluster before any send of the delivery
 /// reached that owner.
 enum DepartedOwnerWait {
@@ -325,6 +336,9 @@ impl RelayBoundaryServices {
     /// records, a grant, the owner's admission or the route that replaces an owner that left the
     /// cluster before the delivery reached it. An ingestor's `ACK TIMEOUT` therefore measures how
     /// long its records make no progress, not how long they take to reach their owner.
+    ///
+    /// Of a batch that goes in parts it reports the rows the owner admitted as well, until the last
+    /// part is through, see [`Self::deliver_to_owner`].
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -416,8 +430,27 @@ impl RelayBoundaryServices {
     /// wait for included. A route change passes the delivery between two parts, and the rows after
     /// them go to the owner that change names.
     ///
-    /// The rows no owner admitted yet are reported alive to their sources until the delivery ends.
+    /// Every row of `batch` is reported alive to its source until the delivery ends, those the owner
+    /// admitted with an earlier part included. The owner reports a row only until it answers it,
+    /// and whoever handed `batch` over keeps a share of every row until the last one is through. So
+    /// the source of a row the owner answered early would hear nothing more meanwhile, and would
+    /// send the row again.
     async fn deliver_to_owner(
+        &self,
+        route: OwnerDeliveryRoute<'_>,
+        batch: &RelayRecordBatch,
+    ) -> OwnerDelivery {
+        // The delivery stays where it is and is only lent, since whoever takes a future by value
+        // keeps its state twice, and this one keeps a whole delivery's.
+        let delivery = std::pin::pin!(self.deliver_rounds_to_owner(route, batch));
+        self.remote_ack_timing
+            .keep_alive_while_pending(batch, delivery)
+            .await
+    }
+
+    /// Delivers `batch` as [`Self::deliver_to_owner`] says, round by round, and reports none of its
+    /// rows.
+    async fn deliver_rounds_to_owner(
         &self,
         route: OwnerDeliveryRoute<'_>,
         batch: &RelayRecordBatch,
@@ -430,14 +463,7 @@ impl RelayBoundaryServices {
             // Rows on their way to the relay's owner on another node wait for that owner to take
             // them, through every gate, encoding and attempt, until the delivery ends.
             let waiting = self.fanout.held_messages().wait_for_room(pending);
-            // The round stays where it is and is only lent, since whoever takes a future by value
-            // keeps its state twice, and this one keeps a whole delivery's.
-            let round = {
-                let round = std::pin::pin!(self.deliver_owner_round(route, pending, earlier));
-                self.remote_ack_timing
-                    .keep_alive_while_pending(pending, round)
-                    .await
-            };
+            let round = self.deliver_owner_round(route, pending, earlier).await;
             drop(waiting);
             match round {
                 OwnerRound::Ended(delivery) => return delivery,
@@ -446,11 +472,6 @@ impl RelayBoundaryServices {
                         Some(pending) => pending.cut_after(rows).rest,
                         None => batch.after(rows),
                     };
-                    // The next round reports its rows alive an interval after it starts, and the
-                    // last report of this one can be that old already.
-                    if after.needs_keepalive() {
-                        after.keep_alive();
-                    }
                     rest = Some(after);
                     earlier = Some(part);
                 }
