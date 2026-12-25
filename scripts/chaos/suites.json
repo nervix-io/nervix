@@ -48,6 +48,12 @@
           "run": ["endpoints", "--nodes", "1"]
         },
         {
+          "id": "cbor-decimal-1",
+          "shard": 2,
+          "budget_minutes": 6,
+          "run": ["cbor-decimal", "--nodes", "1", "--records", "15"]
+        },
+        {
           "id": "endpoints-3-owner-crash",
           "shard": 2,
           "budget_minutes": 12,
@@ -280,6 +286,13 @@
           "run": ["observed-handoff", "--nodes", "3"]
         },
         {
+          "id": "returned-replica",
+          "shard": 18,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a node that takes a window over again and drops the rows of a branch that began while it was away",
+          "run": ["returned-replica"]
+        },
+        {
           "id": "moved-partition",
           "shard": 8,
           "budget_minutes": 12,
@@ -334,6 +347,13 @@
           "budget_minutes": 8,
           "note": "drops an Iceberg emitter while the commit its catalog applied waits to remove its staging file",
           "run": ["iceberg-commit-drop", "--nodes", "3"]
+        },
+        {
+          "id": "moved-timers",
+          "shard": 5,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of results that both servers of a moved window sent",
+          "run": ["moved-timers", "--nodes", "3"]
         },
         {
           "id": "paused-subscriber",
@@ -651,6 +671,13 @@
           "run": ["traded-keys", "--nodes", "3"]
         },
         {
+          "id": "interrupted-copy",
+          "shard": 15,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a replica that never asked again for a copy whose connection broke on the way; budget estimated before the first CI measurement",
+          "run": ["interrupted-copy"]
+        },
+        {
           "id": "database-failure-node-volume",
           "shard": 5,
           "budget_minutes": 20,
@@ -785,6 +812,13 @@
           "shard": 14,
           "budget_minutes": 23,
           "run": ["repartition", "--partitioning", "inherited-group", "--growth", "sequential", "--fault", "holder-crash"]
+        },
+        {
+          "id": "moved-rows",
+          "shard": 14,
+          "budget_minutes": 12,
+          "note": "rows that move to new partitions while a drain moves those partitions; budget estimated before the first CI measurement",
+          "run": ["moved-rows"]
         },
         {
           "id": "credential-renewal",

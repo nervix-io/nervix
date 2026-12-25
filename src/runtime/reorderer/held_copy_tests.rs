@@ -20,10 +20,9 @@ use super::*;
 use crate::{
     registry::PlannedClusterRevision,
     runtime::{
-        BranchTemplate, HeldRowOrdering, ProcessorCheckpointPurpose, ProcessorRuntimeContext,
-        RelayProcessorNode, RelayProcessorOperationNode, RelayProcessorOperationTemplate,
-        RelayProcessorOutputTemplate, RelayProcessorOutputsTemplate, RetainedStateOpening,
-        RuntimeFlushPolicy,
+        BranchTemplate, ProcessorCheckpointPurpose, ProcessorRuntimeContext, RelayProcessorNode,
+        RelayProcessorOperationNode, RelayProcessorOperationTemplate, RelayProcessorOutputTemplate,
+        RelayProcessorOutputsTemplate, RetainedStateOpening, RuntimeFlushPolicy, UnitCourse,
         branch_listing::ContinuedCopy,
         checked_add_duration_to_timestamp, compile_reorderer_program, domain,
         install_unpaced_test_domain, junction_branch_template, named,
@@ -343,12 +342,12 @@ impl HeldBranch {
 
     async fn tick(&mut self) {
         let snapshot = self.clock();
-        self.branch.tick(&snapshot).await;
+        self.branch.tick(UnitCourse::RunsOn, &snapshot).await;
     }
 
-    async fn flush(&mut self, ordering: HeldRowOrdering) {
+    async fn flush(&mut self, course: UnitCourse) {
         let snapshot = self.clock();
-        self.branch.force_flush(ordering, &snapshot).await;
+        self.branch.force_flush(course, &snapshot).await;
     }
 
     fn published(&mut self) -> StdArc<Generation<Option<ReordererGeneration>>> {
@@ -470,7 +469,7 @@ async fn a_branch_publishes_what_it_holds_and_then_once_that_it_holds_nothing() 
     }
     assert_eq!(held.routes, expected);
 
-    branch.flush(HeldRowOrdering::Ends).await;
+    branch.flush(UnitCourse::Ends).await;
     assert_eq!(branch.held_ids(), [Vec::<i64>::new(), Vec::new()]);
     assert!(branch.is_changed());
     branch.publish();
@@ -572,25 +571,25 @@ async fn a_restored_branch_of_a_key_holds_its_rows_until_its_partition_lists_it(
         .awaited_listing(&by_rank())
         .assured("the branch continued with rows");
     assert!(!listing.is_confirmed());
-    assert_eq!(next.branch.next_deadline(), None);
+    assert_eq!(next.branch.next_deadline(UnitCourse::RunsOn), None);
     assert!(next.branch.buffer_deadlines().is_empty());
-    let takes_flush = |branch: &BranchRuntime, ordering| {
-        branch.processor_takes_force_flush(&by_rank(), false, ordering)
+    let takes_flush = |branch: &BranchRuntime, course| {
+        branch.processor_takes_force_flush(&by_rank(), false, course)
     };
-    assert!(takes_flush(&next.branch, HeldRowOrdering::Continues));
-    assert!(!takes_flush(&next.branch, HeldRowOrdering::Ends));
+    assert!(takes_flush(&next.branch, UnitCourse::RunsOn));
+    assert!(!takes_flush(&next.branch, UnitCourse::Ends));
     next.tick().await;
-    next.flush(HeldRowOrdering::Continues).await;
-    next.flush(HeldRowOrdering::Ends).await;
+    next.flush(UnitCourse::RunsOn).await;
+    next.flush(UnitCourse::Ends).await;
     assert_eq!(next.held_ids(), [[0, 1]]);
 
     next.branch.open_held_rows(&by_rank());
     assert!(listing.is_confirmed());
     assert!(next.branch.awaited_listing(&by_rank()).is_none());
-    assert!(takes_flush(&next.branch, HeldRowOrdering::Ends));
+    assert!(takes_flush(&next.branch, UnitCourse::Ends));
     let due = next
         .branch
-        .next_deadline()
+        .next_deadline(UnitCourse::RunsOn)
         .assured("the rows may leave now");
     assert!(due <= next.now(), "the rows are overdue");
     next.tick().await;
@@ -614,7 +613,7 @@ async fn a_listed_branch_releases_its_rows_to_the_end_of_their_key_at_once() {
         .awaited_listing(&by_rank())
         .assured("the branch continued with rows");
     listing.confirm();
-    next.flush(HeldRowOrdering::Ends).await;
+    next.flush(UnitCourse::Ends).await;
     assert_eq!(next.held_ids(), [Vec::<i64>::new()]);
 }
 
@@ -630,9 +629,9 @@ async fn rows_whose_key_ended_leave_once_their_partition_lists_the_branch() {
     branch.publish();
     drop(branch);
 
-    let (unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
+    let (unit, course) = watch::channel(UnitCourse::RunsOn);
     let mut context = ProcessorRuntimeContext::new(node.runtime.clone(), node.domain.clone());
-    context.held_rows = held_rows;
+    context.course = course;
     let next = PreparedProcessorBranch::prepare(
         context,
         &node.template,
@@ -660,7 +659,7 @@ async fn rows_whose_key_ended_leave_once_their_partition_lists_the_branch() {
             .rows
     };
 
-    HeldRowOrdering::end(&unit);
+    UnitCourse::Ends.publish(&unit);
     // The branch takes the end up between its two answers.
     assert_eq!(held().await, 2);
     assert_eq!(held().await, 2);
@@ -708,7 +707,7 @@ async fn rows_of_a_later_time_hold_nothing_back_after_a_start_at_an_earlier_one(
 
     next.hand(&Row::numbered(2, &[0])).await;
     let due = checked_add_duration_to_timestamp(earlier, HOUR);
-    assert_eq!(next.branch.next_deadline(), Some(due));
+    assert_eq!(next.branch.next_deadline(UnitCourse::RunsOn), Some(due));
     node.hold_clock(due);
     next.tick().await;
     assert_eq!(next.held_ids(), [Vec::<i64>::new(), Vec::new()]);
@@ -733,7 +732,7 @@ async fn only_a_restored_branch_with_rows_waits_and_input_ends_the_wait() {
         .assured("the branch continued with rows");
     next.hand(&Row::numbered(1, &[1])).await;
     assert!(listing.is_confirmed());
-    assert!(next.branch.next_deadline().is_some());
+    assert!(next.branch.next_deadline(UnitCourse::RunsOn).is_some());
     assert_eq!(next.release(0), [1, 0]);
     next.publish();
     drop(next);

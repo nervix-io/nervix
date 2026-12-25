@@ -62,10 +62,6 @@ where
         .assured("fixture names are fixed valid identifiers")
 }
 
-fn expression(text: &str) -> nervix_models::Expression {
-    nervix_plexus::parse_expression(text).assured("fixture expressions are valid Plexus")
-}
-
 /// The one schema every relay of a fixture graph carries: an identity and a value.
 pub(in crate::runtime) fn event_schema() -> Arc<CompiledSchema> {
     Arc::new(compile_schema(&CreateSchema {
@@ -144,6 +140,31 @@ pub(in crate::runtime) enum FixtureFlush {
     Hourly,
 }
 
+/// What each side of a fixture correlator builds its key, of the schema `id_key`, from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum CorrelatorKeying {
+    /// The row's `id`, which every row of a fixture batch holds a value of its own for.
+    Id,
+    /// The row's `value`, which a batch can give every row alike.
+    Value,
+}
+
+impl CorrelatorKeying {
+    /// The key construction of `side`.
+    fn construction(self, side: &str) -> nervix_models::KeyConstruction {
+        let body = match self {
+            Self::Id => "INHERIT id".to_owned(),
+            Self::Value => format!("SET id = {side}.value"),
+        };
+        let construction = nervix_plexus::parse_route_construction(&body)
+            .assured("fixture key constructions are valid Plexus");
+        nervix_models::KeyConstruction {
+            inherit: construction.inherit,
+            assignments: construction.assignments,
+        }
+    }
+}
+
 /// The processor a fixture plans, reading relays `incoming` (and `right` for a correlator) and
 /// writing relay `outgoing`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,9 +177,9 @@ pub(in crate::runtime) enum FixtureProcessor {
         max_time: &'static str,
         flush: FixtureFlush,
     },
-    /// Pairs `incoming` rows (left) with `right` rows of the same `id`, earliest first, holding
+    /// Pairs `incoming` rows (left) with `right` rows of an equal key, earliest first, holding
     /// unmatched rows for an hour.
-    Correlator,
+    Correlator(CorrelatorKeying),
     /// Passes on the first row of every `id` within `MAX TIME`.
     Deduplicator { max_time: &'static str },
 }
@@ -168,7 +189,7 @@ impl FixtureProcessor {
         match self {
             Self::Junction => ModelKind::Junction,
             Self::Reorderer { .. } => ModelKind::Reorderer,
-            Self::Correlator => ModelKind::Correlator,
+            Self::Correlator(_) => ModelKind::Correlator,
             Self::Deduplicator { .. } => ModelKind::Deduplicator,
         }
     }
@@ -209,7 +230,7 @@ impl FixtureProcessor {
                 error_arms: ErrorArms::NONE,
                 materialized_state: Vec::new(),
             }),
-            Self::Correlator => {
+            Self::Correlator(keying) => {
                 let mut route = inheriting_route(output, FixtureFlush::Immediate);
                 route.construction = nervix_plexus::parse_route_construction(
                     "SET id = left.id, value = right.value",
@@ -222,7 +243,11 @@ impl FixtureProcessor {
                     right: ProcessorInputs::single(inputs[1].clone()),
                     output_routes: ProcessorOutputs::new(vec![route]),
                     parametrized_by: NodeParametrization::unparametrized(),
-                    correlate_where: expression("left.id = right.id"),
+                    correlate_by: nervix_models::CorrelationKey {
+                        schema: name("id_key"),
+                        left: keying.construction("left"),
+                        right: keying.construction("right"),
+                    },
                     match_policy: CorrelatorMatchPolicy::Earliest,
                     max_time: "1h".to_owned(),
                     timeout_policy: CorrelationTimeoutPolicy {
@@ -374,7 +399,9 @@ impl PlannedProcessor {
         let node = NodeRef::new(kind, processor.clone());
         let schema = event_schema();
         let inputs = match processor_shape {
-            FixtureProcessor::Correlator => vec![name::<RelayName>("incoming"), name("right")],
+            FixtureProcessor::Correlator(_) => {
+                vec![name::<RelayName>("incoming"), name("right")]
+            }
             _ => vec![name::<RelayName>("incoming")],
         };
         let output = name::<RelayName>("outgoing");
@@ -617,9 +644,13 @@ pub enum ProcessorBranchBenchmarkCase {
     Junction,
     /// A reorderer holds every batch for a millisecond and then releases what it holds in order.
     Reorderer,
-    /// A correlator holds a batch of left rows, and the next batch, of right rows, matches every
-    /// one of them.
+    /// A correlator holds a batch of left rows, each under a key of its own, and the next batch,
+    /// of right rows, matches every one of them.
     Correlator,
+    /// A correlator whose rows all share one key: the first row of each batch pairs with the
+    /// earliest row the other side left waiting and acknowledges every other, and the rest of the
+    /// batch waits under that key for the next batch.
+    CorrelatorOneKey,
 }
 
 /// A running branch of the measured processor and the batches the measurement hands it, in turn.
@@ -637,16 +668,33 @@ impl ProcessorBranchBenchmark {
                 max_time: "1ms",
                 flush: FixtureFlush::Immediate,
             },
-            ProcessorBranchBenchmarkCase::Correlator => FixtureProcessor::Correlator,
+            ProcessorBranchBenchmarkCase::Correlator => {
+                FixtureProcessor::Correlator(CorrelatorKeying::Id)
+            }
+            ProcessorBranchBenchmarkCase::CorrelatorOneKey => {
+                FixtureProcessor::Correlator(CorrelatorKeying::Value)
+            }
         };
         let fixture = ProcessorBranchFixture::start(processor, FixtureExecution::default()).await;
         let rows = rows.get();
         let width = i64::try_from(rows).assured("a benchmark batch is small");
-        // Values descend, so a reorderer reorders every row it releases.
+        // Values descend, so a reorderer reorders every row it releases, except where every row of
+        // a correlator shares one key.
         let descending = |row: i64| width - row;
-        let mut batches = vec![(0, fixture.batch(0, rows, descending, AckSet::empty))];
-        if case == ProcessorBranchBenchmarkCase::Correlator {
-            batches.push((1, fixture.batch(0, rows, descending, AckSet::empty)));
+        let one_key = |_: i64| 0;
+        let mut batches = Vec::with_capacity(2);
+        match case {
+            ProcessorBranchBenchmarkCase::Junction | ProcessorBranchBenchmarkCase::Reorderer => {
+                batches.push((0, fixture.batch(0, rows, descending, AckSet::empty)));
+            }
+            ProcessorBranchBenchmarkCase::Correlator => {
+                batches.push((0, fixture.batch(0, rows, descending, AckSet::empty)));
+                batches.push((1, fixture.batch(0, rows, descending, AckSet::empty)));
+            }
+            ProcessorBranchBenchmarkCase::CorrelatorOneKey => {
+                batches.push((0, fixture.batch(0, rows, one_key, AckSet::empty)));
+                batches.push((1, fixture.batch(0, rows, one_key, AckSet::empty)));
+            }
         }
         Self {
             fixture,
@@ -682,6 +730,12 @@ impl ProcessorBranchBenchmark {
         .is_ok()
     }
 
+    /// The bytes the node's state memory accounts for now: what the branch retains between
+    /// batches, the waiting records and their keys of a correlator included.
+    pub fn held_bytes(&self) -> u64 {
+        self.fixture.runtime.held_memory_report().total_bytes
+    }
+
     pub async fn stop(self) {
         self.fixture
             .stop(
@@ -703,6 +757,8 @@ pub struct ReadyCopyBenchmark {
     route: super::HeldRowsJournal<super::HeldReordererBatch>,
     side: super::HeldRowsJournal<super::HeldCorrelatorRecord>,
     records: Vec<super::RuntimeRow>,
+    /// The key every waiting record of the side shares, as the records of one key group do.
+    key: super::CorrelationKeyValue,
     /// Where the side lists each waiting record, as each record keeps its own place.
     waiting: Vec<super::HeldEntry>,
 }
@@ -754,6 +810,7 @@ impl ReadyCopyBenchmark {
             route: super::HeldRowsJournal::default(),
             side: super::HeldRowsJournal::default(),
             records,
+            key: super::CorrelationKeyValue::new(vec![super::ReorderKeyPart::Int64(0)]),
             waiting: Vec::with_capacity(rows),
         }
     }
@@ -785,6 +842,7 @@ impl ReadyCopyBenchmark {
                 .push(self.side.hold(super::HeldCorrelatorRecord {
                     row: record.clone(),
                     received_at: nervix_models::Timestamp::from_unix_nanos(0),
+                    key: self.key.clone(),
                 }));
         }
         let pairing = std::hint::black_box(self.side.snapshot());
@@ -818,7 +876,9 @@ impl Default for CommandDriverBenchmark {
                     ModelKind::Junction,
                 ),
             },
-            deferred: super::processor_branch_events::DeferredCommands::new(),
+            deferred: super::processor_branch_events::DeferredCommands::new(
+                nervix_primitives::sync::CancellationToken::new(),
+            ),
         }
     }
 }

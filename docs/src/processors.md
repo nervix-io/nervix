@@ -663,8 +663,10 @@ every branch continues from its newest surviving copy:
 A branch continues only while it still exists. Its parametrizer's partition keeps the list of
 branches, and that list reaches a replica apart from the copies, so either can be the older one. A
 restored branch therefore releases nothing until its node has found it in that list, or until a new
-row for it arrives, which only a branch in the list receives. A branch the list does not name has
-ended, and no row of its copy leaves, so the rows of an evicted branch never return.
+row for it arrives, which only a branch in the list receives. The node that takes over has the
+partition's node confirm the list first, because it may have been out of reach when a branch began.
+A branch the confirmed list does not name has ended, and no row of its copy leaves, so the rows of an
+evicted branch never return.
 
 Each restore that continues any branch with rows is reported once at `info`:
 `reorderer branches continued with the rows of their last copies; a row a branch took in after its copy is lost unless its source sends it again`,
@@ -789,13 +791,16 @@ or expiry of a branch, and a window whose routes are all gone, clear rows the wi
 
 A planned operation carries the window with every row it admitted: `STOP` and `START`, a restart in
 order, `RELOCATE`, `DRAIN NODE`, a [partition move](relay.md#changing-the-partition-count), and a
-quiesced backup and its restore cut nothing and send nothing again. After a crash, a forced
-recovery, an enforced stop, a power loss or a restore from a `WITHOUT PAUSE` backup, a window branch
-continues from the newest surviving copy of its window. Rows the window confirmed after that copy
-are lost: no source sends them again, so nothing is counted twice. While the branch itself
-continues, a crash loses at most the rows accepted since the window's newest copy, which is the
-contract [Inferencer State And Recovery](inferencer-state.md#replay-skips-and-duplicates) states for
-carried tensors.
+quiesced backup and its restore cut nothing and send nothing again. A window whose time runs out
+while it moves, or while a change rebuilds its domain, still sends its result once. For example, a
+window of 6 seconds that is on its way to another node when its time runs out sends its result from
+the new node. One whose time runs out while its domain is paused for a new junction sends it when
+the domain runs on. After a crash, a forced recovery, an enforced stop, a power loss or a restore
+from a `WITHOUT PAUSE` backup, a window branch continues from the newest surviving copy of its
+window. Rows the window confirmed after that copy are lost: no source sends them again, so nothing
+is counted twice. While the branch itself continues, a crash loses at most the rows accepted since
+the window's newest copy, which is the contract [Inferencer State And
+Recovery](inferencer-state.md#replay-skips-and-duplicates) states for carried tensors.
 
 A window continues only in a branch that still exists. Its parametrizer's partition keeps the list
 of branches, and that list reaches a replica apart from the copies of their windows. When the node
@@ -824,7 +829,8 @@ branch key appears. The counter
 counts these reports.
 
 Some of those branches can be missing from the list of branches their parametrizer's partition
-recovered. The processor ends them once its node knows the list, and reports it at `info`: `window
+recovered. The processor ends them once the partition's node confirmed the list, and until then every
+branch goes on with its rows. It reports the branches it ends at `info`: `window
 branches ended because their parametrizer's list of branches does not name them; every row their
 copies held is lost`, with the `domain`, the `window` and the number of `branches` that ended. The
 counter [`nervix_window_lost_branches_total`](metrics-and-observability.md#window-state-recoveries)
@@ -1401,15 +1407,22 @@ retry validity and expired references.
 
 ## Correlator
 
-Correlators use explicit sides and have no default input scope:
+A correlator pairs a record of its left side with a record of its right side when the keys the two
+sides build are equal. Name the key's fields in a schema and say how each side builds them from its
+own record. For example, an order and a payment pair when they belong to the same tenant and name
+the same order, whatever case each side writes its reference in:
 
 ```plexus
+CREATE SCHEMA order_key (tenant STRING, order_id STRING);
+
 CREATE CORRELATOR correlate_orders
   LEFT FROM orders WHERE left.active
   COLLECT FOR 10ms
   RIGHT FROM payments WHERE right.approved
   COLLECT FOR 10ms MAX BATCH SIZE 1MiB
-  CORRELATE WHERE left.order_id = right.order_id
+  CORRELATE BY SCHEMA order_key
+    LEFT INHERIT tenant SET order_id = lower(left.order_id)
+    RIGHT INHERIT tenant SET order_id = lower(right.order_ref)
   MATCH EARLIEST
   MAX TIME 5m
   ON CORRELATION TIMEOUT DROP, DROP
@@ -1421,9 +1434,34 @@ CREATE CORRELATOR correlate_orders
     FLUSH IMMEDIATE;
 ```
 
-Relays on each side share one declared schema; left and right schemas may differ. Correlators reject
-`FILTER WHERE`, `INHERIT`, bare RHS field reads, `input`, and a separate `OUTPUT` block.
-Correlations occur only within one branch.
+Correlators use explicit sides and have no default input scope. Relays on each side share one
+declared schema; left and right schemas may differ. Correlators reject `FILTER WHERE`, `INHERIT` on
+their routes, bare RHS field reads, `input`, and a separate `OUTPUT` block. Correlations occur only
+within one branch.
+
+`CORRELATE BY SCHEMA <schema>` names one existing schema of the domain. `LEFT` and `RIGHT` each write
+how their side builds a record of that schema: `INHERIT`, ordered `SET` assignments, or both, as a
+[deduplicator key](#deduplicator) does. `INHERIT` copies the fields of the same name from that side's
+record. A side's `SET` reads its own record through its own scope, `left.field` on the left and
+`right.field` on the right, and `output.field` reads a key field the same side set earlier. It never
+reads the other side, a bare name or `input`. The two sides may read differently named fields and
+call functions over them, so a key can rename, normalize or combine what each side holds. Each side
+assigns every required key field with the exact declared type and sensitivity, and an optional field
+a side leaves unassigned holds a typed null.
+
+A record's key is computed once, when it arrives, before anything of the waiting state changes. Two
+keys are equal when every field is: two nulls are equal, a null and a value are not, and lists are
+equal element by element in order at every level, so a permuted, shorter or empty list is another
+key. An arriving record looks only at the records waiting on the other side of its branch under an
+equal key; records waiting under other keys cost it nothing. A rule that holds between two records,
+such as an exact amount, joins the key as a field both sides write. A comparison against a threshold
+that differs for each waiting record has no key form. The input `WHERE` clauses still decide which
+records enter, and a route's `WHERE` still decides which pairs it delivers.
+
+When records of the other side wait under an equal key, `MATCH EARLIEST` pairs the arriving record
+with the one that arrived first and `MATCH LATEST` with the one that arrived last. Several records
+may wait under one key, and the others that matched leave the correlation with the chosen one, since
+nothing else will pair them. A record that meets no equal key waits under its own.
 
 A record that finds no partner within `MAX TIME` of its arrival leaves the correlation through its
 side's `ON CORRELATION TIMEOUT` action, written left side first: `DROP` discards it, and
@@ -1438,18 +1476,17 @@ dropped it by its `WHERE` or handled its error. A record that matched beside the
 EARLIEST` or `MATCH LATEST` chose is acknowledged as it leaves the correlation, and a record that
 times out is acknowledged when `DROP` discards it or its `SEND TO` relay accepts it.
 
-A record that arrives is compared, through `CORRELATE WHERE`, with every record waiting on the
-other side of its branch. When that comparison cannot be computed for it, against all of them or
-against any one of them, for example because it divides by zero, the arriving record alone fails,
-with an `EVALUATION` error of the operation `correlate`. It emits no pair, not even with a waiting
-record it compared true with, and it does not wait for a partner. Every waiting record stays where
-it was, with its own `MAX TIME`, for the records that come after it. The failure comes before any
-route, so it goes to the correlator's own [error arms](#errors-before-the-routes), which read
-`left` and `right` with every field optional, only the arriving record's side set; a failure they
-do not handle is reported and the record is not acknowledged. A
-waiting record that cannot be compared with any record of the other side, such as one that divides
-by a zero field of its own, therefore fails every record that arrives on the other side of its
-branch until its own `MAX TIME` passes.
+When a side's key cannot be computed for the record that arrives, for example because a function an
+assignment calls refuses its arguments, that record alone fails, with an `EVALUATION` error of the
+operation `correlate`. Its message names the side, `CORRELATE BY LEFT` or `CORRELATE BY RIGHT`,
+`error.operation_index` is the failing assignment's zero-based position among the assignments that
+side writes, and `error.fields` names the fields the assignment reads. The record emits no pair, does
+not wait and changes no waiting record or deadline, whether or not records wait on the other side.
+The records around it are correlated as if it were absent, and no waiting record can fail the
+records that arrive after it. The failure comes before any route, so it goes to the correlator's own
+[error arms](#errors-before-the-routes), which read `left` and `right` with every field optional,
+only the arriving record's side set; a failure they do not handle is reported and the record is not
+acknowledged.
 
 ### Inspect Pending Records
 
@@ -1460,9 +1497,19 @@ SHOW CORRELATOR correlate_orders STATE left LIMIT 100 FORMAT JSON;
 `SHOW CORRELATOR <name> STATE <left | right>` reads the records the correlator holds waiting for a
 match: `left` carries the left side's fields and `right` carries the right side's fields, each
 followed by `received_at`, when the record arrived, and `timeout_at`, `MAX TIME` later, when its
-`ON CORRELATION TIMEOUT` action applies unless a match arrives first. Each branch lists its pending
-records on the requested side in arrival order. The clauses, envelope, redaction, continuation and
-refusals are those of [`SHOW REORDERER ... STATE`](#inspect-held-rows). A pending record keeps the batch it arrived in
+`ON CORRELATION TIMEOUT` action applies unless a match arrives first. The key the record waits under
+follows as the table's `correlation_key.<field>` columns, one for each field of the key schema in
+declaration order with its exact type and sensitivity, under the key schema's declared names: a
+record field and a key field that share a name stay apart in their scopes, as `state.order_id` and
+`correlation_key.order_id`, and a `WHERE` condition reads the key the same way.
+
+```plexus
+SHOW CORRELATOR correlate_orders STATE right
+  WHERE correlation_key.order_id = 'abc' FORMAT JSON;
+```
+ Each branch lists its pending records on the
+requested side in arrival order. The clauses, envelope, redaction, continuation and refusals are
+those of [`SHOW REORDERER ... STATE`](#inspect-held-rows). A pending record keeps the batch it arrived in
 alive, so the byte count is the logical Arrow bytes of the batches the held records belong to, each
 batch counted once however many of its records are pending.
 
@@ -1716,7 +1763,7 @@ The node's own arms receive only the failures that happen before a row reaches a
 | Every processor and reingestor | Its inputs' `FROM ... WHERE` and its `FILTER WHERE` |
 | Deduplicator | Its `DEDUPLICATE ON` key, operation `deduplicate` |
 | Reorderer | Its `BY` key, operation `reorder` |
-| Correlator | Its `CORRELATE WHERE`, operation `correlate` |
+| Correlator | Its `CORRELATE BY` key of either side, operation `correlate` |
 | Window processor | A row it refuses before it changes the window, operation `window`: `LIMIT` for one over `MAX STATE SIZE`, `EVALUATION` for a failed aggregate argument |
 | Inferencer | Input preparation and model failures, operation `inferencer`. See [Execution](#execution) for the error classes. |
 | WASM processor | A guest failure, operation `wasm`: `INTERNAL` for a trap, a guest error state, guest output the host refuses or a guest instance that cannot be created, and `LIMIT` for exhausted fuel, memory or table elements |
@@ -1825,6 +1872,6 @@ is not the only one to its relay are refused. The resulting list is validated ex
 On a junction, deduplicator, reorderer, window processor, correlator, inferencer or WASM processor,
 a change of arms, its own or a route's, that sends to the same set of relays is dynamic: the next
 row that fails is offered to the new list, and nothing is paused. A change of that set is an entity
-pause, as is every change of an ingestor, a reingestor, a generator or an emitter.
-A row that failed under the preceding list is handled by it, and records its arms had buffered are
-delivered.
+pause, as is every change of an ingestor, a reingestor, a generator or an emitter. Either way an
+open window keeps its rows and the time it runs out at. A row that failed under the preceding list
+is handled by it, and records its arms had buffered are delivered.

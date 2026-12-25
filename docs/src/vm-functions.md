@@ -390,7 +390,7 @@ revision and its publication.
 | Program | Compiled for execution |
 | --- | --- |
 | Routes of junctions, deduplicators, reorderers, inferencers, correlators, window processors and WASM processors, and processor `FROM ... WHERE` and `FILTER WHERE` | Once when the installed typed processor revision is bound, before its domain routing snapshot is published. Every branch shares the plan's programs and prepared artifacts. A valid route that needs no VM program records that prepared absence and uses direct Arrow projection. |
-| `DEDUPLICATE ON`, reorderer `BY`, and `CORRELATE WHERE` | Once when the installed typed processor revision is bound, then shared by every branch |
+| `DEDUPLICATE ON`, reorderer `BY`, and both sides of `CORRELATE BY` | Once when the installed typed processor revision is bound, then shared by every branch |
 | Ingestor `FILTER WHERE`, routes, and `PARAMETRIZED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound when the ingestor starts, before its connector opens. Each ingestor unit binds its programs once; that unit's ingest groups share the bound programs. |
 | Reingestor `FROM ... WHERE`, `FILTER WHERE`, routes, and `PARAMETRIZED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound for each input relay before that input's task starts |
 | Emitter `FROM ... WHERE`, routes, computed envelope values, SQS `FIFO GROUP`, `VALUES`, and OpenTelemetry mappings | Lowered once into the domain's typed emitter execution plans, then bound against installed schemas and UDFs when the task starts or swaps. Reconnects reuse the bound programs. |
@@ -1668,7 +1668,7 @@ How each ending treats the window:
 
 | Ending | Effect on the window |
 | --- | --- |
-| Handoff or detach | Flushes a window whose width is met, then publishes what remains. |
+| Handoff or detach | Leaves a window whose width is met to [whoever goes on from its state](./data-plane-concurrency.md#ownership-handoff-drain-before-freeze), and sends its result only when nobody does. Then publishes what remains. |
 | Eviction | Resets the window first, so its final publication is empty and a later branch with the same key starts fresh. |
 | Stop | Publishes a final copy, even when nothing changed since the window's last publication. |
 | Quiesced backup cut | Publishes any change since the window's last publication when the cut's lifecycle checkpoint asks. The retained rows hold no acknowledgement, so they do not hold the cut open; the archive records the cut's window as a final copy. |

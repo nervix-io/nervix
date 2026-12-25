@@ -294,9 +294,17 @@ impl TransportState {
         if !taken_this_arm {
             return;
         }
-        lease.connection.cancel.cancel();
-        lease.connection.closed.cancelled().await;
+        lease.break_link_for_test().await;
         fault.broken.cancel();
+    }
+}
+
+#[cfg(feature = "testing")]
+impl StreamLease {
+    /// Closes the leased connection, as a link that breaks does, and returns once it has closed.
+    pub(super) async fn break_link_for_test(&self) {
+        self.connection.cancel.cancel();
+        self.connection.closed.cancelled().await;
     }
 }
 

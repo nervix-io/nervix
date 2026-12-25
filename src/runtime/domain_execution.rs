@@ -318,6 +318,10 @@ pub(super) struct DomainExecution {
     pub(super) parametrized_entrypoints: HashMap<ModelName, Vec<Arc<IngestorRouteRuntime>>>,
     pub(super) endpoint_routes: HashMap<EndpointName, EndpointRoute>,
     pub(super) node_tasks: HashMap<NodeUnitRef, ScheduledNodeTask>,
+    /// The newest committed runtime revision under which this node told the units of `node_tasks` to
+    /// run on. A drain question about a pause of that revision or an earlier one is about a pause that
+    /// is over.
+    pub(super) units_run_on_since: Option<u64>,
     pub(super) emitter_tasks: HashMap<NodeUnitRef, ScheduledEmitterTask>,
     pub(super) generator_tasks: HashMap<NodeUnitRef, GeneratorTask>,
     pub(super) reingestor_tasks: HashMap<NodeRef, Vec<ReingestorTask>>,
@@ -842,8 +846,7 @@ impl Runtime {
         revision: Option<Arc<ExecutionRevision>>,
     ) -> error_stack::Result<(), RuntimeError> {
         let build = || RuntimeError::build_domain_execution(domain);
-        if let Some((_, mut existing)) = self.inner.executions.remove(domain) {
-            existing.routing.deactivate();
+        if let Some(existing) = self.withdraw_domain_execution(domain, revision.as_deref(), None) {
             self.stop_domain_execution(domain, existing, self.emitter_finish_deadline())
                 .await;
         }
@@ -1128,10 +1131,11 @@ impl Runtime {
                 .template
                 .as_ref()
                 .clone();
+            let course = self.starting_unit_course(domain, entity.node.kind);
             node_tasks.insert(
                 entity,
                 spawn_processor_node_runtime(
-                    ProcessorRuntimeContext::new(self.clone(), domain.clone()),
+                    ProcessorRuntimeContext::on_course(self.clone(), domain.clone(), course),
                     &shutdown_tx,
                     template,
                     inputs,
@@ -1269,6 +1273,7 @@ impl Runtime {
                 parametrized_entrypoints,
                 endpoint_routes,
                 node_tasks,
+                units_run_on_since: None,
                 emitter_tasks,
                 generator_tasks,
                 reingestor_tasks,

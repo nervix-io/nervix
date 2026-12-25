@@ -153,7 +153,7 @@ fn rows_where(name: &str, value: i64) -> UnitStateChange {
             parametrized: true,
             branch: &[field("tenant", ParseAsType::String)],
             state: &[field(name, ParseAsType::I64)],
-            ordering_key: &[],
+            key: None,
         },
         None,
     )
@@ -1211,13 +1211,14 @@ impl RelayNode {
             let key = key.assured("a tenant forms a branch key");
             (key, 1)
         });
-        let partition = runtime.install_test_branch_partition(
+        // This node decides the partition, so the task may go by its table from the start.
+        let partition = runtime.install_test_owned_branch_partition(
             &domain,
             &by_tenant(),
             unit,
             named("node-1"),
-            branches,
         );
+        partition.replace(1, branches);
         let partitioning = match &transition {
             Some(transition) => transition.current,
             None => RelayPartitioning::Whole,

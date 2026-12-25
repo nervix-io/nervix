@@ -732,15 +732,19 @@ pre-commit drain leaves the previous task responsible for it. These buffers and 
 volatile; terminal cancellation never treats an unanswered member as delivered.
 
 Window processors are the one exception to that release. A force flush purges timed-out aggregate
-state but emits only windows that have met their declared `WIDTH`. A partially filled window is not
-emitted early by a shutdown, so its rows do not reach the emitter. The window confirmed each row
-as it admitted it, so its retained rows hold no acknowledgement for the drain to wait for and
-nothing about them is cut. The branch's final checkpoint, a final copy of the window, keeps the
-retained rows for the next task of the branch to restore, and no source sends them again.
+state but emits only windows that have met their declared `WIDTH`. The last flush of a stopping
+branch emits none, because the relays end beside it: a window that is due by then stays in its final
+checkpoint, and the next task of the branch sends the result. A partially filled window is not
+emitted early by a shutdown, so its rows do not reach the emitter. The window confirmed each row as
+it admitted it, so its retained rows hold no acknowledgement for the drain to wait for and nothing
+about them is cut. The branch's final checkpoint, a final copy of the window, keeps the retained
+rows for the next task of the branch to restore, and no source sends them again.
 
 An ownership handoff publishes the remaining window for the destination to restore. Evicting a
-branch has a different endpoint: it drops the branch's retained rows and aggregate state
-before the final checkpoint, so a later branch with the same key begins with an empty window.
+branch has a different endpoint: the branch sends a result it [still
+owes](./data-plane-concurrency.md#ownership-handoff-drain-before-freeze), if there is one, and then
+drops its retained rows and aggregate state before the final checkpoint, so a later branch with the
+same key begins with an empty window.
 The lifecycle checkpoint carries each branch incarnation; window restore accepts retained state
 only from that same incarnation. A restarted owner resumes those incarnations before it accepts any
 input; see [Restoring Processor Branches](#restoring-processor-branches). A lifecycle checkpoint can
@@ -1788,9 +1792,10 @@ acknowledges its revision. Native conversion checks cancellation between entries
 publication; the replica's assignment token still fences installation if ownership changed.
 
 A replica task of any other state finishes the round it is in before it ends, so it still takes the
-copies a live owner is sending it. An owner that is gone holds up no stop: once membership drops it,
-every request to it ends, the opening of a copy's stream included, and a task that was told to stop
-does not wait for the owner's return, as [Liveness And
+copies a live owner is sending it, and one whose connection broke on the way once a connection to
+the owner can carry it again. An owner that is gone holds up no stop: once membership drops it,
+every request to it ends, the opening of a copy's stream and the wait for a connection to it
+included, and a task that was told to stop does not wait for the owner's return, as [Liveness And
 Deadlines](./interconnect.md#liveness-and-deadlines) describes.
 
 A replica that has to acknowledge a copy to an owner that left the cluster waits for the owner's
@@ -2151,11 +2156,13 @@ after it starts the tasks.
 
 A restored branch of a parametrized reorderer releases none of the rows it continued with until its
 unit has found the branch in the list of the parametrizer partition that owns it. The two are
-recovered apart, so a copy can belong to a branch the partition has since evicted. The unit compares
-its branches with that list as soon as the list is known here, and again whenever it changes. A
-branch the list names releases what is due, and a branch it does not name ends with its rows. Input
-that reaches the branch also proves that the partition has it. An unparametrized reorderer has one
-branch, which nothing removes, and waits for nothing.
+recovered apart, so a copy can belong to a branch the partition has since evicted. This node can also
+have missed that the branch began. So the unit first has the partition's owner
+[confirm](branch-owned-runtime.md) the list that this node holds. It then compares its branches with
+that list, and does so again whenever the list changes. A branch the list names releases what is due,
+and a branch it does not name ends with its rows. Input that reaches the branch also proves that the
+partition has it. An unparametrized reorderer has one branch, which nothing removes, and waits for
+nothing.
 
 A window reopens in the node's state-read memory, which it takes whole before it opens anything and
 gives back once its rows are the running window's. The held rows of a reorderer branch reopen the
@@ -2189,7 +2196,12 @@ An attempt that fails because what it reads has not arrived on this node yet wai
 timer: an unpublished state identity waits for the node's next published state assignment, and a
 handed-over branch whose lifecycle is missing, or older than the branch, waits for the next lifecycle
 the node installs. Each attempt subscribes to both before it reads anything, so one that arrives
-while the attempt runs starts the next attempt at once. Every other failure fails the same way
+while the attempt runs starts the next attempt at once. While a partition count changes, the
+checkpoint can also name a key that the change moves to the unit, and the node cannot always tell
+whether the unit has taken the key over or only holds an outdated copy of it. Such a restore waits
+for the word of the node that owns the unit's partition, and no longer than that node is a member, as
+[Settling an installed claim](data-plane-concurrency.md#settling-an-installed-claim) describes. Every
+other failure fails the same way
 however often it is tried: a checkpoint that does not decode, a window larger than the whole
 state-read pool, or an inferencer session or domain clock that cannot be bound. The task then
 installs nothing, logs `failed to restore processor branches; this node makes no further attempt,
@@ -2218,17 +2230,17 @@ keeps the processor waiting, unrestored, and logs its error once.
 A restart reopens a runtime-state checkpoint only under the identity the committed schedule
 publishes for its scheduled unit. Kafka domain offsets and the metric summaries behind `DESCRIBE`
 output depend on no schema: they are keyed by their entity and unit alone and survive a restart
-whatever schemas changed while the node was down. Every other checkpoint, including deduplicator, window, and
-materialized relay state, branch lifecycle records, and WASM guest state, is keyed by the
-fingerprint of the schemas its entity lays records out by, and WASM guest state also by its
-generation. Window state additionally includes the current window model in its identity, so a
-replacement that changes `WIDTH`, `STEP`, or aggregate expressions begins with an empty window even
-when its schemas are unchanged. Inferencer state additionally names an `InferencerModelFingerprint`
-over the resource, pinned version, file, state declaration and the inputs that read state, so a
-different binding
-cannot reopen its tensors. Its frame records the snapshot revision, tensor shapes, exact float
-bits and branch incarnation. A checkpoint written under a replaced fingerprint is never restored
-as the new layout, served, replicated, handed over, or selected by a forced recovery. Applying the
+whatever schemas changed while the node was down. Every other checkpoint, including deduplicator,
+window, and materialized relay state, branch lifecycle records, and WASM guest state, is keyed by
+the fingerprint of the schemas its entity lays records out by, and WASM guest state also by its
+generation. Window state additionally includes the current window model, without its error arms, in
+its identity, so a replacement that changes `WIDTH`, `STEP`, or aggregate expressions begins with an
+empty window even when its schemas are unchanged, and a change of its error arms keeps the open
+window. Inferencer state additionally names an `InferencerModelFingerprint` over the resource,
+pinned version, file, state declaration and the inputs that read state, so a different binding
+cannot reopen its tensors. Its frame records the snapshot revision, tensor shapes, exact float bits
+and branch incarnation. A checkpoint written under a replaced fingerprint is never restored as the
+new layout, served, replicated, handed over, or selected by a forced recovery. Applying the
 committed schedule of a running domain removes it, and with it everything the node holds in memory
 under that fingerprint: the unit's list of branches, its states and their replication. A later
 change can bring the fingerprint back, as dropping a field that an earlier change added does. The

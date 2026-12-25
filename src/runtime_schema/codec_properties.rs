@@ -588,6 +588,91 @@ fn bolero_schemaful_codecs_decode_every_row_they_encode() {
         });
 }
 
+fn assert_cbor_floats_beside_a_decimal(ty: ParseAsType, value: f64) {
+    let digits = DecimalType::new(10, 2).assured("the payment has two decimal places");
+    let fields = [
+        ("price", ParseAsType::Decimal(digits)),
+        ("reading", ty.clone()),
+        (
+            "history",
+            ParseAsType::Vec {
+                element: Box::new(ty),
+            },
+        ),
+    ];
+    let schema = GeneratedSchema::new(CreateSchema {
+        labels: Default::default(),
+        name: SchemaName::parse("payment").assured("a literal schema name"),
+        fields: fields
+            .into_iter()
+            .map(|(name, ty)| SchemaField {
+                name: FieldName::parse(name).assured("a literal field name"),
+                ty,
+                optional: false,
+                sensitive: false,
+            })
+            .collect(),
+    });
+    let mut arbitrary = Arbitrary::new(&[], Domain::Vocabulary);
+    let codec = CodecCase::with_schema(&mut arbitrary, SchemafulFormat::Cbor, schema);
+    let float = CborValue::Float(value);
+    let history = vec![float.clone(), CborValue::Float(-0.0)];
+    let price = CborValue::Tag(
+        4,
+        Box::new(CborValue::Array(vec![
+            CborValue::Integer((-2_i64).into()),
+            CborValue::Integer(1999_i64.into()),
+        ])),
+    );
+    let row = CborValue::Map(vec![
+        (CborValue::Text("price".into()), price),
+        (CborValue::Text("reading".into()), float.clone()),
+        (
+            CborValue::Text("history".into()),
+            CborValue::Array(history.clone()),
+        ),
+    ]);
+    let mut input = Vec::new();
+    ciborium::into_writer(&row, &mut input).assured("the input record can be written as CBOR");
+    let original = codec.decode_group(&[input]);
+    assert_eq!(original.accepted, [true]);
+    let output = codec.encode(&original.batch);
+    assert_eq!(output.len(), 1);
+
+    #[derive(Deserialize)]
+    struct Payment {
+        price: Required<(i64, i64), 4>,
+        reading: CborValue,
+        history: Vec<CborValue>,
+    }
+    let payment: Payment =
+        ciborium::from_reader(output[0].as_slice()).assured("the writer emits a CBOR payment");
+    assert_eq!(payment.price.0, (-2, 1999));
+    assert_eq!(payment.reading, float, "the scalar is a native CBOR float");
+    assert_eq!(
+        payment.history, history,
+        "the list holds native CBOR floats"
+    );
+
+    let decoded = codec.decode_group(&output);
+    assert_eq!(decoded.accepted, [true]);
+    assert_schemaful_batch(
+        decoded.batch.batch(),
+        original.batch.batch(),
+        SchemafulFormat::Cbor,
+    );
+}
+
+#[test]
+fn cbor_f32_stays_a_float_beside_a_decimal() {
+    assert_cbor_floats_beside_a_decimal(ParseAsType::F32, f64::from(f32::from_bits(1)));
+}
+
+#[test]
+fn cbor_f64_stays_a_float_beside_a_decimal() {
+    assert_cbor_floats_beside_a_decimal(ParseAsType::F64, 1.0_f64.next_up());
+}
+
 /// Each library reads the amount Nervix wrote from a record with one exact decimal field.
 fn assert_native_decimal(
     format: SchemafulFormat,

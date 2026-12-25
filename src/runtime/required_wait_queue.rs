@@ -5,7 +5,7 @@
 //!   state, their acknowledgement parking and node-quiesce accounting, and the `MaterializedStateWait`
 //!   registration that wakes the task when the front batch's missing state changes.
 //! - **Depends on.** `Runtime::resolve_materialized_dependencies`, `MaterializedStateWait`,
-//!   `AckParkGuard`, `NodeQuiesceWorkGuard`, and `NodeDrop`.
+//!   `AckRequiredWait`, `NodeQuiesceWorkGuard`, and `NodeDrop`.
 //! - **Must not know.** Emitter connectors, reingestor routes, domain stop policies, or scheduling.
 //!
 //! An emitter or reingestor handles all branches from its relays in one arrival order: when the
@@ -39,7 +39,7 @@ use super::{
     materialized_wait::MaterializedStateWait,
 };
 use crate::{
-    runtime_ack::{AckParkGuard, AckSet},
+    runtime_ack::{AckRequiredWait, AckSet},
     runtime_schema::RuntimeValue,
 };
 
@@ -47,7 +47,7 @@ use crate::{
 struct ParkedRequiredWaitBatch {
     input_relay: RelayName,
     batch: Option<RelayRecordBatch>,
-    required_wait: Option<AckParkGuard>,
+    required_wait: Option<AckRequiredWait>,
     quiesce_work: Option<NodeQuiesceWorkGuard>,
 }
 
@@ -59,7 +59,7 @@ impl ParkedRequiredWaitBatch {
         batch: RelayRecordBatch,
         mut quiesce_work: Option<NodeQuiesceWorkGuard>,
     ) -> Self {
-        let required_wait = AckParkGuard::new(batch.acks.iter());
+        let required_wait = AckRequiredWait::new(batch.acks.iter());
         if let Some(work) = quiesce_work.as_mut() {
             work.park_for_required_materialized_state();
         }

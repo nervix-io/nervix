@@ -382,10 +382,12 @@ fn correlator_sections_split_each_side_and_keep_its_timeout() {
             row: single
                 .runtime_row(0)
                 .assured("the fixture batch holds its row"),
+            key: CorrelationKeyValue::new(vec![ReorderKeyPart::Utf8(format!("o{sequence}"))]),
             received_at: Timestamp::from_unix_nanos(at),
             timeout_at: Timestamp::from_unix_nanos(at + 100),
         });
     }
+    let key_fields = vec![StdArc::new(Field::new("order", DataType::Utf8, false))];
     let gathered = correlator_sections(
         vec![CopiedBranch {
             key: tenant.clone(),
@@ -394,7 +396,11 @@ fn correlator_sections_split_each_side_and_keep_its_timeout() {
                 rows: 5,
                 bytes: 0,
                 copied_bytes: 0,
-                kind: HeldRowsKind::Correlator { left: 3, rows },
+                kind: HeldRowsKind::Correlator {
+                    left: 3,
+                    key_fields: key_fields.clone(),
+                    rows,
+                },
             },
         }],
         &gathered_fixture(0, 2, 1, 2),
@@ -428,9 +434,16 @@ fn correlator_sections_split_each_side_and_keep_its_timeout() {
             .to_vec(),
         vec![1, 2]
     );
-    let [_, timeout_at] = right.appended.as_slice() else {
-        panic!("received and timeout columns");
+    // The timing columns are `state` columns; the key follows them as the `correlation_key`
+    // columns, after every `state` column.
+    let [_, timeout_at, key] = right.appended.as_slice() else {
+        panic!("received, timeout and key columns");
     };
+    assert_eq!(
+        key.as_string::<i32>().iter().collect::<Vec<_>>(),
+        vec![Some("o3")],
+        "each record shows the key it waits under"
+    );
     assert_eq!(
         timeout_at
             .as_primitive::<TimestampNanosecondType>()
@@ -438,7 +451,10 @@ fn correlator_sections_split_each_side_and_keep_its_timeout() {
             .to_vec(),
         vec![103]
     );
-    assert!(left.key_fields.is_empty() && right.key_fields.is_empty());
+    assert_eq!(
+        (&left.key_fields, &right.key_fields),
+        (&key_fields, &key_fields)
+    );
 }
 
 /// How long the page test waits for a unit, a branch or a read that should answer at once, so a
@@ -488,12 +504,13 @@ fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> Schedul
             SelectedStateBranches::answer(response, &instances, selection, restore_pending);
         }
     });
-    let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
+    let (course, _unit) = watch::channel(UnitCourse::RunsOn);
     ScheduledNodeTask {
         commands,
         reads,
         change_turn: crate::runtime::state_change::ChangeTurn::default(),
-        held_rows,
+        claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
+        course,
         told_to_end: CancellationToken::new(),
         task,
     }
