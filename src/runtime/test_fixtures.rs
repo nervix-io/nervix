@@ -19,6 +19,8 @@ use std::{
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
 
+mod owner_questions;
+
 pub(in crate::runtime) const STUPID_CHANNEL_CAPACITY_REMOVE_ME: NonZeroUsize = NonZeroUsize::MIN;
 
 use std::time::Duration;

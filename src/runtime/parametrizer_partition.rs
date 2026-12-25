@@ -15,6 +15,7 @@
 
 use std::{collections::BTreeSet, num::NonZeroUsize};
 
+mod confirmation;
 #[cfg(test)]
 mod counted_ahead_tests;
 mod counted_view;
@@ -33,6 +34,7 @@ mod named_branch_tests;
 #[cfg(test)]
 mod paused_takeover_tests;
 mod planned_move;
+mod prior_claims;
 mod publication;
 mod reader_notices;
 mod requests;
@@ -45,7 +47,7 @@ mod transition;
 #[cfg(all(test, feature = "shuttle"))]
 mod transition_shuttle_tests;
 #[cfg(test)]
-mod transition_tests;
+pub(super) mod transition_tests;
 #[cfg(test)]
 mod unfollowed_node_tests;
 
@@ -86,8 +88,14 @@ use publication::OwnReading;
 pub(super) use test_fixtures::{TestBranchPartition, test_table_view};
 
 use self::{
+    confirmation::TableConfirmation,
     followers::{FollowerNews as _, PartitionFollowers},
     transition::OwnerTransition,
+};
+pub(super) use self::{
+    confirmation::{FollowedTables, UnitTables},
+    prior_claims::{PriorClaim, TableAtRead, TableBeforeRead},
+    transition::{AnnouncedTable, KeyInUse},
 };
 use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle,
@@ -126,14 +134,19 @@ pub(super) struct BranchTableEntry {
     /// the branch. The branch stays here at least until then. Only an owner in a partition
     /// transition reads it.
     pending_forget: Option<Unit>,
+    /// Whether this node was following the table as the branch came into it. One that came with a
+    /// complete table may have been in it for long. Only a follower's view reads this.
+    witnessed: bool,
 }
 
 impl BranchTableEntry {
+    /// A branch that takes input, whose table says nothing else about it.
     fn living(incarnation: u64) -> Self {
         Self {
             incarnation,
             standing: BranchTableStanding::Living,
             pending_forget: None,
+            witnessed: false,
         }
     }
 
@@ -162,6 +175,7 @@ impl BranchTable {
                     incarnation: entry.incarnation,
                     standing: entry.standing,
                     pending_forget: None,
+                    witnessed: false,
                 },
             );
         }
@@ -285,7 +299,8 @@ impl BranchTableView {
                         publication.version,
                         &mut decisions,
                     );
-                    let decision = BranchTableEntry::living(change.incarnation);
+                    let mut decision = BranchTableEntry::living(change.incarnation);
+                    decision.witnessed = true;
                     decisions.push(CountDecision::Held(work.clone(), decision.standing));
                     view.set(key, BranchViewEntry::holding(decision, work, awaited));
                 }
@@ -1017,6 +1032,11 @@ impl ParametrizerPartition {
 pub(super) struct ParametrizerPartitionService {
     pub(super) subject: BranchPartitionSubject,
     scheduled_owner: ClusterNodeName,
+    /// Whether this node decides the partition, rather than follow its scheduled owner. Its view
+    /// holds the owner's table as it is then.
+    decides_here: bool,
+    /// What a follower's node asked the owner about the table it follows.
+    confirmation: TableConfirmation,
     partitioning: RelayPartitioning,
     generation: u64,
     /// This partition's turn to take keys over from other partitions: one place request, or one
@@ -1027,8 +1047,6 @@ pub(super) struct ParametrizerPartitionService {
     /// the turn first, then the owner, and never meets a claim that is half done.
     claims: Mutex<()>,
     pub(super) owner: Mutex<Option<ParametrizerPartition>>,
-    /// Whether this node owns the partition, so that its view holds the owner's table as it is.
-    decides_here: bool,
     pub(super) view: ArcSwap<BranchTableView>,
     view_updates: ViewUpdates,
     /// Where this partition's keys can lie while the partition count changes.
@@ -1089,11 +1107,12 @@ impl ParametrizerPartitionService {
         let mut service = Self {
             subject,
             scheduled_owner,
+            decides_here: owner.is_some(),
+            confirmation: TableConfirmation::new(),
             partitioning,
             generation,
             claims: Mutex::new(()),
             owner: Mutex::new(None),
-            decides_here: owner.is_some(),
             view: ArcSwap::from(StdArc::new(view)),
             view_updates: ViewUpdates::new(),
             transition,
@@ -1211,25 +1230,34 @@ impl ParametrizerPartitionService {
             let Some(_updating) = self.view_updates.begin() else {
                 return;
             };
-            self.follow_table(&self.view.load_full(), &followed, former);
+            self.follow_table(&self.view.load_full(), followed, former);
         }
         self.repeat_finished_branches();
         self.announce_view();
     }
 
     /// Have `current`, this node's view, follow the owner's whole table `followed`, unless it holds
-    /// a later one of the same owner. The caller holds the update of the view.
+    /// a later one of the same owner. Returns whether it does. The caller holds the update of the
+    /// view.
     fn follow_table(
         &self,
         current: &BranchTableView,
-        followed: &OwnersTable,
+        followed: OwnersTable,
         former: &FormerViews,
-    ) {
+    ) -> bool {
         let superseded = current.owner.as_ref() == Some(&followed.owner)
             && current.version > followed.table.version;
-        if !superseded {
-            self.store_view(current.following(followed, &self.counts(former)));
+        if superseded {
+            return false;
         }
+        // The view of the owner's own node holds the owner's table as it is.
+        let followed = if self.decides_here {
+            followed
+        } else {
+            followed.read_beside(current)
+        };
+        self.store_view(current.following(&followed, &self.counts(former)));
+        true
     }
 
     /// Bring the view of the owner's own node to the owner's table after the view missed a change.
@@ -1427,12 +1455,7 @@ impl Runtime {
         // A shrink keeps the previous count's extra units scheduled until their processor
         // state has moved. Their owner views still name live incarnations before a new
         // partition claims them; omitting those views would authorize an early removal.
-        let units = transition
-            .current
-            .units()
-            .into_iter()
-            .chain(transition.previous.units())
-            .collect::<BTreeSet<_>>();
+        let units = transition.units();
         if units.is_empty() {
             return None;
         }
@@ -2139,11 +2162,13 @@ impl Runtime {
         loop {
             nervix_primitives::task::consume_budget().await;
             let heard = service.view.load().heard;
+            let question = service.confirmation.begin_question();
             let owner = service.scheduled_owner.clone();
             let table = self
                 .fetch_branch_partition_table(&service.subject, owner, None)
                 .await?;
-            match service.follow_own_reading(heard, &table, &self.former_views(service)) {
+            let former = self.former_views(service);
+            match service.follow_own_reading(heard, question, table, &former) {
                 OwnReading::Followed => return Ok(()),
                 OwnReading::Outdated => {}
                 OwnReading::GivenUp => {
@@ -2181,9 +2206,19 @@ impl Runtime {
                 self.answer_branch_table_page(&request)
                     .map_err(BranchOwnershipError::Refused)
             } else {
-                dispatcher
-                    .request(&owner, request)
-                    .await
+                let answered = match expected_version {
+                    // The owner told this node to take exactly this table. The connection that a
+                    // node had before it was out of reach fails its first page, and another one
+                    // carries it.
+                    Some(_) => {
+                        dispatcher
+                            .retry::<BranchTablePageRequest>(&owner)
+                            .until_answered(|| dispatcher.request(&owner, request.clone()))
+                            .await
+                    }
+                    None => dispatcher.request(&owner, request).await,
+                };
+                answered
                     .change_context(BranchOwnershipError::Request)?
                     .result
                     .map_err(BranchOwnershipError::from)

@@ -54,19 +54,16 @@ impl TestBranchPartition {
     }
 
     /// Replaces this node's view with the owner's complete table holding `branches` at
-    /// `version`, the way a follower installs the owner's table after it joins.
+    /// `version`, the way a node takes the table that it reads for a branch it lacks.
     pub(in crate::runtime) fn replace(
         &self,
         version: u64,
         branches: impl IntoIterator<Item = (BranchKey, u64)>,
     ) {
-        self.service.replace_view(
-            OwnersTable {
-                owner: self.service.scheduled_owner.clone(),
-                table: test_table(version, branches),
-            },
-            &FormerViews::default(),
-        );
+        let question = self.service.confirmation.begin_question();
+        let owner = self.service.scheduled_owner.clone();
+        self.service
+            .take_read_table(owners_test_table(owner, version, branches), question);
     }
 
     /// The count that rows of `key`'s branch of `incarnation` get, when they reach this node before
@@ -96,6 +93,32 @@ impl TestBranchPartition {
     }
 }
 
+impl ParametrizerPartitionService {
+    /// Takes the owner's complete `table`, which this node began to read by itself after `question`
+    /// was asked, and heard nothing of the owner since.
+    pub(super) fn take_read_table(&self, table: OwnersTable, question: u64) {
+        let heard = self.view.load().heard;
+        let reading = self.follow_own_reading(heard, question, table, &FormerViews::default());
+        assert_eq!(
+            reading,
+            publication::OwnReading::Followed,
+            "the node goes by the view that takes the table"
+        );
+    }
+}
+
+/// `owner`'s complete table of `branches`, at `version`.
+pub(super) fn owners_test_table(
+    owner: ClusterNodeName,
+    version: u64,
+    branches: impl IntoIterator<Item = (BranchKey, u64)>,
+) -> OwnersTable {
+    OwnersTable {
+        owner,
+        table: test_table(version, branches),
+    }
+}
+
 pub(super) fn test_table(
     version: u64,
     branches: impl IntoIterator<Item = (BranchKey, u64)>,
@@ -120,7 +143,7 @@ pub(in crate::runtime) fn test_table_view(
     version: u64,
     branches: impl IntoIterator<Item = (BranchKey, u64)>,
 ) -> BranchTableView {
-    BranchTableView::following_test_table(owner, test_table(version, branches))
+    BranchTableView::following_test_table(&owners_test_table(owner, version, branches))
 }
 
 impl BranchTableView {
@@ -130,10 +153,10 @@ impl BranchTableView {
         entries: Vec<BranchTableEntryWire>,
     ) -> Self {
         let table = BranchTable::from_wire(1, entries).expect("the test table holds valid keys");
-        Self::following_test_table(owner, table)
+        Self::following_test_table(&OwnersTable { owner, table })
     }
 
-    fn following_test_table(owner: ClusterNodeName, table: BranchTable) -> Self {
+    fn following_test_table(followed: &OwnersTable) -> Self {
         let former = FormerViews::default();
         let clock = DomainClockLifecycle::new(
             DomainName::parse("default").expect("the test domain has a valid name"),
@@ -144,9 +167,7 @@ impl BranchTableView {
             former: &former,
             unnamed: counted_view::UnnamedLifetimes::OverOncePassed,
         };
-        Self::default()
-            .following(&OwnersTable { owner, table }, &counts)
-            .view
+        Self::default().following(followed, &counts).view
     }
 }
 
@@ -184,31 +205,13 @@ impl Runtime {
         unit: Unit,
         owner: ClusterNodeName,
     ) -> TestBranchPartition {
-        let subject = BranchPartitionSubject {
-            domain: domain.clone(),
-            parametrizer: parametrizer.clone(),
+        self.install_test_owned_branch_partition_of_epoch(
+            domain,
+            parametrizer,
             unit,
-            epoch: PartitionEpochNumber::FIRST,
-        };
-        let registry = ParametrizerPartition::new(
-            subject.clone(),
-            NonZeroUsize::new(64).expect("64 is positive"),
-            std::time::Duration::from_secs(3600),
-            Vec::new(),
-            BranchRegistry::new(),
-            nervix_models::CheckpointLineage::new(1).into(),
-        );
-        let service = ParametrizerPartitionService::new(
-            subject.clone(),
-            Some(registry),
+            PartitionEpochNumber::FIRST,
             owner,
-            RelayPartitioning::Whole,
-            1,
-            self.test_partition_clock(domain),
-            ServiceOrigin::on(self, &subject),
-        );
-        self.install_partition_service(&service);
-        TestBranchPartition { service }
+        )
     }
 
     /// Installs the service of `parametrizer`'s partition `unit` in `domain` on this node before
@@ -246,13 +249,24 @@ impl Runtime {
             unit,
             epoch,
         };
+        self.install_test_partition_service(subject, None, owner)
+    }
+
+    /// Installs the service of the partition `subject`, which `owner` decides, with the `registry`
+    /// it decides by when that is this node.
+    pub(super) fn install_test_partition_service(
+        &self,
+        subject: BranchPartitionSubject,
+        registry: Option<ParametrizerPartition>,
+        owner: ClusterNodeName,
+    ) -> TestBranchPartition {
         let service = ParametrizerPartitionService::new(
             subject.clone(),
-            None,
+            registry,
             owner,
             RelayPartitioning::Whole,
             1,
-            self.test_partition_clock(domain),
+            self.test_partition_clock(&subject.domain),
             ServiceOrigin::on(self, &subject),
         );
         self.install_partition_service(&service);

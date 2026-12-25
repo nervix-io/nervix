@@ -16,6 +16,7 @@
 )]
 
 use futures_util::FutureExt as _;
+use nervix_interconnect::BranchDecisionKind;
 
 use super::*;
 use crate::runtime::{RuntimeEvent, branch_work::WorkOrigin, test_fixtures::SilentOwner};

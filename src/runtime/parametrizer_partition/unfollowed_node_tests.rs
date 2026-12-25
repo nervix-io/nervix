@@ -314,13 +314,15 @@ async fn a_table_that_was_read_before_a_question_is_not_taken_in() {
     };
 
     let heard = service.view.load().heard;
+    let question = service.confirmation.begin_question();
     node.report(AskedStanding::Draining, &[branch("acme", 4)]);
-    let overtaken = service.follow_own_reading(heard, &read(5, "acme"), &former);
+    let overtaken = service.follow_own_reading(heard, question, read(5, "acme"), &former);
     assert_eq!(overtaken, OwnReading::Outdated);
     assert!(!acme.is_living(), "the owner drains the branch");
 
     let heard = service.view.load().heard;
-    let next = service.follow_own_reading(heard, &read(6, "gamma"), &former);
+    let question = service.confirmation.begin_question();
+    let next = service.follow_own_reading(heard, question, read(6, "gamma"), &former);
     assert_eq!(next, OwnReading::Followed);
     assert!(acme.is_removed(), "the owner's table lacks the branch now");
 }

@@ -178,8 +178,12 @@ impl RelayStateRun {
     /// Outside a partition transition the unit's own table on this node decides. While the
     /// partition count changes, a row may lie outside its key's partition, so a row is deleted only
     /// once no published view of the current or the previous count holds its branch. A table this
-    /// node cannot read authorizes no deletion.
-    fn follow_partition(&mut self) -> ControlFlow<()> {
+    /// node cannot read authorizes no deletion, nor does one that `confirmation` still waits for:
+    /// it can lack a branch that began while this node was out of reach.
+    fn follow_partition(&mut self, confirmation: &ListConfirmation) -> ControlFlow<()> {
+        if !confirmation.every_list_decides() {
+            return ControlFlow::Continue(());
+        }
         let Some(parametrizer) = self.parametrizer.clone() else {
             return ControlFlow::Continue(());
         };
@@ -568,7 +572,8 @@ enum StateTaskWake<T> {
     /// The unit's ownership freeze ended, or the unit went on with moves that waited for this node:
     /// the task looks again at what it waits for.
     LookAgain,
-    /// The parametrizer partition published a removal or a release, or replaced its table here.
+    /// The parametrizer partition published a removal or a release, replaced its table here, or its
+    /// owner confirmed the table this node knows.
     PartitionChanged,
     /// The unit's relay interaction delivered its next event.
     Interaction(T),
@@ -673,6 +678,23 @@ impl Runtime {
                 counters: quiesce_counters,
                 sought: None,
             };
+            // The unit compares the rows it starts with once with a table that is still its
+            // owner's, since this node can have missed the end of a branch as well as a beginning.
+            let starts_with_branches = run.state.read().with_held_keys(|held| {
+                for key in held {
+                    if key.is_some() {
+                        return true;
+                    }
+                }
+                false
+            });
+            let mut confirmation = match &followed_parametrizer {
+                Some(parametrizer) if starts_with_branches => {
+                    let transition = run.moves.as_ref().map(|moves| moves.transition());
+                    ListConfirmation::ask(&runtime, &domain, parametrizer, unit, transition)
+                }
+                Some(_) | None => ListConfirmation::without_restored_branches(),
+            };
             let mut next_holdings_recheck = Instant::now() + holdings_recheck_interval;
             'state_task: loop {
                 nervix_primitives::task::consume_budget().await;
@@ -684,7 +706,7 @@ impl Runtime {
                 }
                 let rechecks_holdings = run.moves.is_some() && followed_parametrizer.is_some();
                 if !frozen && rechecks_holdings && Instant::now() >= next_holdings_recheck {
-                    if run.follow_partition().is_break() {
+                    if run.follow_partition(&confirmation).is_break() {
                         break 'state_task;
                     }
                     next_holdings_recheck = Instant::now() + holdings_recheck_interval;
@@ -738,6 +760,9 @@ impl Runtime {
                         unit,
                         &mut partition_changes,
                     ), if !frozen => StateTaskWake::PartitionChanged,
+                    () = confirmation.progressed(), if !frozen && !confirmation.is_settled() => {
+                        StateTaskWake::PartitionChanged
+                    }
                     next = interaction.next_with_input(wake, !parked_full) => {
                         StateTaskWake::Interaction(next)
                     }
@@ -745,7 +770,7 @@ impl Runtime {
                 let next = match next {
                     StateTaskWake::LookAgain => continue 'state_task,
                     StateTaskWake::PartitionChanged => {
-                        if run.follow_partition().is_break() {
+                        if run.follow_partition(&confirmation).is_break() {
                             break 'state_task;
                         }
                         continue 'state_task;

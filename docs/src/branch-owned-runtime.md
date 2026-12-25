@@ -33,10 +33,29 @@ describes how a key moves.
 
 The partition's owner tells every node that follows the partition about each branch it creates or
 removes, and it answers the request that caused the change only after that. A node that misses such
-news, because it was out of reach, it restarted or the request ended too early, gets the complete
-table of branches as soon as the owner can reach it. So no node goes on with a branch the partition
-removed. [Parametrizer Partition Decisions](interconnect.md#parametrizer-partition-decisions)
-describes how the news travels.
+news gets the complete table of branches instead, so no node goes on with a branch the partition
+removed. When the node was out of reach, its return alone brings it the table, as soon as the owner
+can reach it again. When the node restarted or the request ended too early, the owner's next answer
+brings it the table, or else the owner's next regular look at its partition.
+[Parametrizer Partition Decisions](interconnect.md#parametrizer-partition-decisions) describes how
+the news travels.
+
+A node can't always tell that it missed something. A server that was paused, for example, does not
+know that it stood still. If the branch `beta` began meanwhile, and the server then takes over a
+window that holds rows of `beta`, its own table doesn't name `beta`. So a unit that restored
+branches asks the partition's owner first whether that table is current:
+
+- Until the owner has confirmed the table, no restored branch ends because the table doesn't name
+  it. The branch waits with its state, as it does on a node that has no table yet.
+- A node that missed something gets the owner's table with the answer. `beta` goes on with its rows,
+  and a branch that ended while the node was away ends there too, together with its state.
+- An owner that itself goes on from an older copy of its registry decides by that copy. A branch
+  the copy lacks ends, as [Window Acknowledgements And
+  Recovery](processors.md#window-acknowledgements-and-recovery) describes for a window.
+
+While a partition count changes, the owner's answer also helps a unit to tell a branch that it has
+claimed from an outdated copy of it, as [Settling an installed
+claim](data-plane-concurrency.md#settling-an-installed-claim) describes.
 
 A planned move gives a partition to another cluster node, as when a node is drained. The next owner
 starts from a copy of the partition's registry. From that copy to the end of the move the owner

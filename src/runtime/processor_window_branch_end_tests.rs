@@ -13,6 +13,8 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use nervix_interconnect::BranchDecisionKind;
+
 use super::*;
 
 impl OpenWindowFixture {

@@ -87,6 +87,14 @@ impl UnitPartitionTransition {
         })
     }
 
+    /// Every unit that the current or the previous count places keys in.
+    pub(super) fn units(&self) -> BTreeSet<Unit> {
+        let mut units = BTreeSet::new();
+        units.extend(self.current.units());
+        units.extend(self.previous.units());
+        units
+    }
+
     /// Whether this unit holds `key` outside its partition under the current count.
     pub(super) fn misplaces(&self, key: &Option<BranchKey>) -> bool {
         if self.needs_key_lookup() {
@@ -141,6 +149,12 @@ impl UnitPartitionTransition {
             return key.is_some();
         }
         self.previous.places_outside(self.unit, key)
+    }
+
+    /// Whether the change of the count moves `key` to this unit, which claims it from the unit the
+    /// previous count placed it in. No count tells this for a key of an inherited parametrizer.
+    pub(super) fn moves_here(&self, key: &Option<BranchKey>) -> bool {
+        !self.misplaces(key) && self.may_lie_elsewhere(key)
     }
 }
 
@@ -1595,7 +1609,7 @@ impl Runtime {
 
 /// Resolves once the domain installs a revision after the subscription was taken or last seen;
 /// never while this node holds no lifecycle of the domain.
-async fn revision_changed(revisions: &mut Option<watch::Receiver<u64>>) {
+pub(super) async fn revision_changed(revisions: &mut Option<watch::Receiver<u64>>) {
     match revisions {
         Some(revisions) => {
             if revisions.changed().await.is_err() {

@@ -220,6 +220,44 @@ impl Runtime {
         Ok(BranchOwnershipAnswer::Reported)
     }
 
+    /// Answers `follower`, which holds `held` and asks whether that is still the owner's table of
+    /// `subject`, once it holds the table the owner has now.
+    async fn answer_table_question(
+        &self,
+        follower: &ClusterNodeName,
+        subject: &BranchPartitionSubject,
+        held: HeldBranchTable,
+    ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
+        let rejected = || RemoteOperationFailure::rejected(subject_failure(subject));
+        let service = self
+            .branch_partition_service(subject)
+            .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(subject)))?;
+        // The owner's own node reads the owner's decisions as they are made, and follows nobody.
+        if follower == &service.scheduled_owner {
+            return Err(rejected());
+        }
+        // The table stays as it is until the follower holds it. An owner that rests answers as
+        // well, because it decides nothing here.
+        let mut installed = self
+            .installed_partition_owner(&service)
+            .await
+            .ok_or_else(rejected)?;
+        let owner = &mut *installed;
+        if !self.serves_branch_partition(subject) || &owner.subject != subject {
+            return Err(rejected());
+        }
+        let _backup_publication = self.backup_publication(&subject.domain);
+        let former = self.former_views(&service);
+        nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a follower asks once for each time its node restored branches, and gets the complete \
+             table only if it missed a branch-table revision",
+            service.confirm_table(owner, follower, held, &former, self),
+        )
+        .await?;
+        Ok(BranchOwnershipAnswer::TableConfirmed)
+    }
+
     /// Answer what an authenticated entry point or follower asks this partition's owner. Only the
     /// scheduled owner may change a registry.
     pub(crate) async fn answer_branch_ownership(
@@ -258,6 +296,9 @@ impl Runtime {
             }
             BranchOwnershipRequest::Ending { subject, branches } => {
                 self.hear_ending_branches(&subject, branches)
+            }
+            BranchOwnershipRequest::ConfirmTable { subject, held } => {
+                self.answer_table_question(peer, &subject, held).await
             }
         }
     }

@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** An owner on another node that answers about its branches only what a test lets it, and
-//!   an owner on this node that a planned move of its partition holds at rest.
+//! - **Owns.** An owner on another node that answers only what a test lets it, and an owner on this
+//!   node that a planned move of its partition holds at rest.
 //! - **Depends on.** Authenticated loopback transports, the runtime's ownership handoff and the
 //!   runtime's test fixtures.
 //! - **Must not know.** Who asks the owner, or what becomes of the work that waits for its answer.
@@ -18,23 +18,24 @@ use nervix_interconnect::{
     BranchTableStanding,
 };
 
-use super::*;
+use super::{
+    owner_questions::{LateAnswer, OwnerQuestions},
+    *,
+};
 
-/// The owner of a partition on another node, which takes every question about its branches and
-/// answers none, as an owner does that is itself held up while its connection stays alive. It
-/// answers the questions for its table once a test gives it one, and refuses every question once
-/// its node lost its graphs.
+/// The owner of a partition on another node, which takes every question and answers none, as an
+/// owner does that is itself held up while its connection stays alive. It answers the questions for
+/// its table once a test gives it one, and refuses every question once its node lost its graphs.
 pub(in crate::runtime) struct SilentOwner {
     pub(in crate::runtime) node: ClusterNodeName,
     /// The transport of the node beside the owner, which hears of the owner's departure.
     local: Transport,
     /// Kept so that the owner's listener stays up for as long as the test runs.
     _transport: Transport,
-    asked: watch::Receiver<bool>,
+    pub(super) asked: watch::Receiver<OwnerQuestions>,
+    pub(super) late_answer: watch::Sender<Option<LateAnswer>>,
     /// The whole table, as every question for it is answered.
     table: watch::Sender<Option<BranchOwnershipAnswer>>,
-    /// Whether the owner's node lost its graphs, so that it answers after all: with nothing.
-    without_graphs: watch::Sender<bool>,
 }
 
 impl SilentOwner {
@@ -44,42 +45,35 @@ impl SilentOwner {
         let local_node = named::<ClusterNodeName>("node-1");
         let node = named::<ClusterNodeName>("node-2");
         let transport = authority.interconnect("test", &node).await;
-        let (asking, asked) = watch::channel(false);
+        let (asking, asked) = watch::channel(OwnerQuestions::default());
         let asking_for_table = asking.clone();
-        let (without_graphs, runs_no_graph) = watch::channel(false);
-        let has_no_table = runs_no_graph.clone();
+        let (late_answer, answers) = watch::channel(None);
+        let refusals = answers.clone();
         transport
             .register_handler::<nervix_interconnect::BranchOwnershipRequest, _, _>(
-                move |_context, _request| {
-                    asking.send_replace(true);
-                    let mut runs_no_graph = runs_no_graph.clone();
-                    async move {
-                        runs_no_graph
-                            .wait_for(|runs_no_graph| *runs_no_graph)
-                            .await
-                            .assured("the owner lives as long as the test asks it");
-                        nervix_interconnect::BranchOwnershipResponse {
-                            result: Err(nervix_interconnect::BranchExchangeRefusal::RunsNoGraph),
-                        }
-                    }
+                move |_context, request| {
+                    asking.send_modify(|asked| asked.note(&request));
+                    LateAnswer::to(request, answers.clone())
                 },
             )
             .expect("the owner registers its handler for decisions once");
-        let (table, answers) = watch::channel(None::<BranchOwnershipAnswer>);
+        let (table, tables) = watch::channel(None::<BranchOwnershipAnswer>);
         transport
             .register_handler::<nervix_interconnect::BranchTablePageRequest, _, _>(
                 move |_context, _request| {
-                    asking_for_table.send_replace(true);
-                    let mut answers = answers.clone();
-                    let mut has_no_table = has_no_table.clone();
+                    asking_for_table.send_modify(|asked| asked.about_branches = true);
+                    let mut tables = tables.clone();
+                    let mut refusals = refusals.clone();
                     async move {
+                        let lost_graphs =
+                            |answer: &Option<LateAnswer>| *answer == Some(LateAnswer::RunsNoGraph);
                         let answer = nervix_primitives::select! {
                             biased;
-                            lost = has_no_table.wait_for(|lost| *lost) => match lost {
+                            lost = refusals.wait_for(lost_graphs) => match lost {
                                 Ok(_) => Some(Err(BranchExchangeRefusal::RunsNoGraph)),
                                 Err(_) => None,
                             },
-                            table = answers.wait_for(Option::is_some) => match table {
+                            table = tables.wait_for(Option::is_some) => match table {
                                 Ok(table) => table.clone().map(Ok),
                                 Err(_) => None,
                             },
@@ -101,8 +95,8 @@ impl SilentOwner {
             local,
             _transport: transport,
             asked,
+            late_answer,
             table,
-            without_graphs,
         }
     }
 
@@ -132,15 +126,18 @@ impl SilentOwner {
     /// From now on the owner's node runs no graph, as one that restarted and could not build the
     /// committed ones, and says so to everybody who asks or has asked.
     pub(in crate::runtime) fn lose_graphs(&self) {
-        self.without_graphs.send_replace(true);
+        self.late_answer.send_replace(Some(LateAnswer::RunsNoGraph));
     }
 
     /// Waits until this owner was asked about a branch.
     pub(in crate::runtime) async fn until_asked(&mut self) {
-        timeout(Duration::from_secs(30), self.asked.wait_for(|asked| *asked))
-            .await
-            .expect("the partition's owner is asked about a branch")
-            .expect("the owner keeps its handler");
+        timeout(
+            Duration::from_secs(30),
+            self.asked.wait_for(|asked| asked.about_branches),
+        )
+        .await
+        .expect("the partition's owner is asked about a branch")
+        .expect("the owner keeps its handler");
     }
 
     /// Takes the owner's node out of the membership of the node beside it, as a node that died or

@@ -121,7 +121,9 @@ pub(super) fn hear_table(
         table: test_fixtures::test_table(version, branches),
     };
     let heard = service.view.load().heard;
-    let read = service.follow_own_reading(heard, &followed, &runtime.former_views(service));
+    let question = service.confirmation.begin_question();
+    let former = runtime.former_views(service);
+    let read = service.follow_own_reading(heard, question, followed, &former);
     read == OwnReading::Followed
 }
 

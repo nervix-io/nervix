@@ -11,17 +11,31 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use nervix_interconnect::MemberReturns;
+
 use super::*;
 use crate::runtime::DomainClockLifecycle;
 
 /// What woke the maintenance of a partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MaintenanceWake {
-    /// A tick is due, or this node began to save what it holds.
-    Tick,
+    /// An expiry scan or a snapshot is due, or the node's own save moved on.
+    Look,
     /// A node finished the last it had of a draining branch.
     BranchFinished,
-    /// This node's capture of the paused domain ended.
+    /// A capture of this node's state ended.
     CaptureEnded,
+    /// Membership lists nodes again that it did not list before. Followers may be among them.
+    MembersReturned,
+}
+
+/// Resolves once a member returned after `returns` was subscribed or last resolved. A node without
+/// an interconnect has no members.
+async fn members_returned(returns: &mut Option<MemberReturns>) {
+    match returns {
+        Some(returns) => returns.returned().await,
+        None => std::future::pending::<()>().await,
+    }
 }
 
 impl Runtime {
@@ -113,15 +127,11 @@ impl Runtime {
         service: &Arc<ParametrizerPartitionService>,
         owner: &mut ParametrizerPartition,
     ) -> bool {
-        if !service.owes_news(owner, self) {
-            return true;
-        }
-        let former = self.former_views(service);
         let published = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "a follower that missed a branch-table revision, was out of reach for it or ran no \
              graph when it was told last gets the complete table on the next maintenance tick",
-            service.publish_table(owner, None, &former, self),
+            service.tell_followers_behind(owner, || self.former_views(service), self),
         )
         .await;
         match published {
@@ -341,6 +351,39 @@ impl Runtime {
         }
     }
 
+    /// Brings the followers that are back to the table of `service`'s owner. What the owner decided
+    /// while a follower was out of reach passed it over, and such a follower may be the next one to
+    /// run what the partition divides.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "one round for each time membership lists a node again"
+        )
+    )]
+    async fn tell_returned_followers(&self, service: &ParametrizerPartitionService) {
+        // The table stays as it is while its followers learn it. An owner that rests tells them as
+        // well, because it decides nothing here.
+        let Some(mut installed) = self.installed_partition_owner(service).await else {
+            return;
+        };
+        let owner = &mut *installed;
+        let _backup_publication = self.backup_publication(&owner.subject.domain);
+        if let Err(error) = nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a follower that was out of reach for a branch-table revision gets the complete table \
+             once, as soon as it is back",
+            service.tell_followers_behind(owner, || self.former_views(service), self),
+        )
+        .await
+        {
+            self.events().report_error(format!(
+                "failed to bring a returned follower of a parametrizer partition to its branch \
+                 table: {error}"
+            ));
+        }
+    }
+
     /// Claims `key`, which the catalog of another partition named, and has that partition forget it.
     #[cfg_attr(
         nervix_lint,
@@ -400,6 +443,11 @@ impl Runtime {
         };
         let lifecycle = clock.lifecycle();
         let mut capture_ends = lifecycle.subscribe_capture_ends();
+        let mut member_returns = self
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .map(|dispatcher| dispatcher.subscribe_member_returns());
         // The offers of the registry as branches are created end with this task, so whatever stops
         // or replaces the maintenance ends them too.
         let offers = self.start_partition_lifecycle_offers(service);
@@ -434,11 +482,12 @@ impl Runtime {
                         nervix_primitives::time::sleep_until(due)
                     ) => {
                         next_tick = None;
-                        MaintenanceWake::Tick
+                        MaintenanceWake::Look
                     },
-                    _ = node_save.changed() => MaintenanceWake::Tick,
+                    _ = node_save.changed() => MaintenanceWake::Look,
                     () = finished.notified() => MaintenanceWake::BranchFinished,
                     _ = capture_ends.changed() => MaintenanceWake::CaptureEnded,
+                    () = members_returned(&mut member_returns) => MaintenanceWake::MembersReturned,
                 };
                 if node_save.borrow().is_saving() {
                     break;
@@ -450,7 +499,7 @@ impl Runtime {
                     break;
                 }
                 match wake {
-                    MaintenanceWake::Tick => {}
+                    MaintenanceWake::Look => {}
                     MaintenanceWake::BranchFinished => {
                         // Input for the key of a draining branch waits until the branch is
                         // removed, so a branch a node just finished is looked at before the next
@@ -461,6 +510,10 @@ impl Runtime {
                     MaintenanceWake::CaptureEnded => {
                         // The keys that this node's capture held back wait for no tick.
                         runtime.claim_moved_keys(&service, &lifecycle).await;
+                        continue;
+                    }
+                    MaintenanceWake::MembersReturned => {
+                        runtime.tell_returned_followers(&service).await;
                         continue;
                     }
                 }
