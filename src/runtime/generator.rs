@@ -586,31 +586,33 @@ impl Runtime {
         task_events: &RuntimeEvents,
         branch_states: &mut HashMap<Option<BranchKey>, GeneratorBranchTaskState>,
     ) {
-        self.flush_generator_route_buffers_matching(
+        self.flush_generator_route_buffers_except(
             domain,
             generator,
             routes,
             task_events,
             branch_states,
-            |_| true,
+            None,
         )
         .await;
     }
 
-    async fn flush_generator_route_buffers_matching(
+    async fn flush_generator_route_buffers_except(
         &self,
         domain: &DomainName,
         generator: &GeneratorName,
         routes: &[(GeneratorTaskRouteSpec, RuntimeFlushPolicy)],
         task_events: &RuntimeEvents,
         branch_states: &mut HashMap<Option<BranchKey>, GeneratorBranchTaskState>,
-        mut should_flush: impl FnMut(&Option<BranchKey>) -> bool,
+        skip_branches: Option<&HashSet<Option<BranchKey>>>,
     ) {
         for (route_index, (route, _)) in routes.iter().enumerate() {
             nervix_primitives::task::consume_budget().await;
             let mut pending_groups = Vec::new();
             for (branch_key, state) in &mut *branch_states {
-                if !should_flush(branch_key) {
+                if let Some(skipped) = skip_branches
+                    && skipped.contains(branch_key)
+                {
                     continue;
                 }
                 let pending = state
@@ -1005,13 +1007,13 @@ impl Runtime {
                         // partition before removing their state, so a key moving to another
                         // partition does not lose rows waiting for their route flush deadline.
                         runtime
-                            .flush_generator_route_buffers_matching(
+                            .flush_generator_route_buffers_except(
                                 &task_domain,
                                 &task_generator,
                                 &routes,
                                 &task_events,
                                 &mut branch_states,
-                                |branch_key| !active_branch_keys.contains(branch_key),
+                                Some(&active_branch_keys),
                             )
                             .await;
                         branch_states
@@ -1968,13 +1970,13 @@ mod tests {
         active_branch_keys.insert(beta.clone());
 
         runtime
-            .flush_generator_route_buffers_matching(
+            .flush_generator_route_buffers_except(
                 &domain,
                 &generator,
                 &routes,
                 &runtime.inner.events,
                 &mut branch_states,
-                |branch_key| !active_branch_keys.contains(branch_key),
+                Some(&active_branch_keys),
             )
             .await;
         branch_states.retain(|branch_key, _| active_branch_keys.contains(branch_key));
