@@ -479,8 +479,13 @@ impl Runtime {
                 };
                 let owner = &mut *installed;
                 let backup_publication = runtime.backup_publication(&owner.subject.domain);
-                if let Some(publication) =
-                    snapshot.and_then(|snapshot| owner.expire(snapshot.now()))
+                // A branch whose unit rests can hold a result that fell due, for whoever goes on
+                // from its state. So none is removed until the units run on, and a scan that is due
+                // waits until then.
+                let removes_branches = !lifecycle.units_rest();
+                if removes_branches
+                    && let Some(publication) =
+                        snapshot.and_then(|snapshot| owner.expire(snapshot.now()))
                     && !runtime
                         .publish_partition_removals(
                             &service,
@@ -492,7 +497,8 @@ impl Runtime {
                 {
                     continue;
                 }
-                if owner.limit_needs_trim
+                if removes_branches
+                    && owner.limit_needs_trim
                     && let Some(publication) = owner.trim_to_limit(None)
                     && !runtime
                         .publish_partition_removals(
@@ -505,7 +511,7 @@ impl Runtime {
                 {
                     continue;
                 }
-                if scan_due {
+                if scan_due && removes_branches {
                     next_expiration_scan = Instant::now() + scan_interval;
                 }
                 if let Err(error) = runtime.persist_partition_registry(owner) {

@@ -349,6 +349,13 @@
           "run": ["iceberg-commit-drop", "--nodes", "3"]
         },
         {
+          "id": "moved-timers",
+          "shard": 5,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of results that both servers of a moved window sent",
+          "run": ["moved-timers", "--nodes", "3"]
+        },
+        {
           "id": "paused-subscriber",
           "shard": 6,
           "budget_minutes": 12,

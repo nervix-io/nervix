@@ -1006,6 +1006,19 @@ processed, and an ingestor with acknowledgements sends it again. A guest that bu
 must therefore release that buffer here instead of waiting for more input or for its next timeout. A
 guest that never buffers can return success without emitting.
 
+An ownership move asks the guest to flush before it copies the guest's state, and asks again
+whenever a batch reached the guest after it answered. So the copy is taken only when the guest has no
+input left that it wasn't asked to flush. From that copy on, the earlier instance runs no timeout that
+falls due, and it gets no further `nervix_flush` either, unless a callback ran since the last one.
+The new instance goes on from the copied state alone, so a result such as the total of a period leaves
+once.
+
+A change that rebuilds the domain asks for one flush while the domain drains. After it the guest
+rests until the domain runs on: its timeouts wait, unless a source still waits for an input the
+guest has not decided. If the rebuild replaces the instance meanwhile, the new one starts from the
+saved state and without timeouts, so it has to request the timeout it needs again, as with any other
+new instance.
+
 This is what lets a WASM processor participate in `ENTITY_PAUSE` like every other stateful node:
 the host pauses intake at the relay gate, asks the guest to flush, saves it, and restores that save
 into the replacement instance.

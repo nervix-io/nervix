@@ -175,6 +175,8 @@ declare -A scenario_verdict_symptoms=(
     [held-rows]='missing-records duplicate-records changed-records unexpected-records order-broken'
     [relocated-chain]='chain-readings-lost direct-readings-lost moves-refused chain-results
         direct-results negative-acknowledgements emitter-failures'
+    [moved-timers]='duplicate-records missing-records changed-records unexpected-records
+        moves-refused negative-acknowledgements emitter-failures'
     [observed-handoff]='change-reported-failed records-stalled duplicate-records missing-records
         changed-records unexpected-records'
     [moved-partition]='branches-forgotten drains-refused duplicate-records missing-records
@@ -377,7 +379,7 @@ while [[ "$#" -gt 0 ]]; do
                 || "${scenario}" == replaced-owner || "${scenario}" == returned-replica \
                 || "${scenario}" == replaced-state \
                 || "${scenario}" == observed-handoff || "${scenario}" == moved-partition \
-                || "${scenario}" == traded-keys \
+                || "${scenario}" == traded-keys || "${scenario}" == moved-timers \
                 || "${scenario}" == new-keys || "${scenario}" == paused-endpoint \
                 || "${scenario}" == paused-subscriber || "${scenario}" == crowded-relays \
                 || "${scenario}" == interrupted-copy \
@@ -712,6 +714,7 @@ case "${scenario}" in
     correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | database-failure | credential-renewal) ;;
     slow-replica) ;;
+    moved-timers) ;;
     many-rows) ;;
     crowded-links) ;;
     held-rows | backup-moving-keys) ;;
@@ -803,6 +806,7 @@ case "${scenario}" in
     correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays) recovery_scenario=true ;;
     repartition | database-failure | node-file-failure | credential-renewal) recovery_scenario=true ;;
     slow-replica) recovery_scenario=true ;;
+    moved-timers) recovery_scenario=true ;;
     many-rows) recovery_scenario=true ;;
     crowded-links) recovery_scenario=true ;;
     held-rows) recovery_scenario=true ;;
@@ -840,6 +844,7 @@ uses_pumba=true
 case "${scenario}" in
     baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | parameter-live | acknowledgements | inferencer-errors | state-defaults | credential-renewal | crowded-relays) uses_pumba=false ;;
     slow-replica) uses_pumba=false ;;
+    moved-timers) uses_pumba=false ;;
     many-rows) uses_pumba=false ;;
     crowded-links) uses_pumba=false ;;
     kept-connections | node-file-failure) uses_pumba=false ;;
@@ -1234,6 +1239,10 @@ case "${scenario}" in
         ;;
     slow-replica)
         # One record a second keeps the bounded fixture flowing through the hold.
+        load_interval_ms=1000
+        ;;
+    moved-timers)
+        # One record a second keeps the fixture flowing through most of the moves.
         load_interval_ms=1000
         ;;
     many-rows)
@@ -2082,6 +2091,10 @@ finish() {
         kill "${relocated_chain_trickle_pid}" 2>/dev/null
         wait "${relocated_chain_trickle_pid}" 2>/dev/null
     fi
+    if [[ -n "${moved_timers_trickle_pid:-}" ]]; then
+        kill "${moved_timers_trickle_pid}" 2>/dev/null
+        wait "${moved_timers_trickle_pid}" 2>/dev/null
+    fi
     if [[ -n "${moving_keys_backup_pid:-}" ]]; then
         kill "${moving_keys_backup_pid}" 2>/dev/null
         wait "${moving_keys_backup_pid}" 2>/dev/null
@@ -2342,6 +2355,7 @@ finish() {
             || "${scenario}" == paused-endpoint || "${scenario}" == stopped-requests \
             || "${scenario}" == stopped-confirmations || "${scenario}" == iceberg-commit-drop \
             || "${scenario}" == kept-connections || "${scenario}" == kept-records \
+            || "${scenario}" == moved-timers \
             || "${scenario}" == inferencer-errors || "${scenario}" == backup-moving-keys ]]; then
             # These runs take no option beyond their records, which nodes moved-branch crashes and
             # what an alteration replaces; window-terminal's restart is part of the scenario. An
@@ -2556,7 +2570,7 @@ finish() {
                 stopped-intake stopped-rate-limit stopped-poll alteration-handover key-failures correlator-comparison window-result cbor-decimal window-terminal returning-branch moved-branch replaced-owner returned-replica replaced-state observed-handoff moved-partition moved-rows relocated-chain traded-keys new-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss crowded-relays capability-roll parameter-return \
                 many-rows crowded-links interrupted-copy \
                 parameter-live prerequisite-refusal credential-renewal kept-connections kept-records \
-                node-file-failure/upload node-file-failure/replica node-file-failure/restore; do
+                node-file-failure/upload node-file-failure/replica node-file-failure/restore moved-timers; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
                     evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
@@ -3501,6 +3515,8 @@ elif [[ "${scenario}" == held-rows ]]; then
 elif [[ "${scenario}" == relocated-chain ]]; then
     scenario_topics=(chaos_chain_ack_input chaos_chain_no_ack_input chaos_chain_direct_input
         chaos_chain_totals chaos_direct_totals)
+elif [[ "${scenario}" == moved-timers ]]; then
+    scenario_topics=(chaos_timers_input chaos_timers_totals)
 elif [[ "${scenario}" == observed-handoff ]]; then
     # The reader runs one instance for each partition of its topic.
     scenario_topics=(chaos_observed_input chaos_observed_output chaos_observed_copy)
@@ -4043,6 +4059,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=relocated-chain-scenario.sh
         source "${script_dir}/relocated-chain-scenario.sh"
         run_relocated_chain
+    elif [[ "${scenario}" == moved-timers ]]; then
+        # shellcheck source=moved-timers-scenario.sh
+        source "${script_dir}/moved-timers-scenario.sh"
+        run_moved_timers
     elif [[ "${scenario}" == observed-handoff ]]; then
         # shellcheck source=observed-handoff-scenario.sh
         source "${script_dir}/observed-handoff-scenario.sh"
