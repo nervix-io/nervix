@@ -142,13 +142,13 @@ codes!(stop_cut_kind(host::StopCutKind) {
     EmitterUndelivered=9,BranchLimitEntry=10,RelayBatches=11,NodeBatches=12,IngestorPauseBuffer=13,
 });
 codes!(stop_cut_reason(host::StopCutReason) {Enforcement=1,NotSavedYet=2,SessionEnded=3});
-codes!(state_change_operation(host::StateChangeOperation) {Delete=1});
+codes!(state_change_operation(host::StateChangeOperation) {Delete=1,Update=2});
 codes!(partition_change_outcome(host::PartitionChangeOutcome) {Applied=1,Cancelled=2,Failed=3});
 codes!(state_change_cancellation(host::StateChangeCancellation) {
     Requested=1,LimitPassed=2,TargetChanged=3,
 });
 codes!(state_change_failure(host::StateChangeFailure) {
-    ConditionFailed=1,RowsTooLarge=2,Interrupted=3,Refused=4,
+    ConditionFailed=1,RowsTooLarge=2,Interrupted=3,Refused=4,AssignmentFailed=5,
 });
 codes!(event_kind(host::EventKind) {
     Rows=1,DeliveryLost=2,RowsSkipped=3,Ended=4,Interrupted=5,ConsumerOverflow=6,RestorationFailed=7,

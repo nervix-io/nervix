@@ -337,6 +337,7 @@ mod standalone_transaction;
 mod start_placement;
 mod state_benchmark;
 mod state_changes;
+mod state_reads_in_key_order;
 mod storage_keys;
 mod storage_keys_metadata;
 mod store_encodings;
@@ -711,6 +712,8 @@ struct ScenarioWorld {
     inspection_observations: materialized_state_inspection::Observations,
     /// The continuation a reorderer or correlator state page saved for a later resume.
     processor_state_observations: processor_state_inspection::Observations,
+    /// The records a scenario has ready to arrive while it reads state.
+    state_read_observations: state_reads_in_key_order::Observations,
     /// The exact source of the last request a named client submitted, which the spans of that
     /// request's diagnostics index.
     last_client_request: Option<String>,
@@ -16262,12 +16265,15 @@ fn link_break_request(request: &str) -> LinkBreakRequest {
         "domain clock progress" => LinkBreakRequest::DomainClockProgress,
         "record acknowledgement" => LinkBreakRequest::RecordAcknowledgement,
         "application progress report" => LinkBreakRequest::ApplicationProgressReport,
+        "state copy" => LinkBreakRequest::StateCopy,
+        "moved key state" => LinkBreakRequest::MovedKeyState,
         other => panic!("no scenario breaks a link under a request named '{other}'"),
     }
 }
 
 /// Arms the transport of whichever node next sends `request` to `node_id` to close the connection
-/// that request leased before it is sent, as a link that breaks while the request is on its way.
+/// that request leased before it is sent, or once a part of what it fetches has arrived, as a link
+/// that breaks while the request is on its way.
 #[when(expr = "the link to node {string} breaks under the next {string} sent to it")]
 fn when_link_breaks_under_next_request(
     world: &mut ScenarioWorld,
@@ -16281,6 +16287,27 @@ fn when_link_breaks_under_next_request(
     );
 }
 
+/// Arms the same break under each of the next `count` requests of the kind. A sender that is told
+/// to send again by something else than the link's return goes on after one break, and so passes
+/// for one that sends again by itself.
+#[when(
+    expr = "the link to node {string} breaks under each of the next {int} {string} requests sent \
+            to it"
+)]
+fn when_link_breaks_under_each_of_the_next_requests(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    count: usize,
+    request: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world.fault_injection.break_link_under_each_of_next(
+        crate::common::cluster::node_name(&node_id),
+        link_break_request(&request),
+        count,
+    );
+}
+
 /// Waits for a sender to take the link break armed under `request` to `node_id`, and for its
 /// link to break, so a scenario that releases several senders knows which one took it.
 #[then(expr = "within {string} the link to node {string} broke under a {string}")]
@@ -16290,18 +16317,44 @@ async fn then_link_eventually_broke_under_request(
     node_id: String,
     request: String,
 ) {
-    let node_id = expand_placeholders(world, &node_id);
-    let bound = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    wait_for_broken_links(world, &duration, &node_id, &request, 1).await;
+}
+
+#[then(expr = "within {string} the link to node {string} broke under {int} {string} requests")]
+async fn then_link_eventually_broke_under_requests(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    count: usize,
+    request: String,
+) {
+    wait_for_broken_links(world, &duration, &node_id, &request, count).await;
+}
+
+/// Waits until the link to `node_id` broke under `count` of the requests a scenario armed.
+async fn wait_for_broken_links(
+    world: &ScenarioWorld,
+    duration: &str,
+    node_id: &str,
+    request: &str,
+    count: usize,
+) {
+    let node_id = expand_placeholders(world, node_id);
+    let bound = parse_duration_text(duration).expect("step duration must be a valid duration");
     let receiver = crate::common::cluster::node_name(&node_id);
-    let request_kind = link_break_request(&request);
+    let request_kind = link_break_request(request);
     let deadline = Instant::now() + bound;
-    while !world
-        .fault_injection
-        .link_broke_under(&receiver, request_kind)
-    {
+    loop {
+        let broken = world
+            .fault_injection
+            .links_broken_under(&receiver, request_kind);
+        if broken >= count {
+            return;
+        }
         assert!(
             Instant::now() < deadline,
-            "no node broke its link to node '{node_id}' under a {request} within {duration}"
+            "within {duration}, the link to node '{node_id}' broke under {broken} {request} \
+             requests, not under {count}: no further one was sent"
         );
         nervix_primitives::time::sleep(Duration::from_millis(20)).await;
     }
@@ -36406,6 +36459,143 @@ async fn when_redis_message_is_published(
         .publish_redis(&channel, &payload)
         .await
         .expect("failed to publish redis message");
+}
+
+#[when(expr = "One Redis message is published to channel {string}")]
+async fn when_one_redis_message_is_published(
+    world: &mut ScenarioWorld,
+    channel: String,
+    #[step] step: &Step,
+) {
+    let channel = expand_placeholders(world, &channel);
+    let payload = expand_placeholders(world, docstring(step));
+    world
+        .cluster()
+        .publish_redis_once(&channel, &payload)
+        .await
+        .expect("Redis accepts the publication without waiting for a subscriber");
+}
+
+#[when(
+    expr = "{string} publishes numbered readings to {string} starting at {int} as these Plexus \
+            commands run"
+)]
+async fn when_readings_flow_through_alterations(
+    world: &mut ScenarioWorld,
+    broker: String,
+    source: String,
+    first: i64,
+    #[step] step: &Step,
+) {
+    let source = expand_placeholders(world, &source);
+    let commands = expand_placeholders(world, docstring(step));
+    let node = current_leader_node(world).await;
+    let stop = CancellationToken::new();
+    let (last, outcome) = nervix_primitives::time::timeout(Duration::from_secs(90), async {
+        let publishing = async {
+            let mut next = first;
+            loop {
+                let payload = serde_json::json!({"tenant": "acme", "seq": next}).to_string();
+                match broker.as_str() {
+                    "NATS" => world
+                        .cluster()
+                        .publish_nats_payloads(&source, &[payload])
+                        .await
+                        .assured("NATS accepted one numbered reading"),
+                    "Redis" => {
+                        world
+                            .cluster()
+                            .publish_redis_once(&source, &payload)
+                            .await
+                            .assured("Redis accepted one numbered reading");
+                    }
+                    _ => panic!("unexpected publication source {broker}"),
+                }
+                next += 1;
+                nervix_primitives::select! {
+                    biased;
+                    () = stop.cancelled() => return next,
+                    () = nervix_primitives::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        };
+        let altering = async {
+            let outcome = run_plexus_commands_on_node(world, &node, &commands).await;
+            stop.cancel();
+            outcome
+        };
+        futures_util::future::join(publishing, altering).await
+    })
+    .await
+    .assured("the publisher and all alterations finish within the scenario budget");
+    outcome.assured("each live alteration succeeds");
+    assert!(last > first, "the publisher ran during the alterations");
+    world
+        .placeholders
+        .insert("stream_end".into(), last.to_string());
+}
+
+/// Reads up to the first reading sent after the final alteration. Each earlier reading must
+/// appear once in increasing order or be accounted for by the ingestor's pause drop counter.
+#[then(
+    expr = "within {string} the relay accounts for the stream from {int} under {string} with \
+            {int} earlier drops"
+)]
+async fn then_the_relay_accounts_for_the_stream(
+    world: &mut ScenarioWorld,
+    budget: String,
+    first: i64,
+    mode: String,
+    earlier_drops: i64,
+) {
+    let last = world.placeholders["stream_end"]
+        .parse::<i64>()
+        .assured("the step stored the final sequence");
+    let budget = parse_duration_text(&budget).assured("the step specifies a receive budget");
+    let session = world
+        .active_session
+        .as_mut()
+        .assured("the scenario subscribed to the relay");
+    let received = nervix_primitives::time::timeout(budget, async {
+        let mut previous = first - 1;
+        let mut received = 0;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let event = session
+                .try_next_subscription(budget)
+                .await
+                .assured("the output subscription stays connected")
+                .assured("the output contains the final reading");
+            let (_, payload) = event
+                .payload
+                .split_once(" payload=")
+                .assured("the relay reports a branch and a payload");
+            let row: serde_json::Value =
+                serde_json::from_str(payload).assured("each reading is a JSON object");
+            let seq = row["seq"].as_i64().assured("the reading has a sequence");
+            assert!(
+                seq > previous && seq <= last,
+                "received reading {seq} after {previous}, through {last}"
+            );
+            if seq == last {
+                return received;
+            }
+            received += 1;
+            previous = seq;
+        }
+    })
+    .await
+    .assured("the output received the final reading within the test budget");
+    let missing = last - first - received;
+    if mode == "BUFFER" {
+        assert_eq!(
+            missing, 0,
+            "the pause buffer kept all the streamed readings"
+        );
+    }
+    world
+        .placeholders
+        .insert("stream_drops".into(), (earlier_drops + missing).to_string());
 }
 
 /// Publishes once without waiting for a subscriber, and requires that Redis delivered the message

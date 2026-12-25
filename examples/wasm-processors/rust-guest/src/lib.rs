@@ -31,6 +31,13 @@
 //! amount to a running total it saves after the row ordinal, and reports the
 //! total at its next timeout or `nervix_flush` in a new row that carries no
 //! input, to destinations whose one field is a required `I64` named `total`.
+//! When that field is named `period_total` instead, the total covers a period
+//! of six seconds in the domain's time, which begins with the first amount: the
+//! guest keeps it through every `nervix_flush`, reports it only at the timeout
+//! that ends the period, unless it is zero, and starts the next period from
+//! zero. A restored guest goes on with the total its state holds and asks for
+//! that timeout again with its next input, because a requested timeout ends
+//! with the instance.
 
 use std::{sync::Arc, time::Duration};
 
@@ -61,6 +68,10 @@ const TOTAL_WAIT_FIELD: &str = "total_wait";
 const AMOUNT_FIELD: &str = "amount";
 /// The destination field of the summary row that reports a summarizing guest's total.
 const TOTAL_FIELD: &str = "total";
+/// The destination field of the summary row that reports the total of one period.
+const PERIOD_TOTAL_FIELD: &str = "period_total";
+/// How long a period is.
+const PERIOD: Duration = Duration::from_secs(6);
 const SAVED_STATE_REJECTION: &str = "saved state must be an 8-byte row ordinal, optionally \
                                      followed by an 8-byte total wait or total amount";
 
@@ -91,11 +102,22 @@ struct PendingBatch {
     start_total_wait: Option<i64>,
 }
 
-/// What a summarizing branch keeps: the total of every amount it accepted, which it saves, and
-/// whether it accepted any since its last summary row.
+/// What a summarizing branch keeps: the total of the amounts it accepted, which it saves, whether
+/// this instance accepted any since its last summary row, and when it reports.
 struct Summary {
     total: i64,
     unreported: bool,
+    reports: SummaryReports,
+}
+
+/// When a summarizing branch reports its total.
+#[derive(Clone, Copy)]
+enum SummaryReports {
+    /// At its next timeout or `nervix_flush`. The total runs on.
+    WhileRunning,
+    /// Only at the timeout that ends a period, and only a total that isn't zero. The next period
+    /// starts from zero.
+    AtPeriodEnd,
 }
 
 /// The rows an envelope emits: each one's `value`, the total wait after it when the branch totals
@@ -149,6 +171,11 @@ impl EvenRowFilter {
             .as_mut()
             .ok_or_else(|| Report::new(GuestError::NotInitialized))?;
         summary.total = add_amounts(summary.total, &input, amount_column)?;
+        let timeout = match summary.reports {
+            SummaryReports::WhileRunning => Some(FLUSH_TIMEOUT),
+            SummaryReports::AtPeriodEnd if summary.unreported => None,
+            SummaryReports::AtPeriodEnd => Some(PERIOD),
+        };
         summary.unreported = true;
         self.processed_rows = self
             .processed_rows
@@ -173,7 +200,9 @@ impl EvenRowFilter {
             decisions,
         )?;
         ctx.emit(output)?;
-        ctx.request_timeout(FLUSH_TIMEOUT)?;
+        if let Some(timeout) = timeout {
+            ctx.request_timeout(timeout)?;
+        }
         Ok(())
     }
 
@@ -187,10 +216,17 @@ impl EvenRowFilter {
             return Ok(());
         }
         summary.unreported = false;
+        let total = summary.total;
+        if let SummaryReports::AtPeriodEnd = summary.reports {
+            if total == 0 {
+                return Ok(());
+            }
+            summary.total = 0;
+        }
         let selected = SelectedRows {
             values: Vec::new(),
             total_waits: None,
-            totals: vec![summary.total],
+            totals: vec![total],
         };
         let output = routed_output(
             ctx.branch().input_schema(),
@@ -255,7 +291,7 @@ impl EvenRowFilter {
 
 impl Processor for EvenRowFilter {
     fn create(branch: &BranchContext) -> Result<Self, GuestError> {
-        let summary = summary_for(branch.input_schema(), 0);
+        let summary = summary_for(branch, 0);
         let total_wait = if summary.is_none() && wait_column_index(branch.input_schema()).is_some()
         {
             Some(0)
@@ -370,9 +406,16 @@ impl Processor for EvenRowFilter {
         self.flush_pending(ctx)
     }
 
-    /// Releases what the guest buffers, but never the rows it holds undecided.
+    /// Releases what the guest buffers, but never the rows it holds undecided or the total of an
+    /// open period.
     fn flush(&mut self, ctx: &mut GuestContext<'_>) -> Result<(), GuestError> {
-        self.report_summary(ctx)?;
+        if let Some(Summary {
+            reports: SummaryReports::WhileRunning,
+            ..
+        }) = &self.summary
+        {
+            self.report_summary(ctx)?;
+        }
         self.flush_pending(ctx)
     }
 
@@ -407,7 +450,7 @@ impl Processor for EvenRowFilter {
         // The second eight bytes are a summarizing branch's total amount, and otherwise the total
         // wait. A branch whose input has no wait field keeps no total; one whose input gained it
         // starts from no time at all.
-        let summary = summary_for(branch.input_schema(), saved_total_wait.unwrap_or(0));
+        let summary = summary_for(branch, saved_total_wait.unwrap_or(0));
         let total_wait = if summary.is_none() && wait_column_index(branch.input_schema()).is_some()
         {
             Some(saved_total_wait.unwrap_or(0))
@@ -476,10 +519,21 @@ fn amount_column_index(input_schema: &ProcessorSchema) -> Option<usize> {
 }
 
 /// The summary of a branch whose input carries an `amount` field, starting from `total`.
-fn summary_for(input_schema: &ProcessorSchema, total: i64) -> Option<Summary> {
-    amount_column_index(input_schema).map(|_| Summary {
+fn summary_for(branch: &BranchContext, total: i64) -> Option<Summary> {
+    amount_column_index(branch.input_schema())?;
+    let reports_periods = branch
+        .output_schemas()
+        .iter()
+        .flat_map(|schema| &schema.fields)
+        .any(|field| field.name == PERIOD_TOTAL_FIELD);
+    Some(Summary {
         total,
         unreported: false,
+        reports: if reports_periods {
+            SummaryReports::AtPeriodEnd
+        } else {
+            SummaryReports::WhileRunning
+        },
     })
 }
 
@@ -779,7 +833,9 @@ fn generated_column(
         (ProcessorType::Duration, Some(total_waits)) if field.name == TOTAL_WAIT_FIELD => {
             Ok(Arc::new(DurationNanosecondArray::from(total_waits.clone())))
         }
-        (ProcessorType::I64, _) if field.name == TOTAL_FIELD => {
+        (ProcessorType::I64, _)
+            if field.name == TOTAL_FIELD || field.name == PERIOD_TOTAL_FIELD =>
+        {
             Ok(Arc::new(Int64Array::from(selected.totals.clone())))
         }
         _ => Err(GuestError::failed(format!(

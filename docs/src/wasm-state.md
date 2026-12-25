@@ -514,11 +514,15 @@ A planned ownership handoff keeps the generation. Intake and boundary admission 
 Affected branches remain runnable until their admitted work and requested force flush complete;
 only then does the participant freeze their state for capture. Each guest that runs saves once more
 as it freezes, without another flush, and the source stores the newest save of every branch, one
-branch at a time. A guest that has saved nothing moves with an empty copy. The source sends the
-destination a small revision, length and digest description for each branch. The destination fetches
-each exact checkpoint that capture retained in the source's stable storage through the bulk stream
-and verifies it before restoring the guest. A fetch or restore failure ends the handoff before the
-schedule changes. The replacement instances then restore the transferred checkpoints. See
+branch at a time. A guest that has saved nothing moves with an empty copy. From then on the source
+runs no timeout of these guests, also when one falls due before its branch ends. It asks a guest
+for a last flush only if a callback ran since the one before, because the guest can then keep rows
+that are in no save ([Data-Plane
+Concurrency](./data-plane-concurrency.md#ownership-handoff-drain-before-freeze)). The source sends
+the destination a small revision, length and digest description for each branch. The destination
+fetches each exact checkpoint that capture retained in the source's stable storage through the bulk
+stream and verifies it before restoring the guest. A fetch or restore failure ends the handoff
+before the schedule changes. The replacement instances then restore the transferred checkpoints. See
 [Planned Ownership Handoffs And
 Failover](./control-plane.md#planned-ownership-handoffs-and-failover).
 
@@ -930,11 +934,18 @@ its disk, and what each replica reported. It takes no branch's execution lane, m
 has none offered or written, and it applies the selection, the entry limit and the description
 bounds before anything crosses the interconnect. Only saves of the generation the
 committed schedule names for their branch count, so a lagging owner or an in-flight rebind is fenced
-out of the read. A continuation names the processor, the selection and the committed control
-revision it was issued for; a resume after any later schedule change, such as a reset or a recovery
-that starts a new lifetime, is refused as `stale_continuation` rather than mixing lifetimes. Saves
-and copies inside the same lifetimes do not invalidate a continuation, because entries resume by
-branch fingerprint. A read over more entries than the node's `state-inspection-max-rows` capability, or
+out of the read.
+
+A continuation holds for the processor, the selection and the pinned module it was issued under, and
+names the last entry returned. The next read goes on with the entries after it, in the order of the
+units and of the branch fingerprints, whatever happened to the state in between: saves and their
+copies advance, branches begin and end, and a reset or a recovery starts a new lifetime. Each reply
+reads one committed schedule, so two replies can show different lifetimes, and every entry names its
+generation. A continuation is refused as `stale_continuation` once an alteration gave the
+processor's state another identity, a rebinding gave it another module, the partition count changed,
+or the [continuation secret](./state-inspection.md#sealing) was replaced.
+
+A read over more entries than the node's `state-inspection-max-rows` capability, or
 than one session reply can hold, is refused as `invalid_limit`; a read without `LIMIT` returns at
 most that many entries and a continuation.
 

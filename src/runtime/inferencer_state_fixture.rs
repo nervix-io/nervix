@@ -270,7 +270,7 @@ impl OwnedInference {
         Self::assign(&self.runtime, &self.placement, replicas);
     }
 
-    pub(super) fn store(&self) -> &RuntimeStateStore {
+    pub(super) fn store(&self) -> &Arc<RuntimeStateStore> {
         self.runtime
             .inner
             .state_store

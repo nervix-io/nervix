@@ -1,8 +1,8 @@
 //! The deadlines an exchange with another node may carry beyond the liveness of its peer.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The three kinds of deadline a caller may name for one exchange, and what bounds
-//!   opening a duplex stream.
+//! - **Owns.** The three kinds of deadline a caller may name for one exchange, how long a stream
+//!   request may wait at the node that received it, and what bounds opening a duplex stream.
 //! - **Depends on.** The monotonic clock of the execution primitives.
 //! - **Must not know.** Message payloads, graph state, the operations deadlines bound or their
 //!   retries.
@@ -98,6 +98,46 @@ pub enum ExchangeDeadlineKind {
     OperationCeiling,
     Caller,
     Protocol,
+}
+
+/// How long a stream request may wait for others at the node that received it, for room, a permit
+/// or another task, until that node has something to answer it with.
+///
+/// The request's sender names that time. It runs from the request's arrival, so waiting for room to
+/// read the request uses it up as much as whatever its handler waits for. A node that has nothing
+/// when the time is over says so and is done with the request. Saying so takes no memory on either
+/// node, so no full memory class can keep it from the sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamRequestWait {
+    arrived_at: Instant,
+    ends_at: Instant,
+}
+
+impl StreamRequestWait {
+    /// The wait of a request that arrives now and may wait as long as `allowed`, or nothing when
+    /// the clock cannot tell an instant that far away.
+    pub fn beginning(allowed: Duration) -> Option<Self> {
+        let arrived_at = Instant::now();
+        Some(Self {
+            arrived_at,
+            ends_at: arrived_at.checked_add(allowed)?,
+        })
+    }
+
+    /// The instant the request reached this node.
+    pub fn arrived_at(self) -> Instant {
+        self.arrived_at
+    }
+
+    /// The instant the wait is over.
+    pub fn ends_at(self) -> Instant {
+        self.ends_at
+    }
+
+    /// The end of the wait as the deadline of the caller that named it.
+    pub(crate) fn deadline(self) -> ExchangeDeadline {
+        ExchangeDeadline::Caller(self.ends_at)
+    }
 }
 
 /// What bounds opening one duplex stream, independently of its lifetime.

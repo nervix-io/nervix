@@ -88,7 +88,7 @@ pub use compiler::{
     compile_program_with_options_for_relay, compile_program_with_options_for_relays,
     infer_set_expr_types_for_bindings, infer_set_expr_types_for_bindings_with_udfs,
 };
-pub use conversion::{ConversionFailure, Disclosure};
+pub use conversion::{ConversionFailure, Disclosure, closest_f32, read_datetime, read_decimal};
 pub use datetime::{
     DatetimeField, DatetimeFormat, DatetimeParser, DayPadding, FormatDefect, FormatDirective,
     FractionDigits, NameLength, OffsetStyle, Padding, ParseFormat, ParserZoneMismatch,
@@ -106,7 +106,8 @@ pub use frontend::{
     FrontendError, FrontendErrorKind, FrontendResult, KeyInput, SemanticScopePolicy,
     lower_assignment_value, lower_declared_route_construction, lower_expression,
     lower_finalized_output_filter, lower_generated_route, lower_parametrization,
-    lower_processor_key, lower_route_construction, lower_set_only_route, lower_transforming_route,
+    lower_processor_key, lower_route_construction, lower_set_only_route, lower_state_row_update,
+    lower_transforming_route,
 };
 pub use ip_address::{IpFamily, IpNetwork, NetworkDefect, NetworkSource};
 pub use ir::{

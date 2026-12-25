@@ -121,7 +121,7 @@ public final class Nervix {
     }
     /** What a statement does with the rows of a state table it selects. */
     public enum StateChangeOperation implements Coded {
-        DELETE(1);
+        DELETE(1), UPDATE(2);
         private final int code;
         StateChangeOperation(int code) { this.code = code; }
         public int code() { return code; }
@@ -145,7 +145,7 @@ public final class Nervix {
     }
     /** Why a branch, or a partition as a whole, could not be changed. */
     public enum StateChangeFailure implements Coded {
-        CONDITION_FAILED(1), ROWS_TOO_LARGE(2), INTERRUPTED(3), REFUSED(4);
+        CONDITION_FAILED(1), ROWS_TOO_LARGE(2), INTERRUPTED(3), REFUSED(4), ASSIGNMENT_FAILED(5);
         private final int code;
         StateChangeFailure(int code) { this.code = code; }
         public int code() { return code; }

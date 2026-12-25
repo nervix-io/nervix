@@ -557,9 +557,19 @@ no longer running that instance end a buffer and discard what it still holds. Th
 and `DROP INGESTOR` name the number of payloads, a shutdown reports it among what it cut, and a node
 that gives the instance up logs it.
 
-Between two runs nothing reads the source, so what a source without a backlog, such as a NATS
-subject, sends in that moment never reaches the ingestor. An endpoint goes on taking requests and
-frames meanwhile.
+When the next copy uses the same source and transport settings on the same node, a push listener
+with `BUFFER` or `DROP` can keep reading while the graph copy is replaced if the original copy has
+no `RATE LIMIT` clauses. This applies to `NATS SUBJECT`,
+`REDIS PUBSUB`, `WEBSOCKETS CONNECTION`, `SYSLOG LISTENER`, `ZEROMQ PULL`, and `MQTT TOPIC`
+with `SESSION CLEAN` or `QOS 0`. The original pause mode handles these reads, even if the pause
+ends before the next copy starts. The next copy takes over the same transport and delivers the
+retained input before it reads from the transport again.
+
+A change that needs a new subscription or socket closes the original before starting the next
+one. A listener with a rate limit follows the same stop and start order to preserve the original
+copy's admission rules. A source without a backlog, such as a NATS subject, can lose what it
+produces between those subscriptions. An endpoint goes on taking requests and frames under its
+own intake rules.
 
 A read already in progress when an ingestor quiesces ends without losing what it took from
 the transport: under `SUSPEND` those payloads still dispatch before the ingestor suspends, and under

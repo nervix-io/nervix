@@ -76,13 +76,16 @@ in:
 | Emitter `VALUES` and OpenTelemetry `ATTRIBUTES` | No | No | No | Yes |
 | `ON ... ERROR` arm's `WHERE` and `SEND TO ... SET` | No | For a failure on a header-capable ingestor | No | Yes |
 | Materialized-state `DEFAULT` | No | No | No | No |
+| `SET` of `UPDATE ... STATE` | No | No | No | No |
 | Session subscription `WHERE` | No | No | No | Yes |
 | Node selector | No | No | No | No |
 
 - `write_header` is a statement of an emitter route's `INVOKE` clause, never part of an
   expression; see [Header Functions](#header-functions).
 - A `udf::` call is available in domain expressions. A materialized-state `DEFAULT` accepts only
-  nonvolatile UDFs and reads only constants.
+  nonvolatile UDFs and reads only constants. The `SET` list of `UPDATE ... STATE` accepts only
+  nonvolatile UDFs too, and reads the row as `state.<field>`, its branch key as `branch.<field>` and
+  constants.
 - Outside a window route, `count`, `sum`, `first`, `last`, `min`, and `max` are the
   [array and vector functions](#array-and-vector-functions), and every other aggregate name is an
   unknown function, such as `unknown function 'avg' with arity 1`.
@@ -223,8 +226,9 @@ the failed operation, and the message then takes its context's error handling:
 - A failure in a session subscription's `WHERE` skips the record, and the session is told how many
   records the filter skipped.
 - A failure in the `WHERE` of `SHOW ... STATE` leaves the row out of the page. In the `WHERE` of
-  `DELETE ... STATE` it keeps every row of the row's branch: other branches go on, and the reply
-  names the branch by its fingerprint.
+  `DELETE ... STATE` or `UPDATE ... STATE` it leaves every row of the row's branch as it is, and in the
+  `SET` list of an `UPDATE` it leaves that row as it is. The other branches go on, and the reply names
+  the branch by its fingerprint.
 - Inferencer `INPUTS` mappings fail before a route is selected and are offered to no error arm.
   Keep expressions that can fail out of them, or guard them with a conditional, a tolerant conversion, or
   `TRY_JSON_VALUE`.

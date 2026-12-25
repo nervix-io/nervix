@@ -48,6 +48,7 @@ mod remote;
 mod route;
 mod schema;
 mod state_change;
+mod state_table;
 mod statement;
 mod stored;
 mod text;

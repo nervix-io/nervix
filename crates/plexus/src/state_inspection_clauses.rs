@@ -36,9 +36,11 @@ const STATE_TABLE_RESERVED: &[Identifier] = &[
     Identifier::After,
     Identifier::Format,
     Identifier::Cancel,
+    Identifier::Set,
 ];
 
-/// The required table name in `SHOW` or `DELETE <kind> <name> [MATERIALIZED] STATE <table>`.
+/// The required table name in `SHOW`, `DELETE` or `UPDATE <kind> <name> [MATERIALIZED] STATE
+/// <table>`.
 pub(crate) fn state_table_ref<'src>()
 -> impl Parser<'src, &'src [Token], FieldName, extra::Err<ParseError<'src>>> + Clone {
     parse_name_excluding_reserved("ref:state_table", STATE_TABLE_RESERVED, FieldName::parse)

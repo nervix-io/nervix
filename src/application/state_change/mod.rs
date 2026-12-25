@@ -18,7 +18,7 @@
     )
 )]
 
-use nervix_models::{DeleteState, DomainName};
+use nervix_models::{ChangeState, DomainName};
 
 use self::coordinator::EarlyEnd;
 use super::{
@@ -26,7 +26,7 @@ use super::{
     session_service::SessionServiceImpl,
 };
 
-mod condition;
+mod columns;
 mod coordinator;
 mod outcome;
 mod owner;
@@ -39,13 +39,13 @@ mod target;
 pub(in crate::application) use runs::StateChangeRuns;
 
 impl SessionServiceImpl {
-    /// Deletes the rows `statement` selects in `domain`, and answers once the changed state is
+    /// Changes the rows `statement` selects in `domain`, and answers once the changed state is
     /// published. The statement ends early when it is called off, when its own limit passes, or
-    /// when a commit changes its target; its answer then says what was deleted until then.
-    pub(in crate::application) async fn delete_state(
+    /// when a commit changes its target; its answer then says what was changed until then.
+    pub(in crate::application) async fn change_state(
         &self,
         domain: &DomainName,
-        statement: DeleteState,
+        statement: ChangeState,
         calling_off: CallingOff<'_>,
     ) -> CommandResult {
         let early_end = EarlyEnd::of(calling_off, statement.cancel_after);
@@ -56,7 +56,8 @@ impl SessionServiceImpl {
             _ = self.read_view() => {}
             cause = early_end.cause() => {
                 return command_error(format!(
-                    "cancelled before anything was deleted: {}",
+                    "cancelled before anything was {}: {}",
+                    outcome::past_tense(statement.change.operation()),
                     cause.describe()
                 ));
             }

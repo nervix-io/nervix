@@ -146,10 +146,11 @@ its key. One wrong comparison at equal or neighboring incarnations either destro
 present branch saved or lets a branch read the state of a lifetime that has ended. The proofs compare
 the rule with equality and with comparisons widened to `u128`, for every pair of incarnations, as
 well as for unparametrized work and for state that names none. The moved key rule decides whether a
-`DELETE ... STATE` still has to change a branch whose state went from one unit to another while the
-statement ran, or of which two units each have a state of their own. One wrong comparison of two
-starts changes the state twice, which lets one more copy of a row pass a deduplicator, or passes the
-branch over while the reply counts it as changed. The proofs order two starts by one `u128` made of
+`DELETE ... STATE` or `UPDATE ... STATE` still has to change a branch whose state went from one unit to
+another while the statement ran, or of which two units each have a state of their own. One wrong
+comparison of two starts changes the state twice, which lets one more copy of a row pass a
+deduplicator or adds two to a relay's record for `SET quota = state.quota + 1`, or passes the branch
+over while the reply counts it as changed. The proofs order two starts by one `u128` made of
 both numbers, which shares no comparison with the rule, and count the visits of a key one by one.
 The order of installed revisions decides which
 committed revision a node may install next, whether the hostnames that a pass left with their

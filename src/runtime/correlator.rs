@@ -404,6 +404,9 @@ pub(super) struct CorrelatorBranchState {
     line: Option<nervix_execution::HeldLine>,
     waiting_inputs: HashMap<usize, usize>,
     waiting_input_bytes: u64,
+    /// How many of the waiting records still owe their source an answer. A record that a `DETACHED`
+    /// input brought owes none.
+    unanswered: usize,
 }
 
 /// The materialized values a batch of records observed together at arrival.

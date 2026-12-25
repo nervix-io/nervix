@@ -27,8 +27,8 @@ use nervix_models::{RemoteBranchKey, RemoteRuntimeRecordMetadata};
 use nervix_primitives::sync::Arc;
 
 use super::{
-    EncodingCharges, IdentityTally, MaterializedGeneration, MaterializedSnapshotError,
-    SealedMaterializedSnapshot, SealedSection, SealedSectionKind, SealedSnapshotDescriptor,
+    IdentityTally, MaterializedGeneration, MaterializedSnapshotError, SealedMaterializedSnapshot,
+    SealedSection, SealedSectionKind, SealedSnapshotDescriptor,
     container_memory::{empty_section_length, framed_header_bytes},
     materialized_container_header, materialized_identity_section, section_frame,
 };
@@ -260,12 +260,7 @@ impl ContainerParts {
                 };
                 let section = self
                     .generation
-                    .seal_columns_with(
-                        executor,
-                        group,
-                        self.plan.framing,
-                        &mut EncodingCharges::Pools,
-                    )
+                    .seal_framed_columns(executor, group, self.plan.framing)
                     .await?;
                 let following = place.checked_add(1).ok_or_else(|| {
                     MaterializedSnapshotError::encoding("too many snapshot groups")

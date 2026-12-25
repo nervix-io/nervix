@@ -1,11 +1,12 @@
 Feature: A request that failed on the way is sent again when its link returns
 
-  # A request one node sends another fails on the way when the connection under it breaks. The
-  # node that sent it sends it again as soon as its connection to that member can carry the
-  # request, instead of waiting out a pause that another setting paces. Each scenario breaks the
-  # link under one request and sets that setting long, so only a resend on the link's return
-  # completes the operation within the bound. These requests travel only between nodes, so each
-  # scenario runs on three.
+  # A request one node sends another fails on the way when the connection under it breaks, and so
+  # does a fetch that has brought a part of its answer. The node that sent it sends it again as soon
+  # as its connection to that member can carry the request, instead of waiting out a pause that
+  # another setting paces, or for something new to happen. Each scenario breaks the link under a
+  # request and leaves nothing else that completes the operation within the bound: the other setting
+  # is long, or no new event comes in. These requests travel only between nodes, so each scenario
+  # runs on three.
 
   Scenario: A subscription interest check whose link broke is asked again when the link returns
     Given the production sticky scheduler is configured
@@ -165,3 +166,181 @@ Feature: A request that failed on the way is sent again when its link returns
     When application revision responses from node "node-2" are released
     And application revision responses from node "node-3" are released
     Then node "node-1" eventually observes a stable leader
+
+  # A new replica fetches its copy of what a deduplicator remembers: two keys of 2 MiB each, more
+  # than a node accepts ahead of its reader, so a link that breaks once the first part of a copy has
+  # arrived ends it on its way. The owner offers a copy once, when it saved something new, and no
+  # event comes in once the replica is there, so only the replica's own retry asks again. A replica
+  # that gives up still starts another copy when an offer reached it meanwhile, so several copies in
+  # a row break. The owner is lost once the replica acknowledges the whole copy: a replica without it
+  # would let both events pass again.
+  Scenario: A replica's copy whose link broke on the way is fetched again when the link returns
+    Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    Then the current leader node is saved as placeholder "leader"
+    And a node other than placeholder "leader" is saved as placeholder "owner"
+    And a node other than placeholders "leader" and "owner" is saved as placeholder "replica"
+    # Only the owner takes new units at first, so the deduplicator runs there without a replica.
+    When these Plexus commands are executed on node "{{leader}}"
+      """
+      CORDON NODE {{leader}};
+      CORDON NODE {{replica}};
+      CREATE SCHEMA event ( seq I64 );
+      CREATE SCHEMA seen_event ( seq I64, receipt STRING );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY accepted SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge relinked-copy-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 60s
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR unique_events FROM events
+        DEDUPLICATE ON SCHEMA seen_event INHERIT seq SET receipt = rpad('', 2097152, '.')
+        MAX TIME 30m UNPARAMETRIZED
+        TO accepted INHERIT ALL FLUSH IMMEDIATE;
+      CREATE PLACEMENT dedup_with_accepted FROM unique_events TO accepted REQUIRE COLOCATION;
+      START;
+      CREATE SUBSCRIPTION accepted_first TO accepted;
+      """
+    And http payload is acknowledged within "60s" by node "{{leader}}" with host "relinked-copy-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    And http payload is acknowledged within "60s" by node "{{leader}}" with host "relinked-copy-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":2}
+      """
+    Then within "60s" the relay subscription receives payloads
+      """
+      {"seq":1}
+      {"seq":2}
+      """
+    # The owner publishes what the deduplicator remembers within a second of the last event, so all of
+    # it is published before the replica is there.
+    When physical time passes for "3s"
+    And the link to node "{{owner}}" breaks under each of the next 5 "state copy" requests sent to it
+    # The deduplicator stays on its owner. As it has to run together with a relay, it gets a replica
+    # as soon as another node takes new units.
+    And these Plexus commands are executed on node "{{leader}}"
+      """
+      UNCORDON NODE {{replica}};
+      """
+    Then within "60s" the link to node "{{owner}}" broke under 4 "state copy" requests
+    # One more copy breaks before a whole one can arrive, and each waits out a longer pause than the
+    # one before it, so the acknowledgement held here is the whole copy's.
+    When every replica acknowledgement node "{{replica}}" returns to node "{{owner}}" is held before it is sent
+    Then within "60s" the link to node "{{owner}}" broke under 5 "state copy" requests
+    And a replica acknowledgement node "{{replica}}" returns to node "{{owner}}" waits before it is sent
+    When every replica acknowledgement node "{{replica}}" returns to node "{{owner}}" is released to be sent
+    And node "{{owner}}" is stopped
+    Then within "90s" node "{{leader}}" eventually reports scheduled "deduplicator" "unique_events" owner equals placeholder "replica"
+    When these Plexus commands are executed on node "{{leader}}"
+      """
+      CREATE SUBSCRIPTION accepted_after_loss TO accepted;
+      """
+    And http payload is acknowledged within "60s" by node "{{leader}}" with host "relinked-copy-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    And http payload is acknowledged within "60s" by node "{{leader}}" with host "relinked-copy-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":2}
+      """
+    Then the relay subscription does not receive a payload within "1s"
+    When http payload is acknowledged within "60s" by node "{{leader}}" with host "relinked-copy-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":3}
+      """
+    Then within "60s" the relay subscription receives payloads
+      """
+      {"seq":3}
+      """
+
+  # When a parametrizer gets more partitions, a key that belongs to another partition from then on
+  # brings its state along: at the key's first event, the node with the new partition fetches the
+  # state from the node that holds the former one, and the event waits until it is there. The link
+  # breaks under that fetch. Nothing else asks for the state, so only the fetch that goes again lets
+  # the event through. The deduplicator then still knows that event, and the change ends. Tenant
+  # "beta" goes from partition 1 of four to partition 5 of eight.
+  Scenario: A moved key's state whose link broke on the way is fetched again when the link returns
+    Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    Then the current leader node is saved as placeholder "leader"
+    And a node other than placeholder "leader" is saved as placeholder "holder"
+    And a node other than placeholders "leader" and "holder" is saved as placeholder "claimant"
+    # Only one node takes new units before the change, and only another one takes the new partitions.
+    When these Plexus commands are executed on node "{{leader}}"
+      """
+      CORDON NODE {{leader}};
+      CORDON NODE {{claimant}};
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE SCHEMA seen_event ( seq I64, receipt STRING );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY accepted SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge relinked-key-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 60s
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR unique_events FROM events
+        DEDUPLICATE ON SCHEMA seen_event INHERIT seq SET receipt = rpad('', 2097152, '.')
+        MAX TIME 30m PARAMETRIZED BY by_tenant
+        TO accepted INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      CREATE SUBSCRIPTION accepted_first TO accepted;
+      """
+    And http payload is acknowledged within "60s" by node "{{holder}}" with host "relinked-key-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":1}
+      """
+    And http payload is acknowledged within "60s" by node "{{holder}}" with host "relinked-key-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":2}
+      """
+    Then within "60s" the relay subscription receives payloads
+      """
+      key={"tenant":"beta"} payload={"seq":1,"tenant":"beta"}
+      key={"tenant":"beta"} payload={"seq":2,"tenant":"beta"}
+      """
+    When the link to node "{{holder}}" breaks under the next "moved key state" sent to it
+    And these Plexus commands are executed on node "{{leader}}"
+      """
+      UNCORDON NODE {{claimant}};
+      CORDON NODE {{holder}};
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      CREATE SUBSCRIPTION accepted_after_change TO accepted;
+      """
+    And http payload is acknowledged within "60s" by node "{{holder}}" with host "relinked-key-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":1}
+      """
+    Then the link to node "{{holder}}" broke under a "moved key state"
+    And the relay subscription does not receive a payload within "1s"
+    When http payload is acknowledged within "60s" by node "{{holder}}" with host "relinked-key-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":3}
+      """
+    Then within "60s" the relay subscription receives payloads
+      """
+      key={"tenant":"beta"} payload={"seq":3,"tenant":"beta"}
+      """
+    And within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{leader}}" reports no partition transition

@@ -91,6 +91,7 @@ host_enum! { StopCutReason from StopCutReason {
 
 host_enum! { StateChangeOperation from StateChangeOperation {
     Delete = 1 as "DELETE",
+    Update = 2 as "UPDATE",
 } }
 
 host_enum! { PartitionChangeOutcome from PartitionChangeOutcome {
@@ -110,6 +111,7 @@ host_enum! { StateChangeFailure from StateChangeFailure {
     RowsTooLarge = 2 as "ROWS_TOO_LARGE",
     Interrupted = 3 as "INTERRUPTED",
     Refused = 4 as "REFUSED",
+    AssignmentFailed = 5 as "ASSIGNMENT_FAILED",
 } }
 
 host_enum! { InspectionRejection from InspectionRejection {

@@ -8,8 +8,8 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Which held keys are in use and when their holder offers them, one offer at a time per
-//!   node and domain; what the holder does with its copy at an offer's end; and handing an offer to
-//!   the unit it names.
+//!   node and domain, and none before every node knows the key's new partition; what the holder does
+//!   with its copy at an offer's end; and handing an offer to the unit it names.
 //! - **Depends on.** The unit's published holdings, the branch tables of the partitions, the claim
 //!   exchange, and the expiry scans of the unit, which pace its offers.
 //! - **Must not know.** How the unit that takes an offer claims the key, or when a transition
@@ -50,6 +50,7 @@ use tracing::debug;
 
 use super::{
     BranchKey, ProcessorNodeCommand, Runtime,
+    parametrizer_partition::{AnnouncedTable, BranchOwnershipError, KeyInUse},
     partition_claims::{
         ForgetAwaitedBy, ForgetPages, PartitionClaimError, UnitPartitionTransition,
     },
@@ -183,15 +184,18 @@ impl OfferingUnit {
     /// Offers every key the unit holds that is in use. A unit that took keys over stores them only
     /// when it is asked about one again, once for all of them, so one more round follows at once.
     async fn offer_held_keys(&self) {
-        if self.offer_round().await {
-            self.offer_round().await;
+        let mut announced = BTreeMap::new();
+        if self.offer_round(&mut announced).await {
+            self.offer_round(&mut announced).await;
         }
     }
 
     /// Offers each held key once, in fingerprint order, and returns whether the unit kept one. The
     /// unit then forgets every key that moved, in as few requests as their size allows: it stores its
     /// lifecycle for each request, and that grows with the keys it holds.
-    async fn offer_round(&self) -> bool {
+    ///
+    /// `announced` keeps what this scan's rounds found out about each partition.
+    async fn offer_round(&self, announced: &mut BTreeMap<Unit, AnnouncedTable>) -> bool {
         let unit = DomainNodeUnitRef::new(
             self.entity.clone().in_domain(&self.domain),
             self.transition.unit,
@@ -216,6 +220,21 @@ impl OfferingUnit {
             if unready.contains(&using.unit) {
                 continue;
             }
+            match self.is_known_everywhere(announced, &using).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    debug!(
+                        domain = self.domain.as_str(),
+                        entity = self.entity.identifier.as_str(),
+                        error = %format_args!("{error:#}"),
+                        "the owner of a held key's partition did not answer; the key is offered \
+                         after a later scan"
+                    );
+                    unready.insert(using.unit);
+                    continue;
+                }
+            }
             match self.offer(&unit, fingerprint, using.unit, using.key).await {
                 OfferOutcome::Kept => kept = true,
                 OfferOutcome::Moved(key) => moved
@@ -233,6 +252,32 @@ impl OfferingUnit {
             self.forget(claimant, pages).await;
         }
         kept
+    }
+
+    /// Whether every node knows that the partition of `used` has the key. The unit that takes the
+    /// key over may restore on any of them next, and a node that hears of the key only then takes
+    /// the claimed state for an outdated copy.
+    ///
+    /// One answer of the partition's owner covers every key this node's table named when it asked,
+    /// so a scan asks again only for a key that came in since. A lifetime that ended meanwhile is
+    /// not offered.
+    async fn is_known_everywhere(
+        &self,
+        announced: &mut BTreeMap<Unit, AnnouncedTable>,
+        used: &KeyInUse,
+    ) -> error_stack::Result<bool, BranchOwnershipError> {
+        if let Some(table) = announced.get(&used.unit)
+            && table.names(used)
+        {
+            return Ok(true);
+        }
+        let table = self
+            .runtime
+            .announced_table(&self.domain, &self.transition, used.unit)
+            .await?;
+        let named = table.names(used);
+        announced.insert(used.unit, table);
+        Ok(named)
     }
 
     /// Has the unit forget the keys of `pages`, which `claimant` stored, and waits until the unit's

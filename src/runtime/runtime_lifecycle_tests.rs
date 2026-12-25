@@ -79,6 +79,7 @@ fn idle_execution(domain: &DomainName) -> DomainExecution {
         parametrized_entrypoints: HashMap::default(),
         endpoint_routes: HashMap::default(),
         node_tasks: HashMap::default(),
+        units_run_on_since: None,
         emitter_tasks: HashMap::default(),
         generator_tasks: HashMap::default(),
         reingestor_tasks: HashMap::default(),
@@ -228,6 +229,48 @@ async fn a_stopping_node_tells_every_domain_to_end_before_it_waits_for_one() {
         timeout(REACHED_WITHIN, stopping)
             .await
             .expect("no domain waits for the end of another");
+    }
+}
+
+/// Whoever starts a domain again goes on from the state its units leave, so what falls due in a unit
+/// from now on is left to its next task, whether the node saves what it holds or only ends.
+#[nervix_primitives::test]
+async fn a_stopping_node_has_its_units_leave_what_falls_due_in_their_state() {
+    for stop in [
+        ExecutionsStop::Save,
+        ExecutionsStop::TerminalTeardown { limit: None },
+    ] {
+        let runtime = Runtime::default();
+        let domain = domain("stopping");
+        let window = NodeUnitRef::new(
+            NodeRef::new(
+                ModelKind::WindowProcessor,
+                named::<nervix_models::ModelName>("totals"),
+            ),
+            Unit::SINGLE,
+        );
+        let (commands, _unanswered) = mpsc::channel(1);
+        let ended = nervix_primitives::task::spawn(async {});
+        let mut execution = idle_execution(&domain);
+        execution.node_tasks.insert(
+            window.clone(),
+            scheduled_unit_without_reads(commands, ended),
+        );
+        runtime.inner.executions.insert(domain, execution);
+
+        let endings = runtime.tell_executions_to_stop(runtime.emitter_finish_deadline(), stop);
+
+        let [ending] = endings.as_slice() else {
+            panic!("the node runs one domain");
+        };
+        let told = ending
+            .execution
+            .node_tasks
+            .get(&window)
+            .expect("the execution keeps its units until each has ended")
+            .current_course();
+        assert_eq!(told, UnitCourse::Rests, "{stop:?}");
+        runtime.finish_stopping_executions(endings, stop).await;
     }
 }
 

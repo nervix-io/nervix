@@ -7,8 +7,9 @@
 //!   a node publishes into a relay, a batch a consumer takes from a relay, a batch a relay's owner
 //!   hands on to its consumer, and a row an ingestor takes in from a read are each visible to an
 //!   observation that saw the move's source let it go, a message a force flush resumed is visible
-//!   to an observation that saw the flush complete, and a batch that reached what a node keeps
-//!   until a flush is counted for an observation made after it did.
+//!   to an observation that saw the flush complete, a row on its way through a WASM guest is visible
+//!   to a planned move's observation at one of the places it passes, and a batch that reached what a
+//!   node keeps until a flush is counted for an observation made after it did.
 //! - **Depends on.** The production observation order, relay fan-out and transit, node quiesce
 //!   counters, and the Loom runner of `nervix-model-harness`.
 //! - **Must not know.** What the work is, which relay or node holds it, or why the node drains.
@@ -39,10 +40,11 @@ use nervix_primitives::{
 };
 
 use super::{
-    IngestQuiesceMode, IngestorQuiesceCause, IngestorQuiesceControl, LocalDomainDrainStatus,
-    NodeQuiesceWorkGuard, OneRelayAndNode, OutputBufferQuiesceGauge, RuntimeMetrics, domain,
-    ingestor_quiesce::IngestorLoopRead, named,
+    BranchQuiesceGauges, IngestQuiesceMode, IngestorQuiesceCause, IngestorQuiesceControl,
+    LocalDomainDrainStatus, NodeQuiesceWorkGuard, OneRelayAndNode, OutputBufferQuiesceGauge,
+    RuntimeMetrics, domain, ingestor_quiesce::IngestorLoopRead, named,
 };
+use crate::runtime::entity_gate::BranchQuiesceDepths;
 
 const MOVING_BATCH: InvariantId = InvariantId::new("runtime.local-drain.moving-batch");
 const TAKEN_BATCH: InvariantId = InvariantId::new("runtime.local-drain.taken-batch");
@@ -50,6 +52,7 @@ const HANDED_ON_BATCH: InvariantId = InvariantId::new("runtime.local-drain.hande
 const TAKEN_IN_ROW: InvariantId = InvariantId::new("runtime.local-drain.taken-in-row");
 const HANDOFF_FLUSH_COMPLETION: InvariantId =
     InvariantId::new("runtime.ownership-handoff.flush-completion");
+const UNFLUSHED_INPUT: InvariantId = InvariantId::new("runtime.ownership-handoff.unflushed-input");
 const FLUSH_COMPLETION: InvariantId = InvariantId::new("runtime.local-drain.flush-completion");
 const BUFFERED_ARRIVAL: InvariantId = InvariantId::new("runtime.local-drain.buffered-arrival");
 const KEPT_ARRIVAL: InvariantId = InvariantId::new("runtime.local-drain.kept-arrival");
@@ -210,6 +213,43 @@ fn loom_an_ownership_handoff_drain_sees_work_resumed_before_flush_completion() {
             "an ownership drain must see either the outstanding flush or the work it resumed"
         );
         drop(resumed);
+    });
+}
+
+/// A row goes from its node's hands to a WASM guest, which can keep it where only the count of
+/// unflushed guests shows it, and a flush brings what the guest makes of it into a route's buffer.
+/// The branch publishes what it holds at each place before it lets go of the last one. The flush
+/// itself counts as owed while it runs, which the model leaves out: the two counts have to show the
+/// row without it.
+#[test]
+fn loom_an_ownership_handoff_drain_sees_a_row_on_its_way_through_a_guest() {
+    explore(UNFLUSHED_INPUT, || {
+        let sources = Arc::new(OneRelayAndNode::new());
+        let in_hand = NodeQuiesceWorkGuard::begin(sources.counters.clone());
+        let mut branch = BranchQuiesceGauges::new(sources.counters.clone());
+        let passing = spawn(move || {
+            branch.publish(BranchQuiesceDepths {
+                unflushed_guest: true,
+                ..BranchQuiesceDepths::default()
+            });
+            drop(in_hand);
+            branch.publish(BranchQuiesceDepths {
+                output_buffers: 1,
+                ..BranchQuiesceDepths::default()
+            });
+            branch
+        });
+        let work = sources
+            .counters
+            .outstanding_work_for(nervix_interconnect::EntityGatePurpose::OwnershipHandoff);
+        let branch = passing
+            .join()
+            .assured("the branch only passes one row through its guest");
+        assert!(
+            work != 0,
+            "an ownership drain missed a row on its way through a guest"
+        );
+        drop(branch);
     });
 }
 

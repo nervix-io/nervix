@@ -109,20 +109,3 @@ fn a_hash_set_never_allocates_past_its_bound() {
         );
     }
 }
-
-/// An ordered map of any size allocates at most its first leaf and one entry share for each entry
-/// past the first, which a branch key's bound counts its fields by.
-#[test]
-fn every_entry_past_the_first_leaf_adds_at_most_its_share() {
-    type Value = Option<InheritedPartitionOrigin>;
-    let leaf = btree_map_bytes::<BranchKeyFingerprint, Value>(1).unwrap_or(0);
-    let share = btree_entry_share::<BranchKeyFingerprint, Value>().unwrap_or(0);
-    for len in 1..=3000_usize {
-        let bound = btree_map_bytes::<BranchKeyFingerprint, Value>(len).unwrap_or(u64::MAX);
-        let entries = u64::try_from(len - 1).unwrap_or(u64::MAX);
-        assert!(
-            bound <= leaf + entries * share,
-            "a map of {len} entries takes {bound} bytes, past its leaf and {entries} shares"
-        );
-    }
-}

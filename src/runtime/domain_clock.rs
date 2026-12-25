@@ -48,8 +48,8 @@ use super::{ObservedDomainTick, Runtime};
 
 #[path = "domain_lifecycle.rs"]
 mod lifecycle;
-use lifecycle::PausedCapture;
-pub(super) use lifecycle::{DomainStopping, DomainTaskState};
+pub(super) use lifecycle::{DomainStopping, DomainTaskState, PausedUnits};
+use lifecycle::{PauseNotes, PausedCapture};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(crate) enum DomainClockAccessError {
@@ -308,9 +308,9 @@ struct DomainClockPublication {
     /// Where the domain stops on account of the save of the node this clock runs on: nowhere while
     /// that node serves. A saving node never serves again, so every replacement keeps the mark.
     node_save: DomainStopping,
-    /// Whether this node has begun to capture the domain for the backup that paused it. A
-    /// replacement keeps the mark only with the same `task_state`, so the mark ends with the pause.
-    capture: PausedCapture,
+    /// What this node notes about the domain's present pause. A replacement keeps the notes only
+    /// with the same `task_state`, so they end with the pause.
+    pause: PauseNotes,
     installation: DomainClockInstallation,
     /// Shared with a replacement only when that replacement keeps the same generation installed,
     /// so reads of that generation cannot decrease even when they race the replacement. Every
@@ -324,7 +324,7 @@ impl DomainClockPublication {
         Self {
             task_state: None,
             node_save: DomainStopping::Nowhere,
-            capture: PausedCapture::NotBegun,
+            pause: PauseNotes::at_the_beginning(),
             installation,
             watermark: Arc::new(DomainClockReadWatermark::new()),
         }
@@ -341,10 +341,10 @@ impl DomainClockPublication {
         if self.installation == *installation && keeps_state {
             return None;
         }
-        let capture = if keeps_state {
-            self.capture
+        let pause = if keeps_state {
+            self.pause
         } else {
-            PausedCapture::NotBegun
+            PauseNotes::at_the_beginning()
         };
         if let Some(generation) = self.installation.installed_generation()
             && installation.installed_generation() == Some(generation)
@@ -352,7 +352,7 @@ impl DomainClockPublication {
             return Some(Self {
                 task_state: task_state.clone(),
                 node_save: self.node_save,
-                capture,
+                pause,
                 installation: installation.clone(),
                 watermark: self.watermark.clone(),
             });
@@ -360,7 +360,7 @@ impl DomainClockPublication {
         let mut successor = Self::new(installation.clone());
         successor.task_state = task_state.clone();
         successor.node_save = self.node_save;
-        successor.capture = capture;
+        successor.pause = pause;
         Some(successor)
     }
 
@@ -374,16 +374,34 @@ impl DomainClockPublication {
         Some(Self {
             task_state: self.task_state.clone(),
             node_save,
-            capture: self.capture,
+            pause: self.pause,
             installation: self.installation.clone(),
             watermark: self.watermark.clone(),
         })
     }
 
     /// The publication that marks this one's paused domain as captured by its node from now on, or
-    /// `None` when this publication already carries the mark or its domain is not paused. It keeps
-    /// the installation, so it shares the watermark.
+    /// `None` when this publication already carries the mark or its domain is not paused.
     fn capturing(&self) -> Option<Self> {
+        self.noting(PauseNotes {
+            capture: PausedCapture::Begun,
+            ..self.pause
+        })
+    }
+
+    /// The publication that says what the units of this one's paused domain do on its node, or
+    /// `None` when this publication already says so or its domain is not paused.
+    fn with_units(&self, units: PausedUnits) -> Option<Self> {
+        self.noting(PauseNotes {
+            units,
+            ..self.pause
+        })
+    }
+
+    /// The publication with the notes `pause` about this one's paused domain, or `None` when it
+    /// would change nothing or the domain is not paused. It keeps the installation, so it shares the
+    /// watermark.
+    fn noting(&self, pause: PauseNotes) -> Option<Self> {
         let paused = matches!(
             &self.task_state,
             Some(DomainTaskState {
@@ -391,13 +409,13 @@ impl DomainClockPublication {
                 ..
             })
         );
-        if !paused || self.capture == PausedCapture::Begun {
+        if !paused || self.pause == pause {
             return None;
         }
         Some(Self {
             task_state: self.task_state.clone(),
             node_save: self.node_save,
-            capture: PausedCapture::Begun,
+            pause,
             installation: self.installation.clone(),
             watermark: self.watermark.clone(),
         })
@@ -675,7 +693,7 @@ impl DomainClockLifecycle {
             let Some(successor) = current.successor(&installation, &task_state) else {
                 return;
             };
-            let capture_ended = successor.capture != current.capture;
+            let capture_ended = successor.pause.capture != current.pause.capture;
             let previous = self
                 .inner
                 .published

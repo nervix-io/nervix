@@ -12,9 +12,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_primitives::sync::CancellationToken;
-
-use super::*;
+use super::{cable::Cable, *};
 use crate::answer_admission_tests::{HeldPermits, eventually};
 
 #[derive(Debug, Archive, Serialize, Deserialize)]
@@ -167,42 +165,6 @@ impl InterconnectDuplexRequest for PaddedOpening {
     const NAME: &'static str = "test_padded_opening";
     const CLASS: PoolClass = PoolClass::Commands;
     const SETUP_DEADLINE: crate::DuplexSetupDeadline = crate::DuplexSetupDeadline::Liveness;
-}
-
-/// The network between two transports, which a test can cut while both transports live on.
-struct Cable {
-    port: u16,
-    cut: CancellationToken,
-}
-
-impl Cable {
-    async fn to(target: std::net::SocketAddr) -> Self {
-        let listener = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("the cable binds a free port");
-        let port = listener
-            .local_addr()
-            .expect("the bound cable has an address")
-            .port();
-        let cut = CancellationToken::new();
-        let is_cut = cut.clone();
-        // Cancelling drops the listener and both ends of every connection.
-        nervix_primitives::task::spawn(is_cut.run_until_cancelled_owned(async move {
-            let mut connections = nervix_primitives::task::JoinSet::new();
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                let (mut near, _) = listener
-                    .accept()
-                    .await
-                    .expect("the cable takes each connection");
-                connections.spawn(async move {
-                    let mut far = nervix_primitives::net::TcpStream::connect(target).await?;
-                    tokio::io::copy_bidirectional(&mut near, &mut far).await
-                });
-            }
-        }));
-        Self { port, cut }
-    }
 }
 
 /// A connection lost while its peer still takes an opening ends the opening with that loss. The

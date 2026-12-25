@@ -61,7 +61,7 @@ jq -e -s '(map(.event_id) | unique | length) == 32' "${case_dir}"/accepted-*.ndj
 jq -e -n --slurpfile first "${tmp_dir}/first.ndjson" --slurpfile again "${tmp_dir}/again.ndjson" \
     '($first | map([.branch_name, .sequence, .content])) == ($again | map([.branch_name, .sequence, .content]))' \
     >/dev/null || fail 'the second round of payments does not repeat the first'
-jq -sc -f "${chaos_dir}/moved-partition-expected.jq" "${case_dir}/accepted-ack.ndjson" >"${tmp_dir}/expected.ndjson"
+jq -sc -f "${chaos_dir}/first-payments.jq" "${case_dir}/accepted-ack.ndjson" >"${tmp_dir}/expected.ndjson"
 [[ "$(LC_ALL=C sort "${tmp_dir}/expected.ndjson")" == "$(LC_ALL=C sort "${tmp_dir}/first-ack.ndjson")" ]] \
     || fail 'the expected output is not the first payment of every customer'
 

@@ -20,8 +20,9 @@
 use std::{any::Any, net::SocketAddr, time::Duration};
 
 use nervix_connector::{
-    ConnectorEventCounter, ConnectorEventProvider, DomainOffsets, IngestorHost,
-    IngestorHostServices, OutwardTlsPolicy, SessionRetirement, UndeclaredConnectorEvent,
+    ClientResourceMounts, ConnectorEventCounter, ConnectorEventProvider, DomainOffsets,
+    IngestorHost, IngestorHostServices, OutwardTlsPolicy, SessionRetirement,
+    UndeclaredConnectorEvent,
 };
 use nervix_dns::DnsResolver;
 use nervix_execution::{Executor, HeldLine};
@@ -51,6 +52,7 @@ pub(in crate::runtime) struct IngestorConnectorHost {
     handle: IngestorHost,
     /// Cancels the token the handle hands its connector.
     _instance_end: DropGuard,
+    _client_mounts: Option<Arc<ClientResourceMounts>>,
 }
 
 impl IngestorConnectorHost {
@@ -60,7 +62,14 @@ impl IngestorConnectorHost {
         Self {
             handle,
             _instance_end: instance_end.drop_guard(),
+            _client_mounts: None,
         }
+    }
+
+    /// Keep configuration files available for reconnects throughout this transport's lifetime.
+    pub(super) fn with_mounts(mut self, mounts: Option<Arc<ClientResourceMounts>>) -> Self {
+        self._client_mounts = mounts;
+        self
     }
 
     /// The handle the unit's connector is composed, opened, resumed and read with.

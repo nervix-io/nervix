@@ -1160,7 +1160,7 @@ impl Runtime {
     }
 
     /// Takes `released`, a row its holder released, as one row of `schema`.
-    async fn take_released_row(
+    pub(in crate::runtime) async fn take_released_row(
         &self,
         schema: StdArc<arrow_schema::Schema>,
         released: ReleasedRow,
@@ -1252,13 +1252,15 @@ mod tests {
     use crate::{
         runtime::{
             RelayPartitioning,
-            materialized_state::MaterializedRelayStatePersistence,
+            materialized_state::{
+                CorrectedRecord, MaterializedRelayStatePersistence, PublishedMaterializedRow,
+            },
             state_change::{
                 lookup::{StateKeeper as _, UnitRecords},
-                records::RecordEnd,
+                records::{RecordEnd, SelectedRecords},
             },
             test_fixtures::{
-                holder_start, install_test_domain_status, install_unpaced_test_domain,
+                holder_start, install_test_domain_status, install_unpaced_test_domain, row_value,
                 string_branch_key,
             },
         },
@@ -1501,23 +1503,39 @@ mod tests {
             .await
         }
 
-        /// Has a statement drop the record the unit keeps for `key`.
-        async fn drop_record(&mut self, key: &Option<BranchKey>) -> RecordEnd {
-            let selected = self
-                .state
+        /// Has the record of `key` arrive with `status` at the watermark `at`.
+        async fn keep(&mut self, key: &Option<BranchKey>, status: &str, at: i64) {
+            self.runtime
+                .apply_materialized_stream_records(&mut self.state, key, [row(status, at)])
+                .await
+                .assured("the holder can update a row of its unit");
+        }
+
+        /// The record the unit keeps for `key`, as a statement reads it.
+        fn kept(&self, key: &Option<BranchKey>) -> PublishedMaterializedRow {
+            self.state
                 .read()
                 .published_record(key)
-                .assured("the unit keeps a record for the key");
+                .assured("the unit keeps a record for the key")
+        }
+
+        /// The status of the record the unit keeps for `key`.
+        fn status(&self, key: &Option<BranchKey>) -> String {
+            match row_value(self.kept(key).row(), "status") {
+                Some(RuntimeValue::String(status)) => status,
+                other => panic!("a test record has a status: {other:?}"),
+            }
+        }
+
+        /// Has a statement change `selected` records of the unit, and tells what became of each.
+        async fn change(&mut self, selected: SelectedRecords) -> Vec<RecordEnd> {
             let ends = self
                 .runtime
-                .drop_materialized_records(&mut self.state, Some(&self.moves), &[selected])
+                .change_materialized_records(&mut self.state, Some(&self.moves), selected)
                 .await
                 .assured("the test relay's assignment stays authoritative");
             self.moves.retain_held(self.state.read());
-            let [end] = ends[..] else {
-                panic!("one record was selected: {ends:?}");
-            };
-            end
+            ends
         }
 
         /// Where the record of `key` came from, as the unit tells a statement, while it has one
@@ -1927,7 +1945,8 @@ mod tests {
 
         let mut holder = Holder::new().await;
         assert!(!holder.moves.gave_away(&holder.state, &beta));
-        assert_eq!(holder.drop_record(&beta).await, RecordEnd::Dropped);
+        let selected = SelectedRecords::Drop(vec![holder.kept(&beta)]);
+        assert_eq!(holder.change(selected).await, [RecordEnd::Changed]);
         let released = holder
             .release(epoch, &beta)
             .await
@@ -1944,8 +1963,15 @@ mod tests {
             .await
             .assured("the holder releases the row it holds");
         assert!(holder.moves.gave_away(&holder.state, &beta));
-        assert_eq!(holder.drop_record(&beta).await, RecordEnd::GivenAway);
-        assert!(holder.state.read().holds_row(&beta));
+        let given_away = holder.kept(&beta);
+        let selected = SelectedRecords::Correct(vec![CorrectedRecord {
+            of: holder.kept(&beta),
+            row: row("corrected", 7),
+        }]);
+        assert_eq!(holder.change(selected).await, [RecordEnd::GivenAway]);
+        let selected = SelectedRecords::Drop(vec![holder.kept(&beta)]);
+        assert_eq!(holder.change(selected).await, [RecordEnd::GivenAway]);
+        assert!(holder.kept(&beta).same_record(&given_away));
         holder
             .forget(epoch, &[&beta])
             .await
@@ -1958,49 +1984,94 @@ mod tests {
     /// the newer row where it is.
     #[nervix_primitives::test]
     async fn a_page_drops_exactly_the_rows_it_judged_and_tells_which_was_gone() {
-        async fn keep(holder: &mut Holder, key: &Option<BranchKey>, value: &str, at: i64) {
-            holder
-                .runtime
-                .apply_materialized_stream_records(&mut holder.state, key, [row(value, at)])
-                .await
-                .assured("the holder can update a row of its unit");
-        }
-
         let mut holder = Holder::new().await;
         let [gone, held, renewed] =
             ["gamma", "beta", "eta"].map(|tenant| string_branch_key("tenant", tenant));
-        keep(&mut holder, &gone, "judged", 7).await;
-        keep(&mut holder, &renewed, "judged", 7).await;
-        let judged = [&gone, &held, &renewed].map(|key| {
-            holder
-                .state
-                .read()
-                .published_record(key)
-                .assured("the unit keeps a row for each of the page's keys")
-        });
+        holder.keep(&gone, "judged", 7).await;
+        holder.keep(&renewed, "judged", 7).await;
+        let judged = [&gone, &held, &renewed].map(|key| holder.kept(key));
         holder
             .state
             .remove_key(&gone)
             .assured("the test relay's assignment stays authoritative");
-        keep(&mut holder, &renewed, "newer", 8).await;
+        holder.keep(&renewed, "newer", 8).await;
+        let newer = holder.kept(&renewed);
 
-        let ends = holder
-            .runtime
-            .drop_materialized_records(&mut holder.state, Some(&holder.moves), &judged)
-            .await
-            .assured("the test relay's assignment stays authoritative");
+        let ends = holder.change(SelectedRecords::Drop(judged.into())).await;
 
         assert_eq!(
             ends,
-            [RecordEnd::Absent, RecordEnd::Dropped, RecordEnd::Dropped]
+            [RecordEnd::Absent, RecordEnd::Changed, RecordEnd::Changed]
         );
         let records = holder.state.read();
         assert!(!records.holds_row(&gone));
         assert!(!records.holds_row(&held));
-        let stays = records
-            .published_record(&renewed)
-            .assured("a row that arrived after the judged one stays");
-        assert!(!stays.same_record(&judged[2]));
+        assert!(
+            holder.kept(&renewed).same_record(&newer),
+            "a row that arrived after the judged one stays"
+        );
+    }
+
+    /// A statement puts its corrected rows in place of exactly the ones they were computed from,
+    /// under one revision. They keep the timestamps of those rows: a newer row replaces a corrected
+    /// one, and an older one does not. No waiting reader is woken, since no branch began to hold a
+    /// row.
+    #[nervix_primitives::test]
+    async fn a_page_corrects_exactly_the_rows_it_judged_and_a_newer_row_replaces_them() {
+        let mut holder = Holder::new().await;
+        let [gone, held, other, renewed] =
+            ["gamma", "beta", "delta", "eta"].map(|tenant| string_branch_key("tenant", tenant));
+        for key in [&gone, &held, &other, &renewed] {
+            holder.keep(key, "judged", 7).await;
+        }
+        let judged = [&gone, &held, &other, &renewed].map(|key| holder.kept(key));
+        holder
+            .state
+            .remove_key(&gone)
+            .assured("the test relay's assignment stays authoritative");
+        holder.keep(&renewed, "newer", 8).await;
+        let newer = holder.kept(&renewed);
+        let before = holder.state.read().current_lsm();
+        let waiters = holder.state.read().held_branches();
+
+        let corrected = judged
+            .into_iter()
+            .map(|of| CorrectedRecord {
+                of,
+                row: row("corrected", 7),
+            })
+            .collect();
+        let ends = holder.change(SelectedRecords::Correct(corrected)).await;
+
+        assert_eq!(
+            ends,
+            [
+                RecordEnd::Absent,
+                RecordEnd::Changed,
+                RecordEnd::Changed,
+                RecordEnd::Changed
+            ]
+        );
+        assert!(!holder.state.read().holds_row(&gone));
+        assert_eq!(holder.status(&held), "corrected");
+        assert_eq!(holder.status(&other), "corrected");
+        assert!(
+            holder.kept(&renewed).same_record(&newer),
+            "a row that arrived after the judged one stays"
+        );
+        assert_eq!(
+            holder.state.read().current_lsm(),
+            before + 1,
+            "the rows of one chunk are published under one revision"
+        );
+        assert_eq!(holder.state.read().held_branches(), waiters);
+
+        holder.keep(&held, "older", 6).await;
+        holder.keep(&other, "as old", 7).await;
+        assert_eq!(holder.status(&held), "corrected");
+        assert_eq!(holder.status(&other), "corrected");
+        holder.keep(&held, "newest", 8).await;
+        assert_eq!(holder.status(&held), "newest");
     }
 
     #[nervix_primitives::test]

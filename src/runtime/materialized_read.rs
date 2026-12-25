@@ -294,6 +294,14 @@ impl MaterializedRelayReads {
         }
     }
 
+    /// Where one unit publishes its installed states, when this node knows the unit.
+    pub(in crate::runtime) fn of_unit(
+        &self,
+        unit: Unit,
+    ) -> Option<&state_replication::routing::MaterializedRelayPublication> {
+        self.by_unit.get(&unit)
+    }
+
     /// The installed states of one unit, which hold the records of the keys that unit owns.
     pub(in crate::runtime) fn unit_states(&self, unit: Unit) -> Vec<MaterializedRelayStateRead> {
         match self.by_unit.get(&unit) {
@@ -637,7 +645,7 @@ impl Runtime {
         RestoredMaterializedSnapshot::open_relay(
             executor,
             &schema,
-            RelayContainerSource::Sealed(SealedSource::stored(executor.clone(), reader)),
+            SealedSource::stored(executor.clone(), reader),
         )
         .await
         .map(Some)
@@ -1405,7 +1413,7 @@ impl Runtime {
                 }
                 MaterializedDependencyResolution::Wait => {
                     if required_wait.is_none() {
-                        required_wait = Some(AckParkGuard::new(batch.acks.iter()));
+                        required_wait = Some(AckRequiredWait::new(batch.acks.iter()));
                         if let Some(work) = quiesce_work.as_deref_mut() {
                             work.park_for_required_materialized_state();
                         }
@@ -1756,6 +1764,7 @@ mod tests {
                     parametrized_entrypoints: HashMap::default(),
                     endpoint_routes: HashMap::default(),
                     node_tasks: HashMap::default(),
+                    units_run_on_since: None,
                     emitter_tasks: HashMap::default(),
                     generator_tasks: HashMap::default(),
                     reingestor_tasks: HashMap::default(),

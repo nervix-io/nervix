@@ -60,6 +60,9 @@ impl StateTableTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BuiltinFunctionScope {
     Ordinary,
+    /// The value an update of state rows assigns, which calls only functions that give the same
+    /// row the same value every time.
+    StateRowValue,
     NodeSelector,
     IngestorEntity(IngestorEntityKind),
     EmitterInvocation(EmitterEntityKind),

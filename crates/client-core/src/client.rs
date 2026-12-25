@@ -36,10 +36,9 @@ use nervix_plexus::client_statement::{
     ClientStatement, ClientStatementGrammar, ParsedClientStatement,
 };
 use nervix_primitives::{
-    sync::{Arc, CancellationToken, Mutex, OwnedMutexGuard, StdArc as SharedClientArc, oneshot},
+    sync::{Arc, CancellationToken, Mutex, OwnedMutexGuard, StdArc as SharedClientArc},
     time::{Instant, sleep, uuid_v7},
 };
-use nervix_recovery::Discarded as _;
 use tonic::transport::Channel;
 use url::Url;
 
@@ -99,11 +98,12 @@ pub(crate) const LOCAL_STATEMENT_IN_TRANSACTION: &str =
 
 /// One prepared statement's identity and inputs. Keep this handle to retry a durable command
 /// after a cancelled waiter or an uncertain transport result: every attempt uses the same domain,
-/// transaction fence and durable execution reference. CREATE SUBSCRIPTION, DELETE SUBSCRIPTION,
-/// ATTACH DOMAIN CLOCK and DETACH DOMAIN CLOCK are session-local requests. Their reference is not
-/// a durable identity. Repeating any of these requests may be refused after the first succeeded;
-/// for example, a repeated DELETE fails when the subscription is already absent. Inspect the
-/// current session state to learn their effect.
+/// transaction fence and durable execution reference. DELETE ... STATE and UPDATE ... STATE are not
+/// durable: running their handle again changes the rows that match then. CREATE SUBSCRIPTION,
+/// DELETE SUBSCRIPTION, ATTACH DOMAIN CLOCK and DETACH DOMAIN CLOCK are session-local requests.
+/// Their reference is not a durable identity. Repeating any of these requests may be refused after
+/// the first succeeded; for example, a repeated DELETE fails when the subscription is already
+/// absent. Inspect the current session state to learn their effect.
 #[derive(Debug, Clone)]
 pub struct ExecutionHandle {
     query: String,
@@ -179,6 +179,7 @@ impl ExecutionHandle {
         matches!(
             self.route,
             StatementRoute::Command
+                | StatementRoute::UpdateState
                 | StatementRoute::ResolveOperation
                 | StatementRoute::Backup(_)
                 | StatementRoute::Restore(_)
@@ -218,6 +219,17 @@ impl CommandAttempts {
             }
             _ => {}
         }
+    }
+
+    /// Whether the latest attempt's result is the command's own, because another attempt could
+    /// repeat what an earlier one did: the observers of `execution` would be given the same records
+    /// again, or an `UPDATE ... STATE` that a server may have received would update its rows a
+    /// second time. Only the caller can tell whether such a command may run again.
+    fn forbid_another(&self, execution: &ExecutionHandle) -> bool {
+        if execution.observers.delivered_records() {
+            return true;
+        }
+        self.admission_possible && matches!(execution.route, StatementRoute::UpdateState)
     }
 }
 
@@ -269,6 +281,10 @@ enum StatementRoute {
     Refused(&'static str),
     /// Statements the server executes as one command.
     Command,
+    /// One `UPDATE ... STATE` alone, which the server executes as a command and keeps no outcome
+    /// of. A second run would compute its values from the ones the first one wrote, so the client
+    /// sends it again only while no earlier attempt can have reached a server.
+    UpdateState,
     /// One `CANCEL '<id>'` or `ENFORCE '<id>'` alone, which the server serves beside the commands
     /// the session waits for, so the client sends it beside its own commands too.
     ResolveOperation,
@@ -354,6 +370,9 @@ impl StatementRoute {
         let Some(parsed) = statements.into_iter().next() else {
             return Self::Command;
         };
+        if parsed.statement.updates_state_rows() {
+            return Self::UpdateState;
+        }
         let statement = parsed.source(query).to_string();
         let offset = parsed.span.start;
         match parsed.statement {
@@ -706,6 +725,13 @@ impl Client {
     /// recover its outcome under that identity; a session-local request may be refused after an
     /// earlier attempt succeeded.
     ///
+    /// The server keeps no outcome of a statement that changes state rows. When its session is
+    /// lost, a `DELETE ... STATE` is sent again and removes the rows that match then. An `UPDATE
+    /// ... STATE` that may have reached the server is not, because a second run would compute its
+    /// values from the ones the first one wrote: the call fails with
+    /// [`ClientError::UncertainCommand`]. An answer that leaves its outcome unknown is returned as
+    /// it is.
+    ///
     /// The call is the prepared execution itself rather than a future that awaits it, so a host
     /// blocking on it carries no extra frame on its thread's stack.
     pub fn execute_prepared(
@@ -724,12 +750,12 @@ impl Client {
     /// [`CancellationStage::BeforeAdmission`](nervix_client_wire::CancellationStage), and had no
     /// effect. One it had admitted keeps running, so the call fails with
     /// [`ClientError::UncertainCommand`] above the cancellation; a command that finished first
-    /// returns its outcome, and so does a `DELETE ... STATE` that had begun, which the cancellation
-    /// ends. Every other wait of the call stops at once: a call cancelled between
-    /// attempts, or while it opens a session or follows a redirect, sends nothing more and fails
-    /// with [`ClientError::CallCancelled`], beneath `UncertainCommand` for a command it may already
-    /// have sent. A statement the client serves itself or streams on a call of its own stops where
-    /// it waits, as when its caller drops the future: an upload fails with
+    /// returns its outcome, and so does a `DELETE ... STATE` or `UPDATE ... STATE` that had begun,
+    /// which the cancellation ends. Every other wait of the call stops at once: a call cancelled
+    /// between attempts, or while it opens a session or follows a redirect, sends nothing more and
+    /// fails with [`ClientError::CallCancelled`], beneath `UncertainCommand` for a command it may
+    /// already have sent. A statement the client serves itself or streams on a call of its own
+    /// stops where it waits, as when its caller drops the future: an upload fails with
     /// [`ClientError::UncertainUpload`] and a restore with `UncertainCommand` above
     /// `CallCancelled`. The archive download of a `BACKUP` that completed is not stopped.
     pub fn execute_prepared_with_cancellation(
@@ -1081,7 +1107,7 @@ impl Client {
             let mut leadership = self.observe_leader_retry().await;
             let result = self.execute_once(execution, deadline, cancellation).await;
             attempts.observe(&result);
-            if execution.observers.delivered_records() {
+            if attempts.forbid_another(execution) {
                 return result;
             }
             let outcome = match result {
@@ -1310,6 +1336,7 @@ impl Client {
                 cancellation.unless_requested(restoring).await?
             }
             StatementRoute::Command
+            | StatementRoute::UpdateState
             | StatementRoute::ResolveOperation
             | StatementRoute::Backup(_) => {
                 let request = ClientRequest::Command(CommandRequest {
@@ -2268,25 +2295,12 @@ impl Client {
         work: &'static str,
         restoration: impl Future<Output = T> + Send + 'static,
     ) -> error_stack::Result<T, ClientError> {
-        let poison = &self.inner.events.emitters.poison;
-        let (answer, answered) = oneshot::channel();
-        // The guard stands inside the task that holds the answer, so a panic poisons the session
-        // before the unwinding drops the answer and wakes the caller.
-        let restoration = poison.guard(work, restoration);
-        nervix_primitives::task::spawn(async move {
-            answer
-                .send(restoration.await)
-                .discarded("a restoration runs to its end without the caller that began it");
-        });
-        match answered.await {
-            Ok(restored) => Ok(restored),
-            // The task ended without an answer: its panic poisoned the session, or its runtime
-            // shut down.
-            Err(_) => {
-                poison.check()?;
-                Err(Report::new(ClientError::SessionClosed))
-            }
-        }
+        self.inner
+            .events
+            .emitters
+            .poison
+            .run_to_its_end(work, restoration)
+            .await
     }
 
     /// Makes `exchange` the client's exchange. The installation keeps `guard` until it ends, also
@@ -2390,8 +2404,11 @@ impl Client {
         mode: RecoveryMode,
         deadline: RecoveryDeadline,
     ) -> error_stack::Result<SessionRecovery, ClientError> {
+        let poison = &self.inner.events.emitters.poison;
+        poison.check()?;
         let recovered = 'recovery: {
             let guard = self.reconnect_guard().await;
+            poison.check()?;
             let exchange = self.inner.exchange.lock().await.requests();
             if !matches!(mode, RecoveryMode::Replace) && exchange.pending.lock().is_open() {
                 break 'recovery SessionRecovery::Ready;
@@ -2408,25 +2425,35 @@ impl Client {
             let mut last_error = None;
             loop {
                 nervix_primitives::task::consume_budget().await;
+                poison.check()?;
                 let candidates = self.inner.servers.lock().await.reconnect_candidates();
                 if candidates.is_empty() {
                     break 'recovery SessionRecovery::Unavailable;
                 }
                 for server in candidates {
                     nervix_primitives::task::consume_budget().await;
-                    match nervix_primitives::declare_timer!(
-                        deadline,
-                        "Bounds the wait by the operation's deadline",
-                        nervix_primitives::time::timeout_at(
+                    let attempt = nervix_primitives::select! {
+                        biased;
+                        fatal = poison.poisoned() => return Err(fatal),
+                        attempt = nervix_primitives::declare_timer!(
                             deadline,
-                            self.reconnect_guarded(&server, &guard),
-                        )
-                    )
-                    .await
-                    {
+                            "Bounds the wait by the operation's deadline",
+                            nervix_primitives::time::timeout_at(
+                                deadline,
+                                self.reconnect_guarded(&server, &guard),
+                            )
+                        ) => attempt,
+                    };
+                    match attempt {
                         Ok(Ok(())) => break 'recovery SessionRecovery::Ready,
-                        Ok(Err(report)) => last_error = Some(report),
+                        Ok(Err(report)) => {
+                            if matches!(report.current_context(), ClientError::Fatal { .. }) {
+                                return Err(report);
+                            }
+                            last_error = Some(report);
+                        }
                         Err(_) => {
+                            poison.check()?;
                             return Err(last_error
                                 .unwrap_or_else(|| Report::new(ClientError::RetryDeadline)));
                         }
@@ -2434,11 +2461,16 @@ impl Client {
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if one_round || remaining.is_zero() {
+                    poison.check()?;
                     return Err(
                         last_error.unwrap_or_else(|| Report::new(ClientError::RetryDeadline))
                     );
                 }
-                nervix_primitives::declare_timer!(retry, "Reconnect loop over every known server", setting = "retry-backoff, retry-max-backoff" => sleep(delay.min(remaining))).await;
+                nervix_primitives::select! {
+                    biased;
+                    fatal = poison.poisoned() => return Err(fatal),
+                    () = nervix_primitives::declare_timer!(retry, "Reconnect loop over every known server", setting = "retry-backoff, retry-max-backoff" => sleep(delay.min(remaining))) => {}
+                }
                 let doubled = nervix_primitives::expect_lint!(
                     nervix::hidden_tunable,
                     "the connect retry delay keeps doubling until its repair task decides how it \
