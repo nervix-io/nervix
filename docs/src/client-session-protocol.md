@@ -536,10 +536,11 @@ stops reading that session, interrupts every request still waiting on it, and ke
 among them uncertain under its own reference. It adopts no subscription, clock attachment,
 producer, transaction or redirect from the reply. The Rust client recovers each interrupted request
 as after any other lost session: it repeats a command under its original reference on a restored
-session, or reports `UncertainCommand` with that reference when recovery cannot finish. A reply
-whose request no longer waits, because its caller stopped waiting, is not this violation: it
-completes no request, and the reader still follows the subscription, clock or producer it opens,
-as it does for every late reply.
+session, or reports `UncertainCommand` with that reference when recovery cannot finish. An `UPDATE ...
+STATE` [has no recorded outcome](#what-is-recorded), so the client reports it as uncertain without
+repeating it. A reply whose request no longer waits, because its caller stopped waiting, is not this
+violation: it completes no request, and the reader still follows the subscription, clock or producer
+it opens, as it does for every late reply.
 
 ### Progress Reports
 
@@ -722,8 +723,8 @@ request cancelled for good. `RequestCancelled` reports which came first:
   effect continues and is recovered by its execution reference, exactly as after a lost reply; what
   an admitted cancellation leaves of the other ordered requests is described below.
 
-A `DELETE ... STATE` that began is never answered by `RequestCancelled`. Its cancellation calls the
-statement itself off: no further branch starts, a branch being changed finishes, and the reply is the
+A `DELETE ... STATE` or `UPDATE ... STATE` that began is never answered by `RequestCancelled`. Its
+cancellation calls the statement itself off: no further branch starts, a branch being changed finishes, and the reply is the
 statement's ordinary `CommandOutcome`, whose [report](#state-change-report) says what every partition
 had changed by then. One called off while its node still catches up with the cluster fails without a
 report, because it has changed nothing. A session that ends calls the statements it was still serving
@@ -804,7 +805,8 @@ request's. A matching transport request identity alone does not establish that t
 to the command. A mismatch is a protocol violation: the client stops reading that session,
 interrupts every request still waiting on it, and keeps each command uncertain under its own
 reference. The Rust client uses its ordinary lost-session recovery to repeat the whole command on
-a restored session, or reports `UncertainCommand` with that reference if recovery cannot finish.
+a restored session, or reports `UncertainCommand` with that reference if recovery cannot finish, and
+at once for an `UPDATE ... STATE`.
 No disposition, redirect or transaction carried by the foreign outcome is adopted.
 
 The disposition is the one field a client decides from; the message is for a person. Each
@@ -838,17 +840,20 @@ because a client recovers from both the same way.
 from the durable record of an earlier attempt with the same reference, `Recovered`. A recovered
 failure is the same failure: its message and diagnostics are the ones retained when it happened.
 
-Every `OutcomeUnknown` cause permits a repeat under the same execution reference. For
-`LeadershipLost`, the Rust client waits until the session names a usable leader or sends
-`LeaderWriteReady` for the node already serving the session. If the session ends first, the
-client recovers it before repeating the command. `StillApplying` and `NotYetAuthoritative` use
-the configured retry delay because their resolution has no session announcement.
+Every `OutcomeUnknown` cause permits a repeat under the same execution reference, except for an
+`UPDATE ... STATE`: [nothing records its outcome](#what-is-recorded), so the client gives such an
+answer to its caller. For `LeadershipLost`, the Rust client waits until the session names a usable
+leader or sends `LeaderWriteReady` for the node already serving the session. If the session ends
+first, the client recovers it before repeating the command. `StillApplying` and
+`NotYetAuthoritative` use the configured retry delay because their resolution has no session
+announcement.
 
 The console starts its per-command wait at 250 milliseconds and doubles it up to five seconds
 while the answer remains unknown. An observation that its node leads and the end of the session
 each end that wait at once. The console keeps processing session messages meanwhile.
 Held commands retain their issue order, and the selected domain, clock and subscription tabs keep
-their existing attachments. Only a terminal disposition is rendered as the command's outcome.
+their existing attachments. Only a terminal disposition is rendered as the command's outcome, or the
+unknown one of an `UPDATE ... STATE`, which the console does not repeat.
 
 When leadership moves or the leader cannot confirm its lease while applying an admitted
 `ACTIVATE LICENSE`, `RELEASE LICENSE` or `ROTATE LICENSE CLUSTER KEY`, the command stays pending
@@ -952,11 +957,14 @@ ordinary request carries at most one persistent statement; several statements in
 form a transaction request.
 
 Reads record nothing. `SHOW`, `DESCRIBE`, `LOOKUP`, `DESCRIBE TRANSACTION`, and `SHOW TRANSACTIONS`
-accept any well-formed reference, and repeating one reads again. A `DELETE ... STATE` records nothing
-either: it is no part of any transaction, and nothing of it is kept once it is answered ([Changing
-State](./state-inspection.md#changing-state)). Repeating one runs it again, on the rows that match
-then, and the reply reports that run alone. Uploads have an identity of their own and are covered in
-[Resource Uploads](#resource-uploads).
+accept any well-formed reference, and repeating one reads again. A `DELETE ... STATE` and an `UPDATE
+... STATE` record nothing either: they are no part of any transaction, and nothing of them is kept once
+they are answered ([Changing State](./state-inspection.md#changing-state)). Repeating one runs it
+again, on the rows that match then, and the reply reports that run alone. A repeated `DELETE` removes
+what matches by then, so a client can send it again after a lost session. A repeated `UPDATE` can
+change a row that the first run has changed already, such as with `SET quota = state.quota + 1`, so a
+client sends one again only while no session can have received it. Uploads have an identity of their
+own and are covered in [Resource Uploads](#resource-uploads).
 
 The record binds the reference to one semantic request: the authenticated owner, the request's
 domain, the expected transaction position, and a digest of what the request asks for. For an
@@ -987,8 +995,8 @@ the reply to a repetition are identical except for their origin. The record keep
 message, diagnostics, per-statement outcomes, transaction status, operation admission, the
 archive summary of a completed backup, the report of a restore, and the drop and stop reports. It
 does not keep the typed inspection, WASM state, or resource description that a describing statement
-returns, because those statements are reads and record nothing, nor the report of a
-`DELETE ... STATE`, which records nothing either.
+returns, because those statements are reads and record nothing, nor the report of a `DELETE ... STATE`
+or an `UPDATE ... STATE`, which record nothing either.
 
 An execution whose attempt returns `OutcomeUnknown`, a leader redirect, or `TransactionDetached`
 stays applying. The finalization boundary returns that disposition unchanged and leaves recovery
@@ -1352,8 +1360,9 @@ answer: `SHOW CLUSTER STATUS`, `DESCRIBE CLUSTER`, `SHOW TRANSACTIONS`, `SHOW CR
 `LOOKUP`, and
 the `DESCRIBE` statements of domains, resources, endpoints, lookups, placements, UDFs, relocations,
 relays, ingestors, junctions, deduplicators, reingestors, correlators, reorderers, window
-processors, WASM processors, and emitters. It also runs a `DELETE ... STATE`, which it plans against
-its own newest committed state and sends to the nodes that hold the rows. Every other
+processors, WASM processors, and emitters. It also runs a `DELETE ... STATE` and an `UPDATE ...
+STATE`, which it plans against its own newest committed state and sends to the nodes that hold the
+rows. Every other
 statement needs the leader, and so do every transaction request, transaction attach and inspection,
 and uploads. A follower answers them with `LeaderRedirect` before anything is admitted, and the
 client reconnects to the leader and repeats the request. Because persistent commands and
@@ -1456,7 +1465,8 @@ The requests of steps 2 and 4 are sent before step 5 begins, not merely started,
 can never overtake them on the ordered lane. A command the application sends meanwhile waits for
 them as well, because it may begin a transaction. Only then does the client repeat outstanding
 commands, each under its original execution reference and, for an append, its original expected
-position.
+position. An `UPDATE ... STATE` that the lost session may have received is not among them. Its call has
+ended as uncertain, because [nothing records its outcome](#what-is-recorded).
 
 Once the new session is open, steps 2 to 4 run to their end even when the call that opened it is
 cancelled, is dropped or reaches its deadline. Nothing the client holds is left interrupted on a
@@ -2754,7 +2764,9 @@ connection without warning. A command whose reply was not received may or may no
 admitted, and the client cannot tell which from the connection. It repeats the command under the
 same execution reference on whichever node now leads. If the command was admitted, the new leader
 resumes it from its durable progress, and the repetition joins it or returns its retained outcome
-with origin `Recovered`; if it was not, the repetition admits it for the first time.
+with origin `Recovered`; if it was not, the repetition admits it for the first time. The statements
+that change state rows are never admitted to a record: a repeated `DELETE ... STATE` runs again, and
+the client does not repeat an `UPDATE ... STATE` ([What Is Recorded](#what-is-recorded)).
 
 **Leadership change.** A gRPC session on the former leader receives `LeadershipObserved` naming the
 new leader, or no leader during an election, and its next leader operation is redirected. A command
@@ -2902,7 +2914,8 @@ The protocol guarantees:
   read. A reply larger than a frame arrives whole or not at all.
 - **One outcome per identity.** Repeating a command under the execution reference that admitted it
   joins the admitted execution or returns its retained outcome. It never applies the effect a second
-  time, and a reference whose record was reclaimed is refused rather than run again.
+  time, and a reference whose record was reclaimed is refused rather than run again. The statements
+  that change state rows have no record, and run again when they are repeated.
 - **Exact proof.** The outcome of an append or a commit comes only from the record of that exact
   request, never from the state of the transaction as a whole.
 - **Written order.** The requests that change a session run in the order the client wrote them.
@@ -3197,17 +3210,19 @@ contracts.
 
 ## State Change Report
 
-`CommandOutcome.state_change` carries a `StateChangeReport` when the command was a `DELETE ... STATE`
-that began, whatever its disposition: `CommandCompleted` when every partition was changed as the
-statement asks, and `RequestFailed` when the statement was cancelled or a branch could not be changed.
+`CommandOutcome.state_change` carries a `StateChangeReport` when the command was a `DELETE ... STATE` or
+`UPDATE ... STATE` that began, whatever its disposition: `CommandCompleted` when every partition was
+changed as the statement asks, and `RequestFailed` when the statement was cancelled or a branch could
+not be changed.
 What the report counts as changed stays changed in both cases. A statement refused before it changed
 anything carries none. Nor does one called off while its node still catches up with the cluster, which
 has changed nothing either, or any other command. [Changing
 State](./state-inspection.md#changing-state) owns what the statement does and what its counts mean.
 
 The report names the changed graph node in `entity`, the state table by the name its statements use in
-`state_table`, and the `operation`. `partitions` lists every unit of the graph node once, in ascending
-unit order: a `PlacementUnit`, which is unnumbered for a graph node that runs as one unit, the counts
+`state_table`, and the `operation`, `Delete` or `Update`. `partitions` lists every unit of the graph
+node once, in ascending unit order: a `PlacementUnit`, which is unnumbered for a graph node that runs
+as one unit, the counts
 `branches_examined`, `branches_changed`, `rows_changed` and `rows_in_flight`, and exactly one
 `outcome`:
 
@@ -3222,8 +3237,9 @@ of their unit and then of their fingerprint, and `failed_branches_not_shown` cou
 branch key can be sensitive, so a branch is named by its 32-byte fingerprint only, which is absent on a
 graph node without branches. Its `failure` is `ConditionFailed` when the condition could not be
 evaluated on one of its rows, `RowsTooLarge` when a row needs more memory for the condition than the
-node can ever give one evaluation, or `Interrupted` when the branch's task ended before the change was
-done. A branch with either of the first two reasons kept all of its rows.
+node can ever give one evaluation, `AssignmentFailed` when a value of an update's `SET` list could not
+be computed for one of its rows, or `Interrupted` when the branch's task ended before the change was
+done. A branch with any reason but `Interrupted` kept all of its rows as they were.
 
 The message is rendered from the same value, so a client reads the tables and shows the message. The
 receiver refuses a table the entity's kind does not have, a unit or a failed branch out of order or

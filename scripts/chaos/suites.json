@@ -286,6 +286,13 @@
           "run": ["observed-handoff", "--nodes", "3"]
         },
         {
+          "id": "returned-replica",
+          "shard": 18,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a node that takes a window over again and drops the rows of a branch that began while it was away",
+          "run": ["returned-replica"]
+        },
+        {
           "id": "moved-partition",
           "shard": 8,
           "budget_minutes": 12,
@@ -342,6 +349,13 @@
           "run": ["iceberg-commit-drop", "--nodes", "3"]
         },
         {
+          "id": "moved-timers",
+          "shard": 5,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of results that both servers of a moved window sent",
+          "run": ["moved-timers", "--nodes", "3"]
+        },
+        {
           "id": "paused-subscriber",
           "shard": 6,
           "budget_minutes": 12,
@@ -368,6 +382,13 @@
           "budget_minutes": 12,
           "note": "An MQTT load while alterations outlast the pause of the ingestor that reads it",
           "run": ["kept-records"]
+        },
+        {
+          "id": "kept-records-clean",
+          "shard": 5,
+          "budget_minutes": 12,
+          "note": "An MQTT load with no subscriber backlog while the ingestor changes running copies",
+          "run": ["kept-records", "--kept-records-session", "clean"]
         },
         {
           "id": "mixed-seed-136",
@@ -655,6 +676,13 @@
           "budget_minutes": 12,
           "note": "a chaos reproduction of Branch Ownership 14; budget estimated before the first CI measurement",
           "run": ["traded-keys", "--nodes", "3"]
+        },
+        {
+          "id": "interrupted-copy",
+          "shard": 15,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a replica that never asked again for a copy whose connection broke on the way; budget estimated before the first CI measurement",
+          "run": ["interrupted-copy"]
         },
         {
           "id": "database-failure-node-volume",

@@ -42,9 +42,9 @@ after a leader change. During a leader change the node that led keeps the consol
 until it knows which node won, then sends the console straight there, and the console goes at once.
 A reconnect restores the selected domain, its clock, and the subscriptions the server had
 acknowledged. It then attaches any open transaction before repeating pending commands under their
-original execution references. A tab can end during restoration if the new session finds that
-its relay was removed or changed. [Subscribing To A Relay](#subscribing-to-a-relay) describes
-what the tab shows.
+original execution references, all but an [`UPDATE ... STATE`](#the-plexus-repl) that was already sent.
+A tab can end during restoration if the new session finds that its relay was removed or changed.
+[Subscribing To A Relay](#subscribing-to-a-relay) describes what the tab shows.
 
 The browser page stays at the URL you opened, while its session and upload requests follow the
 leader's advertised console URL. Later reconnects keep using that destination until another
@@ -793,11 +793,17 @@ statement's options, because the browser cannot read the path the statement name
 `RESTORE`, and `DESCRIBE BACKUP` must each be sent on their own, and `DESCRIBE BACKUP`, which reads
 an archive file on the client's machine, runs only in `nervix-cli`.
 
-A typed `DELETE ... STATE` shows what it deleted in each partition once it is done. It waits while the
-domain is stopped or the node of a partition is gone, and the console's next command waits behind it.
-No control ends a waiting one: it ends with the `CANCEL AFTER <duration>` it was written with, or with
-the console's session when the page is closed or reloaded. So write a `CANCEL AFTER` where it may
-wait ([Changing State](./state-inspection.md#changing-state)).
+A typed `DELETE ... STATE` or `UPDATE ... STATE` shows what it changed in each partition once it is
+done. It waits while the domain is stopped or the node of a partition is gone, and the console's next
+command waits behind it. No control ends a waiting one: it ends with the `CANCEL AFTER <duration>` it
+was written with, or with the console's session when the page is closed or reloaded. So write a
+`CANCEL AFTER` where it may wait ([Changing State](./state-inspection.md#changing-state)).
+
+The server keeps no outcome of either statement. When the connection ends before the answer, the
+console sends a `DELETE` again on its next one, where it removes the rows that match then. It does not
+send an `UPDATE` again, because a second `SET quota = state.quota + 1` would raise a quota twice. The
+terminal names the statement and says that what it updated is unknown. A `SHOW` of the table lists the
+values its rows have now, and you decide whether to run the statement again.
 
 The REPL renders attachment outcomes, domain-clock state and tick frames, and attachment ends.
 Tick entries include the id, boundary, authority UTC observation, and serving node's logical
@@ -842,8 +848,9 @@ reply carries, so it takes no listing, selection, subscription, clock attachment
 redirect from a reply of another kind and never shows it as the command's failure. It reports why
 the reply broke the contract and stops reading that connection. Every command still waiting keeps
 its whole original request and its place in the issue order, including its reference, transaction
-position, preview and uncertain-outcome retry history. The next connection restores the session before repeating those commands; a visual Create
-waits for its own recovered outcome.
+position, preview and uncertain-outcome retry history. The next connection restores the session
+before repeating those commands; a visual Create waits for its own recovered outcome. Only an `UPDATE
+... STATE` that was already sent is not repeated, after a lost connection or a violation alike.
 
 If the WebSocket closes
 unexpectedly or leadership changes, the console reconnects and attaches that id before resuming a
