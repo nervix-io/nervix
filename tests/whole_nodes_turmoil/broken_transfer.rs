@@ -53,10 +53,15 @@ const CUT: Duration = Duration::from_secs(8);
 /// gets no input here, so its offers run out.
 const COPIES_CUT: usize = 3;
 
+/// How long the first plan lets time pass after the last record. The nodes save every second what
+/// changed, so the owner has offered all it has before its replica is there.
+const SAVED: Duration = Duration::from_secs(3);
+
 /// The keys the first graph's deduplicator remembers.
 const KEYS: [i64; 4] = [1, 2, 3, 4];
 
-/// The fixture's graph with keys of 128 KiB each.
+/// The fixture's graph with keys of 128 KiB each. The deduplicator has to run together with the
+/// relay it fills, so it gets a replica as soon as a second node takes units.
 const COPIED_GRAPH: &str = "
     CREATE SCHEMA event ( event_id I64 );
     CREATE SCHEMA seen_event ( event_id I64, receipt STRING );
@@ -70,6 +75,7 @@ const COPIED_GRAPH: &str = "
         DEDUPLICATE ON SCHEMA seen_event INHERIT event_id SET receipt = rpad('', 131072, '.')
         MAX TIME 1h UNPARAMETRIZED
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
+    CREATE PLACEMENT dedupe_with_deduped FROM dedupe TO deduped REQUIRE COLOCATION;
 ";
 
 /// Eight tenants over four partitions, so some move when the count grows to eight.
@@ -101,7 +107,6 @@ struct Transfer<'a> {
     pauses: &'a ConfiguredFaultInjection,
     /// The leader's session. It carries every statement and every record.
     session: &'a Client,
-    coordinator: &'static str,
     /// The node that has the state.
     holder: &'static str,
     /// The node that fetches it.
@@ -132,7 +137,6 @@ impl<'a> Transfer<'a> {
             faults,
             pauses,
             session,
-            coordinator,
             holder,
             receiver,
             receiver_node: receiver.parse().assured("a fixture node name is valid"),
@@ -197,6 +201,9 @@ impl<'a> Transfer<'a> {
 /// Gives a deduplicator that gets no input any more a replica, and cuts the link under each copy
 /// the replica starts, several times in a row. The replica then holds a whole copy, and takes the
 /// deduplicator over with every key once the owner is lost.
+///
+/// The deduplicator stays on the node it started on until that node is lost, so nothing but a broken
+/// copy can cost it what it remembers.
 pub(super) async fn broken_copy_plan(
     trace: SemanticTrace,
     sessions: [&Client; NODES.len()],
@@ -207,33 +214,22 @@ pub(super) async fn broken_copy_plan(
     let transfer = Transfer::new(sessions, faults, pauses, leader)?;
     let Transfer {
         session,
-        coordinator,
         holder: owner,
         receiver: replica,
         ..
     } = transfer;
-    transfer.start_on(coordinator, COPIED_GRAPH).await?;
+    let owner_node: ClusterNodeName = owner.parse().assured("a fixture node name is valid");
+    transfer.start_on(owner, COPIED_GRAPH).await?;
     for key in KEYS {
         publish(session, key).await?;
     }
-    wait_for_checkpoint_keys(session, Some(leader), &KEYS).await?;
+    wait_for_checkpoint_keys(session, Some(&owner_node), &KEYS).await?;
+    sleep(SAVED).await;
 
-    // The deduplicator moves off the leader, so it gets its first replica, whose copy is the first
-    // state that node ever fetches.
-    for statement in [
-        format!("UNCORDON NODE {owner};"),
-        format!("UNCORDON NODE {replica};"),
-        format!("CORDON NODE {coordinator};"),
-    ] {
-        consume_budget().await;
-        command(session, &statement).await?;
-    }
+    // A second node takes units from here on, so the deduplicator gets its first replica, whose
+    // copy is the first state that node ever fetches.
     transfer.hold_next();
-    command(
-        session,
-        &format!("RELOCATE DEDUPLICATOR dedupe ONTO NODE {owner} IGNORE PREFERENCES;"),
-    )
-    .await?;
+    command(session, &format!("UNCORDON NODE {replica};")).await?;
     let placed = [format!("owner={owner}"), format!("replicas={replica}")];
     wait_for_status_line(
         session,
@@ -260,7 +256,6 @@ pub(super) async fn broken_copy_plan(
     }
 
     // The replica acknowledges a copy only once it has stored the whole of it.
-    let owner_node: ClusterNodeName = owner.parse().assured("a fixture node name is valid");
     let replica_node = &transfer.receiver_node;
     pauses.hold_replica_acknowledgements(replica_node.clone(), owner_node.clone());
     transfer.release();

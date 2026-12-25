@@ -52,9 +52,7 @@ CREATE DEDUPLICATOR interrupted_dedup
     INHERIT ALL
     FLUSH IMMEDIATE;
 
-CREATE PLACEMENT interrupted_pair
-  FROM interrupted_dedup TO interrupted_unique
-  REQUIRE COLOCATION;
+CREATE PLACEMENT interrupted_pair FROM interrupted_dedup TO interrupted_unique REQUIRE COLOCATION;
 
 CREATE KAFKA TOPIC EMITTER interrupted_writer
   FROM interrupted_unique

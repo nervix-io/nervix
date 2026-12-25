@@ -516,10 +516,10 @@ fn whole_nodes_confirm_a_copy_again_once_its_owner_is_back() {
 fn whole_nodes_ask_again_for_a_copy_whose_link_breaks_on_the_way() {
     Scenario {
         name: "a replica whose copy breaks off asks for it again without a new offer",
-        fault_plan: "move a deduplicator with four large keys and no more input off the leader, \
-                     so it gets its first replica, cut the link under three copies in a row while \
-                     a part of each has arrived, let the next one complete, then crash the owner \
-                     and require the promoted replica to hold every key",
+        fault_plan: "let a second node take units, so that a deduplicator with four large keys \
+                     and no more input gets its first replica, cut the link under three copies in \
+                     a row while a part of each has arrived, let the next one complete, then \
+                     crash the owner and require the promoted replica to hold every key",
         seeds: &[41],
     }
     .check(configuration, |run| {

@@ -105,6 +105,8 @@ impl CheckpointServer {
     }
 
     /// What the node says of its checkpoint, whose revision is 7.
+    ///
+    /// Non-security BLAKE3: describes a test checkpoint, so its reader can check what arrived.
     pub(in crate::runtime) fn description() -> StateSnapshotEnvelope {
         let checkpoint = Self::checkpoint();
         StateSnapshotEnvelope {
