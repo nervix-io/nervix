@@ -3217,17 +3217,27 @@ partition creates, storing each lifecycle before it offers it ([Naming a new bra
 replicas](./data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)).
 
 Before a forced takeover reads its first copy, its coordinator closes the confirmation gate on the
-destination and on every other assigned replica. A replica may still hold state even when it
+destination and on every other assigned replica that is still running. A departed replica cannot
+block recovery when another running replica has the copy. A replica may still hold state even when it
 cannot take new work, so the destination need not be a replica itself. Each gate waits for
 acknowledgements already being sent to finish. The replicas keep storing newly received copies,
 but hold confirmations to the former owner across the entire unit. A rejected publication sends
-the exact discard to every participant; each then confirms its newest durable revision. An error
-during preparation keeps the holds until that discard or a committed schedule installs. Installation
+the exact discard to every participant; each then confirms its newest durable revision. If a
+publication's answer is uncertain, the coordinator commits a barrier, checks which exact moves
+reached the schedule, and discards only unpublished attempts. An error during preparation keeps
+the holds until that discard or a committed schedule installs. Installation
 fences late acknowledgements to the former owner for that checkpoint history; a later assignment to
 the same node in a new history is unaffected. The holds keep the branch list and the state it names
 consistent with what the former owner believes its replicas have saved.
 Each participant saves its hold before answering the coordinator and restores it before replica
-tasks start after a process restart; discarding the attempt durably removes that hold.
+tasks start after a process restart. A participant checks the original schedule and saves its hold
+under the same local installation lock, so an installation cannot finish between that check and
+the durable write. The destination uses the same lock when it stages its selected copies.
+Discarding the attempt and installing the resulting schedule
+durably remove that hold. After a new leader commits its reconciliation barrier, participants
+inspect both active and saved holds, discard unpublished ones left by former leaders, and reject
+their delayed preparation requests;
+a hold for an exact committed move stays until its schedule installs.
 
 Every catch-up round of a replica synchronizes the
 owner's branch lifecycle before it installs any branch checkpoint, and the replica refuses a

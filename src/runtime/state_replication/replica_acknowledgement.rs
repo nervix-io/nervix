@@ -54,6 +54,7 @@ pub(in crate::runtime) struct ReplicaAcknowledgementGates {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingRecovery {
+    request: nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
     round: (u64, u64),
     identity: ForcedRuntimeStateRecoveryIdentity,
     source: ClusterNodeName,
@@ -71,6 +72,7 @@ impl PendingRecovery {
         let entity = request.entity.in_domain(&request.domain);
         let transition = ForcedRuntimeStateRecoveryTransition::from_request(request, &entity);
         Self {
+            request: request.clone(),
             round: super::preparation::forced_recovery_round_order(&request.round),
             identity: transition.identity(),
             source: request.source.clone(),
@@ -243,6 +245,12 @@ impl ReplicaAcknowledgementGate {
         });
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the two callers compare one pending recovery with an exact \
+                                   transition or schedule; the predicate only reads that value \
+                                   and cannot wait or write")
+    )]
     fn install_if(&self, matches: impl Fn(&PendingRecovery) -> bool) {
         self.phase.send_if_modified(|phase| {
             if let Some(current) = phase.preparing.as_ref()
@@ -269,6 +277,25 @@ impl ReplicaAcknowledgementGate {
 }
 
 impl ReplicaAcknowledgementGates {
+    /// Snapshot preparations without retaining map guards across a reconciliation's storage work.
+    pub(super) fn pending_recoveries(
+        &self,
+    ) -> Vec<nervix_interconnect::PrepareForcedOwnershipRecoveryRequest> {
+        nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one reconciliation copies pending requests before any asynchronous discard",
+            self.units.iter()
+        )
+        .filter_map(|gate| {
+            gate.phase
+                .borrow()
+                .preparing
+                .as_ref()
+                .map(|pending| pending.request.clone())
+        })
+        .collect()
+    }
+
     pub(in crate::runtime) fn restore_acknowledgement_hold(
         &self,
         request: &nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
@@ -434,7 +461,7 @@ impl ReplicaAcknowledgementGates {
 
     /// A source replica installs the published schedule without activating the destination's
     /// prepared copies. Its own completed swap fences its old-owner acknowledgements instead.
-    pub(super) fn installed_for_revision(&self, revision: &ExecutionRevision) {
+    pub(in crate::runtime) fn installed_for_revision(&self, revision: &ExecutionRevision) {
         for node in revision.nodes.values() {
             for (unit, scheduled) in &node.units {
                 let entity = node.identity().in_domain(&revision.domain);

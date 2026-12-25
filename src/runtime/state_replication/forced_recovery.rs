@@ -38,6 +38,128 @@ pub(super) enum RecoveryCandidateCopy {
 }
 
 impl Runtime {
+    pub(crate) fn forced_recovery_is_committed(
+        request: &nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
+        revision: &ExecutionRevision,
+    ) -> bool {
+        let moved = NodeUnitRef::new(request.entity.clone(), request.unit);
+        let Some(node) = revision.nodes.get(&request.entity) else {
+            return false;
+        };
+        let Some(unit) = node.units.get(&request.unit) else {
+            return false;
+        };
+        let Some(transition) = unit.ownership_transition.as_ref() else {
+            return false;
+        };
+        unit.primary_node.as_ref() == Some(&request.destination)
+            && transition.id == request.operation_id
+            && transition.source == request.source
+            && transition.destination == request.destination
+            && revision.ownership_target(&moved) == request.target_schedule_fingerprint
+    }
+
+    /// After the new leader's barrier, an old leader cannot commit an unpublished preparation.
+    /// Keep an exact committed move until this node applies it, and keep this leader's own
+    /// preparation only while its original schedule is still current.
+    pub(crate) async fn reconcile_forced_recovery_acknowledgement_holds(
+        &self,
+        authority: &CoordinationIdentity,
+        leader_term: u64,
+        revision_plan: &PlannedClusterRevision,
+    ) -> OwnershipHandoffResult<usize> {
+        // The leader's committed barrier settles every preceding term. Fence its delayed
+        // requests before taking the pending snapshot, including requests still waiting for
+        // an in-flight acknowledgement to finish.
+        if let Some(prior_term) = leader_term.checked_sub(1) {
+            let obsolete = (prior_term, u64::MAX);
+            self.inner
+                .rejected_forced_recovery_round
+                .send_if_modified(|latest| {
+                    if *latest >= obsolete {
+                        false
+                    } else {
+                        *latest = obsolete;
+                        true
+                    }
+                });
+        }
+        let mut pending = self
+            .inner
+            .replica_acknowledgement_gates
+            .pending_recoveries();
+        if let Some(store) = self.inner.state_store.as_deref() {
+            // A newer round can replace the in-memory gate before it saves its own record.
+            // Reconcile the older durable record too, or restart could restore it later.
+            for (saved, _) in store
+                .forced_recovery_acknowledgement_holds()
+                .change_context(OwnershipHandoffError::Persistence)?
+            {
+                if !pending.contains(&saved) {
+                    pending.push(saved);
+                }
+            }
+        }
+        let mut discarded = 0;
+        for request in pending {
+            let keep = match revision_plan.domains.get(&request.domain) {
+                Some(change) => {
+                    let moved = NodeUnitRef::new(request.entity.clone(), request.unit);
+                    let source_still_owns =
+                        if let Some(node) = change.revision.nodes.get(&request.entity) {
+                            node.units.get(&request.unit).is_some_and(|unit| {
+                                unit.primary_node.as_ref() == Some(&request.source)
+                            })
+                        } else {
+                            false
+                        };
+                    Self::forced_recovery_is_committed(&request, &change.revision)
+                        || (request.round.leader_term == leader_term
+                            && request.round.coordination.same_process_as(authority)
+                            && source_still_owns
+                            && change.revision.ownership_base(&moved)
+                                == request.base_schedule_fingerprint)
+                }
+                None => false,
+            };
+            if keep {
+                continue;
+            }
+            self.discard_forced_recovery_preparation(request).await?;
+            discarded += 1;
+        }
+        Ok(discarded)
+    }
+
+    /// Remove records for holds that the applied schedule ends before waking confirmations.
+    /// Otherwise a later restart could restore an obsolete hold after the unit moves back.
+    pub(in crate::runtime) fn resolve_installed_forced_recovery_holds(
+        &self,
+        revision: &ExecutionRevision,
+    ) -> Result<(), Report<RuntimePersistenceError>> {
+        let Some(store) = self.inner.state_store.as_deref() else {
+            return Ok(());
+        };
+        for (request, _) in store.forced_recovery_acknowledgement_holds()? {
+            if request.domain != revision.domain {
+                continue;
+            }
+            let moved = NodeUnitRef::new(request.entity.clone(), request.unit);
+            let still_preparing = if let Some(node) = revision.nodes.get(&request.entity) {
+                node.units.get(&request.unit).is_some_and(|unit| {
+                    unit.primary_node.as_ref() == Some(&request.source)
+                        && revision.ownership_base(&moved) == request.base_schedule_fingerprint
+                })
+            } else {
+                false
+            };
+            if !still_preparing {
+                store.discard_forced_recovery_acknowledgement_hold(&request)?;
+            }
+        }
+        Ok(())
+    }
+
     /// A participant answers the coordinator only after its confirmation hold survives a process
     /// restart. Discard's rejected-round write shares the store barrier with this record write.
     async fn persist_forced_recovery_acknowledgement_hold(
@@ -132,8 +254,25 @@ impl Runtime {
                 deadline,
             )
             .await?;
-        self.persist_forced_recovery_acknowledgement_hold(request, source_lineage)
-            .await
+        // Installation resolves the same gate and removes its durable hold. Keep its schedule
+        // lock across the final base check and persistence so neither step can land after that
+        // installation's cleanup.
+        let installation = self.inner.schedule_application.lock().await;
+        let valid = self.verify_local_handoff_schedule(
+            &request.domain,
+            &unit_ref,
+            request.base_schedule_fingerprint,
+        );
+        if let Err(error) = valid {
+            drop(installation);
+            self.discard_forced_recovery_source(request).await?;
+            return Err(error.change_context(OwnershipHandoffError::BudgetPassed));
+        }
+        let persisted = self
+            .persist_forced_recovery_acknowledgement_hold(request, source_lineage)
+            .await;
+        drop(installation);
+        persisted
     }
 
     pub(crate) async fn discard_forced_recovery_source(
@@ -321,11 +460,8 @@ impl Runtime {
         }
 
         let prepared = self
-            .stage_forced_recovery_copies(&request, &scheduled, checkpoints, resets)
+            .stage_forced_recovery_copies(&request, &scheduled, checkpoints, resets, source_lineage)
             .await?;
-        self.persist_forced_recovery_acknowledgement_hold(&request, source_lineage)
-            .await
-            .map_err(|error| error.change_context(OwnershipHandoffError::BudgetPassed))?;
         Ok(prepared)
     }
 
@@ -338,6 +474,7 @@ impl Runtime {
         scheduled: &ExecutionNode,
         mut checkpoints: Vec<(RuntimeStatePlacement, HeldCopy)>,
         resets: BTreeMap<OwnershipStateComponent, OwnershipStateResetCause>,
+        source_lineage: nervix_models::CheckpointLineage,
     ) -> OwnershipHandoffResult<nervix_interconnect::ForcedOwnershipRecoveryPreparation> {
         let domain = &request.domain;
         for (placement, copy) in &checkpoints {
@@ -359,8 +496,29 @@ impl Runtime {
         let transition = ForcedRuntimeStateRecoveryTransition::from_request(request, &entity_ref);
         // A failure to stage or sync the selection does not prove that the source state is
         // missing. Keep the old owner fenced and let the next scheduling pass try again.
-        self.stage_forced_recovery_preparation(&request.round, &transition, checkpoints)
-            .map_err(|error| error.change_context(OwnershipHandoffError::BudgetPassed))?;
+        let installation = self.inner.schedule_application.lock().await;
+        let valid = self.verify_local_handoff_schedule(
+            domain,
+            &NodeUnitRef::new(request.entity.clone(), request.unit),
+            request.base_schedule_fingerprint,
+        );
+        if let Err(error) = valid {
+            drop(installation);
+            self.discard_forced_recovery_preparation(request.clone())
+                .await?;
+            return Err(error.change_context(OwnershipHandoffError::BudgetPassed));
+        }
+        let staged =
+            self.stage_forced_recovery_preparation(&request.round, &transition, checkpoints);
+        staged.map_err(|error| error.change_context(OwnershipHandoffError::BudgetPassed))?;
+        // Keep the installation lock until the durable hold is saved. Otherwise installation
+        // could remove the hold between staging and persistence, and a later restart would
+        // restore a hold for a recovery that has already finished.
+        let persisted = self
+            .persist_forced_recovery_acknowledgement_hold(request, source_lineage)
+            .await;
+        drop(installation);
+        persisted.map_err(|error| error.change_context(OwnershipHandoffError::BudgetPassed))?;
         let resets = resets
             .into_iter()
             .map(|(component, cause)| OwnershipStateReset { component, cause })

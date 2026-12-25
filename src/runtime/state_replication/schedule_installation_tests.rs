@@ -330,6 +330,282 @@ async fn a_restarted_source_restores_its_pending_confirmation_hold() {
     after_discard.shutdown().await;
 }
 
+/// A leader that never published its move cannot leave the former owner's replicas waiting for
+/// confirmation forever. The reconciliation barrier makes its unpublished decision obsolete.
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn a_new_leader_discards_an_unpublished_source_confirmation_hold() {
+    let fixture = InstallationFixture::with_remote_source();
+    let runtime = Runtime::new();
+    let replica = named::<ClusterNodeName>("node-2");
+    crate::runtime::test_fixtures::attach_loopback_cluster(&runtime, &replica).await;
+    fixture.install(&runtime).await;
+    let mut request = fixture.request();
+    request.destination = named("node-3");
+    let key = DomainNodeUnitRef::new(request.entity.in_domain(&request.domain), request.unit);
+    runtime
+        .prepare_forced_recovery_source(&request, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("the source holds confirmations for the first leader");
+    let plan = PlannedClusterRevision::of(&fixture.schedule)
+        .expect("the installed schedule has a revision plan");
+    let next_leader = CoordinationIdentity::new(named("node-4"), 1, 1);
+    assert_eq!(
+        runtime
+            .reconcile_forced_recovery_acknowledgement_holds(&next_leader, 2, &plan)
+            .await
+            .expect("the next leader discards the unpublished preparation"),
+        1
+    );
+    assert!(
+        !runtime
+            .inner
+            .replica_acknowledgement_gates
+            .phase_state(&key, &request.source)
+            .0,
+        "the abandoned source hold no longer blocks confirmations"
+    );
+    let late = runtime
+        .prepare_forced_recovery_source(&request, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect_err("a delayed request from the old leader cannot recreate its hold");
+    assert!(late.current_context().is_budget_expiry());
+    request.round.leader_term = 2;
+    request.round.coordination = next_leader;
+    runtime
+        .prepare_forced_recovery_source(&request, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("a request from the new leader may hold the source");
+    runtime
+        .discard_forced_recovery_source(&request)
+        .await
+        .expect("the new request can be discarded");
+    runtime.shutdown().await;
+}
+
+/// A new term may replace the in-memory gate before its own durable write. Reconciliation must
+/// still find the older saved hold so a later restart cannot restore that abandoned round.
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn a_new_leader_discards_a_replaced_durable_source_hold() {
+    let fixture = InstallationFixture::with_remote_source();
+    let directory = tempfile::tempdir().expect("the source storage directory opens");
+    let db = fjall::Database::builder(directory.path())
+        .open()
+        .expect("the source database opens");
+    let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+        .expect("the source runtime opens persisted state");
+    let replica = named::<ClusterNodeName>("node-2");
+    crate::runtime::test_fixtures::attach_loopback_cluster(&runtime, &replica).await;
+    fixture.install(&runtime).await;
+    let mut old = fixture.request();
+    old.destination = named("node-3");
+    runtime
+        .prepare_forced_recovery_source(&old, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("the old leader saves its source hold");
+
+    let next_leader = CoordinationIdentity::new(named("node-4"), 1, 1);
+    let mut current = old.clone();
+    current.round.leader_term = 2;
+    current.round.coordination = next_leader.clone();
+    runtime
+        .inner
+        .replica_acknowledgement_gates
+        .begin(
+            &current,
+            &runtime.inner.rejected_forced_recovery_round,
+            nervix_models::CheckpointLineage::new(0),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("the new term replaces the in-memory gate before its durable write");
+    assert_eq!(
+        runtime
+            .inner
+            .state_store
+            .as_ref()
+            .expect("the source has a store")
+            .forced_recovery_acknowledgement_holds()
+            .expect("the saved hold can be read")
+            .len(),
+        1,
+        "the disk still has the old term's hold"
+    );
+    let plan = PlannedClusterRevision::of(&fixture.schedule)
+        .expect("the installed schedule has a revision plan");
+    assert_eq!(
+        runtime
+            .reconcile_forced_recovery_acknowledgement_holds(&next_leader, 2, &plan)
+            .await
+            .expect("the abandoned saved hold is discarded"),
+        1
+    );
+    assert!(
+        runtime
+            .inner
+            .state_store
+            .as_ref()
+            .expect("the source has a store")
+            .forced_recovery_acknowledgement_holds()
+            .expect("the saved holds can be read")
+            .is_empty(),
+        "a restart cannot restore the old term's hold"
+    );
+    let key = DomainNodeUnitRef::new(current.entity.in_domain(&current.domain), current.unit);
+    assert!(
+        runtime
+            .inner
+            .replica_acknowledgement_gates
+            .phase_state(&key, &current.source)
+            .0,
+        "discarding the older record leaves the new leader's gate intact"
+    );
+    runtime
+        .discard_forced_recovery_source(&current)
+        .await
+        .expect("the new hold can be discarded");
+    runtime.shutdown().await;
+}
+
+/// A newly elected leader cannot discard a move that already reached the committed schedule:
+/// the participant still needs its hold until it installs that exact move.
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn a_new_leader_keeps_a_committed_source_confirmation_hold_until_installation() {
+    let fixture = InstallationFixture::with_remote_source();
+    let runtime = Runtime::new();
+    let replica = named::<ClusterNodeName>("node-2");
+    crate::runtime::test_fixtures::attach_loopback_cluster(&runtime, &replica).await;
+    fixture.install(&runtime).await;
+    let mut request = fixture.request();
+    request.destination = named("node-3");
+    let mut target = fixture
+        .schedule
+        .domain(&fixture.domain)
+        .expect("the fixture has its domain")
+        .clone();
+    let placed = target
+        .placement
+        .unit_mut(&NodeUnitRef::new(fixture.node.clone(), request.unit))
+        .expect("the relay has one unit");
+    placed.primary_node = Some(request.destination.clone());
+    placed.assigned_nodes = vec![request.destination.clone(), replica];
+    placed.ownership_transition = Some(nervix_models::OwnershipTransition {
+        id: request.operation_id.clone(),
+        source: request.source.clone(),
+        destination: request.destination.clone(),
+        state_recovery: nervix_models::OwnershipStateRecoveryOutcome::Complete,
+        resets: Vec::new(),
+    });
+    request.target_schedule_fingerprint = single_unit_target(&target, &fixture.node);
+    runtime
+        .prepare_forced_recovery_source(&request, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("the source holds confirmations before the committed move");
+    let plan = PlannedClusterRevision::of(&ClusterSchedule::from_iter([target]))
+        .expect("the committed target has a revision plan");
+    let next_leader = CoordinationIdentity::new(named("node-4"), 1, 1);
+    assert_eq!(
+        runtime
+            .reconcile_forced_recovery_acknowledgement_holds(&next_leader, 2, &plan)
+            .await
+            .expect("reconciliation preserves the committed transition"),
+        0
+    );
+    let key = DomainNodeUnitRef::new(request.entity.in_domain(&request.domain), request.unit);
+    assert!(
+        runtime
+            .inner
+            .replica_acknowledgement_gates
+            .phase_state(&key, &request.source)
+            .0,
+        "the committed move still needs its hold until installation"
+    );
+    runtime.shutdown().await;
+}
+
+/// Installation also removes the durable hold. If the unit later moves back to the same servers,
+/// a restart must not mistake that old preparation for a new one.
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn an_installed_source_confirmation_hold_does_not_return_after_restart() {
+    let fixture = InstallationFixture::with_remote_source();
+    let directory = tempfile::tempdir().expect("the source storage directory opens");
+    let open = || {
+        let db = fjall::Database::builder(directory.path())
+            .open()
+            .expect("the source database opens");
+        Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+            .expect("the source runtime opens persisted state")
+    };
+    let replica = named::<ClusterNodeName>("node-2");
+    let mut request = fixture.request();
+    request.destination = named("node-3");
+    let runtime = open();
+    crate::runtime::test_fixtures::attach_loopback_cluster(&runtime, &replica).await;
+    fixture.install(&runtime).await;
+    runtime
+        .prepare_forced_recovery_source(&request, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("the source durably holds the preparation");
+    let mut target = fixture
+        .schedule
+        .domain(&fixture.domain)
+        .expect("the fixture has its domain")
+        .clone();
+    let placed = target
+        .placement
+        .unit_mut(&NodeUnitRef::new(fixture.node.clone(), request.unit))
+        .expect("the relay has one unit");
+    placed.primary_node = Some(request.destination.clone());
+    placed.assigned_nodes = vec![request.destination.clone(), replica.clone()];
+    placed.ownership_transition = Some(nervix_models::OwnershipTransition {
+        id: request.operation_id.clone(),
+        source: request.source.clone(),
+        destination: request.destination.clone(),
+        state_recovery: nervix_models::OwnershipStateRecoveryOutcome::Complete,
+        resets: Vec::new(),
+    });
+    let mut state = unpaced_domain_state(fixture.domain.as_str());
+    state.status = DomainStatus::Stopped;
+    runtime
+        .apply_cluster_state(
+            &replica,
+            2,
+            &BTreeMap::from([(fixture.domain.clone(), state)]),
+            &BTreeMap::new(),
+            &ClusterSchedule::from_iter([target]),
+        )
+        .await
+        .expect("the committed takeover installs on the source");
+    assert!(
+        runtime
+            .inner
+            .state_store
+            .as_ref()
+            .expect("the source has a store")
+            .forced_recovery_acknowledgement_holds()
+            .expect("the durable holds can be read")
+            .is_empty(),
+        "installation removes the old source hold from durable storage"
+    );
+    runtime.shutdown().await;
+    drop(runtime);
+
+    let restarted = open();
+    let key = DomainNodeUnitRef::new(request.entity.in_domain(&request.domain), request.unit);
+    assert!(
+        !restarted
+            .inner
+            .replica_acknowledgement_gates
+            .phase_state(&key, &request.source)
+            .0,
+        "a restart cannot restore the finished hold before a later move back"
+    );
+    restarted.shutdown().await;
+}
+
 /// The takeover destination also survives a restart after it has answered the coordinator with
 /// staged copies; an old owner's later copy cannot be confirmed before the decision is installed.
 #[cfg(not(feature = "shuttle"))]

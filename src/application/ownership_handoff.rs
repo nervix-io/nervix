@@ -615,6 +615,7 @@ pub(super) struct ForcedRecoveryPreparations<'a> {
     attempts: Vec<RemotePrepareForcedOwnershipRecoveryRequest>,
     source_attempts: Vec<(ClusterNodeName, RemotePrepareForcedOwnershipRecoveryRequest)>,
     publication_may_be_applied: bool,
+    publication_confirmed: bool,
 }
 
 impl<'a> ForcedRecoveryPreparations<'a> {
@@ -628,6 +629,7 @@ impl<'a> ForcedRecoveryPreparations<'a> {
             attempts: Vec::new(),
             source_attempts: Vec::new(),
             publication_may_be_applied: false,
+            publication_confirmed: false,
         }
     }
 
@@ -638,26 +640,85 @@ impl<'a> ForcedRecoveryPreparations<'a> {
     pub(super) fn reject_publication(&mut self) {
         self.publication_may_be_applied = false;
     }
+
+    pub(super) fn confirm_publication(&mut self) {
+        self.publication_confirmed = true;
+    }
 }
 
 impl Drop for ForcedRecoveryPreparations<'_> {
     fn drop(&mut self) {
-        if self.publication_may_be_applied
+        if self.publication_confirmed
             || (self.attempts.is_empty() && self.source_attempts.is_empty())
         {
             return;
         }
         let service = self.service.clone();
-        let attempts = std::mem::take(&mut self.attempts)
+        let mut attempts = std::mem::take(&mut self.attempts)
             .into_iter()
             .map(|request| (request.destination.clone(), request))
-            .chain(std::mem::take(&mut self.source_attempts));
+            .chain(std::mem::take(&mut self.source_attempts))
+            .collect::<Vec<_>>();
+        let publication_uncertain = self.publication_may_be_applied;
         self.service.inner.service_tasks.spawn(async move {
             let retry_interval = service
                 .inner
                 .operational
                 .control_plane
                 .entity_gate_release_retry_interval();
+            if publication_uncertain {
+                // A failed publication can have committed before its answer was lost. An
+                // authoritative barrier settles it before any participant discards its copies.
+                let settled = service
+                    .inner
+                    .drain_support_shutdown
+                    .run_until_cancelled(async {
+                        loop {
+                            nervix_primitives::task::consume_budget().await;
+                            if service.inner.consensus.current_leader().await.as_ref()
+                                != Some(service.inner.consensus.local_node_id())
+                            {
+                                return false;
+                            }
+                            if let Ok(authority) =
+                                service.inner.interconnect.next_coordination_identity()
+                                && service
+                                    .inner
+                                    .consensus
+                                    .establish_ownership_handoff_reconciliation(authority)
+                                    .await
+                                    .is_ok()
+                            {
+                                return true;
+                            }
+                            nervix_primitives::expect_lint!(
+                                nervix::undeclared_timer,
+                                "Retries an uncertain forced-recovery proposal barrier until the leader changes or it settles. https://app.clickup.com/t/86bd9gtwp",
+                                sleep(retry_interval)
+                            )
+                            .await;
+                        }
+                    })
+                    .await;
+                if settled != Some(true) {
+                    // The next leader's reconciliation discards this leader's unpublished holds.
+                    return;
+                }
+                let schedule = service.inner.consensus.current_schedule().await;
+                let plan = match PlannedClusterRevision::of(&schedule) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        warn!(error = %format_args!("{error:#}"),
+                            "could not classify an uncertain forced-recovery publication");
+                        return;
+                    }
+                };
+                attempts.retain(|(_, request)| {
+                    !plan.domains.get(&request.domain).is_some_and(|change| {
+                        Runtime::forced_recovery_is_committed(request, &change.revision)
+                    })
+                });
+            }
             let mut pending = FuturesUnordered::new();
             for (participant, preparation) in attempts {
                 let service = &service;
@@ -742,18 +803,19 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
             if transition.state_recovery == OwnershipStateRecoveryOutcome::Complete {
                 continue;
             }
-            let source_replicas = current
-                .placement
-                .unit(&unit)
-                .map(|placed| {
-                    placed
-                        .assigned_nodes
-                        .iter()
-                        .filter(|node| *node != &moved.former_owner && *node != &moved.destination)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+            let source_replicas = match current.placement.unit(&unit) {
+                Some(placed) => placed
+                    .assigned_nodes
+                    .iter()
+                    .filter(|node| {
+                        *node != &moved.former_owner
+                            && *node != &moved.destination
+                            && self.node_incarnations.contains_key(*node)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                None => Vec::new(),
+            };
             let transition_id = transition.id.clone();
             let request = self
                 .node_incarnations
@@ -805,7 +867,7 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                                             )
                                             .await
                                     } else {
-                                        self.interconnect
+                                        let response = self.interconnect
                                             .request_by(
                                                 replica,
                                                 source_request,
@@ -813,13 +875,21 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                                                     deadline,
                                                 ),
                                             )
-                                            .await
-                                            .map_err(|error| {
-                                                error.change_context(
+                                            .await;
+                                        let response = match response {
+                                            Ok(response) => response,
+                                            Err(error)
+                                                if matches!(
+                                                    error.current_context(),
+                                                    nervix_interconnect::RequestError::TargetLeft { .. }
+                                                ) => return Ok(()),
+                                            Err(error) => {
+                                                return Err(error.change_context(
                                                     OwnershipHandoffError::BudgetPassed,
-                                                )
-                                            })?
-                                            .map_err(OwnershipHandoffError::of_remote_rejection)?;
+                                                ));
+                                            }
+                                        };
+                                        response.map_err(OwnershipHandoffError::of_remote_rejection)?;
                                         Ok(())
                                     }
                                 });
@@ -2561,10 +2631,33 @@ impl SessionServiceImpl {
         let schedule = self.inner.consensus.current_schedule().await;
         let revision_plan = PlannedClusterRevision::of(&schedule)
             .map_err(|error| OwnershipHandoffError::schedule(format!("{error:#}")))?;
+        let Some(tenure) = self.inner.consensus.current_leader_tenure() else {
+            return Err(OwnershipHandoffError::participant(
+                "the reconciliation coordinator no longer holds the observed leadership",
+            ));
+        };
+        if tenure.leader_id() != request.coordination.coordinator() {
+            return Err(OwnershipHandoffError::participant(
+                "the reconciliation coordinator no longer holds the observed leadership",
+            ));
+        }
+        let leader_term = tenure.term();
         let discarded = self
             .inner
             .runtime
             .reconcile_prepared_ownership_handoffs(&request.coordination, &revision_plan)?;
+        let forced_discarded = self
+            .inner
+            .runtime
+            .reconcile_forced_recovery_acknowledgement_holds(
+                &request.coordination,
+                leader_term,
+                &revision_plan,
+            )
+            .await?;
+        let discarded = discarded
+            .checked_add(forced_discarded)
+            .assured("the number of locally held preparations fits usize");
         let discarded = u64::try_from(discarded)
             .assured("a preparation map indexed in memory cannot exceed the u64 range");
         #[cfg(feature = "testing")]

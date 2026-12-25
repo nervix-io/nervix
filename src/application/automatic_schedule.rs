@@ -111,7 +111,12 @@ impl SessionServiceImpl {
             .apply_automatic_domain_schedule(fence, change)
             .await
         {
-            Ok(()) => true,
+            Ok(()) => {
+                if let Some(attempts) = preparations.as_mut() {
+                    attempts.confirm_publication();
+                }
+                true
+            }
             Err(error) => {
                 // A leader-change response can refer to an entry already covered by a snapshot.
                 // An applied conflict proves that this proposal left the schedule unchanged.
