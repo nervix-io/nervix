@@ -47,6 +47,7 @@ tests = [
 ignored = ["failing_check_after_the_simulation", "process_dependent_trace"]
 name = "interconnect-simulation"
 tests = [
+  "a_completed_run_ends_a_hosts_software_on_its_host",
   "bounded_cpu_job_runs_on_the_simulated_scheduler",
   "diverged_and_panicked_runs_leave_records",
   "injected_failure_is_recorded_and_replayed_in_a_fresh_process",
@@ -157,6 +158,7 @@ tests = [
   "whole_nodes_ignore_a_partitioned_former_owners_higher_checkpoint",
   "whole_nodes_join_after_resource_upload_fetches_the_committed_version",
   "whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives",
+  "whole_nodes_keep_a_branch_until_the_answer_it_waits_for_arrives_from_another_node",
   "whole_nodes_keep_restarted_owner_checkpoints_across_a_partition_and_failover",
   "whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost",
   "whole_nodes_read_filtered_state_table_from_remote_owner",

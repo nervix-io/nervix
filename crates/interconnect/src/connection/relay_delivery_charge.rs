@@ -191,6 +191,7 @@ mod tests {
                 domain: DomainName::parse("charged").assured("the fixture's domain is valid"),
                 relay: RelayName::parse("records").assured("the fixture's relay is valid"),
                 unit: nervix_models::Unit::SINGLE,
+                branch: None,
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 metadata: Vec::new(),
                 acks,

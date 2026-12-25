@@ -3,13 +3,12 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The places, reports, claims and maintenance that reach an owner between that copy
-//!   and the end of the move, whether the move is committed or given up, what a processor unit does
-//!   while one of its batches waits for that end, also when the unit itself ends meanwhile or the
-//!   owner's node leaves the cluster, and what a node knows of the next owner while the rest of the
+//!   and the end of the move, whether the move is committed or given up, that a processor unit
+//!   passes its batches on meanwhile, and what a node knows of the next owner while the rest of the
 //!   committed schedule waits or fails there, in the partition's domain or in another one. Also the
 //!   claim of a key from a partition that moves, or that the claiming node does not know yet, what
-//!   goes on while the next owner leaves such a claim unanswered, which nodes a waiting question can
-//!   do without, and what a change that fails leaves of a partition it did not move.
+//!   goes on while the next owner leaves such a claim unanswered, which nodes a waiting question
+//!   can do without, and what a change that fails leaves of a partition it did not move.
 //! - **Depends on.** The production hold, copy, installation and release of one node's runtime, a
 //!   state store, a loopback cluster of one node, a second node that asks the first one or is
 //!   asked by it, and the production loop of a processor unit on it.
@@ -31,10 +30,9 @@ use std::{
 use futures_util::{future::join, poll};
 use nervix_execution::Executor;
 use nervix_interconnect::{
-    BranchActivitySource, BranchClaimRequest, BranchExchangeRefusal, BranchPlaceMode,
-    BranchPublicationResponse, EntityGatePurpose, HandoffRelease, OwnershipHandoffSelection,
-    PartitionTransitionAnswer, PartitionTransitionRequest, PartitionTransitionResponse,
-    RequestError, Transport,
+    BranchClaimRequest, BranchExchangeRefusal, BranchPlaceMode, BranchPublicationResponse,
+    EntityGatePurpose, HandoffRelease, OwnershipHandoffSelection, PartitionTransitionAnswer,
+    PartitionTransitionRequest, PartitionTransitionResponse, RequestError, Transport,
 };
 use nervix_models::{
     AckMode, ClusterNodeIncarnation, ClusterSchedule, CoordinationIdentity, CreateParametrizer,
@@ -50,6 +48,7 @@ use nervix_primitives::{
 use nonzero_ext::nonzero;
 
 use super::super::{
+    planned_move::{PartitionMove, PartitionMoveWait},
     tests::{at, tenant},
     *,
 };
@@ -59,8 +58,7 @@ use crate::{
     runtime::{
         BranchTemplate, DomainExecution, EntityGateLease, ProcessorRuntimeContext,
         ProcessorUnitRead, RelayBroadcast, RelayDispatchGate, RelayRecordBatch, RelayRuntimeFanIn,
-        RuntimeEnvironment, RuntimeSettings, ScheduledNodeTask, ScheduledStateAssignment,
-        decode_branch_lru_snapshot,
+        RuntimeEnvironment, RuntimeSettings, ScheduledStateAssignment, decode_branch_lru_snapshot,
         handoff_releases::test_fixtures::{FollowedRun, ReleaseQuestions, serve_handoff_releases},
         partition_claims::{ReadCatalog, UnitPartitionTransition},
         processor_branch_task::{ProcessorNodeCommand, spawn_processor_node_runtime},
@@ -617,7 +615,6 @@ impl PlannedMove {
                         &parametrizer,
                         key,
                         incarnation,
-                        BranchActivitySource::EntrypointInput,
                         accepted_at,
                     )
                 },
@@ -875,7 +872,6 @@ async fn ask_beside_a_change(
 /// `node-3`, which takes no part in the move. Its entry points ask `node-1` about every key.
 struct AskingNode {
     runtime: Runtime,
-    transport: Transport,
     /// How many of this node's questions about a key `node-1` refused.
     refused: watch::Receiver<u64>,
     /// What `node-1` was asked about the holds it released.
@@ -952,7 +948,6 @@ impl AskingNode {
         )]));
         let asking = Self {
             runtime,
-            transport,
             refused,
             questions,
         };
@@ -1232,16 +1227,14 @@ impl UnansweredClaim {
 }
 
 /// The running unit of a junction that `by_tenant` parametrizes, a part of the domain its node runs.
-/// It reports every batch it takes to the partition of the batch's key.
-struct ReportingUnit {
+struct RunningUnit {
     runtime: Runtime,
-    unit: NodeUnitRef,
     input: RelayBroadcast<RelayRecordBatch>,
     commands: mpsc::Sender<ProcessorNodeCommand>,
     reads: mpsc::Sender<ProcessorUnitRead>,
 }
 
-impl ReportingUnit {
+impl RunningUnit {
     /// The junction as the one unit it is without several partitions.
     fn start(runtime: &Runtime) -> Self {
         Self::start_as(runtime, Unit::SINGLE, None)
@@ -1299,11 +1292,10 @@ impl ReportingUnit {
         );
         let commands = task.commands.clone();
         let reads = task.reads.clone();
-        execution.node_tasks.insert(unit.clone(), task);
+        execution.node_tasks.insert(unit, task);
         drop(execution);
         Self {
             runtime: runtime.clone(),
-            unit,
             input,
             commands,
             reads,
@@ -1340,18 +1332,6 @@ impl ReportingUnit {
             ))
             .await
             .expect("the unit takes what its search found");
-    }
-
-    /// Takes the unit out of its domain, as the change that ends it does first.
-    fn leave_its_domain(&self) -> ScheduledNodeTask {
-        self.runtime
-            .inner
-            .executions
-            .get_mut(&domain("default"))
-            .expect("the node runs the domain")
-            .node_tasks
-            .remove(&self.unit)
-            .expect("the unit is a part of the domain until it ends")
     }
 
     /// Hands the unit a batch of one record of `key`. Returns what the record's source is told.
@@ -1402,81 +1382,6 @@ impl ReportingUnit {
         )
         .await
         .expect("the domain's stop ends the unit");
-    }
-}
-
-/// A processor unit on `node-3` that holds a batch for a partition whose owner rests, with another
-/// batch of the same key behind it.
-struct WaitingUnit {
-    planned: PlannedMove,
-    /// The owner that rests, on `node-1`.
-    resting: TestBranchPartition,
-    /// What the partition's next owner starts from.
-    copied: Registry,
-    asking: AskingNode,
-    unit: ReportingUnit,
-    waiting: AckCompletion,
-    behind_it: AckCompletion,
-}
-
-impl WaitingUnit {
-    async fn start() -> Self {
-        let authority = TestCertificateAuthority::generate();
-        let transport = authority.interconnect("test", &named("node-1")).await;
-        let planned = PlannedMove::over(
-            transport.clone(),
-            Declaration::of(Partitions::One),
-            Unit::SINGLE,
-            settings(),
-        )
-        .await;
-        let resting = planned.partition(planned.moving);
-        let asking = AskingNode::beside(&planned, &transport, &authority).await;
-        let acme = tenant("acme");
-        asking
-            .place(&acme, at(1))
-            .await
-            .expect("the owner places a key before the move");
-        let unit = ReportingUnit::start(&asking.runtime);
-        let copied = planned.copy().await;
-
-        let waiting = unit.hand(&acme).await;
-        timeout(WAIT, asking.until_waiting_for_a_release())
-            .await
-            .expect("the unit's node follows the releases of the node whose owner rests");
-        // The unit answers no read while it asks the owner, so its answer says that it has set the
-        // batch aside.
-        assert!(
-            unit.branches().await.is_empty(),
-            "the unit has no branch before its first batch passes"
-        );
-        let behind_it = unit.hand(&acme).await;
-        Self {
-            planned,
-            resting,
-            copied,
-            asking,
-            unit,
-            waiting,
-            behind_it,
-        }
-    }
-
-    /// Checks that no batch was refused, and that the owner that rested recorded neither.
-    async fn assert_both_batches_passed(self) {
-        for told in [self.waiting, self.behind_it] {
-            nervix_primitives::task::consume_budget().await;
-            assert_eq!(
-                told_in_the_end(told).await,
-                AckOutcome::Ack,
-                "a unit that ends refuses no batch it holds"
-            );
-        }
-        assert_eq!(
-            Registry::of(&self.resting).await,
-            self.copied,
-            "the owner records no activity once its registry was copied for a move"
-        );
     }
 }
 
@@ -1717,11 +1622,10 @@ async fn a_record_of_a_known_key_waits_with_its_report_while_its_partition_moves
     );
 }
 
-/// A processor unit reports each batch to the partition of the batch's key before a branch takes
-/// it. The batch waits for as long as the partition's owner rests, and the unit goes on answering
-/// reads beside it. Nothing refuses the batch, and its branch takes it once the move is given up.
+/// A processor unit counts a batch in the branch itself, and asks the partition's owner for nothing
+/// that a move keeps from being decided. So a batch passes the unit while the owner rests.
 #[nervix_primitives::test]
-async fn a_processor_unit_answers_reads_while_its_batch_waits_for_a_moving_partition() {
+async fn a_processor_unit_passes_its_batches_on_while_their_partition_moves() {
     let authority = TestCertificateAuthority::generate();
     let transport = authority.interconnect("test", &named("node-1")).await;
     let planned = PlannedMove::over(
@@ -1738,175 +1642,29 @@ async fn a_processor_unit_answers_reads_while_its_batch_waits_for_a_moving_parti
         .place(&acme, at(1))
         .await
         .expect("the owner places a key before the move");
-    let unit = ReportingUnit::start(&asking.runtime);
+    let unit = RunningUnit::start(&asking.runtime);
     let copied = planned.copy().await;
 
-    let mut told = unit.hand(&acme).await;
-    timeout(WAIT, asking.until_waiting_for_a_release())
-        .await
-        .expect("the unit's node follows the releases of the node whose owner rests");
-    let named_meanwhile = unit.branches().await;
-    assert!(
-        named_meanwhile.is_empty(),
-        "the unit answers while its first batch waits, and has no branch yet: {named_meanwhile:?}"
-    );
-    let settled = poll!(pin!(told.wait_for_progress()));
-    assert!(
-        settled.is_pending(),
-        "the batch's source is told nothing while the batch waits, not {settled:?}"
-    );
-    assert_eq!(
-        Registry::of(&partition).await,
-        copied,
-        "the owner records no activity once its registry was copied for a move"
-    );
-
-    planned.give_up().await;
+    let told = unit.hand(&acme).await;
     assert_eq!(
         told_in_the_end(told).await,
         AckOutcome::Ack,
-        "the end of the move wakes the batch, and it passes the unit"
+        "the batch passes the unit during the move"
     );
-    assert_eq!(unit.branches().await, [Some(acme.clone())]);
-    let recorded = Registry::of(&partition).await;
-    assert!(
-        recorded.names(&acme) && recorded.branches != copied.branches,
-        "the owner that stays records the batch's activity: {recorded:?}"
+    assert_eq!(unit.branches().await, [Some(acme)]);
+    assert_eq!(
+        Registry::of(&partition).await,
+        copied,
+        "the owner records nothing once its registry was copied for a move"
     );
     unit.stop().await;
 }
 
-/// A node that stops installs no schedule any more, so the end of a move may never reach a batch
-/// that waits there. The unit that holds the batch ends all the same, and with it every batch.
-#[nervix_primitives::test]
-async fn a_unit_ends_with_its_domain_while_its_batch_waits_for_a_moving_partition() {
-    let waiting = WaitingUnit::start().await;
-    waiting.unit.stop().await;
-    waiting.assert_both_batches_passed().await;
-}
-
-/// A committed move replaces the owner a unit asks, and only the schedule names the next one. A
-/// node that stops before it installs that schedule never learns of it.
-#[nervix_primitives::test]
-async fn a_unit_ends_with_its_domain_though_its_node_never_learns_of_the_next_owner() {
-    let waiting = WaitingUnit::start().await;
-    waiting.planned.commit().await;
-    let mut refused = waiting.asking.refused.clone();
-    timeout(WAIT, refused.wait_for(|refused| *refused > 3))
-        .await
-        .expect("the end of the move wakes the batch, and the owner it replaced refuses it")
-        .expect("node-1 answers its partitions' askers for as long as the test runs");
-    waiting.unit.stop().await;
-    waiting.assert_both_batches_passed().await;
-}
-
-/// The drop of a processor waits until the unit has ended. The drop can be on its way when a move
-/// copies the partition, and the node installs the move only after it.
-#[nervix_primitives::test]
-async fn a_dropped_unit_ends_while_its_batch_waits_for_a_moving_partition() {
-    let waiting = WaitingUnit::start().await;
-    timeout(WAIT, waiting.unit.leave_its_domain().discard())
-        .await
-        .expect("the drop waits for no move")
-        .expect("the unit answers the drop");
-    waiting.assert_both_batches_passed().await;
-}
-
-/// A change of a processor hands its branches to the unit's next task. The change can be on its way
-/// when a move copies the partition, and the node installs the move only after it.
-#[nervix_primitives::test]
-async fn a_unit_hands_over_while_its_batch_waits_for_a_moving_partition() {
-    let waiting = WaitingUnit::start().await;
-    let handed_over = timeout(WAIT, waiting.unit.leave_its_domain().handoff())
-        .await
-        .expect("the handover waits for no move")
-        .expect("the unit answers the handover");
-    assert_eq!(handed_over.len(), 1, "the branch of the batches goes on");
-    waiting.assert_both_batches_passed().await;
-}
-
-/// Once the owner's node has left the cluster, nobody answers for the partition until the next
-/// schedule names another owner. A unit that has to end before that does not wait for it, and its
-/// batch passes.
-#[nervix_primitives::test]
-async fn a_unit_hands_over_though_the_owner_it_asks_has_left_the_cluster() {
-    let authority = TestCertificateAuthority::generate();
-    let transport = authority.interconnect("test", &named("node-1")).await;
-    let planned = PlannedMove::over(
-        transport.clone(),
-        Declaration::of(Partitions::One),
-        Unit::SINGLE,
-        settings(),
-    )
-    .await;
-    let partition = planned.partition(planned.moving);
-    let asking = AskingNode::beside(&planned, &transport, &authority).await;
-    let acme = tenant("acme");
-    asking
-        .place(&acme, at(1))
-        .await
-        .expect("the owner places a key while its node is a member");
-    let unit = ReportingUnit::start(&asking.runtime);
-    let known = Registry::of(&partition).await;
-
-    asking
-        .transport
-        .replace_live_nodes(&BTreeSet::from([named("node-3")]));
-    let told = unit.hand(&acme).await;
-    let handed_over = timeout(WAIT, unit.leave_its_domain().handoff())
-        .await
-        .expect("the handover waits for no node that left the cluster")
-        .expect("the unit answers the handover");
-    assert_eq!(handed_over.len(), 1, "the branch of the batch goes on");
-    assert_eq!(
-        told_in_the_end(told).await,
-        AckOutcome::Ack,
-        "a unit that ends refuses no batch it holds"
-    );
-    assert_eq!(
-        Registry::of(&partition).await,
-        known,
-        "nothing reaches the owner that left"
-    );
-}
-
-/// A unit that ends asks on only as long as the owner it asked can answer. A failed exchange says
-/// nothing about that, unless the owner's node left the cluster or the asker's own node stops. An
-/// owner that refused has answered.
-#[test]
-fn an_owner_can_still_answer_a_question_that_only_failed_on_its_way() {
-    let node = named::<ClusterNodeName>("node-1");
-    let request = "a question about a branch";
-    let can_answer = |failure: RequestError| {
-        BranchOwnershipError::same_owner_may_answer(
-            &Report::new(failure).change_context(BranchOwnershipError::Request),
-        )
-    };
-    assert!(can_answer(RequestError::ConnectionCapacityExhausted {
-        node: node.clone(),
-        request,
-    }));
-    assert!(can_answer(RequestError::PeerProcessChanged {
-        node: node.clone(),
-        request,
-        expected: 1,
-        actual: 2,
-    }));
-    assert!(!can_answer(RequestError::TargetLeft {
-        node: node.clone(),
-        request,
-    }));
-    assert!(!can_answer(RequestError::ShuttingDown { node, request }));
-    assert!(!BranchOwnershipError::same_owner_may_answer(
-        &refused_by_the_owner_on_node_3(None)
-    ));
-}
-
 /// While `by_tenant` grows, a unit keeps the first batch of a key back until it knows that no other
-/// unit has the key's branch. The key's partition can begin to move by then. So the batch waits on,
-/// before the one behind it, and the unit goes on answering reads.
+/// unit has the key's branch. The key's partition can begin to move by then. The batch passes the
+/// unit all the same.
 #[nervix_primitives::test]
-async fn a_batch_kept_back_during_a_growth_waits_on_for_a_moving_partition() {
+async fn a_batch_kept_back_during_a_growth_passes_while_its_partition_moves() {
     let authority = TestCertificateAuthority::generate();
     let transport = authority.interconnect("test", &named("node-1")).await;
     let moved = MovedKey::of_the_growth();
@@ -1918,41 +1676,22 @@ async fn a_batch_kept_back_during_a_growth_waits_on_for_a_moving_partition() {
         .place(&moved.key, at(2))
         .await
         .expect("the key's new partition takes it over before the move");
-    let unit = ReportingUnit::start_during_the_growth(&asking.runtime, &moved);
+    let unit = RunningUnit::start_during_the_growth(&asking.runtime, &moved);
     let kept_back = unit.hand(&moved.key).await;
     unit.until_it_looks_for_a_key().await;
     let copied = planned.copy().await;
 
     unit.finds_no_key_elsewhere().await;
-    timeout(WAIT, asking.until_waiting_for_a_release())
-        .await
-        .expect("the unit's node follows the releases of the node whose owner rests");
-    let named_meanwhile = unit.branches().await;
-    assert!(
-        named_meanwhile.is_empty(),
-        "the unit answers while the batch waits, and has no branch yet: {named_meanwhile:?}"
+    assert_eq!(
+        told_in_the_end(kept_back).await,
+        AckOutcome::Ack,
+        "the batch passes the unit during the move"
     );
-    let behind_it = unit.hand(&moved.key).await;
+    assert_eq!(unit.branches().await, [Some(moved.key.clone())]);
     assert_eq!(
         Registry::of(&partition).await,
         copied,
-        "the owner records no activity once its registry was copied for a move"
-    );
-
-    planned.give_up().await;
-    for told in [kept_back, behind_it] {
-        nervix_primitives::task::consume_budget().await;
-        assert_eq!(
-            told_in_the_end(told).await,
-            AckOutcome::Ack,
-            "the end of the move wakes the batch, and the one behind it follows"
-        );
-    }
-    assert_eq!(unit.branches().await, [Some(moved.key.clone())]);
-    let recorded = Registry::of(&partition).await;
-    assert!(
-        recorded.names(&moved.key) && recorded.branches != copied.branches,
-        "the owner that stays records the batches' activity: {recorded:?}"
+        "the owner records nothing once its registry was copied for a move"
     );
     unit.stop().await;
 }
@@ -2542,8 +2281,8 @@ async fn a_key_waits_for_no_other_partition_once_its_own_left_the_count_change()
     );
 
     let mut kept = BTreeSet::new();
-    for service in &planned.runtime.inner.parametrizer_partitions {
-        kept.insert(service.key().unit);
+    for key in planned.runtime.inner.parametrizer_partitions.all().keys() {
+        kept.insert(key.unit);
     }
     planned
         .runtime
@@ -2707,7 +2446,8 @@ async fn a_claim_changes_nothing_at_an_owner_that_was_replaced_while_it_waited()
         named("node-2"),
         replaced.service.partitioning,
         planned.runtime.next_branch_place_request(),
-        replaced.service.freeze.clone(),
+        replaced.service.clock.clone(),
+        ServiceOrigin::on(&planned.runtime, &replaced.service.subject),
     );
     planned.runtime.install_partition_service(&next);
     drop(deciding);
@@ -2760,7 +2500,8 @@ async fn a_move_copies_no_owner_that_was_replaced_while_the_copy_waited() {
         named("node-1"),
         replaced.service.partitioning,
         planned.runtime.next_branch_place_request(),
-        replaced.service.freeze.clone(),
+        replaced.service.clock.clone(),
+        ServiceOrigin::on(&planned.runtime, &replaced.service.subject),
     );
     planned.runtime.install_partition_service(&next);
     drop(deciding);
@@ -2880,6 +2621,62 @@ async fn a_partition_expires_no_branch_once_its_registry_was_copied_for_a_move()
     })
     .await
     .expect("the owner that stays goes on ending idle branches");
+}
+
+/// A draining branch ends once nothing of it is in motion, and a node says so when it finished the
+/// last of it. The next owner would bring the branch back, so it stays until the move ends. The
+/// node's word stays as well, because the node says it only once.
+#[nervix_primitives::test]
+async fn a_partition_removes_no_drained_branch_once_its_registry_was_copied_for_a_move() {
+    let planned = PlannedMove::of(Declaration::of(Partitions::One), Unit::SINGLE).await;
+    let partition = planned.partition(planned.moving);
+    let service = &partition.service;
+    // Only the scans of this test look at the branch.
+    drop(service.maintenance.lock().take());
+    let warm = tenant("warm");
+    let incarnation = planned
+        .place(&warm, at(1))
+        .await
+        .expect("the owner places a key before the move");
+    let in_motion = planned
+        .runtime
+        .branch_work(&domain("default"), &named("by_tenant"), &warm, incarnation)
+        .and_then(|branch| branch.start(WorkOrigin::Generated))
+        .expect("the branch lives, so what it makes is counted");
+    let ttl = {
+        let owner = service.owner.lock().await;
+        owner
+            .as_ref()
+            .expect("this node decides about the partition's branches")
+            .ttl
+    };
+    let idle = at(1).checked_add(ttl).expect("the test instants fit");
+    planned.runtime.expire_branches(service, Some(idle)).await;
+    assert_eq!(
+        service
+            .view
+            .load()
+            .held_as(&warm, BranchTableStanding::Draining)
+            .map(BranchWork::incarnation),
+        Some(incarnation),
+        "the branch drains while its own output is in motion"
+    );
+    let copied = planned.copy().await;
+
+    drop(in_motion);
+    planned.runtime.expire_branches(service, None).await;
+    assert_eq!(
+        Registry::of(&partition).await,
+        copied,
+        "the owner removes no branch once its registry was copied for a move"
+    );
+
+    planned.give_up().await;
+    planned.runtime.expire_branches(service, None).await;
+    assert!(
+        !Registry::of(&partition).await.names(&warm),
+        "the owner that stays removes the branch, though no node says again that it is through"
+    );
 }
 
 /// A node can install another revision of the domain while one of its partitions waits to move. A

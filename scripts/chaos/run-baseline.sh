@@ -162,6 +162,9 @@ declare -A scenario_verdict_symptoms=(
     [cbor-decimal]='cbor-record-count cbor-values-changed'
     [window-terminal]='window-results negative-acknowledgements emitter-failures'
     [returning-branch]='window-results returning-row-lost'
+    [drained-expiry]='branches-expired-holding-work drained-branches-not-expired
+        duplicate-records missing-records changed-records unexpected-records
+        negative-acknowledgements emitter-failures error-events'
     [moved-branch]='window-results readings-lost branches-returned change-unfinished node-recorded-lost'
     [replaced-owner]='window-results readings-lost'
     [returned-replica]='window-results readings-lost'
@@ -350,7 +353,7 @@ while [[ "$#" -gt 0 ]]; do
                 record_count=1000
                 overall_timeout=2700
             elif [[ "${scenario}" == endpoints || "${scenario}" == binding-endpoints \
-                || "${scenario}" == held-rows ]]; then
+                || "${scenario}" == held-rows || "${scenario}" == drained-expiry ]]; then
                 record_count=1000
                 overall_timeout=1800
             elif [[ "${scenario}" == lifetimes ]]; then
@@ -708,6 +711,7 @@ elif [[ -n "${binding_image_ref}" ]]; then
 fi
 case "${scenario}" in
     hostname-handover) ;;
+    drained-expiry) ;;
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures) ;;
     correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | database-failure | credential-renewal) ;;
@@ -799,6 +803,7 @@ case "${repartition_state_replicas}" in
 esac
 case "${scenario}" in
     hostname-handover) recovery_scenario=true ;;
+    drained-expiry) recovery_scenario=true ;;
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures) recovery_scenario=true ;;
     correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays) recovery_scenario=true ;;
     repartition | database-failure | node-file-failure | credential-renewal) recovery_scenario=true ;;
@@ -855,6 +860,10 @@ fi
 # A moved-branch run always crashes nodes; without --fault it crashes every one.
 if [[ "${scenario}" == moved-branch && "${fault_option_set}" != true ]]; then
     fault='cluster-restart'
+fi
+# A drained-expiry run always cuts its destination off from the emitters' node.
+if [[ "${scenario}" == drained-expiry ]]; then
+    fault='destination-partition'
 fi
 case "${scenario}" in
     database-failure)
@@ -1265,6 +1274,10 @@ case "${scenario}" in
         # One record a second keeps the bounded fixture flowing until both hostnames passed.
         load_interval_ms=1000
         ;;
+    drained-expiry)
+        # One record a second keeps the bounded fixture flowing until the last branch expired.
+        load_interval_ms=1000
+        ;;
     *)
         load_interval_ms=500
         ;;
@@ -1310,6 +1323,11 @@ if [[ "${scenario}" == returning-branch || "${scenario}" == moved-branch ]]; the
     # within each hold of the scenario, before it raises the interval and after it lowers it again.
     # No state replica: every killed node restarts from its own volume.
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
+fi
+if [[ "${scenario}" == drained-expiry ]]; then
+    # A one-second expiry scan ends a branch soon after its TTL, so a short TTL passes several times
+    # within the run and the moment a branch expires tells when its TTL began.
+    export CHAOS_BRANCH_EXPIRATION_SCAN=1s
 fi
 if [[ "${scenario}" == replaced-owner || "${scenario}" == returned-replica ]]; then
     # An hour between two regular saves of a list of branches, so the list a node takes over is the
@@ -1643,7 +1661,8 @@ elif [[ "${scenario}" == hostname-handover ]]; then
     compose_args+=(--profile hostname-handover)
 elif [[ "${scenario}" == lifetimes ]]; then
     compose_args+=(--profile lifetimes)
-elif [[ "${scenario}" == graceful-stop || "${scenario}" == stopped-intake || "${scenario}" == parameter-live ]]; then
+elif [[ "${scenario}" == graceful-stop || "${scenario}" == stopped-intake \
+    || "${scenario}" == drained-expiry || "${scenario}" == parameter-live ]]; then
     compose_args+=(--profile events)
 elif [[ "${scenario}" == stopped-poll ]]; then
     compose_args+=(--profile events --profile stopped-poll)
@@ -2395,8 +2414,9 @@ finish() {
             if ((${#expected_failure_symptoms[@]} > 0)); then
                 reproducer+="$(printf ' --expect-failure %q' "$(IFS=,; printf '%s' "${expected_failure_symptoms[*]}")")"
             fi
-        elif [[ "${scenario}" == held-rows ]]; then
-            # The held rows run only on three nodes, and an expected failure is part of their run.
+        elif [[ "${scenario}" == held-rows || "${scenario}" == drained-expiry ]]; then
+            # The held rows and the drained expiry run only on three nodes, and an expected failure is
+            # part of their run.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${record_count}")"
             if ((${#expected_failure_symptoms[@]} > 0)); then
@@ -2564,6 +2584,14 @@ finish() {
                     evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
                 done < <(find "${artifact_dir}/held-rows" -maxdepth 1 -type f \
                     \( -name '*.json' -o -name '*.ndjson' \) -size +0c 2>/dev/null | sort)
+            fi
+            # What a drained-expiry run read of its branches and its outage, and its verdict.
+            if [[ "${scenario}" == drained-expiry ]]; then
+                while IFS= read -r evidence_path; do
+                    evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
+                done < <(find "${artifact_dir}/drained-expiry" -maxdepth 1 -type f \
+                    \( -name '*.json' -o -name '*.ndjson' -o -name 'pumba*.txt' -o -name '*.log' \) \
+                    -size +0c 2>/dev/null | sort)
             fi
             # A credential renewal's steps: each step's record, signal, logs and probe documents.
             if [[ -d "${artifact_dir}/credential-renewal/steps" ]]; then
@@ -3482,6 +3510,9 @@ elif [[ "${scenario}" == window-terminal ]]; then
     scenario_topics=(chaos_terminal_ack_input chaos_terminal_no_ack_input chaos_terminal_totals)
 elif [[ "${scenario}" == returning-branch ]]; then
     scenario_topics=(chaos_returning_input chaos_returning_totals)
+elif [[ "${scenario}" == drained-expiry ]]; then
+    scenario_topics=(chaos_drained_acked_input chaos_drained_unacked_input chaos_drained_release_input
+        chaos_drained_output)
 elif [[ "${scenario}" == moved-branch ]]; then
     scenario_topics=(chaos_moved_input chaos_moved_totals)
 elif [[ "${scenario}" == replaced-owner || "${scenario}" == returned-replica ]]; then
@@ -4005,6 +4036,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=returning-branch-scenario.sh
         source "${script_dir}/returning-branch-scenario.sh"
         run_returning_branch
+    elif [[ "${scenario}" == drained-expiry ]]; then
+        # shellcheck source=drained-expiry-scenario.sh
+        source "${script_dir}/drained-expiry-scenario.sh"
+        run_drained_expiry
     elif [[ "${scenario}" == moved-branch ]]; then
         # shellcheck source=moved-branch-scenario.sh
         source "${script_dir}/moved-branch-scenario.sh"
@@ -4236,6 +4271,8 @@ observed_count="$(wc -l <"${artifact_dir}/traffic/observed-output.ndjson")"
 
 phase "external ledger verification"
 ledger_args=()
+# A drained expiry faults no node and holds records only in its own domain, so its baseline path
+# keeps a strict ledger.
 # The graceful stop, stopped intake, stopped poll, alteration handover, key failures, correlator
 # comparison, inferencer errors, state defaults, slow replica, window result, observed handoff, moved
 # partition, moved rows, traded keys, new keys, backup moving keys, paused endpoint, stopped requests,
@@ -4250,6 +4287,7 @@ ledger_args=()
 if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${backup_graph}" == true || "${recovery_scenario}" == true ]] \
     && [[ "${scenario}" != graceful-stop && "${scenario}" != stopped-intake \
         && "${scenario}" != stopped-poll && "${scenario}" != stopped-rate-limit \
+        && "${scenario}" != drained-expiry \
         && "${scenario}" != alteration-handover && "${scenario}" != key-failures \
         && "${scenario}" != correlator-comparison && "${scenario}" != window-result && "${scenario}" != cbor-decimal \
         && "${scenario}" != inferencer-errors && "${scenario}" != state-defaults \

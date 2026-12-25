@@ -80,7 +80,7 @@ Feature: Branch activity sampling
         RIGHT FROM right_events
         CORRELATE BY SCHEMA correlated_user_key LEFT INHERIT user_id RIGHT INHERIT user_id
         MATCH EARLIEST
-        MAX TIME 10m
+        MAX TIME <match_time>
         ON CORRELATION TIMEOUT DROP, DROP
         PARAMETRIZED BY by_correlated_users
         TO correlated_events
@@ -121,8 +121,9 @@ Feature: Branch activity sampling
       domain="{{domain}}"
       parametrizer="by_correlated_users"
       """
+    # The correlator holds an unmatched record until MAX TIME, and the branch's TTL counts from there.
     # Stagger the initial arrivals across a scan: one branch's expiration cannot establish the
-    # other branch's lifetime. Both initial records must expire before the fresh records arrive.
+    # other branch's lifetime. Both initial branches must expire before the fresh records arrive.
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/left"
       """
       {"user_id":7,"event_seq":2}
@@ -156,8 +157,8 @@ Feature: Branch activity sampling
       {"user_id":42,"event_seq":11}
       {"user_id":7,"event_seq":13}
       """
-    # Match inside the live input lifetime. Each TTL/rate pair is three physical seconds,
-    # so a sleep before the matching requests would race legitimate branch expiration.
+    # The matching records follow at once. Each MAX TIME/rate pair is ten physical seconds, after
+    # which the correlator would drop the records that wait for them.
     And http payloads are posted concurrently to host "http-{{test_id}}.example.com" path "/right"
       """
       {"user_id":42,"event_seq":12}
@@ -177,8 +178,8 @@ Feature: Branch activity sampling
       """
 
     Examples:
-      | cluster_size | time_rate | branch_ttl |
-      | 1            | 2.0       | 6s         |
-      | 1            | 0.5       | 1500ms     |
-      | 3            | 2.0       | 6s         |
-      | 3            | 0.5       | 1500ms     |
+      | cluster_size | time_rate | branch_ttl | match_time |
+      | 1            | 2.0       | 6s         | 20s        |
+      | 1            | 0.5       | 1500ms     | 5s         |
+      | 3            | 2.0       | 6s         | 20s        |
+      | 3            | 0.5       | 1500ms     | 5s         |

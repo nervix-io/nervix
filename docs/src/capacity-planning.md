@@ -329,9 +329,12 @@ options, and [Placement](placement.md#capacity-at-the-load-tier) defines their s
 The claim does not itself resize executor pools or memory budgets.
 
 - Branch `TTL` trades branch reuse against how long idle branch-local tasks, buffers, and state
-  remain live. Shorter TTL releases idle branches sooner. Idle time is measured from a branch's
-  last accepted input, and a physical maintenance scan releases expired branches, so peak branch
-  population reflects the TTL plus that scan latency. See [TTL](relay.md#ttl).
+  remain live. Shorter TTL releases idle branches sooner. Idle time is measured from the moment a
+  branch has finished every record it accepted, and a physical maintenance scan releases expired
+  branches, so peak branch population reflects the time records spend in the graph, the TTL and that
+  scan latency. During an outage of a destination, every branch with an undelivered record on an
+  attached path stays, whatever its TTL: size `MAX BRANCHES` for the keys that can arrive during the
+  longest outage to ride out. See [TTL](relay.md#ttl).
 - `MAX BRANCHES <n> EVICT LRU` trades branch coverage against a hard branch-population ceiling.
   Eviction drops the least recently used branch and its suspended or buffered branch-local work.
   Rows an emitter already holds are not branch-local work: they are delivered whatever happens to

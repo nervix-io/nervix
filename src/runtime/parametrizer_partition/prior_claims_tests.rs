@@ -26,7 +26,8 @@ use nonzero_ext::nonzero;
 use super::*;
 use crate::runtime::{
     parametrizer_partition::{
-        TestBranchPartition, follower_tests::HANG_GUARD, test_table_view, tests::tenant,
+        TestBranchPartition, follower_tests::HANG_GUARD, test_fixtures::owners_test_table,
+        tests::tenant,
     },
     test_fixtures::{SilentOwner, domain, install_unpaced_test_domain, named},
 };
@@ -46,24 +47,27 @@ impl TestBranchPartition {
         version: u64,
         branches: impl IntoIterator<Item = (BranchKey, u64)>,
     ) {
-        let table = test_table_view(self.service.scheduled_owner.clone(), version, branches);
+        let table = owners_test_table(self.service.scheduled_owner.clone(), version, branches);
         let arrives = Notify::new();
         arrives.notify_one();
         self.receive_table_once(&table, &arrives).await;
     }
 
     /// The same for `table`, whose pages the node has begun to fetch and which `arrives` completes.
-    async fn receive_table_once(&self, table: &BranchTableView, arrives: &Notify) {
-        let owner = self.service.scheduled_owner.clone();
+    async fn receive_table_once(&self, announced: &OwnersTable, arrives: &Notify) {
+        let OwnersTable { owner, table } = announced;
         let news = BranchPublicationRequest::ReplaceTable {
             subject: self.service.subject.clone(),
             version: table.version,
         };
         let held = self
             .service
-            .take_news(&owner, news, |_version| async {
+            .take_news(owner, news, FormerViews::default, |_version| async {
                 arrives.notified().await;
-                Ok(table.clone())
+                Ok(OwnersTable {
+                    owner: owner.clone(),
+                    table: table.clone(),
+                })
             })
             .await
             .assured("a follower takes the table of the partition's scheduled owner");
@@ -266,7 +270,7 @@ async fn a_lifetime_that_came_with_the_complete_table_may_have_been_claimed_befo
 async fn a_complete_table_on_its_way_as_the_lifecycle_is_read_answers_nothing() {
     let node = ClaimantsNode::listing(&[]).await;
     let arrives = Notify::new();
-    let table = test_table_view(node.owner.node.clone(), 9, [(tenant("beta"), LIFETIME)]);
+    let table = owners_test_table(node.owner.node.clone(), 9, [(tenant("beta"), LIFETIME)]);
     let mut receiving = pin!(node.partition.receive_table_once(&table, &arrives));
     assert!(receiving.as_mut().now_or_never().is_none());
 
@@ -350,14 +354,18 @@ async fn nobody_waits_for_the_word_of_an_owner_the_node_no_longer_follows() {
     node.runtime.announce_installed_revision(&domain("default"));
     assert!(answered.as_mut().now_or_never().is_none());
 
-    let subject = node.partition.service.subject.clone();
+    let followed = &node.partition.service;
     let next = ParametrizerPartitionService::new(
-        subject.clone(),
+        followed.subject.clone(),
         None,
         named("node-3"),
         RelayPartitioning::Whole,
         2,
-        Default::default(),
+        followed.clock.clone(),
+        ServiceOrigin {
+            replaced: Some(followed),
+            ..ServiceOrigin::on(&node.runtime, &followed.subject)
+        },
     );
     node.runtime.install_partition_service(&next);
     timeout(HANG_GUARD, answered)

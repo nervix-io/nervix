@@ -101,28 +101,35 @@ impl<'revision> ScheduledPartition<'revision> {
     }
 }
 
-/// The nodes other than `local_node_id` that run a part of `revision`'s graph.
-///
-/// Scheduled graph peers receive every publication. An entry point on another node joins this set
-/// on its first place request and receives the complete table before the answer. A stopped or
-/// drained replica joins after promotion, when it can admit input again.
-fn scheduled_peers(
-    revision: &ExecutionRevision,
-    local_node_id: &ClusterNodeName,
-) -> Vec<ClusterNodeName> {
-    let peers = revision
-        .nodes
-        .values()
-        .flat_map(|node| {
-            node.units
-                .keys()
-                .filter_map(|unit| node.unit_execution_node(*unit).cloned())
-        })
-        .collect::<BTreeSet<_>>();
-    peers
-        .into_iter()
-        .filter(|peer| peer != local_node_id)
-        .collect()
+/// The nodes other than this one that the owners of a revision's partitions talk to.
+struct ScheduledPeers {
+    /// Those that run a part of the graph. Each of them receives every publication from the start,
+    /// and an owner's answer waits until it has. An entry point on another node joins them on its
+    /// first place request and receives the complete table before the answer. A stopped or drained
+    /// replica joins after promotion, when it can admit input again.
+    followers: Vec<ClusterNodeName>,
+    /// Those that can hold something of a branch, which an owner asks before it ends one: the nodes
+    /// above, and those that only listen for the graph's input, because records wait there as well.
+    asked: Vec<ClusterNodeName>,
+}
+
+impl ScheduledPeers {
+    fn of(revision: &ExecutionRevision, local_node_id: &ClusterNodeName) -> Self {
+        let mut followers = BTreeSet::new();
+        let mut asked = BTreeSet::new();
+        for node in revision.nodes.values() {
+            for unit in node.units.keys() {
+                followers.extend(node.unit_execution_node(*unit));
+            }
+            asked.extend(node.execution_nodes());
+        }
+        followers.remove(local_node_id);
+        asked.remove(local_node_id);
+        Self {
+            followers: followers.into_iter().cloned().collect(),
+            asked: asked.into_iter().cloned().collect(),
+        }
+    }
 }
 
 impl Runtime {
@@ -163,7 +170,7 @@ impl Runtime {
         let (RegistrySave::Stored | RegistrySave::Superseded) =
             self.persist_partition_registry(owner)?;
         if let Some(service) = service {
-            service.publish(&publication);
+            service.publish(&publication, &self.former_views(service));
         }
         Ok(())
     }
@@ -183,11 +190,10 @@ impl Runtime {
         let stale = self
             .inner
             .parametrizer_partitions
-            .iter()
-            .filter(|service| {
-                &service.key().entity.domain == domain && !expected.contains(service.key())
-            })
-            .map(|service| service.key().clone())
+            .all()
+            .keys()
+            .filter(|key| &key.entity.domain == domain && !expected.contains(key))
+            .cloned()
             .collect::<Vec<_>>();
         for key in stale {
             self.set_partition_service_aside(&key);
@@ -223,7 +229,7 @@ impl Runtime {
         &self,
         key: &DomainNodeUnitRef,
     ) -> Option<Arc<ParametrizerPartitionService>> {
-        let (_, service) = self.inner.parametrizer_partitions.remove(key)?;
+        let service = self.inner.parametrizer_partitions.remove(key)?;
         self.announce_partition_services();
         Some(service)
     }
@@ -243,7 +249,7 @@ impl Runtime {
         subject: &BranchPartitionSubject,
         limit: NonZeroUsize,
         ttl: Duration,
-        peers: &[ClusterNodeName],
+        peers: &ScheduledPeers,
         retained: Option<(Vec<BranchSnapshotEntry<BranchKey>>, u64)>,
     ) -> error_stack::Result<ParametrizerPartition, BranchOwnershipError> {
         let placement = self
@@ -260,10 +266,11 @@ impl Runtime {
             subject.clone(),
             limit,
             ttl,
-            peers.to_vec(),
+            peers.followers.clone(),
             BranchRegistry::new(),
             placement.checkpoint_lineage.clone(),
         );
+        owner.expiry.follow_schedule(&peers.asked);
         let restored = self
             .restorable_branch_lru_snapshot(&placement)
             .change_context(BranchOwnershipError::Restore)?;
@@ -276,8 +283,7 @@ impl Runtime {
             {
                 owner.restore_entry(key, last_ingestion, incarnation);
             }
-            owner.registry.set_version(version);
-            owner.table.version = version;
+            owner.finish_restore(version);
             if let Some(restored) = restored {
                 self.release_restored_branch_lru_snapshot(restored);
             }
@@ -294,8 +300,7 @@ impl Runtime {
                 let key = key.ok_or_else(|| Report::new(BranchOwnershipError::Restore))?;
                 owner.restore_entry(key, last_ingestion, incarnation);
             }
-            owner.registry.set_version(lsm);
-            owner.table.version = lsm;
+            owner.finish_restore(lsm);
             owner.last_persisted_lsm = lsm;
             self.release_restored_branch_lru_snapshot(restored);
         }
@@ -323,16 +328,17 @@ impl Runtime {
     async fn install_scheduled_partition(
         &self,
         partition: &ScheduledPartition<'_>,
-        peers: &[ClusterNodeName],
+        peers: &ScheduledPeers,
         local_node_id: &ClusterNodeName,
     ) -> error_stack::Result<(), BranchOwnershipError> {
         let service_key = partition_key(&partition.subject);
         let runs_here = partition.runs_on(local_node_id);
-        let existing = self
-            .inner
-            .parametrizer_partitions
-            .get(&service_key)
-            .map(|service| service.value().clone());
+        // The clock outlives its generations, so a partition installed while the domain starts
+        // counts by the generation that starts.
+        let clock = self
+            .domain_clock_lifecycle(&partition.subject.domain)
+            .change_context(BranchOwnershipError::Clock)?;
+        let existing = self.inner.parametrizer_partitions.get(&service_key);
         let mut retained = None;
         // Held until the next service is installed, so that no claim ends in an owner that no
         // longer decides.
@@ -352,7 +358,8 @@ impl Runtime {
                     // An ingress node can keep using an existing branch without another place
                     // request. Keep its publication subscription across a revision that leaves this
                     // owner in place.
-                    current.followers.reschedule(peers);
+                    current.followers.reschedule(&peers.followers);
+                    current.expiry.follow_schedule(&peers.asked);
                     return self.enforce_installed_partition_limit(current, Some(existing));
                 }
                 if !runs_here && current.is_none() {
@@ -418,18 +425,23 @@ impl Runtime {
                 existing.clone(),
             );
         }
+        let transition = UnitPartitionTransition::of(partition.node, partition.subject.unit);
         let service = ParametrizerPartitionService::new(
             partition.subject.clone(),
             owner,
             partition.owner.clone(),
             partition.partitioning,
             self.next_branch_place_request(),
-            OwnershipHandoffFreezeState::of_unit(self, service_key),
+            clock,
+            ServiceOrigin {
+                former: self.views_before(&partition.subject, transition.as_ref()),
+                transition,
+                replaced: existing.as_deref(),
+                freeze: OwnershipHandoffFreezeState::of_unit(self, service_key),
+            },
         );
         self.install_partition_service(&service);
-        if runs_here {
-            self.start_parametrizer_partition_maintenance(&service);
-        }
+        self.start_parametrizer_partition_tasks(&service, runs_here);
         Ok(())
     }
 
@@ -472,7 +484,7 @@ impl Runtime {
         local_node_id: &ClusterNodeName,
         kept: &BTreeSet<DomainNodeUnitRef>,
     ) -> error_stack::Result<(), BranchOwnershipError> {
-        let peers = scheduled_peers(revision, local_node_id);
+        let peers = ScheduledPeers::of(revision, local_node_id);
         let mut expected = Vec::new();
         for partition in ScheduledPartition::all_of(revision)? {
             nervix_primitives::task::consume_budget().await;
@@ -616,7 +628,7 @@ impl Runtime {
         };
         let partitions = ScheduledPartition::all_of(revision)
             .change_context_lazy(|| RuntimeError::build_domain_execution(&revision.domain))?;
-        let peers = scheduled_peers(revision, local_node_id);
+        let peers = ScheduledPeers::of(revision, local_node_id);
         let mut outcome = Ok(());
         for partition in &partitions {
             nervix_primitives::task::consume_budget().await;
@@ -652,7 +664,7 @@ impl Runtime {
         &self,
         partition: &ScheduledPartition<'_>,
         revision: &ExecutionRevision,
-        peers: &[ClusterNodeName],
+        peers: &ScheduledPeers,
         local_node_id: &ClusterNodeName,
     ) -> error_stack::Result<(), RuntimeError> {
         let key = partition_key(&partition.subject);

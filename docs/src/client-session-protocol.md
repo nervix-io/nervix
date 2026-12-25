@@ -1709,9 +1709,15 @@ the batch's domain-time snapshot. The selector borrows that executor for the cal
   pseudo-random draw shared by every subscription on the node. A rate of 1 passes every row and a
   rate of 0 passes none.
 - **`BLOCKING`.** A frame waits for room on the session's subscription lane. While it waits, the
-  subscription stops taking batches, and the relay's fan-out waits for it: on the relay owner that
-  holds back the relay itself, including its runtime consumers, and on another node it holds back
-  that node's ordered delivery from the owner, which waits within its relay admission bounds.
+  subscription stops taking batches, and the relay's fan-out waits for it before it goes on to the
+  next batch: on the relay owner that holds back the relay itself, including its runtime consumers,
+  and on another node it holds back that node's ordered delivery from the owner, which waits within
+  its relay admission bounds. The wait lasts only while the branch of the rows takes records, as far
+  as the node [has heard](./data-plane-concurrency.md#what-a-branch-has-in-motion). Once the branch
+  drains, because its [`TTL`](./relay.md#ttl) passed, or is removed, rows that find no room are
+  discarded and counted, and `SubscriptionDeliveryLost` carries the count as soon as the lane has
+  room: before the subscription's next frame, or on its own when no frame follows. Rows that find
+  room are delivered as always, and so is every frame the lane already holds.
 - **`DROPPING`.** A frame that finds the lane full is discarded, and its rows are counted. Before
   the subscription's next rows, the session sends `SubscriptionDeliveryLost` with the count, if that
   report itself finds room; otherwise the next rows are discarded too and counted with the rest.
@@ -1725,13 +1731,16 @@ makes its `DROPPING` ones drop, while replies and session events keep flowing on
 
 The relay owner is the only fan-out source. It delivers each admitted batch to its local
 subscriptions, to every node that advertises interest in the relay, one that has only been silent
-for a moment included, and to its runtime consumers. It
-encodes one Arrow body for the whole subscription fan-out and shares it across nodes; a node that
-also hosts a runtime consumer of the relay receives the batch once, for that consumer, and its
-subscriptions piggyback on that delivery. Each batch reaches a subscription at most once. Delivery
-to a node is ordered per branch; batches of different branches may arrive in a different order than
-the owner published them. The subscription copy carries no acknowledgements, so a subscriber never
-holds back an ingestor's acknowledgement beyond the time its `BLOCKING` backpressure takes.
+for a moment included, and to its runtime consumers. Subscriptions and runtime consumers get a batch
+side by side. A subscription with room therefore shows a batch that a runtime consumer has no room
+for yet, and a subscription without room keeps the batch from no runtime consumer; it holds back the
+batch's acknowledgement and the relay's next batch. The owner encodes one Arrow body for the whole
+subscription fan-out and shares it across nodes; a node that also hosts a runtime consumer of the
+relay receives the batch once, for that consumer, and its subscriptions piggyback on that delivery.
+Each batch reaches a subscription at most once. Delivery to a node is ordered per branch; batches of
+different branches may arrive in a different order than the owner published them. The subscription
+copy carries no acknowledgements, so a subscriber never holds back an ingestor's acknowledgement
+beyond the time its `BLOCKING` backpressure takes.
 
 ### Generations, Endings, And Cleanup
 
@@ -1764,6 +1773,7 @@ protocol reports the losses the server knows of and states which ones it cannot 
 | Loss | Reported to the client |
 | --- | --- |
 | Rows a `DROPPING` subscription discarded | `SubscriptionDeliveryLost` before its next rows. A count still outstanding when the generation ends, or when no further rows follow, is not reported. |
+| Rows a `BLOCKING` subscription had not read when their branch drained or was removed | `SubscriptionDeliveryLost` as soon as the lane has room, whether or not further rows follow, and before the generation's end |
 | Rows whose predicate failed | `SubscriptionRowsSkipped` with `FilterFailed` |
 | A batch without domain time | `SubscriptionRowsSkipped` with `DomainTimeUnavailable` |
 | A batch with a row too large for a frame | `SubscriptionRowsSkipped` with `EncodingFailed` for every selected row of the batch |
@@ -2912,7 +2922,8 @@ The protocol guarantees:
   every sensitive value, and names its branch. Its schema precedes it, and no row of a
   redefined relay reaches a subscription announced under the earlier definition.
 - **Named losses.** A subscription reports the rows the server skipped, the rows a `DROPPING`
-  subscription discarded before its next rows, and its end. The Rust client and its bindings also
+  subscription discarded before its next rows, the rows a `BLOCKING` one had not read when their
+  branch ended, and its end. The Rust client and its bindings also
   report the loss of the session a subscription lived on, and every attempt to restore it that a
   new session refused.
 - **Announced refusals.** A refused open whose recovery is `Announced` is announced exactly once,
@@ -2996,8 +3007,8 @@ The protocol makes a client's view of its own work explicit rather than inferred
   report their typed cause, diagnostics and what the tab waits for only in that tab, leaving REPL
   history intact; see [Web Console](./client-tools-web-console.md). Each node exports `nervix_session_subscriptions`, the
   number of subscription leases it holds per relay, and
-  `nervix_session_subscription_dropped_rows_total`, the rows its `DROPPING` subscriptions discarded,
-  both labeled by `domain` and `relay`; see [Metrics And
+  `nervix_session_subscription_dropped_rows_total`, the rows its subscriptions discarded, both
+  labeled by `domain` and `relay`; see [Metrics And
   Observability](./metrics-and-observability.md#raw-metrics). Skipped rows are reported only to the
   client.
 - **Leadership.** `LeadershipObserved` tells every session which node leads and where to reach it.

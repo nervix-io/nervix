@@ -24,7 +24,7 @@
 
 use std::ops::{Deref, DerefMut};
 
-use nervix_interconnect::{HandoffRelease, RetryEnd};
+use nervix_interconnect::HandoffRelease;
 use nervix_models::{CoordinationIdentity, NodeUnitRef};
 use nervix_primitives::sync::MutexGuard;
 
@@ -93,20 +93,6 @@ impl BranchOwnershipError {
             None => vec![hold_ended],
         };
         Some(awaited)
-    }
-
-    /// Whether the owner that `failure` kept from answering a question may still answer it: only
-    /// the exchange with it failed, and it has not left the cluster. An owner that refused, or one
-    /// this node no longer names, decides nothing for the question before a move ends or another
-    /// owner takes over.
-    pub(in crate::runtime) fn same_owner_may_answer(failure: &Report<Self>) -> bool {
-        let Self::Request = failure.current_context() else {
-            return false;
-        };
-        !matches!(
-            RetryEnd::after(failure),
-            Some(RetryEnd::MemberLeft | RetryEnd::TransportStopped)
-        )
     }
 }
 
@@ -279,7 +265,7 @@ impl Runtime {
     ) -> error_stack::Result<PersistedRuntimeStateEntry, BranchOwnershipError> {
         let key = DomainNodeUnitRef::new(entity.in_domain(domain), unit);
         let service = match self.inner.parametrizer_partitions.get(&key) {
-            Some(service) => service.value().clone(),
+            Some(service) => service,
             None => return Err(Report::new(BranchOwnershipError::Unavailable)),
         };
         let _claiming = service.claims.lock().await;

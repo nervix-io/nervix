@@ -16,21 +16,25 @@
 use meticulous::ResultExt as _;
 use nervix_model_harness::shuttle::check_interleavings;
 
-use super::super::{tests::subject, *};
+use super::super::{
+    tests::{at, clock_at, subject},
+    *,
+};
 
 /// This node's service of a partition that `node-2` owns.
 fn service_of(
     runtime: &Runtime,
     subject: BranchPartitionSubject,
 ) -> Arc<ParametrizerPartitionService> {
-    let freeze = OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject));
+    let origin = ServiceOrigin::on(runtime, &subject);
     ParametrizerPartitionService::new(
         subject,
         None,
         ClusterNodeName::parse("node-2").expect("the check names a valid node"),
         RelayPartitioning::Whole,
         runtime.next_branch_place_request(),
-        freeze,
+        clock_at(at(0)),
+        origin,
     )
 }
 

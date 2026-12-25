@@ -39,10 +39,11 @@ mod application_progress;
 mod authentication;
 mod branch_ownership;
 pub use branch_ownership::{
-    BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal,
+    AskedStanding, BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal,
     BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject,
-    BranchPlaceMode, BranchPublicationRequest, BranchPublicationResponse, BranchTableEntryWire,
-    BranchTablePageRequest, BranchTablePublication, HeldBranchTable,
+    BranchPlaceMode, BranchPublicationRequest, BranchPublicationResponse, BranchReference,
+    BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication, BranchTableStanding,
+    BranchWorkReport, HeldBranchTable,
 };
 pub mod backup;
 mod capability_publication;
@@ -320,6 +321,10 @@ pub struct RelayPayload {
     /// of a partitioned parametrizer, and the relay's one `Single` unit otherwise. An owner admits
     /// an ingress payload only for a unit it owns whose key lands there.
     pub unit: Unit,
+    /// The branch the rows belong to. The receiver counts them in it before it admits them, unless
+    /// they are a session's, for which it only follows how long the branch lasts. `None` when the
+    /// sender knows no branch that has them.
+    pub branch: Option<RelayPayloadBranch>,
     pub key: nervix_models::RemoteBranchKey,
     /// The batch's Arrow IPC body, encoded once and shared. Every destination in a fanout and
     /// every retry of one delivery carries this same allocation, charged once, and writes a slice
@@ -328,6 +333,23 @@ pub struct RelayPayload {
     pub metadata: Vec<RemoteRuntimeRecordMetadata>,
     pub acks: Vec<Option<RemoteAckRegistration>>,
     pub admission: Option<RemoteAckRegistration>,
+}
+
+/// The lifetime of the branch that a payload's rows belong to, and where the rows came from.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayPayloadBranch {
+    /// Which of the key's successive branches holds the rows.
+    pub incarnation: u64,
+    pub origin: RelayRowsOrigin,
+}
+
+/// Where a branch's rows came from, which decides whether they keep its `TTL` from counting.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RelayRowsOrigin {
+    /// The branch accepted them, or made them of what it accepted.
+    Accepted,
+    /// The branch made them by itself, as a generator does.
+    Generated,
 }
 
 /// The stable position of one relay batch in its sender-owned logical channel.

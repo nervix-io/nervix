@@ -36,6 +36,7 @@ use super::{
 mod channels;
 #[path = "relay_sizing_position.rs"]
 mod sizing_position;
+pub(super) use channels::SubscriptionChannels;
 use channels::{RelayBranchChannels, RelayChannels};
 pub(super) use sizing_position::UnusedRelayPosition;
 #[path = "relay_owner_routes.rs"]
@@ -47,8 +48,12 @@ mod remote_consumers;
 #[path = "relay_boundary_routed.rs"]
 mod routed;
 pub(super) use routed::{
-    RemoteRuntimeConsumer, RoutedDelivery, RuntimeConsumerDispatch, routed_payload,
+    RemoteRuntimeConsumer, RoutedDelivery, RuntimeConsumerDispatch, payload_branch, routed_payload,
 };
+
+#[path = "relay_boundary_hand_on.rs"]
+mod hand_on;
+use hand_on::HandOn;
 
 #[path = "relay_boundary_owner_delivery.rs"]
 mod owner_delivery;
@@ -934,7 +939,7 @@ impl RelayConsumerFanout {
         if self.subscriptions.receiver_count() == 0 {
             return;
         }
-        self.subscriptions.broadcast(batch.detached()).await;
+        self.subscriptions.broadcast(batch.for_sessions()).await;
     }
 
     pub(super) async fn dispatch_runtime_consumers(
@@ -1721,7 +1726,7 @@ impl RelayBoundaryServices {
         snapshot: StdArc<crate::runtime::SubscriptionInterestIndex>,
         domain: &DomainName,
         relay: &RelayName,
-    ) -> StdArc<channels::SubscriptionChannels> {
+    ) -> StdArc<SubscriptionChannels> {
         self.channels
             .bind_relay(branch, unit)
             .subscriptions(snapshot, domain, relay)
@@ -1808,8 +1813,15 @@ impl RelayBoundaryServices {
         let held_messages = self.fanout.held_messages();
         held_messages.claim_borrowed(batch);
         let held_bytes = batch.held_bytes();
+        // A session keeps no branch alive, so a batch that only sessions read is in motion no
+        // longer once the relay has it.
+        let only_sessions_read = self.only_sessions_read(unit);
         match buffer.batches.publication().try_broadcast_with(|| {
-            let mut held = batch.attached();
+            let mut held = if only_sessions_read {
+                batch.attached_for_sessions()
+            } else {
+                batch.attached()
+            };
             held.claimed = true;
             held.relay_hold =
                 RelayHeldMessages::admit_local(held_messages, held.message_count(), held_bytes);
@@ -1858,6 +1870,7 @@ impl RelayBoundaryServices {
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
+        channels: &SubscriptionChannels,
         batch: &RelayRecordBatch,
     ) {
         let Some(dispatcher) = &self.remote_dispatcher else {
@@ -1870,14 +1883,7 @@ impl RelayBoundaryServices {
             .map(|consumer| consumer.node_id.clone())
             .collect::<BTreeSet<_>>();
         dispatcher
-            .dispatch_subscription_fanout(
-                self,
-                domain,
-                relay,
-                unit,
-                &batch.detached(),
-                &excluded_nodes,
-            )
+            .dispatch_subscription_fanout(channels, domain, relay, unit, batch, &excluded_nodes)
             .await;
     }
 
@@ -2009,9 +2015,22 @@ impl RelayBoundaryServices {
         self.dormant_unit_fan_in(mode, unit)
     }
 
+    /// Whether only sessions read what `unit` of the relay accepts now. The caller holds the
+    /// relay's dispatch gates, behind which a swap changes the consumers.
+    fn only_sessions_read(&self, unit: Unit) -> bool {
+        let read_here = [AckMode::Attached, AckMode::Detached]
+            .into_iter()
+            .any(|mode| self.counted_unit_runtime_consumers(mode, unit) > 0);
+        !read_here
+            && self
+                .remote_runtime_consumers
+                .load()
+                .iter()
+                .all(|consumer| consumer.mode_for(unit).is_none())
+    }
+
     /// The runtime consumers of `mode` a publication to `unit` counts on: those of the whole
     /// relay and those of the unit.
-    #[cfg(all(test, feature = "testing"))]
     pub(super) fn counted_unit_runtime_consumers(&self, mode: AckMode, unit: Unit) -> usize {
         let whole = match mode {
             AckMode::Attached => &self.attached_runtime_consumer_count,
@@ -2155,7 +2174,7 @@ impl RelayBoundaryServices {
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
-        batch: &RelayRecordBatch,
+        batch: &mut RelayRecordBatch,
         fault_injection: &ConfiguredFaultInjection,
         owner_stop: &watch::Receiver<bool>,
     ) -> RelayDispatchResult {
@@ -2173,34 +2192,22 @@ impl RelayBoundaryServices {
                 return refused;
             }
         };
-        self.fanout_local_subscriptions(batch).await;
-        self.fanout_remote_subscriptions(domain, relay, unit, batch)
-            .await;
-        if let Err(failed) = self
-            .dispatch_local_runtime_consumers(RuntimeConsumerDispatch::Owner, unit, batch)
-            .await
-        {
-            batch.ack_success();
-            return Err(failed);
+        // Only sessions read the relay when it took the batch, and a change has given it a consumer
+        // since.
+        if batch.is_left_to_sessions() && !self.only_sessions_read(unit) {
+            batch.return_to_branch();
         }
-        let result = self
-            .dispatch_remote_runtime_consumers(domain, unit, batch)
-            .await;
-        batch.ack_success();
-        result
+        self.hand_on(HandOn::ToCluster { domain, relay }, unit, batch)
+            .await
     }
 
-    /// Hands a batch another node's relay owner routed here to the runtime consumers this node runs
-    /// for the relay. A batch that carries record acknowledgements fails them when no attached
-    /// consumer of the relay runs here any more, so its source delivers it again along the owner's
-    /// current routes rather than committing a record no consumer processed.
     /// Retains a routed batch before its transport admission is acknowledged. Creating this
     /// future counts the batch immediately; completing or dropping it hands the batch on.
     #[cfg(test)]
     pub(super) fn inject_remote_message<'a>(
         &'a self,
         unit: Unit,
-        batch: &'a RelayRecordBatch,
+        batch: &'a mut RelayRecordBatch,
     ) -> impl std::future::Future<Output = RelayDispatchResult> + 'a {
         let received = self.begin_received_admission(unit);
         async move {
@@ -2215,14 +2222,19 @@ impl RelayBoundaryServices {
         RelayReceivedAdmission::new(self.transit_for_unit(unit))
     }
 
+    /// Hands a batch another node's relay owner routed here to this node's readers of the relay, and
+    /// answers the batch's own share. A batch that carries record acknowledgements fails them when
+    /// no attached consumer of the relay runs here any more, so its source delivers it again along
+    /// the owner's current routes rather than committing a record no consumer processed.
     pub(super) async fn dispatch_routed_message(
         &self,
         unit: Unit,
-        batch: &RelayRecordBatch,
+        batch: &mut RelayRecordBatch,
     ) -> RelayDispatchResult {
         // A batch routed for a relay a drop removed here counts as done, as everything the
         // relay's dropped consumers held does.
         if self.is_dropped() {
+            batch.ack_success();
             return Ok(());
         }
         // A routed delivery keeps refusing while a swap here holds hand-on back: it holds
@@ -2239,9 +2251,7 @@ impl RelayBoundaryServices {
         } else {
             None
         };
-        self.fanout_local_subscriptions(batch).await;
-        self.dispatch_local_runtime_consumers(RuntimeConsumerDispatch::Routed, unit, batch)
-            .await
+        self.hand_on(HandOn::ToThisNode, unit, batch).await
     }
 }
 
@@ -2480,7 +2490,7 @@ impl Runtime {
         unit: Unit,
         services: &RelayBoundaryServices,
         branches: &mut RelayOwnerBranchState,
-        batch: &RelayRecordBatch,
+        batch: &mut RelayRecordBatch,
     ) -> RelayDispatchResult {
         // A drop removed the relay with every consumer of it, so what its owner still holds is
         // released as done rather than handed on.
@@ -2519,6 +2529,14 @@ impl Runtime {
         self.inner
             .fault_injection
             .mark_owner_relay_fanout_complete(domain);
+        self.tell_readers_of_ended_branch(
+            domain,
+            relay,
+            unit,
+            branches.parametrizer.as_ref(),
+            batch,
+        )
+        .await;
         // The channels this delivery bound here belong to a branch the partition has removed, so
         // they end with the delivery rather than wait for a removal this owner has already seen.
         if matches!(branch, RelayOwnerBatchBranch::Removed) {
@@ -2718,7 +2736,7 @@ impl Runtime {
                         branches.follow_partition(&runtime, &domain, unit, &services);
                     }
                     batch = receiver.recv_held() => {
-                        let Some(batch) = batch else {
+                        let Some(mut batch) = batch else {
                             break;
                         };
                         let _completion = services.begin_owner_batch_completion(unit);
@@ -2729,7 +2747,7 @@ impl Runtime {
                                 unit,
                                 &services,
                                 &mut branches,
-                                &batch,
+                                &mut batch,
                             )
                             .await
                             .discarded(
@@ -2754,7 +2772,7 @@ impl Runtime {
                 .await;
             loop {
                 nervix_primitives::task::consume_budget().await;
-                let batch = match receiver.receiver.try_recv() {
+                let mut batch = match receiver.receiver.try_recv() {
                     RelayTryRecv::Batch(batch) => batch,
                     RelayTryRecv::Empty | RelayTryRecv::Closed => {
                         break;
@@ -2768,7 +2786,7 @@ impl Runtime {
                         unit,
                         &services,
                         &mut branches,
-                        &batch,
+                        &mut batch,
                     )
                     .await
                     .discarded(
@@ -2790,7 +2808,7 @@ impl Runtime {
     }
 }
 
-/// Waits for the parametrizer partition of `unit` to publish a removal or a drain, or to replace
+/// Waits for the parametrizer partition of `unit` to publish a removal or a release, or to replace
 /// this node's view of its table. A schedule change can replace the partition's service while the
 /// relay unit's task keeps running; the task then follows the service that replaced it, and acts
 /// on the replacement as on a change. An unparametrized relay follows nothing.

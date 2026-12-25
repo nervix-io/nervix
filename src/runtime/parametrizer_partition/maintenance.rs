@@ -21,6 +21,8 @@ use crate::runtime::DomainClockLifecycle;
 enum MaintenanceWake {
     /// An expiry scan or a snapshot is due, or the node's own save moved on.
     Look,
+    /// A node finished the last it had of a draining branch.
+    BranchFinished,
     /// A capture of this node's state ended.
     CaptureEnded,
     /// Membership lists nodes again that it did not list before. Followers may be among them.
@@ -37,6 +39,27 @@ async fn members_returned(returns: &mut Option<MemberReturns>) {
 }
 
 impl Runtime {
+    /// Start what an installed service does by itself: the maintenance of the partition its owner
+    /// decides, or this node's reports to the owner on another node.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "installation or rollback starts the tasks of one partition service once"
+        )
+    )]
+    pub(super) fn start_parametrizer_partition_tasks(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        has_owner: bool,
+    ) {
+        if has_owner {
+            self.start_parametrizer_partition_maintenance(service);
+        } else {
+            self.start_finished_branch_reports(service);
+        }
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -73,11 +96,12 @@ impl Runtime {
             ));
             return false;
         }
+        let former = self.former_views(service);
         if let Err(error) = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "each persisted partition removal is sent once to this partition's followers, and one \
              that did not take it gets the complete table later",
-            service.publish_table(owner, Some(&publication), self),
+            service.publish_table(owner, Some(&publication), &former, self),
         )
         .await
         {
@@ -86,6 +110,39 @@ impl Runtime {
             ));
         }
         true
+    }
+
+    /// Send the owner's whole table to every follower within reach that missed a decision, began to
+    /// follow or ran no graph when it was told last. Returns whether each of them that runs graphs
+    /// has the table now.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each maintenance tick looks for a follower that is behind the owner's table"
+        )
+    )]
+    async fn resynchronize_partition_followers(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        owner: &mut ParametrizerPartition,
+    ) -> bool {
+        let published = nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a follower that missed a branch-table revision, was out of reach for it or ran no \
+             graph when it was told last gets the complete table on the next maintenance tick",
+            service.tell_followers_behind(owner, || self.former_views(service), self),
+        )
+        .await;
+        match published {
+            Ok(()) => true,
+            Err(error) => {
+                self.events().report_error(format!(
+                    "failed to resynchronize parametrizer partition followers: {error}"
+                ));
+                false
+            }
+        }
     }
 
     /// Takes over what the partitions of the previous count still hold for this one, in one turn:
@@ -316,7 +373,7 @@ impl Runtime {
             nervix::lifecycle_call,
             "a follower that was out of reach for a branch-table revision gets the complete table \
              once, as soon as it is back",
-            service.tell_followers_behind(owner, self),
+            service.tell_followers_behind(owner, || self.former_views(service), self),
         )
         .await
         {
@@ -369,6 +426,9 @@ impl Runtime {
         let scan_interval = self.inner.branch_expiration_scan_interval;
         let snapshot_interval = self.state_snapshot_interval();
         let maintenance_interval = scan_interval.min(snapshot_interval);
+        // The notices to the nodes whose sessions read the partition's branches end with this task,
+        // as its offers do.
+        let notices = self.start_reader_notices(service);
         let clock = match self.bind_domain_clock(&domain) {
             Ok(clock) => clock,
             Err(error) => {
@@ -376,6 +436,8 @@ impl Runtime {
                     "failed to bind parametrizer partition clock in domain '{}': {error:#}",
                     domain.as_str(),
                 ));
+                // No branch expires without a clock, but the limit goes on evicting.
+                *service.maintenance.lock() = Some(notices);
                 return;
             }
         };
@@ -389,16 +451,18 @@ impl Runtime {
         // The offers of the registry as branches are created end with this task, so whatever stops
         // or replaces the maintenance ends them too.
         let offers = self.start_partition_lifecycle_offers(service);
+        let finished = service.finished.clone();
         #[cfg_attr(
             nervix_lint,
             nervix::context(
                 recurring,
                 reason = "one partition maintenance tick at the shorter declared expiry scan or \
-                          snapshot cadence"
+                          snapshot cadence, and one look at the draining branches a node finished"
             )
         )]
         let task = nervix_primitives::task::spawn(async move {
             let _offers = offers;
+            let _notices = notices;
             let mut node_save = runtime.inner.node_save.subscribe();
             let mut next_expiration_scan = Instant::now() + scan_interval;
             let mut next_snapshot = Instant::now() + snapshot_interval;
@@ -407,6 +471,7 @@ impl Runtime {
                 if node_save.borrow().is_saving() {
                     break;
                 }
+                nervix_primitives::task::consume_budget().await;
                 // A tick is due one interval after the last one ended. Any other wake leaves it due
                 // when it was.
                 let due = *next_tick.get_or_insert_with(|| Instant::now() + maintenance_interval);
@@ -420,6 +485,7 @@ impl Runtime {
                         MaintenanceWake::Look
                     },
                     _ = node_save.changed() => MaintenanceWake::Look,
+                    () = finished.notified() => MaintenanceWake::BranchFinished,
                     _ = capture_ends.changed() => MaintenanceWake::CaptureEnded,
                     () = members_returned(&mut member_returns) => MaintenanceWake::MembersReturned,
                 };
@@ -434,6 +500,13 @@ impl Runtime {
                 }
                 match wake {
                     MaintenanceWake::Look => {}
+                    MaintenanceWake::BranchFinished => {
+                        // Input for the key of a draining branch waits until the branch is
+                        // removed, so a branch a node just finished is looked at before the next
+                        // scan.
+                        runtime.expire_branches(&service, None).await;
+                        continue;
+                    }
                     MaintenanceWake::CaptureEnded => {
                         // The keys that this node's capture held back wait for no tick.
                         runtime.claim_moved_keys(&service, &lifecycle).await;
@@ -445,40 +518,37 @@ impl Runtime {
                     }
                 }
                 let scan_due = Instant::now() >= next_expiration_scan;
-                let snapshot = if scan_due {
+                let now = if scan_due {
                     match clock.snapshot() {
-                        Ok(snapshot) => Some(snapshot),
+                        Ok(snapshot) => Some(snapshot.now()),
                         Err(_) => break,
                     }
                 } else {
                     None
                 };
+                {
+                    let mut installed = match runtime.partition_owner_readiness(&service).await {
+                        OwnerReadiness::Decides(owner) => owner,
+                        // Nothing is decided while a move holds a copy of the registry, and nobody
+                        // asks a replaced owner. The next tick finds out where this one stands.
+                        OwnerReadiness::Rests | OwnerReadiness::NotOwner => continue,
+                    };
+                    let owner = &mut *installed;
+                    let _backup_publication = runtime.backup_publication(&owner.subject.domain);
+                    runtime
+                        .resynchronize_partition_followers(&service, owner)
+                        .await;
+                }
+                runtime.expire_branches(&service, now).await;
+                if scan_due {
+                    next_expiration_scan = Instant::now() + scan_interval;
+                }
                 let mut installed = match runtime.partition_owner_readiness(&service).await {
                     OwnerReadiness::Decides(owner) => owner,
-                    OwnerReadiness::Rests => {
-                        // Activity waits with everything else while the owner rests. It is reported
-                        // as soon as the move ends, so no branch may expire before that is recorded.
-                        next_expiration_scan = Instant::now() + scan_interval;
-                        continue;
-                    }
-                    // The next tick finds out whether this maintenance is still wanted.
-                    OwnerReadiness::NotOwner => continue,
+                    OwnerReadiness::Rests | OwnerReadiness::NotOwner => continue,
                 };
                 let owner = &mut *installed;
                 let backup_publication = runtime.backup_publication(&owner.subject.domain);
-                if let Some(publication) =
-                    snapshot.and_then(|snapshot| owner.expire(snapshot.now()))
-                    && !runtime
-                        .publish_partition_removals(
-                            &service,
-                            owner,
-                            publication,
-                            BranchEvictionReason::Ttl,
-                        )
-                        .await
-                {
-                    continue;
-                }
                 if owner.limit_needs_trim
                     && let Some(publication) = owner.trim_to_limit(None)
                     && !runtime
@@ -492,26 +562,16 @@ impl Runtime {
                 {
                     continue;
                 }
-                if scan_due {
-                    next_expiration_scan = Instant::now() + scan_interval;
-                }
                 if let Err(error) = runtime.persist_partition_registry(owner) {
                     runtime.events().report_error(format!(
                         "failed to persist parametrizer partition before handoff: {error:#}"
                     ));
                     continue;
                 }
-                if let Err(error) = nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "a follower that missed a branch-table revision, or ran no graph when it was \
-                     told last, gets the complete table on the next maintenance tick",
-                    service.tell_followers_behind(owner, &runtime),
-                )
-                .await
+                if !runtime
+                    .resynchronize_partition_followers(&service, owner)
+                    .await
                 {
-                    runtime.events().report_error(format!(
-                        "failed to resynchronize parametrizer partition followers: {error}"
-                    ));
                     // The old holder keeps a moved key until the new owner's complete
                     // table is visible to every running follower.
                     continue;

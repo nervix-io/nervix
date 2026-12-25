@@ -143,7 +143,7 @@ fn shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_remo
                 let remover = nervix_primitives::task::spawn(async move {
                     partition.publish(2, [(tenant("acme"), 1, BranchDecisionKind::Remove)]);
                 });
-                let batch = RelayRecordBatch::single(
+                let mut batch = RelayRecordBatch::single(
                     test_schema(&[]),
                     acme.clone(),
                     test_runtime_row([]),
@@ -157,7 +157,7 @@ fn shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_remo
                         Unit::SINGLE,
                         &services,
                         &mut branches,
-                        &batch,
+                        &mut batch,
                     )
                     .await
                     .assured("the owner delivers the batch");

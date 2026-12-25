@@ -31,14 +31,15 @@ use nervix_wasm::CompiledWasmProcessor;
 use ordered_float::OrderedFloat;
 
 use super::{
-    BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchKey, BranchRuntime,
-    BranchScope, CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest,
-    CorrelatorBranchState, DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot,
-    HeldReordererBatch, HeldRowSchemas, HeldRowsCopy, HeldRowsJournal, HeldRowsSnapshot,
-    KeyPartErrors, PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
-    ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RuntimeFlushPolicy,
-    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming,
-    WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState,
+    BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchHold, BranchKey,
+    BranchRuntime, BranchScope, BranchWork, CompiledDeduplicatorKeyProgram,
+    CompiledProgramWithMaterializedInterest, CorrelatorBranchState, DeduplicatorKeyspace,
+    DomainClock, DomainExecutionSnapshot, HeldReordererBatch, HeldRowSchemas, HeldRowsCopy,
+    HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors, PendingMaterializedBatch,
+    RelayBoundaryServices, RelayMessage, RelayRecordBatch, ReplicatedWasmProcessorState,
+    ReplicatedWindowProcessorState, RowAcks, RuntimeFlushPolicy, RuntimeInputCollectPolicy,
+    RuntimeInputCollector, SharedRemoteAckTiming, WasmGuestStateResetFence, WasmLiveInstance,
+    WindowAccumulatorPlan, WindowProcessorState, WorkOrigin,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
@@ -137,22 +138,54 @@ pub(super) struct WasmAckContext {
 /// A new row carries no share of the rows it was computed from, as a window's result carries none
 /// of the rows the window answered as it took them in. Its root counts on the domain's tracker
 /// while the row is in motion, so a drain waits for it, and nobody waits for its outcome, as
-/// nobody waits for a generator's row.
+/// nobody waits for a generator's row. Its branch counts it too, until it is answered.
 #[derive(Debug, Clone)]
 pub(super) struct NewRowRoots {
     tracker: Arc<AckRootTracker>,
+    /// What the branch has in motion on this node. A branch no parametrizer made has no count.
+    work: Option<BranchWork>,
 }
 
 impl NewRowRoots {
-    pub(super) fn new(tracker: Arc<AckRootTracker>) -> Self {
-        Self { tracker }
+    pub(super) fn new(tracker: Arc<AckRootTracker>, work: Option<BranchWork>) -> Self {
+        Self { tracker, work }
     }
 
-    /// The acknowledgement set of one new row.
-    pub(super) fn start(&self) -> AckSet {
-        let (acks, _unobserved) = AckSet::tracked_root(Arc::clone(&self.tracker));
+    /// Count what the branch is about to make at a time of its own, with no input at hand, for as
+    /// long as it is at it.
+    pub(super) fn begin(&self, origin: WorkOrigin) -> OwnOutput {
+        let Some(work) = &self.work else {
+            return OwnOutput::Begun(None);
+        };
+        match work.start(origin) {
+            Some(making) => OwnOutput::Begun(Some(making)),
+            None => OwnOutput::Refused,
+        }
+    }
+
+    /// Whether [`Self::begin`] would let the branch make something now.
+    pub(super) fn may_begin(&self) -> bool {
+        self.work.as_ref().is_none_or(BranchWork::is_living)
+    }
+
+    /// The acknowledgement set of one new row, made of what `origin` names.
+    pub(super) fn start(&self, origin: WorkOrigin) -> AckSet {
+        let (mut acks, _unobserved) = AckSet::tracked_root(Arc::clone(&self.tracker));
+        if let Some(work) = &self.work {
+            acks.hold(work.carry_on(origin));
+        }
         acks
     }
+}
+
+/// Whether a branch may make something new at a time of its own: a window that closes by its
+/// duration, or a guest that asked for a timeout.
+pub(super) enum OwnOutput {
+    /// It may, and is counted for as long as this hold exists. A branch no parametrizer made has
+    /// no count.
+    Begun(Option<BranchHold>),
+    /// The branch is draining or removed, so it makes nothing new.
+    Refused,
 }
 
 /// Why a WASM branch answered an input its guest still held as not processed: the branch ended,
@@ -1432,7 +1465,17 @@ pub(super) struct WindowFlushContext<'a> {
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) materialized_state: &'a [nervix_models::MaterializedStateDependency],
     pub(super) result_roots: &'a NewRowRoots,
+    pub(super) closing: WindowClosing,
     pub(super) execution_now: Timestamp,
+}
+
+/// What makes a window look at whether it is full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WindowClosing {
+    /// A row the branch counts, which the window has just taken in.
+    ByInput,
+    /// Time alone, so an ending branch leaves the window as it is.
+    ByTime,
 }
 
 pub(super) struct JunctionFlushContext<'a> {
@@ -1641,12 +1684,19 @@ impl std::fmt::Display for ProgramName {
 /// held. Whoever reports the failure resolves them through the node's error policy.
 pub(super) struct PlannedGeneralFailure {
     pub(super) error: Report<PlannedGeneralError>,
-    pub(super) acks: Vec<AckSet>,
+    pub(super) acks: RowAcks,
 }
 
 impl PlannedGeneralFailure {
-    pub(super) fn new(error: Report<PlannedGeneralError>, acks: Vec<AckSet>) -> Self {
-        Self { error, acks }
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the batch's acknowledgements become its rows' without waiting")
+    )]
+    pub(super) fn new(error: Report<PlannedGeneralError>, acks: impl Into<RowAcks>) -> Self {
+        Self {
+            error,
+            acks: acks.into(),
+        }
     }
 
     /// The class of the failure, from the planning step it names.

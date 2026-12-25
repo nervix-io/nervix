@@ -13,6 +13,164 @@
 use super::*;
 use crate::runtime::parametrizer_partition::FollowedBranch;
 
+/// The two ways a node hands a batch on to its readers.
+#[derive(Debug, Clone, Copy)]
+enum HandedOnBy {
+    /// The relay's owner runs on this node.
+    Owner,
+    /// The owner runs on another node, which routed the batch here.
+    RoutedDelivery,
+}
+
+impl HandedOnBy {
+    const EACH: [Self; 2] = [Self::Owner, Self::RoutedDelivery];
+
+    async fn hand_on(
+        self,
+        services: &RelayBoundaryServices,
+        batch: &mut RelayRecordBatch,
+    ) -> RelayDispatchResult {
+        match self {
+            Self::Owner => {
+                services
+                    .fanout_owner_batch(
+                        &domain("default"),
+                        &named("orders"),
+                        Unit::SINGLE,
+                        batch,
+                        &ConfiguredFaultInjection::default(),
+                        &watch::channel(false).1,
+                    )
+                    .await
+            }
+            Self::RoutedDelivery => services.inject_remote_message(Unit::SINGLE, batch).await,
+        }
+    }
+}
+
+/// Whoever looks for the reason why a stream is stuck watches its relay, so a session gets the
+/// batch that a runtime consumer has no room for while the relay still waits with it.
+#[nervix_primitives::test]
+async fn a_session_gets_the_batch_that_a_runtime_consumer_has_no_room_for() {
+    for handed_on_by in HandedOnBy::EACH {
+        let services = test_relay_boundary_services();
+        let mut session = services.subscription_receiver();
+        let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+        handed_on_by
+            .hand_on(&services, &mut quiesce_test_batch())
+            .await
+            .expect("both readers have room for a first batch");
+        session
+            .recv()
+            .await
+            .expect("the session reads the first batch");
+
+        let mut second = quiesce_test_batch();
+        let mut handing_on = std::pin::pin!(handed_on_by.hand_on(&services, &mut second));
+        assert!(
+            futures_util::poll!(&mut handing_on).is_pending(),
+            "{handed_on_by:?}: the consumer has not taken the first batch yet"
+        );
+        assert!(
+            matches!(session.try_recv(), RelayTryRecv::Batch(_)),
+            "{handed_on_by:?}: the session gets the batch the relay waits with"
+        );
+
+        consumer
+            .recv()
+            .await
+            .expect("the consumer takes the first batch");
+        timeout(Duration::from_secs(1), handing_on)
+            .await
+            .expect("the consumer has room again")
+            .expect("the consumer takes the second batch");
+        consumer
+            .recv()
+            .await
+            .expect("the consumer reads the second batch");
+    }
+}
+
+/// A session that reads nothing holds back a batch's answer, and whoever hands the batch on. The
+/// runtime consumer gets the batch all the same, and the branch stops counting it.
+#[nervix_primitives::test]
+async fn a_session_that_reads_nothing_holds_back_an_answer_but_no_consumer_and_no_branch() {
+    for handed_on_by in HandedOnBy::EACH {
+        let services = test_relay_boundary_services();
+        let mut session = services.subscription_receiver();
+        let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+        handed_on_by
+            .hand_on(&services, &mut quiesce_test_batch())
+            .await
+            .expect("both readers have room for a first batch");
+        consumer
+            .recv()
+            .await
+            .expect("the consumer takes the first batch");
+
+        let acme = counted_branch("acme");
+        let (mut acks, completion) = AckSet::root();
+        acks.hold(
+            acme.start(WorkOrigin::Accepted)
+                .expect("a living branch takes input"),
+        );
+        let mut second = RelayRecordBatch::single(
+            test_schema(&[("value", ParseAsType::I64)]),
+            string_branch_key("tenant", "acme"),
+            test_runtime_row([("value".to_string(), RuntimeValue::I64(2))]),
+            acks,
+        )
+        .expect("one row of the relay's schema forms a batch");
+        let mut handing_on = std::pin::pin!(handed_on_by.hand_on(&services, &mut second));
+        assert!(
+            futures_util::poll!(&mut handing_on).is_pending(),
+            "{handed_on_by:?}: the session has not read the first batch yet"
+        );
+        let taken = timeout(Duration::from_secs(1), consumer.recv())
+            .await
+            .expect("the consumer does not wait for the session")
+            .expect("the consumer takes the second batch");
+        assert!(
+            acme.read().accepted,
+            "{handed_on_by:?}: the consumer has the batch in motion in its branch"
+        );
+        taken.ack_success();
+        drop(taken);
+        assert!(
+            futures_util::poll!(&mut handing_on).is_pending(),
+            "{handed_on_by:?}: the session still holds back the relay's next batch"
+        );
+        assert!(
+            !acme.read().accepted,
+            "{handed_on_by:?}: the branch does not wait for the session"
+        );
+        let mut answer = std::pin::pin!(completion.wait());
+        assert!(
+            futures_util::poll!(&mut answer).is_pending(),
+            "{handed_on_by:?}: the source hears nothing before the session has the batch"
+        );
+
+        session
+            .recv()
+            .await
+            .expect("the session reads the first batch");
+        timeout(Duration::from_secs(1), handing_on)
+            .await
+            .expect("the session has room again")
+            .expect("the consumer took the second batch");
+        assert_eq!(
+            timeout(Duration::from_secs(1), answer)
+                .await
+                .expect("both readers have the batch"),
+            AckOutcome::Ack
+        );
+        session
+            .recv()
+            .await
+            .expect("the session reads the second batch");
+    }
+}
+
 fn notification_schedule(domain: &DomainName, relay: Option<bool>) -> ScheduledDomain {
     let schema = named::<SchemaName>("notification");
     let mut nodes = Vec::new();
@@ -304,6 +462,7 @@ async fn a_payload_for_a_relay_this_node_has_not_instantiated_names_its_domain_a
         domain: target.clone(),
         relay: relay.clone(),
         unit: Unit::SINGLE,
+        branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: batch_ipc.clone(),
         metadata: Vec::new(),

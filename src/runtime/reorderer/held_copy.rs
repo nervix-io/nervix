@@ -31,6 +31,7 @@ use nervix_execution::CooperativeUnits;
 use super::*;
 use crate::runtime::{
     branch_listing::{BranchListing, HeldRelease},
+    branch_work::WorkOrigin,
     reorderer_state::{HeldRoute, HeldRowSchemas, ReordererGeneration, ReplicatedReordererState},
 };
 
@@ -69,8 +70,9 @@ pub(in crate::runtime) struct ResumedRowTarget<'a> {
     pub(in crate::runtime) clock: &'a DomainClock,
     /// The domain's time as the branch continues.
     pub(in crate::runtime) snapshot: &'a DomainExecutionSnapshot,
-    /// Where every row starts an acknowledgement root of its own. The share the row carried
-    /// belonged to a source that was answered already, or that sends the row again.
+    /// Where every row starts an acknowledgement root of its own and is counted in its branch. The
+    /// share the row carried belonged to a source that was answered already, or that sends the row
+    /// again.
     pub(in crate::runtime) roots: &'a NewRowRoots,
     pub(in crate::runtime) routes: &'a mut [RelayProcessorOutputNode],
     pub(in crate::runtime) buffers: &'a mut [ReordererOutputBuffer],
@@ -195,7 +197,9 @@ impl HeldRowsCopy {
             let mut acks = Vec::with_capacity(rows);
             for _ in 0..rows {
                 units.item().await;
-                acks.push(target.roots.start());
+                // The copy does not say which rows the branch's own generator made. All of them count
+                // as accepted, so the branch lives until the last one is through.
+                acks.push(target.roots.start(WorkOrigin::Accepted));
             }
             let batch = RelayRecordBatch::from_runtime_batch(
                 Arc::clone(self.schemas.input()),

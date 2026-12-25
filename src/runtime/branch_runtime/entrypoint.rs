@@ -203,8 +203,9 @@ impl IngestorRouteTask {
         true
     }
 
-    /// Learns the branch of `batch` before the route buffers it: a branch this node knows is told
-    /// that it took input, and any other key is placed by the owner of its partition first.
+    /// Learns the branch of `batch`, and counts the batch in it, before the route buffers it: a
+    /// branch this node knows is told that it took input, and any other key is placed by the owner
+    /// of its partition first.
     async fn admit(
         &self,
         batch: RelayRecordBatch,
@@ -237,14 +238,14 @@ impl IngestorRouteTask {
             accepted_at,
             ending,
         };
-        let mut decision =
+        let mut counted =
             self.runtime_handle
-                .entrypoint_branch_incarnation(&self.domain, parametrizer, key);
-        while let Ok(Some(incarnation)) = decision {
+                .count_entrypoint_input(&self.domain, parametrizer, key);
+        while let Ok(Some(hold)) = counted {
             nervix_primitives::task::consume_budget().await;
-            match question.report(incarnation).await {
+            match question.report(hold).await {
                 ReportedActivity::Settled(branch) => return self.settle(batch, None, branch),
-                ReportedActivity::Changed(current) => decision = current,
+                ReportedActivity::Changed(current) => counted = current,
             }
         }
         // The source may have delivered several records in one input. Only the first record and its
@@ -273,8 +274,8 @@ impl IngestorRouteTask {
         remainder: Option<RelayRecordBatch>,
         branch: RouteBranch,
     ) -> AdmittedBatch {
-        match branch {
-            RouteBranch::Held(_) => {}
+        let hold = match branch {
+            RouteBranch::Held(hold) => hold,
             RouteBranch::Unnamed(error) => {
                 for refused in std::iter::once(&first).chain(&remainder) {
                     refuse_unnamed_batch(&self.domain, &self.ingestor, refused, &error);
@@ -284,29 +285,31 @@ impl IngestorRouteTask {
             RouteBranch::Enforced => {
                 return AdmittedBatch::Enforced(std::iter::once(first).chain(remainder).collect());
             }
-        }
-        let Some(remainder) = remainder else {
-            return AdmittedBatch::Buffer(first);
         };
-        // The owner waited for only the first record. Once it answers, keep the existing branch
-        // batch together so downstream processors and emitters see the same batch shape they saw
-        // before this wait.
-        let acks = first
-            .acks
-            .iter()
-            .chain(remainder.acks.iter())
-            .cloned()
-            .collect::<Vec<_>>();
-        match RelayRecordBatch::concat(vec![first, remainder]) {
-            Ok(batch) => AdmittedBatch::Buffer(batch),
-            Err(error) => {
-                self.handle_batch_failure(
-                    &acks,
-                    &error.change_context(BranchEntrypointError::PrepareBranchBatch),
-                );
-                AdmittedBatch::Answered
-            }
+        let mut batch = first;
+        if let Some(remainder) = remainder {
+            // The owner waited for only the first record. Once it answers, keep the existing branch
+            // batch together so downstream processors and emitters see the same batch shape they saw
+            // before this wait.
+            let acks = batch
+                .acks
+                .iter()
+                .chain(remainder.acks.iter())
+                .cloned()
+                .collect::<Vec<_>>();
+            batch = match RelayRecordBatch::concat(vec![batch, remainder]) {
+                Ok(batch) => batch,
+                Err(error) => {
+                    self.handle_batch_failure(
+                        &acks,
+                        &error.change_context(BranchEntrypointError::PrepareBranchBatch),
+                    );
+                    return AdmittedBatch::Answered;
+                }
+            };
         }
+        batch.acks.count_in(hold);
+        AdmittedBatch::Buffer(batch)
     }
 
     async fn accept_prepared(&mut self, mut batch: RelayRecordBatch, domain_clock: &DomainClock) {

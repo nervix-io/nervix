@@ -323,7 +323,6 @@ async fn a_branch_an_expiry_stops_holds_its_input_while_its_sibling_takes_input(
         template: &template,
         domain_clock: &domain_clock,
         held_rows: &continuing_held_rows(),
-        told_to_end: &CancellationToken::new(),
         stop: &stop,
     };
     let input = batch_for(&runtime, &domain, &beta);
@@ -1009,6 +1008,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
         ("resumed", 1),
         ("replaced", 1),
         ("unlocated", 2),
+        ("draining", 2),
     ] {
         drop(instances.insert_restored(
             Some(key(name)),
@@ -1019,7 +1019,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
     }
     let holder = Holder::of(unit, ResolvedParametrizerPartitions::Inherited);
     let mut moves = holder.moves_of(&instances);
-    for name in ["renewed", "resumed", "replaced"] {
+    for name in ["renewed", "resumed", "replaced", "draining"] {
         let located = moves.progress(
             &holder.context,
             &holder.template,
@@ -1039,35 +1039,38 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
 
     // The list the node stored last can still name the branch that was taken over. So a forget that
     // leaves the key waits for the next one, like any other.
-    let renewed = Some(key("renewed"));
-    let assert_kept =
-        |moves: &mut ProcessorPartitionMoves, instances: &mut ProcessorBranches, why: &str| {
-            let (request, answer) = holder.forget(&renewed);
-            let Ok(stored) = holder.answer_at_once(
-                instances,
-                &mut UnitSteps::new(),
-                Some(moves),
-                request,
-                answer,
-            ) else {
-                panic!("a unit in the claimant's epoch takes the forget");
-            };
-            let slot = instances.get(&renewed).assured("the key stays in the unit");
-            assert!(slot.live().is_some(), "{why}");
-            let mut stored = std::pin::pin!(stored.reached());
-            assert_eq!(
-                stored.as_mut().now_or_never(),
-                None,
-                "a crash could still bring back the branch that was taken over"
-            );
-            moves.observe_stored_lifecycle(instances.version(), instances);
-            assert_eq!(stored.now_or_never(), Some(true));
+    let assert_kept = |moves: &mut ProcessorPartitionMoves,
+                       instances: &mut ProcessorBranches,
+                       name: &str,
+                       why: &str| {
+        let kept = Some(key(name));
+        let (request, answer) = holder.forget(&kept);
+        let Ok(stored) = holder.answer_at_once(
+            instances,
+            &mut UnitSteps::new(),
+            Some(moves),
+            request,
+            answer,
+        ) else {
+            panic!("a unit in the claimant's epoch takes the forget");
         };
+        let slot = instances.get(&kept).assured("the key stays in the unit");
+        assert!(slot.live().is_some(), "{why}");
+        let mut stored = std::pin::pin!(stored.reached());
+        assert_eq!(
+            stored.as_mut().now_or_never(),
+            None,
+            "a crash could still bring back the branch that was taken over"
+        );
+        moves.observe_stored_lifecycle(instances.version(), instances);
+        assert_eq!(stored.now_or_never(), Some(true));
+    };
 
     // Until the node knows its partition's table, nothing says whose branch runs here.
     assert_kept(
         &mut moves,
         &mut instances,
+        "renewed",
         "a branch stays while the node does not know the table",
     );
 
@@ -1088,13 +1091,27 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             (key("resumed"), 1),
             (key("replaced"), 2),
             (key("unlocated"), 2),
+            (key("draining"), 2),
         ],
     );
-    partition.publish(2, [(key("resumed"), 1, BranchDecisionKind::Drain)]);
+    partition.publish(
+        2,
+        [
+            (key("resumed"), 1, BranchDecisionKind::Release),
+            (key("draining"), 2, BranchDecisionKind::Drain),
+        ],
+    );
     assert_kept(
         &mut moves,
         &mut instances,
+        "renewed",
         "the partition names the branch that runs here, which began since the claim",
+    );
+    assert_kept(
+        &mut moves,
+        &mut instances,
+        "draining",
+        "the partition has the branch that runs here until everything in motion is through",
     );
     for (name, why) in [
         ("resumed", "its partition gave this very branch away"),
@@ -1190,7 +1207,6 @@ mod shuttle_checks {
                     template: &template,
                     domain_clock: &domain_clock,
                     held_rows: &continuing_held_rows(),
-                    told_to_end: &CancellationToken::new(),
                     stop: &stop,
                 };
                 let input = batch_for(&runtime, &domain, &beta);
@@ -1325,7 +1341,6 @@ mod shuttle_checks {
                 template: &template,
                 domain_clock: &domain_clock,
                 held_rows: &continuing_held_rows(),
-                told_to_end: &CancellationToken::new(),
                 stop: &stop,
             },
             &mut instances,

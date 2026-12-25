@@ -181,6 +181,8 @@ pub(super) struct WasmCallbackCompletion<'a> {
     pub(super) callback: WasmCallbackOutput,
     /// Where the rows the guest builds without carrying any input start their roots.
     pub(super) result_roots: &'a NewRowRoots,
+    /// What those rows come from: the input the callback took, or the guest's own clock.
+    pub(super) origin: WorkOrigin,
     pub(super) execution_now: Timestamp,
 }
 
@@ -215,6 +217,7 @@ impl WasmCallbackCompletion<'_> {
             replicated_state,
             callback,
             result_roots,
+            origin,
             execution_now,
         } = self;
         let mut live = instance
@@ -254,6 +257,7 @@ impl WasmCallbackCompletion<'_> {
                 module: &live.module,
                 callback,
                 result_roots,
+                origin,
                 execution_now,
             },
             outputs,

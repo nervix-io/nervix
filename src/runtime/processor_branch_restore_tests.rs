@@ -519,7 +519,7 @@ impl OpenWindowFixture {
                 commands: command_rx,
                 reads: read_rx,
                 claim_reports,
-                told_to_end: CancellationToken::new(),
+                restore: watch::channel(UnitRestore::Pending).0,
             },
             handoffs,
             expiration_scan_interval,
@@ -2681,6 +2681,12 @@ mod shuttle_checks;
 )]
 #[path = "processor_unit_steps_loop_tests.rs"]
 mod unit_steps;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_window_branch_end_tests.rs"]
+mod window_branch_end;
 
 #[cfg_attr(
     nervix_lint,

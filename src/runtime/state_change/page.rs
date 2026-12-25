@@ -247,7 +247,7 @@ impl UnitTables<'_> {
     /// inherited key came from.
     fn listed(&self, branch: &BranchKey) -> Option<BranchKey> {
         for table in &self.tables {
-            if let Some((key, _)) = table.branches.get_key_value(branch) {
+            if let Some(key) = table.listed(branch) {
                 return Some(key.clone());
             }
         }
@@ -305,7 +305,7 @@ impl ChangePage {
         let mut units = CooperativeUnits::new();
         let mut last = true;
         for table in &tables.tables {
-            for key in table.branches.keys() {
+            for (key, _) in table.decided() {
                 units.item().await;
                 let fingerprint = key.fingerprint();
                 if !range.contains(fingerprint) || !tables.places(key) {

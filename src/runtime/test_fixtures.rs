@@ -19,8 +19,6 @@ use std::{
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
 
-use self::owner_questions::{LateAnswer, OwnerQuestions};
-
 mod owner_questions;
 
 pub(in crate::runtime) const STUPID_CHANNEL_CAPACITY_REMOVE_ME: NonZeroUsize = NonZeroUsize::MIN;
@@ -51,6 +49,7 @@ use nervix_wasm::{
 };
 
 use super::{
+    branch_work::ViewGeneration,
     wasm_output::{WasmMaterializedOutput, WasmOutputError, WasmOutputValidator},
     wasm_processor::wasm_envelope_from_relay_batch,
     *,
@@ -62,6 +61,10 @@ use crate::{
         RuntimeRecordBatch, RuntimeRow, RuntimeValue, compile_schema, test_runtime_row,
     },
 };
+
+mod partition_owners;
+
+pub(super) use partition_owners::{RestingOwner, SilentOwner};
 
 /// The start number `sequence` of a unit's part in a partition transition, under one owner run.
 pub(super) fn holder_start(sequence: u64) -> nervix_models::HolderStart {
@@ -80,13 +83,14 @@ pub(super) fn scheduled_unit_without_reads(
     let (reads, _unread) =
         mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
     let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
+    let (_restore, restore) = watch::channel(UnitRestore::Done);
     ScheduledNodeTask {
         commands,
         reads,
         change_turn: crate::runtime::state_change::ChangeTurn::default(),
         claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
         held_rows,
-        told_to_end: CancellationToken::new(),
+        restore,
         task,
     }
 }
@@ -459,6 +463,14 @@ pub(super) fn string_branch_key(field: &str, value: &str) -> Option<BranchKey> {
     branch_key([(named(field), RuntimeValue::String(value.to_string()))])
 }
 
+/// A living branch of `tenant` with nothing in motion on this node.
+pub(super) fn counted_branch(tenant: &str) -> BranchWork {
+    let clock = DomainClockLifecycle::new(named("default"));
+    clock.install_held(Timestamp::from_unix_nanos(1));
+    let key = string_branch_key("tenant", tenant).expect("one string field forms a branch key");
+    BranchWork::new(key, 7, ViewGeneration(1), clock)
+}
+
 /// The branch of tenant `name` as a record names it in `epoch` that came from the external
 /// partition `partition`, which a parametrizer that inherits its partitions keeps in the unit of
 /// the same number.
@@ -699,146 +711,6 @@ impl RelayOffers {
         // An announcement ends once nobody is left to offer it to.
         self.announcer = Self::announcer(&self.read);
         newest
-    }
-}
-
-/// The owner of a partition on another node, which takes every question and answers none, as an
-/// owner does that is itself held up while its connection stays alive.
-pub(super) struct SilentOwner {
-    pub(super) node: ClusterNodeName,
-    /// The transport of the node beside the owner, which hears of the owner's departure.
-    local: Transport,
-    /// Kept so that the owner's listener stays up for as long as the test runs.
-    _transport: Transport,
-    asked: watch::Receiver<OwnerQuestions>,
-    late_answer: watch::Sender<Option<LateAnswer>>,
-}
-
-impl SilentOwner {
-    /// Attaches `runtime` to a cluster as `node-1`, whose peer `node-2` is a silent owner.
-    pub(super) async fn beside(runtime: &Runtime) -> Self {
-        let authority = crate::application::test_fixtures::TestCertificateAuthority::generate();
-        let local_node = named::<ClusterNodeName>("node-1");
-        let node = named::<ClusterNodeName>("node-2");
-        let transport = authority.interconnect("test", &node).await;
-        let (asking, asked) = watch::channel(OwnerQuestions::default());
-        let (late_answer, answers) = watch::channel(None);
-        transport
-            .register_handler::<nervix_interconnect::BranchOwnershipRequest, _, _>(
-                move |_context, request| {
-                    asking.send_modify(|asked| asked.note(&request));
-                    LateAnswer::to(request, answers.clone())
-                },
-            )
-            .expect("the owner registers its handler once");
-        let local = authority.interconnect("test", &local_node).await;
-        local.register_outbound_target(node.clone(), transport.local_addr().into());
-        attach_loopback_cluster_over(runtime, &local_node, local.clone()).await;
-        Self {
-            node,
-            local,
-            _transport: transport,
-            asked,
-            late_answer,
-        }
-    }
-
-    /// From now on the owner's node runs no graph, as one that restarted and could not build the
-    /// committed ones, and says so to everybody who asks or has asked.
-    pub(super) fn lose_graphs(&self) {
-        self.late_answer.send_replace(Some(LateAnswer::RunsNoGraph));
-    }
-
-    /// Waits until this owner was asked about a branch.
-    pub(super) async fn until_asked(&mut self) {
-        timeout(
-            Duration::from_secs(30),
-            self.asked.wait_for(|asked| asked.about_branches),
-        )
-        .await
-        .expect("the partition's owner is asked about a branch")
-        .expect("the owner keeps its handler");
-    }
-
-    /// Takes the owner's node out of the membership of the node beside it, as a node that died or
-    /// left is taken out, so that no question to the owner is answered any more.
-    pub(super) fn leave(&self) {
-        self.local
-            .replace_live_nodes(&std::collections::BTreeSet::from([self
-                .local
-                .node_id()
-                .clone()]));
-    }
-}
-
-/// A planned move of a partition whose owner is on this node, from the copy of the owner's registry
-/// on. The owner rests until the move ends.
-pub(super) struct RestingOwner {
-    runtime: Runtime,
-    domain: DomainName,
-    /// What the move holds: the partition's unit alone.
-    targets: EntityGateTargets,
-    coordination: CoordinationIdentity,
-}
-
-impl RestingOwner {
-    /// Holds the only partition of `parametrizer` and copies its owner's registry, as the leader of
-    /// the move asks this node to.
-    pub(super) async fn copied_from(
-        runtime: &Runtime,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-    ) -> Self {
-        let partition = NodeRef::new(ModelKind::Parametrizer, ModelName::from(parametrizer));
-        let targets =
-            EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), Unit::SINGLE)]);
-        let coordination = CoordinationIdentity::new(named("node-1"), 1, 1);
-        let held = runtime.freeze_drained_ownership_handoff(&coordination, domain, &[], &targets);
-        assert!(
-            held.is_drained(),
-            "no relay feeds a parametrizer, so its hold has nothing to wait for"
-        );
-        runtime
-            .copy_parametrizer_partition_for_move(&coordination, domain, &partition, Unit::SINGLE)
-            .await
-            .expect("the move holds the partition it copies");
-        Self {
-            runtime: runtime.clone(),
-            domain: domain.clone(),
-            targets,
-            coordination,
-        }
-    }
-
-    /// Whether a question on this node watches for the end of the move.
-    pub(super) fn is_waited_for(&self) -> bool {
-        self.runtime
-            .inner
-            .handoff_releases
-            .is_awaited(nervix_interconnect::HandoffRelease::ServicesChanged)
-    }
-
-    /// Waits until a question on this node watches for the end of the move.
-    pub(super) async fn until_waited_for(&self) {
-        timeout(Duration::from_secs(30), async {
-            while !self.is_waited_for() {
-                nervix_primitives::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("a question meets the owner that rests");
-    }
-
-    /// Ends the move without another owner, as this node does once the move is given up.
-    pub(super) fn give_up(self) {
-        let node = &self.runtime.inner;
-        Runtime::lift_ownership_freeze(
-            &node.frozen_ownership_handoff_entities,
-            &node.handoff_releases,
-            &self.domain,
-            &self.targets,
-            &self.coordination,
-        );
     }
 }
 
@@ -2439,6 +2311,7 @@ pub(super) async fn forwarded_row(
         relay: relay.clone(),
         unit: Unit::SINGLE,
         key: BranchKey::to_remote_key(&None),
+        branch: None,
         batch_ipc,
         metadata: vec![test_runtime_row([]).metadata().to_remote()],
         acks: vec![Some(RemoteAckRegistration {

@@ -504,8 +504,16 @@ impl Runtime {
             relay,
             failed.error.reference,
         )?;
-        let batch = RelayRecordBatch::single(route.schema.clone(), key, record, AckSet::empty())
-            .map_err(|error| {
+        let mut acks = AckSet::empty();
+        if key.is_some() {
+            // A record that stays in its row's branch is counted there on its own, because the row
+            // is answered as soon as the relay accepted the record.
+            for hold in share.work().iter() {
+                acks.hold(hold.clone());
+            }
+        }
+        let batch =
+            RelayRecordBatch::single(route.schema.clone(), key, record, acks).map_err(|error| {
                 Report::new(MessageErrorHandlingError::BatchConstruction {
                     domain: failed.domain.clone(),
                     node: failed.error.node.clone(),

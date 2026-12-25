@@ -27,7 +27,7 @@ use nervix_models::{CoordinationIdentity, EntityGateTargets, NodeUnitRef};
 use nervix_primitives::task::JoinHandle;
 
 use super::super::{
-    tests::{at, subject, tenant},
+    tests::{at, clock_at, subject, tenant},
     *,
 };
 use crate::runtime::decode_branch_lru_snapshot;
@@ -119,14 +119,14 @@ impl MovingPartition {
 
     /// Installs on `runtime` the service of a schedule that gives the partition to `scheduled`.
     fn install(runtime: &Runtime, scheduled: &str, owner: Option<ParametrizerPartition>) {
-        let freeze = OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject()));
         runtime.install_partition_service(&ParametrizerPartitionService::new(
             subject(),
             owner,
             node(scheduled),
             RelayPartitioning::Whole,
             runtime.next_branch_place_request(),
-            freeze,
+            clock_at(at(0)),
+            ServiceOrigin::on(runtime, &subject()),
         ));
     }
 

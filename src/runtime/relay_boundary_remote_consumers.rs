@@ -64,13 +64,13 @@ impl RelayBoundaryServices {
         self.remote_ack_timing
             .keep_alive_while_pending(
                 batch,
-                self.deliver_to_remote_runtime_consumers(
+                std::pin::pin!(self.deliver_to_remote_runtime_consumers(
                     domain,
                     unit,
                     batch,
                     first_message,
                     &remote_runtime_consumers,
-                ),
+                )),
             )
             .await
     }
@@ -401,5 +401,38 @@ impl RelayBoundaryServices {
             }
         }
         removed
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use super::*;
+
+    /// The task of every relay owner holds such a delivery for what it hands on, so keeping the
+    /// batch's records alive while the delivery waits takes no room for a second copy of it.
+    #[nervix_primitives::test]
+    async fn a_delivery_to_consumers_on_other_nodes_is_stored_once() {
+        let services = test_relay_boundary_services();
+        let batch = quiesce_test_batch();
+        let domain = domain("default");
+
+        let delivery = size_of_val(&services.deliver_to_remote_runtime_consumers(
+            &domain,
+            Unit::SINGLE,
+            &batch,
+            RelayMessagePosition::new([1; 16], 0),
+            &[],
+        ));
+        let kept_alive =
+            size_of_val(&services.dispatch_remote_runtime_consumers(&domain, Unit::SINGLE, &batch));
+        assert!(
+            kept_alive < 2 * delivery,
+            "a delivery of {delivery} bytes takes {kept_alive} bytes while its records are kept \
+             alive"
+        );
     }
 }

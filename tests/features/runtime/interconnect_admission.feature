@@ -242,7 +242,9 @@ Feature: Interconnect relay admission
   # Both relays share the branch key, under parametrizers with different TTLs. On node-3 the endpoint
   # ingestors hold both branches, and both relays have their owner on node-1. The expiring branch
   # belongs to the idle relay alone, so the admission the active relay's branch is still waiting
-  # for must survive it.
+  # for must survive it. The idle branch cannot expire while its own record is on the way, so that
+  # record waits on node-1 until the active relay's admission waits too, and the idle branch
+  # expires once the record is through.
   Scenario: An idle branch that expires leaves another relay's waiting admission for the same key
     Given branch expiration scan interval is configured as "100ms"
     And the production sticky scheduler is configured
@@ -308,17 +310,24 @@ Feature: Interconnect relay admission
       """
       {"tenant":"warmup","seq":0}
       """
+    Given admitted remote relay dispatch for domain "expiry_{{test_id}}" is paused
+    When http payload is posted to node "node-3" with host "expiry-{{test_id}}.example.com" path "/idle"
+      """
+      {"tenant":"shared","seq":2}
+      """
+    Then the admitted remote relay dispatch pause for domain "expiry_{{test_id}}" is reached
     Given remote relay admission for branch '{"tenant":"shared"}' in domain "expiry_{{test_id}}" is paused
     When http payload begins posting in the background to node "node-3" with host "expiry-{{test_id}}.example.com" path "/active"
       """
       {"tenant":"shared","seq":1}
       """
     Then the remote relay admission pause for branch '{"tenant":"shared"}' in domain "expiry_{{test_id}}" is reached
-    When http payload is posted to node "node-3" with host "expiry-{{test_id}}.example.com" path "/idle"
+    When the admitted remote relay dispatch pause for domain "expiry_{{test_id}}" is released
+    Then within "30s" the observed broker receives payloads
       """
       {"tenant":"shared","seq":2}
       """
-    Then cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
+    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
       """
       domain="expiry_{{test_id}}"
       parametrizer="by_idle_tenant"

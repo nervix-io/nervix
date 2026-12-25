@@ -127,6 +127,13 @@ path = "src/runtime/entity_gate_shuttle_tests.rs"
 reason = "Each record must change in the same scheduling step as the operation it records, so recording adds no scheduling point."
 
 [[permission]]
+items = ["sync::atomic::AtomicUsize", "sync::atomic::Ordering"]
+limit = "The record observes how many messages the model has in motion and never synchronizes them; the nodes' counts, their views and the owner's lock under test are modeled."
+owner = "The parametrizer partition's expiry Shuttle checks."
+path = "src/runtime/parametrizer_partition/expiry/shuttle_tests.rs"
+reason = "The record must change in the same scheduling step as the message it records starts or ends, so recording adds no scheduling point."
+
+[[permission]]
 items = ["sync::atomic::AtomicBool", "sync::atomic::Ordering"]
 limit = "The record observes the branch task's end and never synchronizes an inspection; the commands, the batches and every answer travel on modeled channels."
 owner = "The processor state inspection Shuttle check."

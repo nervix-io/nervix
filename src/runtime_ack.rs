@@ -6,8 +6,9 @@
 //!   tracker counted at one moment, the sets a batch fans out into, the guard that holds a message
 //!   waiting on materialized state, the one-word encoding of each root's ownership-handoff tracking,
 //!   and the outcome each root resolves to.
-//! - **Depends on.** The standard library, `triomphe`, and the primitives' timer that bounds how
-//!   long a waiter lets a root stay silent.
+//! - **Depends on.** The standard library, `triomphe`, the primitives' timer that bounds how long a
+//!   waiter lets a root stay silent, and the holds that keep a message counted in its branch, which
+//!   a set carries and never reads, and which a root takes for an answer that goes to another node.
 //! - **Must not know.** What is being acknowledged. It counts outstanding work, and ack state is
 //!   hot-path memory that is never persisted.
 
@@ -28,7 +29,10 @@ use nervix_primitives::sync::{
 use nervix_recovery::NoReceiver as _;
 use serde::{Deserialize, Serialize};
 
-use crate::runtime_drain_count::DrainCount;
+use crate::{
+    runtime::branch_work::{AwaitingBranches, BranchHold, BranchHolds, BranchWork, WorkOrigin},
+    runtime_drain_count::DrainCount,
+};
 
 pub(crate) mod older_roots;
 
@@ -68,6 +72,8 @@ pub struct AckCompletion {
     alive_rx: watch::Receiver<AckProgressStatus>,
     /// What a confirmed root left counted when it resolved, held until this completion drops.
     confirmation: Option<AckConfirmation>,
+    /// Keeps an answer for another node counted in its branch, until this completion drops.
+    answer: Option<BranchHold>,
 }
 
 /// What a root delivers to its completion once it resolves.
@@ -77,6 +83,17 @@ struct AckResolution {
     /// The tracker counts a confirmed root hands to its owner. A root released as it resolves
     /// hands none.
     confirmation: Option<AckConfirmation>,
+    /// The answer, counted in the branch of the message it answers. A root whose answer stays on
+    /// this node counts none.
+    answer: Option<BranchHold>,
+}
+
+/// The branch of a message that came from another node, which waits for its answer there. The
+/// branch counts the answer from the moment there is one.
+#[derive(Debug)]
+struct AnsweredBranch {
+    branch: BranchWork,
+    origin: WorkOrigin,
 }
 
 /// When the trackers of a resolved root stop counting it.
@@ -96,7 +113,7 @@ enum TrackerRelease {
 /// it resolved, until this drops.
 #[derive(Debug)]
 struct AckConfirmation {
-    root: AckHandle,
+    root: Arc<AckState>,
     /// Whether the root still held an active share, which ownership handoffs wait for, as it
     /// resolved. A root that resolved while all its pending shares were parked held none.
     ownership_handoff: bool,
@@ -118,11 +135,49 @@ struct AckProgressStatus {
         reason = "all shares retain the exact root whose completion they resolve"
     )
 )]
-pub struct AckHandle(Arc<AckState>);
+pub struct AckHandle {
+    root: Arc<AckState>,
+    /// The branches that passed the message on and wait for this share's answer. They count it
+    /// for as long as the share exists.
+    awaited_by: Option<AwaitingBranches>,
+}
 
+/// The acknowledgement shares of one message, or of several that one answer resolves.
+///
+/// While the message is outside a batch, the set also keeps it counted in its branch. A batch
+/// counts its rows together, so a row's set in a batch keeps no count of its own.
+///
+/// Every row of every batch has a set, and each consumer of a batch gets a copy of all of them. So
+/// a set takes three words, one look tells what it holds, and a row in a batch whose source waits
+/// for at most one answer needs nothing on the heap.
 #[derive(Debug, Clone, Default)]
-pub struct AckSet {
-    handles: Vec<AckHandle>,
+pub struct AckSet(AckSetParts);
+
+/// The shares of a set and the branches that count its message, by which of them there are.
+#[derive(Debug, Clone, Default)]
+enum AckSetParts {
+    #[default]
+    Neither,
+    /// One share, and no branch counts the message through this set.
+    Share(AckHandle),
+    /// The message is counted, and nobody waits for its answer.
+    Work(BranchHolds),
+    /// A share of a counted message, or the shares of several messages.
+    Both(Box<SharesAndWork>),
+}
+
+#[derive(Debug, Clone)]
+struct SharesAndWork {
+    shares: AckShares,
+    work: BranchHolds,
+}
+
+/// The shares of a set that has any.
+#[derive(Debug, Clone)]
+enum AckShares {
+    One(AckHandle),
+    /// One answer resolves the shares of several messages.
+    Several(Vec<AckHandle>),
 }
 
 #[derive(Debug, Default)]
@@ -267,6 +322,8 @@ struct AckState {
     sender: Mutex<Option<oneshot::Sender<AckResolution>>>,
     counts: RootCounts,
     release: TrackerRelease,
+    /// The branch that counts this root's answer. `None` when the answer stays on this node.
+    answered: Option<AnsweredBranch>,
 }
 
 struct OwnershipHandoffTrackerReservation<'a> {
@@ -643,12 +700,13 @@ impl AckCompletion {
         }
     }
 
-    /// The outcome a root's resolution delivered. What a confirmed root left counted stays with
-    /// this completion until it drops.
+    /// The outcome a root's resolution delivered. What a confirmed root left counted, and an answer
+    /// for another node, stay with this completion until it drops.
     fn resolved(&mut self, result: Result<AckResolution, oneshot::error::RecvError>) -> AckOutcome {
         match result {
             Ok(resolution) => {
                 self.confirmation = resolution.confirmation;
+                self.answer = resolution.answer;
                 resolution.outcome
             }
             Err(_) => AckOutcome::NoAck("ack completion sender dropped".to_string()),
@@ -688,19 +746,31 @@ impl AckCompletion {
 
 impl AckHandle {
     pub fn root() -> (Self, AckCompletion) {
-        Self::new_root(RootCounts::Untracked, TrackerRelease::AtResolution)
+        Self::new_root(RootCounts::Untracked, TrackerRelease::AtResolution, None)
     }
 
     fn tracked_root(tracker: Arc<AckRootTracker>) -> (Self, AckCompletion) {
-        Self::tracked_on(RootCounts::Domain(tracker), TrackerRelease::AtResolution)
+        Self::tracked_on(
+            RootCounts::Domain(tracker),
+            TrackerRelease::AtResolution,
+            None,
+        )
     }
 
-    fn tracked_on(counts: RootCounts, release: TrackerRelease) -> (Self, AckCompletion) {
+    fn tracked_on(
+        counts: RootCounts,
+        release: TrackerRelease,
+        answered: Option<AnsweredBranch>,
+    ) -> (Self, AckCompletion) {
         counts.begin();
-        Self::new_root(counts, release)
+        Self::new_root(counts, release, answered)
     }
 
-    fn new_root(counts: RootCounts, release: TrackerRelease) -> (Self, AckCompletion) {
+    fn new_root(
+        counts: RootCounts,
+        release: TrackerRelease,
+        answered: Option<AnsweredBranch>,
+    ) -> (Self, AckCompletion) {
         let (sender, receiver) = oneshot::channel();
         let (alive_tx, alive_rx) = watch::channel(AckProgressStatus {
             sequence: 0,
@@ -710,29 +780,30 @@ impl AckHandle {
         // share at all, so it starts idle and stays idle.
         let active_shares = usize::from(counts.is_tracked());
         (
-            Self(Arc::new(AckState {
-                pending: AtomicUsize::new(1),
-                handoff: AckHandoffTracking::tracking(active_shares),
-                alive_counter: AtomicU64::new(0),
-                alive_tx,
-                sender: Mutex::new(Some(sender)),
-                counts,
-                release,
-            })),
+            Self {
+                root: Arc::new(AckState {
+                    pending: AtomicUsize::new(1),
+                    handoff: AckHandoffTracking::tracking(active_shares),
+                    alive_counter: AtomicU64::new(0),
+                    alive_tx,
+                    sender: Mutex::new(Some(sender)),
+                    counts,
+                    release,
+                    answered,
+                }),
+                awaited_by: None,
+            },
             AckCompletion {
                 receiver,
                 alive_rx,
                 confirmation: None,
+                answer: None,
             },
         )
     }
 
-    pub fn clone_attached(&self) -> Self {
-        self.clone_attached_for_receivers(1)
-    }
-
     fn reserve_ownership_handoff_trackers(&self) -> OwnershipHandoffTrackerReservation<'_> {
-        self.0.counts.activate();
+        self.root.counts.activate();
         OwnershipHandoffTrackerReservation {
             handle: self,
             release_on_drop: true,
@@ -740,7 +811,7 @@ impl AckHandle {
     }
 
     fn reserve_pending_shares(&self, shares: usize) -> bool {
-        let mut current = self.0.pending.load(Ordering::Acquire);
+        let mut current = self.root.pending.load(Ordering::Acquire);
         loop {
             if current == 0 {
                 return false;
@@ -748,7 +819,7 @@ impl AckHandle {
             let next = current
                 .checked_add(shares)
                 .assured(ACK_SHARES_FIT_IN_MEMORY);
-            match self.0.pending.compare_exchange_weak(
+            match self.root.pending.compare_exchange_weak(
                 current,
                 next,
                 Ordering::AcqRel,
@@ -761,7 +832,7 @@ impl AckHandle {
     }
 
     fn resolve_pending_share(&self) -> AckShareResolution {
-        let mut current = self.0.pending.load(Ordering::Acquire);
+        let mut current = self.root.pending.load(Ordering::Acquire);
         loop {
             if current == 0 {
                 return AckShareResolution::AlreadyComplete;
@@ -769,7 +840,7 @@ impl AckHandle {
             let next = current
                 .checked_sub(1)
                 .assured("a positive pending ACK share count can be decremented");
-            match self.0.pending.compare_exchange_weak(
+            match self.root.pending.compare_exchange_weak(
                 current,
                 next,
                 Ordering::AcqRel,
@@ -783,7 +854,7 @@ impl AckHandle {
     }
 
     fn claim_completion(&self) -> bool {
-        self.0.pending.swap(0, Ordering::AcqRel) != 0
+        self.root.pending.swap(0, Ordering::AcqRel) != 0
     }
 
     /// Publishes `shares` the caller reserved a tracker count for, releasing that reservation
@@ -793,7 +864,7 @@ impl AckHandle {
         shares: usize,
         reservation: OwnershipHandoffTrackerReservation<'_>,
     ) {
-        match self.0.handoff.publish_shares(shares) {
+        match self.root.handoff.publish_shares(shares) {
             AckHandoffPublication::Activated => {
                 reservation.retain();
                 self.publish_progress();
@@ -804,9 +875,9 @@ impl AckHandle {
 
     /// Removes one active share, and reports whether the caller's share was the one removed.
     fn remove_handoff_share(&self) -> bool {
-        let removal = self.0.handoff.remove_share();
+        let removal = self.root.handoff.remove_share();
         match removal {
-            AckHandoffRemoval::WentIdle => self.0.counts.idle(),
+            AckHandoffRemoval::WentIdle => self.root.counts.idle(),
             AckHandoffRemoval::Removed
             | AckHandoffRemoval::AlreadyComplete
             | AckHandoffRemoval::NoActiveShare => {}
@@ -821,37 +892,34 @@ impl AckHandle {
     /// released as it resolves stops counting against its trackers here; a confirmed root hands
     /// its counts to its completion, which holds them until it drops.
     fn resolve_tracked(&self, outcome: AckOutcome) {
-        let previous = self.0.handoff.complete();
+        let previous = self.root.handoff.complete();
         debug_assert_ne!(
             previous,
             AckHandoffState::Complete,
             "ACK handoff tracking must complete only once"
         );
         let held_for_ownership_handoff = previous.holds_active_shares();
-        let confirmation = match self.0.release {
+        let confirmation = match self.root.release {
             TrackerRelease::AtResolution => {
                 if held_for_ownership_handoff {
-                    self.0.counts.idle();
+                    self.root.counts.idle();
                 }
-                self.0.counts.finish();
+                self.root.counts.finish();
                 None
             }
             TrackerRelease::AfterConfirmation => {
-                self.0.counts.begin_confirming();
+                self.root.counts.begin_confirming();
                 Some(AckConfirmation {
-                    root: self.clone(),
+                    root: Arc::clone(&self.root),
                     ownership_handoff: held_for_ownership_handoff,
                 })
             }
         };
-        self.finish_completion(AckResolution {
-            outcome,
-            confirmation,
-        });
+        self.finish_completion(outcome, confirmation);
     }
 
     fn park_share(&self) -> bool {
-        if !self.0.counts.is_tracked() {
+        if !self.root.counts.is_tracked() {
             return false;
         }
         // Pending shares never return from zero, so a resolved root holds no share to park,
@@ -863,20 +931,26 @@ impl AckHandle {
     }
 
     fn unpark_share(&self) {
-        if !self.0.counts.is_tracked() {
+        if !self.root.counts.is_tracked() {
             return;
         }
         let reservation = self.reserve_ownership_handoff_trackers();
         self.publish_handoff_shares(1, reservation);
     }
 
-    /// Delivers `resolution` to the completion. A completion that already dropped receives
-    /// nothing, and what a confirmed root handed it is released here instead.
-    fn finish_completion(&self, resolution: AckResolution) {
-        let sender = self.0.sender.lock().take();
+    /// Delivers `outcome` to the completion, with what a confirmed root hands it and, for an answer
+    /// that goes to another node, the count of it in its branch. A completion that already dropped
+    /// receives nothing, and both are released here instead.
+    fn finish_completion(&self, outcome: AckOutcome, confirmation: Option<AckConfirmation>) {
+        let sender = self.root.sender.lock().take();
         if let Some(sender) = sender {
+            let answer = self.root.answered.as_ref().map(AnsweredBranch::count);
             sender
-                .send(resolution)
+                .send(AckResolution {
+                    outcome,
+                    confirmation,
+                    answer,
+                })
                 .means_peer_left("ack completion waiter");
         }
     }
@@ -905,7 +979,7 @@ impl AckHandle {
             receivers > 0,
             "attached clone requires at least one receiver"
         );
-        if !self.0.counts.is_tracked() {
+        if !self.root.counts.is_tracked() {
             self.reserve_pending_shares(receivers);
             return self.clone();
         }
@@ -919,7 +993,7 @@ impl AckHandle {
 
     /// Whether every share of this root has resolved, which is terminal.
     fn is_resolved(&self) -> bool {
-        self.0.pending.load(Ordering::Acquire) == 0
+        self.root.pending.load(Ordering::Acquire) == 0
     }
 
     pub fn ack_alive(&self) {
@@ -930,14 +1004,14 @@ impl AckHandle {
     }
 
     fn publish_progress(&self) {
-        let sequence = self.0.alive_counter.fetch_add(1, Ordering::AcqRel) + 1;
-        let parked = self.0.counts.is_tracked()
-            && self.0.pending.load(Ordering::Acquire) != 0
+        let sequence = self.root.alive_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        let parked = self.root.counts.is_tracked()
+            && self.root.pending.load(Ordering::Acquire) != 0
             && matches!(
-                self.0.handoff.state(),
+                self.root.handoff.state(),
                 AckHandoffState::Tracking { active_shares: 0 }
             );
-        self.0.alive_tx.send_if_modified(|status| {
+        self.root.alive_tx.send_if_modified(|status| {
             if sequence <= status.sequence {
                 return false;
             }
@@ -947,15 +1021,12 @@ impl AckHandle {
     }
 
     pub fn ack_success(&self) {
-        if self.0.counts.is_tracked() {
+        if self.root.counts.is_tracked() {
             self.ack_success_tracked();
             return;
         }
         if self.resolve_pending_share() == AckShareResolution::Complete {
-            self.finish_completion(AckResolution {
-                outcome: AckOutcome::Ack,
-                confirmation: None,
-            });
+            self.finish_completion(AckOutcome::Ack, None);
         }
     }
 
@@ -969,23 +1040,27 @@ impl AckHandle {
     }
 
     fn complete(&self, result: AckOutcome) {
-        if self.0.counts.is_tracked() {
+        if self.root.counts.is_tracked() {
             self.complete_tracked(result);
             return;
         }
         if !self.claim_completion() {
             return;
         }
-        self.finish_completion(AckResolution {
-            outcome: result,
-            confirmation: None,
-        });
+        self.finish_completion(result, None);
+    }
+}
+
+impl AnsweredBranch {
+    /// Counts the answer in the branch, until what this returns is dropped.
+    fn count(&self) -> BranchHold {
+        self.branch.carry_on(self.origin)
     }
 }
 
 impl Drop for AckConfirmation {
     fn drop(&mut self) {
-        let counts = &self.root.0.counts;
+        let counts = &self.root.counts;
         counts.end_confirming();
         if self.ownership_handoff {
             counts.idle();
@@ -1015,7 +1090,7 @@ impl OwnershipHandoffTrackerReservation<'_> {
 impl Drop for OwnershipHandoffTrackerReservation<'_> {
     fn drop(&mut self) {
         if self.release_on_drop {
-            self.handle.0.counts.idle();
+            self.handle.root.counts.idle();
         }
     }
 }
@@ -1031,7 +1106,7 @@ impl AckParkGuard {
     pub(crate) fn new<'a>(sets: impl IntoIterator<Item = &'a AckSet>) -> Self {
         let mut handles = Vec::new();
         for set in sets {
-            for handle in &set.handles {
+            for handle in set.handles() {
                 if handle.park_share() {
                     handles.push(handle.clone());
                 }
@@ -1049,40 +1124,189 @@ impl Drop for AckParkGuard {
     }
 }
 
+impl AckShares {
+    fn handles(&self) -> &[AckHandle] {
+        match self {
+            Self::One(handle) => std::slice::from_ref(handle),
+            Self::Several(handles) => handles,
+        }
+    }
+
+    fn handles_mut(&mut self) -> &mut [AckHandle] {
+        match self {
+            Self::One(handle) => std::slice::from_mut(handle),
+            Self::Several(handles) => handles,
+        }
+    }
+
+    /// Further shares of the same messages, one of each for each of `receivers` consumers.
+    fn attached_for_receivers(&self, receivers: usize) -> Self {
+        match self {
+            Self::One(handle) => Self::One(handle.clone_attached_for_receivers(receivers)),
+            Self::Several(handles) => Self::Several(
+                handles
+                    .iter()
+                    .map(|handle| handle.clone_attached_for_receivers(receivers))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Takes in the shares of further messages, which the same answer resolves from now on.
+    fn join(&mut self, further: Self) {
+        let mut handles = match std::mem::replace(self, Self::Several(Vec::new())) {
+            Self::One(handle) => vec![handle],
+            Self::Several(handles) => handles,
+        };
+        match further {
+            Self::One(handle) => handles.push(handle),
+            Self::Several(further) => handles.extend(further),
+        }
+        *self = Self::Several(handles);
+    }
+}
+
 impl AckSet {
     pub fn empty() -> Self {
         Self::default()
     }
 
+    fn of_handle(handle: AckHandle) -> Self {
+        Self(AckSetParts::Share(handle))
+    }
+
+    fn of_parts(shares: Option<AckShares>, work: BranchHolds) -> Self {
+        Self(match (shares, work) {
+            (None, BranchHolds::None) => AckSetParts::Neither,
+            (None, work) => AckSetParts::Work(work),
+            (Some(AckShares::One(handle)), BranchHolds::None) => AckSetParts::Share(handle),
+            (Some(shares), work) => AckSetParts::Both(Box::new(SharesAndWork { shares, work })),
+        })
+    }
+
+    fn into_parts(self) -> (Option<AckShares>, BranchHolds) {
+        match self.0 {
+            AckSetParts::Neither => (None, BranchHolds::None),
+            AckSetParts::Share(handle) => (Some(AckShares::One(handle)), BranchHolds::None),
+            AckSetParts::Work(work) => (None, work),
+            AckSetParts::Both(both) => {
+                let SharesAndWork { shares, work } = *both;
+                (Some(shares), work)
+            }
+        }
+    }
+
+    fn handles(&self) -> &[AckHandle] {
+        match &self.0 {
+            AckSetParts::Neither | AckSetParts::Work(_) => &[],
+            AckSetParts::Share(handle) => std::slice::from_ref(handle),
+            AckSetParts::Both(both) => both.shares.handles(),
+        }
+    }
+
+    fn handles_mut(&mut self) -> &mut [AckHandle] {
+        match &mut self.0 {
+            AckSetParts::Neither | AckSetParts::Work(_) => &mut [],
+            AckSetParts::Share(handle) => std::slice::from_mut(handle),
+            AckSetParts::Both(both) => both.shares.handles_mut(),
+        }
+    }
+
+    /// The branches that count the message this set stands for, while it is outside a batch.
+    pub(crate) fn work(&self) -> &BranchHolds {
+        match &self.0 {
+            AckSetParts::Neither | AckSetParts::Share(_) => &BranchHolds::None,
+            AckSetParts::Work(work) => work,
+            AckSetParts::Both(both) => &both.work,
+        }
+    }
+
+    /// Whether the message came of what its branch accepted. One that no branch counts did too.
+    pub(crate) fn origin(&self) -> WorkOrigin {
+        match self.work().origin() {
+            Some(origin) => origin,
+            None => WorkOrigin::Accepted,
+        }
+    }
+
+    /// Keep the message counted in the branch `hold` counts it in.
+    pub(crate) fn hold(&mut self, hold: BranchHold) {
+        let (shares, mut work) = std::mem::take(self).into_parts();
+        work.add(hold);
+        *self = Self::of_parts(shares, work);
+    }
+
+    pub(crate) fn take_work(&mut self) -> BranchHolds {
+        let (shares, work) = std::mem::take(self).into_parts();
+        *self = Self::of_parts(shares, BranchHolds::None);
+        work
+    }
+
+    /// Keep the branch of `hold` counted until each of this set's shares has its answer. Messages
+    /// that one branch passed on together share what `latest` keeps from one call to the next.
+    pub(crate) fn await_answer_for(
+        &mut self,
+        hold: &BranchHold,
+        latest: &mut Option<AwaitingBranches>,
+    ) {
+        for handle in self.handles_mut() {
+            let before = handle.awaited_by.take();
+            let shared = latest
+                .as_ref()
+                .filter(|awaiting| awaiting.names(hold, before.as_ref()))
+                .cloned();
+            let awaiting = match shared {
+                Some(shared) => shared,
+                None => AwaitingBranches::new(hold.clone(), before),
+            };
+            *latest = Some(awaiting.clone());
+            handle.awaited_by = Some(awaiting);
+        }
+    }
+
+    /// The message without its acknowledgement, for a consumer that answers none. It stays counted
+    /// in its branch.
+    pub(crate) fn detached(&self) -> Self {
+        Self::of_parts(None, self.work().clone())
+    }
+
     pub fn root() -> (Self, AckCompletion) {
         let (handle, completion) = AckHandle::root();
-        (
-            Self {
-                handles: vec![handle],
-            },
-            completion,
-        )
+        (Self::of_handle(handle), completion)
     }
 
     pub fn tracked_root(tracker: Arc<AckRootTracker>) -> (Self, AckCompletion) {
         let (handle, completion) = AckHandle::tracked_root(tracker);
-        (
-            Self {
-                handles: vec![handle],
-            },
-            completion,
-        )
+        (Self::of_handle(handle), completion)
     }
 
     /// A root counted where `counts` names, which releases it as it resolves.
     pub(crate) fn tracked_roots(counts: RootCounts) -> (Self, AckCompletion) {
-        let (handle, completion) = AckHandle::tracked_on(counts, TrackerRelease::AtResolution);
-        (
-            Self {
-                handles: vec![handle],
-            },
-            completion,
-        )
+        let (handle, completion) =
+            AckHandle::tracked_on(counts, TrackerRelease::AtResolution, None);
+        (Self::of_handle(handle), completion)
+    }
+
+    /// A root counted against `tracker` for a message another node delivered here, which waits for
+    /// the message's answer. `hold` counts the message in its branch on this node.
+    ///
+    /// Once the root resolves, its branch counts the answer, and `tracker` the root, until the
+    /// completion drops, however long the answer is on its way. The owner drops the completion once
+    /// the other node has the answer.
+    pub(crate) fn answered_root(
+        tracker: Arc<AckRootTracker>,
+        hold: Option<&BranchHold>,
+    ) -> (Self, AckCompletion) {
+        let answered = hold.map(|hold| AnsweredBranch {
+            branch: hold.branch().clone(),
+            origin: hold.origin(),
+        });
+        let (handle, completion) = AckHandle::tracked_on(
+            RootCounts::Domain(tracker),
+            TrackerRelease::AfterConfirmation,
+            answered,
+        );
+        (Self::of_handle(handle), completion)
     }
 
     /// A root counted where `counts` names, whose owner confirms its outcome outside the tree.
@@ -1092,22 +1316,33 @@ impl AckSet {
     /// owner drops the completion once it has confirmed the outcome. A completion that drops before
     /// the root resolves releases the counts as the root resolves.
     pub(crate) fn confirmed_roots(counts: RootCounts) -> (Self, AckCompletion) {
-        let (handle, completion) = AckHandle::tracked_on(counts, TrackerRelease::AfterConfirmation);
-        (
-            Self {
-                handles: vec![handle],
-            },
-            completion,
-        )
+        let (handle, completion) =
+            AckHandle::tracked_on(counts, TrackerRelease::AfterConfirmation, None);
+        (Self::of_handle(handle), completion)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.handles.is_empty()
+        self.handles().is_empty()
     }
 
     pub fn attached(&self) -> Self {
-        Self {
-            handles: self.handles.iter().map(AckHandle::clone_attached).collect(),
+        self.attached_for_receivers(1)
+    }
+
+    /// Another share of the message for readers that keep no branch alive: the message's source
+    /// waits for this share's answer, but no branch does.
+    pub(crate) fn attached_for_readers(&self) -> Self {
+        let mut attached = self.attached();
+        attached.leave_to_readers();
+        attached
+    }
+
+    /// Leaves the message to such readers: its source goes on waiting for the answer of these
+    /// shares, but no branch does.
+    pub(crate) fn leave_to_readers(&mut self) {
+        self.take_work();
+        for handle in self.handles_mut() {
+            handle.awaited_by = None;
         }
     }
 
@@ -1138,13 +1373,17 @@ impl AckSet {
     /// One shared attached clone delivered to `receivers` consumers, each of
     /// which resolves its own share exactly once.
     pub fn attached_for_receivers(&self, receivers: usize) -> Self {
-        Self {
-            handles: self
-                .handles
-                .iter()
-                .map(|handle| handle.clone_attached_for_receivers(receivers))
-                .collect(),
-        }
+        Self(match &self.0 {
+            AckSetParts::Neither => AckSetParts::Neither,
+            AckSetParts::Share(handle) => {
+                AckSetParts::Share(handle.clone_attached_for_receivers(receivers))
+            }
+            AckSetParts::Work(work) => AckSetParts::Work(work.clone()),
+            AckSetParts::Both(both) => AckSetParts::Both(Box::new(SharesAndWork {
+                shares: both.shares.attached_for_receivers(receivers),
+                work: both.work.clone(),
+            })),
+        })
     }
 
     #[cfg(test)]
@@ -1161,21 +1400,29 @@ impl AckSet {
     where
         I: IntoIterator<Item = Self>,
     {
-        let handles = sets
-            .into_iter()
-            .flat_map(|set| set.handles)
-            .collect::<Vec<_>>();
-        Self { handles }
+        let mut shares: Option<AckShares> = None;
+        let mut work = BranchHolds::None;
+        for set in sets {
+            let (further, counted) = set.into_parts();
+            if let Some(further) = further {
+                match &mut shares {
+                    Some(shares) => shares.join(further),
+                    None => shares = Some(further),
+                }
+            }
+            work.extend(counted);
+        }
+        Self::of_parts(shares, work)
     }
 
     pub fn ack_success(&self) {
-        for handle in &self.handles {
+        for handle in self.handles() {
             handle.ack_success();
         }
     }
 
     pub fn ack_alive(&self) {
-        for handle in &self.handles {
+        for handle in self.handles() {
             handle.ack_alive();
         }
     }
@@ -1187,7 +1434,7 @@ impl AckSet {
     )]
     pub fn no_ack(&self, reason: impl Into<String>) {
         let reason = reason.into();
-        for handle in &self.handles {
+        for handle in self.handles() {
             handle.no_ack(reason.clone());
         }
     }
@@ -1202,6 +1449,15 @@ mod tests {
     use super::{AckOutcome, AckProgress, AckRootTracker, AckSet, AckWaitOutcome, RootCounts};
 
     const STOPPED_WAITING: &str = "node stopped while waiting for required materialized state";
+
+    /// Every row of every batch has a set, so its size is part of what each row costs.
+    #[test]
+    fn a_set_takes_three_words() {
+        assert_eq!(
+            std::mem::size_of::<AckSet>(),
+            3 * std::mem::size_of::<usize>()
+        );
+    }
 
     #[nervix_primitives::test]
     async fn root_completes_after_manual_ack() {
@@ -1602,7 +1858,7 @@ mod shuttle_tests {
         fn tracked(counts: RootCounts) -> (AckSet, Self) {
             let (root, completion) = AckSet::tracked_roots(counts);
             let observer = root
-                .handles
+                .handles()
                 .first()
                 .assured("a root set holds the handle of the root it creates")
                 .clone();
@@ -1615,11 +1871,11 @@ mod shuttle_tests {
         }
 
         fn pending_shares(&self) -> usize {
-            self.observer.0.pending.load(Ordering::Acquire)
+            self.observer.root.pending.load(Ordering::Acquire)
         }
 
         fn handoff_state(&self) -> AckHandoffState {
-            self.observer.0.handoff.state()
+            self.observer.root.handoff.state()
         }
 
         fn is_outstanding(&self) -> bool {

@@ -1753,8 +1753,7 @@ pub(super) async fn route_row_error(
     let acks = batch
         .relay_batch()
         .acks
-        .get(row_index)
-        .cloned()
+        .copy_row(row_index)
         .ok_or_else(|| {
             Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
                 "record rejection row {row_index} has no acknowledgment set"
@@ -1772,25 +1771,28 @@ pub(super) async fn route_row_error(
         return Ok(newly_rejected);
     }
     batch
-        .mark_rejected_after_delivery(row_index, async {
-            // The arms resolve the row however they end, so every outcome rejects it here.
-            context
-                .runtime
-                .handle_structured_message_error(MessageErrorHandling {
-                    routing: Some(&context.routing.load()),
-                    domain: &context.domain,
-                    node_kind: ModelKind::Emitter,
-                    node: &ModelName::from(&context.emitter),
-                    arms: Some(ErrorArmsSite::Node),
-                    message: RelayMessage { key, record, acks },
-                    error,
-                    partial_output,
-                    materialized_state,
-                    ingest_metadata: None,
-                    execution_now,
-                })
-                .await;
-        })
+        .mark_rejected_after_delivery(
+            row_index,
+            std::pin::pin!(async {
+                // The arms resolve the row however they end, so every outcome rejects it here.
+                context
+                    .runtime
+                    .handle_structured_message_error(MessageErrorHandling {
+                        routing: Some(&context.routing.load()),
+                        domain: &context.domain,
+                        node_kind: ModelKind::Emitter,
+                        node: &ModelName::from(&context.emitter),
+                        arms: Some(ErrorArmsSite::Node),
+                        message: RelayMessage { key, record, acks },
+                        error,
+                        partial_output,
+                        materialized_state,
+                        ingest_metadata: None,
+                        execution_now,
+                    })
+                    .await;
+            }),
+        )
         .await
 }
 

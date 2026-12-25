@@ -206,7 +206,7 @@ fn shuttle_each_request_gets_its_own_acknowledgement_through_the_shared_intake()
                     panic!("the relay's value is a required I64");
                 };
                 rows.push(value);
-                for acknowledgement in delivery.acks {
+                for acknowledgement in &delivery.acks {
                     if value == 1 {
                         acknowledgement.no_ack("web order rejected");
                     } else {

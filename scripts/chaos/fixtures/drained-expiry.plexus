@@ -1,0 +1,199 @@
+BEGIN;
+
+CREATE SCHEMA chaos_drained_record (
+  event_id STRING,
+  source STRING,
+  lane STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+
+CREATE JAQ JSON CODEC chaos_drained_unfold
+  TO SCHEMA chaos_drained_record
+  WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+
+CREATE WIRE JSON SCHEMA chaos_drained_wire MODE STRICT (
+  event_id STRING,
+  source STRING,
+  lane STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+
+CREATE WIRE JSON CODEC chaos_drained_json
+  FROM WIRE SCHEMA chaos_drained_wire
+  TO SCHEMA chaos_drained_record;
+
+CREATE SCHEMA chaos_drained_release (
+  branch_name STRING,
+  released_by STRING
+);
+
+CREATE WIRE JSON SCHEMA chaos_drained_release_wire MODE STRICT (
+  branch_name STRING,
+  released_by STRING
+);
+
+CREATE WIRE JSON CODEC chaos_drained_release_json
+  FROM WIRE SCHEMA chaos_drained_release_wire
+  TO SCHEMA chaos_drained_release;
+
+CREATE SCHEMA chaos_drained_branch_key (
+  branch_name STRING
+);
+
+CREATE SCHEMA chaos_drained_order (
+  sequence I64
+);
+
+CREATE PARAMETRIZER chaos_drained_branch SCHEMA chaos_drained_branch_key TTL 15s MAX BRANCHES 1024 EVICT LRU;
+
+CREATE RELAY chaos_drained_incoming SCHEMA chaos_drained_record PARAMETRIZED BY chaos_drained_branch CAPACITY 64;
+CREATE RELAY chaos_drained_held SCHEMA chaos_drained_record PARAMETRIZED BY chaos_drained_branch CAPACITY 64;
+CREATE RELAY chaos_drained_collected SCHEMA chaos_drained_record PARAMETRIZED BY chaos_drained_branch CAPACITY 64;
+CREATE RELAY chaos_drained_unordered SCHEMA chaos_drained_record PARAMETRIZED BY chaos_drained_branch CAPACITY 64;
+CREATE RELAY chaos_drained_waiting SCHEMA chaos_drained_record PARAMETRIZED BY chaos_drained_branch CAPACITY 64;
+CREATE RELAY chaos_drained_parked SCHEMA chaos_drained_record PARAMETRIZED BY chaos_drained_branch CAPACITY 64;
+CREATE RELAY chaos_drained_outgoing SCHEMA chaos_drained_record PARAMETRIZED BY chaos_drained_branch CAPACITY 64;
+CREATE RELAY chaos_drained_releases SCHEMA chaos_drained_release PARAMETRIZED BY chaos_drained_branch CAPACITY 64 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+
+CREATE KAFKA CLIENT chaos_drained_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+
+CREATE KAFKA CLIENT chaos_drained_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR chaos_drained_acked
+  FROM chaos_drained_source TOPIC 'chaos_drained_acked_input' OFFSET BY CONSUMER GROUP 'chaos_drained_acked' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND
+  DECODE USING chaos_drained_unfold
+  TO chaos_drained_incoming
+    INHERIT ALL
+    WHERE lane = 'deliver' OR lane = 'junction' OR lane = 'emitter'
+    PARAMETRIZED BY chaos_drained_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE
+  TO chaos_drained_held
+    INHERIT ALL
+    WHERE lane = 'ingestor'
+    PARAMETRIZED BY chaos_drained_branch SET branch_name = message.branch_name
+    FLUSH EACH 45s MAX BATCH SIZE 4MiB
+  TO chaos_drained_collected
+    INHERIT ALL
+    WHERE lane = 'collector'
+    PARAMETRIZED BY chaos_drained_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE
+  TO chaos_drained_unordered
+    INHERIT ALL
+    WHERE lane = 'reorderer'
+    PARAMETRIZED BY chaos_drained_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE
+  TO chaos_drained_waiting
+    INHERIT ALL
+    WHERE lane = 'waiting'
+    PARAMETRIZED BY chaos_drained_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC INGESTOR chaos_drained_unacked
+  FROM chaos_drained_source TOPIC 'chaos_drained_unacked_input' OFFSET BY CONSUMER GROUP 'chaos_drained_unacked' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING chaos_drained_unfold
+  TO chaos_drained_incoming
+    INHERIT ALL
+    WHERE lane = 'deliver' OR lane = 'junction' OR lane = 'emitter'
+    PARAMETRIZED BY chaos_drained_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE
+  TO chaos_drained_held
+    INHERIT ALL
+    WHERE lane = 'ingestor'
+    PARAMETRIZED BY chaos_drained_branch SET branch_name = message.branch_name
+    FLUSH EACH 45s MAX BATCH SIZE 4MiB
+  TO chaos_drained_collected
+    INHERIT ALL
+    WHERE lane = 'collector'
+    PARAMETRIZED BY chaos_drained_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE
+  TO chaos_drained_unordered
+    INHERIT ALL
+    WHERE lane = 'reorderer'
+    PARAMETRIZED BY chaos_drained_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE
+  TO chaos_drained_waiting
+    INHERIT ALL
+    WHERE lane = 'waiting'
+    PARAMETRIZED BY chaos_drained_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC INGESTOR chaos_drained_releaser
+  FROM chaos_drained_source TOPIC 'chaos_drained_release_input' OFFSET BY CONSUMER GROUP 'chaos_drained_releaser' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND
+  DECODE USING chaos_drained_release_json
+  TO chaos_drained_releases
+    INHERIT ALL
+    PARAMETRIZED BY chaos_drained_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE JUNCTION chaos_drained_collector
+  FROM chaos_drained_collected COLLECT FOR 45s
+  ATTACHED
+  PARAMETRIZED BY chaos_drained_branch
+  TO chaos_drained_outgoing
+    INHERIT ALL
+    FLUSH IMMEDIATE;
+
+CREATE JUNCTION chaos_drained_forward
+  FROM chaos_drained_incoming, chaos_drained_held
+  ATTACHED
+  PARAMETRIZED BY chaos_drained_branch
+  TO chaos_drained_outgoing
+    INHERIT ALL
+    WHERE lane != 'junction'
+    FLUSH IMMEDIATE
+  TO chaos_drained_parked
+    INHERIT ALL
+    WHERE lane = 'junction'
+    FLUSH EACH 45s MAX BATCH SIZE 4MiB;
+
+CREATE REORDERER chaos_drained_orderer
+  FROM chaos_drained_unordered
+  ATTACHED
+  BY SCHEMA chaos_drained_order
+  INHERIT sequence
+  MAX TIME 45s
+  PARAMETRIZED BY chaos_drained_branch
+  TO chaos_drained_outgoing
+    INHERIT ALL
+    FLUSH EACH 1m MAX BATCH SIZE 4MiB;
+
+CREATE JUNCTION chaos_drained_waiter
+  FROM chaos_drained_waiting
+  ATTACHED
+  PARAMETRIZED BY chaos_drained_branch
+  USING MATERIALIZED STATE chaos_drained_releases REQUIRED WAIT
+  TO chaos_drained_outgoing
+    INHERIT ALL
+    WHERE relay_state.chaos_drained_releases.branch_name = input.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER chaos_drained_publisher
+  FROM chaos_drained_outgoing WHERE input.lane != 'emitter', chaos_drained_parked
+  ATTACHED
+  TO chaos_drained_destination TOPIC 'chaos_drained_output'
+    MODE ACK PARALLEL MAX 1024 ACK TIMEOUT 3m RETRY POLICY BACKOFF 200ms MAX 5s
+    ENCODE USING chaos_drained_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER chaos_drained_holder
+  FROM chaos_drained_outgoing WHERE input.lane = 'emitter'
+  ATTACHED
+  TO chaos_drained_destination TOPIC 'chaos_drained_output'
+    MODE ACK PARALLEL MAX 1024 ACK TIMEOUT 3m RETRY POLICY BACKOFF 200ms MAX 5s
+    ENCODE USING chaos_drained_json
+  INHERIT ALL
+  FLUSH EACH 45s MAX BATCH SIZE 4MiB;
+
+COMMIT;

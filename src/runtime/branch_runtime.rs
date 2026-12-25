@@ -136,6 +136,9 @@ pub(super) enum BranchEntrypointError {
 )]
 pub(super) struct BranchRuntime {
     pub(super) key: Option<BranchKey>,
+    /// What the branch has in motion on this node, resolved when the branch was built. `None` for
+    /// execution no parametrizer partition decides about.
+    pub(super) work: Option<BranchWork>,
     pub(super) runtime: Runtime,
     pub(super) domain: DomainName,
     pub(super) routing: Option<DomainRoutingCache>,
@@ -306,7 +309,7 @@ pub(super) struct BranchExecutionDispatchContext<'a> {
 struct BranchDispatchCompletion {
     key: Option<BranchKey>,
     admission: BranchAdmission,
-    acks: Vec<AckSet>,
+    acks: RowAcks,
     /// What the dispatch task returned, or its cancellation. Its panic ends the process.
     result: Result<Option<Timestamp>, nervix_primitives::task::Cancelled>,
 }
@@ -622,9 +625,20 @@ impl BranchRuntime {
         for relay in self.relays.values_mut() {
             relay.retire();
         }
+        // A branch that only moved to another partition took the rows of its windows along.
+        let removed = self.work.as_ref().is_some_and(BranchWork::is_removed);
         let executor = self.runtime.executor();
         for (name, processor) in &mut self.processors {
             processor.drop_collected_inputs("processor branch was evicted");
+            let resting = processor.resting_window_rows();
+            if removed && resting > 0 {
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a branch counts the rows of its windows once, when it is removed",
+                    self.runtime
+                        .observe_dropped_window_rows(&self.domain, name, resting)
+                );
+            }
             if let Err(error) = processor.remove_window_state(executor) {
                 warn!(
                     domain = self.domain.as_str(),
@@ -1422,8 +1436,9 @@ impl BranchExecutionRuntime {
         let Some(branch_key) = key.as_ref() else {
             return false;
         };
+        // A draining branch still delivers what it has in motion.
         runtime
-            .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
+            .kept_branch_incarnation(domain, parametrizer, branch_key)
             .is_ok_and(|owner| owner != instances.incarnation_of(key))
     }
 
@@ -1438,6 +1453,10 @@ impl BranchExecutionRuntime {
         branch.evict().await;
     }
 
+    /// Learns the branch that takes a batch which waited here, and counts `acks`, its rows, in it.
+    ///
+    /// The route counted the rows in their branch, whose lifetime takes them, draining or not. If
+    /// that branch was removed meanwhile, they go on in the one that lives now, or in a new one.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1453,27 +1472,39 @@ impl BranchExecutionRuntime {
         parametrizer: &ParametrizerName,
         key: &BranchKey,
         accepted_at: Timestamp,
+        acks: &mut RowAcks,
     ) -> RouteBranch {
-        if let Ok(Some(incarnation)) =
+        if let Some(hold) = acks.work()
+            && !hold.branch().is_removed()
+        {
+            return RouteBranch::Held(hold.clone());
+        }
+        let counted =
             context
                 .runtime_handle
-                .entrypoint_branch_incarnation(context.domain, parametrizer, key)
-        {
-            return RouteBranch::Held(incarnation);
+                .count_entrypoint_input(context.domain, parametrizer, key);
+        let branch = match counted {
+            Ok(Some(hold)) => RouteBranch::Held(hold),
+            Ok(None) | Err(_) => {
+                // A schedule can replace the owner after the route accepted this batch but before
+                // its branch lane dispatches it. Ask the current owner to place the key.
+                OwnerQuestion {
+                    runtime_handle: context.runtime_handle,
+                    domain: context.domain,
+                    ingestor: context.ingestor,
+                    parametrizer,
+                    key,
+                    accepted_at,
+                    ending: context.ending,
+                }
+                .place()
+                .await
+            }
+        };
+        if let RouteBranch::Held(hold) = &branch {
+            acks.count_in(hold.clone());
         }
-        // A schedule can replace the owner after the route accepted this batch but before its
-        // branch lane dispatches it. Ask the current owner to place the key.
-        OwnerQuestion {
-            runtime_handle: context.runtime_handle,
-            domain: context.domain,
-            ingestor: context.ingestor,
-            parametrizer,
-            key,
-            accepted_at,
-            ending: context.ending,
-        }
-        .place()
-        .await
+        branch
     }
 
     #[cfg_attr(
@@ -1526,15 +1557,21 @@ impl BranchExecutionRuntime {
         };
 
         let mut inputs = inputs.into_iter();
-        while let Some(message) = inputs.next() {
+        while let Some(mut message) = inputs.next() {
             nervix_primitives::task::consume_budget().await;
             let key = message.batch.key.clone();
             let owned_incarnation = match (template.parametrizer.as_ref(), key.as_ref()) {
                 (Some(parametrizer), Some(branch_key)) => {
-                    match Self::dispatch_branch(context, parametrizer, branch_key, accepted_at)
-                        .await
+                    match Self::dispatch_branch(
+                        context,
+                        parametrizer,
+                        branch_key,
+                        accepted_at,
+                        &mut message.batch.acks,
+                    )
+                    .await
                     {
-                        RouteBranch::Held(incarnation) => Some(incarnation),
+                        RouteBranch::Held(hold) => Some(hold.branch().incarnation()),
                         RouteBranch::Unnamed(error) => {
                             refuse_unnamed_batch(domain, ingestor, &message.batch, &error);
                             lanes.release(message.admission);

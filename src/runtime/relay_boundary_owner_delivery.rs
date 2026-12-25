@@ -234,14 +234,14 @@ impl RelayBoundaryServices {
         self.remote_ack_timing
             .keep_alive_while_pending(
                 batch,
-                self.deliver_to_owner(
+                std::pin::pin!(self.deliver_to_owner(
                     domain,
                     relay,
                     unit,
                     batch,
                     &branch,
                     OwnerDeliverySource::Accepted,
-                ),
+                )),
             )
             .await
     }
@@ -261,7 +261,7 @@ impl RelayBoundaryServices {
         self.remote_ack_timing
             .keep_alive_while_pending(
                 batch,
-                self.deliver_to_owner(
+                std::pin::pin!(self.deliver_to_owner(
                     domain,
                     relay,
                     unit,
@@ -270,7 +270,7 @@ impl RelayBoundaryServices {
                     OwnerDeliverySource::Producer {
                         lifetime: producer_lifetime,
                     },
-                ),
+                )),
             )
             .await
     }
@@ -399,6 +399,7 @@ impl RelayBoundaryServices {
                     domain: domain.clone(),
                     relay: relay.clone(),
                     unit,
+                    branch: payload_branch(batch),
                     key: BranchKey::to_remote_key(&batch.key),
                     batch_ipc: encoded.batch_ipc,
                     metadata: batch.metadata.to_remote(),
@@ -560,4 +561,53 @@ impl RemoteDispatcher {
 /// [`RelayRejection::refused`] does for any dispatch.
 fn reject_owner_delivery(batch: &RelayRecordBatch, refusal: RelayRefusal) -> OwnerDelivery {
     OwnerDelivery::Failed(RelayRejection::refused(batch, refusal))
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use super::*;
+
+    /// Almost every task of the data plane holds such a delivery for what it hands on, so keeping
+    /// the batch's records alive while the delivery waits takes no room for a second copy of it.
+    #[nervix_primitives::test]
+    async fn a_delivery_to_the_relay_owner_is_stored_once() {
+        let services = test_relay_boundary_services();
+        let batch = quiesce_test_batch();
+        let domain = domain("default");
+        let relay = named::<RelayName>("orders");
+        let branch = services.channels.bind_relay(&batch.key, Unit::SINGLE);
+
+        let delivery = size_of_val(&services.deliver_to_owner(
+            &domain,
+            &relay,
+            Unit::SINGLE,
+            &batch,
+            &branch,
+            OwnerDeliverySource::Accepted,
+        ));
+        let produced = size_of_val(&services.dispatch_to_owner_through(
+            &domain,
+            &relay,
+            Unit::SINGLE,
+            &batch,
+            &branch,
+            None,
+        ));
+        assert!(
+            produced < 2 * delivery,
+            "a delivery of {delivery} bytes takes {produced} bytes while a producer's records are \
+             kept alive"
+        );
+        let accepted =
+            size_of_val(&services.forward_accepted_to_owner(&domain, &relay, &batch, Unit::SINGLE));
+        assert!(
+            accepted < 2 * delivery,
+            "a delivery of {delivery} bytes takes {accepted} bytes while accepted records are \
+             kept alive"
+        );
+    }
 }

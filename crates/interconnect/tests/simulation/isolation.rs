@@ -44,9 +44,9 @@ const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 /// again left to send.
 const STREAM_BYTES: u64 = 2 * 1024 * 1024;
 /// The current serialized grant for this fixture's names, unit, decoded-size claim, empty row
-/// metadata, original routed message position, captured acknowledgement timing group and one
-/// registrar.
-const HELD_RELAY_METADATA_BYTES: u64 = 232;
+/// metadata, original routed message position, captured acknowledgement timing group, optional
+/// branch and one registrar.
+const HELD_RELAY_METADATA_BYTES: u64 = 256;
 /// How long one more shared management request waits for a stream on the saturated connection,
 /// and one more resource stream for a reserved stream, before its caller stops waiting.
 const SLOT_WAIT: Duration = Duration::from_millis(250);
@@ -781,6 +781,7 @@ impl PeerHost {
             domain: DomainName::parse("simulated").assured("fixture domain is valid"),
             relay: RelayName::parse("records").assured("fixture relay is valid"),
             unit: nervix_models::Unit::SINGLE,
+            branch: None,
             key: nervix_models::RemoteBranchKey::Unparametrized,
             batch_ipc,
             metadata: Vec::new(),

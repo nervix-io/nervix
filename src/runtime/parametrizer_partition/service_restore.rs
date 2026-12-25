@@ -27,9 +27,10 @@ impl Runtime {
     ) -> Vec<(DomainNodeUnitRef, Arc<ParametrizerPartitionService>)> {
         self.inner
             .parametrizer_partitions
+            .all()
             .iter()
-            .filter(|service| &service.key().entity.domain == domain)
-            .map(|service| (service.key().clone(), service.value().clone()))
+            .filter(|(key, _)| &key.entity.domain == domain)
+            .map(|(key, service)| (key.clone(), service.clone()))
             .collect()
     }
 
@@ -49,15 +50,13 @@ impl Runtime {
         // each reads its branches through its service. A service the swap kept therefore stays as
         // it is, one it replaced is replaced again in one step, and one it staged as the previous
         // epoch's is back in its place before it leaves the staged ones. So none is ever missing.
+        let installed = self.inner.parametrizer_partitions.all();
         let added = {
             let restored = previous.iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
-            self.inner
-                .parametrizer_partitions
-                .iter()
-                .filter(|service| {
-                    &service.key().entity.domain == domain && !restored.contains(service.key())
-                })
-                .map(|service| service.key().clone())
+            installed
+                .keys()
+                .filter(|key| &key.entity.domain == domain && !restored.contains(key))
+                .cloned()
                 .collect::<Vec<_>>()
         };
         for key in added {
@@ -67,23 +66,20 @@ impl Runtime {
         }
         for (key, service) in previous {
             nervix_primitives::task::consume_budget().await;
-            let installed = self
-                .inner
-                .parametrizer_partitions
-                .get(&key)
-                .map(|installed| installed.value().clone());
-            if let Some(installed) = installed {
-                if Arc::ptr_eq(&installed, &service) {
+            let replaced = installed.get(&key);
+            if let Some(replaced) = replaced {
+                if Arc::ptr_eq(replaced, &service) {
                     continue;
                 }
-                self.retire_parametrizer_partition_service_handle(installed, false)
+                self.retire_parametrizer_partition_service_handle(replaced.clone(), false)
                     .await;
             }
             let staged = (key, service.subject.epoch);
             let was_staged = self
                 .inner
                 .previous_parametrizer_partitions
-                .contains_key(&staged);
+                .get(&staged)
+                .is_some();
             if !was_staged && let Some(owner) = service.owner.lock().await.as_ref() {
                 self.register_branch_lifecycle_metrics(domain, Some(&owner.subject.parametrizer));
                 for entry in owner.registry.snapshot_entries() {
@@ -94,13 +90,33 @@ impl Runtime {
                     );
                 }
             }
-            let has_owner = service.owner.lock().await.is_some();
+            let has_owner = match service.owner.lock().await.as_mut() {
+                Some(owner) => {
+                    // What the nodes said of a draining branch meanwhile may have reached the
+                    // service that is taken back.
+                    owner.expiry.ask_again();
+                    true
+                }
+                None => false,
+            };
+            service.resume(replaced);
             self.install_partition_service(&service);
             if was_staged {
                 self.inner.previous_parametrizer_partitions.remove(&staged);
             }
-            if has_owner && service.maintenance.lock().is_none() {
-                self.start_parametrizer_partition_maintenance(&service);
+            if service.maintenance.lock().is_none() {
+                self.start_parametrizer_partition_tasks(&service, has_owner);
+            }
+        }
+        // The services that were taken back let go of their branches only now, so that a branch the
+        // restored ones hold as well lives on throughout.
+        let restored = self.inner.parametrizer_partitions.all();
+        for (key, service) in installed.iter() {
+            let is_back = restored
+                .get(key)
+                .is_some_and(|restored| Arc::ptr_eq(restored, service));
+            if &key.entity.domain == domain && !is_back {
+                service.give_up();
             }
         }
     }

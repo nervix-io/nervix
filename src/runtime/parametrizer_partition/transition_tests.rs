@@ -325,7 +325,11 @@ impl Runtime {
             former.scheduled_owner.clone(),
             former.partitioning,
             generation,
-            Default::default(),
+            former.clock.clone(),
+            ServiceOrigin {
+                replaced: Some(former),
+                ..ServiceOrigin::on(self, &former.subject)
+            },
         );
         let next = TestBranchPartition { service };
         next.replace(1, branches);
@@ -376,7 +380,7 @@ impl TestNode {
     /// or leaves only where a test has it do so.
     pub(super) async fn apply(&self, scheduled: &ScheduledDomain) {
         self.apply_and_maintain(scheduled).await;
-        for service in &self.runtime.inner.parametrizer_partitions {
+        for service in self.runtime.inner.parametrizer_partitions.all().values() {
             drop(service.maintenance.lock().take());
         }
     }
@@ -392,8 +396,8 @@ impl TestNode {
     /// The partitions of `by_tenant` this node has a service installed for.
     fn installed_partitions(&self) -> BTreeSet<Unit> {
         let mut units = BTreeSet::new();
-        for service in &self.runtime.inner.parametrizer_partitions {
-            units.insert(service.key().unit);
+        for key in self.runtime.inner.parametrizer_partitions.all().keys() {
+            units.insert(key.unit);
         }
         units
     }
@@ -401,8 +405,8 @@ impl TestNode {
     /// The partitions whose service this node set aside for requests of the previous revision.
     fn partitions_set_aside(&self) -> BTreeSet<Unit> {
         let mut units = BTreeSet::new();
-        for service in &self.runtime.inner.previous_parametrizer_partitions {
-            let (key, _) = service.key();
+        let set_aside = self.runtime.inner.previous_parametrizer_partitions.all();
+        for (key, _) in set_aside.keys() {
             units.insert(key.unit);
         }
         units
@@ -418,8 +422,6 @@ impl TestNode {
                 unit,
             ))
             .expect("this node has the partition's service installed")
-            .value()
-            .clone()
     }
 
     /// Runs `read` on the owner of partition `unit`, which this node installed.
@@ -477,7 +479,6 @@ impl TestNode {
                     subject: self.service(unit).subject.clone(),
                     key: BranchKey::to_remote_key(&Some(key.clone())),
                     incarnation,
-                    source: BranchActivitySource::EntrypointInput,
                     accepted_at,
                 },
             )
@@ -491,8 +492,9 @@ impl TestNode {
         let service = self.service(unit);
         let mut guard = service.owner.lock().await;
         let owner = guard.as_mut().expect("this node owns the partition");
+        let former = self.runtime.former_views(&service);
         service
-            .publish_table(owner, None, &self.runtime)
+            .publish_table(owner, None, &former, &self.runtime)
             .await
             .expect("every follower takes the owner's table");
     }
@@ -1025,8 +1027,8 @@ async fn an_owner_that_ended_its_transition_holds_nothing_for_a_late_claimant() 
                     .table
                     .branches
                     .get(&kept)
-                    .is_some_and(|entry| !entry.draining),
-                "a late claim drains nothing the owner placed"
+                    .is_some_and(BranchTableEntry::is_living),
+                "a late claim takes nothing the owner placed"
             );
         })
         .await;
@@ -1310,7 +1312,7 @@ async fn a_released_key_survives_expiry_until_the_claimant_forgets_it() {
             .as_ref()
             .expect("the partition is in the transition")
             .start();
-        let (released, draining) = owner.release(&moving.key);
+        let (released, release) = owner.release(&moving.key);
         let PartitionClaimOutcome::Released {
             key: ReleasedKey::Branch(_),
             start: released_in,
@@ -1322,8 +1324,8 @@ async fn a_released_key_survives_expiry_until_the_claimant_forgets_it() {
             *released_in, start,
             "a release names the start that made it"
         );
-        let draining = draining.expect("the first release publishes a drain");
-        assert_eq!(draining.changes[0].kind, BranchDecisionKind::Drain);
+        let release = release.expect("the first release is published");
+        assert_eq!(release.changes[0].kind, BranchDecisionKind::Release);
         // The last scan passes over nothing but a released key: no other left since the one before,
         // and the change is long under way.
         for lifetimes in 1..=3 {
@@ -1347,14 +1349,17 @@ async fn a_released_key_survives_expiry_until_the_claimant_forgets_it() {
             owner.forget(&moving.key).is_none(),
             "a repeated forget changes nothing"
         );
-        let table = service.view.load();
-        assert!(table.entry(&moving.key).is_some());
-        let after = table
-            .apply(&draining)
-            .expect("the drain applies to the installed table")
-            .apply(&removed)
-            .expect("the removal applies after the drain");
-        assert!(after.entry(&moving.key).is_none());
+        assert!(service.view.load().entry(&moving.key).is_some());
+        let former = FormerViews::default();
+        assert!(
+            service.publish(&release, &former),
+            "the release applies to the installed table"
+        );
+        assert!(
+            service.publish(&removed, &former),
+            "the removal applies after the release"
+        );
+        assert!(service.view.load().entry(&moving.key).is_none());
     })
     .await;
 }

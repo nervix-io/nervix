@@ -115,7 +115,6 @@ async fn an_outdated_copy_ends_although_the_partition_takes_its_key_over_meanwhi
 async fn a_claimed_copy_goes_on_although_the_nodes_list_missed_its_claim() {
     let mut claimant = RestartedClaimant::knowing([]).await;
     let beta = claimant.beta.clone();
-    claimant.owner.take_activity();
     let processor = claimant.start();
     let completion = claimant.send(20).await;
     claimant.owner.until_asked_about_its_table().await;
@@ -137,7 +136,6 @@ async fn a_claimed_copy_goes_on_although_the_nodes_list_missed_its_claim() {
 #[nervix_primitives::test]
 async fn a_copy_the_nodes_list_names_waits_for_no_confirmation() {
     let claimant = RestartedClaimant::knowing([(tenant("beta"), LIFETIME)]).await;
-    claimant.owner.take_activity();
     let processor = claimant.start();
     let completion = claimant.send(20).await;
 
@@ -190,7 +188,6 @@ async fn a_handover_waits_for_no_owner_the_node_no_longer_follows() {
     timeout(WAIT, faults.wait_for_processor_restore_input_drain(&entity))
         .await
         .expect("the handover reaches the input that waits for the unit's restore");
-    claimant.owner.take_activity();
     let _next = runtime
         .install_test_branch_partition_anew(&claimant.partition, [(tenant("beta"), LIFETIME)]);
     let handed_over = timeout(WAIT, handing_over)

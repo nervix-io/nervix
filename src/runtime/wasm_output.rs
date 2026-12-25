@@ -15,6 +15,9 @@ pub(super) struct WasmOutputContext<'a> {
     pub(super) callback: WasmCallbackOutput,
     /// Where the rows the guest builds without carrying any input start their roots.
     pub(super) result_roots: &'a NewRowRoots,
+    /// What such a row came of: the input the callback was given, or the guest alone at a timeout
+    /// of its own.
+    pub(super) origin: WorkOrigin,
     pub(super) execution_now: Timestamp,
 }
 
@@ -771,6 +774,7 @@ pub(super) async fn dispatch_wasm_output_envelopes(
         module,
         callback,
         result_roots,
+        origin,
         execution_now,
     } = context;
     let validated_outputs = match (WasmOutputValidator {
@@ -817,6 +821,7 @@ pub(super) async fn dispatch_wasm_output_envelopes(
                 ack_map,
                 token_use_counts: &mut token_use_counts,
                 result_roots,
+                origin,
                 execution_now,
             },
         );
@@ -841,7 +846,7 @@ pub(super) async fn dispatch_wasm_output_envelopes(
         )
         .await
         {
-            for ack in acks {
+            for ack in acks.iter() {
                 ack.ack_success();
             }
         } else {
@@ -876,7 +881,7 @@ impl WasmRouteDispatchContext<'_> {
         self,
         forwarded: RelayRecordBatch,
         output: &mut RelayProcessorOutputNode,
-    ) -> Option<Vec<AckSet>> {
+    ) -> Option<RowAcks> {
         match self
             .branch
             .dispatch_output(output, ModelKind::WasmProcessor, self.processor, &forwarded)
@@ -915,7 +920,7 @@ impl WasmRouteDispatchContext<'_> {
                             output: self.callback,
                         }),
                     );
-                Some(forwarded.acks.into_iter().take(admitted_rows).collect())
+                Some(forwarded.acks.slice(0..admitted_rows))
             }
         }
     }
@@ -929,7 +934,7 @@ pub(super) async fn dispatch_wasm_output_route(
     context: WasmRouteDispatchContext<'_>,
     mut decoded: WasmDecodedOutputBatch,
     output: &mut RelayProcessorOutputNode,
-) -> Option<Vec<AckSet>> {
+) -> Option<RowAcks> {
     let Some(program) = output.compiled_program.as_ref() else {
         if let Err(error) = decoded.materialize_uninitialized_for_relay() {
             context
@@ -1164,8 +1169,9 @@ pub(super) async fn dispatch_wasm_output_route(
     for error in &message_errors {
         delivery_counts[error.row] += 1;
     }
-    let mut ack_queues = Vec::with_capacity(decoded.batch.acks.len());
-    for (row, ack) in decoded.batch.acks.into_iter().enumerate() {
+    let (acks, work) = decoded.batch.acks.into_parts();
+    let mut ack_queues = Vec::with_capacity(acks.len());
+    for (row, ack) in acks.into_iter().enumerate() {
         let delivery_count = delivery_counts[row];
         if delivery_count == 0 {
             ack.ack_success();
@@ -1181,9 +1187,12 @@ pub(super) async fn dispatch_wasm_output_route(
     }
     let mut planned_errors = Vec::new();
     for error in message_errors {
-        let Some(acks) = ack_queues[error.row].pop_front() else {
+        let Some(mut acks) = ack_queues[error.row].pop_front() else {
             continue;
         };
+        if let Some(work) = &work {
+            acks.hold(work.clone());
+        }
         planned_errors.push(PlannedMessageError {
             message: RelayMessage {
                 key: error.key,
@@ -1208,7 +1217,7 @@ pub(super) async fn dispatch_wasm_output_route(
         )
         .await;
     if success_output_rows.is_empty() {
-        return Some(Vec::new());
+        return Some(RowAcks::default());
     }
     let output_batch = match vm_typed_batch_selected_rows_to_runtime_batch(
         &executed.batch,
@@ -1258,7 +1267,7 @@ pub(super) async fn dispatch_wasm_output_route(
         decoded.batch.key.clone(),
         output_batch,
         metadata,
-        batch_acks,
+        RowAcks::new(batch_acks, work),
     ) {
         Ok(batch) => batch,
         Err(error) => {
@@ -1399,6 +1408,8 @@ pub(super) struct WasmOutputAttributionContext<'a> {
     pub(super) token_use_counts: &'a mut HashMap<u64, usize>,
     /// Where a row that carries no input starts its root.
     pub(super) result_roots: &'a NewRowRoots,
+    /// What a row that carries no input came of.
+    pub(super) origin: WorkOrigin,
     pub(super) execution_now: Timestamp,
 }
 
@@ -1414,6 +1425,7 @@ pub(super) fn relay_batch_from_wasm_output(
         ack_map,
         token_use_counts,
         result_roots,
+        origin,
         execution_now,
     } = context;
     let mut metadata = Vec::with_capacity(rows.len());
@@ -1432,7 +1444,7 @@ pub(super) fn relay_batch_from_wasm_output(
             // A row the guest built without carrying any input starts a root of its own, as a
             // window's result does: nothing upstream waits for it, and a drain counts it while it
             // is in motion.
-            acks.push(result_roots.start());
+            acks.push(result_roots.start(origin));
             continue;
         }
         let mut row_ack_sets = Vec::with_capacity(row.tokens.len());
@@ -1500,7 +1512,7 @@ mod tests {
 
     /// Roots counted on a tracker no domain shares, for a check that drives its rows alone.
     fn detached_result_roots() -> NewRowRoots {
-        NewRowRoots::new(Arc::new(AckRootTracker::default()))
+        NewRowRoots::new(Arc::new(AckRootTracker::default()), None)
     }
 
     /// A row the guest builds without carrying any input, such as a summary it emits on a timeout
@@ -1541,7 +1553,8 @@ mod tests {
             WasmOutputAttributionContext {
                 ack_map: &mut ack_map,
                 token_use_counts: &mut token_use_counts,
-                result_roots: &NewRowRoots::new(Arc::clone(&tracker)),
+                result_roots: &NewRowRoots::new(Arc::clone(&tracker), None),
+                origin: WorkOrigin::Generated,
                 execution_now: Timestamp::from_unix_nanos(100),
             },
         )
@@ -2080,6 +2093,7 @@ mod tests {
                 ack_map: &mut ack_map,
                 token_use_counts: &mut token_use_counts,
                 result_roots: &detached_result_roots(),
+                origin: WorkOrigin::Accepted,
                 execution_now: Timestamp::from_unix_nanos(100),
             },
         )
@@ -2103,6 +2117,7 @@ mod tests {
                 ack_map: &mut ack_map,
                 token_use_counts: &mut token_use_counts,
                 result_roots: &detached_result_roots(),
+                origin: WorkOrigin::Accepted,
                 execution_now: Timestamp::from_unix_nanos(100),
             },
         )
@@ -2207,6 +2222,7 @@ mod tests {
                 module: &module,
                 callback: WasmCallbackOutput::Process,
                 result_roots: &result_roots,
+                origin: WorkOrigin::Accepted,
                 execution_now,
             },
             vec![output],
@@ -2274,6 +2290,7 @@ mod tests {
                 ack_map: &mut ack_map,
                 token_use_counts: &mut token_use_counts,
                 result_roots: &detached_result_roots(),
+                origin: WorkOrigin::Accepted,
                 execution_now,
             },
         )
@@ -2324,6 +2341,7 @@ mod tests {
                 ack_map: &mut ack_map,
                 token_use_counts: &mut token_use_counts,
                 result_roots: &detached_result_roots(),
+                origin: WorkOrigin::Accepted,
                 execution_now,
             },
         )

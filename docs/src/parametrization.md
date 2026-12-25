@@ -33,9 +33,10 @@ CREATE RELAY orders_by_tenant SCHEMA order_record PARAMETRIZED BY by_tenant;
 
 - `SCHEMA` names the internal schema for the non-empty, typed branch key. Here the key is one
   string, `tenant`. Within the branch, expressions with a branch scope read it as `branch.tenant`.
-- `TTL` sets the idle lifetime of a branch. The clock is wall time in an unpaced domain and
-  domain logical time in a paced domain. [Relay TTL](relay.md#ttl) specifies when an owner
-  refreshes the lifetime and how expiry interacts with work it still holds.
+- `TTL` sets the idle lifetime of a branch: how long the branch stays after the last record it
+  accepted is finished. A branch that still holds a record on its way does not expire. The clock is
+  wall time in an unpaced domain and domain logical time in a paced domain. [Relay
+  TTL](relay.md#ttl) specifies what counts as unfinished and how a branch ends.
 - `PARTITIONS n` divides the work among `n` partitions of one parametrizer. Omit it for one
   direct partition. For direct partitioning, read the first eight bytes of the key's
   fingerprint as a little-endian integer and take its remainder modulo `n`. The fingerprint

@@ -672,6 +672,7 @@ pub(super) async fn flush_branch_wasm_processor(
         replicated_state,
         callback: WasmCallbackOutput::Process,
         result_roots,
+        origin: forwarded.acks.origin(),
         execution_now,
     }
     .complete(process_result, instance, ack_map)
@@ -964,7 +965,10 @@ pub(super) async fn wasm_envelope_from_relay_batch(
     let mut rows = Vec::with_capacity(batch.acks.len());
     let mut ack_map = HashMap::with_capacity(batch.acks.len());
     let input_batch = Arc::new(batch.batch.clone());
-    for (input_row, (metadata, acks)) in batch.metadata.rows().zip(batch.acks.iter()).enumerate() {
+    // The guest decides each input by itself and at its own time, so each one is counted in its
+    // branch for as long as the guest holds it.
+    let input_acks = batch.acks.clone().into_rows();
+    for (input_row, (metadata, acks)) in batch.metadata.rows().zip(input_acks).enumerate() {
         let token = *next_ack_token;
         *next_ack_token = next_ack_token
             .checked_add(1)
@@ -976,7 +980,7 @@ pub(super) async fn wasm_envelope_from_relay_batch(
         ack_map.insert(
             token,
             WasmAckContext {
-                acks: acks.clone(),
+                acks,
                 metadata,
                 input_batch: Arc::clone(&input_batch),
                 input_row,

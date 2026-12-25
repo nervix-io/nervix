@@ -605,11 +605,13 @@ Keys then move one at a time, when they are needed:
   is read far more often than it is written.
 - A record that `REQUIRED WAIT` held in the old partition when its key moved is refused, and its
   source sends it again to the new partition.
-- A key that never reappears expires by its TTL, and its state leaves the unit that holds it. An
-  inherited key counts as pending until a record shows which partition its publisher now places it
-  in, so an idle one lets the change finish when it expires. It expires no earlier than one TTL after
-  the change reached its partition or that partition last started again, and not while other keys are
-  still being claimed from there, since a record of it may be on its way to its new partition.
+- A key that never reappears expires one `TTL` after its last record was finished, and its state
+  leaves the unit that holds it. A record that a unit still holds for such a key, as one that waits
+  for required state, keeps the transition open until it is finished. An inherited key counts as
+  pending until a record shows which partition its publisher now places it in, so an idle one lets
+  the change finish when it expires. It expires no earlier than one `TTL` after the change reached
+  its partition or that partition last started again, and not while other keys are still being
+  claimed from there, since a record of it may be on its way to its new partition.
 - An inherited key is found by its origin and epoch. Holding units stay scheduled across later
   topology changes, and a claim takes the newest copy of the key.
 

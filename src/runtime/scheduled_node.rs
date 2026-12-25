@@ -141,20 +141,12 @@ pub(super) struct ScheduledNodeTask {
     /// Whether the key the unit's held rows were admitted under ends with the unit, which its
     /// branches read as they stop.
     pub(super) held_rows: watch::Sender<HeldRowOrdering>,
-    /// Cancelled once a handover or the drop of the processor tells the unit to end.
-    pub(super) told_to_end: CancellationToken,
+    /// How far the unit is with the branches it continues, as it says itself.
+    pub(super) restore: watch::Receiver<UnitRestore>,
     pub(super) task: JoinHandle<()>,
 }
 
 impl ScheduledNodeTask {
-    /// Tells the unit that it ends, beside the command that ends it: the command reaches the unit
-    /// only after the input it holds, and that input may wait for the move of its partition, whose
-    /// next owner this node can install only once the unit has ended. A stop needs no such signal,
-    /// because the domain's shutdown reaches the wait of that input itself.
-    fn tell_to_end(&self) {
-        self.told_to_end.cancel();
-    }
-
     /// Tells the unit that the key its branches' held rows were admitted under ends with it, so
     /// each branch releases those rows in that key's order as it stops, before the change that
     /// replaces the key takes effect.
@@ -166,6 +158,14 @@ impl ScheduledNodeTask {
     /// without the change that announced it: they hold their rows again.
     pub(super) fn continue_held_row_ordering(&self) {
         HeldRowOrdering::resume(&self.held_rows);
+    }
+
+    /// Whether every branch the unit continues is back, so that the rows it held count on this node.
+    pub(super) fn has_its_branches_back(&self) -> bool {
+        match *self.restore.borrow() {
+            UnitRestore::Pending => false,
+            UnitRestore::Done => true,
+        }
     }
 
     pub(super) async fn abort_and_join(&mut self) {
@@ -180,7 +180,6 @@ impl ScheduledNodeTask {
     pub(super) async fn discard(
         mut self,
     ) -> error_stack::Result<entity_drop::DiscardedWorkCounts, ScheduledNodeHandoffError> {
-        self.tell_to_end();
         let (response, receiver) = oneshot::channel();
         if self
             .commands
@@ -211,7 +210,6 @@ impl ScheduledNodeTask {
     pub(super) async fn handoff(
         mut self,
     ) -> error_stack::Result<Vec<ProcessorBranchHandoff>, ScheduledNodeHandoffError> {
-        self.tell_to_end();
         let (response, receiver) = oneshot::channel();
         if self
             .commands

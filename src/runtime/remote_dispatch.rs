@@ -27,7 +27,9 @@ use nervix_interconnect::{
 };
 
 use super::{
-    relay_boundary::{RelayDeliveryChannel, UnusedRelayPosition},
+    relay_boundary::{
+        RelayDeliveryChannel, SubscriptionChannels, UnusedRelayPosition, payload_branch,
+    },
     relay_held_messages::RelayHeldMessages,
     relay_send_attempts::{RelaySendAttempts, RelaySendEnd, RelaySendFailure, RelaySendStep},
     relay_slicing::OutboundRelayBody,
@@ -348,9 +350,19 @@ struct RemoteRelayAdmissionContext<'a> {
     admitted: &'a mut bool,
 }
 
+/// Completes once the transport has cancelled the delivery `admission` belongs to.
+async fn until_delivery_cancelled(admission: Option<&RemoteRelayAdmissionContext<'_>>) {
+    match admission {
+        Some(admission) => admission.transport.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// One row's receiver-side acknowledgement, owned by the batch that admitted it. The batch
 /// multiplexes progress and keepalive polls so a wide relay frame does not create a task per row.
 struct RemoteAckWatch {
+    /// Keeps the row's answer counted in the row's branch once there is one, so the watch ends only
+    /// when the registrar has the answer or can take it no more.
     completion: AckCompletion,
     registration: RemoteAckRegistration,
     registrar: RegistrarPresence,
@@ -1272,6 +1284,13 @@ impl RemoteDispatcher {
         }
     }
 
+    /// Which nodes have a session that reads which relay, as the cluster last announced it.
+    pub(super) fn subscription_interests(&self) -> StdArc<SubscriptionInterestIndex> {
+        StdArc::clone(&self.cluster.subscription_interest_index())
+    }
+
+    /// Hands `batch`, which answers nothing and keeps no branch alive, to every node that
+    /// `channels` lead to for its sessions.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1284,7 +1303,7 @@ impl RemoteDispatcher {
     )]
     pub(super) async fn dispatch_subscription_fanout(
         &self,
-        services: &RelayBoundaryServices,
+        channels: &SubscriptionChannels,
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
@@ -1292,23 +1311,12 @@ impl RemoteDispatcher {
         excluded_nodes: &BTreeSet<ClusterNodeName>,
     ) {
         let local_node_id = self.local_node_id();
-        let interest_index = self.cluster.subscription_interest_index();
-        let channels = services.subscription_channels(
-            &batch.key,
-            unit,
-            StdArc::clone(&interest_index),
-            domain,
-            relay,
-        );
-        let Some(interested_nodes) = interest_index.nodes(domain.as_str(), relay.as_str()) else {
-            return;
-        };
         // One encode for the whole fanout. Every interested node carries this same allocation,
         // and the first one serializes it inside its own outbound slot: the slot is what orders
         // the batches a node receives, so an encode performed ahead of it lets a later batch
         // overtake an earlier one.
         let mut outbound = OutboundRelayBody::new(&batch.batch);
-        for node_id in interested_nodes.keys() {
+        for node_id in channels.subscribers() {
             nervix_primitives::task::consume_budget().await;
             if node_id == local_node_id || excluded_nodes.contains(node_id) {
                 continue;
@@ -1356,6 +1364,7 @@ impl RemoteDispatcher {
                     domain: domain.clone(),
                     relay: relay.clone(),
                     unit,
+                    branch: payload_branch(batch),
                     key: BranchKey::to_remote_key(&batch.key),
                     batch_ipc: encoded.batch_ipc,
                     metadata: batch.metadata.to_remote(),
@@ -1631,10 +1640,12 @@ pub(super) fn push_remote_scoped_runtime_consumer(
 }
 
 /// The instantiated relay a remote payload is delivered into: the boundary services that own it,
-/// and the schema its Arrow batch must decode against.
+/// the schema its Arrow batch must decode against, and the parametrizer whose partitions decide
+/// about its branches.
 pub(in crate::runtime) struct RemoteRelayTarget {
     pub(super) services: Arc<RelayBoundaryServices>,
     pub(super) schema: Arc<CompiledSchema>,
+    parametrizer: Option<ParametrizerName>,
 }
 
 /// The unit the rows of an ingress delivery enter their relay at, as the delivery's sender names it.
@@ -1853,7 +1864,15 @@ impl Runtime {
         let Some(schema) = routing.relay_schemas.get(relay).cloned() else {
             return Err(not_instantiated());
         };
-        Ok(RemoteRelayTarget { services, schema })
+        let parametrizer = routing
+            .relay_parametrizations
+            .get(relay)
+            .and_then(|parametrization| parametrization.parametrizer().cloned());
+        Ok(RemoteRelayTarget {
+            services,
+            schema,
+            parametrizer,
+        })
     }
 
     /// Whether the rows of `ingress` enter `services` on this node. `applied` is the newest
@@ -2103,6 +2122,47 @@ impl Runtime {
         Ok(())
     }
 
+    /// The branch that has the rows of `remote`, received under `key`, as this node counts it.
+    ///
+    /// `None` when no partition decides about the rows, or when the branch the sender knew is over.
+    /// The first rows of a branch can arrive before the partition's decision to create it does. So
+    /// the owner's table is read for a branch this node does not know, and while the owner cannot
+    /// be reached, the rows count ahead of this node's table.
+    async fn branch_of_received_rows(
+        &self,
+        remote: &RelayPayload,
+        parametrizer: Option<&ParametrizerName>,
+        key: Option<&BranchKey>,
+    ) -> Option<BranchWork> {
+        let incarnation = remote.branch?.incarnation;
+        self.received_branch_work(
+            &remote.domain,
+            parametrizer?,
+            remote.unit,
+            key?,
+            incarnation,
+        )
+        .await
+    }
+
+    /// The branch that has the rows of `remote`, received under `key` for the sessions here, as
+    /// this node counts it. `None` when no partition decides about the rows.
+    fn branch_of_session_rows(
+        &self,
+        remote: &RelayPayload,
+        parametrizer: Option<&ParametrizerName>,
+        key: Option<&BranchKey>,
+    ) -> Option<BranchWork> {
+        let incarnation = remote.branch?.incarnation;
+        self.branch_work_for_readers(
+            &remote.domain,
+            parametrizer?,
+            remote.unit,
+            key?,
+            incarnation,
+        )
+    }
+
     /// Take the rows `remote` carries into this node's relay: at the relay's owner here for a
     /// delivery that names an `ingress`, and for the relay's consumers here otherwise.
     ///
@@ -2118,12 +2178,6 @@ impl Runtime {
         routing: &mut DomainRoutingCache,
         admission: Option<RemoteRelayAdmissionContext<'_>>,
     ) -> error_stack::Result<(), RuntimeError> {
-        let admission_cancelled = async {
-            match &admission {
-                Some(admission) => admission.transport.cancelled().await,
-                None => std::future::pending().await,
-            }
-        };
         let target = trace_relay_admission_step(
             "relay target",
             self.wait_for_remote_stream_target(
@@ -2132,11 +2186,16 @@ impl Runtime {
                 &remote.relay,
                 ingress,
                 remote.ack_timing,
-                admission_cancelled,
+                until_delivery_cancelled(admission.as_ref()),
             ),
         )
         .await?;
-        let Some(RemoteRelayTarget { services, schema }) = target else {
+        let Some(RemoteRelayTarget {
+            services,
+            schema,
+            parametrizer,
+        }) = target
+        else {
             return Ok(());
         };
         let dispatcher = self.inner.remote_dispatcher.load_full();
@@ -2184,6 +2243,24 @@ impl Runtime {
             }
             RelayPayloadRoute::Ingress { .. } | RelayPayloadRoute::SubscriptionFanout => None,
         };
+        // The sender counts the rows in their branch until this node has admitted them, so this
+        // node counts them before it does. From then on it counts them, and each row's answer until
+        // the sender has it.
+        let branch = nervix_primitives::select! {
+            biased;
+            () = until_delivery_cancelled(admission.as_ref()) => return Ok(()),
+            branch = trace_relay_admission_step(
+                "branch of the rows",
+                self.branch_of_received_rows(
+                    &remote,
+                    parametrizer.as_ref(),
+                    decoded.key.as_ref(),
+                ),
+            ) => branch,
+        };
+        let work = branch
+            .zip(remote.branch)
+            .map(|(branch, rows)| branch.carry_on(rows.origin.into()));
         let mut watches = Vec::with_capacity(remote.acks.iter().flatten().count());
         let mut acks = Vec::with_capacity(remote.acks.len());
         for registration in remote.acks {
@@ -2194,7 +2271,7 @@ impl Runtime {
             // The row is finished for a stop only once the node that forwarded it took its outcome,
             // so its root stays counted here until the watch that sends the outcome ends.
             let (record_acks, completion) =
-                AckSet::confirmed_roots(RootCounts::Domain(services.domain_ack_tracker.clone()));
+                AckSet::answered_root(services.domain_ack_tracker.clone(), work.as_ref());
             watches.push(RemoteAckWatch::new(
                 completion,
                 registration,
@@ -2207,7 +2284,7 @@ impl Runtime {
             decoded.key,
             decoded.batch,
             RecordMetadataColumns::from_remote(remote.metadata),
-            acks,
+            RowAcks::new(acks, work),
         )
         .map_err(|error| {
             error
@@ -2273,7 +2350,7 @@ impl Runtime {
                 .await;
         }
         let dispatch = if ingress.is_some() {
-            trace_relay_admission_step(
+            let ingested = trace_relay_admission_step(
                 "relay owner ingress",
                 self.ingest_stream_boundary_message(
                     &remote.domain,
@@ -2283,25 +2360,27 @@ impl Runtime {
                     OwnerEntry::Accepted,
                 ),
             )
-            .await
+            .await;
+            match &ingested {
+                Ok(()) => batch.ack_success(),
+                Err(_) => {
+                    for ack in &batch.acks {
+                        ack.no_ack("failed to dispatch remote relay message through local runtime");
+                    }
+                }
+            }
+            ingested
         } else {
             trace_relay_admission_step(
                 "routed relay dispatch",
-                services.dispatch_routed_message(remote.unit, &batch),
+                services.dispatch_routed_message(remote.unit, &mut batch),
             )
             .await
         };
+        drop(received);
         if dispatch.is_ok() {
-            for ack in &batch.acks {
-                ack.ack_success();
-            }
-            drop(received);
             return Ok(());
         }
-        for ack in &batch.acks {
-            ack.no_ack("failed to dispatch remote relay message through local runtime");
-        }
-        drop(received);
         Err(Report::new(RuntimeError::DispatchRemoteRelay {
             domain: remote.domain,
             relay: remote.relay,
@@ -2314,25 +2393,11 @@ impl Runtime {
         routing: &mut DomainRoutingCache,
         admission: Option<RemoteRelayAdmissionContext<'_>>,
     ) -> error_stack::Result<(), RuntimeError> {
-        let (services, schema) = {
-            let snapshot = routing.load();
-            let not_instantiated = || {
-                Report::new(RuntimeError::relay_not_instantiated(
-                    &remote.domain,
-                    &remote.relay,
-                ))
-            };
-            if snapshot.passive_only {
-                return Err(not_instantiated());
-            }
-            let Some(services) = snapshot.relay_services.get(&remote.relay).cloned() else {
-                return Err(not_instantiated());
-            };
-            let Some(schema) = snapshot.relay_schemas.get(&remote.relay).cloned() else {
-                return Err(not_instantiated());
-            };
-            (services, schema)
-        };
+        let RemoteRelayTarget {
+            services,
+            schema,
+            parametrizer,
+        } = self.remote_stream_target(routing.load(), &remote.domain, &remote.relay)?;
         if remote.acks.iter().any(Option::is_some) {
             let error = Report::new(RemoteRelayDecodeError::SubscriptionAcks).change_context(
                 RuntimeError::decode_remote_relay(&remote.domain, &remote.relay),
@@ -2348,13 +2413,16 @@ impl Runtime {
                 )));
             }
         };
-        let ack_count = remote.acks.len();
+        // Before this node admits the rows, because the sender tells it of their branch's end next.
+        let branch =
+            self.branch_of_session_rows(&remote, parametrizer.as_ref(), decoded.key.as_ref());
+        let rows = RowAcks::unanswered(remote.acks.len(), branch);
         let batch = RelayRecordBatch::from_runtime_batch(
             schema,
             decoded.key,
             decoded.batch,
             RecordMetadataColumns::from_remote(remote.metadata),
-            vec![AckSet::empty(); ack_count],
+            rows,
         )
         .map_err(|error| {
             error
@@ -2696,6 +2764,10 @@ mod tests;
 #[cfg(test)]
 #[path = "remote_dispatch_receiver_restart_tests.rs"]
 mod receiver_restart_tests;
+
+#[cfg(test)]
+#[path = "remote_dispatch_awaited_answer_tests.rs"]
+mod awaited_answer_tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "remote_dispatch_shuttle_tests.rs"]

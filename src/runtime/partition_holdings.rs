@@ -703,7 +703,7 @@ impl HoldingsTracker {
     /// A forget can arrive long after the claim: its first request failed, or a backup held it back.
     /// The external partition an inherited key left may have given out an older record of it
     /// meanwhile, and that record brought the key back. Input has confirmed the key here then, and
-    /// the unit's own partition names it again; its table shows a branch it gave away as draining,
+    /// the unit's own partition names it again; its table shows a branch it gave away as released,
     /// or not at all. The branch that runs here also has to be the named one, in the lifetime
     /// `running`: a timer's record can have resumed the one the claimant took over. A row has no
     /// lifetime. A table this node does not know decides nothing, so the unit keeps the key.

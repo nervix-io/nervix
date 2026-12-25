@@ -5426,6 +5426,36 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The listed workloads reach the lock of a branch's count of its work in motion whenever a parametrized record enters its branch, changes hands and is finished. Nothing is acquired under it. The partition owner's rounds of questions, its async owner lock and the wake-ups are outside Deloxide; the registered Shuttle checks and the Turmoil test of a delayed answer cover them."
+path = "src/runtime/branch_work.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "stress.branch-state-resume",
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
+gap = "The listed workloads reach the view-update lock whenever a node's view of a partition begins, takes in a decision or a whole table, or ends, and when a node looks for the draining branches it finished. Only the lock of one branch's count is acquired under it, always in that order. No registered workload undoes a failed schedule change, so none reaches the lock where a view that was given up is followed again; the tests of counted_ahead_tests run that path outside the lane. The partition owner's async owner lock and the immutable publication of the view are outside Deloxide; the registered Shuttle checks and the Turmoil test of a delayed answer cover them."
+path = "src/runtime/parametrizer_partition/counted_view.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "stress.branch-state-resume",
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
+gap = "The listed three-node workloads reach the tracked maintenance-handle lock when a node that follows a partition starts to report the draining branches it finished. The owner's rounds of questions and its async owner lock are outside Deloxide; the registered Shuttle checks and the Turmoil test of a delayed answer cover them."
+path = "src/runtime/parametrizer_partition/expiry.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "stress.branch-state-resume",
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
 gap = "The listed schedule-transition workloads reach the tracked maintenance-handle lock when an existing partition service is replaced. The partition registry's async owner lock and immutable branch-table publication are outside Deloxide; focused Shuttle and Turmoil checks cover their ordering and transport faults."
 path = "src/runtime/parametrizer_partition/install.rs"
 workloads = [

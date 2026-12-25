@@ -12,9 +12,11 @@
 use std::{
     any::Any,
     cell::RefCell,
+    collections::BTreeSet,
     fmt,
     future::Future,
     io,
+    net::IpAddr,
     num::NonZeroUsize,
     panic,
     panic::{AssertUnwindSafe, PanicHookInfo},
@@ -464,7 +466,8 @@ impl SimulationConfig {
         }
     }
 
-    /// The scheduler thread: run, publish the result, then drop the simulation and publish that.
+    /// The scheduler thread: run, publish the result, then clean the simulation up and publish
+    /// that.
     fn schedule<F, C>(
         self,
         scenario: &'static str,
@@ -479,7 +482,7 @@ impl SimulationConfig {
         let run = panic::catch_unwind(AssertUnwindSafe(|| {
             self.run_on_scheduler(scenario, setup, control, progress)
         }));
-        let simulation = match run {
+        let ended = match run {
             Ok(Stepped { result, simulation }) => {
                 // A panic that something on the scheduler thread caught, such as a host task's
                 // destructor during a crash, still fails the run, and names the likelier cause.
@@ -492,11 +495,15 @@ impl SimulationConfig {
                     }),
                     None => result,
                 };
+                let ended = match &result {
+                    Ok(()) => EndedSimulation::Completed(simulation),
+                    Err(_) => EndedSimulation::Failed(simulation),
+                };
                 channels
                     .finished
                     .send(result)
                     .discarded("the wall-time escape already returned to the test caller");
-                simulation
+                ended
             }
             Err(payload) => {
                 let failure = SimulationError::SchedulerPanicked {
@@ -520,7 +527,7 @@ impl SimulationConfig {
 
         // Tokio catches a panic raised while it drops a host's tasks, so the first panic this
         // thread raised during the drop is checked as well as the drop's own result.
-        let cleanup = panic::catch_unwind(AssertUnwindSafe(move || drop(simulation)));
+        let cleanup = panic::catch_unwind(AssertUnwindSafe(move || ended.clean_up()));
         let cleanup = match cleanup {
             Ok(()) => match PanicReport::take() {
                 Some(panic) => Err(panic),
@@ -600,6 +607,44 @@ impl SimulationConfig {
 struct Stepped {
     result: Result<(), SimulationError>,
     simulation: turmoil::Sim<'static>,
+}
+
+/// A simulation whose steps have ended.
+enum EndedSimulation {
+    /// Every client returned, so whatever still runs is the software of a host.
+    Completed(turmoil::Sim<'static>),
+    Failed(turmoil::Sim<'static>),
+}
+
+impl EndedSimulation {
+    /// Drop the simulation. In a completed run each host's software ends on its host first, as a
+    /// crash ends it, so a destructor can still read its host's clock. Dropping the simulation runs
+    /// the destructors of what is left on no host at all. That is how a failed run ends, because
+    /// Turmoil refuses to crash a client and one may still run there.
+    fn clean_up(self) {
+        match self {
+            Self::Completed(mut simulation) => {
+                for address in Self::addresses(&simulation) {
+                    if simulation.is_host_running(address) {
+                        simulation.crash(address);
+                    }
+                }
+            }
+            Self::Failed(simulation) => drop(simulation),
+        }
+    }
+
+    /// The address of every host and client. Turmoil links each of them to every other one.
+    fn addresses(simulation: &turmoil::Sim<'static>) -> BTreeSet<IpAddr> {
+        let mut addresses = BTreeSet::new();
+        simulation.links(|links| {
+            for link in links {
+                let (one, other) = link.pair();
+                addresses.extend([one, other]);
+            }
+        });
+        addresses
+    }
 }
 
 /// How waiting for one scheduler phase ended.

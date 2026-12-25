@@ -248,6 +248,13 @@
           "run": ["cluster-restart", "--nodes", "3"]
         },
         {
+          "id": "drained-expiry",
+          "shard": 1,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Graceful Lifecycle 12",
+          "run": ["drained-expiry"]
+        },
+        {
           "id": "mixed-seed-45",
           "shard": 2,
           "budget_minutes": 60,

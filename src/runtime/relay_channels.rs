@@ -647,6 +647,16 @@ impl RelayBranchChannels {
 }
 
 impl SubscriptionChannels {
+    /// Whether any node announced a session that reads the relay when these channels were selected.
+    pub(in crate::runtime) fn lead_to_subscribers(&self) -> bool {
+        self.interests.is_some()
+    }
+
+    /// The nodes that announced a session that reads the relay, this one included.
+    pub(in crate::runtime) fn subscribers(&self) -> impl Iterator<Item = &ClusterNodeName> {
+        self.interests.iter().flat_map(BTreeMap::keys)
+    }
+
     pub(in crate::runtime) fn slot(
         &self,
         node_id: &ClusterNodeName,

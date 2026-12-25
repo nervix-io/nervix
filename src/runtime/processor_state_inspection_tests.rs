@@ -505,13 +505,18 @@ fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> Schedul
         }
     });
     let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
+    let (_restore, restore) = watch::channel(if restore_pending {
+        UnitRestore::Pending
+    } else {
+        UnitRestore::Done
+    });
     ScheduledNodeTask {
         commands,
         reads,
         change_turn: crate::runtime::state_change::ChangeTurn::default(),
         claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
         held_rows,
-        told_to_end: CancellationToken::new(),
+        restore,
         task,
     }
 }

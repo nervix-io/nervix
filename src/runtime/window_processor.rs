@@ -181,6 +181,9 @@ pub(super) struct WindowAdmission {
 pub(super) struct WindowProcessorState {
     pub(super) entries: VecDeque<WindowEntry>,
     pub(super) next_sequence: u64,
+    /// The sequence of the last row that came of what the branch accepted. Rows leave oldest
+    /// first, so such a row still rests here as long as this one does.
+    last_accepted: Option<u64>,
     pub(super) incarnation: u64,
     pub(super) accumulators: Vec<WindowAccumulator>,
     private: Option<nervix_execution::HeldBytes>,
@@ -274,6 +277,7 @@ pub(super) async fn flush_ready_window_processor(
         output_routes,
         materialized_state,
         result_roots,
+        closing,
         execution_now,
     } = context;
     // A window with no route emits nothing; its rows were confirmed as it took them in.
@@ -297,6 +301,18 @@ pub(super) async fn flush_ready_window_processor(
         return false;
     }
     let mut changed = state.purge_timeouts(now);
+    if !window_width_met(state, bounds.width_messages, bounds.width_duration, now) {
+        return changed;
+    }
+    // The branch counts the results before the rows they are made of leave the window.
+    let _making = match closing {
+        WindowClosing::ByInput => None,
+        WindowClosing::ByTime => match result_roots.begin(state.results_origin()) {
+            OwnOutput::Begun(making) => making,
+            // The branch is ending: its rows stay in the window and go with it.
+            OwnOutput::Refused => return changed,
+        },
+    };
     while window_width_met(state, bounds.width_messages, bounds.width_duration, now) {
         if state.entries.is_empty() {
             break;
@@ -512,6 +528,7 @@ impl WindowProcessorState {
         Self {
             entries: VecDeque::new(),
             next_sequence: 0,
+            last_accepted: None,
             incarnation,
             accumulators: plan.empty_accumulators(),
             private: None,
@@ -699,6 +716,8 @@ impl WindowProcessorState {
         let state = Self {
             entries,
             next_sequence: snapshot.next_sequence,
+            // A copy names no row's origin, so every restored row counts as accepted.
+            last_accepted: previous_sequence,
             incarnation: snapshot.incarnation.verified(
                 "the restore caller checked this snapshot against the branch incarnation",
             ),
@@ -744,6 +763,16 @@ impl WindowProcessorState {
         Ok(())
     }
 
+    /// What the results of the window now are made of: of something the branch accepted, as long as
+    /// one such row rests here.
+    pub(super) fn results_origin(&self) -> WorkOrigin {
+        let first = self.entries.front().map(|entry| entry.row.sequence);
+        match (first, self.last_accepted) {
+            (Some(first), Some(last)) if last >= first => WorkOrigin::Accepted,
+            _ => WorkOrigin::Generated,
+        }
+    }
+
     /// Admit `run`, consecutive rows of one evaluated batch in arrival order, into the window and
     /// every accumulator, and answer each row's acknowledgement: the window has taken the row into
     /// its state, which every planned operation carries, so its source never sends it again.
@@ -760,6 +789,9 @@ impl WindowProcessorState {
         let mut accepted = Vec::with_capacity(run.len());
         for admission in run {
             let RelayMessage { key, record, acks } = admission.message;
+            if acks.origin() == WorkOrigin::Accepted {
+                self.last_accepted = Some(self.next_sequence);
+            }
             let timestamp = record_timestamp(&record);
             latest = match latest {
                 Some(latest) => Some(latest.max(timestamp)),

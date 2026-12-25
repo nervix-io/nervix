@@ -1,12 +1,13 @@
 //! A parametrized route that still holds input ends when it is told to, whether or not the owner
-//! of its partition can still be asked about the branches of that input.
+//! of its partition can still be asked about the branches of that input. And its part of a branch
+//! ends once the partition has the branch no longer.
 //!
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of a route whose domain's plan left the node, whose partition's owner left the
 //!   cluster, runs no graph, is not ready yet, does not answer or rests for a planned move, or
-//!   whose partition removed a branch that still has input queued, and of the tasks that feed such a
-//!   route.
+//!   whose partition gave a branch away or removed one that still has input queued, and of the
+//!   tasks that feed such a route.
 //! - **Depends on.** The production routes and the teardowns that end them, the node's branch
 //!   tables and a loopback interconnect.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -19,6 +20,7 @@
 use std::pin::pin;
 
 use futures_util::poll;
+use nervix_interconnect::BranchDecisionKind;
 use nervix_models::{ClusterNodeName, ReingestorName};
 use nervix_primitives::sync::broadcast;
 
@@ -629,6 +631,54 @@ async fn an_ending_route_refuses_every_batch_queued_for_a_branch_its_partition_r
             outcome(queued).await,
             AckOutcome::NoAck(UNNAMED_BRANCH_AT_ROUTE_STOP.to_string())
         );
+    }
+    relay.finish().await;
+}
+
+/// A partition lists a branch that it gave to the one claiming the key until that one has it forget
+/// the key. The route ends its part of such a branch at once. It keeps the part of a branch that
+/// drains, which still delivers what it has in motion.
+#[nervix_primitives::test]
+async fn a_route_ends_its_part_of_a_branch_that_its_partition_gave_away() {
+    let (runtime, domain) = running_domain();
+    schedule_parametrizer(&runtime, &domain);
+    let partition = runtime.install_test_branch_partition(
+        &domain,
+        &named("by_tenant"),
+        Unit::SINGLE,
+        named("node-1"),
+        [(tenant_key("acme"), 3)],
+    );
+    let relay = TenantRelay::start(&runtime, &domain, ModelKind::Reingestor);
+    let acme = Some(tenant_key("acme"));
+    let part = relay
+        .template
+        .instantiate(
+            &runtime,
+            &domain,
+            acme.clone(),
+            3,
+            &RetainedStateOpening::OnNodeExecutor,
+        )
+        .await
+        .expect("the route's template instantiates on the test domain");
+    let mut branches = EntrypointBranches::new();
+    branches.insert_restored(acme.clone(), Timestamp::from_unix_nanos(1), 3, part);
+
+    let decisions = [
+        (2, BranchDecisionKind::Drain, Some(3)),
+        (3, BranchDecisionKind::Release, None),
+    ];
+    for (version, decision, left) in decisions {
+        partition.publish(version, [(tenant_key("acme"), 3, decision)]);
+        BranchExecutionRuntime::remove_branches_absent_from_owner(
+            &runtime,
+            &domain,
+            &relay.template,
+            &mut branches,
+        )
+        .await;
+        assert_eq!(branches.incarnation_of(&acme), left, "after {decision:?}");
     }
     relay.finish().await;
 }

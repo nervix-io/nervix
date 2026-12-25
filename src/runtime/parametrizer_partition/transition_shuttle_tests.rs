@@ -180,8 +180,8 @@ fn a_leaving_partition_answers_its_claimant(
                     .table
                     .branches
                     .get(&tenant(kept))
-                    .is_some_and(|entry| !entry.draining),
-                "a late claim drained a branch the partition keeps"
+                    .is_some_and(BranchTableEntry::is_living),
+                "a late claim took a branch the partition keeps"
             );
         }
     });
@@ -274,7 +274,7 @@ fn shuttle_a_claim_never_takes_the_branch_an_older_record_got() {
             let placed = {
                 let mut guard = service.owner.lock().await;
                 let owner = guard.as_mut().assured(OWNED);
-                if owner.table.is_draining(&named_by_an_older_record) {
+                if owner.table.is_released(&named_by_an_older_record) {
                     None
                 } else {
                     let placed = owner.place(named_by_an_older_record.clone(), at(2));
@@ -290,7 +290,7 @@ fn shuttle_a_claim_never_takes_the_branch_an_older_record_got() {
                 placed,
                 "the partition keeps exactly the branch the record got"
             );
-            assert!(!owner.table.is_draining(&named_by_an_older_record));
+            assert!(!owner.table.is_released(&named_by_an_older_record));
         });
     });
 }

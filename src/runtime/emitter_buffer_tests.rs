@@ -14,9 +14,13 @@
 
 use super::*;
 use crate::runtime::{
+    branch_work::WorkOrigin,
     emitter_ordering_group::EvaluatedOrderingGroups,
     emitter_retry::EmitterGiveUp,
-    test_fixtures::{emitter_context, input_batch, input_batch_with, input_schema, named},
+    row_acks::RowAcks,
+    test_fixtures::{
+        counted_branch, emitter_context, input_batch, input_batch_with, input_schema, named,
+    },
 };
 
 #[nervix_primitives::test]
@@ -220,6 +224,47 @@ fn a_delivered_row_counts_its_record_unless_it_is_published_without_a_body() {
 }
 
 #[test]
+fn a_resolved_row_is_in_motion_in_its_branch_no_longer() {
+    let branches = ["delivered", "staged", "rejected", "stuck"].map(counted_branch);
+    let mut rows = Vec::new();
+    for branch in &branches {
+        let mut acks = AckSet::empty();
+        acks.hold(
+            branch
+                .start(WorkOrigin::Accepted)
+                .expect("a living branch takes input"),
+        );
+        rows.push(acks);
+    }
+    let mut collected = batch_of(&[1, 2, 3, 4]);
+    collected.acks = RowAcks::from(rows);
+    let mut batch = EmitterPublishBatch::from_batch(collected, Timestamp::from_unix_nanos(100));
+    assert!(branches.iter().all(|branch| branch.read().accepted));
+
+    let taken_by_the_connector = batch.acks_for_rows(&[1]);
+    batch
+        .mark_delivered(0, DeliveredAcknowledgements::Host)
+        .expect("the first row can be delivered");
+    batch
+        .mark_delivered(1, DeliveredAcknowledgements::Connector)
+        .expect("the connector can take the second row");
+    batch
+        .mark_rejected(2)
+        .expect("the third row can be rejected");
+    assert_eq!(
+        branches.each_ref().map(|branch| branch.read().accepted),
+        [false, true, false, true],
+        "the connector has not committed the row it took, and no attempt resolved the last one"
+    );
+    drop(taken_by_the_connector);
+    assert_eq!(
+        branches.each_ref().map(|branch| branch.read().accepted),
+        [false, false, false, true],
+        "a row that cannot be delivered keeps no branch but its own"
+    );
+}
+
+#[test]
 fn a_delivered_row_counts_only_its_own_ordering_group() {
     let mut batch =
         EmitterPublishBatch::from_batch(batch_of(&[1, 2, 3]), Timestamp::from_unix_nanos(100))
@@ -283,7 +328,7 @@ fn publish_batch_rejects_misaligned_groups_and_row_updates() {
         }
     );
 
-    delivered.batch.acks.clear();
+    delivered.batch.acks = RowAcks::default();
     let error = delivered
         .mark_delivered(0, DeliveredAcknowledgements::Host)
         .expect_err("delivery requires the row's acknowledgement set");

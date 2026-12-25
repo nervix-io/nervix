@@ -572,7 +572,7 @@ enum StateTaskWake<T> {
     /// The unit's ownership freeze ended, or the unit went on with moves that waited for this node:
     /// the task looks again at what it waits for.
     LookAgain,
-    /// The parametrizer partition published a removal or a drain, replaced its table here, or its
+    /// The parametrizer partition published a removal or a release, replaced its table here, or its
     /// owner confirmed the table this node knows.
     PartitionChanged,
     /// The unit's relay interaction delivered its next event.

@@ -1102,6 +1102,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/correlator-comparison-self-test.sh"
 "${script_dir}/window-terminal-self-test.sh"
 "${script_dir}/returning-branch-self-test.sh"
+"${script_dir}/drained-expiry-self-test.sh"
 "${script_dir}/moved-branch-self-test.sh"
 "${script_dir}/wasm-replica-loss-self-test.sh"
 "${script_dir}/wasm-reset-owner-loss-self-test.sh"

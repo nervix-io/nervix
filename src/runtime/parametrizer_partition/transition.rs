@@ -143,6 +143,11 @@ impl OwnerTransition {
         keys_are_leaving || just_began || !self.unit.needs_key_lookup()
     }
 
+    /// Whether a claimant took a key over from this partition since its last expiry scan began.
+    pub(super) fn gave_since_scan(&self) -> bool {
+        self.gave_since_scan
+    }
+
     /// Counts one key this owner took over from another partition.
     pub(super) fn claimed_one(&mut self) {
         self.holdings.claimed_one();
@@ -162,8 +167,9 @@ impl Runtime {
     /// it, for a unit that holds the key's state outside its partition.
     ///
     /// Under an inherited count the key keeps the origin it was last seen with, and only an origin
-    /// of the current epoch says where it belongs now. A table this node does not know, and a
-    /// branch that drains, name nothing.
+    /// of the current epoch says where it belongs now. A table this node does not know names
+    /// nothing, and neither does one that has the key's branch as draining or gave it to another
+    /// partition.
     pub(in crate::runtime) fn partition_using_key(
         &self,
         domain: &DomainName,
@@ -190,10 +196,10 @@ impl Runtime {
             if view.owner.as_ref() != Some(&service.scheduled_owner) {
                 continue;
             }
-            let Some((stored, entry)) = view.branches.get_key_value(key) else {
+            let (Some(stored), Some(entry)) = (view.listed(key), view.entry(key)) else {
                 continue;
             };
-            if entry.draining {
+            if !entry.is_living() {
                 continue;
             }
             let current = match stored.inherited_origin() {
@@ -276,9 +282,9 @@ impl Runtime {
     ) {
         let entity = parametrizer.in_domain(domain);
         let mut installed = BTreeMap::new();
-        for service in &self.inner.parametrizer_partitions {
-            if service.key().entity == entity {
-                installed.insert(service.key().unit, service.value().clone());
+        for (key, service) in self.inner.parametrizer_partitions.all().iter() {
+            if key.entity == entity {
+                installed.insert(key.unit, service.clone());
             }
         }
         let mut left_transition = false;
@@ -310,12 +316,7 @@ impl Runtime {
         )
     )]
     pub(super) fn set_partition_service_aside(&self, partition: &DomainNodeUnitRef) {
-        let installed = self
-            .inner
-            .parametrizer_partitions
-            .get(partition)
-            .map(|service| service.value().clone());
-        let Some(service) = installed else {
+        let Some(service) = self.inner.parametrizer_partitions.get(partition) else {
             return;
         };
         self.inner

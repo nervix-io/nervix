@@ -135,14 +135,14 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
         let materializer = services
             .fanout
             .runtime_consumer_receiver_for_mode(AckMode::Attached);
-        let batch = RelayRecordBatch::single(schema, None, record(5), AckSet::empty())
+        let mut batch = RelayRecordBatch::single(schema, None, record(5), AckSet::empty())
             .assured("one valid row forms a relay batch");
         services
             .fanout_owner_batch(
                 &domain,
                 &relay,
                 Unit::SINGLE,
-                &batch,
+                &mut batch,
                 &runtime.inner.fault_injection,
                 &watch::channel(false).1,
             )

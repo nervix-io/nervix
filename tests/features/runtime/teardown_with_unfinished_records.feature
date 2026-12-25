@@ -1,10 +1,10 @@
 @teardown_with_unfinished_records
 Feature: A processor that still has records to take ends with its server
-  Before a processor takes a record from its input relay, it asks who owns the record's branch. A
+  Before a processor takes a record from its input relay, it has to know the record's branch. A
   server that takes a domain down removes the domain's plan first and ends the processors after
-  that, so a processor whose input relay still holds records for it can no longer ask. It ends all
-  the same: it runs the records whose branches its server knows and refuses the others. The source
-  sends again whatever did not reach its destination.
+  that, so a processor whose input relay still holds records for it can then ask nobody about a
+  branch. It ends all the same: it runs the records whose branches its server knows and refuses the
+  others. The source sends again whatever did not reach its destination.
 
   # Each reader instance holds one message until it is acknowledged, so every record reaches the
   # junction as a batch of its own. The branch of acme holds its first record, one more waits in

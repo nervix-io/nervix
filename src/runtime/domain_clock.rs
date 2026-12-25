@@ -535,6 +535,16 @@ impl DomainClockLifecycle {
         });
     }
 
+    /// Installs generation one with its clock held at `instant`, for a check that needs nothing else
+    /// of the clock's domain.
+    #[cfg(test)]
+    pub(in crate::runtime) fn install_held(&self, instant: Timestamp) {
+        self.replace(DomainClockInstallation::Installed {
+            generation: 1,
+            source: DomainClockSource::Held(instant),
+        });
+    }
+
     #[cfg(test)]
     pub(in crate::runtime) fn stop(&self, generation: u64) {
         self.replace(DomainClockInstallation::Stopped { generation });

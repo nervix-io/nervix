@@ -44,6 +44,7 @@ async fn receive_bound_refusal_creates_no_attempt_and_a_revised_claim_is_adopted
         domain: DomainName::parse("test").expect("domain"),
         relay: RelayName::parse("records").expect("relay"),
         unit: nervix_models::Unit::SINGLE,
+        branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: executor
             .try_charge_owned(MemoryClass::Relay, vec![1; 16])
@@ -182,6 +183,7 @@ async fn a_grant_asked_while_the_relay_budget_is_full_waits_and_is_granted_once_
         domain: DomainName::parse("test").expect("test domain should be valid"),
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,
+        branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(MemoryClass::Relay, vec![1])
@@ -251,6 +253,7 @@ async fn a_grant_request_larger_than_the_free_relay_room_waits_and_is_granted_on
         domain: DomainName::parse("test").expect("test domain should be valid"),
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,
+        branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(MemoryClass::Relay, vec![1])
@@ -340,6 +343,7 @@ async fn a_grant_still_without_room_when_its_wait_ends_is_refused_for_capacity_a
         domain: DomainName::parse("test").expect("test domain should be valid"),
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,
+        branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(MemoryClass::Relay, vec![1])
@@ -415,6 +419,7 @@ pub(super) fn registered_rows(
         domain: DomainName::parse("test").expect("test domain should be valid"),
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,
+        branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(MemoryClass::Relay, vec![1])

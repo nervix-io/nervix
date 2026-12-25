@@ -460,7 +460,12 @@ async fn a_replaced_partition_answers_no_claim_of_its_keys() {
             .as_mut()
             .expect("the replaced owner still decides here");
         service
-            .publish_table(owner, None, &partition.runtime)
+            .publish_table(
+                owner,
+                None,
+                &partition.runtime.former_views(&service),
+                &partition.runtime,
+            )
             .await
             .expect("the replaced owner tells its followers what it decided");
     }

@@ -21,7 +21,10 @@ use meticulous::ResultExt as _;
 use nonzero_ext::nonzero;
 
 use super::{
-    super::tests::{at, subject, tenant},
+    super::{
+        expiry::tests::{drain_idle, remove_drained},
+        tests::{at, clock_at, subject, tenant},
+    },
     *,
 };
 
@@ -34,12 +37,12 @@ const TENANTS: [&str; 4] = ["acme", "beta", "delta", "gamma"];
 const FOLLOWING: [&str; 3] = ["node-2", "node-3", ENTRY_POINT];
 const ENTRY_POINT: &str = "node-4";
 
-pub(super) fn node(name: &str) -> ClusterNodeName {
+pub(in crate::runtime::parametrizer_partition) fn node(name: &str) -> ClusterNodeName {
     ClusterNodeName::parse(name).assured("the fixture node is valid")
 }
 
 /// The node that owns the partition.
-pub(super) fn owning() -> ClusterNodeName {
+pub(in crate::runtime::parametrizer_partition) fn owning() -> ClusterNodeName {
     node("node-1")
 }
 
@@ -58,31 +61,35 @@ pub(super) struct Table {
 
 impl Table {
     pub(super) fn of_owner(owner: &ParametrizerPartition) -> Self {
-        Self::of(owner.table.version, &owner.table.branches)
+        let branches = owner.table.branches.iter();
+        Self::of(
+            owner.table.version,
+            branches.map(|(key, entry)| (key, *entry)),
+        )
     }
 
     /// The owner's table `service` holds, if it holds one.
     pub(super) fn held_by(service: &ParametrizerPartitionService) -> Option<Self> {
         let view = service.view.load_full();
         view.owner.as_ref()?;
-        Some(Self::of(view.version, &view.branches))
+        Some(Self::of(view.version, view.decided()))
     }
 
-    fn of(version: u64, entries: &BranchMap) -> Self {
+    fn of<'a>(
+        version: u64,
+        entries: impl IntoIterator<Item = (&'a BranchKey, BranchTableEntry)>,
+    ) -> Self {
         let mut branches = BTreeMap::new();
-        for name in TENANTS {
-            if let Some(entry) = entries.get(&tenant(name)) {
-                let mut told = *entry;
-                // How a branch came into a follower's table is a note of that follower.
-                told.witnessed = false;
-                branches.insert(name, told);
-            }
+        for (key, entry) in entries {
+            let name = TENANTS
+                .into_iter()
+                .find(|name| tenant(name) == *key)
+                .assured("a table holds only branches these tests place");
+            let mut told = entry;
+            // How a branch came into a follower's table is a note of that follower.
+            told.witnessed = false;
+            branches.insert(name, told);
         }
-        assert_eq!(
-            branches.len(),
-            entries.len(),
-            "a table holds only branches these tests place"
-        );
         Self { version, branches }
     }
 }
@@ -172,7 +179,7 @@ struct Step {
 
 /// The registry the owner's node stored last.
 #[derive(Clone, Default)]
-pub(super) struct Stored {
+pub(in crate::runtime::parametrizer_partition) struct Stored {
     entries: Vec<BranchSnapshotEntry<BranchKey>>,
     version: u64,
 }
@@ -280,7 +287,7 @@ impl FollowerNews for Way<'_> {
         let held = if follower.runs_graphs {
             follower
                 .service
-                .take_news(&owning(), news, |version| {
+                .take_news(&owning(), news, FormerViews::default, |version| {
                     std::future::ready(complete_table(&self.nodes.home, version))
                 })
                 .await
@@ -299,48 +306,54 @@ impl FollowerNews for Way<'_> {
 
 /// The table of the owner's node as a follower builds it from the pages that node serves. They do
 /// not say how a branch came into the view of the owner's node.
-pub(super) fn served_table(home: &ParametrizerPartitionService) -> BranchTableView {
+pub(super) fn served_table(home: &ParametrizerPartitionService) -> OwnersTable {
     let view = home.view.load_full();
-    let mut entries = Vec::with_capacity(view.branches.len());
-    for (key, entry) in &view.branches {
+    let mut entries = Vec::new();
+    for (key, entry) in view.decided() {
         entries.push(BranchTableEntryWire {
             key: BranchKey::to_remote_key(&Some(key.clone())),
             incarnation: entry.incarnation,
-            draining: entry.draining,
+            standing: entry.standing,
         });
     }
-    BranchTableView::replace_from_wire(owning(), view.version, entries)
-        .assured("a branch these tests place has a valid key")
+    OwnersTable {
+        owner: owning(),
+        table: BranchTable::from_wire(view.version, entries)
+            .assured("a branch these tests place has a valid key"),
+    }
 }
 
 /// The same table for a follower that was told to read it at `version`.
-pub(super) fn complete_table(
+pub(in crate::runtime::parametrizer_partition) fn complete_table(
     home: &ParametrizerPartitionService,
     version: u64,
-) -> error_stack::Result<BranchTableView, BranchOwnershipError> {
-    let table = served_table(home);
-    if table.version != version {
+) -> error_stack::Result<OwnersTable, BranchOwnershipError> {
+    let served = served_table(home);
+    if served.table.version != version {
         return Err(Report::new(BranchOwnershipError::Unavailable));
     }
-    Ok(table)
+    Ok(served)
 }
 
 /// The service of a node that installed the partition: the owner's when it holds one, and otherwise
 /// a follower's without a table.
-pub(super) fn service(owner: Option<ParametrizerPartition>) -> Arc<ParametrizerPartitionService> {
+pub(in crate::runtime::parametrizer_partition) fn service(
+    owner: Option<ParametrizerPartition>,
+) -> Arc<ParametrizerPartitionService> {
     ParametrizerPartitionService::new(
         subject(),
         owner,
         owning(),
         RelayPartitioning::Whole,
         1,
-        Default::default(),
+        clock_at(at(0)),
+        ServiceOrigin::default(),
     )
 }
 
 /// The owner that goes on from `stored` with `followers`, and the service on its node. The
 /// partition keeps two branches, and ends each of them three milliseconds after its last record.
-pub(super) fn owner_from(
+pub(in crate::runtime::parametrizer_partition) fn owner_from(
     stored: Stored,
     followers: Vec<ClusterNodeName>,
 ) -> (ParametrizerPartition, Arc<ParametrizerPartitionService>) {
@@ -436,7 +449,7 @@ impl Partition {
                 let follower = self.follower(FOLLOWING[follower]);
                 if follower.runs_graphs {
                     let question = follower.service.confirmation.begin_question();
-                    follower.service.take_read_table(&table, question);
+                    follower.service.take_read_table(table, question);
                 }
             }
             Some(Event::Rescheduled) => self.owner.followers.reschedule(&scheduled()),
@@ -470,10 +483,24 @@ impl Partition {
         self.publish(placed.publication, troubles);
     }
 
-    /// The owner ends its idle branches. It stores that before anyone hears of it, its own node
-    /// included.
+    /// The owner ends its idle branches. They have nothing in motion, so each of them drains and is
+    /// removed at once.
     fn expire(&mut self, troubles: Troubles) {
-        let Some(change) = self.owner.expire(at(self.now)) else {
+        self.drain_idle_branches(troubles.clone());
+        self.remove_drained_branches(troubles);
+    }
+
+    fn drain_idle_branches(&mut self, troubles: Troubles) {
+        let change = drain_idle(&mut self.owner, at(self.now));
+        if change.is_some() {
+            self.publish(change, troubles);
+        }
+    }
+
+    /// The owner removes the branches that are drained. It stores that before anyone hears of it,
+    /// its own node included.
+    fn remove_drained_branches(&mut self, troubles: Troubles) {
+        let Some(change) = remove_drained(&mut self.owner) else {
             return;
         };
         let stored = Way::new(&self.nodes, troubles.clone()).store(&mut self.owner);
@@ -518,7 +545,13 @@ impl Partition {
         let answer = self
             .nodes
             .home
-            .confirm_table(&mut self.owner, &asking, held, &way)
+            .confirm_table(
+                &mut self.owner,
+                &asking,
+                held,
+                &FormerViews::default(),
+                &way,
+            )
             .now_or_never();
         let sent = way.sent.into_inner();
 
@@ -581,7 +614,12 @@ impl Partition {
         let round = self
             .nodes
             .home
-            .publish_table(&mut self.owner, change.as_ref(), &way)
+            .publish_table(
+                &mut self.owner,
+                change.as_ref(),
+                &FormerViews::default(),
+                &way,
+            )
             .now_or_never();
         let current = self.nodes.home.table_is_current(&self.owner, &way);
         let sent = way.sent.into_inner();
@@ -798,7 +836,7 @@ fn a_follower_that_runs_its_first_graphs_gets_the_table_with_the_next_change() {
         if reads_by_itself {
             let table = served_table(&partition.nodes.home);
             let service = partition.follower("node-3").service.clone();
-            service.take_read_table(&table, service.confirmation.begin_question());
+            service.take_read_table(table, service.confirmation.begin_question());
         }
         partition.place("beta", Troubles::default());
         assert_eq!(
@@ -841,7 +879,12 @@ fn a_follower_that_answers_with_another_table_stays_behind() {
     let round = partition
         .nodes
         .home
-        .publish_table(&mut partition.owner, change.as_ref(), &way)
+        .publish_table(
+            &mut partition.owner,
+            change.as_ref(),
+            &FormerViews::default(),
+            &way,
+        )
         .now_or_never();
 
     assert!(matches!(
@@ -943,6 +986,7 @@ fn a_follower_refuses_news_of_a_node_that_does_not_own_the_partition() {
         .take_news(
             &node("node-3"),
             BranchPublicationRequest::Publish(change),
+            FormerViews::default,
             |version| std::future::ready(complete_table(&partition.nodes.home, version)),
         )
         .now_or_never();
@@ -973,6 +1017,7 @@ async fn a_table_that_arrives_late_does_not_replace_later_news() {
             subject: subject(),
             version: announced,
         },
+        FormerViews::default,
         |version| {
             let first = arrival.lock().take();
             let home = home.clone();
@@ -1010,11 +1055,12 @@ async fn a_table_that_arrives_late_does_not_replace_later_news() {
 fn a_view_that_missed_a_decision_shows_and_counts_all_of_it_later() {
     let mut partition = Partition::start();
     partition.place("acme", Troubles::default());
-    let before = Table::of_owner(&partition.owner);
     let created = *partition.nodes.home.created.borrow();
 
     partition.now += 10;
-    partition.expire(Troubles {
+    partition.drain_idle_branches(Troubles::default());
+    let before = Table::of_owner(&partition.owner);
+    partition.remove_drained_branches(Troubles {
         fates: Vec::new(),
         store_fails: true,
     });

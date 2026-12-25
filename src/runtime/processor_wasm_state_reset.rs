@@ -71,7 +71,7 @@ pub(super) fn processor_reset_target_keys(
             if branch.fingerprint() == selected =>
         {
             let live = match published_view {
-                Some(view) => view.entry(&branch).is_some_and(|entry| !entry.draining),
+                Some(view) => view.entry(&branch).is_some_and(|entry| entry.is_living()),
                 None => instances.contains_key(&Some(branch.clone())),
             };
             if live {
@@ -84,9 +84,8 @@ pub(super) fn processor_reset_target_keys(
         }
         (Some(_), WasmStateResetScope::Branch(selected), None) => Ok(match published_view {
             Some(view) => view
-                .branches
-                .iter()
-                .filter(|(key, entry)| key.fingerprint() == selected && !entry.draining)
+                .decided()
+                .filter(|(key, entry)| key.fingerprint() == selected && entry.is_living())
                 .map(|(key, _)| Some(key.clone()))
                 .collect(),
             None => instances
@@ -101,9 +100,8 @@ pub(super) fn processor_reset_target_keys(
         }),
         (Some(_), WasmStateResetScope::AllBranches, None) => Ok(match published_view {
             Some(view) => view
-                .branches
-                .iter()
-                .filter(|(_, entry)| !entry.draining)
+                .decided()
+                .filter(|(_, entry)| entry.is_living())
                 .map(|(key, _)| Some(key.clone()))
                 .collect(),
             None => instances

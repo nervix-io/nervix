@@ -1218,6 +1218,7 @@ impl EmitterTask {
             ),
         };
         let (flush_policy, mut flush_policy_updates) = watch::channel(emitter.flush_policy.clone());
+        let task_mode = emitter.mode;
         let error_arms_read_rows = emitter.error_arms_read_rows;
         let without_body = emitter.without_body;
         let task_materialized_state = emitter.materialized_state.clone();
@@ -1329,7 +1330,8 @@ impl EmitterTask {
                         held_buffers.clone(),
                     ),
                     None => RelayInteractionInput::immediate(input.relay, input.fan_in),
-                };
+                }
+                .outside_branches(task_mode);
                 let interaction_input = match input.relay_unit {
                     Some(relay_unit) => interaction_input.of_relay_unit(relay_unit),
                     None => interaction_input,

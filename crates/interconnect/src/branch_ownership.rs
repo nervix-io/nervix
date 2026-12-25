@@ -36,22 +36,61 @@ pub enum BranchPlaceMode {
     DrainedOnly,
 }
 
-/// A generator's own output is identified separately because it does not refresh branch TTL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
-pub enum BranchActivitySource {
-    EntrypointInput,
-    ProcessorInput,
-    GeneratorInput,
-    GeneratorOutput,
-}
-
 /// A typed transition the owner chose; a follower may apply it but never choose a replacement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
 pub enum BranchDecisionKind {
     Create,
     Keep,
+    /// The branch goes to the partition that claims its key, where it lives on as it is.
+    Release,
+    /// The branch takes nothing new and makes nothing new. What it has in motion is finished, and
+    /// then the owner removes it.
     Drain,
     Remove,
+}
+
+/// What the owner last decided about a branch its table holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub enum BranchTableStanding {
+    Living,
+    /// The partition that claims the branch's key takes the branch over.
+    Released,
+    /// The branch finishes what it has in motion and is removed then.
+    Draining,
+}
+
+/// How the branches of a question stand, and whether the node that is asked could know it by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub enum AskedStanding {
+    /// The node follows the owner, whose table tells it how each of the branches stands.
+    Followed,
+    /// The node does not follow the owner. The branches live.
+    Living,
+    /// The node does not follow the owner. The branches take nothing new any more: they drain, or
+    /// are removed already. From its answer on, the node starts nothing in them.
+    Draining,
+}
+
+/// One branch of a partition: its key, and the incarnation the partition gave it.
+#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
+pub struct BranchReference {
+    pub key: RemoteBranchKey,
+    pub incarnation: u64,
+}
+
+/// What one node has in motion of one branch at the moment it was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub struct BranchWorkReport {
+    /// Whether the node has heard that the branch is draining, so that it starts nothing new in it.
+    pub draining: bool,
+    /// Whether something the branch accepted, or made of what it accepted, is in motion there.
+    pub accepted: bool,
+    /// Whether something the branch made by itself is in motion there.
+    pub generated: bool,
+    /// How often the node has taken something of the branch so far.
+    pub taken: u64,
+    /// When the node finished the last thing the branch had accepted, in the domain's time.
+    pub finished_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
@@ -76,7 +115,7 @@ pub struct BranchTablePublication {
 pub struct BranchTableEntryWire {
     pub key: RemoteBranchKey,
     pub incarnation: u64,
-    pub draining: bool,
+    pub standing: BranchTableStanding,
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
@@ -96,23 +135,40 @@ pub enum BranchOwnershipRequest {
         source: ClusterNodeName,
         request: u64,
     },
-    /// Activity of an input or output, with generator output distinguished from input because
-    /// it cannot refresh TTL.
+    /// Input an entry point accepted for a branch it knows. It enters the branch once the owner has
+    /// recorded it.
     Report {
         subject: BranchPartitionSubject,
         key: RemoteBranchKey,
         incarnation: u64,
-        source: BranchActivitySource,
         accepted_at: Timestamp,
     },
-    /// The work this follower's part still owns that must finish before a drain is complete.
-    /// Zero expresses that its part contributes nothing; subscriptions send no report at all.
-    Progress {
+    /// The owner asks what the node has in motion of these branches. The answer gives one report
+    /// for each, in this order.
+    ///
+    /// A node that does not follow the owner learns with the question how the branches stand. It
+    /// gives back whatever table of the partition it has, since nobody keeps that one up to date.
+    ReadWork {
         subject: BranchPartitionSubject,
-        key: RemoteBranchKey,
-        incarnation: u64,
-        part: NodeUnitRef,
-        pending_work: u64,
+        /// The units of the partition that run on the node and start with the rows they held
+        /// before. Those rows are in motion in the branches, so the node cannot tell what is until
+        /// each of these units has its rows back, and refuses.
+        row_holders: Vec<NodeUnitRef>,
+        standing: AskedStanding,
+        branches: Vec<BranchReference>,
+    },
+    /// The node that hands a relay's rows to the sessions of another one tells it that the rows'
+    /// branches take nothing new any more. A node that has the owner's table goes by that instead
+    /// for each branch the table names.
+    Ending {
+        subject: BranchPartitionSubject,
+        branches: Vec<BranchReference>,
+    },
+    /// A node has finished the last thing it had in motion of these draining branches, so the owner
+    /// may find them drained.
+    Finished {
+        subject: BranchPartitionSubject,
+        branches: Vec<BranchReference>,
     },
     /// A follower asks whether the table it holds is still the owner's. Its node may have been out
     /// of reach, or stood still, without noticing, so it cannot tell by itself. The owner answers
@@ -203,6 +259,9 @@ pub enum BranchOwnershipAnswer {
     },
     Withdrawn,
     Reported,
+    Work {
+        reports: Vec<BranchWorkReport>,
+    },
     /// The follower that asked holds the table the owner had when it answered.
     TableConfirmed,
     Table {
@@ -259,8 +318,10 @@ mod properties {
         revision: u64,
         request: u64,
         time: i64,
-        pending: u64,
-        draining: bool,
+        taken: u64,
+        standing: u8,
+        in_motion: (bool, bool),
+        finished_at: Option<i64>,
         change_count: u8,
     }
 
@@ -305,10 +366,39 @@ mod properties {
             }
         }
 
+        fn standing(&self) -> BranchTableStanding {
+            match self.standing % 3 {
+                0 => BranchTableStanding::Living,
+                1 => BranchTableStanding::Released,
+                _ => BranchTableStanding::Draining,
+            }
+        }
+
+        fn branches(&self) -> Vec<BranchReference> {
+            let reference = BranchReference {
+                key: self.key(),
+                incarnation: self.incarnation,
+            };
+            vec![reference; usize::from(self.change_count % 4)]
+        }
+
+        fn reports(&self) -> Vec<BranchWorkReport> {
+            let (accepted, generated) = self.in_motion;
+            let report = BranchWorkReport {
+                draining: self.standing() == BranchTableStanding::Draining,
+                accepted,
+                generated,
+                taken: self.taken,
+                finished_at: self.finished_at.map(Timestamp::from_unix_nanos),
+            };
+            vec![report; usize::from(self.change_count % 4)]
+        }
+
         fn publication(&self) -> BranchTablePublication {
             let kinds = [
                 BranchDecisionKind::Create,
                 BranchDecisionKind::Keep,
+                BranchDecisionKind::Release,
                 BranchDecisionKind::Drain,
                 BranchDecisionKind::Remove,
             ];
@@ -318,7 +408,7 @@ mod properties {
                 version: self.revision,
                 changes: kinds
                     .into_iter()
-                    .take(usize::from(self.change_count % 5))
+                    .take(usize::from(self.change_count % 6))
                     .map(|kind| self.change(kind))
                     .collect(),
             }
@@ -328,19 +418,12 @@ mod properties {
             vec![BranchTableEntryWire {
                 key: self.key(),
                 incarnation: self.incarnation,
-                draining: self.draining,
+                standing: self.standing(),
             }]
         }
 
         fn requests(&self) -> Vec<BranchOwnershipRequest> {
             let source = ClusterNodeName::parse("node-1").assured("valid node");
-            let part = NodeUnitRef::new(
-                NodeRef::new(
-                    ModelKind::Deduplicator,
-                    ModelName::parse("distinct").assured("valid processor"),
-                ),
-                Unit::partition(self.partition),
-            );
             let mut requests = Vec::new();
             for mode in [BranchPlaceMode::EvictBusy, BranchPlaceMode::DrainedOnly] {
                 requests.push(BranchOwnershipRequest::Place {
@@ -357,26 +440,31 @@ mod properties {
                 source,
                 request: self.request,
             });
-            for source in [
-                BranchActivitySource::EntrypointInput,
-                BranchActivitySource::ProcessorInput,
-                BranchActivitySource::GeneratorInput,
-                BranchActivitySource::GeneratorOutput,
-            ] {
-                requests.push(BranchOwnershipRequest::Report {
-                    subject: self.subject(),
-                    key: self.key(),
-                    incarnation: self.incarnation,
-                    source,
-                    accepted_at: Timestamp::from_unix_nanos(self.time),
-                });
-            }
-            requests.push(BranchOwnershipRequest::Progress {
+            requests.push(BranchOwnershipRequest::Report {
                 subject: self.subject(),
                 key: self.key(),
                 incarnation: self.incarnation,
-                part,
-                pending_work: self.pending,
+                accepted_at: Timestamp::from_unix_nanos(self.time),
+            });
+            for (standing, row_holders) in [
+                (AskedStanding::Followed, vec![self.row_holder()]),
+                (AskedStanding::Living, Vec::new()),
+                (AskedStanding::Draining, Vec::new()),
+            ] {
+                requests.push(BranchOwnershipRequest::ReadWork {
+                    subject: self.subject(),
+                    row_holders,
+                    standing,
+                    branches: self.branches(),
+                });
+            }
+            requests.push(BranchOwnershipRequest::Ending {
+                subject: self.subject(),
+                branches: self.branches(),
+            });
+            requests.push(BranchOwnershipRequest::Finished {
+                subject: self.subject(),
+                branches: self.branches(),
             });
             for version in [Some(self.revision), None] {
                 requests.push(BranchOwnershipRequest::ConfirmTable {
@@ -385,6 +473,16 @@ mod properties {
                 });
             }
             requests
+        }
+
+        fn row_holder(&self) -> NodeUnitRef {
+            NodeUnitRef::new(
+                NodeRef::new(
+                    ModelKind::Reorderer,
+                    ModelName::parse("ordered").assured("valid reorderer"),
+                ),
+                self.subject().unit,
+            )
         }
 
         fn publications(&self) -> Vec<BranchPublicationRequest> {
@@ -453,6 +551,11 @@ mod properties {
                 },
                 BranchOwnershipResponse {
                     result: Ok(BranchOwnershipAnswer::Reported),
+                },
+                BranchOwnershipResponse {
+                    result: Ok(BranchOwnershipAnswer::Work {
+                        reports: self.reports(),
+                    }),
                 },
                 BranchOwnershipResponse {
                     result: Ok(BranchOwnershipAnswer::TableConfirmed),

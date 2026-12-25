@@ -49,6 +49,7 @@ Usage:
   just chaos run cbor-decimal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-terminal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run drained-expiry --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-branch --image IMAGE [--nodes 1|3] [--fault cluster-restart|holder-crash]
       [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -101,6 +102,7 @@ Run `just chaos run database-failure --help` for the symptoms an expected failur
 Run `just chaos run mixed-instability --help` for seeded plans, quorum policies and coverage.
 Run `just chaos run graceful-stop --help` for the symptoms an expected failure can name.
 Run `just chaos run stopped-intake --help` for the symptoms an expected failure can name.
+Run `just chaos run drained-expiry --help` for the symptoms an expected failure can name.
 Run `just chaos run stopped-poll --help` for the symptoms an expected failure can name.
 Run `just chaos run key-failures --help` for the symptoms an expected failure can name.
 Run `just chaos run credential-renewal --help` for the symptoms an expected failure can name.
@@ -283,6 +285,12 @@ window-terminal  Burst loads from an acknowledged and an unacknowledged Kafka so
 returning-branch  A window branch that returns after its key's former branch ended, and a crash of
                   every node that leaves a list of branches older than the returning branch's saved
                   window, judged by an exact result ledger (one-node, three-node by default)
+drained-expiry  Branches whose TTL passes several times while they still hold records of burst loads
+                from an acknowledged and an unacknowledged Kafka source: in buffers, in a
+                collector, in a reorderer, on REQUIRED WAIT and at emitters whose destination is
+                down. Judged strictly: every record exactly once, no negative acknowledgement, no
+                error event, and every branch expires one TTL after its last record was answered,
+                never earlier (three-node)
 moved-branch  Branches that a partition count change moves to new partitions, and a crash of every
               node, after which the last of three starts late, or of the former partitions' node
               alone, before the partitions' next regular save, judged by an exact result ledger, by
@@ -442,7 +450,7 @@ case "${command_name}" in
             slow-replica | interrupted-copy)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            hostname-handover)
+            hostname-handover | drained-expiry)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal \

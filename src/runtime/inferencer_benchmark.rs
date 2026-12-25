@@ -462,7 +462,7 @@ impl InferencerBranchFixture {
             None,
             batch,
             super::RecordMetadataColumns::from_ingestion_nanos(vec![0; rows]),
-            (0..rows).map(|_| acks()).collect(),
+            (0..rows).map(|_| acks()).collect::<Vec<_>>(),
         )
         .assured("fixture batches carry one acknowledgement per row")
     }

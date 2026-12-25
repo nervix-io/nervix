@@ -23,8 +23,8 @@ use crate::runtime::parametrizer_partition::BranchOwnershipError;
 /// What a route does with a batch once its question about the batch's branch has ended.
 #[derive(Debug)]
 pub(super) enum RouteBranch {
-    /// The branch lives, in this lifetime, and takes the batch.
-    Held(u64),
+    /// The branch lives and takes the batch, which it counts from now on.
+    Held(BranchHold),
     /// The route is ending, and this node's table does not name the branch. The route refuses the
     /// batch and goes on with its next one.
     Unnamed(Report<BranchOwnershipError>),
@@ -37,8 +37,17 @@ pub(super) enum RouteBranch {
 pub(super) enum ReportedActivity {
     /// The owner took the report, or the route's end settled the question.
     Settled(RouteBranch),
-    /// The owner does not hold the reported lifetime, and its table says this about the key now.
-    Changed(error_stack::Result<Option<u64>, BranchOwnershipError>),
+    /// The owner does not hold the reported lifetime. The branch that its table names for the key
+    /// now counts the input, if there is one.
+    Changed(error_stack::Result<Option<BranchHold>, BranchOwnershipError>),
+}
+
+/// What the owner made of one report.
+enum OwnersWord {
+    /// It holds the reported lifetime and took the activity.
+    Taken,
+    /// It does not hold the reported lifetime.
+    Changed,
 }
 
 /// How one attempt to ask the owner ended.
@@ -68,14 +77,14 @@ pub(super) struct OwnerQuestion<'a> {
 }
 
 impl OwnerQuestion<'_> {
-    /// Asks the owner to place the key, and learns the lifetime of the branch it placed.
+    /// Asks the owner to place the key, and counts the input in the branch it placed.
     pub(super) async fn place(&self) -> RouteBranch {
         let request = self.runtime_handle.next_branch_place_request();
         loop {
             nervix_primitives::task::consume_budget().await;
             let placement = self.runtime_handle.ask_partition_owner(
                 || {
-                    self.runtime_handle.place_entrypoint_branch(
+                    self.runtime_handle.place_entrypoint_input(
                         self.domain,
                         self.parametrizer,
                         self.key,
@@ -87,22 +96,34 @@ impl OwnerQuestion<'_> {
             );
             match self.attempt("place", placement).await {
                 Attempt::Answered(_) if self.is_enforced() => return RouteBranch::Enforced,
-                Attempt::Answered(incarnation) => return RouteBranch::Held(incarnation),
+                Attempt::Answered(hold) => return RouteBranch::Held(hold),
                 Attempt::Failed => {}
                 Attempt::Abandoned => return self.decide_without_owner(),
             }
         }
     }
 
-    /// Tells the owner that the branch's lifetime `incarnation` took input.
-    pub(super) async fn report(&self, incarnation: u64) -> ReportedActivity {
+    /// Tells the owner that the branch of `hold` took input. The branch counts the input while the
+    /// owner is told, so once the owner has recorded the report, no scan can find the branch
+    /// drained before the input is through.
+    pub(super) async fn report(&self, hold: BranchHold) -> ReportedActivity {
+        let incarnation = hold.branch().incarnation();
         loop {
             nervix_primitives::task::consume_budget().await;
             match self
                 .attempt("activity", self.report_once(incarnation))
                 .await
             {
-                Attempt::Answered(activity) => return activity,
+                Attempt::Answered(OwnersWord::Taken) => {
+                    return ReportedActivity::Settled(RouteBranch::Held(hold));
+                }
+                Attempt::Answered(OwnersWord::Changed) => {
+                    return ReportedActivity::Changed(self.runtime_handle.count_entrypoint_input(
+                        self.domain,
+                        self.parametrizer,
+                        self.key,
+                    ));
+                }
                 Attempt::Failed => {}
                 Attempt::Abandoned => {
                     return ReportedActivity::Settled(self.decide_without_owner());
@@ -117,7 +138,7 @@ impl OwnerQuestion<'_> {
     async fn report_once(
         &self,
         incarnation: u64,
-    ) -> error_stack::Result<ReportedActivity, BranchOwnershipError> {
+    ) -> error_stack::Result<OwnersWord, BranchOwnershipError> {
         let reported = self
             .runtime_handle
             .ask_partition_owner(
@@ -127,7 +148,6 @@ impl OwnerQuestion<'_> {
                         self.parametrizer,
                         self.key,
                         incarnation,
-                        nervix_interconnect::BranchActivitySource::EntrypointInput,
                         self.accepted_at,
                     )
                 },
@@ -135,7 +155,7 @@ impl OwnerQuestion<'_> {
             )
             .await;
         let error = match reported {
-            Ok(()) => return Ok(ReportedActivity::Settled(RouteBranch::Held(incarnation))),
+            Ok(()) => return Ok(OwnersWord::Taken),
             Err(error) => error,
         };
         if self
@@ -156,7 +176,7 @@ impl OwnerQuestion<'_> {
         {
             return Err(error);
         }
-        Ok(ReportedActivity::Changed(decision))
+        Ok(OwnersWord::Changed)
     }
 
     /// Asks `question` once, for as long as the route's end leaves it to the owner. After a failure
@@ -284,11 +304,12 @@ impl OwnerQuestion<'_> {
         if self.is_enforced() {
             return RouteBranch::Enforced;
         }
-        match self
-            .runtime_handle
-            .named_branch_incarnation(self.domain, self.parametrizer, self.key)
-        {
-            Ok(incarnation) => RouteBranch::Held(incarnation),
+        match self.runtime_handle.count_input_of_ending_route(
+            self.domain,
+            self.parametrizer,
+            self.key,
+        ) {
+            Ok(hold) => RouteBranch::Held(hold),
             Err(error) => RouteBranch::Unnamed(error),
         }
     }

@@ -877,7 +877,8 @@ Choose checks relevant to the configured graph:
   including batch-size resolution for tuning collection and flush boundaries. Read `Metrics And
   Observability` for the current histogram buckets. The endpoint also reports
   `nervix_branches` per domain, parametrizer, and physical node, plus
-  `nervix_branch_evictions_total` split by `reason="lru"` or `reason="ttl"`.
+  `nervix_branch_evictions_total` split by `reason="lru"` or `reason="ttl"`, and
+  `nervix_window_dropped_rows_total` for the rows that went with a removed branch's window.
 - A server error, negative acknowledgement or log names a branch as `branch <fingerprint>`
   or `unparametrized`, never by key values. Match the fingerprint to the one
   `SHOW WASM PROCESSOR <processor> STATE` and `DESCRIBE BACKUP` print, and read key values from a

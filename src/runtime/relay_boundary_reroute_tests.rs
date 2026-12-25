@@ -171,7 +171,7 @@ impl LiveFormerOwner {
 fn acknowledged_batch() -> (RelayRecordBatch, AckSet, AckCompletion) {
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks.clone()];
+    batch.acks = vec![acks.clone()].into();
     (batch, acks, completion)
 }
 

@@ -21,7 +21,7 @@ use super::*;
 /// What a [`SilentOwner`] was asked so far.
 #[derive(Debug, Default)]
 pub(super) struct OwnerQuestions {
-    /// About one of its branches.
+    /// About one of its branches, or for its table.
     pub(super) about_branches: bool,
     /// How many times whether the table another node holds is still its own.
     about_table: u64,
@@ -46,8 +46,6 @@ impl OwnerQuestions {
 pub(super) enum LateAnswer {
     /// That the table is its own, to whoever asks about its table.
     TableConfirmed,
-    /// That it took the activity of a branch, to whoever reports any.
-    ActivityTaken,
     /// That its node runs no graph, to everybody.
     RunsNoGraph,
 }
@@ -72,12 +70,7 @@ impl LateAnswer {
                         result: Ok(BranchOwnershipAnswer::TableConfirmed),
                     };
                 }
-                (Some(Self::ActivityTaken), BranchOwnershipRequest::Report { .. }) => {
-                    return BranchOwnershipResponse {
-                        result: Ok(BranchOwnershipAnswer::Reported),
-                    };
-                }
-                (Some(Self::TableConfirmed | Self::ActivityTaken) | None, _) => {}
+                (Some(Self::TableConfirmed) | None, _) => {}
             }
             answers
                 .changed()
@@ -93,13 +86,6 @@ impl SilentOwner {
     pub(in crate::runtime) fn confirm_table(&self) {
         self.late_answer
             .send_replace(Some(LateAnswer::TableConfirmed));
-    }
-
-    /// From now on the owner takes the activity of its branches, so that units take their input in,
-    /// and says nothing about its table.
-    pub(in crate::runtime) fn take_activity(&self) {
-        self.late_answer
-            .send_replace(Some(LateAnswer::ActivityTaken));
     }
 
     /// From now on the owner answers nothing again. Whatever it answered so far stays answered.

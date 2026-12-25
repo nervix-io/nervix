@@ -554,6 +554,43 @@ async fn a_restored_row_is_in_motion_until_every_route_released_it() {
     assert_eq!(node.rows_in_motion(), 0);
 }
 
+/// The rows a branch continues with keep it from expiring, like rows a source sent, until every
+/// route has passed them on. A node that starts restores its branches when it knows its partitions
+/// and does not run the domain's schedule yet.
+#[nervix_primitives::test]
+async fn a_branch_counts_the_rows_it_continued_with_until_they_are_through() {
+    let key = string_branch_key("tenant", "acme");
+    let acme = key.clone().assured("one string field forms a branch key");
+    let by_tenant: ParametrizerName = named("by_tenant");
+    let mut node = ReordererNode::new(&[LATE, AUDIT]);
+    node.template.parametrizer = Some(by_tenant.clone());
+    node.runtime.install_test_branch_partition(
+        &node.domain,
+        &by_tenant,
+        Unit::SINGLE,
+        named("node-1"),
+        [(acme.clone(), LIFETIME)],
+    );
+    let mut branch = node.appeared(&key, LIFETIME).await;
+    branch.hand(&Row::numbered(0, &[2, 1])).await;
+    branch.publish();
+    drop(branch);
+
+    let mut next = node.restored(&key, LIFETIME).await;
+    let count = node
+        .runtime
+        .branch_work_of_part(&node.domain, &by_tenant, &acme, LIFETIME)
+        .assured("the node's partition decides about the key");
+    assert!(count.read().accepted);
+    next.release(0);
+    assert!(
+        count.read().accepted,
+        "the other route still holds the rows"
+    );
+    next.release(1);
+    assert!(!count.read().accepted);
+}
+
 /// A branch of a key passes on nothing of a copy before its partition is known to list the branch,
 /// however long the rows are overdue and whatever asks for them. Once it is, they are due at once.
 #[nervix_primitives::test]

@@ -4,6 +4,12 @@ In a [parametrized graph](parametrization.md), each branch holds its relay parts
 timers and state. The ownership rule assigns branch membership to the parametrizer partition,
 which tells the parts when a branch starts or ends.
 
+The partition also decides when a branch has been idle for its `TTL`, and only the nodes know what
+the branch still has in motion. So each node keeps a count of that as one more part of the branch,
+and the partition's owner asks for it before it removes the branch, as [What a branch has in
+motion](data-plane-concurrency.md#what-a-branch-has-in-motion) describes. No processor, relay or
+entry point decides that a branch is idle, and none keeps a list of keys to find out.
+
 A record stays in the same parametrization and partition between its entry point and the
 reingestor or emitter that ends the branch. A reingestor can enter a different parametrization by
 computing its destination key, or send the record onward unparametrized. An emitter is not a part
@@ -68,10 +74,12 @@ belongs to the time in which its owner owned the partition, also one that an own
 another node replaced it. An owner that comes back as a replica therefore takes its successor's
 registry, as [When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone) describes.
 
-Before a route of an entry point or a processor unit takes a record, it asks the partition's owner
-about the record's branch: the route has the owner place the key, and both tell the owner that the
-branch is active. While they run, they ask until the owner answers, however long the owner is away,
-because only the owner decides whether the branch lives.
+Before a route of an entry point takes a record, it asks the partition's owner about the record's
+branch: it has the owner place a new key, and tells the owner of a living branch that the branch
+took input. A processor unit reads a record's branch from the count that holds the record on its
+node, and asks the owner for its table only when no branch there counts the record. While they run,
+they ask until the owner answers, however long the owner is away, because only the owner decides
+whether the branch lives.
 
 A processor unit and a reingestor's route always end when their node takes the domain down, whether
 or not the owner answers. The node removes the domain's plan before it ends them, and without the
@@ -79,7 +87,8 @@ plan it no longer knows whom to ask. What is stopping then asks no longer. The b
 node holds decides instead, and the node keeps that table until all of the domain's units and routes
 have ended:
 
-- A record whose branch the table names runs in that branch.
+- A record whose branch the table names runs in that branch. A draining branch takes only what it
+  already has in motion, so for a route's record, which is new to it, the table names no branch.
 - A record whose branch the table does not name is refused, never dropped, so its source sends it
   again.
 
@@ -100,13 +109,6 @@ successor. That is also true when a move of the partition was committed after th
 the route, but then the former owner still answers, with a refusal, and the route goes on asking it
 until its node leaves the cluster. [Let a server finish dropping an ingestor after a partition moved
 meanwhile](https://app.clickup.com/t/1k5v1m797r2) closes this gap.
-
-A processor unit that hands its work over to another node, or whose processor is dropped, keeps
-asking as well. But it waits for no planned move, because its node may install the partition's next
-owner only once the unit has ended. If the owner refuses the unit's report, because it rests or
-another owner took its place, or if the owner's node has left the cluster or runs no graph, the
-record runs in the branch the table names, and the branch's idle time runs on from the activity the
-owner recorded last.
 
 The
 [repository rule](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#a-branch-owns-its-runtime)

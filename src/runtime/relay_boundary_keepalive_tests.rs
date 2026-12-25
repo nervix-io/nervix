@@ -39,7 +39,7 @@ async fn a_delivery_to_the_relay_owner_reports_its_records_alive_while_it_waits(
     );
     let (acks, mut completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let domain = domain("default");
     let relay = named::<RelayName>("orders");
     let beat = services.remote_ack_timing.ack_alive_interval();

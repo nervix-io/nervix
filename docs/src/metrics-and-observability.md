@@ -195,11 +195,15 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_window_lost_branches_total{domain,window,physical_node_id}`: window branches such a restore
   brought back that ended, with every row their copies held, because their parametrizer's list of
   branches does not name them
+- `nervix_window_dropped_rows_total{domain,window,physical_node_id}`: rows that rested in a window
+  when their branch was removed, by its `TTL` or by `MAX BRANCHES`. The window had confirmed them
+  as it took them in, and no result will include them
 - `nervix_session_subscriptions`: open session subscriptions the node delivers from a relay. The
   node advertises interest in the relay to the cluster exactly while this is above zero, and the
   series stays at `0` once the relay's last subscription on the node closes
-- `nervix_session_subscription_dropped_rows_total`: rows `DROPPING` session subscriptions on the
-  node discarded because their session could not take them in time
+- `nervix_session_subscription_dropped_rows_total`: rows session subscriptions on the node
+  discarded because their session could not take them in time: a `DROPPING` subscription when its
+  queue was full, a `BLOCKING` one when the branch of the rows ended first
 - `nervix_client_ingestor_producers`: producers attached to a client ingestor the node executes
 - `nervix_client_ingestor_forwarded_producers`: those of them whose sessions another node serves
 - `nervix_client_ingestor_outstanding_batches`: batches those producers submitted that have no
@@ -1253,7 +1257,9 @@ Prometheus exposes branch lifecycle state without a branch-key label:
 - `nervix_branch_evictions_total{domain,parametrizer,physical_node_id,reason}` counts each concrete key
   once when its parametrizer partition decides to evict it, even if multiple local graph nodes
   hold the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction of a branch
-  whose partition held more than its share of `MAX BRANCHES`; `reason="ttl"` is idle expiration.
+  whose partition held more than its share of `MAX BRANCHES`; `reason="ttl"` is idle expiration,
+  counted when the [drained](relay.md#ttl) branch is removed. A branch whose records cannot be
+  finished stays in `nervix_branches`, and neither metric says why.
 - `nervix_parametrizer_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch
   the parametrizer executes in on that physical node: `1` until its first partition count change,
   then one more for each committed change.

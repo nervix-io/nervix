@@ -59,11 +59,39 @@ pub(in crate::runtime) fn routed_payload(delivery: RoutedDelivery<'_>) -> RelayP
         domain: delivery.domain.clone(),
         relay: delivery.consumer.relay.clone(),
         unit: delivery.unit,
+        branch: payload_branch(delivery.batch),
         key: BranchKey::to_remote_key(&delivery.batch.key),
         batch_ipc: delivery.batch_ipc,
         metadata: delivery.batch.metadata.to_remote(),
         acks: delivery.acks,
         admission: None,
+    }
+}
+
+/// The branch of `batch`'s rows, for the node they are sent to.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "every relay payload names the branch its rows are counted in"
+    )
+)]
+pub(in crate::runtime) fn payload_branch(batch: &RelayRecordBatch) -> Option<RelayPayloadBranch> {
+    Some(RelayPayloadBranch {
+        incarnation: batch.acks.branch()?.incarnation(),
+        origin: match batch.acks.origin() {
+            WorkOrigin::Accepted => RelayRowsOrigin::Accepted,
+            WorkOrigin::Generated => RelayRowsOrigin::Generated,
+        },
+    })
+}
+
+impl From<RelayRowsOrigin> for WorkOrigin {
+    fn from(origin: RelayRowsOrigin) -> Self {
+        match origin {
+            RelayRowsOrigin::Accepted => Self::Accepted,
+            RelayRowsOrigin::Generated => Self::Generated,
+        }
     }
 }
 

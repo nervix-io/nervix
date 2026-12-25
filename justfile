@@ -4493,9 +4493,10 @@ coverage-emitter-flush output="target/emitter-flush.lcov": build-web-console
 bench-relay-interaction *args: build-web-console
     cargo bench --package nervix-server --bench relay_interaction --features benchmarks -- {{ args }}
 
-# Measure what a processor branch task spends on each batch it handles, through a junction, a
-# reorderer that releases what it holds every millisecond, and a correlator whose right batches
-# match its left ones, at 1, 16 and 256 rows. Extra arguments are forwarded to Criterion.
+# Measure what a processor branch task spends on each batch it handles, through a junction, the same
+# junction with every batch counted in its branch, a reorderer that releases what it holds every
+# millisecond, and a correlator whose right batches match its left ones, at 1, 16 and 256 rows. Extra
+# arguments are forwarded to Criterion.
 bench-processor-branches *args: build-web-console
     cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
 
@@ -6155,6 +6156,11 @@ test-chaos-window-terminal:
 # verdict without the other external harness checks.
 test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
+
+# Run the drained-expiry option checks, its payload generator and its branch-lifetime verdict without
+# the other external harness checks.
+test-chaos-drained-expiry:
+    exec bash scripts/chaos/tests/drained-expiry-self-test.sh
 
 # Run the moved-branch option checks, its record generator, its placement, its expected results, the
 # readings it names as lost, the moves it waits for, the branches it names as having come back, the
