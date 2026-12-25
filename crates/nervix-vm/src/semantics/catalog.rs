@@ -135,6 +135,7 @@ pub fn builtin_descriptor(function: &FunctionName) -> Option<BuiltinDescriptor> 
         FunctionName::Reverse => BuiltinLowering::Reverse,
         FunctionName::Right => BuiltinLowering::Right,
         FunctionName::Round => BuiltinLowering::Round,
+        FunctionName::RoundHalfEven => BuiltinLowering::RoundHalfEven,
         FunctionName::Rpad => BuiltinLowering::Rpad,
         FunctionName::SplitPart => BuiltinLowering::SplitPart,
         FunctionName::Sqrt => BuiltinLowering::Sqrt,

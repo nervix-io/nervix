@@ -35,6 +35,7 @@ use crate::{
     json::JsonOutput,
     list_statistics::ListStatistic,
     membership::MembershipSet,
+    numeric::Arithmetic,
     program::{BinaryOp, CastFailure, DatetimeFunction, Expr, FunctionName, SpannedExpr, UnaryOp},
     regexp::{RegexpCall, RegexpFunction},
     text_search::ContainsAnyCall,
@@ -317,11 +318,13 @@ impl CaseMapping {
 }
 
 mod catalog;
+mod decimal;
 mod list_arithmetic;
 mod list_statistics;
 mod numeric;
 mod temporal;
 pub use catalog::builtin_descriptor;
+pub(crate) use decimal::decimal_operator_type;
 pub use list_arithmetic::ListArithmetic;
 pub use temporal::{TemporalArithmetic, is_temporal_arithmetic};
 
@@ -424,6 +427,7 @@ pub enum BuiltinLowering {
     Reverse,
     Right,
     Round,
+    RoundHalfEven,
     Rpad,
     SplitPart,
     Sqrt,
@@ -621,7 +625,9 @@ pub struct UnaryDescriptor {
 impl UnaryDescriptor {
     pub fn output_type(self, input_type: &DataType) -> Option<DataType> {
         match (self.semantics.can_error, input_type) {
-            (true, ty) if is_signed_numeric_type(ty) => Some(input_type.clone()),
+            (true, ty) if is_signed_numeric_type(ty) || DecimalType::of_arrow(ty).is_some() => {
+                Some(input_type.clone())
+            }
             // A negated duration is as long as the duration and points the other way.
             (true, DataType::Duration(TimeUnit::Nanosecond)) => Some(input_type.clone()),
             (false, DataType::Boolean) => Some(DataType::Boolean),
@@ -754,6 +760,19 @@ impl Equality {
 }
 
 impl BinaryOp {
+    /// The arithmetic the operator applies to two numbers, or `None` for a comparison and for
+    /// `AND` and `OR`.
+    pub(crate) const fn arithmetic(self) -> Option<Arithmetic> {
+        match self {
+            Self::Add => Some(Arithmetic::Add),
+            Self::Sub => Some(Arithmetic::Sub),
+            Self::Mul => Some(Arithmetic::Mul),
+            Self::Div => Some(Arithmetic::Div),
+            Self::Rem => Some(Arithmetic::Rem),
+            _ => None,
+        }
+    }
+
     pub(crate) const fn equality(self) -> Option<Equality> {
         match self {
             Self::Eq | Self::IsNotDistinctFrom => Some(Equality::Equal),
@@ -991,6 +1010,7 @@ pub const fn builtin_arm_execution(lowering: &BuiltinLowering) -> ArmExecution {
         | BuiltinLowering::Reverse
         | BuiltinLowering::Right
         | BuiltinLowering::Round
+        | BuiltinLowering::RoundHalfEven
         | BuiltinLowering::SplitPart
         | BuiltinLowering::Sqrt
         | BuiltinLowering::Strpos
@@ -1204,6 +1224,7 @@ pub const fn builtin_semantics_for_lowering(lowering: &BuiltinLowering) -> Opera
         | BuiltinLowering::ContainsAny(_)
         | BuiltinLowering::NormalizeNfc
         | BuiltinLowering::Round
+        | BuiltinLowering::RoundHalfEven
         | BuiltinLowering::Sqrt
         | BuiltinLowering::Sum(_)
         | BuiltinLowering::Mean(_)
@@ -1493,7 +1514,9 @@ fn builtin_output_type(
         | BuiltinLowering::Floor
         | BuiltinLowering::Sign
         | BuiltinLowering::Trunc => numeric::argument_type(function, arg_types, span),
-        BuiltinLowering::Round => numeric::rounded_type(function, arg_types, span),
+        BuiltinLowering::Round | BuiltinLowering::RoundHalfEven => {
+            numeric::rounded_type(function, arg_types, span)
+        }
         BuiltinLowering::Acos
         | BuiltinLowering::Asin
         | BuiltinLowering::Atan
@@ -2019,15 +2042,8 @@ pub fn binary_output_type(
     if let Some(arithmetic) = TemporalArithmetic::of_types(op, left_type, right_type) {
         return Some(arithmetic.output().data_type());
     }
-    // Two decimals compare by the numbers they hold, whatever the digits of each, and take no
-    // other operator; a decimal and a value of another type take none.
-    match (
-        DecimalType::of_arrow(left_type),
-        DecimalType::of_arrow(right_type),
-    ) {
-        (Some(_), Some(_)) if op.is_comparison() => return Some(DataType::Boolean),
-        (Some(_), _) | (_, Some(_)) => return None,
-        (None, None) => {}
+    if let Some(outcome) = decimal_operator_type(op, left_type, right_type) {
+        return outcome.ok();
     }
     let descriptor = binary_descriptor(op);
     let output = descriptor.output_type(left_type, right_type)?;

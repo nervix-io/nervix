@@ -102,6 +102,7 @@ The registered families cover the decisions listed below.
 | Replica checkpoint progress | `nervix-checkpoint-replication` | `replica-progress-report`, `replica-progress-holding`, `replica-progress-awaiting` | Bounded sequences of up to four reports over three replica identities, every membership, full-width `u64` revisions | [Checkpoint replication](./data-plane-concurrency.md#checkpoint-replication) |
 | Whole-unit durations | `nervix-duration-interchange` | `duration-write-` and `duration-read-` for `nanoseconds`, `microseconds`, `milliseconds` and `seconds` | Full width: every `i64` nanosecond count written under every rounding rule, every `i128` whole count read | [Encoding Rules](./wire-schema-binding.md#encoding-rules) |
 | Decimal digits | `nervix-decimal` | `decimal-digits-bound` | Full width: every 256-bit unscaled integer under every precision from 1 to 76 and every scale up to it | [Decimals](./schemas-and-codecs.md#decimals) |
+| Decimal rounding | `nervix-decimal` | `decimal-rounding-choice-128`, `decimal-rounding-choice-256`, `decimal-rounding-step`, `decimal-rounding-value`, `decimal-rescale-rounded`, `decimal-rescale-exact` | Full width for the choice between two multiples: every positive step, and every count and remainder a division by it can give, in 128 and in 256 bits, under all five rules; and for the step: every decimal type and every `i16` number of digits to keep. Every value of six digits for a whole rounding and a whole change of scale, their divisions included | [Precision Rounding](./filter-map-functions.md#precision-rounding) |
 | Float conversions | `nervix-vm` | `conversion-float-whole-` for `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64` and `i64`, and `conversion-float-narrowing` | Full width: every `F64` bit pattern, against each integer type's range and against `F32` | [Conversions](./filter-map-functions.md#conversions) |
 | Parametrizer branch shares | `nervix-models` | `branch-shares-limit`, `branch-shares-partition`, `branch-shares-unit`, `branch-shares-groups` | Full width: every positive `u64` total, positive `u16` count for direct and inherited layouts, and `u32` partition index | [The Branch Maximum](./relay.md#the-branch-maximum) |
 | Branch lifetimes of published state | `nervix-branches` | `branch-lifetime-own`, `branch-lifetime-order`, `branch-lifetime-creation` | Full width: every pair of `Option<u64>` incarnations, the branch's and the published state's | [The lifetimes of a branch key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key) |
@@ -126,10 +127,21 @@ a value from outside, a client's column, a peer's stream or a restored archive, 
 than its type, since Arrow carries any 256-bit integer in a decimal column; admitting one more digit
 lets a `DECIMAL<p, s>` hold a number its type does not. Its proof checks every unscaled integer
 against bounds it computes by multiplication, not the tables the check reads. The comparison of
-decimals of other digits and their change of scale decide which rows a route selects, change no
-value at a boundary and confuse no key, since keys of one type compare exact unscaled integers; their
-Bolero properties hold them to an independent big-integer reference at the edges of every width. The
-branch share rule decides how many live branches each partition may hold. Its proofs check the
+decimals of other digits and their exact change of scale decide which rows a route selects, change
+no value at a boundary and confuse no key, since keys of one type compare exact unscaled integers;
+their Bolero properties hold them to an independent big-integer reference at the edges of every
+width.
+The decimal rounding rule decides which of the two multiples beside a value it goes to, when a
+statement rounds a column or a number moves to fewer digits after the point. A wrong choice at a
+half, or one unit to either side of it, changes an amount against the rule the statement wrote. Its
+full-width proofs take the division by the step for granted. They check the choice for every count
+and remainder that a division can give against twice the remainder, where the rule compares the
+remainder with the rest of the step, and check the step itself against powers of ten written out
+beside them. Its bounded proofs run the division too, over every value of six digits, and check that
+a result with too many digits is refused. The solver finds the multiple below the value there, so no
+division checks a division. Divisions of longer values do not finish in the solver; Bolero
+properties hold those to the big-integer reference, as they do sums, products and quotients.
+The branch share rule decides how many live branches each partition may hold. Its proofs check the
 remainder boundary, the shares of scheduled units, and the groups shown by `DESCRIBE PARAMETRIZER`.
 The groups cover all partitions in order and add up to the effective maximum, including one branch
 per partition when the resolved count exceeds the declared total.
