@@ -749,27 +749,34 @@ impl SubmissionOutcome {
         decoder: Decoder<'_>,
         outcome: wire::SubmissionOutcome<'_>,
     ) -> Result<Self, Report<WireDecodeError>> {
-        let decoded = if let Some(not_admitted) = outcome.disposition_as_submission_not_admitted() {
-            let refusal =
-                decoder.required("SubmissionNotAdmitted.refusal", not_admitted.refusal())?;
-            let Some(refusal) = submission_refusal(refusal) else {
-                return Err(Report::new(WireDecodeError::UnknownEnumValue {
-                    field: "SubmissionNotAdmitted.refusal",
-                    value: refusal.0,
-                }));
-            };
-            ClientSubmissionOutcome::NotAdmitted(refusal)
-        } else if outcome.disposition_as_submission_completed().is_some() {
-            ClientSubmissionOutcome::Completed
-        } else if let Some(unknown) = outcome.disposition_as_submission_outcome_unknown() {
-            ClientSubmissionOutcome::OutcomeUnknown(
-                decoder.required_enumeration("SubmissionOutcomeUnknown.cause", unknown.cause())?,
-            )
-        } else {
-            return Err(decoder.unknown_union(
-                "SubmissionOutcome.disposition",
-                outcome.disposition_type().0,
-            ));
+        let decoded = match outcome.disposition_type() {
+            // Frame verification has checked the required member, which has no fields to read.
+            wire::SubmissionDisposition::SubmissionCompleted => ClientSubmissionOutcome::Completed,
+            wire::SubmissionDisposition::SubmissionNotAdmitted => {
+                let not_admitted = decoder.required(
+                    "SubmissionOutcome.disposition",
+                    outcome.disposition_as_submission_not_admitted(),
+                )?;
+                let refusal =
+                    decoder.required("SubmissionNotAdmitted.refusal", not_admitted.refusal())?;
+                let Some(refusal) = submission_refusal(refusal) else {
+                    return Err(Report::new(WireDecodeError::UnknownEnumValue {
+                        field: "SubmissionNotAdmitted.refusal",
+                        value: refusal.0,
+                    }));
+                };
+                ClientSubmissionOutcome::NotAdmitted(refusal)
+            }
+            wire::SubmissionDisposition::SubmissionOutcomeUnknown => {
+                let unknown = decoder.required(
+                    "SubmissionOutcome.disposition",
+                    outcome.disposition_as_submission_outcome_unknown(),
+                )?;
+                let cause = decoder
+                    .required_enumeration("SubmissionOutcomeUnknown.cause", unknown.cause())?;
+                ClientSubmissionOutcome::OutcomeUnknown(cause)
+            }
+            other => return Err(decoder.unknown_union("SubmissionOutcome.disposition", other.0)),
         };
         let message = decoder.text("SubmissionOutcome.message", outcome.message())?;
         Ok(Self {

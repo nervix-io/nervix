@@ -229,6 +229,36 @@ fn every_submission_outcome_round_trips() {
 }
 
 #[test]
+fn a_completed_submission_requires_its_empty_disposition_table() {
+    let mut builder = FlatBufferBuilder::new();
+    let message = builder.create_string("");
+    let table = builder.start_table();
+    builder.push_slot(
+        wire::SubmissionOutcome::VT_DISPOSITION_TYPE,
+        wire::SubmissionDisposition::SubmissionCompleted,
+        wire::SubmissionDisposition::NONE,
+    );
+    builder.push_slot_always(wire::SubmissionOutcome::VT_MESSAGE, message);
+    let outcome = builder.end_table(table);
+    let bytes = finish_reply(
+        builder,
+        wire::ReplyBody::SubmissionOutcome,
+        outcome.as_union_value(),
+    );
+    assert!(matches!(
+        VerifiedFrame::<ServerFrame>::verify(bytes, &limits()),
+        Err(report)
+            if matches!(
+                report.current_context(),
+                crate::FrameError::Invalid {
+                    violation: crate::FrameViolation::InconsistentUnion { field },
+                    ..
+                } if field == "disposition_type"
+            )
+    ));
+}
+
+#[test]
 fn every_refusal_and_every_defect_has_its_own_schema_value() {
     let refusals = all_submission_refusals();
     assert_eq!(
