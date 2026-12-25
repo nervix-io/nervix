@@ -4,7 +4,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use strum::IntoEnumIterator as _;
 
 use super::*;
-use crate::{ModelKind, ModelName};
+use crate::{AssignmentTarget, Literal, ModelKind, ModelName};
 
 fn failed(partition: u32, byte: u8) -> FailedBranchChange {
     FailedBranchChange {
@@ -12,6 +12,37 @@ fn failed(partition: u32, byte: u8) -> FailedBranchChange {
         branch: Some(BranchKeyFingerprint::new([byte; 32])),
         failure: StateChangeFailure::ConditionFailed,
     }
+}
+
+fn assignment(field: &str, value: &str) -> Assignment {
+    Assignment {
+        target: AssignmentTarget::bare(
+            FieldName::parse(field).assured("the fixture name is valid"),
+        ),
+        value: Expression::Literal(Literal::String(value.to_string())),
+    }
+}
+
+#[test]
+fn a_change_of_rows_keeps_its_operation_and_the_order_of_its_assignments() {
+    assert_eq!(
+        StateRowChange::Delete.operation(),
+        StateChangeOperation::Delete
+    );
+
+    let assignments = StateAssignments::new(
+        assignment("tier", "gold"),
+        vec![assignment("label", "vip"), assignment("tier", "platinum")],
+    );
+    let written = assignments
+        .iter()
+        .map(|assignment| assignment.target.field.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(written, ["tier", "label", "tier"]);
+    assert_eq!(
+        StateRowChange::Update(Box::new(assignments)).operation(),
+        StateChangeOperation::Update
+    );
 }
 
 #[test]

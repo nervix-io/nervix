@@ -16,7 +16,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::Reservation;
 
-use super::{ProcessorStatePageError, ProcessorStateSectionColumns, ReorderKeyPart, RuntimeRow};
+use super::{ProcessorStatePageError, ReorderKeyPart, RuntimeRow};
 use crate::runtime::processor_key_columns::{column_depth, count_key_part};
 
 type ReadResult<T> = error_stack::Result<T, ProcessorStatePageError>;
@@ -109,12 +109,6 @@ impl VecGrowth {
     )
 )]
 const ARROW_BUFFER_QUANTUM: u64 = 64;
-
-pub(in crate::runtime) fn aligned(bytes: u64) -> ReadResult<u64> {
-    bytes
-        .checked_next_multiple_of(ARROW_BUFFER_QUANTUM)
-        .ok_or_else(overflow)
-}
 
 pub(in crate::runtime) fn bitmap(length: usize, first: bool) -> ReadResult<u64> {
     let bytes = slots::<u8>(length.div_ceil(8))?;
@@ -449,16 +443,17 @@ pub(in crate::runtime) fn fixed_columns(bytes: u64, columns: u64, first: bool) -
     nervix_lint,
     nervix::dispatch(reason = "Arrow arrays report their allocated buffer sizes")
 )]
-pub(in crate::runtime) fn assert_buffers(sections: &[ProcessorStateSectionColumns], admitted: u64) {
+pub(in crate::runtime) fn assert_buffers<'a>(
+    columns: impl Iterator<Item = &'a ArrayRef>,
+    admitted: u64,
+) {
     let mut actual = 0_u64;
-    for section in sections {
-        for column in section.payload.iter().chain(&section.appended) {
-            let bytes = u64::try_from(column.get_buffer_memory_size())
-                .assured("a resident buffer size fits u64");
-            actual = actual
-                .checked_add(bytes)
-                .assured("resident buffers are addressable");
-        }
+    for column in columns {
+        let bytes = u64::try_from(column.get_buffer_memory_size())
+            .assured("a resident buffer size fits u64");
+        actual = actual
+            .checked_add(bytes)
+            .assured("resident buffers are addressable");
     }
     assert!(
         actual <= admitted,

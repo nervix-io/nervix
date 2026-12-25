@@ -62,7 +62,7 @@ use crate::{
         StreamLease,
     },
     observation::{ConnectionDirection, RequestAnswer, RequestOutcome, TransportObservations},
-    settings::within,
+    settings::{StreamRequestWait, within},
 };
 
 #[doc(hidden)]
@@ -186,6 +186,7 @@ pub struct RequestContext {
     peer_node_id: ClusterNodeName,
     peer_advertised_host: String,
     peer_process_epoch: u64,
+    wait: Option<StreamRequestWait>,
 }
 
 impl RequestContext {
@@ -201,6 +202,13 @@ impl RequestContext {
     /// The certificate-validated host named by the peer's connection hello.
     pub fn peer_advertised_host(&self) -> &str {
         &self.peer_advertised_host
+    }
+
+    /// How long the peer lets this request wait for others here, when it named a time. Only a
+    /// stream request names one. Its handler keeps to it, and answers
+    /// [`StreamHandlerError::WaitOver`] when it has nothing to answer with by then.
+    pub fn wait(&self) -> Option<StreamRequestWait> {
+        self.wait
     }
 
     /// Whether this connection's authenticated process owns the coordination identity.
@@ -571,7 +579,8 @@ pub trait InterconnectStreamRequest: RkyvMessage {
     const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
     /// Whether membership must list the target live. Its opening ends when the target leaves.
     const REQUIRES_LIVE_TARGET: bool = true;
-    /// A bulk request whose opening waits for a receiver slot before the producer is called.
+    /// Whether the opening of a bulk request waits for a receiver slot before the producer is
+    /// called.
     const WAIT_FOR_INBOUND_SLOT: bool = false;
 
     /// Bind a coordinated stream to the authenticated peer process before its handler runs.
@@ -586,6 +595,9 @@ pub enum StreamHandlerError {
     Failed { message: String },
     #[error("the producer's described state changed before the transfer opened")]
     PreconditionChanged,
+    /// The time the request's sender lets it wait is over, and there is nothing to answer it with.
+    #[error("the request has waited as long as its sender allows, and nothing answers it")]
+    WaitOver,
 }
 
 impl StreamHandlerError {
@@ -792,6 +804,16 @@ impl RequestError {
     ) -> Report<Self> {
         if cause.downcast_ref::<StreamPreconditionRefusal>().is_some() {
             return cause.change_context(Self::StreamPreconditionChanged { node, request });
+        }
+        if let Some(super::TransportError::DeadlinePassed { deadline, .. }) =
+            cause.downcast_ref::<super::TransportError>()
+        {
+            let deadline = *deadline;
+            return cause.change_context(Self::DeadlinePassed {
+                node,
+                request,
+                deadline,
+            });
         }
         let reason = cause.to_string();
         cause.change_context(Self::Stream {
@@ -1025,15 +1047,19 @@ pub(crate) enum StreamOpeningFailure {
         kind: RemoteOperationFailureKind,
         report: Report<StreamHandlerError>,
     },
+    /// The time the request's sender lets it wait is over, and there is nothing to answer it with.
+    #[error("the request has waited as long as its sender allows, and nothing answers it")]
+    WaitOver,
 }
 
 impl StreamOpeningFailure {
     fn handler(error: Report<StreamHandlerError>) -> Self {
-        if matches!(
-            error.current_context(),
-            StreamHandlerError::PreconditionChanged
-        ) {
-            return Self::Request(RemoteRequestFailure::PreconditionChanged);
+        match error.current_context() {
+            StreamHandlerError::PreconditionChanged => {
+                return Self::Request(RemoteRequestFailure::PreconditionChanged);
+            }
+            StreamHandlerError::WaitOver => return Self::WaitOver,
+            StreamHandlerError::Failed { .. } => {}
         }
         match error.downcast_ref::<RemoteOperationFailure>() {
             Some(failure) => Self::Operation {
@@ -1183,9 +1209,14 @@ where
     ) -> StreamHandlerFuture {
         let handler = self.handler.clone();
         Box::pin(async move {
-            let (request, request_reservation) = M::decode_rkyv(executor, M::CLASS, payload)
-                .await
-                .map_err(|error| RemoteRequestFailure::decode(error, M::CLASS))?;
+            let waits_until = context.wait().map(StreamRequestWait::deadline);
+            let decoding = M::decode_rkyv(executor, M::CLASS, payload);
+            let (request, request_reservation) = match within(waits_until, decoding).await {
+                Ok(decoded) => {
+                    decoded.map_err(|error| RemoteRequestFailure::decode(error, M::CLASS))?
+                }
+                Err(_) => return Err(StreamOpeningFailure::WaitOver),
+            };
             // The handler owns the request from here, and its own work takes charges of this
             // class, so the request's charge is given back before it runs: no handler waits for
             // room behind the request it serves. The connection's stream places bound it meanwhile.
@@ -1411,6 +1442,7 @@ impl RequestState {
                     peer_node_id,
                     peer_advertised_host,
                     peer_process_epoch,
+                    wait: None,
                 },
                 request.payload,
                 frames,
@@ -1428,6 +1460,7 @@ impl RequestState {
         peer_node_id: ClusterNodeName,
         peer_advertised_host: String,
         peer_process_epoch: u64,
+        wait: Option<StreamRequestWait>,
         request: RequestEnvelope,
     ) -> Result<HandledByteStream, StreamOpeningFailure> {
         let handler = self
@@ -1466,6 +1499,7 @@ impl RequestState {
                     peer_node_id,
                     peer_advertised_host,
                     peer_process_epoch,
+                    wait,
                 },
                 request.payload,
             )
@@ -1511,6 +1545,7 @@ impl RequestState {
                             peer_node_id,
                             peer_advertised_host,
                             peer_process_epoch,
+                            wait: None,
                         },
                         request.payload,
                     )
@@ -1972,31 +2007,48 @@ impl Transport {
     where
         M: InterconnectStreamRequest,
     {
-        self.open_request_stream(node, message, None).await
+        self.open_request_stream(node, None, || message).await
     }
 
-    /// Open the same admitted stream, ending the opening at `deadline`, the deadline its caller
-    /// names and says the kind of.
-    pub async fn request_stream_by<M>(
+    /// Open the response stream of a request that waits for others no longer than `waits_until`,
+    /// the deadline its caller names and says the kind of.
+    ///
+    /// Until then the request may wait on this node, for a stream, its receive window and room to
+    /// encode it, and on its receiver, for room to read it and for whatever its handler waits for.
+    /// The request carries what is left of that time, and the opening ends as past its deadline once
+    /// it is over and nothing answers the request. `message` is built when the stream is leased, so
+    /// it can name what is left of other times too.
+    ///
+    /// A receiver that works on the request, or has something to answer it with, is not cut off.
+    /// Its answer is waited for as long as the peer and its connection live, like that of
+    /// [`Self::request_stream`].
+    pub async fn request_stream_waiting_until<M>(
         &self,
         node: &ClusterNodeName,
-        message: M,
-        deadline: crate::ExchangeDeadline,
+        waits_until: crate::ExchangeDeadline,
+        message: impl FnOnce() -> M,
     ) -> Result<super::IncomingByteStream, Report<RequestError>>
     where
         M: InterconnectStreamRequest,
     {
-        self.open_request_stream(node, message, Some(deadline))
+        const {
+            assert!(
+                !M::WAIT_FOR_INBOUND_SLOT,
+                "a receiver counts a request's time only once it has a slot for the request, so a \
+                 request that waits for a slot names none"
+            );
+        }
+        self.open_request_stream(node, Some(waits_until), message)
             .await
     }
 
     async fn open_request_stream<M: InterconnectStreamRequest>(
         &self,
         node: &ClusterNodeName,
-        message: M,
-        deadline: Option<crate::ExchangeDeadline>,
+        waits_until: Option<crate::ExchangeDeadline>,
+        message: impl FnOnce() -> M,
     ) -> Result<super::IncomingByteStream, Report<RequestError>> {
-        let opening = self.open_admitted_byte_stream(node, message, deadline);
+        let opening = self.open_admitted_byte_stream(node, waits_until, message);
         self.open_while_target_lives(node, M::NAME, M::REQUIRES_LIVE_TARGET, opening)
             .await
     }
@@ -2004,37 +2056,46 @@ impl Transport {
     async fn open_admitted_byte_stream<M: InterconnectStreamRequest>(
         &self,
         node: &ClusterNodeName,
-        message: M,
-        deadline: Option<crate::ExchangeDeadline>,
+        waits_until: Option<crate::ExchangeDeadline>,
+        message: impl FnOnce() -> M,
     ) -> Result<super::IncomingByteStream, Report<RequestError>> {
         let admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
         // The payload's copy goes uncharged while the envelope's encoding waits for room, so the
         // request leases its stream before it encodes its payload: the streams of its class and
         // kind on the peer's connection bound that copy, and a request finding them all held waits
         // for one until its deadline.
-        let lease = self.lease_byte_stream::<M>(node, deadline).await?;
-        let (payload, payload_reservation) = message
-            .encode_rkyv(
-                self.inner.executor().clone(),
-                M::CLASS,
-                M::CLASS.payload_limit(self.inner.executor()),
-            )
-            .await
-            .map_err(|error| error.change_context(RequestError::Encode { request: M::NAME }))?;
-        let request = StreamRequestEnvelope {
-            receive: self.inner.local_receive_bounds(),
-            request: RequestEnvelope {
-                class: M::CLASS,
-                request: M::NAME.to_string(),
-                payload,
-            },
+        let lease = self.lease_byte_stream::<M>(node, waits_until).await?;
+        let executor = self.inner.executor();
+        let encoding = async {
+            let (payload, payload_reservation) = message()
+                .encode_rkyv(executor.clone(), M::CLASS, M::CLASS.payload_limit(executor))
+                .await?;
+            let request = StreamRequestEnvelope {
+                receive: self.inner.local_receive_bounds(),
+                request: RequestEnvelope {
+                    class: M::CLASS,
+                    request: M::NAME.to_string(),
+                    payload,
+                },
+            };
+            // The envelope's encoding copies the payload, whose charge is given back first so the
+            // encoding never waits for room while holding it.
+            drop(payload_reservation);
+            wire::encode_stream_request(executor, request).await
         };
-        // The envelope's encoding copies the payload, whose charge is given back first so the
-        // encoding never waits for room while holding it.
-        drop(payload_reservation);
-        let body = wire::encode_stream_request(self.inner.executor(), request)
-            .await
-            .map_err(|error| error.change_context(RequestError::Encode { request: M::NAME }))?;
+        // Nothing has been sent yet, so the request gives up its wait for room as it gives up its
+        // wait for a stream.
+        let body = match within(waits_until, encoding).await {
+            Ok(encoded) => encoded
+                .map_err(|error| error.change_context(RequestError::Encode { request: M::NAME }))?,
+            Err(deadline) => {
+                return Err(Report::new(RequestError::DeadlinePassed {
+                    node: node.clone(),
+                    request: M::NAME,
+                    deadline,
+                }));
+            }
+        };
         self.inner
             .open_byte_stream(
                 node,
@@ -2042,10 +2103,10 @@ impl Transport {
                     class: M::CLASS,
                     name: M::NAME,
                     body,
-                    deadline,
                     admission,
                     lease,
                     wait_for_inbound_slot: M::WAIT_FOR_INBOUND_SLOT,
+                    waits_until,
                 },
             )
             .await
@@ -2330,138 +2391,12 @@ mod clock_attachment_properties;
 mod progress_properties;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_checks;
+#[cfg(test)]
+mod stream_request_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stream_precondition_refusals_are_marked_and_retain_their_transport_cause() {
-        let node = ClusterNodeName::parse("owner").assured("the fixture node name is valid");
-        let refused = Report::new(TransportError::RemoteRejected {
-            status: http::StatusCode::PRECONDITION_FAILED.as_u16(),
-            message: "the producer's precondition changed".to_owned(),
-        });
-        let refused = StreamPreconditionRefusal::attach(refused);
-        let error = RequestError::stream_with_cause(refused, node.clone(), "fetch_state_snapshot");
-        assert!(error.current_context().is_stream_precondition_change());
-        assert!(error.contains::<TransportError>());
-        assert!(!error.current_context().is_capacity_exhaustion());
-
-        for status in [
-            http::StatusCode::BAD_REQUEST,
-            http::StatusCode::SERVICE_UNAVAILABLE,
-        ] {
-            let refused = Report::new(TransportError::RemoteRejected {
-                status: status.as_u16(),
-                message: "the producer's precondition changed".to_owned(),
-            });
-            let refused = StreamPreconditionRefusal::attach(refused);
-            let error =
-                RequestError::stream_with_cause(refused, node.clone(), "fetch_state_snapshot");
-            assert!(matches!(
-                error.current_context(),
-                RequestError::Stream { .. }
-            ));
-            assert!(!error.current_context().is_stream_precondition_change());
-        }
-    }
-
-    #[derive(Debug, Archive, Serialize, Deserialize)]
-    struct BulkDecodeRequest {
-        payload: Vec<u8>,
-    }
-
-    impl InterconnectStreamRequest for BulkDecodeRequest {
-        const NAME: &'static str = "test_bulk_decode";
-        const CLASS: PoolClass = PoolClass::Bulk;
-        const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
-    }
-
-    /// A stream request whose class has no room to decode it now waits for room instead of being
-    /// refused, reaches its handler once room frees, and has given its own charge back by then.
-    #[nervix_primitives::test]
-    async fn a_stream_request_a_full_class_cannot_decode_now_waits_and_reaches_its_handler() {
-        use futures_util::FutureExt as _;
-        use nervix_primitives::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-        let executor = Executor::default();
-        let payload = rkyv::to_bytes::<RkyvError>(&BulkDecodeRequest {
-            payload: vec![7; 1024],
-        })
-        .assured("the current request serializes")
-        .to_vec();
-        let held = executor
-            .try_reserve(
-                nervix_execution::MemoryClass::Bulk,
-                executor
-                    .memory(nervix_execution::MemoryClass::Bulk)
-                    .capacity_bytes,
-            )
-            .assured("the fixture occupies the untouched bulk class");
-        let reached = Arc::new(AtomicBool::new(false));
-        let reserved_in_handler = Arc::new(AtomicU64::new(u64::MAX));
-        let handler = TypedStreamHandler::<BulkDecodeRequest, _> {
-            handler: Arc::new({
-                let reached = Arc::clone(&reached);
-                let reserved_in_handler = Arc::clone(&reserved_in_handler);
-                let executor = executor.clone();
-                move |_context, _request| {
-                    reached.store(true, Ordering::Release);
-                    reserved_in_handler.store(
-                        executor
-                            .memory(nervix_execution::MemoryClass::Bulk)
-                            .reserved_bytes,
-                        Ordering::Release,
-                    );
-                    async {
-                        Err(Report::new(StreamHandlerError::new(
-                            "the test's handler ran",
-                        )))
-                    }
-                }
-            }),
-            request: PhantomData,
-        };
-        let node = ClusterNodeName::parse("node-b").assured("the fixture node name is valid");
-        let mut handling = Box::pin(handler.handle(
-            executor.clone(),
-            RequestContext {
-                peer_node_id: node,
-                peer_advertised_host: "node-b".to_owned(),
-                peer_process_epoch: 1,
-            },
-            payload,
-        ));
-        assert!(
-            handling.as_mut().now_or_never().is_none(),
-            "a full class holds the request's decoding back instead of refusing it"
-        );
-        assert!(!reached.load(Ordering::Acquire));
-        drop(held);
-        let outcome = nervix_primitives::time::timeout(Duration::from_secs(30), handling)
-            .await
-            .assured("the request is decoded once its class has room");
-        assert!(
-            outcome.is_err(),
-            "the test's handler answers with its own error"
-        );
-        assert!(
-            reached.load(Ordering::Acquire),
-            "the request reaches its handler once its class has room"
-        );
-        assert_eq!(
-            reserved_in_handler.load(Ordering::Acquire),
-            0,
-            "the request's charge is given back before its handler runs"
-        );
-        assert_eq!(
-            executor
-                .memory(nervix_execution::MemoryClass::Bulk)
-                .reserved_bytes,
-            0
-        );
-    }
 
     #[test]
     fn application_health_probe_uses_reserved_management_capacity_and_returns_identity() {

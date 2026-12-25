@@ -194,7 +194,7 @@ use crate::{
     },
     resource::ResourceStore,
     runtime_ack::{
-        AckCompletion, AckConfirmationReading, AckOutcome, AckParkGuard, AckProgress,
+        AckCompletion, AckConfirmationReading, AckOutcome, AckProgress, AckRequiredWait,
         AckRootTracker, AckSet, AckWaitOutcome, RootCounts,
     },
     runtime_schema::{
@@ -217,10 +217,14 @@ mod branch_aggregated_state;
 mod branch_buffering;
 mod branch_checkpoint_catalog;
 mod branch_key;
+mod branch_key_order;
 mod branch_lifecycle_state;
 mod branch_listing;
 mod branch_lru_state;
 mod branch_runtime;
+#[cfg(feature = "benchmarks")]
+#[doc(hidden)]
+pub mod branch_table_benchmark;
 mod capacity_attempt;
 mod claimed_lifecycle;
 mod client_emitter;
@@ -233,6 +237,7 @@ mod domain_clock;
 mod domain_drain;
 mod domain_execution;
 mod domain_rebuild;
+mod domain_rest;
 mod domain_stop;
 mod emitter_buffer;
 mod emitter_client;
@@ -415,7 +420,9 @@ mod schedule_apply;
 mod snapshot_staging;
 pub(crate) mod state_inspection_exchange;
 mod state_inspection_read;
+pub(crate) mod state_row_update;
 pub(crate) mod state_table_filter;
+pub(crate) mod state_table_read;
 mod swap_stops;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
@@ -429,6 +436,7 @@ mod signaling_protocols;
 mod state_assignment;
 pub(crate) mod state_change;
 mod state_checkpoint_transfer;
+mod state_count;
 pub(crate) mod state_memory;
 mod state_replication;
 mod state_snapshot_exchange;
@@ -468,6 +476,7 @@ use branch_buffering::{
     RuntimeWake, wait_for_branch_buffer_deadlines,
 };
 pub(crate) use branch_key::BranchScope;
+pub(crate) use branch_key_order::BranchKeyOrder;
 use branch_lifecycle_state::{BranchLifecycleCheckpoint, ReplicatedBranchLifecycle};
 use branch_listing::{ContinuedCopy, ListConfirmation, ListedLifetime, UnitBranchLists};
 use branch_lru_state::{
@@ -507,7 +516,7 @@ pub(crate) use deduplicator_archive::{
     restored_keyspace_bytes,
 };
 use domain_clock::{
-    DomainCadenceOccurrence, DomainCadenceStart, DomainStopping, LogicalDeadline,
+    DomainCadenceOccurrence, DomainCadenceStart, DomainStopping, LogicalDeadline, PausedUnits,
     checked_add_duration_to_timestamp, wait_for_branch_deadline,
 };
 #[cfg(test)]
@@ -636,8 +645,7 @@ pub(crate) use materialized_snapshot::{
     materialized_container_header, materialized_identity_section,
 };
 use materialized_snapshot::{
-    RelayContainerSource, RestoredMaterializedSnapshot, SealedContainerLayout, SealedGroupLayout,
-    SealedSource, empty_sealed_container, inspect_sealed_container,
+    RestoredMaterializedSnapshot, SealedSource, empty_sealed_container, inspect_sealed_container,
 };
 use materialized_state::{
     MaterializedRelaySnapshotInstaller, MaterializedRelayStateAssignment,
@@ -668,17 +676,17 @@ use planning::{
     materialize_ingestor_route_template, parse_branch_flush_policy, parse_input_collect_policy,
 };
 use processor_branch_restore::{
-    PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt, report_lost_copies,
-};
-pub(in crate::runtime) use processor_branch_task::{
-    HeldRowOrdering, ProcessorRuntimeContext, spawn_processor_node_runtime,
-    spawn_processor_node_runtime_with_handoffs,
+    PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt, UnitRestore, report_lost_copies,
 };
 use processor_branch_task::{
     PreparedProcessorBranch, ProcessorBranchCommand, ProcessorBranchHandoff,
     ProcessorBranchLifetime, ProcessorBranchTask, ProcessorBranchTaskError,
     ProcessorCheckpointPurpose, ProcessorNodeCommand, ProcessorSnapshotRequest, ProcessorUnitRead,
     SpawnedSnapshotTask,
+};
+pub(in crate::runtime) use processor_branch_task::{
+    ProcessorRuntimeContext, spawn_processor_node_runtime,
+    spawn_processor_node_runtime_with_handoffs,
 };
 use processor_output::{
     PendingProcessorOutputBatch, PendingProcessorOutputMessageError, ProcessorMaterializedState,
@@ -688,13 +696,11 @@ use processor_output::{
 };
 use processor_partition_moves::{ProcessorBranchSlot, ProcessorBranches};
 pub(crate) use processor_state_inspection::{
-    BranchStateReadError, PageReply, ProcessorStatePageBounds, ProcessorStatePageError,
-    ProcessorStatePageMemory, ProcessorStatePageRead, ProcessorStateSectionColumns,
-    ProcessorStateSelection, ProcessorStateTableFilter, ReplyMemory,
+    BranchStateReadError, ProcessorStatePageError, ProcessorStateTableFilter,
 };
 use processor_state_inspection::{
-    BranchStateView, HandledEvents, HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView,
-    RouteFlush, SelectedStateBranches, answer_branch_state,
+    HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView, RouteFlush, SelectedStateBranch,
+    answer_branch_state,
 };
 use processor_template::{
     MaterializedDependencyResolution, ProcessorInputFilterKind, ProcessorTemplateError,
@@ -778,7 +784,7 @@ use test_fixtures::{
     TWO_ITEM_TEST_CHANNEL_CAPACITY, TestIngestHeaders, TestWindow, accepted_large_value_batch,
     accepted_work_after_cpu_room, accepted_zero_charge_work_after_cpu_room,
     assert_no_runtime_events, attach_loopback_cluster, batch_value, bind_ingestor_route_for_test,
-    branch_key, branch_lifecycle_snapshot, construction, continuing_held_rows, domain,
+    branch_key, branch_lifecycle_snapshot, construction, course_that_runs_on, domain,
     end_test_domain_stop, execute_filter_map_for_test, expression, forwarded_row, holder_start,
     ingest_metadata_for_test, install_test_domain_execution, install_test_domain_revision,
     install_test_domain_status, install_unpaced_test_domain, junction_branch_template, key_label,
@@ -804,6 +810,7 @@ use test_fixtures::{
 pub(crate) use test_fixtures::{FilledCpuPlace, RecordInMotion, single_worker_executor};
 #[cfg(all(test, feature = "shuttle"))]
 pub(crate) use test_fixtures::{RowHolder, let_the_raced_work_go_on, picked};
+pub(in crate::runtime) use unit_course::{BranchCourse, OwedResults, UnitCourse};
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,
@@ -885,6 +892,7 @@ use crate::registry::{PlannedModel, parametrized_node_specs_from_models};
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 pub(crate) mod report_observer;
+mod unit_course;
 mod vm_compile;
 mod vm_input;
 mod wasm_checkpoint;
@@ -929,6 +937,7 @@ pub(crate) use domain_clock::{
     DomainExecutionSnapshot,
 };
 pub(crate) use domain_execution::LookupRuntime;
+pub(crate) use domain_rest::DomainRestStatus;
 /// Opaque runtime state capabilities used by paired API examples.
 /// Read and installation capabilities can be retained independently. Materialized origination
 /// transfers exclusive ownership to the executing task.
@@ -1172,11 +1181,7 @@ pub(crate) use remote_dispatch::trace_relay_admission_step;
 pub(crate) use runtime_settings::RuntimeEnvironment;
 pub use runtime_settings::{RestoreStagingMaxBytes, RuntimeSettings, StateSnapshotInterval};
 use state_assignment::{CheckpointOwners, ScheduledStateAssignment, SharedStateAssignment};
-pub(crate) use state_inspection_read::{
-    MaterializedInspectionPage, MaterializedPageBounds, MaterializedPageQuery,
-    MaterializedPageReply, MaterializedStateCapture, MaterializedStateTableFilter,
-    StatePageReadError,
-};
+pub(crate) use state_inspection_read::StateCountError;
 pub(crate) use state_replication::StateSyncAck;
 pub(crate) use state_snapshot_transfer::{DescribeStateSnapshot, FetchStateSnapshot};
 pub(crate) use state_store::{
