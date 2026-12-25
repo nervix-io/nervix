@@ -4,12 +4,13 @@
 //! - **Owns.** The claims that a former partition keeps a key until every node that runs a part
 //!   with state of the key confirmed a table that names the key in its new partition, whatever took
 //!   the key over; that a partition which starts again meanwhile keeps the key and still has it
-//!   forgotten, and that neither partition of the key ends a branch then for want of room; that
-//!   the wait ends with the return of such a node; that it holds back nothing else, neither a
-//!   record nor a takeover, nor a key it has no state of, nor an older record that still arrives in
-//!   the former partition; that a node without state of the key holds nothing back; that the
-//!   schedule which replaces such a node names whom the partition waits for from then on; and that
-//!   a key counts only in the partition it lives in.
+//!   forgotten, that neither partition of the key ends a branch then for want of room, and that a
+//!   key which cannot move yet keeps no other one from leaving; that the wait ends with the return
+//!   of such a node; that it holds back nothing else, neither a record nor a takeover, nor a key it
+//!   has no state of, nor an older record that still arrives in the former partition; that a node
+//!   without state of the key holds nothing back; that the schedule which replaces such a node names
+//!   whom the partition waits for from then on; and that a key counts only in the partition it lives
+//!   in.
 //! - **Depends on.** The production schedule application and partition owner services of one node,
 //!   and the transports of two more.
 //! - **Must not know.** How a node tells from its tables that a key's state may go.
@@ -24,8 +25,8 @@ use std::num::NonZeroU64;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{BranchPublicationResponse, Transport};
 use nervix_models::{
-    MaterializedRelayState, Model, NodeEndpoint, NodeSchedule, ParametrizerPartitionEpoch,
-    ScheduledDomain,
+    CoordinationIdentity, MaterializedRelayState, Model, NodeEndpoint, NodeSchedule,
+    ParametrizerPartitionEpoch, ScheduledDomain,
 };
 use nervix_primitives::{
     sync::atomic::{AtomicBool, Ordering},
@@ -518,6 +519,48 @@ async fn a_restarted_partition_ends_no_key_that_its_former_partition_may_still_h
         assert!(owner.registry.contains_key(&fourth));
     })
     .await;
+}
+
+/// A key can stay with its former partition for long before the new one can take it over, as one does
+/// while the former partition rests for a move. A partition that started again has asked about all of
+/// its other keys by then. So that one key does not keep the idle ones among them from leaving.
+#[nervix_primitives::test]
+async fn a_key_yet_to_be_taken_over_keeps_no_other_one_in_a_restarted_partition() {
+    let (node, moving) = KeyToMove::start().await;
+    let arrived = moved_tenants(direct(4), moving.holder, direct(8), moving.claimant)
+        .nth(1)
+        .assured("more than one tenant of ten thousand lies in the partition");
+    node.place(&arrived, at(2))
+        .await
+        .assured("a key that no partition has gets its place at once");
+    node.save_and_restart_partition(moving.claimant).await;
+
+    let former = node.service(moving.holder);
+    let planned_move = CoordinationIdentity::new(named("node-2"), 1, 1);
+    former.freeze.insert(planned_move.clone());
+    assert!(
+        former.freeze.mark_copied(&planned_move),
+        "the move has begun"
+    );
+    node.take_keys_over(moving.claimant).await;
+    assert!(
+        !node.holds(moving.claimant, &moving.key).await,
+        "a partition that rests for a move gives no key away"
+    );
+    node.owner(moving.claimant, |owner| {
+        owner
+            .expire(lifetimes_after(at(2), 2))
+            .assured("no other partition has the idle key, so it can leave");
+        assert!(!owner.registry.contains_key(&arrived));
+    })
+    .await;
+
+    former.freeze.remove(&planned_move);
+    node.take_keys_over(moving.claimant).await;
+    assert!(
+        node.holds(moving.claimant, &moving.key).await,
+        "the partition asks for the key again"
+    );
 }
 
 /// A former partition keeps a key it gave away until every node with state of the key knows its new
