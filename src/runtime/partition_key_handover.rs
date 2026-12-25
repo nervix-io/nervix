@@ -30,6 +30,8 @@
     )
 )]
 
+use std::ops::ControlFlow;
+
 use error_stack::{Report, ResultExt as _};
 use nervix_interconnect::{
     PartitionClaimSubject, PartitionKeyDemandRequest, RemoteOperationFailure,
@@ -164,12 +166,15 @@ impl KeyHandover {
                 CopyHome::Elsewhere(used) => {
                     let KeyHandovers { domain, entity, .. } = self.unit.as_ref();
                     let owners = || self.runtime.partition_unit_owners(domain, entity, |_| true);
-                    nervix_primitives::select! {
+                    let flow = nervix_primitives::select! {
                         biased;
-                        () = self.until_changed(used, &mut holdings, &mut revisions) => {}
+                        flow = self.until_changed(used, &mut holdings, &mut revisions) => flow,
                         () = self.runtime.until_owner_is_lost(owners) => {
-                            break HandoverEnd::Abandoned;
+                            ControlFlow::Break(HandoverEnd::Abandoned)
                         }
+                    };
+                    if let ControlFlow::Break(end) = flow {
+                        break end;
                     }
                 }
             }
@@ -217,14 +222,14 @@ impl KeyHandover {
     }
 
     /// Has the unit of the partition that goes on with the copy's branch, as `used` names it, take
-    /// the copy over, and returns once the copy left this unit or anything changed that decides what
-    /// this one waits for.
+    /// the copy over. Continues once the copy left this unit or anything changed that decides what
+    /// this one waits for, and breaks once the demand found the owner of that unit lost.
     async fn until_changed(
         &self,
         used: UsedBranch,
         holdings: &mut watch::Receiver<()>,
         revisions: &mut Option<watch::Receiver<u64>>,
-    ) {
+    ) -> ControlFlow<HandoverEnd> {
         let table = self.runtime.branch_partition_changes(
             &self.unit.domain,
             &self.unit.transition.parametrizer,
@@ -232,14 +237,14 @@ impl KeyHandover {
         );
         let Some(mut table) = table else {
             // The partition left this node since its table was read, so the table counts as unread.
-            return;
+            return ControlFlow::Continue(());
         };
         nervix_primitives::select! {
             biased;
-            () = self.until_left(holdings) => {}
-            () = self.until_given_up(used, &mut table) => {}
-            () = revision_changed(revisions) => {}
-            () = self.demand_until_lost(used) => {}
+            () = self.until_left(holdings) => ControlFlow::Continue(()),
+            () = self.until_given_up(used, &mut table) => ControlFlow::Continue(()),
+            () = revision_changed(revisions) => ControlFlow::Continue(()),
+            flow = self.demand_until_lost(used) => flow,
         }
     }
 
@@ -268,10 +273,10 @@ impl KeyHandover {
         }
     }
 
-    /// Asks the unit of the partition `used` names to take the copy over, and resolves once that
-    /// unit may have lost the request with its node. A request that cannot be made leaves this wait
-    /// to everything else that ends it.
-    async fn demand_until_lost(&self, used: UsedBranch) {
+    /// Asks the unit of the partition `used` names to take the copy over. Continues once that unit
+    /// may have lost the request with its node, and breaks when the unit's owner is lost. A request
+    /// that cannot be made leaves this wait to everything else that ends it.
+    async fn demand_until_lost(&self, used: UsedBranch) -> ControlFlow<HandoverEnd> {
         let KeyHandovers {
             domain,
             entity,
@@ -283,7 +288,7 @@ impl KeyHandover {
             .key_in_use(domain, transition, used.unit, &self.key);
         let Some(in_use) = in_use else {
             // The table changed since it was read.
-            return;
+            return ControlFlow::Continue(());
         };
         let subject = PartitionClaimSubject {
             domain: domain.clone(),
@@ -301,10 +306,12 @@ impl KeyHandover {
             })
             .await;
         match demanded {
-            Some(Ok(demanded)) => self.runtime.until_demand_is_lost(demanded).await,
-            // The wait itself ends on the same lost owner.
+            Some(Ok(demanded)) => {
+                self.runtime.until_demand_is_lost(demanded).await;
+                ControlFlow::Continue(())
+            }
             Some(Err(error)) if error.current_context().is_a_lost_owner() => {
-                std::future::pending::<()>().await;
+                ControlFlow::Break(HandoverEnd::Abandoned)
             }
             Some(Err(error)) => {
                 warn!(
@@ -315,9 +322,9 @@ impl KeyHandover {
                     "the unit a held key belongs to cannot be asked to take it over; the key's \
                      input waits until that unit claims the key by itself"
                 );
-                std::future::pending::<()>().await;
+                std::future::pending().await
             }
-            None => std::future::pending::<()>().await,
+            None => std::future::pending().await,
         }
     }
 }

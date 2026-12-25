@@ -1262,6 +1262,11 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     let Some(moves_in_progress) = moves.as_mut() else {
                         continue;
                     };
+                    // The branch a statement looks for can still have state with the lost owner. The
+                    // statement sees its lookup dropped and waits for the unit's end.
+                    if claim.is_given_up() {
+                        locating = None;
+                    }
                     let ClaimProgressOutcome {
                         mut released,
                         install,

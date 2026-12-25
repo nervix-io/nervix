@@ -424,6 +424,11 @@ impl RelayStateRun {
         let Some(moves) = self.moves.as_mut() else {
             return ControlFlow::Continue(());
         };
+        // The record a statement looks for can still lie with the lost owner. The statement sees its
+        // lookup dropped and waits for the unit's end.
+        if progress.is_given_up() {
+            self.sought = None;
+        }
         let install = if progress.installs_claimed_row() {
             let Some(work) = self.freeze.begin_own_work(&self.counters) else {
                 moves.install_once_thawed(self.freeze.clone(), progress);

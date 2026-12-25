@@ -279,6 +279,30 @@ impl ClaimProgress {
             | Self::HandedOver(_) => false,
         }
     }
+
+    /// Whether what this reports on was given up, because the owner of a unit that has to take part
+    /// is lost. State that was waited for can still lie with that owner.
+    pub(super) fn is_given_up(&self) -> bool {
+        match self {
+            Self::Located {
+                result: Err(error), ..
+            }
+            | Self::Claimed {
+                result: Err(error), ..
+            }
+            | Self::Forgotten {
+                result: Err(error), ..
+            }
+            | Self::CatalogRead(Err(error)) => error.current_context().is_a_lost_owner(),
+            Self::HandedOver(EndedHandover { end, .. }) => *end == HandoverEnd::Abandoned,
+            Self::Located { .. }
+            | Self::Claimed { .. }
+            | Self::Forgotten { .. }
+            | Self::CatalogRead(_)
+            | Self::Recorded { .. }
+            | Self::Built { .. } => false,
+        }
+    }
 }
 
 /// What a settled claim found.
