@@ -772,3 +772,10 @@ checks = [
   "shuttle_tests::shuttle_a_use_racing_a_replacement_sees_one_whole_set_and_later_uses_see_the_removal",
 ]
 name = "nervix-storage-keys"
+
+[[package]]
+checks = [
+  "exposition::shuttle_tests::shuttle_scrape_interleaved_with_writes_and_first_series_never_observes_partial_snapshot",
+  "exposition::shuttle_tests::shuttle_unregistration_racing_scrape_never_exposes_ended_emitter_family",
+]
+name = "nervix-connector-prometheus"

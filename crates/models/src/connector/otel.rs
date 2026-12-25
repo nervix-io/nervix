@@ -82,6 +82,7 @@ impl OtelMappings {
             values: &self.values,
             attributes: &self.attributes,
             resource: &self.resource,
+            labels: &[],
         }
     }
 }

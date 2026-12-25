@@ -26,9 +26,18 @@ use thiserror::Error;
 use url::Url;
 
 mod error_type;
+mod exposition;
 mod sample;
 
 pub use error_type::PrometheusErrorType;
+pub use exposition::{
+    PROMETHEUS_DOMAIN_LABEL, PROMETHEUS_EMITTER_LABEL, PROMETHEUS_EXPOSITION_VALUE_FIELDS,
+    PROMETHEUS_EXPOSITION_VALUE_TYPES, PROMETHEUS_RESERVED_LABELS, PrometheusEmitter,
+    PrometheusEmitterChange, PrometheusEmitterEntity, PrometheusEmitterMode,
+    PrometheusExpositionEmitter, PrometheusExpositionEmitterChange, PrometheusExpositionMetric,
+    PrometheusExpositionPublishingMode, PrometheusLabelName, PrometheusMetricKind,
+    PrometheusMetricName,
+};
 pub use sample::{
     PROMETHEUS_VECTOR_RESULT, PrometheusNonFiniteValue, PrometheusSample, PrometheusSampleValue,
     PrometheusSampleValueError, PrometheusUnsupportedResult,
