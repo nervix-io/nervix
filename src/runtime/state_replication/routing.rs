@@ -299,6 +299,19 @@ pub(crate) struct StateReplicationRequest {
     pub(in crate::runtime) placement: RuntimeStatePlacement,
     pub(in crate::runtime) state: Option<StdArc<ReplicatedState>>,
     pub(in crate::runtime) owner: bool,
+    /// The other node that asks. A state that goes on changing keeps the copy it told the node of
+    /// until the node has fetched it. Absent when this node reads its own state.
+    pub(in crate::runtime) asked_by: Option<ClusterNodeName>,
+}
+
+impl StateReplicationRequest {
+    /// This request as `node`, another node, sent it.
+    pub(crate) fn asked_by(self, node: &ClusterNodeName) -> Self {
+        Self {
+            asked_by: Some(node.clone()),
+            ..self
+        }
+    }
 }
 
 /// The relationship established when a state is installed. Ending it clears its intake before
@@ -653,6 +666,7 @@ impl StateReplicationRouting {
             placement,
             state,
             owner,
+            asked_by: None,
         })
     }
 

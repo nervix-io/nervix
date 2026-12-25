@@ -1,7 +1,8 @@
 //! Public snapshot receive scenarios using identities from the archive's validated descriptors.
 //! Layer: test harness.
-//! Owns: bounded long branch keys and complete archived placement selection.
-//! Depends on: public archives and the authenticated snapshot probe.
+//! Owns: bounded long branch keys, complete archived placement selection, and following the copies
+//! that replicas take of running branches.
+//! Depends on: public archives, the authenticated snapshot probe and the scenario's fault controls.
 //! Must not know: runtime placement maps or native checkpoint encoding.
 
 #![cfg_attr(
@@ -14,7 +15,7 @@ use nervix_interconnect::{RuntimeState, RuntimeStateKind, StatePlacementEnvelope
 use nervix_models::{BranchKeyFields, ModelKind};
 
 use super::*;
-use crate::common::cluster::ArchivedBranchList;
+use crate::common::cluster::{ArchivedBranchList, node_name};
 
 /// Bounds the wait for a list of branches that its owner publishes every snapshot interval.
 const PUBLISHED_LIFECYCLE_WAIT: Duration = Duration::from_secs(90);
@@ -358,21 +359,21 @@ async fn archived_lifecycles(
     lifecycles
 }
 
-/// The lifecycles of the domain once the one a running reorderer published last names both branches
-/// of the fixture. A backup that pauses the domain waits until the reorderer has released every row
-/// it holds, so this one lets the domain run on.
-async fn lifecycles_beside_held_rows(
+/// The lifecycles of the domain once the one that the running `kind` `entity` published last names
+/// both branches of the fixture. The backup that reads them lets the domain run on.
+async fn running_lifecycles(
     world: &mut ScenarioWorld,
     owner: &str,
-    reorderer: &str,
+    kind: ModelKind,
+    entity: &str,
 ) -> Vec<BranchLifecycleRecord> {
     let deadline = Instant::now() + PUBLISHED_LIFECYCLE_WAIT;
     loop {
         nervix_primitives::task::consume_budget().await;
         let lifecycles = archived_lifecycles(world, owner, LifecycleCapture::Running).await;
         let named = lifecycles.iter().any(|lifecycle| {
-            lifecycle.owner_kind == ModelKind::Reorderer
-                && lifecycle.entity.as_str() == reorderer
+            lifecycle.owner_kind == kind
+                && lifecycle.entity.as_str() == entity
                 && lifecycle.branches.len() == 2
         });
         if named {
@@ -380,8 +381,9 @@ async fn lifecycles_beside_held_rows(
         }
         assert!(
             Instant::now() < deadline,
-            "reorderer '{reorderer}' published no list of both its branches within \
-             {PUBLISHED_LIFECYCLE_WAIT:?}"
+            "{} '{entity}' published no list of both its branches within \
+             {PUBLISHED_LIFECYCLE_WAIT:?}",
+            kind.as_str()
         );
         nervix_primitives::time::sleep(Duration::from_millis(100)).await;
     }
@@ -435,7 +437,8 @@ async fn branch_replica_checkpoints(
     let replica = expand_placeholders(world, &replica);
     let owner = expand_placeholders(world, &owner);
     let lifecycles = match owner_kind {
-        ModelKind::Reorderer => lifecycles_beside_held_rows(world, &owner, &entity).await,
+        // A backup that pauses the domain waits until the reorderer has released every row it holds.
+        ModelKind::Reorderer => running_lifecycles(world, &owner, owner_kind, &entity).await,
         _ => archived_lifecycles(world, &owner, LifecycleCapture::Paused).await,
     };
     let lifecycle = lifecycles
@@ -482,6 +485,82 @@ async fn branch_replica_checkpoints(
             );
         }
     }
+}
+
+/// From now on every question `replica` asks about inferencer state another node owns reaches that
+/// node `delay` late, as one does that waits for its turn on a busy node.
+#[given(expr = "replica {string} asks for inferencer state {string} late")]
+fn replica_asks_for_inferencer_state_late(
+    world: &mut ScenarioWorld,
+    replica: String,
+    delay: String,
+) {
+    let replica = node_name(&expand_placeholders(world, &replica));
+    let delay = parse_duration_text(&delay).assured("the scenario names a valid delay");
+    world
+        .fault_injection
+        .delay_replica_questions(replica, RuntimeStateKind::Inferencer, delay);
+}
+
+/// From now on every fetch of a copy of inferencer state `replica` was told of reaches the owner
+/// `delay` late, as one does that waits for memory for the copy's first chunk.
+#[given(expr = "replica {string} fetches the inferencer state it was told of {string} late")]
+fn replica_fetches_inferencer_state_late(
+    world: &mut ScenarioWorld,
+    replica: String,
+    delay: String,
+) {
+    let replica = node_name(&expand_placeholders(world, &replica));
+    let delay = parse_duration_text(&delay).assured("the scenario names a valid delay");
+    world
+        .fault_injection
+        .delay_replica_fetches(replica, RuntimeStateKind::Inferencer, delay);
+}
+
+/// Follows what both replicas of a running inferencer store of its two branches until each took
+/// `copies` newer copies of each branch, one after another.
+///
+/// The owner tells its replicas of what changed at most once every publication interval, so a
+/// replica can take one newer copy of a branch in each. A bound well below two intervals for each
+/// copy therefore fails when a replica gets a copy only in every second interval.
+#[then(
+    expr = "within {string} replicas {string} and {string} of owner {string} each take {int} \
+            newer copies of both branches of inferencer {string}"
+)]
+async fn replicas_take_newer_inferencer_copies(
+    world: &mut ScenarioWorld,
+    within: String,
+    first: String,
+    second: String,
+    owner: String,
+    copies: usize,
+    entity: String,
+) {
+    let within = parse_duration_text(&within).assured("the scenario names a valid bound");
+    let owner = expand_placeholders(world, &owner);
+    let replicas = [
+        expand_placeholders(world, &first),
+        expand_placeholders(world, &second),
+    ];
+    let lifecycles = running_lifecycles(world, &owner, ModelKind::Inferencer, &entity).await;
+    let lifecycle = lifecycles
+        .iter()
+        .find(|lifecycle| {
+            lifecycle.owner_kind == ModelKind::Inferencer && lifecycle.entity.as_str() == entity
+        })
+        .assured("the wait above ended on the inferencer's own lifecycle");
+    world
+        .cluster()
+        .wait_for_newer_replica_copies(
+            &owner,
+            &replicas,
+            lifecycle_placement(lifecycle),
+            RuntimeStateKind::Inferencer,
+            copies,
+            within,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("inferencer '{entity}' on {owner}: {error}"));
 }
 
 #[then(expr = "within {string} inferencer {string} has no retained branch for tenant {string}")]
