@@ -307,7 +307,7 @@ impl ParametrizerPartition {
 
 #[cfg(test)]
 #[path = "follower_round_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "follower_round_shuttle_tests.rs"]

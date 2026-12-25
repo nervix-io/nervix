@@ -104,7 +104,7 @@ impl BranchViewEntry {
         drains || !self.awaited.is_empty()
     }
 
-    /// The entry without the counts that no table names and nobody uses.
+    /// The entry without the counts that the table does not name and nobody uses.
     fn without_unused_counts(&self) -> Self {
         let mut awaited = BTreeMap::new();
         for (incarnation, work) in &self.awaited {
@@ -334,6 +334,13 @@ impl BranchTableView {
         entry.awaited.insert(work.incarnation(), work);
     }
 
+    /// Whether the owner's table has come as far as `branch` and does not name it.
+    fn has_passed(&self, branch: &NamedBranch) -> bool {
+        let NamedBranch { key, incarnation } = branch;
+        let named = self.entry(key).map(|entry| entry.incarnation);
+        named != Some(*incarnation) && *incarnation <= self.version
+    }
+
     /// How many keys this view keeps only for counts that the table does not name.
     fn unnamed_keys(&self) -> usize {
         self.branches
@@ -342,25 +349,31 @@ impl BranchTableView {
             .verified("each branch the table holds has an entry in the map")
     }
 
-    /// This view as the start of one with a further count that no table names.
+    /// This view as the start of one with a further count that the table does not name.
     ///
-    /// The next table ends the counts it does not name, but a node that does not follow the owner
-    /// gets none, and counts each branch whose rows its sessions read. So the counts that nobody
-    /// uses are left out there, each time as many keys have been added as were left the last time.
+    /// A table ends the counts it has passed, but no table does while the partition count changes,
+    /// and a node that does not follow the owner gets none. Such a node goes on counting each
+    /// branch whose rows its sessions read. So the counts that nobody uses are left out here. That
+    /// looks at every key, so it waits until those that are kept only for counts are as many as the
+    /// branches of the table, and twice as many as were left the last time.
     fn before_a_further_count(&self) -> Self {
-        if self.owner.is_some() || self.unnamed_keys() < self.next_sweep.max(FIRST_SWEEP) {
+        let enough = self.next_sweep.max(self.held).max(FIRST_SWEEP);
+        if self.unnamed_keys() < enough {
             return self.clone();
         }
-        let mut swept = Self {
-            branches: BranchViewMap::default(),
-            ..self.clone()
-        };
+        // A map of its own. One that is changed in place copies the handles beside each changed
+        // key, and a count with a second handle looks used.
+        let mut branches = BranchViewMap::default();
         for (key, entry) in &self.branches {
             let entry = entry.without_unused_counts();
             if !entry.is_empty() {
-                swept.branches.insert(key.clone(), entry);
+                branches.insert(key.clone(), entry);
             }
         }
+        let mut swept = Self {
+            branches,
+            ..self.clone()
+        };
         swept.next_sweep = swept
             .unnamed_keys()
             .checked_mul(2)
@@ -709,21 +722,38 @@ impl ParametrizerPartitionService {
         branches: &[NamedBranch],
         former: &FormerViews,
     ) -> Option<Vec<NodeWork>> {
-        self.answer_without_table(|view| self.close_branches(view, branches, former))
+        self.answer_without_table(|view| {
+            let mut in_motion = Vec::with_capacity(branches.len());
+            for branch in branches {
+                in_motion.push(self.close_branch(view, branch, former));
+            }
+            in_motion
+        })
     }
 
-    /// Take the word of a node that sent rows of `branches` here: they take nothing new any more. A
-    /// node that has the owner's table goes by that instead.
+    /// Take the word of a node that sent rows of `branches` here: they take nothing new any more.
+    ///
+    /// A node that has the owner's table goes by that instead, for each branch which the table names
+    /// or has yet to come to. What the table has passed is over as a rule, and this node knows so
+    /// by itself. It does not while the partition count changes, because the branch can still be in
+    /// another partition then.
     pub(super) fn hear_of_ending(&self, branches: &[NamedBranch], former: &FormerViews) {
         let Some(_updating) = self.view_updates.begin() else {
             return;
         };
         let current = self.view.load_full();
-        if current.owner.is_some() {
-            return;
+        let has_table = current.owner.is_some();
+        let mut view = if has_table {
+            BranchTableView::clone(&current)
+        } else {
+            current.without_table()
+        };
+        for branch in branches {
+            if has_table && !current.has_passed(branch) {
+                continue;
+            }
+            self.close_branch(&mut view, branch, former);
         }
-        let mut view = current.without_table();
-        self.close_branches(&mut view, branches, former);
         self.view.store(StdArc::new(view));
     }
 
@@ -762,32 +792,29 @@ impl ParametrizerPartitionService {
         Some(in_motion)
     }
 
-    /// Have every count this node has of `branches` hear that its branch takes nothing new any more,
-    /// and return what each branch has in motion here then. A branch without a count has nothing
-    /// here, and gets none. The caller stores `view`, this service's next one.
-    fn close_branches(
+    /// Have the count this node has of `branch`, if any, hear that the branch takes nothing new any
+    /// more, and return what the branch has in motion here then. A branch without a count has
+    /// nothing here, and gets none. The caller stores `view`, this service's next one.
+    fn close_branch(
         &self,
         view: &mut BranchTableView,
-        branches: &[NamedBranch],
+        branch: &NamedBranch,
         former: &FormerViews,
-    ) -> Vec<NodeWork> {
-        let mut in_motion = Vec::with_capacity(branches.len());
-        for NamedBranch { key, incarnation } in branches {
-            if view.work(key, *incarnation).is_none()
-                && let Some(work) = former.work(key, *incarnation)
-            {
-                // Whoever looks for finished branches of this partition looks in this view.
-                view.await_name(key, work);
-            }
-            in_motion.push(match view.work(key, *incarnation) {
-                Some(work) => work.close(self.view_generation(), &self.finished),
-                None => NodeWork {
-                    draining: true,
-                    ..NodeWork::UNKNOWN
-                },
-            });
+    ) -> NodeWork {
+        let NamedBranch { key, incarnation } = branch;
+        if view.work(key, *incarnation).is_none()
+            && let Some(work) = former.work(key, *incarnation)
+        {
+            // Whoever looks for finished branches of this partition looks in this view.
+            view.await_name(key, work);
         }
-        in_motion
+        match view.work(key, *incarnation) {
+            Some(work) => work.close(self.view_generation(), &self.finished),
+            None => NodeWork {
+                draining: true,
+                ..NodeWork::UNKNOWN
+            },
+        }
     }
 
     /// Count input for `key`'s branch if the last table this node had of the partition holds one

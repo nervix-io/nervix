@@ -3,13 +3,14 @@
 //! Layer: test harness, outside the product layer order.
 //!
 //! - **Owns.** The relay owner's parts and channels as the partition's table removes, re-creates
-//!   or cannot yet name a branch, and the owner's subscription when the partition's service is
-//!   replaced.
-//! - **Depends on.** The production relay owner, the branch table test partition and the shared
-//!   relay test helpers.
+//!   or cannot yet name a branch, what the owner says to sessions on other nodes behind the last
+//!   rows of a branch, and the owner's subscription when the partition's service is replaced.
+//! - **Depends on.** The production relay owner, the branch table test partition, two nodes of one
+//!   cluster and the shared relay test helpers.
 //! - **Must not know.** How a publication crosses nodes, materialized rows or metric labels.
 
 use super::*;
+use crate::runtime::parametrizer_partition::followed_nodes_tests::{LOCAL, TwoNodes};
 
 fn tenant(name: &str) -> BranchKey {
     string_branch_key("tenant", name).expect("one string field forms a concrete key")
@@ -210,6 +211,75 @@ async fn a_batch_of_a_removed_branch_is_delivered_and_ends_its_channels() {
         route.cancellation().is_cancelled(),
         "the channels the delivery bound end with it"
     );
+}
+
+/// Rows can still be on their way to a session on another node when their branch begins to drain.
+/// That node has none of them yet when the partition's owner tells it of the drain, and a `BLOCKING`
+/// session that stopped reading would hold the relay back with them for good. So the relay's owner
+/// says it too, once the rows are there.
+#[nervix_primitives::test]
+async fn a_relay_owner_tells_a_session_elsewhere_that_the_branch_of_its_rows_ends() {
+    let nodes = TwoNodes::taking_input_on(&[LOCAL]).await;
+    nodes.read_events_elsewhere().await;
+    let mut session = nodes.elsewhere.events().subscription_receiver();
+    let acme = tenant("acme");
+    let accepted_at = Timestamp::from_unix_nanos(1);
+    let incarnation = nodes.owning.place("acme", accepted_at).await;
+    let record = nodes
+        .owning
+        .take_input("acme")
+        .expect("the owner's node has the partition's table")
+        .expect("the branch lives");
+    let mut acks = AckSet::empty();
+    acks.hold(record);
+    let mut batch = RelayRecordBatch::single(
+        test_schema(&[("tenant", ParseAsType::String)]),
+        Some(acme.clone()),
+        test_runtime_row([(
+            "tenant".to_string(),
+            RuntimeValue::String("acme".to_string()),
+        )]),
+        acks,
+    )
+    .expect("one row of the relay's schema forms a batch");
+    nodes.owning.partition().publish(
+        incarnation + 1,
+        [(acme, incarnation, BranchDecisionKind::Drain)],
+    );
+    let runtime = &nodes.owning.runtime;
+    let domain = domain("default");
+    let relay = named::<RelayName>("events");
+    let services = RelayBoundaryServices::new(
+        RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
+        0,
+        0,
+        Vec::new(),
+        Some(nodes.owning.dispatcher()),
+        RelayPartitioning::Whole,
+        Arc::new(crate::runtime_ack::AckRootTracker::default()),
+    );
+    let (mut branches, _stop) = following_owner(runtime, &domain, &relay);
+    branches.parametrizer = Some(named("by_events"));
+
+    runtime
+        .fanout_relay_owner_batch(
+            &domain,
+            &relay,
+            Unit::SINGLE,
+            &services,
+            &mut branches,
+            &mut batch,
+        )
+        .await
+        .expect("the session has room for the rows");
+
+    let rows = timeout(Duration::from_secs(30), session.recv())
+        .await
+        .expect("the rows reach the session's node")
+        .expect("the relay there keeps the session's channel open");
+    timeout(Duration::from_secs(30), rows.branch_drains())
+        .await
+        .expect("the session hears that the branch of its rows takes nothing new any more");
 }
 
 /// A schedule change can replace the partition's service while the relay owner keeps running. The

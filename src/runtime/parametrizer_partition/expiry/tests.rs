@@ -316,6 +316,49 @@ fn a_key_that_moved_while_the_nodes_answered_is_left_to_its_new_partition() {
     let settled = owner.settle_draining_branches(beta_drains.into_iter().zip([round]));
     assert!(settled.removal.is_none() && settled.moving.is_empty() && !settled.unheard);
     assert_eq!(owner.registry.len(), 2);
+
+    owner.ended.clear();
+    for key in [&acme, &beta] {
+        assert!(owner.forget(key).is_some());
+    }
+    assert_eq!(
+        owner.ended,
+        [],
+        "no session hears that a branch ended which lives on in another partition"
+    );
+}
+
+/// The sessions on a node that does not follow the partition hear of the branches that take nothing
+/// new any more from a list that the owner keeps.
+#[test]
+fn an_owner_lists_each_branch_that_drains_and_each_one_it_removes() {
+    let mut owner = owner_of(2);
+    let (acme, beta) = (tenant("acme"), tenant("beta"));
+    owner.place(acme.clone(), second(1));
+    owner.place(beta.clone(), second(4));
+    let (acme, beta) = (branch_of(&owner, &acme), branch_of(&owner, &beta));
+    assert_eq!(owner.ended, []);
+
+    assert!(drain_idle(&mut owner, second(6)).is_some());
+    assert!(remove_drained(&mut owner).is_some());
+    assert_eq!(
+        std::mem::take(&mut owner.ended),
+        [acme.clone(), acme],
+        "rows of the branch can reach a session after its node heard of the drain"
+    );
+
+    owner.place(tenant("gamma"), second(7));
+    let gamma = branch_of(&owner, &tenant("gamma"));
+    owner.place(tenant("delta"), second(8));
+    assert_eq!(
+        std::mem::take(&mut owner.ended),
+        [beta],
+        "the limit ends the branch that was idle for longest"
+    );
+
+    owner.limit = NonZeroUsize::MIN;
+    assert!(owner.trim_to_limit(None).is_some());
+    assert_eq!(owner.ended, [gamma]);
 }
 
 #[test]
@@ -404,6 +447,48 @@ fn a_node_names_a_finished_branch_once_and_again_after_it_took_in_the_whole_tabl
     assert_eq!(follower.take_finished_branches(), [beta]);
 }
 
+/// A node that does not follow the owner has no table that says which branches drain. It names each
+/// branch that the owner asked it about as a draining one, once the last of it is finished.
+#[test]
+fn a_node_without_a_table_names_each_branch_that_finishes_after_the_owners_question() {
+    let former = FormerViews::default();
+    let asked = ParametrizerPartitionService::new(
+        subject(),
+        None,
+        named("node-1"),
+        RelayPartitioning::Whole,
+        1,
+        clock_at(second(10)),
+        ServiceOrigin::default(),
+    );
+    let [acme, beta] = ["acme", "beta"].map(|name| NamedBranch {
+        key: tenant(name),
+        incarnation: 4,
+    });
+    let start = |branch: &NamedBranch| {
+        let count = asked
+            .count_ahead(&branch.key, branch.incarnation, &former)
+            .expect("the node goes by this view");
+        count
+            .start(crate::runtime::branch_work::WorkOrigin::Accepted)
+            .expect("nothing says that the branch ends")
+    };
+    let (of_acme, of_beta) = (start(&acme), start(&beta));
+
+    let answer = asked.work_of_draining(slice::from_ref(&acme), &former);
+    assert!(answer.is_some_and(|works| works[0].accepted));
+    assert_eq!(asked.take_finished_branches(), []);
+    drop(of_beta);
+    assert_eq!(
+        asked.take_finished_branches(),
+        [],
+        "the owner has not said that this branch drains"
+    );
+    drop(of_acme);
+    assert_eq!(asked.take_finished_branches(), [acme]);
+    assert_eq!(asked.take_finished_branches(), []);
+}
+
 /// How many bytes `branch` takes in a message between nodes.
 fn encoded_size(branch: &NamedBranch) -> u64 {
     let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&branch.reference())
@@ -441,15 +526,16 @@ fn a_scan_asks_about_its_branches_in_lists_that_each_fit_into_one_command() {
 
 #[test]
 fn a_scan_asks_about_every_draining_branch_when_an_answer_is_missing_or_a_node_ran_again() {
-    let run = |incarnation| AskedNodes {
+    let asking = |incarnation, follows| AskedNodes {
         others: vec![NodeRun {
             node: named("node-2"),
             incarnation: ClusterNodeIncarnation::new(incarnation),
-            follows: true,
+            follows,
             row_holders: Vec::new(),
         }],
         own_row_holders: Vec::new(),
     };
+    let run = |incarnation| asking(incarnation, true);
     let mut expiry = BranchExpiry::new(&[]);
     assert!(!expiry.asks_about_every_draining_branch(&AskedNodes::default()));
     assert!(expiry.asks_about_every_draining_branch(&run(1)));
@@ -464,6 +550,14 @@ fn a_scan_asks_about_every_draining_branch_when_an_answer_is_missing_or_a_node_r
         ..run(2)
     };
     assert!(expiry.asks_about_every_draining_branch(&with_a_reorderer));
+
+    let listening = asking(2, false);
+    assert!(expiry.asks_about_every_draining_branch(&listening));
+    assert!(!expiry.asks_about_every_draining_branch(&listening));
+    assert!(
+        expiry.asks_about_every_draining_branch(&run(2)),
+        "what a node that follows the owner by now said before went by no table"
+    );
 }
 
 fn reorderer(name: &str, unit: Unit) -> NodeUnitRef {

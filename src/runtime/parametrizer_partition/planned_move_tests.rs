@@ -872,7 +872,6 @@ async fn ask_beside_a_change(
 /// `node-3`, which takes no part in the move. Its entry points ask `node-1` about every key.
 struct AskingNode {
     runtime: Runtime,
-    transport: Transport,
     /// How many of this node's questions about a key `node-1` refused.
     refused: watch::Receiver<u64>,
     /// What `node-1` was asked about the holds it released.
@@ -949,7 +948,6 @@ impl AskingNode {
         )]));
         let asking = Self {
             runtime,
-            transport,
             refused,
             questions,
         };

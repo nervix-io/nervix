@@ -158,8 +158,8 @@ pub enum BranchOwnershipRequest {
         branches: Vec<BranchReference>,
     },
     /// The node that hands a relay's rows to the sessions of another one tells it that the rows'
-    /// branches take nothing new any more. A node that follows the partition's owner knows better
-    /// and ignores it.
+    /// branches take nothing new any more. A node that has the owner's table goes by that instead
+    /// for each branch the table names.
     Ending {
         subject: BranchPartitionSubject,
         branches: Vec<BranchReference>,

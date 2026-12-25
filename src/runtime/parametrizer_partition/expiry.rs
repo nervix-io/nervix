@@ -530,6 +530,22 @@ impl ParametrizerPartitionService {
         }
         Some(view.in_motion(branches, former))
     }
+
+    /// What this node has in motion of each of `branches`, for the owner of the partition. They
+    /// stand as the owner's table says if this node follows it, and as `standing` says otherwise.
+    /// `None` for a follower without that table, and for a view that was given up.
+    fn work_as_asked(
+        &self,
+        standing: AskedStanding,
+        branches: &[NamedBranch],
+        former: &FormerViews,
+    ) -> Option<Vec<NodeWork>> {
+        match standing {
+            AskedStanding::Followed => self.work_in_motion(branches, former),
+            AskedStanding::Living => self.work_of_living(branches, former),
+            AskedStanding::Draining => self.work_of_draining(branches, former),
+        }
+    }
 }
 
 #[cfg_attr(
@@ -860,11 +876,9 @@ impl Runtime {
         Ok(asked)
     }
 
-    /// Answer the partition's owner what this node has in motion of `branches`, once `row_holders`,
-    /// the units the owner knows here that start with the rows they held, have those rows back.
-    ///
-    /// The branches stand as the owner's table says if this node follows it, and as `standing` says
-    /// otherwise.
+    /// Answer the partition's owner what this node has in motion of `branches`, which the owner has
+    /// as `standing`, once `row_holders`, the units the owner knows here that start with the rows
+    /// they held, have those rows back.
     pub(super) fn answer_branch_work(
         &self,
         peer: &ClusterNodeName,
@@ -885,14 +899,9 @@ impl Runtime {
             ));
         }
         let branches = named_branches(subject, branches)?;
-        let former = self.former_views(&service);
-        let work = match standing {
-            AskedStanding::Followed => service.work_in_motion(&branches, &former),
-            AskedStanding::Living => service.work_of_living(&branches, &former),
-            AskedStanding::Draining => service.work_of_draining(&branches, &former),
-        };
-        let work =
-            work.ok_or_else(|| RemoteOperationFailure::not_ready(subject_failure(subject)))?;
+        let work = service
+            .work_as_asked(standing, &branches, &self.former_views(&service))
+            .ok_or_else(|| RemoteOperationFailure::not_ready(subject_failure(subject)))?;
         Ok(BranchOwnershipAnswer::Work {
             reports: work.into_iter().map(report_of).collect(),
         })

@@ -1,9 +1,15 @@
+//! What a follower reads of its owner's decisions while they arrive, and a record that waits for
+//! one of them.
+
 use meticulous::ResultExt as _;
+use nervix_model_harness::shuttle::check_interleavings;
 
 use super::{
+    counted_ahead_tests::{ScheduledPartition, by_tenant, hear, hear_table, node},
     tests::{at, clock_at, subject, tenant},
     *,
 };
+use crate::runtime::test_fixtures::{domain, schedule_parametrizer};
 
 #[test]
 fn shuttle_a_follower_sees_whole_eviction_and_a_late_report_cannot_revive_it() {
@@ -63,4 +69,74 @@ fn shuttle_a_follower_sees_whole_eviction_and_a_late_report_cannot_revive_it() {
         },
         Some(1000),
     );
+}
+
+/// What ends the wait of a record for a draining branch.
+#[derive(Debug, Clone, Copy)]
+enum WaitEnd {
+    /// The owner removes the branch.
+    Removal,
+    /// The owner asks this node, which it does not follow, so the node gives the table back.
+    TableGivenBack,
+    /// Another owner has the partition.
+    NextOwner,
+}
+
+/// Invariant: a record that waits for a draining branch hears of whatever ends its wait, wherever
+/// that lands against its look at the table and its wait. Nothing else wakes the record in this
+/// model, so one that missed it would wait for good, which Shuttle reports as a deadlock.
+#[test]
+fn shuttle_a_record_that_waits_for_a_draining_branch_hears_what_ends_its_wait() {
+    for end in [
+        WaitEnd::Removal,
+        WaitEnd::TableGivenBack,
+        WaitEnd::NextOwner,
+    ] {
+        check_interleavings(move || {
+            shuttle::future::block_on(a_record_waiting_for_a_draining_branch(end));
+        });
+    }
+}
+
+async fn a_record_waiting_for_a_draining_branch(end: WaitEnd) {
+    let runtime = Runtime::default();
+    schedule_parametrizer(&runtime, &domain("default"));
+    let schedule_on = |owner| ScheduledPartition::followed(PartitionEpochNumber::FIRST, owner);
+    let key = tenant("acme");
+    let service = schedule_on(node("node-2")).install(&runtime);
+    assert!(hear_table(&runtime, &service, 1, [(key.clone(), 1)]));
+    assert!(hear(&runtime, &service, &key, 1, BranchDecisionKind::Drain));
+    let waiting = nervix_primitives::task::spawn({
+        let runtime = runtime.clone();
+        let key = key.clone();
+        async move {
+            runtime
+                .wait_for_draining_branch(&domain("default"), &by_tenant(), &key)
+                .await;
+        }
+    });
+
+    match end {
+        WaitEnd::Removal => {
+            assert!(hear(
+                &runtime,
+                &service,
+                &key,
+                1,
+                BranchDecisionKind::Remove
+            ));
+        }
+        WaitEnd::TableGivenBack => {
+            let answer = service.work_of_living(&[], &FormerViews::default());
+            assert_eq!(answer, Some(Vec::new()), "nobody asked about a branch");
+        }
+        WaitEnd::NextOwner => {
+            let next = schedule_on(node("node-3")).install(&runtime);
+            assert!(hear_table(&runtime, &next, 1, [(key, 1)]));
+        }
+    }
+
+    waiting
+        .await
+        .assured("Shuttle fails the execution when a model task panics");
 }

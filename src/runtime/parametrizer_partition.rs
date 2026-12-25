@@ -20,7 +20,7 @@ mod counted_ahead_tests;
 mod counted_view;
 mod expiry;
 #[cfg(test)]
-mod followed_nodes_tests;
+pub(super) mod followed_nodes_tests;
 #[cfg(test)]
 pub(super) mod follower_tests;
 mod followers;
@@ -46,6 +46,8 @@ mod transition;
 mod transition_shuttle_tests;
 #[cfg(test)]
 mod transition_tests;
+#[cfg(test)]
+mod unfollowed_node_tests;
 
 use arch_into::ArchInto as _;
 use counted_view::{
@@ -201,7 +203,8 @@ pub(super) struct BranchTableView {
     /// How many times the owner's news changed this node's view of the partition. Two tables of an
     /// owner that started again can have the same version, and this tells them apart.
     heard: u64,
-    /// From how many keys that the table does not name this view looks for counts nobody uses.
+    /// This view does not look for counts nobody uses before it has so many keys that the table
+    /// does not name.
     next_sweep: usize,
 }
 

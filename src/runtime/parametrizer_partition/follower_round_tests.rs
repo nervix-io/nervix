@@ -36,12 +36,12 @@ const TENANTS: [&str; 4] = ["acme", "beta", "delta", "gamma"];
 const FOLLOWING: [&str; 3] = ["node-2", "node-3", ENTRY_POINT];
 const ENTRY_POINT: &str = "node-4";
 
-pub(super) fn node(name: &str) -> ClusterNodeName {
+pub(in crate::runtime::parametrizer_partition) fn node(name: &str) -> ClusterNodeName {
     ClusterNodeName::parse(name).assured("the fixture node is valid")
 }
 
 /// The node that owns the partition.
-pub(super) fn owning() -> ClusterNodeName {
+pub(in crate::runtime::parametrizer_partition) fn owning() -> ClusterNodeName {
     node("node-1")
 }
 
@@ -169,7 +169,7 @@ struct Step {
 
 /// The registry the owner's node stored last.
 #[derive(Clone, Default)]
-pub(super) struct Stored {
+pub(in crate::runtime::parametrizer_partition) struct Stored {
     entries: Vec<BranchSnapshotEntry<BranchKey>>,
     version: u64,
 }
@@ -295,7 +295,7 @@ impl FollowerNews for Way<'_> {
 }
 
 /// The table at `version` as the owner's node serves it to a follower.
-pub(super) fn complete_table(
+pub(in crate::runtime::parametrizer_partition) fn complete_table(
     home: &ParametrizerPartitionService,
     version: u64,
 ) -> error_stack::Result<OwnersTable, BranchOwnershipError> {
@@ -321,7 +321,9 @@ pub(super) fn present_table(home: &ParametrizerPartitionService) -> OwnersTable 
 
 /// The service of a node that installed the partition: the owner's when it holds one, and otherwise
 /// a follower's without a table.
-pub(super) fn service(owner: Option<ParametrizerPartition>) -> Arc<ParametrizerPartitionService> {
+pub(in crate::runtime::parametrizer_partition) fn service(
+    owner: Option<ParametrizerPartition>,
+) -> Arc<ParametrizerPartitionService> {
     ParametrizerPartitionService::new(
         subject(),
         owner,
@@ -335,7 +337,7 @@ pub(super) fn service(owner: Option<ParametrizerPartition>) -> Arc<ParametrizerP
 
 /// The owner that goes on from `stored` with `followers`, and the service on its node. The
 /// partition keeps two branches, and ends each of them three milliseconds after its last record.
-pub(super) fn owner_from(
+pub(in crate::runtime::parametrizer_partition) fn owner_from(
     stored: Stored,
     followers: Vec<ClusterNodeName>,
 ) -> (ParametrizerPartition, Arc<ParametrizerPartitionService>) {

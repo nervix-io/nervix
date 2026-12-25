@@ -262,6 +262,81 @@ fn a_view_begins_with_what_the_one_before_it_said() {
     );
 }
 
+/// A node that does not follow the partition's owner has no table that would drain the branch. It
+/// hears from the owner's question that the branch takes nothing new, and that says as much.
+#[test]
+fn a_closed_branch_finishes_what_it_has_and_starts_nothing() {
+    let looking = Arc::new(Notify::new());
+    let clock = clock_at(second(10));
+    let key = string_branch_key("tenant", "acme").assured("one string field forms a concrete key");
+    let branch = BranchWork::unnamed(key, 7, clock);
+    let held = start(&branch, WorkOrigin::Accepted);
+
+    let read = branch.close(VIEW, &looking);
+    assert!(read.draining && read.accepted);
+    assert!(branch.start(WorkOrigin::Accepted).is_none());
+    assert!(branch.start(WorkOrigin::Generated).is_none());
+    drop(held);
+    assert!(was_woken(&looking));
+    assert!(
+        !branch.close(VIEW, &looking).accepted,
+        "the owner asks once more about a branch that drains"
+    );
+    assert!(
+        branch.take_finished(VIEW),
+        "a repeated question takes nothing from whoever looks for finished branches"
+    );
+    assert!(!branch.take_finished(VIEW));
+
+    branch.let_go(VIEW);
+    branch.close(VIEW, &looking);
+    assert!(branch.is_removed(), "a branch that is over does not drain");
+}
+
+/// The partition a key has left can have said last that the branch lives, on a node that hears of
+/// it no more. That holds up nobody once the partition that has the key now decides.
+#[test]
+fn what_a_table_said_last_stands_until_another_one_decides() {
+    let clock = clock_at(second(10));
+    let given_back = branch("acme", &clock);
+    given_back.outdate(VIEW);
+    let replaced = branch("beta", &clock);
+    replaced.succeed(VIEW, ViewGeneration(3));
+    for branch in [&given_back, &replaced] {
+        assert!(branch.is_living() && branch.is_held());
+        branch.decide(LATER_VIEW, BranchStanding::Released);
+        assert!(
+            branch.is_living(),
+            "a partition that gave the branch away does not decide about it"
+        );
+        branch.decide(LATER_VIEW, BranchStanding::Draining(Arc::default()));
+        assert!(!branch.is_living());
+        assert!(branch.start(WorkOrigin::Accepted).is_none());
+    }
+
+    given_back.decide(VIEW, BranchStanding::Living);
+    assert!(
+        given_back.is_living(),
+        "a table that is kept up to date again counts like any other"
+    );
+}
+
+#[test]
+fn a_count_is_unused_until_it_takes_something_and_while_nobody_else_has_it() {
+    let branch = branch("acme", &clock_at(second(10)));
+    assert!(branch.is_unused());
+    let session = branch.clone();
+    assert!(!branch.is_unused());
+    drop(session);
+    assert!(branch.is_unused());
+
+    drop(start(&branch, WorkOrigin::Accepted));
+    assert!(
+        !branch.is_unused(),
+        "the partition's owner compares how much a node took between two questions"
+    );
+}
+
 #[test]
 fn a_branch_no_table_has_named_yet_lives_until_a_table_says_otherwise() {
     let clock = clock_at(second(10));

@@ -31,11 +31,11 @@ use crate::runtime::test_fixtures::{
     SilentOwner, attach_loopback_cluster, domain, named, schedule_parametrizer,
 };
 
-fn by_tenant() -> ParametrizerName {
+pub(super) fn by_tenant() -> ParametrizerName {
     named("by_tenant")
 }
 
-fn node(name: &str) -> ClusterNodeName {
+pub(super) fn node(name: &str) -> ClusterNodeName {
     named(name)
 }
 
@@ -54,7 +54,7 @@ fn partition(unit: Unit, epoch: PartitionEpochNumber) -> BranchPartitionSubject 
 }
 
 /// What a schedule says about one partition of which this node keeps a view.
-struct ScheduledPartition {
+pub(super) struct ScheduledPartition {
     subject: BranchPartitionSubject,
     scheduled_owner: ClusterNodeName,
     /// The owner's state, when this node is the scheduled owner.
@@ -65,7 +65,7 @@ struct ScheduledPartition {
 
 impl ScheduledPartition {
     /// The only partition of the test parametrizer in `epoch`, owned by another node.
-    fn followed(epoch: PartitionEpochNumber, scheduled_owner: ClusterNodeName) -> Self {
+    pub(super) fn followed(epoch: PartitionEpochNumber, scheduled_owner: ClusterNodeName) -> Self {
         Self {
             subject: partition(Unit::SINGLE, epoch),
             scheduled_owner,
@@ -77,7 +77,7 @@ impl ScheduledPartition {
 
     /// Installs the partition's view on this node in place of the one it has, as the node does when
     /// it applies the schedule: the view of an earlier epoch goes on beside the new one.
-    fn install(self, runtime: &Runtime) -> Arc<ParametrizerPartitionService> {
+    pub(super) fn install(self, runtime: &Runtime) -> Arc<ParametrizerPartitionService> {
         let key = partition_key(&self.subject);
         let replaced = runtime.inner.parametrizer_partitions.get(&key);
         if let Some(earlier) = &replaced
@@ -110,7 +110,7 @@ impl ScheduledPartition {
 
 /// The scheduled owner's whole table at `version`, holding `branches`, reaches the view of
 /// `service`. Returns whether this node still goes by that view.
-fn hear_table(
+pub(super) fn hear_table(
     runtime: &Runtime,
     service: &ParametrizerPartitionService,
     version: u64,
@@ -127,7 +127,7 @@ fn hear_table(
 
 /// The scheduled owner's next decision, about `key`'s branch of `incarnation`, reaches the view of
 /// `service`. Returns whether the view took it.
-fn hear(
+pub(super) fn hear(
     runtime: &Runtime,
     service: &ParametrizerPartitionService,
     key: &BranchKey,
@@ -165,7 +165,7 @@ fn count_in(
 }
 
 /// Asserts that the view of `service` counts `key`'s branch of `incarnation` in `count`.
-fn assert_counts_in(
+pub(super) fn assert_counts_in(
     service: &ParametrizerPartitionService,
     key: &BranchKey,
     incarnation: u64,
@@ -191,7 +191,7 @@ async fn received(
 }
 
 /// The count for a part of `key`'s branch of `incarnation` that this node restores.
-fn restored(runtime: &Runtime, key: &BranchKey, incarnation: u64) -> BranchWork {
+pub(super) fn restored(runtime: &Runtime, key: &BranchKey, incarnation: u64) -> BranchWork {
     runtime
         .branch_work_of_part(&domain("default"), &by_tenant(), key, incarnation)
         .expect("a partition is installed for the part's key")
@@ -451,21 +451,21 @@ fn growing_partition(unit: Unit, scheduled_owner: ClusterNodeName) -> ScheduledP
 
 /// A node that keeps a view of every partition while the partition count grows from two to three.
 /// No table has reached any of the views yet.
-struct GrowingCount {
-    runtime: Runtime,
+pub(super) struct GrowingCount {
+    pub(super) runtime: Runtime,
     /// A key that lies in the first of two partitions, and has its place in the last of three.
-    moving: BranchKey,
+    pub(super) moving: BranchKey,
     /// The partition the key lies in.
-    holder: Arc<ParametrizerPartitionService>,
+    pub(super) holder: Arc<ParametrizerPartitionService>,
     /// The partition that takes the key over.
-    claimant: Arc<ParametrizerPartitionService>,
+    pub(super) claimant: Arc<ParametrizerPartitionService>,
 }
 
 impl GrowingCount {
     const HOLDER: Unit = Unit::partition(0);
     const CLAIMANT: Unit = Unit::partition(2);
 
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let runtime = Runtime::default();
         let holder = growing_partition(Self::HOLDER, node("node-2")).install(&runtime);
         growing_partition(Unit::partition(1), node("node-2")).install(&runtime);
@@ -554,6 +554,32 @@ fn a_branch_that_two_tables_name_ends_with_the_last_of_them() {
 
     assert!(hear(runtime, claimant, moving, 7, Remove));
     assert!(part.is_removed());
+}
+
+/// A node can have given back the table of the partition that a key leaves, because the owner there
+/// does not count it among its followers. What that table said last about the branch holds up nobody:
+/// the partition that has the key now drains and ends it.
+#[test]
+fn a_table_that_was_given_back_holds_up_no_drain_of_another_partition() {
+    let growing = GrowingCount::start();
+    let GrowingCount {
+        runtime,
+        moving,
+        holder,
+        claimant,
+    } = &growing;
+    let part = restored(runtime, moving, 7);
+    assert!(hear_table(runtime, holder, 40, [(moving.clone(), 7)]));
+    let answered = holder.work_of_living(&[], &runtime.former_views(holder));
+    assert_eq!(answered, Some(Vec::new()));
+    assert!(
+        part.is_living(),
+        "what the table said stands while nobody knows better"
+    );
+
+    assert!(hear_table(runtime, claimant, 50, [(moving.clone(), 7)]));
+    assert!(hear(runtime, claimant, moving, 7, Drain));
+    assert!(!part.is_living());
 }
 
 /// The view on the owner's own node can count a branch beside the owner's table, such as one whose

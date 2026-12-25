@@ -25,6 +25,8 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use std::future::Future;
+
 use futures_util::future::join_all;
 use nervix_models::RelayName;
 
@@ -43,6 +45,24 @@ struct EndedBranches {
     branches: Vec<NamedBranch>,
     /// The nodes that follow the owner, whose table tells them the same.
     followers: BTreeSet<ClusterNodeName>,
+}
+
+/// Whoever tells the nodes with sessions of a partition's branches which of them end.
+trait ReaderNotices {
+    /// Tell these nodes of the branches that `ended` in the partition `subject`, and return once
+    /// each of them has heard it or left the cluster.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "the nodes whose sessions read a branch hear of its drain and of its removal"
+        )
+    )]
+    fn tell_readers(
+        &self,
+        subject: &BranchPartitionSubject,
+        ended: &EndedBranches,
+    ) -> impl Future<Output = ()> + Send;
 }
 
 /// The nodes with a session that reads a relay of the partition's branches, by the relays `routing`
@@ -73,37 +93,7 @@ impl ParametrizerPartition {
     }
 }
 
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        recurring,
-        reason = "the nodes whose sessions read a branch hear of its drain and of its removal, \
-                  and a relay owner tells them again of a branch whose last rows it hands on"
-    )
-)]
-impl Runtime {
-    /// Start the task that tells the nodes with sessions of the partition's branches which of them
-    /// take nothing new any more. Whoever keeps the handle ends the task.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "the maintenance of an owned partition starts one task for these notices"
-        )
-    )]
-    pub(super) fn start_reader_notices(
-        &self,
-        service: &Arc<ParametrizerPartitionService>,
-    ) -> AbortOnDropHandle<()> {
-        // Before the task looks at the owner's branches, so that no later one goes unseen.
-        let removals = service.changes();
-        let drains = service.drains();
-        let notices = follow_ended_branches(self.clone(), service.clone(), removals, drains);
-        AbortOnDropHandle::new(nervix_primitives::task::spawn(notices))
-    }
-
-    /// Tell the nodes with sessions of the branches that `ended`, and wait until each of them has
-    /// heard it or left the cluster.
+impl ReaderNotices for Runtime {
     async fn tell_readers(&self, subject: &BranchPartitionSubject, ended: &EndedBranches) {
         if ended.branches.is_empty() {
             return;
@@ -134,6 +124,33 @@ impl Runtime {
             };
             tell_nodes(&dispatcher, readers.iter().copied(), &notice).await;
         }
+    }
+}
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "a relay owner tells the nodes with sessions of a branch whose last rows it \
+                  hands on, and those nodes take its word and count the rows they are handed"
+    )
+)]
+impl Runtime {
+    /// Start the task that tells the nodes with sessions of the partition's branches which of them
+    /// take nothing new any more. Whoever keeps the handle ends the task.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the maintenance of an owned partition starts one task for these notices"
+        )
+    )]
+    pub(super) fn start_reader_notices(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+    ) -> AbortOnDropHandle<()> {
+        let notices = follow_ended_branches(self.clone(), service.clone());
+        AbortOnDropHandle::new(nervix_primitives::task::spawn(notices))
     }
 
     /// Tell the other nodes with sessions that read `relay` if the branch of `batch`, which its
@@ -229,8 +246,8 @@ impl Runtime {
     }
 }
 
-/// Tell the nodes with sessions of the branches that end in the partition of `service`, for as long
-/// as this node owns it. `removals` and `drains` follow the changes that end branches.
+/// Have `readers` tell the nodes with sessions of the branches that end in the partition of
+/// `service`, for as long as this node owns it.
 ///
 /// The owner notes each of these branches as it decides, and then tells its followers under the same
 /// lock. So once this task has the lock, every follower within reach has heard of those it takes.
@@ -244,11 +261,12 @@ impl Runtime {
     )
 )]
 async fn follow_ended_branches(
-    runtime: Runtime,
+    readers: impl ReaderNotices,
     service: Arc<ParametrizerPartitionService>,
-    mut removals: watch::Receiver<u64>,
-    mut drains: watch::Receiver<u64>,
 ) {
+    // Before the first look at the owner's branches, so that none that ends after it goes unseen.
+    let mut removals = service.changes();
+    let mut drains = service.drains();
     loop {
         nervix_primitives::task::consume_budget().await;
         let ended = {
@@ -263,7 +281,7 @@ async fn follow_ended_branches(
             };
             owner.take_ended_branches()
         };
-        runtime.tell_readers(&service.subject, &ended).await;
+        readers.tell_readers(&service.subject, &ended).await;
         let changed = nervix_primitives::select! {
             changed = removals.changed() => changed,
             changed = drains.changed() => changed,
@@ -329,3 +347,7 @@ async fn tell_node(
         ),
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "reader_notices_shuttle_tests.rs"]
+mod shuttle_tests;
