@@ -777,7 +777,7 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
                 .encode_resident_container(&executor)
                 .await
                 .assured("a restored generation encodes");
-                assert_eq!(kept.bytes.as_ref(), bytes.as_slice());
+                assert_eq!(kept.as_ref(), bytes.as_slice());
                 assert_eq!(restored.records.len(), generation.records().len());
                 for (expected, actual) in generation.records().iter().zip(restored.records) {
                     assert_eq!(actual.branch, expected.branch);
