@@ -44,10 +44,12 @@ use bytes::Buf as _;
 use error_stack::{Context, Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle,
-    EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError,
-    EmitterWriteResult, PerRecordOutcome, RecordEmitter, RejectedEmitterMember,
+    ClientConfigReader, ConfiguredDeadline, ConnectorDeclarations, ConnectorDefinedNames,
+    EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterOpenError,
+    EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError, EmitterWriteResult,
+    PerRecordOutcome, RecordEmitter, RejectedEmitterMember,
 };
+use nervix_connector_syslog_declarations as syslog_decl;
 use nervix_dns::{DnsResolver, LookupShare, OperationBudget};
 use nervix_models::{
     ClientConfigEntry, SYSLOG_FRAME_LIMITS, SyslogCollectorClient, SyslogCollectorTransport,
@@ -233,16 +235,17 @@ impl SyslogCollectorEmitter {
             connector: Self::connector_name(),
         })?;
         let tls_policy = host.tls_policy();
+        let reader =
+            ClientConfigReader::for_connector::<syslog_decl::SyslogDeclarations>(&config.config);
         let client = Self::client_config(&config.config)?;
-        let connect_timeout = Self::connect_timeout(&config.config)?;
-        let write_timeout = Self::write_timeout(&config.config)?;
+        let connect_timeout = Self::connect_timeout(reader)?;
+        let write_timeout = Self::write_timeout(reader)?;
         let tls = if client.transport == SyslogCollectorTransport::Tls {
             let host = client.target.host();
             let name = ServerName::try_from(host.clone())
                 .change_context_lazy(|| SyslogConfigError::ServerName { name: host })
                 .map_err(Self::config_error)?;
-            let tls_client =
-                tls_client_config(&config.config, &tls_policy).map_err(Self::config_error)?;
+            let tls_client = tls_client_config(reader, &tls_policy).map_err(Self::config_error)?;
             Some((TlsConnector::from(tls_client), name))
         } else {
             None
@@ -258,8 +261,8 @@ impl SyslogCollectorEmitter {
     }
 
     /// The deadline the client's `connect_timeout_ms` sets on opening the emitter's connection.
-    fn connect_timeout(config: &[ClientConfigEntry]) -> EmitterStartResult<ConfiguredDeadline> {
-        ConfiguredDeadline::connect(config).change_context(EmitterOpenError::InvalidConfiguration {
+    fn connect_timeout(reader: ClientConfigReader<'_>) -> EmitterStartResult<ConfiguredDeadline> {
+        ConfiguredDeadline::connect(reader).change_context(EmitterOpenError::InvalidConfiguration {
             connector: Self::connector_name(),
         })
     }
@@ -267,9 +270,9 @@ impl SyslogCollectorEmitter {
     /// The deadline the client's `timeout_ms` sets on writing and flushing each frame, where it
     /// sets one.
     fn write_timeout(
-        config: &[ClientConfigEntry],
+        reader: ClientConfigReader<'_>,
     ) -> EmitterStartResult<Option<ConfiguredDeadline>> {
-        ConfiguredDeadline::timeout(config).change_context(EmitterOpenError::InvalidConfiguration {
+        ConfiguredDeadline::timeout(reader).change_context(EmitterOpenError::InvalidConfiguration {
             connector: Self::connector_name(),
         })
     }
@@ -747,6 +750,10 @@ async fn write_stream_frame(
     stream.flush().await.change_context(SyslogWriteError::Flush)
 }
 
+impl ConnectorDeclarations for SyslogCollectorEmitter {
+    const DEFINED_NAMES: ConnectorDefinedNames = syslog_decl::SyslogDeclarations::DEFINED_NAMES;
+}
+
 impl nervix_connector::EmitterConnector for SyslogCollectorEmitter {
     const KIND: nervix_models::EmitterEntityKind = Self::KIND;
     type Plan = SyslogCollectorEmitterConfig;
@@ -772,9 +779,9 @@ mod tests {
 
     use error_stack::{AttachmentKind, FrameKind};
     use meticulous::ResultExt as _;
-    use nervix_connector::DeadlineElapsed;
+    use nervix_connector::{ClientConfigKey, DeadlineElapsed};
     use nervix_dns::{DnsConfiguration, NameServers};
-    use nervix_models::{ClientConfigSchemaError, DeadlineKey, SyslogListenerTls};
+    use nervix_models::{ClientConfigSchemaError, SyslogListenerTls};
     use nervix_test_environment::dns_authority::{DnsAnswer, DnsAuthority};
     use tempfile::TempDir;
     use tokio::io::AsyncReadExt as _;
@@ -984,9 +991,14 @@ mod tests {
         entries
     }
 
+    fn reader(entries: &[ClientConfigEntry]) -> ClientConfigReader<'_> {
+        ClientConfigReader::for_connector::<syslog_decl::SyslogDeclarations>(entries)
+    }
+
     /// The deadline an emitter's client that leaves `connect_timeout_ms` out connects within.
     fn default_connect_timeout() -> ConfiguredDeadline {
-        ConfiguredDeadline::connect(&[]).assured("a client without the key takes the default")
+        ConfiguredDeadline::connect(reader(&[]))
+            .assured("a client without the key takes the default")
     }
 
     fn endpoint_config(protocol: &str, addr: &str) -> SyslogCollectorClient {
@@ -1244,11 +1256,12 @@ mod tests {
         ];
         let config =
             SyslogCollectorClient::read(&entries).assured("the test endpoint is a valid client");
-        let connect_timeout =
-            SyslogCollectorEmitter::connect_timeout(&entries).assured("200 ms is a valid deadline");
+        let connect_timeout = SyslogCollectorEmitter::connect_timeout(reader(&entries))
+            .assured("200 ms is a valid deadline");
         let tls = Some((
             TlsConnector::from(
-                tls_client_config(&entries, &Default::default()).assured("fixture TLS prepares"),
+                tls_client_config(reader(&entries), &Default::default())
+                    .assured("fixture TLS prepares"),
             ),
             ServerName::try_from(config.target.host()).assured("fixture server name is valid"),
         ));
@@ -1270,7 +1283,7 @@ mod tests {
             .frames()
             .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
             .assured("the elapsed deadline stays beneath the start failure");
-        assert_eq!(elapsed.key, DeadlineKey::ConnectTimeout);
+        assert_eq!(elapsed.key, &ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(200));
         assert!(format!("{failure:#}").contains("within connect_timeout_ms 200ms"));
         // The emitter shows the last message an emitter attached, and the deadline leads.
@@ -1397,12 +1410,13 @@ mod tests {
             .assured("the listener accepts connections");
         // The server accepts the connection and never reads from it.
         let (_unread, _) = server.accept().await.assured("the connection arrives");
-        let write_timeout = ConfiguredDeadline::timeout(&[ClientConfigEntry {
+        let timeout_entries = [ClientConfigEntry {
             key: "timeout_ms".to_string(),
             value: "2000".to_string(),
-        }])
-        .assured("two seconds is a valid deadline")
-        .assured("the entry sets timeout_ms");
+        }];
+        let write_timeout = ConfiguredDeadline::timeout(reader(&timeout_entries))
+            .assured("two seconds is a valid deadline")
+            .assured("the entry sets timeout_ms");
         let mut connector = sender_fixture(
             SyslogSender::Tcp {
                 stream,
@@ -1440,7 +1454,7 @@ mod tests {
             .frames()
             .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
             .assured("the elapsed deadline stays beneath the publish failure");
-        assert_eq!(elapsed.key, DeadlineKey::Timeout);
+        assert_eq!(elapsed.key, &ClientConfigKey::TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_secs(2));
         // The emitter shows the last message an emitter attached, and the deadline leads.
         let leading = failure
@@ -1479,12 +1493,13 @@ mod tests {
             .assured("the listener accepts connections");
         // The server accepts the connection and never reads from it.
         let (_unread, _) = server.accept().await.assured("the connection arrives");
-        let write_timeout = ConfiguredDeadline::timeout(&[ClientConfigEntry {
+        let timeout_entries = [ClientConfigEntry {
             key: "timeout_ms".to_string(),
             value: "2000".to_string(),
-        }])
-        .assured("two seconds is a valid deadline")
-        .assured("the entry sets timeout_ms");
+        }];
+        let write_timeout = ConfiguredDeadline::timeout(reader(&timeout_entries))
+            .assured("two seconds is a valid deadline")
+            .assured("the entry sets timeout_ms");
         let mut connector = sender_fixture(
             SyslogSender::Tcp {
                 stream,
@@ -1666,12 +1681,13 @@ mod tests {
             .await
             .assured("the listener accepts connections");
         let (mut server, _) = listener.accept().await.assured("the connection arrives");
-        let write_timeout = ConfiguredDeadline::timeout(&[ClientConfigEntry {
+        let timeout_entries = [ClientConfigEntry {
             key: "timeout_ms".to_string(),
             value: "30000".to_string(),
-        }])
-        .assured("thirty seconds is a valid deadline")
-        .assured("the entry sets timeout_ms");
+        }];
+        let write_timeout = ConfiguredDeadline::timeout(reader(&timeout_entries))
+            .assured("thirty seconds is a valid deadline")
+            .assured("the entry sets timeout_ms");
         let mut connector = sender_fixture(
             SyslogSender::Tcp {
                 stream,

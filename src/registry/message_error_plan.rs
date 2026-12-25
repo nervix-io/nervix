@@ -456,8 +456,10 @@ impl ErrorArmsSpecs {
                 Model::Ingestor(model) => {
                     schemas.input = Some(context.ingestor_input_schema(node, &model.input)?);
                     schemas.allow_header_reads = model.input.reads_headers();
-                    schemas.ingest_metadata =
-                        Some(model.input.entity_kind().capabilities().metadata);
+                    schemas.ingest_metadata = Some(
+                        nervix_models::IngestorEntityCapabilities::of(model.input.entity_kind())
+                            .metadata,
+                    );
                     context.add_node_arms(node, &model.error_arms, schemas.clone())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }

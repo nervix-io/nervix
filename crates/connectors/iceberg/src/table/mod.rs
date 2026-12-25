@@ -106,21 +106,23 @@ use error_stack::{Report, ResultExt as _};
 use iceberg_catalog_rest::{RestCatalog, RestCatalogBuilder};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    ConfiguredDeadline, EmitterCommitReport, EmitterFinish, EmitterFinishResult, EmitterHost,
-    EmitterLifecycle, EmitterLifecycleError, EmitterLifecycleStep, EmitterOpenError,
+    ClientConfigReader, ConfiguredDeadline, ConnectorDeclarations, ConnectorDefinedNames,
+    EmitterCommitReport, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle,
+    EmitterLifecycleError, EmitterLifecycleStep, EmitterOpenError,
     EmitterRecordAcknowledgementServices, EmitterRecordAcknowledgements, EmitterRecordPosition,
     EmitterResume, EmitterStagedCommit, EmitterStartResult, EmitterWriteError, EmitterWriteResult,
     EntityVerification, EntityVerificationResult, MappedEmitterCarrier, MappedEmitterRows,
     MeasuredRequest, MissingExternalEntity, PerRecordOutcome, RowEmitter, RowRequest,
     RowRequestLimits, RustlsClientConfigProvider, physical_time::actual_utc_now,
 };
+use nervix_connector_iceberg_declarations::IcebergDeclarations;
 use nervix_dns::DnsResolver;
 use nervix_execution::{
     AdmissionError, Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
 };
 use nervix_models::{
-    ClientConfigEntry, EmitterBatchPolicy, IcebergCatalogProperties, IcebergStorageBackend,
-    IcebergTableName, Timestamp,
+    ClientConfigEntry, ConnectorKind, EmitterBatchPolicy, IcebergCatalogProperties,
+    IcebergStorageBackend, IcebergTableName, Timestamp,
 };
 use nervix_primitives::{
     sync::StdArc,
@@ -625,10 +627,10 @@ impl IcebergClientTlsError {
     /// of its `tls_cert_file` and `tls_key_file`.
     fn client_config(
         self,
-        config: &[ClientConfigEntry],
+        reader: ClientConfigReader<'_>,
         tls_policy: &nervix_connector::OutwardTlsPolicy,
     ) -> EmitterStartResult<StdArc<rustls::ClientConfig>> {
-        RustlsClientConfigProvider::new(config, tls_policy)
+        RustlsClientConfigProvider::new(reader, tls_policy)
             .build_with_default_roots()
             .change_context(self)
             .change_context(EmitterOpenError::InvalidConfiguration {
@@ -702,7 +704,15 @@ impl IcebergTableEmitter {
         let staging_dir = Self::create_staging_dir(host.staging_directory())?;
         let executor = host.executor();
         let storage_root = Self::validate_blob_location(backend, "table", &location)?;
-        let storage_deadline = ConfiguredDeadline::timeout(&storage_config).change_context(
+        let storage_reader = ClientConfigReader::for_client::<IcebergDeclarations>(
+            backend.connector(),
+            &storage_config,
+        );
+        let catalog_reader = ClientConfigReader::for_client::<IcebergDeclarations>(
+            ConnectorKind::IcebergRest,
+            &catalog_config,
+        );
+        let storage_deadline = ConfiguredDeadline::timeout(storage_reader).change_context(
             EmitterOpenError::InvalidConfiguration {
                 connector: Self::connector_name(),
             },
@@ -715,9 +725,9 @@ impl IcebergTableEmitter {
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect();
         let catalog_tls =
-            IcebergClientTlsError::Catalog.client_config(&catalog_config, &tls_policy)?;
+            IcebergClientTlsError::Catalog.client_config(catalog_reader, &tls_policy)?;
         let storage_tls =
-            IcebergClientTlsError::ObjectStore.client_config(&storage_config, &tls_policy)?;
+            IcebergClientTlsError::ObjectStore.client_config(storage_reader, &tls_policy)?;
         let storage =
             DnsStorageFactory::new(backend, &dns, &storage_root, storage_deadline, &storage_tls)
                 .map_err(|report| {
@@ -2186,6 +2196,10 @@ impl IcebergCatalogConnection<'_> {
             .load(self.name, properties.collect())
             .await
     }
+}
+
+impl ConnectorDeclarations for IcebergTableEmitter {
+    const DEFINED_NAMES: ConnectorDefinedNames = IcebergDeclarations::DEFINED_NAMES;
 }
 
 impl nervix_connector::EmitterConnector for IcebergTableEmitter {

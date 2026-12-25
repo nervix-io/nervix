@@ -26,137 +26,26 @@ use url::Url;
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeadlineKey, DeclaredBounds, DeclaredBuffer,
-        DeclaredWait, OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
+        OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::connector_emitters,
 };
 use crate::{
-    ClientConfigEntry, ClientName, ConnectorKind, ConnectorOutcome, EmitterBatchLegality,
-    EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
-    EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EmitterValueMapping,
-    EmitterValueMappings, ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
-    ExternalResponseCode, LocatorDeclaration, LocatorName, OptionDeclaration, OptionForm,
-    OptionPresence, OptionValue, PayloadSizeLimit, ScalarEncoding, StoreEncoding, StoreEncodings,
-    StorePrecision, StoreScalar,
+    ClientConfigEntry, ClientConfigKey, ClientName, ConnectorKind, ConnectorOutcome,
+    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
+    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
+    EmitterValueMapping, EmitterValueMappings, ExternalAnswers, ExternalCodeDeclaration,
+    ExternalOutcomeDeclaration, ExternalResponseCode, LocatorDeclaration, LocatorName,
+    OptionDeclaration, OptionForm, OptionPresence, OptionValue, PayloadSizeLimit, ScalarEncoding,
+    StoreEncoding, StoreEncodings, StorePrecision, StoreScalar,
 };
 
-configured_client!(S3: unpooled, config CLIENT_CONFIG_S3, CreateClientS3 => S3ConfigEntry);
-
-/// Nervix validates its options; namespaced Iceberg properties retain their driver's contract.
-const CLIENT_CONFIG_S3: crate::ClientConfigSchema = {
-    use crate::{
-        ClientConfigKey as K, ClientConfigNamespace as N, ClientConfigSchema,
-        ClientConfigValue as V,
-    };
-    ClientConfigSchema::new(
-        &[
-            K::optional("access_key_id", V::String).secret(),
-            K::optional("allow_anonymous", V::Boolean),
-            K::optional("client_region", V::String),
-            K::optional("disable_config_load", V::Boolean),
-            K::optional("disable_ec2_metadata", V::Boolean),
-            K::optional("endpoint", V::Url(&["http", "https"])),
-            K::optional("path_style_access", V::Boolean),
-            K::optional("region", V::String),
-            K::optional("secret_access_key", V::String).secret(),
-            K::optional("session_token", V::String).secret(),
-            K::TIMEOUT,
-            K::TLS_CA,
-            K::TLS_CERT,
-            K::TLS_KEY,
-        ],
-        &[N::Prefix("s3."), N::Prefix("client.")],
-        &[],
-    )
-};
-configured_client!(Gcs: unpooled, config CLIENT_CONFIG_GCS, CreateClientGcs => GcsConfigEntry);
-
-/// Credentials are inline JSON; the configured driver namespace is `gcs.*`.
-const CLIENT_CONFIG_GCS: crate::ClientConfigSchema = {
-    use crate::{
-        ClientConfigKey as K, ClientConfigNamespace as N, ClientConfigSchema,
-        ClientConfigValue as V,
-    };
-    ClientConfigSchema::new(
-        &[
-            K::optional("allow_anonymous", V::Boolean),
-            K::optional("credentials_json", V::String).secret(),
-            K::optional("disable_config_load", V::Boolean),
-            K::optional("disable_vm_metadata", V::Boolean),
-            K::optional("no_auth", V::Boolean),
-            K::optional("service_path", V::Url(&["http", "https"])),
-            K::TIMEOUT,
-            K::TLS_CA,
-            K::TLS_CERT,
-            K::TLS_KEY,
-            K::optional("token", V::String).secret(),
-        ],
-        &[N::Prefix("gcs.")],
-        &[],
-    )
-};
-configured_client!(AzureBlob: unpooled, config CLIENT_CONFIG_AZUREBLOB, CreateClientAzureBlob => AzureBlobConfigEntry);
-
-/// The table location selects the Azure endpoint; this client supplies its authentication.
-const CLIENT_CONFIG_AZUREBLOB: crate::ClientConfigSchema = {
-    use crate::{
-        ClientConfigKey as K, ClientConfigNamespace as N, ClientConfigSchema,
-        ClientConfigValue as V,
-    };
-    ClientConfigSchema::new(
-        &[
-            K::optional("account_key", V::String).secret(),
-            K::optional("account_name", V::String),
-            K::optional("authority_host", V::String),
-            K::optional("client_id", V::String),
-            K::optional("client_secret", V::String).secret(),
-            K::optional("sas_token", V::String).secret(),
-            K::optional("tenant_id", V::String),
-            K::TIMEOUT,
-            K::TLS_CA,
-            K::TLS_CERT,
-            K::TLS_KEY,
-        ],
-        &[N::Prefix("adls.")],
-        &[],
-    )
-};
-configured_client!(IcebergRest: unpooled, config CLIENT_CONFIG_ICEBERGREST, CreateClientIcebergRest => IcebergRestConfigEntry);
-
-/// The catalog owns its locator; catalog headers and file-I/O properties are delegated.
-const CLIENT_CONFIG_ICEBERGREST: crate::ClientConfigSchema = {
-    use crate::{
-        ClientConfigKey as K, ClientConfigNamespace as N, ClientConfigSchema,
-        ClientConfigValue as V,
-    };
-    ClientConfigSchema::new(
-        &[
-            K::optional("audience", V::String).driver(),
-            K::optional("credential", V::String).secret().driver(),
-            K::optional("disable-header-redaction", V::Boolean).driver(),
-            K::optional("oauth2-server-uri", V::Url(&["http", "https"])),
-            K::optional("prefix", V::String).driver(),
-            K::optional("resource", V::String).driver(),
-            K::optional("scope", V::String).driver(),
-            K::TLS_CA,
-            K::TLS_CERT,
-            K::TLS_KEY,
-            K::optional("token", V::String).secret().driver(),
-            K::required("uri", V::Url(&["http", "https"])),
-            K::optional("warehouse", V::String),
-        ],
-        &[
-            N::Prefix("header."),
-            N::Prefix("s3."),
-            N::Prefix("client."),
-            N::Prefix("gcs."),
-            N::Prefix("adls."),
-        ],
-        &[],
-    )
-};
+configured_client!(S3: unpooled, CreateClientS3 => S3ConfigEntry);
+configured_client!(Gcs: unpooled, CreateClientGcs => GcsConfigEntry);
+configured_client!(AzureBlob: unpooled, CreateClientAzureBlob => AzureBlobConfigEntry);
+configured_client!(IcebergRest: unpooled, CreateClientIcebergRest => IcebergRestConfigEntry);
 
 pub type IcebergValueMapping = EmitterValueMapping;
 
@@ -340,9 +229,9 @@ impl IcebergStorageBackend {
     /// The configuration schema of this backend's object-store client.
     const fn client_config(self) -> crate::ClientConfigSchema {
         match self {
-            Self::S3 => CLIENT_CONFIG_S3,
-            Self::Gcs => CLIENT_CONFIG_GCS,
-            Self::AzureBlob => CLIENT_CONFIG_AZUREBLOB,
+            Self::S3 => CreateClientS3::<u64>::DECLARATION.config,
+            Self::Gcs => CreateClientGcs::<u64>::DECLARATION.config,
+            Self::AzureBlob => CreateClientAzureBlob::<u64>::DECLARATION.config,
         }
     }
 
@@ -351,33 +240,7 @@ impl IcebergStorageBackend {
     /// `timeout_ms` and the TLS-file keys configure the client's own HTTP transport and supply
     /// none. A key of a delegated driver namespace is not Nervix-owned; it supplies itself.
     pub fn file_io_property(self, key: &str) -> Option<&'static str> {
-        match (self, key) {
-            (Self::S3, "access_key_id") => Some("s3.access-key-id"),
-            (Self::S3, "allow_anonymous") => Some("s3.allow-anonymous"),
-            (Self::S3, "client_region") => Some("client.region"),
-            (Self::S3, "disable_config_load") => Some("s3.disable-config-load"),
-            (Self::S3, "disable_ec2_metadata") => Some("s3.disable-ec2-metadata"),
-            (Self::S3, "endpoint") => Some("s3.endpoint"),
-            (Self::S3, "path_style_access") => Some("s3.path-style-access"),
-            (Self::S3, "region") => Some("s3.region"),
-            (Self::S3, "secret_access_key") => Some("s3.secret-access-key"),
-            (Self::S3, "session_token") => Some("s3.session-token"),
-            (Self::Gcs, "allow_anonymous") => Some("gcs.allow-anonymous"),
-            (Self::Gcs, "credentials_json") => Some("gcs.credentials-json"),
-            (Self::Gcs, "disable_config_load") => Some("gcs.disable-config-load"),
-            (Self::Gcs, "disable_vm_metadata") => Some("gcs.disable-vm-metadata"),
-            (Self::Gcs, "no_auth") => Some("gcs.no-auth"),
-            (Self::Gcs, "service_path") => Some("gcs.service.host"),
-            (Self::Gcs, "token") => Some("gcs.oauth2.token"),
-            (Self::AzureBlob, "account_key") => Some("adls.account-key"),
-            (Self::AzureBlob, "account_name") => Some("adls.account-name"),
-            (Self::AzureBlob, "authority_host") => Some("adls.authority-host"),
-            (Self::AzureBlob, "client_id") => Some("adls.client-id"),
-            (Self::AzureBlob, "client_secret") => Some("adls.client-secret"),
-            (Self::AzureBlob, "sas_token") => Some("adls.sas-token"),
-            (Self::AzureBlob, "tenant_id") => Some("adls.tenant-id"),
-            _ => None,
-        }
+        nervix_connector_iceberg_declarations::file_io_property(self.connector(), key)
     }
 
     /// Whether `key` lies in one of the driver property namespaces this backend's client delegates.
@@ -488,7 +351,9 @@ impl<'a> IcebergCatalogProperties<'a> {
             storage_keys.insert(entry.property, entry.key);
         }
         for entry in catalog {
-            if let Some(declared) = CLIENT_CONFIG_ICEBERGREST.key(&entry.key)
+            if let Some(declared) = CreateClientIcebergRest::<u64>::DECLARATION
+                .config
+                .key(&entry.key)
                 && let crate::ClientConfigValue::File(_) = declared.value
             {
                 continue;
@@ -569,14 +434,14 @@ const ICEBERG_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredWait {
             wait: "object-store metadata operations: stat, directory creation, rename and presign",
             bound: WaitBound::Key {
-                key: DeadlineKey::Timeout,
+                key: ClientConfigKey::TIMEOUT,
                 omitted: OmittedDeadline::Default(OPENDAL_DEFAULT_OPERATION_TIMEOUT),
             },
         },
         DeclaredWait {
             wait: "object-store reads, writes, lists, copies and deletes",
             bound: WaitBound::Key {
-                key: DeadlineKey::Timeout,
+                key: ClientConfigKey::TIMEOUT,
                 omitted: OmittedDeadline::Default(OPENDAL_DEFAULT_IO_TIMEOUT),
             },
         },
@@ -680,7 +545,6 @@ impl EmitterDeclaration for IcebergTableEmitter {
             },
         ],
         envelope: &[],
-        properties: &[],
         external_code: Some(ICEBERG_EXTERNAL_CODES),
         bounds: ICEBERG_BOUNDS,
     };

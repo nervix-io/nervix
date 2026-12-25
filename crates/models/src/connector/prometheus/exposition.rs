@@ -27,13 +27,14 @@ use super::super::{
     external_name::{ExternalNameError, external_names},
 };
 use crate::{
-    AlterEmitterError, BatchUnavailability, DeclaredEvents, EmitterBatchLegality, EmitterBodyForm,
-    EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterEntityChange,
-    EmitterEntityModel, EmitterInstancingCapability, EmitterPayloadFormat, EmitterPublishing,
-    EmitterReference, EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings,
-    EndpointName, EndpointType, ExternalAnswers, LostInFlightDeclaration, MappedValueField,
-    MappedValueType, MappedValueTypes, OptionChoice, OptionDeclaration, OptionForm, OptionPresence,
-    OptionValue, SingleEmitterReason, string_literal,
+    AlterEmitterError, BatchUnavailability, ConnectorKind, DeclaredEvents, EmitterBatchLegality,
+    EmitterBodyForm, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
+    EmitterEntityChange, EmitterEntityKind, EmitterEntityModel, EmitterInstancingCapability,
+    EmitterPayloadFormat, EmitterPublishing, EmitterReference, EmitterReferenceKind,
+    EmitterValueMapping, EmitterValueMappings, EmitterValuesDeclaration, EndpointName,
+    EndpointType, ExternalAnswers, LostInFlightDeclaration, MappedValueTypes, OptionChoice,
+    OptionDeclaration, OptionForm, OptionPresence, OptionValue, PrometheusEmitterEntity,
+    SingleEmitterReason, string_literal,
 };
 
 /// The domain label attached by Nervix to every Prometheus exposition series.
@@ -136,19 +137,14 @@ impl PrometheusExpositionMetric {
     }
 }
 
-/// The closed `VALUES` contract of a Prometheus exposition emitter: one required `'value'` key
-/// carrying an integer-family or `F64` value.
-pub const PROMETHEUS_EXPOSITION_VALUE_FIELDS: &[MappedValueField] = &[MappedValueField {
-    key: "value",
-    value_type: MappedValueType::IntegerOrF64,
-}];
-
-/// Exact mapped value types of a Prometheus exposition emitter.
-pub const PROMETHEUS_EXPOSITION_VALUE_TYPES: MappedValueTypes =
-    MappedValueTypes::PrometheusExposition {
-        values: PROMETHEUS_EXPOSITION_VALUE_FIELDS,
-        label: MappedValueType::String,
-    };
+const fn prometheus_exposition_values() -> &'static EmitterValuesDeclaration {
+    match crate::defined_names(ConnectorKind::Prometheus).values_for(EmitterEntityKind::Prometheus(
+        PrometheusEmitterEntity::Exposition,
+    )) {
+        Some(declaration) => declaration,
+        None => panic!("Prometheus exposition declares a closed VALUES contract"),
+    }
+}
 
 /// `METRIC '<name>' [HELP '<text>'] (COUNTER | GAUGE)`.
 const METRIC_OPTION: OptionDeclaration = OptionDeclaration {
@@ -256,7 +252,6 @@ impl EmitterDeclaration for PrometheusExpositionEmitter {
         locator: None,
         options: &[METRIC_OPTION, MAX_SERIES_OPTION, LABELS_OPTION],
         envelope: &[],
-        properties: &[],
         external_code: None,
         bounds: PROMETHEUS_EXPOSITION_BOUNDS,
     };
@@ -283,7 +278,10 @@ impl EmitterEntityBody for PrometheusExpositionEmitter {
     }
 
     fn mapped_value_types(&self) -> Option<MappedValueTypes> {
-        Some(PROMETHEUS_EXPOSITION_VALUE_TYPES)
+        Some(MappedValueTypes::of_values(
+            prometheus_exposition_values(),
+            0,
+        ))
     }
 }
 

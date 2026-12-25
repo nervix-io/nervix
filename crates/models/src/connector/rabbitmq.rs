@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DEFAULT_CONNECT_TIMEOUT, DeadlineKey,
-        DeclaredBounds, DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
+        OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     declaration::{OptionForm, OptionPresence, OptionValue},
@@ -32,66 +32,19 @@ use super::{
     external_name::{ExternalNameError, external_names, require_length},
 };
 use crate::{
-    AcknowledgementConfirmation, ClientName, ConnectorKind, ConnectorOutcome, DeclaredDelivery,
-    DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm, EmitterClientReference,
-    EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterReference,
-    EmitterReferenceKind, EnvelopeClauseKind, Expression, ExternalCodeDeclaration,
-    ExternalOutcomeDeclaration, ExternalResponseCode, HeaderLayout, HeaderModel,
-    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
-    IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
-    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, IntakeFlush, LocatorDeclaration, LocatorName, NodeResolverUse,
-    OptionDeclaration, PositionClass, RetryPolicy,
+    AcknowledgementConfirmation, ClientConfigKey, ClientName, ConnectorKind, ConnectorOutcome,
+    DEFAULT_CONNECT_TIMEOUT, DeclaredDelivery, DeclaredQuiesce, EmitterBatchLegality,
+    EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
+    EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EnvelopeClauseKind,
+    Expression, ExternalCodeDeclaration, ExternalOutcomeDeclaration, ExternalResponseCode,
+    HeaderLayout, HeaderModel, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration,
+    IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution,
+    IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType,
+    IngestorReference, IngestorReferenceKind, IntakeFlush, LocatorDeclaration, LocatorName,
+    NodeResolverUse, OptionDeclaration, PositionClass, RetryPolicy,
 };
 
-configured_client!(RabbitMq: unpooled, config CLIENT_CONFIG, CreateClientRabbitMq => RabbitMqConfigEntry);
-
-/// The client key that sets how many deliveries Lapin holds for a `MODE NO ACK` ingestor before it
-/// stops reading the connection.
-pub const RABBITMQ_NO_ACK_BUFFER_MESSAGES: &str = "no_ack_buffer_messages";
-
-/// The client key that sets the largest delivery body, in bytes, Lapin assembles for a QUEUE
-/// ingestor. A queue ingestor requires it.
-pub const RABBITMQ_MAX_MESSAGE_SIZE: &str = "max_message_size";
-
-/// The current keys this connector reads, shared by validation, completion and inspection.
-const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{
-        ClientConfigBlock, ClientConfigEntity, ClientConfigKey as K, ClientConfigReaders,
-        ClientConfigSchema, ClientConfigValue as V, IngestorEntityKind,
-    };
-    ClientConfigSchema::new(
-        &[
-            K::required("addr", V::DriverAddress),
-            K::CONNECT_TIMEOUT,
-            // The largest delivery body Lapin assembles for a QUEUE ingestor, in bytes. A body its
-            // content header announces as larger is read past and dropped frame by frame; the
-            // ingestor settles that delivery for good and reports it. The broker never announces
-            // its own maximum message size, so no default stands in for it.
-            K::required(RABBITMQ_MAX_MESSAGE_SIZE, V::PositiveInteger).in_block(
-                ClientConfigBlock::Ingestor,
-                ClientConfigReaders::Only(&[ClientConfigEntity::Ingestor(
-                    IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue),
-                )]),
-            ),
-            // The most deliveries Lapin holds for a `MODE NO ACK` ingestor before it stops reading
-            // the connection, 8 where omitted: it reads again once half of them are taken. The
-            // acknowledged modes keep the broker's prefetch window instead.
-            K::defaulted(RABBITMQ_NO_ACK_BUFFER_MESSAGES, V::PositiveInteger, "8").in_block(
-                ClientConfigBlock::Ingestor,
-                ClientConfigReaders::Only(&[ClientConfigEntity::Ingestor(
-                    IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue),
-                )]),
-            ),
-            K::TIMEOUT,
-            K::TLS_CA.only_for_scheme("addr", "amqps"),
-            K::TLS_CERT.only_for_scheme("addr", "amqps"),
-            K::TLS_KEY.only_for_scheme("addr", "amqps"),
-        ],
-        &[],
-        &[],
-    )
-};
+configured_client!(RabbitMq: unpooled, CreateClientRabbitMq => RabbitMqConfigEntry);
 
 /// The longest queue or exchange name AMQP 0-9-1 carries, in bytes.
 #[cfg_attr(
@@ -192,7 +145,9 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
                     frame at a time, then rejected without requeue in an acknowledged mode and \
                     reported as a LIMIT failure",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(RABBITMQ_MAX_MESSAGE_SIZE),
+                capacity: BufferCapacity::Setting(
+                    nervix_connector_rabbitmq_declarations::MAX_MESSAGE_SIZE.name,
+                ),
                 overflow: BufferOverflow::DropAndCount,
             },
         },
@@ -229,7 +184,7 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             wait: "connection: name resolution, address attempts, TLS, the AMQP handshake, \
                    channel open and consume",
             bound: WaitBound::Key {
-                key: DeadlineKey::ConnectTimeout,
+                key: ClientConfigKey::CONNECT_TIMEOUT,
                 omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
             },
         },
@@ -303,7 +258,7 @@ const CONFIRMATION_WAIT: DeclaredWait = DeclaredWait {
 const ROUND_TRIP_WAIT: DeclaredWait = DeclaredWait {
     wait: "the round trip that ends a publish under NO ACK",
     bound: WaitBound::Key {
-        key: DeadlineKey::Timeout,
+        key: ClientConfigKey::TIMEOUT,
         omitted: OmittedDeadline::Unbounded,
     },
 };
@@ -316,7 +271,7 @@ const RABBITMQ_QUEUE_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             wait: "connection: name resolution, address attempts, TLS, the AMQP handshake, \
                    channel open, confirm select and the queue check",
             bound: WaitBound::Key {
-                key: DeadlineKey::ConnectTimeout,
+                key: ClientConfigKey::CONNECT_TIMEOUT,
                 omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
             },
         },
@@ -335,7 +290,7 @@ const RABBITMQ_EXCHANGE_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             wait: "connection: name resolution, address attempts, TLS, the AMQP handshake, \
                    channel open, confirm select and the exchange check",
             bound: WaitBound::Key {
-                key: DeadlineKey::ConnectTimeout,
+                key: ClientConfigKey::CONNECT_TIMEOUT,
                 omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
             },
         },
@@ -547,56 +502,12 @@ pub struct RabbitMqQueueEmitter {
     pub queue: RabbitMqQueueName,
 }
 
-/// AMQP Basic properties shared by queue and exchange publication.
 const RABBITMQ_LOST_IN_FLIGHT: crate::LostInFlightDeclaration =
     crate::LostInFlightDeclaration::Partial(crate::PartialTransfers {
         unit: crate::TransferUnit::RoundTripMessages,
         modes: &[crate::EmitterPublishingModeKind::NoAck],
         transports: crate::LostInFlightTransports::Any,
     });
-
-const RABBITMQ_EMITTER_PROPERTIES: &[crate::PropertyDeclaration] = &[
-    crate::PropertyDeclaration {
-        name: "content_type",
-        ty: crate::PropertyType::String,
-    },
-    crate::PropertyDeclaration {
-        name: "content_encoding",
-        ty: crate::PropertyType::String,
-    },
-    crate::PropertyDeclaration {
-        name: "message_id",
-        ty: crate::PropertyType::String,
-    },
-    crate::PropertyDeclaration {
-        name: "correlation_id",
-        ty: crate::PropertyType::String,
-    },
-    crate::PropertyDeclaration {
-        name: "reply_to",
-        ty: crate::PropertyType::String,
-    },
-    crate::PropertyDeclaration {
-        name: "expiration",
-        ty: crate::PropertyType::String,
-    },
-    crate::PropertyDeclaration {
-        name: "priority",
-        ty: crate::PropertyType::U8,
-    },
-    crate::PropertyDeclaration {
-        name: "type",
-        ty: crate::PropertyType::String,
-    },
-    crate::PropertyDeclaration {
-        name: "app_id",
-        ty: crate::PropertyType::String,
-    },
-    crate::PropertyDeclaration {
-        name: "user_id",
-        ty: crate::PropertyType::String,
-    },
-];
 
 const RABBITMQ_EMITTER_ENVELOPE: &[EnvelopeClauseKind] = &[
     EnvelopeClauseKind::Persistent,
@@ -623,7 +534,6 @@ impl EmitterDeclaration for RabbitMqQueueEmitter {
         }),
         options: &[],
         envelope: RABBITMQ_EMITTER_ENVELOPE,
-        properties: RABBITMQ_EMITTER_PROPERTIES,
         external_code: Some(RABBITMQ_REPLY_CODES),
         bounds: RABBITMQ_QUEUE_EMITTER_BOUNDS,
     };
@@ -681,7 +591,6 @@ impl EmitterDeclaration for RabbitMqExchangeEmitter {
             },
         }],
         envelope: RABBITMQ_EMITTER_ENVELOPE,
-        properties: RABBITMQ_EMITTER_PROPERTIES,
         external_code: Some(RABBITMQ_REPLY_CODES),
         bounds: RABBITMQ_EXCHANGE_EMITTER_BOUNDS,
     };
