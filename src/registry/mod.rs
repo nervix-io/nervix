@@ -49,7 +49,7 @@ mod node_capacity;
 mod node_rules;
 pub(crate) mod node_selector;
 mod ownership_fingerprint;
-mod partition_epochs;
+pub(crate) mod partition_epochs;
 mod partition_topology;
 mod placement;
 mod processor_plan;
@@ -102,7 +102,8 @@ pub(crate) use error::RegistryError;
 pub(crate) use execution_revision::{
     CommittedRevision, DynamicExecutionUpdate, EntitySwapExecution, ExecutionDelta, ExecutionNode,
     ExecutionRevision, ExecutionRevisionError, ExecutionUnit, InstalledSchedule,
-    PlannedClusterRevision, PlannedDomainChange, inferencer_model_fingerprint,
+    NodePartitionTransition, PlannedClusterRevision, PlannedDomainChange,
+    inferencer_model_fingerprint,
 };
 pub(crate) use graph::{ActiveGraph, EdgeKind};
 pub(crate) use hostname_transfer::{

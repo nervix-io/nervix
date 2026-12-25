@@ -114,7 +114,7 @@ pub(super) struct ParametrizerPartition {
     pub(super) registry: BranchRegistry<BranchKey, ()>,
     pub(super) table: BranchTable,
     pub(super) subject: BranchPartitionSubject,
-    pub(super) limit: NonZeroUsize,
+    pub(super) limit: Option<NonZeroUsize>,
     pub(super) ttl: std::time::Duration,
     followers: PartitionFollowers,
     /// The history this owner forms its registry in. It is the owner's own, because the owner of an
@@ -245,7 +245,9 @@ impl ParametrizerPartition {
         }
         self.transition.is_some()
             && !self.registry.contains_key(key)
-            && self.registry.len() >= self.limit.get()
+            && self
+                .limit
+                .is_some_and(|limit| self.registry.len() >= limit.get())
     }
 
     /// The transition under which another partition may hold `key`, so that this owner claims the
@@ -262,7 +264,7 @@ impl ParametrizerPartition {
     /// forms its registry in the history `checkpoint_lineage`.
     pub(super) fn new(
         subject: BranchPartitionSubject,
-        limit: NonZeroUsize,
+        limit: Option<NonZeroUsize>,
         ttl: std::time::Duration,
         followers: Vec<ClusterNodeName>,
         order: BranchKeyOrder,
@@ -314,7 +316,7 @@ impl ParametrizerPartition {
         last_ingestion: Timestamp,
         incarnation: u64,
     ) {
-        self.limit_needs_trim = true;
+        self.limit_needs_trim = self.limit.is_some();
         self.registry
             .insert_restored(key.key().clone(), last_ingestion, incarnation, ());
         self.table.admit(key, incarnation, None);
@@ -346,7 +348,10 @@ impl ParametrizerPartition {
     /// owner still owes a forget for leaves with a later trim, once its former partition forgot it.
     fn trim_to_limit(&mut self, protected: Option<&BranchKey>) -> Option<BranchTablePublication> {
         self.limit_needs_trim = false;
-        let excess = self.active_count().checked_sub(self.limit.get())?;
+        let Some(limit) = self.limit else {
+            return None;
+        };
+        let excess = self.active_count().checked_sub(limit.get())?;
         if excess == 0 {
             return None;
         }
@@ -445,14 +450,18 @@ impl ParametrizerPartition {
         if let Some(transition) = self.transition.as_mut() {
             transition.confirm(&key);
         }
+        let limit = self.limit.verified(
+            "only a partition with a branch share places branches; holding units reject place \
+             requests",
+        );
         let active = self.active_count();
         // A present key is always kept, and a new key below the limit retires no other.
-        let candidate = if present || active < self.limit.get() {
+        let candidate = if present || active < limit.get() {
             None
         } else {
             self.active_branches().next()
         };
-        match decide_branch_placement(present, active, self.limit, candidate) {
+        match decide_branch_placement(present, active, limit, candidate) {
             BranchPlacementDecision::Keep => {
                 self.refresh_activity(&key, accepted_at);
                 let incarnation = self
@@ -505,8 +514,11 @@ impl ParametrizerPartition {
         incarnation: u64,
         holder: Unit,
     ) -> BranchTablePublication {
+        let limit = self.limit.verified(
+            "only a partition with a branch share claims branches; holding units take no keys",
+        );
         let key = ordered.key().clone();
-        let retire = if self.active_count() < self.limit.get() {
+        let retire = if self.active_count() < limit.get() {
             None
         } else {
             self.active_branches().next().cloned()
@@ -2523,7 +2535,7 @@ mod tests {
     fn capacity_eviction_and_creation_are_one_partition_table_revision() {
         let mut owner = ParametrizerPartition::new(
             subject(),
-            NonZeroUsize::new(2).expect("positive limit"),
+            Some(NonZeroUsize::new(2).expect("positive limit")),
             std::time::Duration::from_secs(60),
             Vec::new(),
             tenant_order(),
@@ -2561,7 +2573,7 @@ mod tests {
     fn lowering_a_partition_share_removes_its_oldest_branches_without_another_record() {
         let mut owner = ParametrizerPartition::new(
             subject(),
-            NonZeroUsize::new(3).expect("positive limit"),
+            Some(NonZeroUsize::new(3).expect("positive limit")),
             std::time::Duration::from_secs(60),
             Vec::new(),
             tenant_order(),
@@ -2584,7 +2596,7 @@ mod tests {
                 .publication
                 .expect("C is new"),
         ];
-        owner.limit = NonZeroUsize::new(1).expect("positive share");
+        owner.limit = Some(NonZeroUsize::new(1).expect("positive share"));
         owner.limit_needs_trim = true;
         let removed = owner
             .trim_to_limit(None)
@@ -2617,7 +2629,7 @@ mod tests {
     fn a_record_at_a_lowered_share_keeps_its_branch_and_removes_older_branches() {
         let mut owner = ParametrizerPartition::new(
             subject(),
-            NonZeroUsize::new(3).expect("positive limit"),
+            Some(NonZeroUsize::new(3).expect("positive limit")),
             std::time::Duration::from_secs(60),
             Vec::new(),
             tenant_order(),
@@ -2629,7 +2641,7 @@ mod tests {
         owner.place(ordered(&a), at(1));
         owner.place(ordered(&b), at(2));
         owner.place(ordered(&c), at(3));
-        owner.limit = NonZeroUsize::new(1).expect("positive share");
+        owner.limit = Some(NonZeroUsize::new(1).expect("positive share"));
         owner.limit_needs_trim = true;
         let kept = owner.place(ordered(&a), at(4));
         let changes = kept.publication.expect("the older branches are removed");
@@ -2650,7 +2662,7 @@ mod tests {
     fn equal_timestamp_activity_still_moves_a_branch_to_the_back_of_lru() {
         let mut owner = ParametrizerPartition::new(
             subject(),
-            NonZeroUsize::new(2).expect("positive limit"),
+            Some(NonZeroUsize::new(2).expect("positive limit")),
             std::time::Duration::from_secs(60),
             Vec::new(),
             tenant_order(),
@@ -2693,7 +2705,7 @@ mod tests {
         };
         let mut owner = ParametrizerPartition::new(
             subject(),
-            NonZeroUsize::new(2).expect("positive limit"),
+            Some(NonZeroUsize::new(2).expect("positive limit")),
             std::time::Duration::from_secs(60),
             Vec::new(),
             tenant_order(),
@@ -2728,7 +2740,7 @@ mod tests {
     fn a_delayed_older_report_does_not_change_lru_order() {
         let mut owner = ParametrizerPartition::new(
             subject(),
-            NonZeroUsize::new(2).expect("positive limit"),
+            Some(NonZeroUsize::new(2).expect("positive limit")),
             std::time::Duration::from_secs(60),
             Vec::new(),
             tenant_order(),
@@ -2748,7 +2760,7 @@ mod tests {
     fn a_claimed_branch_keeps_its_incarnation_and_evicts_only_this_partitions_lru() {
         let mut owner = ParametrizerPartition::new(
             subject(),
-            NonZeroUsize::new(2).expect("positive limit"),
+            Some(NonZeroUsize::new(2).expect("positive limit")),
             std::time::Duration::from_secs(60),
             Vec::new(),
             tenant_order(),
@@ -2790,6 +2802,7 @@ mod tests {
             epoch: subject.epoch,
             current: partitioning(3),
             previous: partitioning(2),
+            holding: BTreeSet::new(),
             unit: Unit::partition(2),
         };
         let holds = |key: &BranchKey| {
@@ -2866,7 +2879,7 @@ mod shuttle_tests {
                     let b = tenant("B");
                     let mut owner = ParametrizerPartition::new(
                         subject(),
-                        NonZeroUsize::new(1).expect("positive limit"),
+                        Some(NonZeroUsize::new(1).expect("positive limit")),
                         std::time::Duration::from_secs(60),
                         Vec::new(),
                         tenant_order(),

@@ -94,6 +94,7 @@ impl ClaimantsNode {
             previous: RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(
                 nonzero!(4u16),
             )),
+            holding: Default::default(),
             unit: CLAIMANT,
         };
         let partition = runtime.install_test_branch_partition_of_epoch(

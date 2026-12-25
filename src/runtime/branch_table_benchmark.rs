@@ -171,7 +171,7 @@ impl BranchTableBenchmark {
         };
         ParametrizerPartition::new(
             subject,
-            NonZeroUsize::new(limit).assured("a measured partition admits branches"),
+            Some(NonZeroUsize::new(limit).assured("a measured partition admits branches")),
             Duration::from_secs(3_600),
             Vec::new(),
             keys.order(),

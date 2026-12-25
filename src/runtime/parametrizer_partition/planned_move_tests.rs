@@ -1255,6 +1255,7 @@ impl ReportingUnit {
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(Partitions::FourGrownFromTwo.resolved()),
             previous: RelayPartitioning::of_partitions(Partitions::Two.resolved()),
+            holding: BTreeSet::new(),
             unit: moved.claimant,
         };
         Self::start_as(runtime, moved.claimant, Some(transition))
@@ -2749,7 +2750,7 @@ async fn a_move_copies_no_owner_that_was_replaced_while_the_copy_waited() {
         planned.subject(planned.moving),
         Some(ParametrizerPartition::new(
             planned.subject(planned.moving),
-            nonzero_capacity(1),
+            Some(nonzero_capacity(1)),
             WAIT,
             Vec::new(),
             tenant_order(),
