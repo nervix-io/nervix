@@ -101,8 +101,12 @@ struct ManagementStreamSlotQuotas {
 /// it back once its own operation ends, and that operation may send any of them. No command waits
 /// for a reservation.
 ///
-/// So no command should wait for one of its own kind or of a kind above it. The interconnect
-/// chapter names the two commands that still can.
+/// So no command waits for a slot that one of its own kind or of a kind above it holds, but for the
+/// single request of a stopping node that the interconnect chapter names. The release of a
+/// processor's branch does wait for others of its kind: the branch's last output needs room that the
+/// next processor makes once its own claim is answered. All of these releases to a peer share one
+/// stream, and so one slot, which leaves none of them waiting for a slot. A backup's reservation can
+/// wait for another backup's, but only on a node behind those it already has room on.
 struct CommandsStreamSlotQuotas {
     shared_capacity: usize,
     shared: StdArc<Semaphore>,
@@ -147,7 +151,7 @@ pub(crate) const COMMANDS_SHARED_STREAMS: usize = 32;
                   processor's or a relay's state as it shares"
     )
 )]
-const COMMANDS_STATE_CLAIM_STREAMS: usize = COMMANDS_SHARED_STREAMS;
+pub(crate) const COMMANDS_STATE_CLAIM_STREAMS: usize = COMMANDS_SHARED_STREAMS;
 /// As many as the shared streams, so that every placement of a full connection may need a claim of
 /// its own at once.
 #[cfg_attr(

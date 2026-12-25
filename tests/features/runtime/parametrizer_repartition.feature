@@ -673,6 +673,117 @@ Feature: Changing a running parametrizer's partition count
       | 1            | 6    | 4  |
       | 3            | 6    | 4  |
 
+  # The first server holds every tenant, and the new partitions start on the second one. So 48
+  # partitions of each processor fetch what the first server keeps for their tenants, more than one
+  # connection has streams for such requests.
+  #
+  # The window gives one result for each row: once three more rows followed it, or 25 seconds after
+  # it. Three rows of every tenant still wait for that when the count changes, and their results fall
+  # due after it. They go to the new partitions of the relay between the processors. Those take one
+  # batch at a time and are held until every tenant's window has been asked for. A window is handed
+  # over only once its last result found room there, and only the deduplicator makes room. The
+  # deduplicator in turn takes no further result until it fetched what it keeps for a tenant. So it
+  # has to get its answer however many windows are still on their way.
+  #
+  # A result is missing if a window got lost on the way. Sequence 1 comes again after the change, and
+  # its result arrives a second time if the deduplicator forgot the first. The result of sequence 5
+  # follows it in every tenant, so it would have come by then.
+  @slots_5
+  Scenario: A count change ends while two processors in a row fetch their tenants through a full relay
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a 2 node nervix cluster is started
+    And Kafka topic "repartition_row_input_{{test_id}}" exists with 4 partitions
+    And Kafka topic "repartition_row_output_{{test_id}}" exists with 1 partitions
+    And Kafka topic "repartition_row_output_{{test_id}}" is observed
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE PLACEMENT first_server DOMAIN WIDE PREFER NODES WHERE node.name = 'node-1';
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 1 MAX BRANCHES 65536 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY results SCHEMA event PARAMETRIZED BY by_tenant CAPACITY 1;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR reader
+        FROM broker TOPIC 'repartition_row_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE NO ACK
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR recent_events FROM events
+        WIDTH 4 MESSAGES 25s DURATION
+        STEP 1 MESSAGES
+        PARAMETRIZED BY by_tenant
+        TO results
+        SET tenant = FIRST(input.tenant), seq = FIRST(input.seq);
+      CREATE SCHEMA distinct_events_key ( seq I64 );
+      CREATE DEDUPLICATOR distinct_events FROM results
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 1h PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER writer FROM unique_events
+        TO broker TOPIC 'repartition_row_output_{{test_id}}'
+        MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING event_codec INHERIT ALL
+        FLUSH IMMEDIATE;
+      START;
+      """
+    And 192 Kafka messages with distinct tenants and sequence 1 are published evenly to the 4 partitions of topic "repartition_row_input_{{test_id}}"
+    And 192 Kafka messages with distinct tenants and sequence 2 are published evenly to the 4 partitions of topic "repartition_row_input_{{test_id}}"
+    And 192 Kafka messages with distinct tenants and sequence 3 are published evenly to the 4 partitions of topic "repartition_row_input_{{test_id}}"
+    And 192 Kafka messages with distinct tenants and sequence 4 are published evenly to the 4 partitions of topic "repartition_row_input_{{test_id}}"
+    Then cluster observability metric "nervix_messages_total" with labels eventually totals 192
+      """
+      domain="{{domain}}"
+      target="distinct_events"
+      direction="received"
+      relay="results"
+      """
+    When relay owner fan-out of partitions 0 to 47 of relay "results" in domain "{{domain}}" is paused before dispatch
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE PLACEMENT second_server FOR recent_events, distinct_events PREFER NODES WHERE node.name = 'node-2' RANK 1;
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 48;
+      """
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" contains
+      """
+      partitions: 48
+      previous partitions: 1
+      """
+    And within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-2" contains
+      """
+      partitions: 48
+      previous partitions: 1
+      """
+    # Every new partition of the relay between the processors holds a result, and the others wait.
+    And within "60s" cluster observability metric "nervix_messages_total" with labels eventually totals at least 48
+      """
+      domain="{{domain}}"
+      target="results"
+      direction="received"
+      relay="results"
+      """
+    When 192 Kafka messages with distinct tenants and sequence 1 are published evenly to the 4 partitions of topic "repartition_row_input_{{test_id}}"
+    Then within "60s" cluster observability metric "nervix_interconnect_pending_operations" with labels eventually totals at least 40
+      """
+      direction="outbound"
+      operation="state_claim"
+      """
+    When the relay owner fan-out pauses of partitions 0 to 47 of relay "results" in domain "{{domain}}" are released
+    Then within "120s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    When 192 Kafka messages with distinct tenants and sequence 5 are published evenly to the 4 partitions of topic "repartition_row_input_{{test_id}}"
+    And 192 Kafka messages with distinct tenants and sequence 1 are published evenly to the 4 partitions of topic "repartition_row_input_{{test_id}}"
+    And 192 Kafka messages with distinct tenants and sequence 1 are published evenly to the 4 partitions of topic "repartition_row_input_{{test_id}}"
+    And 192 Kafka messages with distinct tenants and sequence 1 are published evenly to the 4 partitions of topic "repartition_row_input_{{test_id}}"
+    Then within "60s" the observed broker receives every generated payload exactly once
+
   Scenario Outline: A moved key that never reappears expires in its old partition and the epoch retires
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
