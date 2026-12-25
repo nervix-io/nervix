@@ -14,7 +14,7 @@
     nervix::layer(control_plane, reason = "owns the boundary declared above")
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use error_stack::ResultExt as _;
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
@@ -23,7 +23,7 @@ use nervix_consensus::ConsensusRuntimeState;
 use nervix_execution::{ADMISSION_TOKEN_BYTES, Executor, Reservation};
 use nervix_interconnect::{
     CountMaterializedState, MaterializedKeyCatalogResponse, ReadMaterializedKeyCatalog,
-    StateCountsResponse,
+    StateCountBasis, StateCountsResponse,
 };
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CreateRelay, DomainName,
@@ -40,7 +40,7 @@ use super::{
         within_owner_page_shares, within_read_memory,
     },
     processor_state::partition::{CensusCapture, PartitionInspection, RecordedCensus},
-    state_counts::{CountLabels, CountedUnit},
+    state_counts::{CountLabels, CountedEntity, CountedUnit},
 };
 use crate::{
     application::{
@@ -69,7 +69,7 @@ struct RecordCountPlan {
     domain: DomainName,
     relay: RelayName,
     scheduled: NodeSchedule,
-    control_revision: u64,
+    basis: StateCountBasis,
     /// The relay's partitions while a change of their count moves keys between them.
     moving_partitions: Option<ResolvedParametrizerPartitions>,
 }
@@ -77,8 +77,12 @@ struct RecordCountPlan {
 impl RecordCountPlan {
     /// The count of `relay` in the committed `state`, or nothing when no node was given the relay.
     fn of(state: &ConsensusRuntimeState, domain: &DomainName, relay: &RelayName) -> Option<Self> {
-        let scheduled = state.schedule.domain(domain)?;
-        let placed = scheduled.node(&NodeRef::new(ModelKind::Relay, relay.clone()))?;
+        let entity = NodeRef::new(ModelKind::Relay, relay.clone());
+        let CountedEntity {
+            domain: scheduled,
+            placed,
+            basis,
+        } = CountedEntity::of(state, domain, &entity)?;
         let epochs = &scheduled.schedule.partition_epochs;
         let moving_partitions = match placed.node.partition_parametrizer() {
             Some(parametrizer) => match epochs.get(parametrizer) {
@@ -91,9 +95,20 @@ impl RecordCountPlan {
             domain: domain.clone(),
             relay: relay.clone(),
             scheduled: placed.cloned(),
-            control_revision: state.revision,
+            basis,
             moving_partitions,
         })
+    }
+
+    /// The nodes that count the relay's units.
+    fn owners(&self, local: &ClusterNodeName) -> BTreeSet<ClusterNodeName> {
+        let mut owners = BTreeSet::new();
+        for unit in self.scheduled.placement.units.keys().copied() {
+            if let Ok(owner) = inspection_owner(&self.scheduled, unit, local) {
+                owners.insert(owner);
+            }
+        }
+        owners
     }
 
     /// The process that counts `unit`.
@@ -113,9 +128,10 @@ impl RecordCountPlan {
 
 impl SessionServiceImpl {
     /// A materialized relay's description, streamed: what needs no owner at once, then each
-    /// unit's counts and the buffer metrics as soon as each is ready. Every unit is asked at once
-    /// and waited for with no limit of its own; a unit whose owner is gone reports the typed
-    /// refusal, once liveness or membership says so. The final reply holds every unit in order.
+    /// unit's counts and the buffer metrics as soon as each is ready. Every unit is asked at once,
+    /// and its answer is waited for with no limit of its own. A unit whose owner is gone reports the
+    /// typed refusal, once liveness or membership says so. The final reply holds every unit in
+    /// order.
     pub(super) async fn describe_materialized_relay(
         &self,
         domain: &DomainName,
@@ -177,20 +193,47 @@ impl SessionServiceImpl {
         }
     }
 
-    /// Asks every unit of `plan`'s relay for its counts at once and sends each answer as soon as it
-    /// is there. While the relay's partitions move, a census of their keys keeps the counts from
-    /// including both copies of a moving branch. A read that runs short of memory starts over and
-    /// sends its units again, and one that cannot take its census sends the refusal for every unit.
+    /// Asks every unit of `plan`'s relay for its counts and sends each answer as soon as it is
+    /// there. A read that cannot take the census it needs sends the refusal for every unit.
     async fn read_record_counts(
         &self,
         plan: &RecordCountPlan,
         answers: &mpsc::Sender<SummaryPart>,
     ) {
         let incarnations = &self.live_node_incarnations().await;
+        let owners = plan.owners(self.inner.consensus.local_node_id());
+        // Only a read that takes a census is refused as a whole. It has sent no unit by then and
+        // has given back its memory, so it can wait and start over.
+        let read = self
+            .counted_once_installed(&owners, plan.basis.control_revision, || {
+                self.send_record_counts(plan, incarnations, answers)
+            })
+            .await;
+        let Err(reason) = read else {
+            return;
+        };
+        for unit in plan.scheduled.placement.units.keys().copied() {
+            let summary = relay_unit_summary(unit, None, Err(reason));
+            if answers.send(SummaryPart::Unit(summary)).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Asks every unit of `plan`'s relay for its counts at once and sends each answer as soon as it
+    /// is there. While the relay's partitions move, a census of their keys keeps the counts from
+    /// including both copies of a moving branch. A read that runs short of memory starts over and
+    /// sends its units again.
+    async fn send_record_counts(
+        &self,
+        plan: &RecordCountPlan,
+        incarnations: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
+        answers: &mpsc::Sender<SummaryPart>,
+    ) -> Result<(), StateInspectionRejection> {
         let local = self.inner.consensus.local_node_id();
         let units = &plan.scheduled.placement.units;
         let executor = self.inner.runtime.inspection_executor();
-        let read = within_read_memory(executor, |memory| async move {
+        within_read_memory(executor, |memory| async move {
             let ReadMemory { pages, census } = memory;
             let captured = self
                 .record_census(&pages, census, plan, incarnations)
@@ -225,16 +268,7 @@ impl SessionServiceImpl {
             }
             Ok(ReadAttempt::Finished(()))
         })
-        .await;
-        let Err(reason) = read else {
-            return;
-        };
-        for unit in units.keys().copied() {
-            let summary = relay_unit_summary(unit, None, Err(reason));
-            if answers.send(SummaryPart::Unit(summary)).await.is_err() {
-                return;
-            }
-        }
+        .await
     }
 
     /// Which unit holds each key of a relay whose partitions are moving, grown from `memory`. The
@@ -264,7 +298,7 @@ impl SessionServiceImpl {
                 domain: plan.domain.clone(),
                 relay: plan.relay.clone(),
                 unit,
-                control_revision: plan.control_revision,
+                basis: plan.basis,
                 max_bytes,
                 target,
             };
@@ -286,6 +320,9 @@ impl SessionServiceImpl {
     }
 
     /// The counts of one unit, which leave out the copies `census` gives to another unit.
+    ///
+    /// A count without a census holds nothing while it is asked for, so it waits for a node that has
+    /// yet to install the unit.
     async fn record_counts(
         &self,
         pages: &Executor,
@@ -301,14 +338,31 @@ impl SessionServiceImpl {
             domain: plan.domain.clone(),
             relay: plan.relay.clone(),
             unit,
-            control_revision: plan.control_revision,
+            basis: plan.basis,
             filter: match census {
                 Some(census) => Some(census.filter(unit)?),
                 None => None,
             },
             target,
         };
-        if owner == *local {
+        if census.is_some() {
+            return self.asked_record_counts(pages, request).await;
+        }
+        let owners = BTreeSet::from([owner]);
+        self.counted_once_installed(&owners, plan.basis.control_revision, || {
+            self.asked_record_counts(pages, request.clone())
+        })
+        .await
+    }
+
+    /// The counts of one unit, as the node `request` names answers them.
+    async fn asked_record_counts(
+        &self,
+        pages: &Executor,
+        request: CountMaterializedState,
+    ) -> Result<StateInspectionCounts, StateInspectionRejection> {
+        let owner = request.target.node_id().clone();
+        if owner == *self.inner.consensus.local_node_id() {
             self.local_record_counts(pages, request).await
         } else {
             self.remote_counts(&owner, request).await
@@ -325,7 +379,7 @@ impl SessionServiceImpl {
             domain,
             relay,
             unit,
-            control_revision,
+            basis,
             filter,
             target,
         } = &request;
@@ -333,7 +387,7 @@ impl SessionServiceImpl {
             domain,
             entity: &NodeRef::new(ModelKind::Relay, relay.clone()),
             unit: *unit,
-            control_revision: *control_revision,
+            basis,
             target,
         })
         .await?;
@@ -365,7 +419,7 @@ impl SessionServiceImpl {
             domain,
             relay,
             unit,
-            control_revision,
+            basis,
             max_bytes,
             target,
         } = request;
@@ -373,7 +427,7 @@ impl SessionServiceImpl {
             domain,
             entity: &NodeRef::new(ModelKind::Relay, relay.clone()),
             unit: *unit,
-            control_revision: *control_revision,
+            basis,
             target,
         })
         .await?;

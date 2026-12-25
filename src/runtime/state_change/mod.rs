@@ -34,7 +34,6 @@ use nervix_models::{
     ModelKind, NodeRef, NodeUnitRef, ParametrizerName, RelayName, StateChangeOperation, Unit,
 };
 use nervix_primitives::sync::{Arc, CancellationToken, DropGuard, Mutex, MutexGuard, StdArc, mpsc};
-use tracing::debug;
 
 pub(crate) use self::{
     counters::StateChangeCounters,
@@ -487,40 +486,10 @@ impl StateChangeUnit {
                     // A closed channel means another service took the partition over, whose table
                     // the next turn reads.
                     _changed = changes.changed() => {}
-                    () = self.ask_for_partition_table(parametrizer, unit) => {}
+                    () = self.runtime.ask_for_partition_table(domain, parametrizer, unit) => {}
                 }
             };
             self.until(arrival, stop).await?;
-        }
-    }
-
-    /// Asks the owner of the partition `unit` for its branch table until this node has got it.
-    async fn ask_for_partition_table(&self, parametrizer: &ParametrizerName, unit: Unit) {
-        let domain = &self.unit.entity.domain;
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let asked = self
-                .runtime
-                .refresh_unit_partition_view(domain, parametrizer, unit);
-            let Err(error) = asked.await else {
-                return;
-            };
-            debug!(
-                domain = domain.as_str(),
-                parametrizer = parametrizer.as_str(),
-                ?unit,
-                error = %format_args!("{error:#}"),
-                "a state change asks for the partition's branch table again"
-            );
-            nervix_primitives::declare_timer!(
-                retry,
-                "Retry asking for the branch table a state change needs after an owner or \
-                 transport failure",
-                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
-                    self.runtime.branch_follow_retry_interval()
-                )
-            )
-            .await;
         }
     }
 

@@ -2,8 +2,8 @@
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** Typed requests for the complete counts of a materialized relay's or a stateful
-//!   processor's unit and for the keys such a relay unit holds while its partitions move, and their
-//!   answers.
+//!   processor's unit and for the keys such a relay unit holds while its partitions move, the
+//!   committed state they were planned by, and their answers.
 //! - **Depends on.** State identities and interconnect bulk admission.
 //! - **Must not know.** Plexus, rendering, how a unit holds or measures its state, or graph
 //!   mutation.
@@ -16,8 +16,9 @@
 use std::collections::BTreeSet;
 
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeIdentity, DomainName, NodeRef, RelayName,
-    StateInspectionCounts, StateInspectionKeyCatalog, StateInspectionRejection, Unit,
+    BranchKeyFingerprint, ClusterNodeIdentity, DomainName, NodeRef, RelayName, SchemaFingerprint,
+    StateInspectionCounts, StateInspectionKeyCatalog, StateInspectionRejection, StatePartitioning,
+    Unit,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -30,6 +31,18 @@ pub struct StateCountsResponse {
     pub result: Result<StateInspectionCounts, StateInspectionRejection>,
 }
 
+/// What the committed state says of an entity whose units are counted. The owner of a unit answers
+/// once it has applied that state or a later one, which keeps the same state of the entity and
+/// divides it in the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub struct StateCountBasis {
+    pub control_revision: u64,
+    /// The identity of the state the entity keeps.
+    pub schema: SchemaFingerprint,
+    /// How the branches of that state are divided among the entity's units.
+    pub partitioning: StatePartitioning,
+}
+
 /// Counts the state one execution unit of a stateful processor keeps, on the process that owns the
 /// unit. The caller waits for the answer for as long as that process lives.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
@@ -38,9 +51,8 @@ pub struct CountProcessorState {
     /// The counted processor's kind and name.
     pub processor: NodeRef,
     pub unit: Unit,
-    /// The committed state the reader planned under. An owner that applied another one refuses the
-    /// request.
-    pub control_revision: u64,
+    /// What the reader planned the count by.
+    pub basis: StateCountBasis,
     pub target: ClusterNodeIdentity,
 }
 
@@ -58,9 +70,8 @@ pub struct CountMaterializedState {
     pub domain: DomainName,
     pub relay: RelayName,
     pub unit: Unit,
-    /// The committed state the reader planned under. An owner that applied another one refuses the
-    /// request.
-    pub control_revision: u64,
+    /// What the reader planned the count by.
+    pub basis: StateCountBasis,
     /// Which copies to count while the relay's partitions move; absent otherwise.
     pub filter: Option<MaterializedPartitionFilter>,
     pub target: ClusterNodeIdentity,
@@ -97,9 +108,8 @@ pub struct ReadMaterializedKeyCatalog {
     pub domain: DomainName,
     pub relay: RelayName,
     pub unit: Unit,
-    /// The committed state the reader planned under. An owner that applied another one refuses the
-    /// request.
-    pub control_revision: u64,
+    /// What the reader planned the count by.
+    pub basis: StateCountBasis,
     /// The most memory the reader keeps for the catalogs of one count.
     pub max_bytes: u64,
     pub target: ClusterNodeIdentity,
@@ -191,6 +201,14 @@ mod tests {
         catalog
     }
 
+    fn count_basis(arbitrary: &mut Arbitrary<'_>) -> StateCountBasis {
+        StateCountBasis {
+            control_revision: arbitrary.entropy().any_u64(),
+            schema: arbitrary.schema_fingerprint(),
+            partitioning: arbitrary.state_partitioning(),
+        }
+    }
+
     fn processor_count(arbitrary: &mut Arbitrary<'_>) -> CountProcessorState {
         let kind = arbitrary.entropy().pick([
             ModelKind::Reorderer,
@@ -202,7 +220,7 @@ mod tests {
             domain: arbitrary.name(),
             processor: NodeRef::new(kind, arbitrary.name::<ModelName>()),
             unit: arbitrary.unit(),
-            control_revision: arbitrary.entropy().any_u64(),
+            basis: count_basis(arbitrary),
             target: arbitrary.node_identity(),
         }
     }
@@ -224,7 +242,7 @@ mod tests {
             domain: arbitrary.name(),
             relay: arbitrary.name(),
             unit: arbitrary.unit(),
-            control_revision: arbitrary.entropy().any_u64(),
+            basis: count_basis(arbitrary),
             filter,
             target: arbitrary.node_identity(),
         }
@@ -256,7 +274,7 @@ mod tests {
                     domain: arbitrary.name(),
                     relay: arbitrary.name(),
                     unit: arbitrary.unit(),
-                    control_revision: arbitrary.entropy().any_u64(),
+                    basis: count_basis(&mut arbitrary),
                     max_bytes: arbitrary.entropy().any_u64(),
                     target: arbitrary.node_identity(),
                 };

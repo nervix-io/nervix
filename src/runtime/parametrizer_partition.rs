@@ -1514,7 +1514,7 @@ impl Runtime {
 
     /// [`Self::refresh_branch_partition_view`] for the installed partition `unit`, whatever keys
     /// it holds.
-    pub(super) async fn refresh_unit_partition_view(
+    async fn refresh_unit_partition_view(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,

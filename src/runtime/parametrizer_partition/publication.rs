@@ -217,6 +217,42 @@ impl FollowerNews for Runtime {
 }
 
 impl Runtime {
+    /// Asks the owner of the partition `unit` for its branch table until this node has got it.
+    ///
+    /// An owner tells a node that begins to follow it nothing before its next decision, or its own
+    /// next look at its followers. The branches of a quiet partition can take that long to become
+    /// known here, so whoever waits for them asks.
+    pub(in crate::runtime) async fn ask_for_partition_table(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+    ) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let asked = self.refresh_unit_partition_view(domain, parametrizer, unit);
+            let Err(error) = asked.await else {
+                return;
+            };
+            tracing::debug!(
+                domain = domain.as_str(),
+                parametrizer = parametrizer.as_str(),
+                ?unit,
+                error = %format_args!("{error:#}"),
+                "the partition's branch table is asked for again"
+            );
+            nervix_primitives::declare_timer!(
+                retry,
+                "Retry asking for the branch table a page or a state change needs after an owner \
+                 or transport failure",
+                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
+                    self.branch_follow_retry_interval()
+                )
+            )
+            .await;
+        }
+    }
+
     /// Take the news of a partition's owner, which `peer` sent, into this node's view of its table,
     /// as [`ParametrizerPartitionService::take_news`] does.
     pub(crate) async fn answer_branch_publication(

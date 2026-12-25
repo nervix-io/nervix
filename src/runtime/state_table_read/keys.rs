@@ -303,7 +303,15 @@ enum AwaitedStep {
     /// The node has yet to install the unit as the committed state places it.
     Installation,
     /// A partition the page walks has yet to get the table its owner decides by.
-    BranchTable(watch::Receiver<u64>),
+    BranchTable(AwaitedTable),
+}
+
+/// A branch table that a partition of this node has yet to get from its owner.
+struct AwaitedTable {
+    parametrizer: ParametrizerName,
+    unit: Unit,
+    /// Changes with each table the partition shows.
+    shown: watch::Receiver<u64>,
 }
 
 /// The announcements by which a node tells a waiting page that it may find something else now.
@@ -376,8 +384,12 @@ impl Runtime {
     /// A node learns of a committed state before it has installed all of it. A unit that has just
     /// moved to it can still be missing here then, or stand here as this node last had it, and a
     /// node that has just started has nothing yet. And a partition it has just installed shows an
-    /// empty table until the partition's owner has sent the one it decides by. A page waits for
+    /// empty table until it has got the one the partition's owner decides by. A page waits for
     /// both before it takes any memory, and its caller bounds the wait.
+    ///
+    /// The owner of a partition whose branches do not change sends its table only when it next
+    /// looks at its followers, which can be long after a unit has moved here. So a page asks the
+    /// owner for the table it waits for.
     ///
     /// The unit comes with the application of the revision. Once one has ended, a unit that is not
     /// there is not known to come: the application failed, or this node runs no graph. What else a
@@ -399,14 +411,22 @@ impl Runtime {
             };
             match awaited {
                 AwaitedStep::Installation => announcements.next().await,
-                AwaitedStep::BranchTable(mut table) => nervix_primitives::select! {
-                    biased;
-                    announced = table.changed() => announced.discarded(
-                        "the announcements end with a partition this node no longer has, and the \
-                         tables are looked up again either way",
-                    ),
-                    () = announcements.next() => {}
-                },
+                AwaitedStep::BranchTable(table) => {
+                    let AwaitedTable {
+                        parametrizer,
+                        unit,
+                        mut shown,
+                    } = table;
+                    nervix_primitives::select! {
+                        biased;
+                        announced = shown.changed() => announced.discarded(
+                            "the announcements end with a partition this node no longer has, and \
+                             the tables are looked up again either way",
+                        ),
+                        () = announcements.next() => {}
+                        () = self.ask_for_partition_table(read.domain, &parametrizer, unit) => {}
+                    }
+                }
             }
         }
     }
@@ -436,9 +456,13 @@ impl Runtime {
         };
         let divided = branches.divided?;
         for unit in divided.table_units(read) {
-            let table = self.awaited_partition_table(read.domain, &divided.parametrizer, unit);
-            if let Some(table) = table {
-                return Some(AwaitedStep::BranchTable(table));
+            let shown = self.awaited_partition_table(read.domain, &divided.parametrizer, unit);
+            if let Some(shown) = shown {
+                return Some(AwaitedStep::BranchTable(AwaitedTable {
+                    parametrizer: divided.parametrizer,
+                    unit,
+                    shown,
+                }));
             }
         }
         None

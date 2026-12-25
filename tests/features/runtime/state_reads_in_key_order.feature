@@ -603,8 +603,9 @@ Feature: State reads in key order
 
   # A node learns that a partition is its own now before it has taken the partition over. A reply that
   # asks it meanwhile has to wait, for the node has none of the partition's rows yet and must not
-  # answer that there are none. Here node-2 already knows which branches the partition has, because
-  # it runs another relay of the same branches.
+  # answer that there are none. The same holds for a DESCRIBE that asks it for the number of rows.
+  # Here node-2 already knows which branches the partition has, because it runs another relay of the
+  # same branches.
   Scenario Outline: A reply through <reader> waits until a partition's new node has taken it over
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
@@ -658,10 +659,25 @@ Feature: State reads in key order
       RELOCATE RELAY events PARTITION 1 ONTO NODE node-2 IGNORE PREFERENCES;
       """
     Then node "node-2" reaches its runtime installation pause
+    Given client "observer" is connected to node "<reader>"
+    When client "observer" runs this DESCRIBE in the background
+      """
+      DESCRIBE RELAY events;
+      """
+    Then within "30s" the background DESCRIBE has streamed these lines
+      """
+      partition 0: rows: 3
+      """
     When the held page of partition 1 of RELAY "events" is released
     Then the background Plexus execution is still running after "2s"
+    And the background DESCRIBE has streamed no line starting with "partition 1: rows:"
     When runtime installation on node "node-2" is released
     Then within "60s" background Plexus execution "move" reaches a successful outcome
+    And within "60s" the background DESCRIBE completes with every unit in order
+      """
+      partition 0: rows: 3
+      partition 1: rows: 3
+      """
     And within "60s" the background Plexus execution reaches a successful outcome
     And the last command output is a state table with exactly these rows in this order
       | partition | branch.tenant | state.seq |

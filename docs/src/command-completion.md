@@ -322,6 +322,13 @@ readiness or leaves the live set. The watch follows progress and membership even
 the notice is sent, the registration is replaced, the subscription opens, or the session ends. See
 [Refused Opens And Their Announcements](client-session-protocol.md#refused-opens-and-their-announcements).
 
+A `DESCRIBE` that asks a node for the counts of a unit the node has yet to install uses it as well.
+It waits for the nodes it asked, and no others, to prepare the revision its counts were planned by,
+and then asks again. The wait has no deadline. It ends early when one of those nodes failed to
+prepare the revision, waits no longer for one that left the live set, and ends with the command when
+that is cancelled or its session ends. See [Summaries In
+DESCRIBE](state-inspection.md#summaries-in-describe).
+
 Runtime activation has two explicit phases. First, every required node applies the authoritative
 models, schedules, clocks, resource bindings, and stopped or running lifecycle state and reports
 `prepared` for that revision. Only after the preparation barrier may running-domain ingestors and

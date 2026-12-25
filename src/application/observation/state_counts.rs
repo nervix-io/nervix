@@ -1,9 +1,11 @@
 //! The counts a description shows for each unit, whichever kind of state the unit keeps.
 //!
 //! Layer: control plane.
-//! - **Owns.** Asking a unit's owner for its counts, what a node checks before it counts a unit it
+//! - **Owns.** What the counts of an entity are planned by, asking a unit's owner for them, waiting
+//!   for an owner that has yet to install the unit, what a node checks before it counts a unit it
 //!   was asked for, and the lines that show the counts.
-//! - **Depends on.** The committed schedule, the count messages between nodes and typed outcomes.
+//! - **Depends on.** The committed schedule, the revision barrier, the count messages between nodes
+//!   and typed outcomes.
 //! - **Must not know.** How any kind of state is held or measured, or the order a description's
 //!   parts are written in.
 
@@ -12,11 +14,14 @@
     nervix::layer(control_plane, reason = "owns the boundary declared above")
 )]
 
+use std::{collections::BTreeSet, future::Future};
+
 use nervix_client_wire::DescribeUnitResult;
-use nervix_interconnect::{InterconnectRequest, StateCountsResponse};
+use nervix_consensus::ConsensusRuntimeState;
+use nervix_interconnect::{InterconnectRequest, StateCountBasis, StateCountsResponse};
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeName, DomainName, NodeRef, NodeUnitRef, StateInspectionCounts,
-    StateInspectionRejection, Unit,
+    ClusterNodeIdentity, ClusterNodeName, DomainName, NodeRef, NodeUnitRef, PlacedNode,
+    ScheduledDomain, StateInspectionCounts, StateInspectionRejection, StatePartitioning, Unit,
 };
 
 use super::{describe_stream::UnitSummary, inspection_pages::inspection_refusal};
@@ -27,8 +32,8 @@ pub(super) struct CountedUnit<'a> {
     pub(super) domain: &'a DomainName,
     pub(super) entity: &'a NodeRef,
     pub(super) unit: Unit,
-    /// The committed state the reader planned under.
-    pub(super) control_revision: u64,
+    /// What the reader planned the count by.
+    pub(super) basis: &'a StateCountBasis,
     /// The process the reader asks.
     pub(super) target: &'a ClusterNodeIdentity,
 }
@@ -41,10 +46,43 @@ pub(super) struct CountLabels<'a> {
     pub(super) rows: &'static str,
 }
 
+/// An entity whose units are counted, as one committed state has it.
+pub(super) struct CountedEntity<'a> {
+    pub(super) domain: &'a ScheduledDomain,
+    pub(super) placed: PlacedNode<'a>,
+    pub(super) basis: StateCountBasis,
+}
+
+impl<'a> CountedEntity<'a> {
+    /// What the committed `state` says of `entity`, or nothing when it gives no node the entity.
+    pub(super) fn of(
+        state: &'a ConsensusRuntimeState,
+        domain: &DomainName,
+        entity: &NodeRef,
+    ) -> Option<Self> {
+        let domain = state.schedule.domain(domain)?;
+        let placed = domain.node(entity)?;
+        let partitioning = StatePartitioning::of(
+            placed.node.resolved_parametrization.as_ref(),
+            &domain.schedule.partition_epochs,
+        );
+        Some(Self {
+            domain,
+            placed,
+            basis: StateCountBasis {
+                control_revision: state.revision,
+                schema: placed.node.schema_fingerprint,
+                partitioning,
+            },
+        })
+    }
+}
+
 impl SessionServiceImpl {
-    /// Refuses a count this node cannot give: another process was asked for it, this node has
-    /// applied another committed state than the reader planned under or not installed the unit as
-    /// that state places it, or the unit runs elsewhere.
+    /// Refuses a count this node cannot give: another process was asked for it, the unit runs
+    /// elsewhere, or this node has yet to apply the committed state the reader planned by or to
+    /// install the unit as the state it has applied places it. A later state than the reader's
+    /// serves as well while the entity keeps the same state, divided in the same way.
     pub(super) async fn check_counted_unit(
         &self,
         counted: CountedUnit<'_>,
@@ -53,7 +91,7 @@ impl SessionServiceImpl {
             domain,
             entity,
             unit,
-            control_revision,
+            basis,
             target,
         } = counted;
         #[cfg(feature = "testing")]
@@ -73,16 +111,16 @@ impl SessionServiceImpl {
             return Err(StateInspectionRejection::OwnerUnavailable);
         }
         let state = self.inner.consensus.current_runtime_state().await;
-        if state.revision != control_revision {
+        if state.revision < basis.control_revision {
             return Err(StateInspectionRejection::NotReady);
         }
-        let scheduled = state
-            .schedule
-            .domain(domain)
+        let applied = CountedEntity::of(&state, domain, entity)
             .ok_or(StateInspectionRejection::UnknownEntity)?;
-        let node = scheduled
-            .node(entity)
-            .ok_or(StateInspectionRejection::UnknownEntity)?;
+        if applied.basis.schema != basis.schema || applied.basis.partitioning != basis.partitioning
+        {
+            return Err(StateInspectionRejection::NotReady);
+        }
+        let node = applied.placed;
         if !node.unit_executes_on(unit, self.inner.consensus.local_node_id()) {
             return Err(StateInspectionRejection::OwnerUnavailable);
         }
@@ -95,6 +133,42 @@ impl SessionServiceImpl {
             return Err(StateInspectionRejection::NotReady);
         }
         Ok(())
+    }
+
+    /// What `count` answers. When a node of `owners` was not ready to answer, `count` runs once
+    /// more after those nodes have installed the committed state of `revision`, and what it answers
+    /// then stands.
+    ///
+    /// A node applies a committed state before it has installed all of it, and may need the memory
+    /// and the streams of a count for that. So `count` keeps neither once it has answered, and the
+    /// wait holds nothing. Like every wait of a description it has no limit of its own. It ends when
+    /// every node of `owners` that lives has installed the state, or when one of them could not.
+    pub(super) async fn counted_once_installed<T, F, Fut>(
+        &self,
+        owners: &BTreeSet<ClusterNodeName>,
+        revision: u64,
+        count: F,
+    ) -> Result<T, StateInspectionRejection>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<T, StateInspectionRejection>>,
+    {
+        let counted = count().await;
+        let Err(StateInspectionRejection::NotReady) = counted else {
+            return counted;
+        };
+        let installed = self
+            .barrier_node()
+            .wait_until_runtime_revision_prepared_on(owners, revision)
+            .await;
+        if let Err(incomplete) = installed {
+            let error = incomplete.preparation_error(revision);
+            tracing::debug!(
+                error = %format_args!("{error:#}"),
+                "a node that is asked to count again could not install the committed state"
+            );
+        }
+        count().await
     }
 
     /// The counts `owner` answers `request` with. The owner is waited for as long as it lives:

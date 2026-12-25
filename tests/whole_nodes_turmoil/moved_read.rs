@@ -61,7 +61,8 @@ pub(super) enum MovedReadFault {
     /// former owner knows of the move first.
     MoveLearnedLate,
     /// The link between that node and the partition's former owner breaks before the move, and
-    /// returns only once the read has come to its end.
+    /// returns only once the read has come to its end. So whatever the read returns of the
+    /// partition comes from its new owner.
     FormerOwnerUnreachable,
 }
 
@@ -168,7 +169,7 @@ pub(super) async fn moved_read_plan(
 ) -> io::Result<()> {
     let plan = MovedRead::over(trace, sessions, faults, pauses, leader)?;
     plan.install_relay().await?;
-    let mut expected = vec![
+    let expected = [
         TenantRow::new(0, "eta", 2),
         TenantRow::new(0, "lambda", 5),
         TenantRow::new(0, "xi", 6),
@@ -185,12 +186,7 @@ pub(super) async fn moved_read_plan(
     let held = plan.hold_reply(&token).await?;
     let reply = match fault {
         MovedReadFault::MoveLearnedLate => plan.move_unknown_to_the_reader(held).await?,
-        MovedReadFault::FormerOwnerUnreachable => {
-            // Only the partition's new owner has this row, so a read that returns it asked there.
-            expected[3].value = 11;
-            plan.move_from_an_unreachable_owner(held, &expected[3])
-                .await?
-        }
+        MovedReadFault::FormerOwnerUnreachable => plan.move_from_an_unreachable_owner(held).await?,
     };
     let mut rows = first.rows;
     rows.extend(reply.rows);
@@ -362,15 +358,10 @@ impl<'a> MovedRead<'a> {
     }
 
     /// Breaks the link between the reader's node and the partition's owner, moves the partition,
-    /// publishes `newest` to its new owner, and lets the reply go on.
-    async fn move_from_an_unreachable_owner(
-        &self,
-        held: HeldReply,
-        newest: &TenantRow,
-    ) -> io::Result<Reply> {
+    /// and lets the reply go on.
+    async fn move_from_an_unreachable_owner(&self, held: HeldReply) -> io::Result<Reply> {
         request(self.faults, Fault::Sever(self.owner.name, self.reader.name)).await?;
         command(self.leader.session, &moved_onto(MOVING, self.leader.name)).await?;
-        publish_tenant(self.leader.session, &newest.tenant, newest.value).await?;
         self.release_reply();
         let reply = held.reply().await?;
         self.observe(format!(

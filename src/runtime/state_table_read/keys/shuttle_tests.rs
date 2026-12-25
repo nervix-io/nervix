@@ -17,21 +17,44 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::time::Duration;
+
 use meticulous::ResultExt as _;
 use nervix_model_harness::shuttle::check_interleavings;
+use nervix_models::{ClusterParameterChange, ClusterParameterUpdates, ClusterParameterValues};
 use nervix_primitives::{sync::Arc, task};
 
 use super::{super::fixtures::tenant, tests::AwaitedPage};
+use crate::runtime::Runtime;
 
 const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
+
+/// Ten years. Shuttle ends every wait of less than a year at once, so a page that asked an owner
+/// again any sooner would do nothing else.
+const NEVER: Duration = Duration::from_secs(10 * 365 * 86_400);
+
+/// The node of a check. It reaches no owner, and a page there that asked for a table in vain asks
+/// for it no more, so whatever wakes the page is an announcement of the node itself.
+fn node_out_of_reach() -> Runtime {
+    let asks_once = ClusterParameterUpdates::try_from(vec![
+        ClusterParameterChange::OwnershipHandoffPollInterval(NEVER),
+    ])
+    .assured("one assignment is a complete cluster parameter update");
+    let parameters = ClusterParameterValues::default()
+        .changed(&asks_once)
+        .assured("no other parameter depends on how often an owner is asked again");
+    let runtime = Runtime::default();
+    runtime.install_cluster_parameters(parameters);
+    runtime
+}
 
 /// A page walks the tables of two partitions. One of them gets its table. The other never does: once
 /// the node has applied the revision that brings the page's unit, a move puts another partition in
 /// its place, and that one gets a table. The rest of that move's schedule is still to come.
 fn a_page_beside_the_tables_it_waits_for() {
     shuttle::future::block_on(async {
-        let page = Arc::new(AwaitedPage::planned());
+        let page = Arc::new(AwaitedPage::planned_on(node_out_of_reach()));
         let former = page.install(AwaitedPage::FORMER);
         // It is held to the end, so nothing but the changed service tells that it was replaced.
         let _replaced = page.install(AwaitedPage::CURRENT);
@@ -61,7 +84,7 @@ fn a_page_beside_the_tables_it_waits_for() {
 /// brings it ends in a failure.
 fn a_page_beside_an_application_that_fails() {
     shuttle::future::block_on(async {
-        let page = Arc::new(AwaitedPage::planned());
+        let page = Arc::new(AwaitedPage::planned_on(node_out_of_reach()));
         let reader = task::spawn({
             let page = page.clone();
             async move { page.follow().await }

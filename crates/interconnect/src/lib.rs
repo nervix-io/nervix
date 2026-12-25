@@ -2159,7 +2159,7 @@ mod runtime_error_event_properties;
 mod state_inspection;
 pub use state_inspection::{
     CountMaterializedState, CountProcessorState, MaterializedKeyCatalogResponse,
-    MaterializedPartitionFilter, ReadMaterializedKeyCatalog, StateCountsResponse,
+    MaterializedPartitionFilter, ReadMaterializedKeyCatalog, StateCountBasis, StateCountsResponse,
 };
 
 mod state_table_read;

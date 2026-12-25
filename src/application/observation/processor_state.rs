@@ -14,6 +14,8 @@
     nervix::layer(control_plane, reason = "owns the boundary declared above")
 )]
 
+use std::collections::BTreeSet;
+
 use error_stack::ResultExt as _;
 use meticulous::ResultExt as _;
 use nervix_execution::ADMISSION_TOKEN_BYTES;
@@ -33,7 +35,7 @@ use super::{
         grow_inspection, inspection_owner, inspection_refusal, owner_page_refusal,
         within_owner_page_shares,
     },
-    state_counts::{CountLabels, CountedUnit},
+    state_counts::{CountLabels, CountedEntity, CountedUnit},
 };
 use crate::{
     application::{AppError, session_service::SessionServiceImpl},
@@ -378,9 +380,9 @@ impl SessionServiceImpl {
 
     /// One part per unit of a deduplicator, window processor, reorderer or correlator: its
     /// `branches:`, `rows:` or `keys:` and `state bytes:` lines, counted by its owner. Each unit's
-    /// owner is asked at once and waited for with no limit of its own, so a slow owner that is
-    /// alive costs time, never its counts; a unit whose owner is gone reports the typed refusal,
-    /// once liveness or membership says so.
+    /// owner is asked at once, and its answer is waited for with no limit of its own, so a slow
+    /// owner that is alive costs time, never its counts. A unit whose owner is gone reports the
+    /// typed refusal, once liveness or membership says so.
     pub(super) async fn processor_unit_summaries(
         &self,
         domain: &DomainName,
@@ -388,6 +390,8 @@ impl SessionServiceImpl {
         scheduled: &NodeSchedule,
     ) -> Vec<PendingPart<'_>> {
         let state = self.inner.consensus.current_runtime_state().await;
+        let counted = CountedEntity::of(&state, domain, &processor);
+        let basis = counted.map(|counted| counted.basis);
         let incarnations = self.live_node_incarnations().await;
         let local = self.inner.consensus.local_node_id();
         let partitioned = scheduled.placement.is_partitioned();
@@ -404,18 +408,19 @@ impl SessionServiceImpl {
                 String::new()
             };
             let owner = inspection_owner(scheduled, unit, local);
-            let request = match &owner {
-                Ok(owner) => match incarnations.get(owner) {
+            let request = match (&owner, basis) {
+                (Ok(owner), Some(basis)) => match incarnations.get(owner) {
                     Some(incarnation) => Ok(CountProcessorState {
                         domain: domain.clone(),
                         processor: processor.clone(),
                         unit,
-                        control_revision: state.revision,
+                        basis,
                         target: ClusterNodeIdentity::new(owner.clone(), *incarnation),
                     }),
                     None => Err(StateInspectionRejection::OwnerUnavailable),
                 },
-                Err(reason) => Err(*reason),
+                (Err(reason), _) => Err(*reason),
+                (Ok(_), None) => Err(StateInspectionRejection::UnknownEntity),
             };
             let owner = owner.ok();
             parts.push(Box::pin(async move {
@@ -433,8 +438,20 @@ impl SessionServiceImpl {
         parts
     }
 
-    /// The counts of one unit, from the node that keeps it.
+    /// The counts of one unit, from the node that keeps it, once that node has installed the unit.
     async fn processor_unit_counts(
+        &self,
+        request: CountProcessorState,
+    ) -> Result<StateInspectionCounts, StateInspectionRejection> {
+        let owners = BTreeSet::from([request.target.node_id().clone()]);
+        self.counted_once_installed(&owners, request.basis.control_revision, || {
+            self.asked_processor_counts(request.clone())
+        })
+        .await
+    }
+
+    /// The counts of one unit, as the node `request` names answers them.
+    async fn asked_processor_counts(
         &self,
         request: CountProcessorState,
     ) -> Result<StateInspectionCounts, StateInspectionRejection> {
@@ -455,14 +472,14 @@ impl SessionServiceImpl {
             domain,
             processor,
             unit,
-            control_revision,
+            basis,
             target,
         } = &request;
         self.check_counted_unit(CountedUnit {
             domain,
             entity: processor,
             unit: *unit,
-            control_revision: *control_revision,
+            basis,
             target,
         })
         .await?;

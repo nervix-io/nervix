@@ -3,9 +3,9 @@
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** That a stored copy is walked as the branch table is, which copies of its keys a unit
 //!   lists while the partitions of a parametrizer move, and that a page waits until its node has
-//!   installed the unit and shows the branch tables it walks.
-//! - **Depends on.** The branches of a page, and a test node with the units it has installed and the
-//!   branch tables it follows.
+//!   installed the unit and shows the branch tables it walks, which the page asks their owners for.
+//! - **Depends on.** The branches of a page, a test node with the units it has installed and the
+//!   branch tables it follows, and two test nodes of which one follows the other's partition.
 //! - **Must not know.** What state a branch has, or how the pages of several units are merged.
 
 #![cfg_attr(
@@ -13,7 +13,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::pin::pin;
+use std::{collections::BTreeMap, pin::pin};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Executor, MemoryClass};
@@ -29,7 +29,11 @@ use super::{
 };
 use crate::runtime::{
     install_unpaced_test_domain, named,
-    parametrizer_partition::{TestBranchPartition, tenant_order},
+    parametrizer_partition::{
+        TestBranchPartition,
+        follower_tests::{OwnerAndFollower, followed_relay},
+        tenant_order,
+    },
     partition_claims::KeyPartitionTarget,
     partition_holdings::{MisplacedKey, MisplacedKeys, UnitHoldingsPublication},
     test_fixtures::holder_start,
@@ -328,9 +332,12 @@ impl AwaitedPage {
     pub(super) const REVISION: u64 = 2;
 
     pub(super) fn planned() -> Self {
+        Self::planned_on(Runtime::default())
+    }
+
+    pub(super) fn planned_on(runtime: Runtime) -> Self {
         let epoch = ParametrizerPartitionEpoch::changed(None, direct(2), direct(4));
         let number = epoch.number;
-        let runtime = Runtime::default();
         let kind = ModelKind::Relay;
         let node = TableNode::of_partitions(runtime, kind, "events", epoch, std::iter::empty());
         Self {
@@ -547,6 +554,38 @@ async fn a_page_waits_until_its_node_shows_the_tables_it_walks() {
         .await
         .assured("the node shows both tables");
     page.assert_comes_to(&page.moving);
+}
+
+/// The owner of a partition tells a node that begins to follow it nothing before its next decision
+/// or its next look at its followers. A unit that moved there has all of its state long before
+/// that. So a page of the unit asks the owner for the table.
+#[nervix_primitives::test]
+async fn a_page_asks_the_owner_of_a_quiet_partition_for_its_table() {
+    let nodes = OwnerAndFollower::start().await;
+    nodes.place("acme", 1).await;
+    nodes.follower_begins_anew();
+
+    let relay = followed_relay();
+    let placed = relay
+        .placement
+        .unit(Unit::SINGLE)
+        .assured("the relay has one unit");
+    let parametrization = relay.node.resolved_parametrization.as_ref();
+    let table = StateTableRef::Relay(named("tenant_events"));
+    let read = ReadUnit {
+        domain: &named("default"),
+        table: &table,
+        unit: Unit::SINGLE,
+        schema: relay.node.schema_fingerprint,
+        partitioning: StatePartitioning::of(parametrization, &BTreeMap::new()),
+        copies: StateTableCopies::Held,
+    };
+    let runtime = &nodes.follower.runtime;
+    let followed = runtime.follow_read_unit(read, placed, AwaitedPage::REVISION);
+    timeout(PATIENCE, followed)
+        .await
+        .assured("the owner answers the page that asks it for its table");
+    nodes.assert_follower_knows_what_was_decided().await;
 }
 
 /// A move to another node puts another partition in the place of the one whose table a page waits

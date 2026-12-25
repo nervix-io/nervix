@@ -733,8 +733,9 @@ acknowledgements, and Kafka offset stream headers carry the committed owner hist
 revision. Receivers compare the pair in that order and reject a fetch or acknowledgement from a
 different history. A larger local number alone cannot make a former owner's copy current.
 The current fingerprint also covers the state table page request with the positions, copies and
-typed descriptor of its answer, and the count and key catalog requests of a description, so
-checkpoint identity and inspection operations advance as one wire contract. It also covers the drain
+typed descriptor of its answer, and the count and key catalog requests of a description with the
+committed state they were planned by, so checkpoint identity and inspection operations advance as
+one wire contract. It also covers the drain
 exchange's questions with their progress and answers, among them the drop report's revision bounds
 and its answers with the kinds of discarded work, and a stopping node's view with its
 acknowledgements on their way, the recorded
@@ -2396,7 +2397,10 @@ takes back news that reached the follower while it was reading. The follower the
 fails if the owner has moved past the revision it had announced. Each page uses at most half of the
 configured command payload limit; the other half covers the enclosing reply and its accounting. The
 owner serves these pages without taking its placement lock, so it can answer while waiting for the
-node to finish.
+node to finish. A follower also reads them without any news. A page of a [state
+read](./state-inspection.md#when-the-schedule-changes-during-a-reply) and a [state
+change](./data-plane-concurrency.md#state-changes) ask for the table they wait for, because the
+owner of a quiet partition would send it only with its next scan or snapshot.
 
 Activity reports distinguish entry-point input, processor input, generator input and a
 generator's own output; the last does not refresh TTL. The protocol also carries drain decisions,
@@ -3869,7 +3873,8 @@ observations the [command barrier](./command-completion.md#all-live-node-barrier
 keeps its command deadline, which bounds its whole wait and is its only timer: a slow live peer
 costs the barrier latency, and liveness ends a request to a peer that is gone. A node that waits in
 the background for [another node's part](./command-completion.md#waiting-for-another-nodes-part) of
-a revision follows the same observations with no deadline.
+a revision follows the same observations with no deadline. So does a description that waits for the
+owner of a [unit it counts](#state-count-operations).
 
 Command completion reads the leader's effective availability view through the
 `application_completion_peers` management progress request. The response names the leader's
@@ -4283,7 +4288,8 @@ the table. The request names
 The owner checks that it is the process the request names, and waits until it has applied the
 revision the read was planned by. If the state it has applied gives it the unit, with the schema,
 the epoch and the count of the request, it also waits until it has installed the unit as that state
-places it. It waits before it takes any memory, and within the time its page has to wait. Then it
+places it and has the [branch tables](./data-plane-concurrency.md#finding-the-branches) the page
+walks. It waits before it takes any memory, and within the time its page has to wait. Then it
 checks the table, the schema, the epoch, the count and that it runs the unit. A later revision alone
 refuses nothing, since a read asks for the same state under any committed schedule that leaves these
 as they were. When one of them changed and the owner has applied a later revision than the read's,
@@ -4375,11 +4381,20 @@ an owner for as long as it lives.
 
 `count_processor_state` counts one unit of a deduplicator, reorderer, correlator or window
 processor, and `count_materialized_state` one unit of a materialized relay. Each names the domain,
-the entity, the unit, the committed control revision the summary was planned under and the exact
-owner process. The owner answers `not_ready` when it has applied another revision and
-`owner_unavailable` when the unit runs elsewhere. An answer carries the complete counts: branches,
-rows, logical bytes and, for the kinds that measure it, resident memory. The owner measures full
-Arrow backing allocations, so a shared allocation counts once however many rows refer to it.
+the entity, the unit, the exact owner process and what the committed state the summary was planned
+by says: its control revision, the fingerprint of the entity's schema, the partition epoch and the
+partition count. An answer carries the complete counts: branches, rows, logical bytes and, for the
+kinds that measure it, resident memory. The owner measures full Arrow backing allocations, so a
+shared allocation counts once however many rows refer to it.
+
+The owner answers `owner_unavailable` when the unit runs elsewhere, and `not_ready` until it has
+applied the revision and installed the unit as the state it has applied places it. A later revision
+serves as well, since the unit keeps the same branches under it, unless the schema, the epoch or the
+count is another one. That is `not_ready` too. A serving node that is answered `not_ready` waits,
+holding neither memory nor a stream, until the owner has prepared the revision, and then asks once
+more. The second answer stands. The wait follows the owner's [application
+progress](#application-progress) with no deadline, and ends early when the owner failed to prepare
+the revision or left the live set.
 
 While the partitions of a materialized relay move, `read_materialized_key_catalog` first asks each
 unit for the fingerprints of the keys it holds, up to the memory the serving node keeps for them. A
