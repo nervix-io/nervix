@@ -5,8 +5,8 @@
 //! - **Owns.** The test that such a swap gets through, with the input that waits for the restore,
 //!   although the owner of the unit's partition will never say whether this node's list of its
 //!   branches is current.
-//! - **Depends on.** The production swap and unit loop, and a partition's owner on another node that
-//!   refuses every question once a test has it do so.
+//! - **Depends on.** The production swap and unit loop, and a partition's owner on another node
+//!   that refuses every question once a test has it do so.
 //! - **Must not know.** What a node can say about the keys a unit claimed before, or how a unit
 //!   takes a key over from another.
 

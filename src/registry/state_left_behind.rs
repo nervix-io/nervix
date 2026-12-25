@@ -31,8 +31,8 @@
 //!
 //! The next owner also sends what falls due in the copy it went on from: the result of a window
 //! whose time runs out, and what a guest does at a timeout. So the former owner leaves such results
-//! alone from the moment it hears of the change. Without a copy nobody else has them, and it goes on
-//! sending them for as long as it serves.
+//! alone from the moment it hears of the change. Without a copy nobody else has them, and it goes
+//! on sending them for as long as it serves.
 
 #![cfg_attr(
     nervix_lint,

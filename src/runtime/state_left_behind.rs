@@ -44,10 +44,10 @@ impl Runtime {
     /// it again, to the node that has the state now.
     ///
     /// Every unit that another node went on from a copy of hears that as well, so what falls due in
-    /// it from then on is left to that node. The swap ends such a unit only once the parts before it
-    /// have handed on what they hold, and a result can fall due in the meantime. Where `revision`
-    /// gives the state another identity, the next owner has no copy it can use. Such a unit goes on
-    /// sending its results until the swap ends it.
+    /// it from then on is left to that node. The swap ends such a unit only once the parts before
+    /// it have handed on what they hold, and a result can fall due in the meantime. Where
+    /// `revision` gives the state another identity, the next owner has no copy it can use. Such a
+    /// unit goes on sending its results until the swap ends it.
     pub(super) fn tell_of_state_left_behind(
         &self,
         domain: &DomainName,

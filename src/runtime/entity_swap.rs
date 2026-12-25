@@ -55,8 +55,8 @@ pub(super) struct ProcessorChange {
     replaces: bool,
     /// Whether the change deletes the keys the deduplicator stored.
     purges_deduplicator: bool,
-    /// Whether the change ends the state the processor's units keep, so that nothing goes on from it:
-    /// a new key ends the order in which a reorderer admitted the rows it holds.
+    /// Whether the change ends the state the processor's units keep, so that nothing goes on from
+    /// it: a new key ends the order in which a reorderer admitted the rows it holds.
     ends_state: bool,
     /// Whether the change also resets the state of the WASM processor.
     resets_state: bool,
@@ -103,8 +103,8 @@ impl ProcessorChange {
         }
     }
 
-    /// What becomes of `unit` of the processor, which this node runs as `installed` plans it and the
-    /// swap to `revision` ends: who goes on from its state, if anybody does.
+    /// What becomes of `unit` of the processor, which this node runs as `installed` plans it and
+    /// the swap to `revision` ends: who goes on from its state, if anybody does.
     pub(super) fn course_of(
         self,
         unit: &NodeUnitRef,

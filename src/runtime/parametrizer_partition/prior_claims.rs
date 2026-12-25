@@ -171,8 +171,8 @@ impl TableAtRead {
     ///
     /// The owner's word is not worth waiting for once the owner left, or once this node installed
     /// the partition anew or is about to. The plan that does so waits for this unit to hand its
-    /// branches over, before it installs the partition or after, and the unit hands none over before
-    /// it has restored them.
+    /// branches over, before it installs the partition or after, and the unit hands none over
+    /// before it has restored them.
     pub(in crate::runtime) async fn until_answered(&self) {
         let TableBeforeRead {
             runtime, service, ..

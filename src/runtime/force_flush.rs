@@ -749,8 +749,8 @@ impl Runtime {
         DomainForceFlush::subscribe(&self.domain_flushes(domain), Some(counters))
     }
 
-    /// The flushes of `domain`, which everyone who holds rows of it here takes part in, also whoever
-    /// starts to later.
+    /// The flushes of `domain`, which everyone who holds rows of it here takes part in, also
+    /// whoever starts to later.
     pub(in crate::runtime) fn domain_flushes(&self, domain: &DomainName) -> Arc<DomainForceFlush> {
         self.inner
             .force_flush_by_domain

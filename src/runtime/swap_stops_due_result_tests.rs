@@ -163,7 +163,8 @@ impl RunningWindow {
             .await
             .expect("the row is answered once the window or its relay has it");
         assert_eq!(answer, AckOutcome::Ack);
-        // The relay in front of a `DETACHED` window answers while the window still takes the row in.
+        // The relay in front of a `DETACHED` window answers while the window is still taking the
+        // row in.
         let taken_in = timeout(PATIENCE, async {
             while self.work.queued() != 0 || self.work.admitted_work() != 0 {
                 nervix_primitives::task::consume_budget().await;
@@ -217,8 +218,8 @@ impl RunningWindow {
             .admissions()
     }
 
-    /// Waits until the window, or whatever went on from its state here, has sent `expected` results,
-    /// and makes sure that no other one follows.
+    /// Waits until the window, or whatever went on from its state here, has sent `expected`
+    /// results, and makes sure that no other one follows.
     async fn expect_results(&self, expected: u64) {
         let sent = timeout(PATIENCE, async {
             while self.results() < expected {
@@ -263,8 +264,8 @@ impl RunningWindow {
 }
 
 /// The swap waits until the window has handed on what it holds, which can take long. Here the test
-/// makes it take until the window's time has run out. A swap that fails afterwards leaves the domain
-/// running as before, with the window and its state.
+/// makes it take until the window's time has run out. A swap that fails afterwards leaves the
+/// domain running as before, with the window and its state.
 #[rstest::rstest]
 fn a_result_that_falls_due_while_a_swap_waits_for_its_window_leaves_once(
     #[values(AckMode::Attached, AckMode::Detached)] mode: AckMode,
