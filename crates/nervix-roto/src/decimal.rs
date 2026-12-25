@@ -316,13 +316,16 @@ fn rescale(
                 Some(rule) => value
                     .rescale_rounded(digits, rule)
                     .map_err(|refusal| (ErrorCode::Overflow, refusal.to_string())),
-                None => value.rescale(digits).map_err(|refusal| {
-                    let code = match refusal {
-                        DecimalRescaleRefusal::LostDigit { .. } => ErrorCode::CastFailed,
-                        DecimalRescaleRefusal::TooManyDigits { .. } => ErrorCode::Overflow,
-                    };
-                    (code, refusal.to_string())
-                }),
+                None => match value.rescale(digits) {
+                    Ok(value) => Ok(value),
+                    Err(refusal) => {
+                        let code = match refusal {
+                            DecimalRescaleRefusal::LostDigit { .. } => ErrorCode::CastFailed,
+                            DecimalRescaleRefusal::TooManyDigits { .. } => ErrorCode::Overflow,
+                        };
+                        Err((code, refusal.to_string()))
+                    }
+                },
             };
             match result {
                 Ok(value) => Some(value),
