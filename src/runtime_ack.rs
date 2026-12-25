@@ -137,7 +137,7 @@ pub struct AckRootTracker {
     older_roots: Arc<OlderRootsWaits>,
     /// Every row that the domain's graph ever started itself, which only rises.
     new_rows: AtomicU64,
-    /// The shares of the domain's roots that are parked now, each by an [`AckParkGuard`].
+    /// The shares of the domain's roots that are parked now, each in an [`AckRequiredWait`].
     parked_shares: AtomicUsize,
 }
 
@@ -192,6 +192,15 @@ pub(crate) struct AckConfirmationReading {
 #[derive(Debug)]
 pub(crate) struct AckParkGuard {
     handles: Vec<AckHandle>,
+}
+
+/// The wait of one message on `REQUIRED WAIT`, for a state that only another record brings.
+///
+/// It parks the message's shares for as long as it lives, and shows the domain that they are
+/// parked, for [`AckRootTracker::holds_parked_share`].
+#[derive(Debug)]
+pub(crate) struct AckRequiredWait {
+    parked: AckParkGuard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -518,9 +527,10 @@ impl AckRootTracker {
     /// Whether a share of a root that counts in this domain is parked: some record waits on
     /// `REQUIRED WAIT` for a state that only another record brings.
     ///
-    /// The count orders nothing itself. Whoever parks a share lets go of the work it counted the
-    /// record as only afterwards, so a reader that acquired the end of that work finds the share.
-    /// The record's outcome can be known before its wait ends, when another share failed the root.
+    /// The count orders nothing itself. Whoever begins an [`AckRequiredWait`] lets go of the work it
+    /// counted the record as only afterwards, so a reader that acquired the end of that work finds
+    /// the share. The record's outcome can be known before its wait ends, when another share failed
+    /// the root.
     pub(crate) fn holds_parked_share(&self) -> bool {
         self.parked_shares.load(Ordering::Relaxed) != 0
     }
@@ -551,13 +561,13 @@ impl AckRootTracker {
         self.release_from(&self.outstanding);
     }
 
-    /// Counts a share that parks.
-    fn park_share(&self) {
+    /// Counts a share that parked.
+    fn count_parked_share(&self) {
         self.parked_shares.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Stops counting a parked share as it becomes active again.
-    fn unpark_share(&self) {
+    /// Stops counting a parked share that is about to become active again.
+    fn uncount_parked_share(&self) {
         self.parked_shares.fetch_sub(1, Ordering::Relaxed);
     }
 
@@ -896,27 +906,22 @@ impl AckHandle {
         });
     }
 
-    /// Parks the share this handle owns, and answers whether it did. One that did is parked until
-    /// [`Self::unpark_share`].
     fn park_share(&self) -> bool {
-        let Some(domain) = self.0.counts.domain() else {
-            return false;
-        };
-        // Pending shares never return from zero, so a resolved root holds no share to park,
-        // including for a handle whose attachment found it already resolved.
-        if self.is_resolved() || !self.remove_handoff_share() {
+        if !self.0.counts.is_tracked() {
             return false;
         }
-        domain.park_share();
-        true
+        // Pending shares never return from zero, so a resolved root holds no share to park,
+        // including for a handle whose attachment found it already resolved.
+        if self.is_resolved() {
+            return false;
+        }
+        self.remove_handoff_share()
     }
 
-    /// Makes the share this handle parked active again.
     fn unpark_share(&self) {
-        let Some(domain) = self.0.counts.domain() else {
+        if !self.0.counts.is_tracked() {
             return;
-        };
-        domain.unpark_share();
+        }
         let reservation = self.reserve_ownership_handoff_trackers();
         self.publish_handoff_shares(1, reservation);
     }
@@ -1096,6 +1101,36 @@ impl Drop for AckParkGuard {
     fn drop(&mut self) {
         for handle in &self.handles {
             handle.unpark_share();
+        }
+    }
+}
+
+impl AckRequiredWait {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies iteration over the acknowledgement sets of the message \
+                      that waits"
+        )
+    )]
+    pub(crate) fn new<'a>(sets: impl IntoIterator<Item = &'a AckSet>) -> Self {
+        let parked = AckParkGuard::new(sets);
+        for handle in &parked.handles {
+            if let Some(domain) = handle.0.counts.domain() {
+                domain.count_parked_share();
+            }
+        }
+        Self { parked }
+    }
+}
+
+impl Drop for AckRequiredWait {
+    /// The guard makes the shares active again right after this.
+    fn drop(&mut self) {
+        for handle in &self.parked.handles {
+            if let Some(domain) = handle.0.counts.domain() {
+                domain.uncount_parked_share();
+            }
         }
     }
 }
@@ -1348,14 +1383,14 @@ mod tests {
         let second = first.attached();
         assert!(!domain.holds_parked_share());
 
-        let first_wait = first.park_guard();
+        let first_wait = AckRequiredWait::new([&first]);
         assert_eq!(domain.outstanding_for_ownership_handoff(), 1);
         assert!(domain.holds_parked_share());
         assert!(
             !ingestor.holds_parked_share(),
             "a share counts once, in the domain"
         );
-        let second_wait = second.park_guard();
+        let second_wait = AckRequiredWait::new([&second]);
         drop(first_wait);
         assert!(domain.holds_parked_share());
         drop(second_wait);
@@ -1373,7 +1408,7 @@ mod tests {
         let tracker = Arc::new(AckRootTracker::default());
         let (waiting, _completion) = AckSet::tracked_root(tracker.clone());
         let failing = waiting.attached();
-        let wait = waiting.park_guard();
+        let wait = AckRequiredWait::new([&waiting]);
 
         failing.no_ack("emitter rejected the message");
         assert_eq!(tracker.outstanding(), 0);
@@ -1381,7 +1416,7 @@ mod tests {
         drop(wait);
         assert!(!tracker.holds_parked_share());
 
-        let _wait_without_a_share = waiting.park_guard();
+        let _wait_without_a_share = AckRequiredWait::new([&waiting]);
         assert!(
             !tracker.holds_parked_share(),
             "a root whose outcome is known has no share left to park"
@@ -1682,8 +1717,8 @@ mod shuttle_tests {
     };
 
     use super::{
-        AckCompletion, AckHandle, AckHandoffState, AckOutcome, AckParkGuard, AckRootTracker,
-        AckSet, Ordering, RootCounts,
+        AckCompletion, AckHandle, AckHandoffState, AckOutcome, AckParkGuard, AckRequiredWait,
+        AckRootTracker, AckSet, Ordering, RootCounts,
     };
 
     // Models with more than three tasks have too many interleavings to enumerate, so they sample
@@ -2256,7 +2291,7 @@ mod shuttle_tests {
                     output
                 });
                 let parking = thread::spawn(move || {
-                    let required_wait = AckParkGuard::new([&fanned_payload]);
+                    let required_wait = AckRequiredWait::new([&fanned_payload]);
                     (fanned_payload, required_wait)
                 });
                 let fan_out = thread::spawn(move || {

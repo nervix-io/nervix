@@ -166,7 +166,7 @@ pub(super) struct BranchRuntimeMetrics {
 pub(super) struct PendingMaterializedBatch {
     pub(super) input_relay: RelayName,
     pub(super) batch: Option<RelayRecordBatch>,
-    pub(super) required_wait: Option<AckParkGuard>,
+    pub(super) required_wait: Option<AckRequiredWait>,
 }
 
 pub(super) struct MaterializedBatchWaitContext<'a> {
@@ -191,7 +191,7 @@ pub(super) struct MaterializedDomainHandles<'a> {
 
 impl PendingMaterializedBatch {
     pub(super) fn new(input_relay: RelayName, batch: RelayRecordBatch) -> Self {
-        let required_wait = AckParkGuard::new(batch.acks.iter());
+        let required_wait = AckRequiredWait::new(batch.acks.iter());
         Self {
             input_relay,
             batch: Some(batch),

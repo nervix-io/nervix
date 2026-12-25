@@ -471,7 +471,7 @@ async fn a_reading_at_rest_tells_work_in_motion_from_records_that_wait() {
         "a record on its way waits for no other one"
     );
     let queued_behind_it = record.attached();
-    let waiting_for_a_state = record.park_guard();
+    let waiting_for_a_state = AckRequiredWait::new([&record]);
     let waiting = node.runtime.domain_rest_status(&node.domain);
     assert_eq!(waiting.outstanding_acks, 1);
     assert_eq!(

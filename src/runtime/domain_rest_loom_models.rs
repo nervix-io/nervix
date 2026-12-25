@@ -37,7 +37,7 @@ use super::{
 };
 use crate::{
     runtime::entity_gate::BranchQuiesceDepths,
-    runtime_ack::{AckRootTracker, AckSet},
+    runtime_ack::{AckRequiredWait, AckRootTracker, AckSet},
 };
 
 const TURN_BEHIND_READING: InvariantId =
@@ -239,7 +239,7 @@ fn loom_a_reading_that_finds_a_turn_over_finds_the_share_it_parked() {
         let work = NodeQuiesceWorkGuard::begin(unit.counters.clone());
         let (record, _source) = AckSet::tracked_root(Arc::clone(&unit.roots));
         let turn = spawn(move || {
-            let wait = record.park_guard();
+            let wait = AckRequiredWait::new([&record]);
             drop(work);
             (record, wait)
         });
