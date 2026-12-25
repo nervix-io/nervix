@@ -120,6 +120,7 @@ mod processor_forward;
 mod registry_view_build;
 mod relay_memory;
 mod relay_partition_fanout;
+mod relay_reads;
 mod relay_slicing;
 pub use relay_slicing::RelayCapabilityRefusal;
 mod relocation_commit;
@@ -497,6 +498,9 @@ struct FaultInjectionState {
     /// The execution budgets each node's relay work charges, registered as the node joins its
     /// cluster so a scenario can fill its relay memory at once.
     relay_memory_owners: DashMap<ClusterNodeName, Executor, RandomState>,
+    /// The domains whose relays keep what they hold: from the emitters that read them, or from the
+    /// readers on other nodes. An emitter and a delivery wait for the end of the hold here.
+    held_relay_reads: watch::Sender<relay_reads::HeldRelayReads>,
     /// The owner pauses one buffered batch before it acquires a dispatch permit and loads routes.
     owner_relay_fanout_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     /// The owner of one partition of one relay pauses its first buffered batch the same way, while
@@ -806,6 +810,7 @@ impl Default for FaultInjection {
                 health_round_holds: DashMap::default(),
                 relay_memory_fills: DashMap::default(),
                 relay_memory_owners: DashMap::default(),
+                held_relay_reads: watch::channel(relay_reads::HeldRelayReads::default()).0,
                 owner_relay_fanout_pauses: DashMap::default(),
                 owner_relay_partition_fanout_pauses: DashMap::default(),
                 owner_relay_fanout_delays: DashMap::default(),

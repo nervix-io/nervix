@@ -347,6 +347,24 @@ impl ConfiguredFaultInjection {
     ) {
     }
 
+    pub(in crate::runtime) fn emitter_reads_are_held(&self, _domain: &DomainName) -> bool {
+        false
+    }
+
+    pub(in crate::runtime) fn emitter_reads_change(
+        &self,
+        _domain: &DomainName,
+        _held: bool,
+    ) -> std::future::Pending<()> {
+        std::future::pending()
+    }
+
+    pub(in crate::runtime) async fn wait_while_relay_forwards_are_held(
+        &self,
+        _domain: &DomainName,
+    ) {
+    }
+
     pub(in crate::runtime) async fn pause_owner_relay_fanout_if_armed(&self, _domain: &DomainName) {
     }
 

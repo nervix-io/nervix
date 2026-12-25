@@ -98,6 +98,10 @@ impl ForwardRun {
         let part = self.part.part();
         loop {
             nervix_primitives::task::consume_budget().await;
+            self.dispatcher
+                .fault_injection
+                .wait_while_relay_forwards_are_held(&self.domain)
+                .await;
             let Forward {
                 batch,
                 slot,

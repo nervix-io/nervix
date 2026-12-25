@@ -1604,6 +1604,9 @@ impl EmitterTaskLoop<'_> {
                 self.state.keepalive.clear();
             }
             let retry_active = self.state.retry.is_active();
+            let reads_held = self
+                .fault_injection
+                .emitter_reads_are_held(&self.context.domain);
             let next = if clock_unreadable {
                 // The cadence's logical deadlines wait for the clock to change; the keepalive beat
                 // alone stays, so the acknowledgements the emitter holds stay alive.
@@ -1622,13 +1625,17 @@ impl EmitterTaskLoop<'_> {
                     .state
                     .keepalive
                     .wake(self.state.wake(self.context), retry_active);
-                let receive_input = self.state.receives_input(self.held_messages.held());
+                let receive_input =
+                    !reads_held && self.state.receives_input(self.held_messages.held());
                 futures_util::future::Either::Right(
                     self.interaction.next_with_input(wake, receive_input),
                 )
             };
             let work = nervix_primitives::select! {
                 biased;
+                () = self
+                    .fault_injection
+                    .emitter_reads_change(&self.context.domain, reads_held) => continue,
                 work = next => work,
                 policy = wait_for_emitter_flush_policy(flush_policy_updates) => {
                     self.apply_flush_policy(&policy);
