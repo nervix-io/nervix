@@ -314,9 +314,10 @@ fn bolero_endpoint_request_and_frame_metadata_retain_and_project_exactly() {
                 position: None,
             };
             assert_retained_and_projected(
-                IngestorEntityKind::Http(HttpIngestorEntity::Endpoint)
-                    .capabilities()
-                    .metadata,
+                nervix_models::IngestorEntityCapabilities::of(IngestorEntityKind::Http(
+                    HttpIngestorEntity::Endpoint,
+                ))
+                .metadata,
                 row,
                 &request.expected(),
                 &request.headers,
@@ -335,9 +336,10 @@ fn bolero_endpoint_request_and_frame_metadata_retain_and_project_exactly() {
                 position: None,
             };
             assert_retained_and_projected(
-                IngestorEntityKind::Websockets(WebsocketsIngestorEntity::Endpoint)
-                    .capabilities()
-                    .metadata,
+                nervix_models::IngestorEntityCapabilities::of(IngestorEntityKind::Websockets(
+                    WebsocketsIngestorEntity::Endpoint,
+                ))
+                .metadata,
                 row,
                 &frame.expected(),
                 &frame.header_pairs,

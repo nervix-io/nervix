@@ -36,10 +36,12 @@ use std::num::NonZeroUsize;
 use arch_into::ArchInto as _;
 use async_nats::{ConnectOptions, ServerAddr};
 use error_stack::ResultExt as _;
-use meticulous::OptionExt as _;
-use nervix_connector::{client_config_value, client_tls_paths, optional_client_config_value};
+use nervix_connector::{ClientConfigReader, ClientConfigReaderExt as _, client_tls_paths};
+use nervix_connector_nats_declarations::{
+    ADDR, CREDENTIALS_FILE, MAX_MESSAGE_SIZE, NKEY_SEED, NatsDeclarations, TOKEN,
+};
 use nervix_execution::Executor;
-use nervix_models::{ClientConfigEntry, ConnectorKind, NATS_MAX_MESSAGE_SIZE_KEY};
+use nervix_models::{ClientConfigEntry, ConnectorKind};
 use thiserror::Error;
 
 mod authentication;
@@ -53,8 +55,8 @@ pub(crate) enum NatsClientOptionsError {
     #[error("invalid {connector} client configuration", connector = ConnectorKind::Nats)]
     Configuration,
     #[error(
-        "'max_message_size' must be a positive byte count within a single buffer's allocation \
-         limit"
+        "'{key}' must be a positive byte count within a single buffer's allocation limit",
+        key = MAX_MESSAGE_SIZE.name
     )]
     ReceiveSize,
     #[error("failed to parse the {connector} server address", connector = ConnectorKind::Nats)]
@@ -80,24 +82,23 @@ impl NatsClientOptions {
         executor: &Executor,
         config: &[ClientConfigEntry],
     ) -> error_stack::Result<Self, NatsClientOptionsError> {
-        let schema = ConnectorKind::Nats
-            .client()
-            .assured("NATS declares its configured client")
-            .config;
-        schema
+        let reader = ClientConfigReader::for_connector::<NatsDeclarations>(config);
+        reader
+            .schema()
             .validate_rendered(config)
             .change_context(NatsClientOptionsError::Configuration)?;
-        let max_message_size = receive_size(config)?;
-        let address = client_config_value(config, "addr", ConnectorKind::Nats)
+        let max_message_size = receive_size(reader)?;
+        let address = reader
+            .required_config(&ADDR)
             .change_context(NatsClientOptionsError::Configuration)?;
         let address = address
             .parse::<ServerAddr>()
             .change_context(NatsClientOptionsError::Address)?;
-        let mut options = if let Some(token) = optional_client_config_value(config, "token") {
+        let mut options = if let Some(token) = reader.optional(&TOKEN) {
             ConnectOptions::new().token(token.to_owned())
-        } else if let Some(seed) = optional_client_config_value(config, "nkey_seed") {
+        } else if let Some(seed) = reader.optional(&NKEY_SEED) {
             authentication::nkey_options(seed).change_context(NatsClientOptionsError::NkeySeed)?
-        } else if let Some(path) = optional_client_config_value(config, "credentials_file") {
+        } else if let Some(path) = reader.optional(&CREDENTIALS_FILE) {
             credentials::options(executor, path.to_owned()).await?
         } else {
             ConnectOptions::new()
@@ -105,7 +106,7 @@ impl NatsClientOptions {
         options = options
             .ordered_headers()
             .require_tls(address.tls_required());
-        let tls = client_tls_paths(config);
+        let tls = client_tls_paths(reader);
         let tls_files = NatsTlsFiles::new(tls.clone(), executor.clone());
         if let Some(ca_file) = tls.ca_file {
             options = options.add_root_certificates(ca_file);
@@ -156,9 +157,10 @@ fn client_receive_failure(
 }
 
 pub(crate) fn receive_size(
-    config: &[ClientConfigEntry],
+    reader: ClientConfigReader<'_>,
 ) -> error_stack::Result<NonZeroUsize, NatsClientOptionsError> {
-    let value = client_config_value(config, NATS_MAX_MESSAGE_SIZE_KEY, ConnectorKind::Nats)
+    let value = reader
+        .required_config(&MAX_MESSAGE_SIZE)
         .change_context(NatsClientOptionsError::ReceiveSize)?;
     let size = value
         .parse::<NonZeroUsize>()

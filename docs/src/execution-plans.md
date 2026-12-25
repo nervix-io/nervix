@@ -182,6 +182,19 @@ the broker topic's partition count without deriving a key from branch identity. 
 plans always hold an expression. The evaluated key, partition and group remain with the retained
 payload through packing and retries.
 
+A deduplicator's, reorderer's or correlator's processor specification binds its named key schema
+once during registry validation and lowers its `INHERIT` and ordered `SET` construction into a
+typed key plan: the resolved key schema in declaration order (with every field's exact type,
+nullability and sensitivity, including nested `ARRAY` and `VEC` combinations) and the compiled key
+program, or on a correlator one independent program per side (`left` and `right`, neither able to
+read the other side). Node-local binding compiles each key program against the installed input and
+key schemas once per revision; data-plane tasks evaluate the compiled key directly and never read
+the Model. The schema fingerprint for deduplicator state includes the key schema's field names and
+types in declaration order, so renaming a key field or changing its construction changes execution
+identity and takes the `ENTITY_PAUSE` or `SCHEMA_CHANGE` path that purges remembered keyspaces
+(or, for a reorderer, flushes held rows under their admitting key before installing the new plan),
+while label-only edits to the key schema preserve execution identity and retained state.
+
 An inferencer's specification carries its execution mode, one message at a time or batched, which
 registry validation derived from the tensor declarations, and its optional state specification.
 Every inferencer lowers to one processor template and one branch operation, with or without state.

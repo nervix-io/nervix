@@ -104,6 +104,7 @@ pub(crate) mod codec_properties;
 #[cfg(test)]
 pub(crate) mod crafted_streams;
 mod decimal_digits;
+pub(crate) use decimal_digits::rows_beyond_decimal_digits;
 mod duration;
 #[cfg(test)]
 mod duration_codec_properties;
@@ -876,10 +877,7 @@ impl CompiledSchema {
                 .iter()
                 .map(|field| WasmProcessorField {
                     name: field.name.clone(),
-                    ty: WasmProcessorType::try_from(&field.ty).assured(
-                        "the registry refuses a WASM processor whose schemas hold a DECIMAL \
-                         before any plan is built from its Model",
-                    ),
+                    ty: WasmProcessorType::from(&field.ty),
                     optional: field.optional,
                 })
                 .collect(),

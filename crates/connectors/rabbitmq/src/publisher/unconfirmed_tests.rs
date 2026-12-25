@@ -12,11 +12,11 @@ use std::time::Duration;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    BrokerPublishingMode, DeadlineElapsed, EmitterFinish, EmitterRecord, EmitterResume,
-    EmitterWriteError,
+    BrokerPublishingMode, ClientConfigKey, DeadlineElapsed, EmitterFinish, EmitterRecord,
+    EmitterResume, EmitterWriteError,
 };
 use nervix_models::{
-    ClientConfigEntry, DeadlineKey, ExternalErrorCode, MessageErrorOperation, RejectedErrorClass,
+    ClientConfigEntry, ExternalErrorCode, MessageErrorOperation, RejectedErrorClass,
 };
 
 use super::{
@@ -240,7 +240,7 @@ async fn a_no_ack_round_trip_the_broker_never_answers_fails_the_write_within_tim
         .assured("the elapsed deadline stays the typed cause");
     assert_eq!(
         (elapsed.key, elapsed.bound),
-        (DeadlineKey::Timeout, Duration::from_millis(100))
+        (&ClientConfigKey::TIMEOUT, Duration::from_millis(100))
     );
     assert_eq!(
         emitter_description(&failure).as_deref(),

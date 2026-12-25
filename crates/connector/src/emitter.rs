@@ -1236,7 +1236,9 @@ impl<T: Unpin> Future for EmitterLifecycleStep<'_, T> {
 ///
 /// Opening performs local configuration and TLS preparation only. Transport acquisition belongs to
 /// `resume`, so a transient failure can never require another construction or lease.
-pub trait EmitterConnector: EmitterLifecycle + Sized {
+pub trait EmitterConnector:
+    nervix_connector_declarations::ConnectorDeclarations + EmitterLifecycle + Sized
+{
     const KIND: nervix_models::EmitterEntityKind;
     type Plan: Send;
 

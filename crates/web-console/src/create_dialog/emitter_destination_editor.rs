@@ -12,8 +12,8 @@
 
 use leptos::prelude::*;
 use nervix_models::{
-    EmitterBodyForm, EmitterEntityKind, HTTP_RESPONSE_ARM_CLAUSE, OptionDeclaration, OptionForm,
-    OptionPresence, OptionValue, OtelAggregationTemporality,
+    EmitterBodyForm, EmitterEntityCapabilities, EmitterEntityKind, HTTP_RESPONSE_ARM_CLAUSE,
+    OptionDeclaration, OptionForm, OptionPresence, OptionValue, OtelAggregationTemporality,
 };
 
 use super::{
@@ -49,11 +49,11 @@ pub(super) fn EmitterDestinationEditor(
             <Show when=move || signals.emitter.with(|draft| draft.destination.reference.as_ref().is_some_and(|reference| !reference.is_current())) fallback=|| ()>
                 <p class="create-reference-invalid">"This reference belongs to a changed context. Select it again."</p>
             </Show>
-            {move || match signals.emitter.get().destination.kind.and_then(|kind| kind.capabilities().locator) {
+            {move || match signals.emitter.get().destination.kind.and_then(|kind| EmitterEntityCapabilities::of(kind).locator) {
                 Some(locator) => view! { <EmitterText label=locator.keywords class_name="create-emitter-locator" signals=signals read=|draft| draft.destination.locator.clone() write=|draft, value| draft.destination.locator = value /> }.into_any(),
                 None => ().into_any(),
             }}
-            <For each={move || match signals.emitter.get().destination.kind { Some(kind) => kind.capabilities().options.to_vec(), None => Vec::new() }} key=|option| option.keywords children=move |option| view! {
+            <For each={move || match signals.emitter.get().destination.kind { Some(kind) => EmitterEntityCapabilities::of(kind).options.to_vec(), None => Vec::new() }} key=|option| option.keywords children=move |option| view! {
                 <section class="create-emitter-option" data-option=option.keywords>
                     <EmitterOption option=option signals=signals request_tx=request_tx session_generation=session_generation />
                 </section>
@@ -200,11 +200,11 @@ fn EmitterPayloadEditor(
 ) -> impl IntoView {
     view! {
         <fieldset class="create-field create-emitter-body"><legend>"Payload"</legend>
-            <Show when=move || signals.emitter.get().destination.kind.is_some_and(|kind| matches!(kind.capabilities().body, EmitterBodyForm::Codec | EmitterBodyForm::CodecOrWithoutBody)) fallback=|| ()>
+            <Show when=move || signals.emitter.get().destination.kind.is_some_and(|kind| matches!(EmitterEntityCapabilities::of(kind).body, EmitterBodyForm::Codec | EmitterBodyForm::CodecOrWithoutBody)) fallback=|| ()>
                 <button type="button" data-body="codec" class:active=move || signals.emitter.get().body == Some(BodyChoice::Codec) disabled=move || signals.progress.get().is_pending()
                     on:click=move |_| { signals.emitter.update(|draft| draft.choose_body(BodyChoice::Codec)); signals.edit(); }>"ENCODE USING"</button>
             </Show>
-            <Show when=move || signals.emitter.get().destination.kind.is_some_and(|kind| kind.capabilities().body == EmitterBodyForm::CodecOrWithoutBody) fallback=|| ()>
+            <Show when=move || signals.emitter.get().destination.kind.is_some_and(|kind| EmitterEntityCapabilities::of(kind).body == EmitterBodyForm::CodecOrWithoutBody) fallback=|| ()>
                 <button type="button" data-body="without-body" class:active=move || signals.emitter.get().body == Some(BodyChoice::WithoutBody) disabled=move || signals.progress.get().is_pending()
                     on:click=move |_| { signals.emitter.update(|draft| draft.choose_body(BodyChoice::WithoutBody)); signals.edit(); }>"WITHOUT BODY"</button>
             </Show>

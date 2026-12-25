@@ -15,21 +15,26 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_connector::{ClientConfigError, OfflineClientConfigError, client_config_value};
-use nervix_models::{ClientConfigEntry, ConnectorKind, POSTGRES_ADDRESS_KEY};
+use nervix_connector::{
+    ClientConfigError, ClientConfigReader, ClientConfigReaderExt as _, OfflineClientConfigError,
+};
+use nervix_connector_postgres_declarations::{ADDR, PostgresDeclarations};
+use nervix_models::ClientConfigEntry;
 
 /// Parse the current address without opening a connection or resolving its host.
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    let address = client_config_value(config, POSTGRES_ADDRESS_KEY, ConnectorKind::Postgres)
-        .change_context(OfflineClientConfigError::key(POSTGRES_ADDRESS_KEY))?;
-    match crate::table::connect_options(&address, config) {
+    let reader = ClientConfigReader::for_connector::<PostgresDeclarations>(config);
+    let address = reader
+        .required_config(&ADDR)
+        .change_context(OfflineClientConfigError::key(ADDR.name))?;
+    match crate::table::connect_options(address, reader) {
         Ok(_) => Ok(()),
         Err(report) => {
             let key = match report.downcast_ref::<ClientConfigError>() {
                 Some(ClientConfigError::InvalidDeadline { key }) => *key,
-                _ => POSTGRES_ADDRESS_KEY,
+                _ => ADDR.name,
             };
             Err(report.change_context(OfflineClientConfigError::key(key)))
         }
@@ -63,7 +68,7 @@ mod tests {
     #[test]
     fn offline_driver_refusal_keeps_the_configuration_error_beneath_the_key() {
         let config = [ClientConfigEntry {
-            key: POSTGRES_ADDRESS_KEY.to_string(),
+            key: ADDR.name.to_string(),
             value: "postgresql://user:fixture-secret@localhost/events?sslmode=disable&port=invalid"
                 .to_string(),
         }];

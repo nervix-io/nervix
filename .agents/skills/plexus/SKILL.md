@@ -919,6 +919,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - A `DURATION` UDF argument or result is a `DurationColumn` (`VecDurationColumn` for a list) in the
   Roto signature. Compute with its own operations and write a constant with a unit function such as
   `seconds(30)`; see `User-Defined Functions` → `Roto column operations`.
+- A `DECIMAL<p, s>` UDF argument or result is a `DecimalColumn` in Roto. Use
+  `VecDecimalColumn` for a flat list. To return different digits, call `rescale` with the
+  declared precision, scale and rounding mode. [Decimal Columns](../../../docs/src/udfs.md#decimal-columns)
+- A WASM guest receives exact Arrow decimal columns and lists. An oversized decimal the guest
+  emits goes to the validation error arms of that output route. [WASM Processor Guests](../../../docs/src/wasm-processor-guests.md#batch-envelope)
 - Include Roto `test` blocks with every agent-generated UDF. Creation runs those tests and rejects
   the UDF without persisting it when any test rejects.
 - Select `PARAMETRIZED BY <parametrizer>` or `UNPARAMETRIZED` explicitly. Normal processors preserve

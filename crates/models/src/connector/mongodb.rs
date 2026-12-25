@@ -36,23 +36,7 @@ use crate::{
     StoreEncoding, StoreEncodings, StorePrecision, StoreScalar,
 };
 
-configured_client!(MongoDb: pooled, config CLIENT_CONFIG, CreateClientMongoDb => MongoDbConfigEntry);
-
-/// The current keys this connector reads, shared by validation, completion and inspection.
-const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
-    ClientConfigSchema::new(
-        &[
-            K::required("addr", V::DriverAddress),
-            K::optional("database", V::String),
-            K::TLS_CA,
-            K::TLS_CERT,
-            K::TLS_KEY,
-        ],
-        &[],
-        &[],
-    )
-};
+configured_client!(MongoDb: pooled, CreateClientMongoDb => MongoDbConfigEntry);
 
 pub type MongoDbValueMapping = EmitterValueMapping;
 
@@ -297,7 +281,6 @@ impl EmitterDeclaration for MongoDbCollectionEmitter {
             ]),
         }],
         envelope: &[],
-        properties: &[],
         external_code: Some(MONGODB_ERROR_CODES),
         bounds: MONGODB_BOUNDS,
     };

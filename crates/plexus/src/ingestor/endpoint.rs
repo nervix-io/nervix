@@ -15,7 +15,8 @@
 
 use chumsky::prelude::*;
 use nervix_models::{
-    EndpointIngestMode, EndpointName, IngestDeliveryKind, IngestQuiesceMode, IngestorEntityModel,
+    EndpointIngestMode, EndpointName, IngestDeliveryKind, IngestQuiesceMode,
+    IngestorEntityCapabilities, IngestorEntityModel,
 };
 
 use super::delivery::{endpoint_quiesce_clause, no_ack, rate_limits_in};
@@ -62,7 +63,7 @@ pub(super) fn mode<'src>()
 /// either mode is refused as its entity declares.
 pub(super) fn intake<'src, S: IngestorEntityModel>()
 -> impl Parser<'src, &'src [Token], EndpointIntake, extra::Err<ParseError<'src>>> + Clone {
-    let declared = S::KIND.capabilities().quiesce;
+    let declared = IngestorEntityCapabilities::of(S::KIND).quiesce;
     let unacknowledged = no_ack()
         .to(EndpointIngestMode::NoAck)
         .then_ignore(rate_limits_in::<S>(IngestDeliveryKind::NoAck))
