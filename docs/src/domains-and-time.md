@@ -558,6 +558,11 @@ leaves its regular copies. A `STOP` or a move cuts them all the same, whatever w
 source that waits for their acknowledgement sends them again, and a `MODE NO ACK` source loses them
 ([Held Rows When A Node Is Lost](processors.md#held-rows-when-a-node-is-lost)).
 
+Of a WASM guest a `SYNC` covers what the guest [saved of
+itself](wasm-state.md#what-survives-a-failure) after each of its callbacks. Input that a guest keeps
+for later without putting it into its save is in no copy. If the guest is lost, a source that waits
+for the acknowledgement of that input sends it again, and a `MODE NO ACK` source loses it.
+
 Some states have no saved form, so neither the schedule nor a `SYNC` saves them. The last line of
 the answer names each graph node that keeps one, and the statement succeeds beside it:
 
