@@ -2313,7 +2313,13 @@ revision that leaves the relay's domain as it is installs no route, so the sende
 revision its node has applied as well. The batch then goes along the route in force and names that
 later revision, so two nodes that follow different graphs never pass a batch to and fro. The wait
 ends with the delivery's admission bound, and at once when the sender's node stops or the batch's
-producer ends. The rows then fail.
+producer ends. It also ends at once while an installation of the sender's node in that domain waits
+for work in hand, because the installation brings the next route only after that work, and the work
+can stand behind this batch. In each of these cases the rows fail. Such a wait arises where a node
+catches up on a change it had missed, ends an entity a statement drops while it works, or stops the
+domain's whole execution. A coordinated change commits once the parts it ends hold nothing, so its
+installation has none ([Dispatch-gate
+engagement](data-plane-concurrency.md#dispatch-gate-engagement)).
 
 Two such holds never wait for each other: a receiver holds a batch for a revision it has yet to
 install, while every delivery its own node still has on its way names an earlier one. No delivery

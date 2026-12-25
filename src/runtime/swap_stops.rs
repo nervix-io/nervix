@@ -39,6 +39,7 @@ use error_stack::ResultExt as _;
 use super::{
     entity_gate::EntityGateHold,
     entity_swap_restore::{EntitySwapJournal, EntitySwapStep, IngestorSwap},
+    installation_wait::BusyEnd,
     *,
 };
 
@@ -287,6 +288,10 @@ impl Runtime {
                 }
                 identities.install(self, revision, reader, journal);
             }
+            // The reader has everything it will get, and ends once that went on. It can wait for
+            // this node's next route, or behind a batch that does.
+            let _waiting =
+                self.wait_for_reader_end(domain, reader, &units, stops.held_row_ordering(reader));
             if let Err(error) = self
                 .stop_swapped_reader(domain, revision, stops, reader, &units, journal)
                 .await
@@ -301,6 +306,28 @@ impl Runtime {
             holds,
             outcome: Ok(()),
         }
+    }
+
+    /// Says that this node waits for the end of `units` of `reader` when one of them can wait for
+    /// work in hand. `held_rows` tells whether the rows a reorderer holds back leave with its end.
+    fn wait_for_reader_end(
+        &self,
+        domain: &DomainName,
+        reader: &NodeRef,
+        units: &[Unit],
+        held_rows: HeldRowOrdering,
+    ) -> Option<BusyEnd<'_>> {
+        for unit in units {
+            if held_rows == HeldRowOrdering::Ends {
+                return Some(self.wait_for_busy_end(domain));
+            }
+            let unit = DomainNodeUnitRef::new(reader.clone().in_domain(domain), *unit);
+            let waiting = self.wait_for_unit_end(&unit);
+            if waiting.is_some() {
+                return waiting;
+            }
+        }
+        None
     }
 
     /// Stops `units` of `reader`, which all run on this node. Nothing new reaches them, because the

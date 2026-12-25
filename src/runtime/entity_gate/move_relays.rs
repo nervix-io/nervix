@@ -299,6 +299,20 @@ impl Drop for NodeQuiesceInputs {
 }
 
 impl NodeQuiesceCounters {
+    /// Whether a relay handed this graph node a batch that the node has not taken. The node counts a
+    /// batch among its work before it takes it, so a reading of this and then of that work misses
+    /// none.
+    pub(in crate::runtime) fn has_unread_batches(&self) -> bool {
+        for reader in self.inputs.readers.load().iter() {
+            for queue in &reader.queues {
+                if queue.backlog.len() > 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// The batches `relays` queued for this graph node and it has not taken. The node counts a batch
     /// among its work before it takes it, so a reading of this count and then of that work misses
     /// none.

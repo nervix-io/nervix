@@ -9,7 +9,8 @@
 //!   revision confirmed that route for an owner that had given the batch back.
 //! - **Depends on.** The relay part's channel to its owner, the unit's gates and routes, the remote
 //!   dispatcher and its report of how many rows the owner admitted, the interconnect's report of
-//!   whether membership lists that owner, and whether this node's intake closed because it stops.
+//!   whether membership lists that owner, whether this node's intake closed because it stops, and
+//!   whether an installation in the relay's domain waits for work in hand.
 //! - **Must not know.** Plexus text, placement policy, transactions or connector internals.
 //!
 //! Such a delivery holds no permit of a gate: it only starts none while a gate is closed. One that is
@@ -198,8 +199,9 @@ impl RelayBoundaryServices {
             // The owner holds nothing of these rows, and this node's route still leads to it. Where
             // they can go shows once this node installed the graph that settles whose the unit is,
             // which every node does on its own. The delivery waits for that within its admission
-            // bound, unless this node is stopping. It keeps its turn meanwhile, so the batches
-            // behind it stay behind it. No installation waits for the turn.
+            // bound, unless this node is stopping or that installation itself waits for work in
+            // hand. It keeps its turn meanwhile, so the batches behind it stay behind it. No
+            // installation waits for the turn.
             let standstill = if RemoteDispatchError::receiver_left(&error) {
                 // The owner left the cluster. Failover publishes the route that replaces it.
                 let end = dispatcher
@@ -208,9 +210,20 @@ impl RelayBoundaryServices {
                 Some(end)
             } else if let RemoteDispatchError::OwnedElsewhere { .. } = error.current_context() {
                 // The owner runs a newer graph, which gives the unit to another node. This node may
-                // also skip that graph and go on to one that gives the unit back.
+                // also skip that graph and go on to one that gives the unit back. Either way its
+                // next route comes with an installation, which must not wait for this delivery.
                 let later_route = runtime.later_owner_route(part.unit(), followed);
-                Some(dispatcher.stand_still(later_route, channel, deadline).await)
+                let standstill = dispatcher.stand_still(later_route, channel, deadline);
+                nervix_primitives::select! {
+                    biased;
+                    end = standstill => Some(end),
+                    () = runtime.installation_waits_for_work(domain) => {
+                        error = error.change_context(RemoteDispatchError::NoRouteBeforeWorkEnds {
+                            target: owner_node.clone(),
+                        });
+                        None
+                    }
+                }
             } else {
                 None
             };

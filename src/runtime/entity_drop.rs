@@ -354,7 +354,15 @@ impl Runtime {
                 }
             };
             discarded.counts.extend(released.into_discarded(entity));
-            self.stop_message_error_routes_of_node(domain, entity).await;
+            {
+                // An error route publishes what it took before it ends, and that can wait for this
+                // node's next route.
+                let _waiting = self.wait_for_counted_work(&DomainNodeUnitRef::new(
+                    entity.clone().in_domain(domain),
+                    Unit::SINGLE,
+                ));
+                self.stop_message_error_routes_of_node(domain, entity).await;
+            }
             self.forget_dropped_entity(domain, entity);
         }
         self.withdraw_dropped_destinations(domain, dropped);
@@ -510,7 +518,11 @@ impl Runtime {
         let owner = NodeUnitRef::new(entity.clone(), Unit::SINGLE);
         self.withdraw_dropped_unit(domain, installed, &owner);
         // The reingestor's routes publish what they already built, as an entry point's routes do
-        // when it ends, with no limit of their own.
+        // when it ends, with no limit of their own. That can wait for this node's next route.
+        let _waiting = self.wait_for_counted_work(&DomainNodeUnitRef::new(
+            entity.clone().in_domain(domain),
+            Unit::SINGLE,
+        ));
         for route in routes {
             nervix_primitives::task::consume_budget().await;
             route.stop(RouteStop::Finish).await;

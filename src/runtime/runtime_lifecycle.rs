@@ -255,6 +255,7 @@ impl Runtime {
                 stop_ledgers_changed: Notify::new(),
                 drop_ledgers: DashMap::default(),
                 reingestor_discards: DashMap::default(),
+                busy_ends: watch::channel(installation_wait::BusyEnds::default()).0,
                 applied_runtime_revisions: watch::channel(
                     entity_drop::AppliedRuntimeRevisions::default(),
                 )
@@ -1079,6 +1080,9 @@ impl Runtime {
             endpoints,
             parametrized: route_stop,
         } = routes;
+        // No later route of the domain comes here before everything below ended, so a batch that
+        // waits for one lets go of its rows.
+        let _waiting = self.wait_for_busy_end(domain);
         // An enforced stop also gives its emitters no time to finish, and leaves the last snapshot
         // of every branch state as it was.
         let enforced = self

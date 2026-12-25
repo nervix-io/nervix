@@ -166,6 +166,9 @@ pub(in crate::runtime) struct RuntimeInner {
     /// applied yet, or that an earlier run applied, from one this run can answer.
     pub(in crate::runtime) applied_runtime_revisions:
         watch::Sender<entity_drop::AppliedRuntimeRevisions>,
+    /// The domains in which this node waits for the end of something that has work in hand. No
+    /// relay route is installed here before such an end, so a batch that waits for one lets go.
+    pub(in crate::runtime) busy_ends: watch::Sender<installation_wait::BusyEnds>,
     /// The signal by which a drop asks every task of one reingestor to destroy itself, created
     /// when its first task starts and taken by the drop.
     pub(in crate::runtime) reingestor_discards: DashMap<

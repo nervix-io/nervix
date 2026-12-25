@@ -271,6 +271,13 @@ pub(super) enum RemoteDispatchError {
     /// on, and this node is stopping, so the delivery awaits no other route.
     #[error("this node is stopping, so it awaits no route that replaces node '{target}'")]
     NoRouteWhileStopping { target: ClusterNodeName },
+    /// The receiver gave the delivery back, and this node installs its next route only after work
+    /// it has in hand ended. That work can be this delivery, or wait behind it.
+    #[error(
+        "this node installs the route that replaces node '{target}' only after work it has in \
+         hand ended, so the delivery awaits no route"
+    )]
+    NoRouteBeforeWorkEnds { target: ClusterNodeName },
     #[error("failed to cancel relay delivery {sequence} on node '{target}'")]
     AdmissionCancellation {
         target: ClusterNodeName,
@@ -335,6 +342,7 @@ impl RemoteDispatchError {
             | Self::ReceiverRouteWithdrawn { .. }
             | Self::AdmissionTotalTimeout { .. }
             | Self::NoRouteWhileStopping { .. }
+            | Self::NoRouteBeforeWorkEnds { .. }
             | Self::AdmissionCancellation { .. }
             | Self::AdmissionIndeterminate { .. }
             | Self::AdmissionNonTerminal { .. }

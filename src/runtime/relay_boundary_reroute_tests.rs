@@ -9,7 +9,8 @@
 //!   Also that a delivery waits, holding up no hold, when its owner left before it got there, or
 //!   gave it back because another node owns the unit by now. It goes on along the route that
 //!   replaces the owner, or to that owner again once it returned or a later revision kept it, and
-//!   it fails only when its admission bound passes or its node is stopping.
+//!   it fails only when its admission bound passes, its node is stopping, or the node installs its
+//!   next route only after work it has in hand.
 //! - **Depends on.** The runtime relay boundary, a loopback cluster, authenticated loopback
 //!   transports between two nodes and the runtime test fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -625,6 +626,67 @@ async fn a_stopping_node_fails_a_batch_its_owner_gives_back_at_once() {
         reason.contains("this node is stopping")
             && reason.contains("another node owns the relay by now"),
         "the failure names the stop and why the owner took nothing: {reason}"
+    );
+    former.stop_with_nothing_more().await;
+}
+
+/// An installation ends the parts it replaces before it installs the next routes. While this node
+/// waits for such a part to finish its work, a batch that was given back awaits no route and fails at
+/// once, whichever of the two came first, and the failure says why. What this node waits for in
+/// another domain does not concern the batch.
+#[rstest::rstest]
+#[case::which_it_does_already(true)]
+#[case::which_begins_later(false)]
+#[nervix_primitives::test]
+async fn a_batch_given_back_fails_while_an_installation_waits_for_work_in_hand(
+    #[case] waits_already: bool,
+) {
+    let ForwardingNode {
+        node,
+        services,
+        mut former,
+    } = ForwardingNode::start().await;
+    let _elsewhere = node.runtime.wait_for_busy_end(&domain("other"));
+    let mut waiting = None;
+    if waits_already {
+        waiting = Some(node.runtime.wait_for_busy_end(&domain("default")));
+    }
+    let (batch, _acks, completion) = acknowledged_batch();
+    let forward = spawn_forward(&node.runtime, &services, batch);
+    let taken = former.take_next().await;
+    former.give_back(taken).await;
+    if waiting.is_none() {
+        sleep(Duration::from_millis(200)).await;
+        assert!(
+            !forward.is_finished(),
+            "the batch waits for its route while the node waits for work of another domain alone"
+        );
+        waiting = Some(node.runtime.wait_for_busy_end(&domain("default")));
+    }
+
+    let unadmitted = timeout(HANG_GUARD, forward)
+        .await
+        .expect("a batch that stands in the way of its own route awaits none")
+        .expect("the delivery task joins")
+        .expect_err("nothing replaces the route while the installation waits");
+    drop(waiting);
+
+    assert_eq!(unadmitted.rows.batch.batch().num_rows(), 1);
+    assert!(
+        matches!(
+            unadmitted.cause.downcast_ref::<RemoteDispatchError>(),
+            Some(RemoteDispatchError::NoRouteBeforeWorkEnds { .. })
+        ),
+        "{:#}",
+        unadmitted.cause
+    );
+    let AckOutcome::NoAck(reason) = completion.wait().await else {
+        panic!("a batch that awaits no route fails its record");
+    };
+    assert!(
+        reason.contains("only after work it has in hand ended")
+            && reason.contains("another node owns the relay by now"),
+        "the failure names the installation and why the owner took nothing: {reason}"
     );
     former.stop_with_nothing_more().await;
 }

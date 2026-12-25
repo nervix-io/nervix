@@ -635,18 +635,24 @@ schedule the domain runs:
   it. Each finishes the work in its hands into relays nobody holds yet. An ingestor unit whose rows
   reach no relay the swap holds stops under the swap's hold, so its intake ends no sooner than the
   swap needs.
-- Then the swap stops each reingestor it replaces where it runs, in the order rows flow through
-  them. It holds that reingestor's input relays and waits for what entered them; the reingestor
-  drains the input it already received and flushes its output into its routes, and its routes
-  finish their deliveries into relays the swap does not hold yet.
-- Then it engages its main hold over every relay it holds, force-flushes the domain and replaces
-  the rest of what it changes.
+- Then the swap stops every reader it replaces where it runs, a processor, a reingestor or an
+  emitter, in the order rows flow through them. It holds that reader's input relays and waits for
+  what entered them; the reader runs the input it already received and flushes its output into its
+  routes, and its routes finish their deliveries into relays the swap does not hold yet.
+- Then it engages its main hold over every relay it holds, force-flushes the domain, replaces the
+  rest of what it changes and installs the routes to the relays' owners.
 
 A domain's graph has no loops, so this order always exists, and no stop waits for a hold its own
 swap engaged. A part the swap replaces or moves stops under the state identity the new revision
 gives it, as it would under the main hold, so the last branch snapshot it writes is the one its
 replacement reads. An ingestor whose unit layout changes stops under the identity installed
 before the swap, since a unit the new layout removes has none afterwards.
+
+Until the swap installs its routes, a part that stops still follows the graph before it. On a node
+that catches up on a change it had missed, a relay's former owner may already run the newer graph
+and give a batch back. Such a batch waits for this node's next route only while no stop of the
+installation waits for work in hand; otherwise its rows fail ([Cancellation And Branch
+Changes](interconnect.md#cancellation-and-branch-changes)).
 
 The force flush of an entity swap covers the domain's full current execution graph, as engaging any
 entity gate does ([Transaction Quiescence](transaction-quiescence.md)), on every node that applies

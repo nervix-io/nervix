@@ -359,6 +359,8 @@ checks = [
   "runtime::relay_part::shuttle_tests::shuttle_an_owners_move_ends_the_ways_of_its_own_partition_alone",
   "runtime::relay_receiving::shuttle_tests::shuttle_a_held_delivery_ends_with_the_change_its_route_came_from",
   "runtime::relay_receiving::shuttle_tests::shuttle_batches_given_back_go_on_with_the_next_revision",
+  "runtime::installation_wait::shuttle_tests::shuttle_a_batch_in_the_way_of_an_installation_always_learns_of_its_wait",
+  "runtime::installation_wait::shuttle_tests::shuttle_an_installation_finds_the_batch_its_unit_takes_meanwhile",
   "runtime::domain_execution::shuttle_tests::shuttle_a_reader_observes_one_complete_typed_routing_revision",
   "runtime::domain_execution::shuttle_tests::shuttle_a_routing_published_between_a_waiters_check_and_its_wait_is_never_missed",
   "runtime::emitter_record_writes::shuttle_tests::shuttle_a_cancelled_attempt_leaves_each_member_to_resolve_once",

@@ -303,6 +303,7 @@ mod ingestion_time;
 mod ingestor_quiesce;
 mod ingestor_start;
 mod ingestors;
+mod installation_wait;
 mod internal_batch;
 mod internal_batch_packing;
 mod internal_batch_payloads;

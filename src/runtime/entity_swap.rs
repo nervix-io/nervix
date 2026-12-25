@@ -762,6 +762,12 @@ impl Runtime {
             let Some(task) = old_task else {
                 continue;
             };
+            // The occurrence in the generator's hand can wait for this node's next route, or behind
+            // a batch that does.
+            let _waiting = self.wait_for_unit_end(&DomainNodeUnitRef::new(
+                owner.node.clone().in_domain(domain),
+                owner.unit,
+            ));
             let step = journal.record(GeneratorUnitSwap::new(owner));
             journal.step(step).record_previous_stopped();
             task.stop().await;

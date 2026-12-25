@@ -78,45 +78,16 @@ impl RunningChain {
         self.graph.enter("entered", row).await
     }
 
-    fn desired_revision(&self) -> Arc<ExecutionRevision> {
-        ExecutionRevision::from_scheduled(&self.graph.scheduled)
-            .assured("the chain schedules a complete revision")
-    }
-
-    /// The change that replaces every part, with the stop order the registry decides for it.
-    fn change_of_every_part(&self) -> EntitySwapExecution {
-        let schedule = &self.graph.scheduled.schedule;
-        let entities = chain_parts();
-        let held = crate::registry::entity_pause_relays_for_schedule(schedule, &entities);
-        EntitySwapExecution {
-            stop_order: SwapStopOrder::plan(schedule, &entities, &held),
-            entities,
-            reassignments: Vec::new(),
-            dynamic_updates: Vec::new(),
-            state_purges: BTreeMap::new(),
-            gate_relays: Vec::new(),
-            forced_recovery_relays: Vec::new(),
-        }
-    }
-
     async fn swap_every_part(&self) {
-        let change = self.change_of_every_part();
-        let RunningGraph {
-            runtime, domain, ..
-        } = &self.graph;
-        timeout(
-            CHAIN_BOUND,
-            runtime.swap_scheduled_nodes(domain, self.desired_revision(), &change),
-        )
-        .await
-        .expect("no part the swap stops waits for a relay the same swap holds")
-        .expect("the swap replaces every part");
+        timeout(CHAIN_BOUND, self.graph.replace(chain_parts()))
+            .await
+            .expect("no part the swap stops waits for a relay the same swap holds");
     }
 
     /// Stops every part as a swap of all of them does before its main hold, and puts back what the
     /// stops ended.
     async fn stop_and_put_back_every_part(&self) {
-        let change = self.change_of_every_part();
+        let change = self.graph.replacement_of(chain_parts());
         let explicitly_replaced = change.entities.iter().cloned().collect::<BTreeSet<_>>();
         let targets = EntityGateTargets::Entities(change.entities.clone());
         let local_node = RunningGraph::node();
@@ -130,7 +101,7 @@ impl RunningChain {
             .assured("the chain keeps its execution installed")
             .revision
             .clone();
-        let desired = self.desired_revision();
+        let desired = self.graph.revision();
         let mut journal =
             EntitySwapJournal::new(Some(installed), runtime.keep_domain_readers(domain));
         let ReaderStops { holds, outcome } = timeout(
