@@ -506,6 +506,24 @@ impl RepartitionedUnit {
             .expect("the checkpoint is stored");
     }
 
+    /// What the unit holds of the work that a schedule change waits for before it ends the unit.
+    fn work_that_keeps_a_change_waiting(&self) -> usize {
+        self.runtime
+            .unit_quiesce_counters(&self.domain, self.fixture.template.owner.clone())
+            .outstanding_work_for(EntityGatePurpose::OwnershipHandoff)
+    }
+
+    /// Whether the gate `driven` holds is closed for the unit.
+    fn is_closed_for(&self, driven: &DrivenReset) -> bool {
+        let unit = DomainNodeUnitRef::new(
+            self.fixture.template.owner.node.in_domain(&self.domain),
+            self.fixture.template.owner.unit,
+        );
+        self.runtime
+            .wasm_state_reset_gate(&unit, *driven.reset.scope())
+            .is_some()
+    }
+
     fn state_store(&self) -> &RuntimeStateStore {
         self.runtime
             .inner
@@ -1139,6 +1157,44 @@ async fn unit_with_a_prepared_reset() -> (CountingUnit, AckCompletion) {
     let waiting = unit.send(&zeta).await;
     unit.until_it_took_its_input().await;
     (unit, waiting)
+}
+
+/// A schedule change that ends a unit first waits until the unit holds nothing, and the unit's node
+/// goes on with a reset only after that change. So a unit that learns that it ends waits for no reset
+/// any more: it refuses the rows that wait for one and those that still arrive, and their sources
+/// send them again. The change then finds nothing left, though the reset's gate is still closed.
+#[test]
+fn a_unit_that_learns_that_it_ends_waits_for_no_reset() {
+    on_a_node_worker_stack(async {
+        let mut unit = CountingUnit::claimant().await;
+        let [beta, zeta] = ["beta", "zeta"].map(tenant);
+        let _first = unit.send(&zeta).await;
+        let claimed = unit.claim(&beta).await;
+        unit.until_counted(&zeta, 1, &mut []).await;
+        let reset = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
+        unit.prepare(&reset, None).await;
+        let mut rows = vec![claimed, unit.send(&zeta).await];
+        unit.until_it_took_its_input().await;
+        assert_eq!(
+            answer_among(&mut rows),
+            None,
+            "the rows wait while the reset goes on"
+        );
+
+        UnitTenure::leave(&unit.processor.tenure);
+
+        rows.push(unit.send(&zeta).await);
+        for row in rows {
+            assert_refused(row).await;
+        }
+        unit.until_it_took_its_input().await;
+        assert_eq!(unit.unit.work_that_keeps_a_change_waiting(), 0);
+        assert!(
+            unit.unit.is_closed_for(&reset),
+            "the unit did not wait until the reset's time ran out"
+        );
+        unit.processor.stop().await;
+    });
 }
 
 /// A node can stop while one of its units has a reset prepared. The unit's last lifecycle still
