@@ -22,13 +22,14 @@ use nervix_models::{
     AckWindow, ArchiveDigest, BackupArchiveSummary, BackupDomainSummary, BackupResources,
     ClientBatchDefect, ClientConsumerLimits, ClientOutcomeUncertainty, ClientProcessingFailure,
     ClientProducerAdmission, ClientProducerDescription, ClientProducerEndReason,
-    ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal, ClusterStatus,
-    CommandExecutionReference, DomainClockObservation, DomainClockObservedState,
-    DomainClockTickObservation, DropReport, MessageErrorClass, ModelKind, ModelName, NodeRef,
-    NodeStopReport, ParseAsType, PartitionChangeOutcome, PlacementPolicy, ReportedError,
-    RequestedResourceVersion, ResourceUploadIdentity, RestoreArchive, RestoreMode, RestoreReport,
-    RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField,
-    StateChangeReport, StopEnding, StopReport, StopRequestId, Timestamp,
+    ClientProducerRefusal, ClientRowOutcome, ClientRowResult, ClientSubmissionOutcome,
+    ClientSubmissionRefusal, ClusterStatus, CommandExecutionReference, DomainClockObservation,
+    DomainClockObservedState, DomainClockTickObservation, DropReport, MessageErrorClass, ModelKind,
+    ModelName, NodeRef, NodeStopReport, ParseAsType, PartitionChangeOutcome, PlacementPolicy,
+    ReportedError, RequestedResourceVersion, ResourceUploadIdentity, RestoreArchive, RestoreMode,
+    RestoreReport, RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain,
+    RestoredUsers, SchemaField, StateChangeReport, StopEnding, StopReport, StopRequestId,
+    Timestamp,
 };
 
 use super::{
@@ -1301,11 +1302,28 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             submission(20, ClientSubmissionOutcome::Completed, ""),
         ),
         (
-            "server_submission_failed.nxsm",
-            submission(
+            "server_submission_rows.nxsm",
+            reply(
                 20,
-                ClientSubmissionOutcome::ProcessingFailed(ClientProcessingFailure::AckTimedOut),
-                "no acknowledgement progress within 30s",
+                ReplyBody::SubmissionRowsPart(Box::new(crate::SubmissionRowsPart {
+                    row_count: std::num::NonZeroU32::new(5).unwrap(),
+                    total_results: std::num::NonZeroU32::new(3).unwrap(),
+                    offset: 0,
+                    incomplete: vec![
+                        ClientRowOutcome {
+                            row: 0,
+                            result: ClientRowResult::failed(ClientProcessingFailure::Rejected),
+                        },
+                        ClientRowOutcome {
+                            row: 2,
+                            result: ClientRowResult::failed(ClientProcessingFailure::AckTimedOut),
+                        },
+                        ClientRowOutcome {
+                            row: 4,
+                            result: ClientRowResult::Interrupted,
+                        },
+                    ],
+                })),
             ),
         ),
         (
@@ -2088,21 +2106,18 @@ fn producer_lines(id: u64, opened: &ProducerOpened, message: &str, lines: &mut V
 
 fn submission_line(id: u64, outcome: &SubmissionOutcome) -> String {
     let message = text(&outcome.message);
-    match outcome.outcome {
+    match &outcome.outcome {
         ClientSubmissionOutcome::Completed => {
             format!("REPLY {id} SUBMISSION completed message={message}")
         }
         ClientSubmissionOutcome::NotAdmitted(refusal) => format!(
             "REPLY {id} SUBMISSION not_admitted refusal={} message={message}",
-            schema_name(wire_refusal(refusal).variant_name())
+            schema_name(wire_refusal(*refusal).variant_name())
         ),
-        ClientSubmissionOutcome::ProcessingFailed(failure) => format!(
-            "REPLY {id} SUBMISSION failed failure={} message={message}",
-            schema_name(wire::ProcessingFailure::from(failure).variant_name())
-        ),
+        ClientSubmissionOutcome::Rows(_) => unreachable!("the corpus decodes each row result part"),
         ClientSubmissionOutcome::OutcomeUnknown(cause) => format!(
             "REPLY {id} SUBMISSION unknown cause={} message={message}",
-            schema_name(wire::OutcomeUncertainty::from(cause).variant_name())
+            schema_name(wire::OutcomeUncertainty::from(*cause).variant_name())
         ),
     }
 }
@@ -2301,6 +2316,26 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
                     )),
                 },
                 ReplyBody::Submission(outcome) => lines.push(submission_line(id.get(), outcome)),
+                ReplyBody::SubmissionRowsPart(part) => {
+                    lines.push(format!(
+                        "REPLY {id} SUBMISSION_ROWS rows={} total={} offset={}",
+                        part.row_count, part.total_results, part.offset
+                    ));
+                    for row in &part.incomplete {
+                        let (cause, message) = match &row.result {
+                            ClientRowResult::Failed {
+                                failure: ClientProcessingFailure::AckTimedOut,
+                                message,
+                            } => ("ack_timed_out", message.as_str()),
+                            ClientRowResult::Failed {
+                                failure: ClientProcessingFailure::Rejected,
+                                message,
+                            } => ("rejected", message.as_str()),
+                            ClientRowResult::Interrupted => ("interrupted", ""),
+                        };
+                        lines.push(format!("ROW {} {cause} message={}", row.row, text(message)));
+                    }
+                }
                 ReplyBody::CloseIngestor(outcome) => {
                     let disposition = match outcome.disposition {
                         CloseIngestorDisposition::Closed => "closed",
