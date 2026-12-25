@@ -23,25 +23,25 @@
 use std::num::NonZeroUsize;
 
 use error_stack::{Report, ResultExt as _};
-use nervix_connector::client_config_value;
-use nervix_models::{ClientConfigEntry, ConnectorKind};
+use nervix_connector::{ClientConfigReader, ClientConfigReaderExt as _};
+use nervix_connector_zeromq_declarations::MAX_MESSAGE_SIZE;
 use thiserror::Error;
 use zeromq::SocketOptions;
-
-/// The client key that limits every message a peer sends to one of the client's sockets.
-pub(crate) const MAX_MESSAGE_SIZE: &str = "max_message_size";
 
 /// Why a client's `max_message_size` cannot limit its sockets.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ZeroMqMessageSizeError {
     /// The client names no `max_message_size`; the cause beneath names the connector and key.
-    #[error("the client sets no 'max_message_size'")]
+    #[error("the client sets no '{key}'", key = MAX_MESSAGE_SIZE.name)]
     Missing,
     /// The value is no positive whole number of bytes; the parser's cause stays beneath.
-    #[error("'max_message_size' must be a positive whole number of bytes")]
+    #[error("'{key}' must be a positive whole number of bytes", key = MAX_MESSAGE_SIZE.name)]
     NotPositive,
     /// The value exceeds what one allocation can hold, so no socket could honor it.
-    #[error("'max_message_size' must be at most {maximum} bytes, the most one allocation holds")]
+    #[error(
+        "'{key}' must be at most {maximum} bytes, the most one allocation holds",
+        key = MAX_MESSAGE_SIZE.name
+    )]
     AboveAllocationLimit { maximum: usize },
 }
 
@@ -54,9 +54,10 @@ pub(crate) struct ZeroMqMessageSize(NonZeroUsize);
 impl ZeroMqMessageSize {
     /// Reads the client's `max_message_size`, which a ZeroMQ client requires.
     pub(crate) fn from_config(
-        config: &[ClientConfigEntry],
+        reader: ClientConfigReader<'_>,
     ) -> error_stack::Result<Self, ZeroMqMessageSizeError> {
-        let value = client_config_value(config, MAX_MESSAGE_SIZE, ConnectorKind::ZeroMq)
+        let value = reader
+            .required_config(&MAX_MESSAGE_SIZE)
             .change_context(ZeroMqMessageSizeError::Missing)?;
         let size = value
             .parse::<NonZeroUsize>()
@@ -88,6 +89,8 @@ impl ZeroMqMessageSize {
 )]
 mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
+    use nervix_connector_zeromq_declarations::ZeroMqDeclarations;
+    use nervix_models::ClientConfigEntry;
 
     use super::*;
 
@@ -98,18 +101,23 @@ mod tests {
         }];
         if let Some(value) = value {
             config.push(ClientConfigEntry {
-                key: MAX_MESSAGE_SIZE.to_string(),
+                key: MAX_MESSAGE_SIZE.name.to_string(),
                 value: value.to_string(),
             });
         }
         config
     }
 
+    fn reader(entries: &[ClientConfigEntry]) -> ClientConfigReader<'_> {
+        ClientConfigReader::for_connector::<ZeroMqDeclarations>(entries)
+    }
+
     #[test]
     fn a_positive_size_within_one_allocation_limits_the_sockets() {
         let largest = isize::MAX.cast_unsigned().to_string();
         for value in ["1", "1024", "16777216", largest.as_str()] {
-            let size = ZeroMqMessageSize::from_config(&config(Some(value)))
+            let entries = config(Some(value));
+            let size = ZeroMqMessageSize::from_config(reader(&entries))
                 .assured("a positive size within one allocation is a valid limit");
             assert_eq!(size.0.get().to_string(), value);
         }
@@ -117,7 +125,8 @@ mod tests {
 
     #[test]
     fn a_missing_size_names_the_required_key() {
-        let refusal = ZeroMqMessageSize::from_config(&config(None))
+        let entries = config(None);
+        let refusal = ZeroMqMessageSize::from_config(reader(&entries))
             .expect_err("a ZeroMQ client requires max_message_size");
         assert_eq!(refusal.current_context(), &ZeroMqMessageSizeError::Missing);
         assert!(
@@ -129,7 +138,8 @@ mod tests {
     #[test]
     fn zero_and_non_numbers_are_no_size() {
         for value in ["0", "-1", "1.5", "16MiB", ""] {
-            let refusal = ZeroMqMessageSize::from_config(&config(Some(value)))
+            let entries = config(Some(value));
+            let refusal = ZeroMqMessageSize::from_config(reader(&entries))
                 .expect_err("only a positive whole number of bytes limits a message");
             assert_eq!(
                 refusal.current_context(),
@@ -145,7 +155,8 @@ mod tests {
             .cast_unsigned()
             .checked_add(1)
             .assured("isize::MAX is below usize::MAX");
-        let refusal = ZeroMqMessageSize::from_config(&config(Some(&beyond.to_string())))
+        let entries = config(Some(&beyond.to_string()));
+        let refusal = ZeroMqMessageSize::from_config(reader(&entries))
             .expect_err("no frame of more than isize::MAX bytes can be reserved");
         assert_eq!(
             refusal.current_context(),

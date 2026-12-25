@@ -1,13 +1,16 @@
 //! Percent-encoded connector header configuration.
 //!
-//! Layer: vocabulary.
+//! Layer: connector declarations.
 //! - **Owns.** Ordered header names and once-decoded values from declared configuration.
 //! - **Depends on.** Percent encoding and typed configuration diagnostics.
 //! - **Must not know.** HTTP clients, transports or graph execution.
 
 #![cfg_attr(
     nervix_lint,
-    nervix::layer(vocabulary, reason = "owns percent-encoded header configuration")
+    nervix::layer(
+        connector_declarations,
+        reason = "owns percent-encoded header configuration in the declaration contract"
+    )
 )]
 
 use error_stack::Report;
@@ -77,4 +80,42 @@ impl PercentEncodedHeaders {
 }
 
 #[cfg(test)]
-mod tests;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use meticulous::ResultExt as _;
+
+    use super::{HeaderPairsError, PercentEncodedHeaders};
+
+    #[test]
+    fn decoding_preserves_escaped_whitespace_plus_equals_and_invalid_utf8_replacement() {
+        let pairs =
+            PercentEncodedHeaders::parse(" Example = %20a+b%2Bc%3Dd%2C%2520%20,example=%FF ")
+                .assured("both entries have complete names and values")
+                .into_pairs();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].name(), "example");
+        assert_eq!(pairs[0].value(), " a+b+c=d,%20 ");
+        assert_eq!(pairs[1].name(), "example");
+        assert_eq!(pairs[1].value(), "\u{fffd}");
+        assert!(
+            PercentEncodedHeaders::parse(" \t ")
+                .assured("empty headers are optional")
+                .into_pairs()
+                .is_empty()
+        );
+        for (raw, expected) in [
+            ("missing-equals", HeaderPairsError::Entry),
+            (" =secret", HeaderPairsError::Name),
+        ] {
+            assert_eq!(
+                PercentEncodedHeaders::parse(raw)
+                    .expect_err("the header shape is incomplete")
+                    .current_context(),
+                &expected
+            );
+        }
+    }
+}

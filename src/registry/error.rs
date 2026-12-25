@@ -63,7 +63,12 @@ struct DeclaredIngestorPayload(IngestorEntityKind);
 impl fmt::Display for DeclaredIngestorPayload {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("declare only ")?;
-        for (index, field) in self.0.capabilities().payload.fields().iter().enumerate() {
+        for (index, field) in nervix_models::IngestorEntityCapabilities::of(self.0)
+            .payload
+            .fields()
+            .iter()
+            .enumerate()
+        {
             if index != 0 {
                 formatter.write_str(" and ")?;
             }
@@ -128,7 +133,7 @@ impl fmt::Display for IngestorPayloadReadSite {
 
 impl fmt::Display for DeclaredIngestorMetadata {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let declared = self.0.capabilities().metadata;
+        let declared = nervix_models::IngestorEntityCapabilities::of(self.0).metadata;
         let Some((last, earlier)) = declared.fields().split_last() else {
             return formatter.write_str("declare no metadata field");
         };
@@ -363,7 +368,7 @@ pub(crate) enum OtelMappingIssue {
     LiteralValue {
         signal: OtelMappingSignal,
         key: &'static str,
-        rule: nervix_models::OtelValueRule,
+        rule: nervix_models::ValueFieldRule,
     },
     UnsupportedValue {
         signal: OtelMappingSignal,

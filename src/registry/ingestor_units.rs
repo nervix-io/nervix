@@ -72,7 +72,7 @@ impl IngestorUnits {
         models: &ModelIndex,
     ) -> Result<Self, Report<RegistryError>> {
         let entity = ingestor.input.entity_kind();
-        let capability = entity.capabilities().instancing;
+        let capability = nervix_models::IngestorEntityCapabilities::of(entity).instancing;
         let context = || RegistryError::IngestorInstancing {
             domain: domain.clone(),
             ingestor: ingestor.name.clone(),

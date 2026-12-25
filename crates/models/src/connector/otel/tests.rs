@@ -10,12 +10,41 @@
     nervix::layer(harness, reason = "checks OTEL declarations")
 )]
 
-#[cfg(feature = "arrow")]
-use meticulous::OptionExt as _;
 use meticulous::ResultExt as _;
 
 use super::*;
-use crate::{ClientConfigEntry, ClientConfigSchemaError};
+use crate::{
+    ClientConfigEntry, ClientConfigSchemaError, ClosedValueField, ValueFieldPresence,
+    ValueFieldRule, defined_names, value_rule_admits_literal,
+};
+
+fn otel_value_shapes() -> [(&'static [ClosedValueField], MappedValueTypes); 4] {
+    let declared = defined_names(ConnectorKind::Otel);
+    let logs = declared
+        .values_for(EmitterEntityKind::Otel(OtelEmitterEntity::Logs))
+        .expect("OTEL LOGS declares closed VALUES");
+    let traces = declared
+        .values_for(EmitterEntityKind::Otel(OtelEmitterEntity::Traces))
+        .expect("OTEL TRACES declares closed VALUES");
+    let metrics = declared
+        .values_for(EmitterEntityKind::Otel(OtelEmitterEntity::Metrics))
+        .expect("OTEL METRICS declares closed VALUES");
+    [
+        (logs.shapes[0].fields, MappedValueTypes::of_values(logs, 0)),
+        (
+            traces.shapes[0].fields,
+            MappedValueTypes::of_values(traces, 0),
+        ),
+        (
+            metrics.shapes[0].fields,
+            MappedValueTypes::of_values(metrics, 0),
+        ),
+        (
+            metrics.shapes[1].fields,
+            MappedValueTypes::of_values(metrics, 1),
+        ),
+    ]
+}
 
 #[test]
 fn tls_files_require_https_independently_of_the_export_protocol() {
@@ -97,7 +126,7 @@ fn literal_domains_include_signed_and_cast_severity_and_exact_identifier_text() 
             target: Some(ParseAsType::I32),
         };
         assert_eq!(
-            OtelValueRule::SeverityNumber.admits_literal(&cast),
+            value_rule_admits_literal(ValueFieldRule::SeverityNumber, &cast),
             (0..=24).contains(&value)
         );
     }
@@ -105,67 +134,73 @@ fn literal_domains_include_signed_and_cast_severity_and_exact_identifier_text() 
         operator: UnaryOperator::Negate,
         expression: Box::new(Expression::Literal(Literal::I64(1))),
     };
-    assert!(!OtelValueRule::SeverityNumber.admits_literal(&negative));
+    assert!(!value_rule_admits_literal(
+        ValueFieldRule::SeverityNumber,
+        &negative
+    ));
     struct LiteralCase {
-        rule: OtelValueRule,
+        rule: ValueFieldRule,
         text: &'static str,
         admitted: bool,
     }
     for case in [
         LiteralCase {
-            rule: OtelValueRule::TraceId,
+            rule: ValueFieldRule::TraceId,
             text: "00112233445566778899AaBbCcDdEeFf",
             admitted: true,
         },
         LiteralCase {
-            rule: OtelValueRule::TraceId,
+            rule: ValueFieldRule::TraceId,
             text: "0011223344556677",
             admitted: false,
         },
         LiteralCase {
-            rule: OtelValueRule::SpanId,
+            rule: ValueFieldRule::SpanId,
             text: "0011223344556677",
             admitted: true,
         },
         LiteralCase {
-            rule: OtelValueRule::SpanId,
+            rule: ValueFieldRule::SpanId,
             text: "0000000000000000",
             admitted: false,
         },
         LiteralCase {
-            rule: OtelValueRule::SpanId,
+            rule: ValueFieldRule::SpanId,
             text: "001122334455667g",
             admitted: false,
         },
         LiteralCase {
-            rule: OtelValueRule::SpanKind,
+            rule: ValueFieldRule::SpanKind,
             text: "SERVER",
             admitted: true,
         },
         LiteralCase {
-            rule: OtelValueRule::SpanKind,
+            rule: ValueFieldRule::SpanKind,
             text: "server",
             admitted: false,
         },
         LiteralCase {
-            rule: OtelValueRule::StatusCode,
+            rule: ValueFieldRule::StatusCode,
             text: "OK",
             admitted: true,
         },
         LiteralCase {
-            rule: OtelValueRule::StatusCode,
+            rule: ValueFieldRule::StatusCode,
             text: "INVALID",
             admitted: false,
         },
     ] {
         let expression = Expression::Literal(Literal::String(case.text.into()));
-        assert_eq!(case.rule.admits_literal(&expression), case.admitted);
+        assert_eq!(
+            value_rule_admits_literal(case.rule, &expression),
+            case.admitted
+        );
         let cast = Expression::Conversion {
             expression: Box::new(expression),
             function: crate::ConversionFunction::Cast,
             target: Some(ParseAsType::String),
         };
-        assert_eq!(case.rule.admits_literal(&cast), case.admitted);
+        assert_eq!(value_rule_admits_literal(case.rule, &cast), case.admitted);
     }
 }
 
@@ -189,10 +224,7 @@ fn bolero_otel_mappings_round_trip_with_literal_domains() {
             DataType::FixedSizeList(StdArc::new(Field::new("item", DataType::Float64, true)), 2),
             DataType::List(StdArc::new(Field::new("item", DataType::Int64, true)))];
         let candidate = &candidates[usize::from(number_bytes[0]) % candidates.len()];
-        for (fields, types) in [(OTEL_LOG_VALUE_FIELDS, OTEL_LOG_VALUE_TYPES),
-            (OTEL_TRACE_VALUE_FIELDS, OTEL_TRACE_VALUE_TYPES),
-            (OTEL_NUMBER_VALUE_FIELDS, OTEL_NUMBER_VALUE_TYPES),
-            (OTEL_HISTOGRAM_VALUE_FIELDS, OTEL_HISTOGRAM_VALUE_TYPES)] {
+        for (fields, types) in otel_value_shapes() {
             for field in fields {
                 let expected = match field.key {
                     "time" | "start_time" | "end_time" => matches!(candidate, DataType::Timestamp(TimeUnit::Nanosecond, _)),
@@ -230,18 +262,18 @@ fn bolero_otel_mappings_round_trip_with_literal_domains() {
         assert_eq!(decoded, mappings);
         for mapping in &decoded.values {
             let rule = match mapping.column.as_str() {
-                "severity_number" => OtelValueRule::SeverityNumber,
-                "trace_id" => OtelValueRule::TraceId,
-                "span_id" => OtelValueRule::SpanId,
+                "severity_number" => ValueFieldRule::SeverityNumber,
+                "trace_id" => ValueFieldRule::TraceId,
+                "span_id" => ValueFieldRule::SpanId,
                 _ => unreachable!("the bounded mapping domain has three fields"),
             };
             let expected = match rule {
-                OtelValueRule::SeverityNumber => (0..=24).contains(&severity),
-                OtelValueRule::TraceId => text.len() == 32 && text.chars().all(|c| c.is_ascii_hexdigit()) && text.chars().any(|c| c != '0'),
-                OtelValueRule::SpanId => text.len() == 16 && text.chars().all(|c| c.is_ascii_hexdigit()) && text.chars().any(|c| c != '0'),
+                ValueFieldRule::SeverityNumber => (0..=24).contains(&severity),
+                ValueFieldRule::TraceId => text.len() == 32 && text.chars().all(|c| c.is_ascii_hexdigit()) && text.chars().any(|c| c != '0'),
+                ValueFieldRule::SpanId => text.len() == 16 && text.chars().all(|c| c.is_ascii_hexdigit()) && text.chars().any(|c| c != '0'),
                 _ => unreachable!("the bounded mapping domain has three rules"),
             };
-            assert_eq!(rule.admits_literal(&mapping.expression), expected);
+            assert_eq!(value_rule_admits_literal(rule, &mapping.expression), expected);
         }
     });
 }
@@ -345,12 +377,7 @@ fn every_otel_field_has_one_exact_type_presence_and_constraint() {
     use std::collections::BTreeSet;
 
     use crate::MappedValueSection;
-    for (fields, types) in [
-        (OTEL_LOG_VALUE_FIELDS, OTEL_LOG_VALUE_TYPES),
-        (OTEL_TRACE_VALUE_FIELDS, OTEL_TRACE_VALUE_TYPES),
-        (OTEL_NUMBER_VALUE_FIELDS, OTEL_NUMBER_VALUE_TYPES),
-        (OTEL_HISTOGRAM_VALUE_FIELDS, OTEL_HISTOGRAM_VALUE_TYPES),
-    ] {
+    for (fields, types) in otel_value_shapes() {
         let mut names = BTreeSet::new();
         for field in fields {
             assert!(
@@ -377,12 +404,13 @@ fn every_otel_field_has_one_exact_type_presence_and_constraint() {
 
 #[test]
 fn required_fields_follow_the_signal_and_delta_temporality() {
-    use OtelValuePresence::{Delta, Optional, Required};
+    use ValueFieldPresence::{Delta, Optional, Required};
     assert!(Required.is_required(false));
     assert!(!Optional.is_required(true));
     assert!(!Delta.is_required(false));
     assert!(Delta.is_required(true));
-    let required = |fields: &[OtelValueField], delta| {
+    let [(logs, _), (traces, _), (numbers, _), (histograms, _)] = otel_value_shapes();
+    let required = |fields: &[ClosedValueField], delta| {
         let mut keys = Vec::new();
         for field in fields {
             if field.presence.is_required(delta) {
@@ -391,22 +419,19 @@ fn required_fields_follow_the_signal_and_delta_temporality() {
         }
         keys
     };
-    assert_eq!(required(OTEL_LOG_VALUE_FIELDS, false), ["time", "body"]);
+    assert_eq!(required(logs, false), ["time", "body"]);
     assert_eq!(
-        required(OTEL_TRACE_VALUE_FIELDS, false),
+        required(traces, false),
         ["trace_id", "span_id", "name", "start_time", "end_time"]
     );
-    assert_eq!(required(OTEL_NUMBER_VALUE_FIELDS, false), ["time", "value"]);
+    assert_eq!(required(numbers, false), ["time", "value"]);
+    assert_eq!(required(numbers, true), ["time", "start_time", "value"]);
     assert_eq!(
-        required(OTEL_NUMBER_VALUE_FIELDS, true),
-        ["time", "start_time", "value"]
-    );
-    assert_eq!(
-        required(OTEL_HISTOGRAM_VALUE_FIELDS, false),
+        required(histograms, false),
         ["time", "count", "bucket_counts", "explicit_bounds"]
     );
     assert_eq!(
-        required(OTEL_HISTOGRAM_VALUE_FIELDS, true),
+        required(histograms, true),
         [
             "time",
             "start_time",
@@ -498,7 +523,8 @@ fn histogram_fields_admit_exact_types_and_recursive_attributes_refuse_bytes() {
             admitted: false,
         },
     ] {
-        let ty = OTEL_HISTOGRAM_VALUE_TYPES
+        let (_, histogram_types) = otel_value_shapes()[3];
+        let ty = histogram_types
             .value_type(MappedValueSection::Values, case.key)
             .assured("the histogram declares this field");
         assert_eq!(

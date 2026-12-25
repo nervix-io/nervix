@@ -656,7 +656,7 @@ fn ingestor_form_renders_every_source_and_keeps_its_typed_references_in_scope() 
 
 #[test]
 fn ingestor_choices_follow_the_selected_source_codec_branch_and_relays() {
-    use nervix_models::IngestorEntityKind;
+    use nervix_models::{IngestorEntityCapabilities, IngestorEntityKind};
 
     Owner::new().with(|| {
         let domain = DomainName::parse("orders").assured("valid domain");
@@ -682,7 +682,7 @@ fn ingestor_choices_follow_the_selected_source_codec_branch_and_relays() {
                 query.dependencies[0].value,
                 ChoiceValue::Domain(domain.clone())
             );
-            let reference_kind = kind.capabilities().reference.model_kind();
+            let reference_kind = IngestorEntityCapabilities::of(kind).reference.model_kind();
             let source = ChoiceValue::Model(node(reference_kind, "source"));
             select_choice(signals, ChoiceControl::IngestSourceRef, source.clone());
             assert!(selected_choice(

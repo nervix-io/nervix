@@ -223,29 +223,31 @@ fn properties_values<'src>(
 /// `SET` and `DROP` of each clause it declares, and of `PROPERTIES` where it declares properties.
 /// Each operation's keywords are one grammar unit, so completion offers exactly these.
 pub(super) fn alterations<'src>(
+    kind: EmitterEntityKind,
     declared: &EmitterEntityCapabilities,
 ) -> Vec<Boxed<'src, 'src, &'src [Token], AlterEmitterOperation, extra::Err<ParseError<'src>>>> {
     let mut choices = Vec::new();
-    for kind in declared.envelope {
-        let kind = *kind;
+    for clause in declared.envelope {
+        let clause = *clause;
         choices.push(
-            operation_keywords(Identifier::Set, kind)
-                .ignore_then(clause_tail(kind))
+            operation_keywords(Identifier::Set, clause)
+                .ignore_then(clause_tail(clause))
                 .map(|clause| EmitterEnvelopeAlteration::SetClause { clause })
                 .map(operation)
                 .boxed(),
         );
         choices.push(
-            operation_keywords(Identifier::Drop, kind)
-                .to(EmitterEnvelopeAlteration::DropClause { clause: kind })
+            operation_keywords(Identifier::Drop, clause)
+                .to(EmitterEnvelopeAlteration::DropClause { clause })
                 .map(operation)
                 .boxed(),
         );
     }
-    if !declared.properties.is_empty() {
+    let properties = nervix_models::defined_names(kind.connector()).properties_for(kind);
+    if !properties.is_empty() {
         choices.push(
             kw_phrase2(Identifier::Set, Identifier::Properties)
-                .ignore_then(properties_values(declared.properties))
+                .ignore_then(properties_values(properties))
                 .map(|properties| EmitterEnvelopeAlteration::SetProperties { properties })
                 .map(operation)
                 .boxed(),
@@ -269,8 +271,9 @@ fn operation(alteration: EmitterEnvelopeAlteration) -> AlterEmitterOperation {
 
 /// The envelope section of an emitter of the entity `S`, as its declaration states it.
 pub(super) fn entity_envelope<'src, S: EmitterEntityModel>() -> Section<'src> {
-    let declared = S::KIND.capabilities();
-    envelope_section(declared.envelope, declared.properties)
+    let declared = EmitterEntityCapabilities::of(S::KIND);
+    let properties = nervix_models::defined_names(S::KIND.connector()).properties_for(S::KIND);
+    envelope_section(declared.envelope, properties)
 }
 
 #[cfg(test)]

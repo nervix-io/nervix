@@ -21,9 +21,10 @@ use std::{
 use error_stack::{AttachmentKind, FrameKind};
 use lapin::protocol::{AMQPError, AMQPErrorKind, AMQPSoftError};
 use meticulous::ResultExt as _;
-use nervix_connector::DeadlineElapsed;
+use nervix_connector::{ClientConfigKey, ClientConfigReader, DeadlineElapsed};
+use nervix_connector_rabbitmq_declarations::RabbitMqDeclarations;
 use nervix_dns::{DnsConfiguration, DnsLookupFailure, DnsResolver, NameServers};
-use nervix_models::{ClientConfigEntry, DeadlineKey};
+use nervix_models::ClientConfigEntry;
 use nervix_primitives::{
     net::{TcpListener, TcpSocket, TcpStream},
     sync::oneshot,
@@ -49,10 +50,13 @@ const CLOSE_DEADLINE: Duration = Duration::from_secs(10);
 /// The connection deadline a client whose `connect_timeout_ms` is `budget` takes.
 fn connect_deadline(budget: Duration) -> ConfiguredDeadline {
     let millis = budget.as_millis().to_string();
-    ConfiguredDeadline::connect(&[ClientConfigEntry {
-        key: "connect_timeout_ms".to_string(),
+    let entries = [ClientConfigEntry {
+        key: ClientConfigKey::CONNECT_TIMEOUT.name.to_string(),
         value: millis,
-    }])
+    }];
+    ConfiguredDeadline::connect(ClientConfigReader::for_connector::<RabbitMqDeclarations>(
+        &entries,
+    ))
     .assured("each check's budget is a positive whole number of milliseconds")
 }
 
@@ -346,7 +350,7 @@ async fn no_answer_that_accepts_ends_within_the_budget() {
     let elapsed = report.downcast_ref::<DeadlineElapsed>().copied();
     assert_eq!(
         elapsed.map(|elapsed| (elapsed.key, elapsed.bound)),
-        Some((DeadlineKey::ConnectTimeout, budget)),
+        Some((&ClientConfigKey::CONNECT_TIMEOUT, budget)),
         "the silent answer ran the connection out of its deadline: {report:?}"
     );
     // Every answer is reported with why it took no connection, typed.
@@ -432,7 +436,7 @@ async fn an_amqp_handshake_the_broker_never_answers_ends_within_the_budget_and_c
     let elapsed = report.downcast_ref::<DeadlineElapsed>().copied();
     assert_eq!(
         elapsed.map(|elapsed| (elapsed.key, elapsed.bound)),
-        Some((DeadlineKey::ConnectTimeout, budget)),
+        Some((&ClientConfigKey::CONNECT_TIMEOUT, budget)),
         "the handshake ran the connection out of its deadline: {report:?}"
     );
     let header = broker_side
@@ -504,7 +508,7 @@ async fn opening_steps_end_within_what_remains_of_the_budget() {
         (elapsed.operation, elapsed.key, elapsed.bound),
         (
             "opening the test channel",
-            DeadlineKey::ConnectTimeout,
+            &ClientConfigKey::CONNECT_TIMEOUT,
             budget
         )
     );
@@ -796,7 +800,7 @@ async fn amqps_handshakes_that_fail_or_stall_are_tls_failures() {
         } else {
             assert_eq!(
                 elapsed.map(|elapsed| (elapsed.key, elapsed.bound)),
-                Some((DeadlineKey::ConnectTimeout, budget)),
+                Some((&ClientConfigKey::CONNECT_TIMEOUT, budget)),
                 "{name}: {report:?}"
             );
         }

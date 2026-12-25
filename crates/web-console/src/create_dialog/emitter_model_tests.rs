@@ -539,7 +539,7 @@ fn every_declared_publication_body_and_batch_shape_has_complete_form_coverage() 
     let mut arbitrary = nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Plexus);
     for kind in EmitterEntityKind::all() {
         let fixture = arbitrary.create_emitter_to(kind);
-        let capabilities = kind.capabilities();
+        let capabilities = EmitterEntityCapabilities::of(kind);
         for publishing in capabilities.publishing_modes {
             for window in window_choices(publishing.kind) {
                 for lost_in_flight in

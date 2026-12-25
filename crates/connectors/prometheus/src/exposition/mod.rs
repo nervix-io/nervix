@@ -36,14 +36,16 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_connector::{
-    EmitterConnector, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle,
-    EmitterLifecycleStep, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
-    MappedEmitterRows, PerRecordOutcome, RejectedEmitterMember, RowEmitter,
+    ConnectorDeclarations, ConnectorDefinedNames, EmitterConnector, EmitterFinish,
+    EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterLifecycleStep, EmitterOpenError,
+    EmitterRecordPosition, EmitterStartResult, MappedEmitterRows, PerRecordOutcome,
+    RejectedEmitterMember, RowEmitter,
 };
+use nervix_connector_prometheus_declarations::{EXPOSITION_VALUE_FIELD, PrometheusDeclarations};
 use nervix_models::{
     DomainName, EmitterEntityKind, EmitterName, FieldPath, PROMETHEUS_DOMAIN_LABEL,
-    PROMETHEUS_EMITTER_LABEL, PROMETHEUS_EXPOSITION_VALUE_FIELDS, PrometheusEmitterEntity,
-    PrometheusExpositionMetric, PrometheusLabelName, PrometheusMetricKind, Timestamp,
+    PROMETHEUS_EMITTER_LABEL, PrometheusEmitterEntity, PrometheusExpositionMetric,
+    PrometheusLabelName, PrometheusMetricKind, Timestamp,
 };
 use nervix_primitives::{publication::ArcSwap, sync::StdArc, time::Instant};
 use prometheus::{
@@ -223,10 +225,7 @@ impl PrometheusExpositionEmitter {
         registry
             .register(Box::new(collector.clone()))
             .change_context(EmitterOpenError::Initialize { connector })?;
-        let value_key = PROMETHEUS_EXPOSITION_VALUE_FIELDS
-            .first()
-            .assured("Prometheus exposition declares the value field")
-            .key;
+        let value_key = EXPOSITION_VALUE_FIELD.key;
         let value_field_path = field_path(value_key);
         let label_field_paths = plan
             .label_columns
@@ -647,6 +646,10 @@ fn extract_gauge_value(column: &ArrayRef, row: usize) -> RowValueOutcome {
         ty => return RowValueOutcome::Invalid(RowValueRejection::UnexpectedGaugeType(ty.clone())),
     };
     RowValueOutcome::Value(RowValue::Gauge(value))
+}
+
+impl ConnectorDeclarations for PrometheusExpositionEmitter {
+    const DEFINED_NAMES: ConnectorDefinedNames = PrometheusDeclarations::DEFINED_NAMES;
 }
 
 impl EmitterConnector for PrometheusExpositionEmitter {

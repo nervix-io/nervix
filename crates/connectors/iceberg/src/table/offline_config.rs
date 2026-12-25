@@ -22,8 +22,9 @@
 use ahash::HashMap;
 use error_stack::Report;
 use iceberg::io::{ADLS_CONNECTION_STRING, S3_SSE_TYPE};
-use nervix_connector::OfflineClientConfigError;
-use nervix_models::{ClientConfigEntry, IcebergStorageBackend};
+use nervix_connector::{ClientConfigReader, OfflineClientConfigError};
+use nervix_connector_iceberg_declarations::IcebergDeclarations;
+use nervix_models::{ClientConfigEntry, ConnectorKind, IcebergStorageBackend};
 
 use super::storage;
 
@@ -33,9 +34,17 @@ pub fn validate_client_configuration(
     backend: IcebergStorageBackend,
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
+    let reader = ClientConfigReader::for_client::<IcebergDeclarations>(backend.connector(), config);
     let mut properties = HashMap::default();
-    for entry in backend.file_io_entries(config) {
-        properties.insert(entry.property.to_string(), entry.value.to_string());
+    for key in reader.schema().keys() {
+        if let Some(property) = backend.file_io_property(key.name)
+            && let Some(value) = reader.optional(key)
+        {
+            properties.insert(property.to_string(), value.to_string());
+        }
+    }
+    for (key, value) in reader.delegated_entries() {
+        properties.insert(key.to_string(), value.to_string());
     }
     validate_storage_properties(backend, &properties)
 }
@@ -45,15 +54,17 @@ pub fn validate_client_configuration(
 pub fn validate_catalog_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
+    let reader =
+        ClientConfigReader::for_client::<IcebergDeclarations>(ConnectorKind::IcebergRest, config);
     for backend in [
         IcebergStorageBackend::S3,
         IcebergStorageBackend::Gcs,
         IcebergStorageBackend::AzureBlob,
     ] {
         let mut properties = HashMap::default();
-        for entry in config {
-            if backend.delegates(&entry.key) {
-                properties.insert(entry.key.clone(), entry.value.clone());
+        for (key, value) in reader.delegated_entries() {
+            if backend.delegates(key) {
+                properties.insert(key.to_string(), value.to_string());
             }
         }
         validate_storage_properties(backend, &properties)?;
