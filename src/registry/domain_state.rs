@@ -1477,6 +1477,41 @@ impl DomainState {
                         graph.add_edge(client, source, EdgeKind::RequiredBy);
                     }
 
+                    if let nervix_models::EmitterReference::Endpoint(endpoint) =
+                        emitter.connector.reference()
+                    {
+                        let endpoint_node = expect_kind(
+                            domain,
+                            identifier,
+                            models,
+                            &indices,
+                            endpoint,
+                            ModelKind::Endpoint,
+                        )?;
+                        let found = models
+                            .configured::<CreateEndpoint>(endpoint.clone())
+                            .verified(
+                                "expect_kind above resolved this endpoint reference against the \
+                                 same model set",
+                            )
+                            .kind
+                            .endpoint_type();
+                        if let nervix_models::EmitterReferenceKind::Endpoint(required) =
+                            emitter.connector.capabilities().reference
+                            && found != required
+                        {
+                            return Err(Report::new(RegistryError::EmitterEndpointTypeMismatch {
+                                domain: domain.clone(),
+                                emitter: identifier.clone(),
+                                kind: emitter.connector.kind(),
+                                endpoint: endpoint.clone(),
+                                required,
+                                found,
+                            }));
+                        }
+                        graph.add_edge(endpoint_node, source, EdgeKind::RequiredBy);
+                    }
+
                     if let Some(catalog) = emitter.connector.catalog_client() {
                         let catalog_client = expect_kind(
                             domain,

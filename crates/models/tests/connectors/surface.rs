@@ -15,19 +15,19 @@ use nervix_models::{
     ChoiceRequirement, ClickHouseEmitterEntity, ClientConfigReaders, ClientEmitterEntity,
     ClientIngestorEntity, ClientPooling, ConnectorKind, EmitterBatchLegality, EmitterBody,
     EmitterBodyForm, EmitterEntityKind, EmitterPublishingModeKind, EmitterReferenceKind,
-    EnvelopeClauseKind, ExternalName, HttpEmitterEntity, HttpIngestorEntity, IcebergEmitterEntity,
-    IcebergStorageBackend, IngestDeliveryKind, IngestQuiesceKind, IngestorEntityKind,
-    IngestorReferenceKind, KafkaConsumerGroupName, KafkaEmitterEntity, KafkaIngestorEntity,
-    KafkaTopicName, LocatorDeclaration, LocatorName, MongoDbEmitterEntity, MqttEmitterEntity,
-    MqttIngestorEntity, MqttTopicFilter, MySqlEmitterEntity, NatsConsumerName, NatsEmitterEntity,
-    NatsIngestorEntity, NatsQueueGroupName, NatsStreamName, NatsSubjectName, OptionDeclaration,
-    OptionForm, OptionPresence, OtelEmitterEntity, PostgresEmitterEntity, PrometheusIngestorEntity,
-    PropertyType, PulsarEmitterEntity, PulsarIngestorEntity, PulsarSubscriptionName,
-    PulsarTopicName, RabbitMqEmitterEntity, RabbitMqExchangeName, RabbitMqIngestorEntity,
-    RabbitMqQueueName, RedisChannelName, RedisEmitterEntity, RedisIngestorEntity,
-    RuntimeCapability, SentryEmitterEntity, SqsEmitterEntity, SqsIngestorEntity, SqsQueueName,
-    SyslogEmitterEntity, SyslogIngestorEntity, WebsocketsIngestorEntity, ZeroMqEmitterEntity,
-    ZeroMqIngestorEntity,
+    EndpointType, EnvelopeClauseKind, ExternalName, HttpEmitterEntity, HttpIngestorEntity,
+    IcebergEmitterEntity, IcebergStorageBackend, IngestDeliveryKind, IngestQuiesceKind,
+    IngestorEntityKind, IngestorReferenceKind, KafkaConsumerGroupName, KafkaEmitterEntity,
+    KafkaIngestorEntity, KafkaTopicName, LocatorDeclaration, LocatorName, MongoDbEmitterEntity,
+    MqttEmitterEntity, MqttIngestorEntity, MqttTopicFilter, MySqlEmitterEntity, NatsConsumerName,
+    NatsEmitterEntity, NatsIngestorEntity, NatsQueueGroupName, NatsStreamName, NatsSubjectName,
+    OptionDeclaration, OptionForm, OptionPresence, OtelEmitterEntity, PostgresEmitterEntity,
+    PrometheusEmitterEntity, PrometheusIngestorEntity, PropertyType, PulsarEmitterEntity,
+    PulsarIngestorEntity, PulsarSubscriptionName, PulsarTopicName, RabbitMqEmitterEntity,
+    RabbitMqExchangeName, RabbitMqIngestorEntity, RabbitMqQueueName, RedisChannelName,
+    RedisEmitterEntity, RedisIngestorEntity, RuntimeCapability, SentryEmitterEntity,
+    SqsEmitterEntity, SqsIngestorEntity, SqsQueueName, SyslogEmitterEntity, SyslogIngestorEntity,
+    WebsocketsIngestorEntity, ZeroMqEmitterEntity, ZeroMqIngestorEntity,
 };
 use strum::IntoEnumIterator as _;
 
@@ -384,6 +384,12 @@ fn emitter_surface(kind: EmitterEntityKind) -> EmitterSurface {
                 ("CATALOG", true),
                 ("COMMIT EACH", true),
             ],
+            envelope: &[],
+        },
+        EmitterEntityKind::Prometheus(PrometheusEmitterEntity::Exposition) => EmitterSurface {
+            reference: EmitterReferenceKind::Endpoint(EndpointType::Prometheus),
+            locator: None,
+            options: &[("METRIC", true), ("MAX SERIES", true), ("LABELS", false)],
             envelope: &[],
         },
     }
@@ -926,7 +932,7 @@ fn assert_generated_emitter_states_what_its_entity_declares(bytes: &[u8]) {
     let emitter = arbitrary.create_emitter_to(emitter_kind);
     let declared = emitter_kind.capabilities();
     assert!(
-        declared.accepts_publishing_mode_kind(emitter.connector.publishing().kind()),
+        declared.accepts_publishing(emitter.connector.publishing()),
         "{emitter_kind} names an undeclared mode: {:?}",
         emitter.connector.publishing()
     );
@@ -936,14 +942,18 @@ fn assert_generated_emitter_states_what_its_entity_declares(bytes: &[u8]) {
         "{emitter_kind} names a mode without the choices it requires"
     );
     let publishing = emitter.connector.publishing();
-    let lost_in_flight = publishing.retry_policy().lost_in_flight;
-    assert_eq!(
-        declared
-            .lost_in_flight
-            .check(emitter_kind, publishing.kind(), lost_in_flight, &|_| None,),
-        Ok(()),
-        "{emitter_kind} writes an invalid lost-in-flight action"
-    );
+    if let (Some(mode_kind), Some(retry_policy)) = (publishing.kind(), publishing.retry_policy()) {
+        assert_eq!(
+            declared.lost_in_flight.check(
+                emitter_kind,
+                mode_kind,
+                retry_policy.lost_in_flight,
+                &|_| None,
+            ),
+            Ok(()),
+            "{emitter_kind} writes an invalid lost-in-flight action"
+        );
+    }
     let formed = match (declared.body, &emitter.body) {
         (EmitterBodyForm::Codec, EmitterBody::Codec { .. })
         | (EmitterBodyForm::CodecOrWithoutBody, EmitterBody::Codec { .. })
@@ -990,6 +1000,10 @@ fn assert_generated_emitter_states_what_its_entity_declares(bytes: &[u8]) {
         nervix_models::EmitterReference::StorageClient(_) => assert!(matches!(
             declared.reference,
             EmitterReferenceKind::StorageClient(_)
+        )),
+        nervix_models::EmitterReference::Endpoint(_) => assert!(matches!(
+            declared.reference,
+            EmitterReferenceKind::Endpoint(_)
         )),
         nervix_models::EmitterReference::Schema(_) => {
             assert_eq!(declared.reference, EmitterReferenceKind::Schema)

@@ -81,6 +81,7 @@ shuttle = [
   "nervix-connector-nats/shuttle",
   "nervix-connector-otel/shuttle",
   "nervix-connector-postgres/shuttle",
+  "nervix-connector-prometheus/shuttle",
   "nervix-connector-pulsar/shuttle",
   "nervix-connector-rabbitmq/shuttle",
   "nervix-connector-redis/shuttle",

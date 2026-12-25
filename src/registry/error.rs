@@ -205,6 +205,14 @@ pub(crate) enum ConnectorDeclarationIssue {
     },
     #[error("duplicate VALUES key '{key}'")]
     DuplicateValue { key: String },
+    #[error("duplicate LABELS key '{key}'")]
+    DuplicateLabel { key: String },
+    #[error("VALUES requires key '{key}'")]
+    MissingRequiredValue { key: &'static str },
+    #[error("Prometheus metric HELP must not be empty")]
+    EmptyPrometheusHelp,
+    #[error("invalid Prometheus label name '{key}'")]
+    InvalidPrometheusLabelName { key: String },
     #[error("{} VALUES key {key:?} contains a NUL byte", ConnectorKind::MongoDb)]
     MongoDbFieldName { key: String },
     #[error(
@@ -622,6 +630,29 @@ pub(crate) enum RegistryError {
         endpoint: EndpointName,
         required: EndpointType,
         found: EndpointType,
+    },
+    #[error(
+        "{kind} emitter '{emitter}' in domain '{domain}' requires a {required} ENDPOINT, but \
+         endpoint '{endpoint}' is {found} ENDPOINT"
+    )]
+    EmitterEndpointTypeMismatch {
+        domain: DomainName,
+        emitter: ModelName,
+        kind: EmitterEntityKind,
+        endpoint: EndpointName,
+        required: EndpointType,
+        found: EndpointType,
+    },
+    #[error(
+        "PROMETHEUS EXPOSITION emitter '{emitter}' in domain '{domain}' conflicts with emitter \
+         '{other}' on metric family '{metric}': {reason}"
+    )]
+    PrometheusMetricFamilyMismatch {
+        domain: DomainName,
+        emitter: ModelName,
+        other: ModelName,
+        metric: String,
+        reason: String,
     },
     /// The Prometheus client context above the vocabulary's key/API-root report.
     #[error(

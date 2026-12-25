@@ -430,6 +430,10 @@ fn buffer_bound(bound: BufferBound) -> String {
         BufferOverflow::StopClient => {
             "when exceeded, stops the instance using the client with a client error"
         }
+        BufferOverflow::RejectNewSeries => {
+            "when full, rejects a row that would create a new series under the emitter's \
+             message-error policy; existing series keep updating"
+        }
     };
     format!("{capacity}; {overflow}")
 }
@@ -494,10 +498,13 @@ fn emitter(kind: EmitterEntityKind) -> Value {
     // The client kind the entity's statements reference, which reads the client's keys.
     let client = match reference {
         EmitterReferenceKind::Client(connector) => json!(connector.keyword()),
-        EmitterReferenceKind::Schema | EmitterReferenceKind::StorageClient(_) => Value::Null,
+        EmitterReferenceKind::Endpoint(_)
+        | EmitterReferenceKind::Schema
+        | EmitterReferenceKind::StorageClient(_) => Value::Null,
     };
     let reference = match reference {
         EmitterReferenceKind::Client(connector) => format!("{connector} client"),
+        EmitterReferenceKind::Endpoint(endpoint) => format!("{endpoint} endpoint"),
         EmitterReferenceKind::Schema => "SCHEMA <schema>".to_owned(),
         EmitterReferenceKind::StorageClient(stores) => {
             let names: Vec<_> = stores.iter().map(ToString::to_string).collect();
@@ -707,6 +714,7 @@ fn emitter_template(kind: EmitterEntityKind, body: &str) -> String {
     let declared = kind.capabilities();
     let mut destination = match declared.reference {
         EmitterReferenceKind::Schema => "SCHEMA <schema>".to_owned(),
+        EmitterReferenceKind::Endpoint(_) => "<endpoint>".to_owned(),
         EmitterReferenceKind::StorageClient(_) => "<storage_client>".to_owned(),
         EmitterReferenceKind::Client(_) => "<client>".to_owned(),
     };
@@ -758,9 +766,15 @@ fn emitter_template(kind: EmitterEntityKind, body: &str) -> String {
             }
         }
     };
+    let mode = if declared.publishing_modes.is_empty() {
+        ""
+    } else {
+        "\n    MODE <mode>"
+    };
     format!(
-        "CREATE {} EMITTER <name>\n  FROM <relay>\n  TO {destination}\n    MODE \
-         <mode>{lost_in_flight}{body_clause}\n  <construction>{batch}\n  FLUSH IMMEDIATE;",
+        "CREATE {} EMITTER <name>\n  FROM <relay>\n  TO \
+         {destination}{mode}{lost_in_flight}{body_clause}\n  <construction>{batch}\n  FLUSH \
+         IMMEDIATE;",
         kind.phrase()
     )
 }
