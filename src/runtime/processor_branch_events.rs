@@ -4,8 +4,9 @@
 //! - **Owns.** The commands a branch task answers beside the event it is running — an inspection,
 //!   from what the branch held as the event began, a checkpoint its processor needs no live state
 //!   for, and a handoff at rest, which it declines — the commands and the statement's change it
-//!   keeps for the event's end, the drop that ends the event where it waits, and taking the branch's
-//!   one processor out for each event and back.
+//!   keeps for the event's end, the drop that ends the event where it waits, the end of the branch's
+//!   deliveries once its lifetime ended, and taking the branch's one processor out for each event
+//!   and back.
 //! - **Depends on.** The branch task's command channel, the branch's runtime and the held-rows view
 //!   of its processor.
 //! - **Must not know.** What an event does, a processor's live state or the unit that sends the
@@ -131,20 +132,46 @@ pub(super) struct DeferredCommands {
     change: Option<Box<BranchStateChange>>,
     /// Whether the command channel closed, which leaves nothing more to take from it.
     closed: bool,
+    /// Ends the branch's deliveries, wherever one of them waits.
+    deliveries: CancellationToken,
+    /// Whether the branch can owe a result, which it sends before an eviction ends its deliveries.
+    owed: OwedResults,
 }
 
 impl DeferredCommands {
-    pub(super) fn new() -> Self {
+    /// Keeps the commands of a branch that has only just started and whose deliveries end with
+    /// `deliveries`.
+    pub(super) fn new(deliveries: CancellationToken) -> Self {
         Self {
             queue: VecDeque::new(),
             change: None,
             closed: false,
+            deliveries,
+            owed: OwedResults::of_a_new_branch(),
         }
     }
 
     /// Keeps `command` for the end of the event.
     pub(super) fn keep(&mut self, command: DeferredCommand) {
         self.queue.push_back(command);
+    }
+
+    /// Keeps the stop in `mode` for the end of the event. A stop that ends the branch's lifetime
+    /// also ends its deliveries, so an event that waits at a relay holds nothing up. Only an
+    /// eviction waits for the event if the branch can owe a result, which the event may be sending.
+    fn keep_stop(&mut self, mode: ProcessorBranchStopMode) {
+        let ends_deliveries = match &mode {
+            ProcessorBranchStopMode::Evict => self.owed == OwedResults::Nothing,
+            ProcessorBranchStopMode::Forget => true,
+            ProcessorBranchStopMode::Detach
+            | ProcessorBranchStopMode::Handoff(_)
+            | ProcessorBranchStopMode::Reset(_)
+            | ProcessorBranchStopMode::Discard(_) => false,
+        };
+        if ends_deliveries {
+            self.deliveries.cancel();
+        }
+        self.keep(DeferredCommand::Stop(mode));
     }
 
     /// Keeps a statement's change of the branch's state for the end of the event.
@@ -239,9 +266,7 @@ pub(super) async fn run_beside_commands<F: Future>(
             Some(ProcessorBranchCommand::Stop(ProcessorBranchStopMode::Discard(response))) => {
                 return EventEnd::Dropped(response);
             }
-            Some(ProcessorBranchCommand::Stop(mode)) => {
-                deferred.keep(DeferredCommand::Stop(mode));
-            }
+            Some(ProcessorBranchCommand::Stop(mode)) => deferred.keep_stop(mode),
             None => deferred.close(),
         }
         step = std::future::poll_fn(|context| {
@@ -393,16 +418,18 @@ impl BranchStop {
 }
 
 impl BranchCommands {
-    /// The commands `receiver` brings to the branch of `identity`, whose one processor is `branch`'s.
+    /// The commands `receiver` brings to the branch of `identity`, whose one processor is `branch`'s
+    /// and whose deliveries end with `deliveries`.
     pub(super) fn new(
         context: &ProcessorRuntimeContext,
         identity: &ProcessorBranchRunIdentity,
         branch: &BranchRuntime,
         receiver: mpsc::Receiver<ProcessorBranchCommand>,
+        deliveries: CancellationToken,
     ) -> Self {
         Self {
             receiver,
-            deferred: DeferredCommands::new(),
+            deferred: DeferredCommands::new(deliveries),
             dropped: None,
             checkpoints: CheckpointsWithoutLiveState::of(branch.owner.node.kind),
             runtime: context.runtime_handle.clone(),
@@ -428,6 +455,33 @@ impl BranchCommands {
     /// The next command the branch takes between its events, or `None` once the channel closed.
     pub(super) async fn recv(&mut self) -> Option<ProcessorBranchCommand> {
         self.receiver.recv().await
+    }
+
+    /// Takes note that the branch acts on `course` from now on, and hands the course back.
+    #[inline]
+    pub(super) fn acts_on(&mut self, course: UnitCourse) -> UnitCourse {
+        self.deferred.owed = self.deferred.owed.acting_on(course);
+        course
+    }
+
+    /// Takes note that no timer of the branch is due on `course`, or that its unit is `frozen` and
+    /// runs none.
+    #[inline]
+    pub(super) fn has_no_due_timer(&mut self, course: UnitCourse, frozen: bool) {
+        self.deferred.owed = OwedResults::without_a_due_timer(course, frozen);
+    }
+
+    /// Whether the branch can owe a result as it stands now.
+    pub(super) fn owed_results(&self) -> OwedResults {
+        self.deferred.owed
+    }
+
+    /// Ends the deliveries of a branch that stops in `mode`, if its lifetime ended with it. What it
+    /// still holds then goes nowhere.
+    pub(super) fn end_deliveries(&self, mode: &Option<ProcessorBranchStopMode>) {
+        if let Some(ProcessorBranchStopMode::Evict | ProcessorBranchStopMode::Forget) = mode {
+            self.deferred.deliveries.cancel();
+        }
     }
 
     /// Keeps a checkpoint taken between events for the loop's next turn, which runs its work

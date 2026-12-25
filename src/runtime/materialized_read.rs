@@ -1413,7 +1413,7 @@ impl Runtime {
                 }
                 MaterializedDependencyResolution::Wait => {
                     if required_wait.is_none() {
-                        required_wait = Some(AckParkGuard::new(batch.acks.iter()));
+                        required_wait = Some(AckRequiredWait::new(batch.acks.iter()));
                         if let Some(work) = quiesce_work.as_deref_mut() {
                             work.park_for_required_materialized_state();
                         }
@@ -1764,6 +1764,7 @@ mod tests {
                     parametrized_entrypoints: HashMap::default(),
                     endpoint_routes: HashMap::default(),
                     node_tasks: HashMap::default(),
+                    units_run_on_since: None,
                     emitter_tasks: HashMap::default(),
                     generator_tasks: HashMap::default(),
                     reingestor_tasks: HashMap::default(),

@@ -55,12 +55,12 @@ use crate::{
         ParametrizedProcessorSpec,
     },
     runtime::{
-        BranchKey, CompiledSchema, DomainRoutingSnapshot, HeldRowOrdering,
-        MaterializedRelayStateAssignment, MaterializedRelayStateOriginator, ProcessorUnitRead,
-        ProcessorUnitRevision, PublishedProcessorPlan, RelayProcessorOperationTemplate, Runtime,
+        BranchKey, CompiledSchema, DomainRoutingSnapshot, MaterializedRelayStateAssignment,
+        MaterializedRelayStateOriginator, ProcessorUnitRead, ProcessorUnitRevision,
+        PublishedProcessorPlan, RelayProcessorOperationTemplate, Runtime,
         RuntimeMaterializedRelaySpec, RuntimeStateKind, RuntimeStatePlacement, ScheduledNodeTask,
-        UnitRestore, VmSchemaSensitivity, domain, expression, install_test_domain_revision,
-        install_unpaced_test_domain, junction_branch_template,
+        UnitCourse, UnitRestore, VmSchemaSensitivity, domain, expression,
+        install_test_domain_revision, install_unpaced_test_domain, junction_branch_template,
         materialized_snapshot::{MaterializedGeneration, MaterializedGenerationRecord},
         named,
         parametrizer_partition::TestBranchPartition,
@@ -374,14 +374,14 @@ impl TableNode {
         let (commands, _untaken) = mpsc::channel(1);
         let (unit_reads, reads) = mpsc::channel(PROCESSOR_UNIT_READ_CAPACITY);
         let (restore, restored) = watch::channel(UnitRestore::Finished);
-        let (held_rows, _unwatched) = watch::channel(HeldRowOrdering::Continues);
+        let (course, _unwatched) = watch::channel(UnitCourse::RunsOn);
         let unit = ScheduledNodeTask {
             commands,
             reads: unit_reads,
             restore: restored,
             change_turn: crate::runtime::state_change::ChangeTurn::default(),
             claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
-            held_rows,
+            course,
             told_to_end: CancellationToken::new(),
             task: nervix_primitives::task::spawn(std::future::pending()),
         };

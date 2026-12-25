@@ -402,6 +402,20 @@ pub(in crate::application) struct UnansweredDrain {
 }
 
 impl UnansweredDrain {
+    /// A question this node, `node`, asked itself and refused, as it does only while it stops.
+    pub(in crate::application) fn refused_here(
+        node: &ClusterNodeName,
+        failure: RemoteOperationFailure,
+    ) -> Self {
+        Self {
+            report: Report::new(DrainAskError::Refused {
+                node: node.clone(),
+                failure,
+            }),
+            ask_again: AskAgain::AfterRunEnds(None),
+        }
+    }
+
     /// A standing question that `node`'s run `run` answered, which a node never does.
     pub(in crate::application) fn answered_standing(
         node: &ClusterNodeName,
@@ -932,14 +946,16 @@ impl SessionServiceImpl {
                 // withdraws it, and never answers.
                 match self
                     .answer_paused_domain_drain(
+                        request.coordination.coordinator(),
                         &request.domain,
                         request.revision,
-                        &request.ending_orderings,
+                        request.step,
+                        &request.ending_processors,
                         |status| {
                             progress(DrainStatus::PausedDomain(status));
                         },
                     )
-                    .await {}
+                    .await? {}
             }
             DrainWatch::BackupCut(request) => self
                 .answer_backup_cut_drain(
@@ -1057,6 +1073,7 @@ mod tests {
             outstanding_acks: 3,
             buffered_emitter_messages: 4,
             emitter_publishing: Vec::new(),
+            rest: None,
         };
         let cut = BackupDrainStatus {
             admitting_ingestors: 1,

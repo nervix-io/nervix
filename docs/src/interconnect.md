@@ -835,16 +835,17 @@ failure is a misconfiguration and how long remains before it gives up its oldest
 the partition-transition holdings question and its answer with each unit's held, claiming, waiting
 and claimed key counts, the four claim requests of a partition transition with the release of one
 key and the forget of several, the [joint streams](#joint-streams) that two of them travel on, with
-their numbered requests, withdrawals and answers, the
-`branch_publication` request with the revision a change follows and its answer with the revision a
-follower holds, the question by which a follower has its branch table confirmed, with the revision it
-holds, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an
-entity gate's drain with the hold it asks about, a paused domain's with the revision that paused it,
-each step of a backup cut's, a drop's report and the delivery of the records an ingestor's hold
-waits for, with their readings and answers. It also covers the states a forced recovery reports it
-reset, among them those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with the
-`no_replica` cause, in the committed schedule's ownership transitions and in a destination's answer
-to the recovery's preparation. Peers must match it exactly.
+their numbered requests, withdrawals and answers, the `branch_publication` request with the revision
+a change follows and its answer with the revision a follower holds, the question by which a follower
+has its branch table confirmed, with the revision it holds, and the [drain
+exchange](#drain-exchange)'s questions of every kind, each step of an entity gate's drain with the
+hold it asks about, each step of a paused domain's with the revision that paused it, the processors
+whose state its change ends and what a node also reads while the domain's units rest, each step of a
+backup cut's, a drop's report and the delivery of the records an ingestor's hold waits for, with
+their readings and answers. It also covers the states a forced recovery reports it reset, among them
+those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with the `no_replica` cause,
+in the committed schedule's ownership transitions and in a destination's answer to the recovery's
+preparation. Peers must match it exactly.
 
 Execution-unit identities use an eight-byte rank with four-byte archive alignment. Single and
 partition relay grants retain that bounded footprint when other entities declare external
@@ -1454,12 +1455,18 @@ withdraws it:
   unresolved or an emitter holds a message. The coordinator finishes once every node's newest
   reading shows none of them. The question names the runtime revision whose application paused the
   domain on the coordinator, and the node announces nothing until it applied that revision itself,
-  so no reading comes from a state older than the pause. It also names the reorderers whose ordering
-  key the change that paused the domain replaces: once the node applied that revision, every branch
-  of theirs it runs releases the rows it holds, in the order of the key that admitted them, and
-  every row that reaches it during the pause at once, so the rows leave while the rest of the domain
-  still carries them on. A node whose domain runs on without the change, as after a drain that ran
-  out, holds its rows again.
+  so no reading comes from a state older than the pause. The question also names one of two steps.
+  In the release step the domain's units run on. In the rest step windows and WASM processors start
+  no result of their own any more, and the reading adds what those processors have in hand on the
+  node, whether a record waits there for what only another record brings, and how many rows the
+  domain's graph there ever started itself. [A Paused Domain At
+  Rest](./data-plane-concurrency.md#a-paused-domain-at-rest) explains how the coordinator compares
+  the readings of two rounds. The question names the processors whose state the change that paused
+  the domain ends, too. In both steps their units go on to send what falls due in them, and every
+  branch of a reorderer among them releases the rows it holds, in the order of the key that admitted
+  them, and every row that reaches it during the pause at once, so the rows leave while the rest of
+  the domain still carries them on. A node whose domain runs on without the change, as after a drain
+  that ran out, lets all of its units run on and holds its rows again.
 - **Backup cut.** One step of a backup cut's drain: the quiet step stands, the confirming
   force-flush generation and the last look settle.
   [Backup And Restore Architecture](./backup-and-restore-architecture.md#the-quiesced-cut) owns the
@@ -1518,9 +1525,10 @@ progress. While it holds a paused domain's question, a cut's quiet step or a sto
 drives the force flushes that release the work it holds, including work another node's flush sends
 it after its own part drained; a standing question is how the coordinator keeps every node doing so
 until the last one drains. A record delivery question drives flushes of the graph nodes it names
-alone, and a rehearsal's records step asks each of their units for one. The node takes a backup
-cut's, a drop report's, a stop's, a partition transition's, a record delivery's or a publication
-rehearsal's question only from a coordinator it sees leading, and holds the question until it does.
+alone, and a rehearsal's records step asks each of their units for one. The node takes a paused
+domain's, a backup cut's, a drop report's, a stop's, a partition transition's, a record delivery's or
+a publication rehearsal's question only from a coordinator it sees leading, and holds the question
+until it does.
 Answering never installs runtime state.
 
 The exchange uses one of the management connection's eight progress slots per peer for all of a

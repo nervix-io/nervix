@@ -592,6 +592,27 @@ impl ExecutionRevision {
             .target(&unit.node, &self.owned_units(unit))
     }
 
+    /// Whether the owner this revision gives `unit` goes on from the state the unit keeps under
+    /// `installed`: both revisions key that state by the same identity. A commit that alters the
+    /// unit's node beside moving it keys the state anew, so the next owner finds no copy that was
+    /// taken before the commit, and a unit this revision doesn't have goes on nowhere.
+    pub(crate) fn continues_unit_state(&self, installed: &Self, unit: &NodeUnitRef) -> bool {
+        let (Some(node), Some(installed_node)) =
+            (self.nodes.get(&unit.node), installed.nodes.get(&unit.node))
+        else {
+            return false;
+        };
+        let (Some(placed), Some(installed_unit)) = (
+            node.units.get(&unit.unit),
+            installed_node.units.get(&unit.unit),
+        ) else {
+            return false;
+        };
+        node.schema_fingerprint == installed_node.schema_fingerprint
+            && node.inferencer_model == installed_node.inferencer_model
+            && placed.wasm_state_generations == installed_unit.wasm_state_generations
+    }
+
     fn owned_units(&self, unit: &NodeUnitRef) -> Vec<UnitOwnership<'_>> {
         let mut owned = Vec::new();
         if let Some(node) = self.nodes.get(&unit.node) {
@@ -1301,6 +1322,65 @@ mod tests {
                 BTreeMap::from([(unit.clone(), Some(source.clone()))]),
                 "a node that still runs the previous schedule names the source"
             );
+        }
+    }
+
+    /// The next owner of a unit goes on from the state its previous owner kept while both revisions
+    /// key that state alike, wherever they place the unit.
+    #[test]
+    fn a_unit_continues_its_state_while_its_state_identity_stays() {
+        let unit = NodeUnitRef::new(relay(), Unit::SINGLE);
+        let planned = |scheduled: &ScheduledDomain| {
+            ExecutionRevision::from_scheduled(scheduled)
+                .assured("a schema and its relay form one complete execution revision")
+        };
+        let mut before = schedule(nonzero!(2usize));
+        place_relay(&mut before, &named::<ClusterNodeName>("node-1"));
+        let installed = planned(&before);
+        let mut moved = before.clone();
+        place_relay(&mut moved, &named::<ClusterNodeName>("node-2"));
+        assert!(planned(&moved).continues_unit_state(&installed, &unit));
+
+        let mut altered = moved.clone();
+        altered
+            .schedule
+            .nodes
+            .get_mut(&unit.node)
+            .assured("the fixture schedules its relay")
+            .schema_fingerprint = SchemaFingerprint::from_digest([8; 32]);
+        assert!(!planned(&altered).continues_unit_state(&installed, &unit));
+
+        let changed = |change: fn(&mut ExecutionNode)| {
+            let mut revision = planned(&moved);
+            let node = Arc::get_mut(&mut revision)
+                .verified("nothing else holds the revision planned above")
+                .nodes
+                .get_mut(&unit.node)
+                .assured("the revision plans the fixture's relay");
+            change(node);
+            revision
+        };
+        let rebound = changed(|node| {
+            node.inferencer_model = Some(nervix_models::InferencerModelFingerprint::from_digest(
+                [1; 32],
+            ));
+        });
+        assert!(!rebound.continues_unit_state(&installed, &unit));
+        let reset = changed(|node| {
+            for placed in node.units.values_mut() {
+                placed.wasm_state_generations = Some(WasmStateGenerations::first());
+            }
+        });
+        assert!(!reset.continues_unit_state(&installed, &unit));
+
+        for absent in [
+            NodeUnitRef::new(
+                NodeRef::new(ModelKind::Relay, named::<ModelName>("unscheduled")),
+                Unit::SINGLE,
+            ),
+            NodeUnitRef::new(relay(), Unit::partition(1)),
+        ] {
+            assert!(!installed.continues_unit_state(&installed, &absent));
         }
     }
 

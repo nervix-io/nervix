@@ -1671,7 +1671,7 @@ How each ending treats the window:
 
 | Ending | Effect on the window |
 | --- | --- |
-| Handoff or detach | Flushes a window whose width is met, then publishes what remains. |
+| Handoff or detach | Leaves a window whose width is met to [whoever goes on from its state](./data-plane-concurrency.md#ownership-handoff-drain-before-freeze), and sends its result only when nobody does. Then publishes what remains. |
 | Eviction | Resets the window first, so its final publication is empty and a later branch with the same key starts fresh. |
 | Stop | Publishes a final copy, even when nothing changed since the window's last publication. |
 | Quiesced backup cut | Publishes any change since the window's last publication when the cut's lifecycle checkpoint asks. The retained rows hold no acknowledgement, so they do not hold the cut open; the archive records the cut's window as a final copy. |
