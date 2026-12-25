@@ -18,7 +18,7 @@
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
-use nervix_interconnect::BranchDecisionKind;
+use nervix_interconnect::{BranchDecisionKind, PartitionReleaseTime};
 use nervix_models::{
     ModelKind, ModelName, NodeRef, ParseAsType, PartitionEpochNumber, RelayName,
     ResolvedParametrizerPartitions, WasmStateResetScope,
@@ -874,8 +874,21 @@ impl Holder {
         HolderKeyRequest,
         oneshot::Receiver<HolderAnswer<PartitionClaimOutcome>>,
     ) {
+        self.release_at(key, PartitionReleaseTime::WorkFinished)
+    }
+
+    /// The same for a release at `time`.
+    fn release_at(
+        &self,
+        key: &Option<BranchKey>,
+        time: PartitionReleaseTime,
+    ) -> (
+        HolderKeyRequest,
+        oneshot::Receiver<HolderAnswer<PartitionClaimOutcome>>,
+    ) {
         let (reply, answer) = HolderReply::channel();
-        (self.request(key, HolderStep::Release(reply)), answer)
+        let step = HolderStep::Release { time, reply };
+        (self.request(key, step), answer)
     }
 
     /// A claimant's forget of `key` in the holder's transition epoch, and the answer it waits for.
@@ -950,6 +963,22 @@ impl Holder {
         assert!(
             answer.try_recv().is_err(),
             "a waiting step is not answered yet"
+        );
+    }
+
+    /// Takes a release of `key` at rest, which never waits: the holder is not ready for it.
+    fn assert_refused_at_rest(
+        &self,
+        instances: &mut ProcessorBranches,
+        steps: &mut UnitSteps,
+        moves: &mut ProcessorPartitionMoves,
+        key: &Option<BranchKey>,
+    ) {
+        let (request, answer) = self.release_at(key, PartitionReleaseTime::AtRest);
+        let refused = self.answer_at_once(instances, steps, Some(moves), request, answer);
+        assert!(
+            refused.is_err(),
+            "a release at rest does not wait for a running step"
         );
     }
 }
@@ -1075,6 +1104,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         &changing,
         "a key another step is changing waits for that step",
     );
+    holder.assert_refused_at_rest(&mut instances, &mut steps, &mut moves, &changing);
     steps.start_branch_step(StepReach::Branches, endless_step());
     holder.assert_release_waits(
         &mut instances,
@@ -1100,6 +1130,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         &running,
         "a running key waits while a reset reaches it",
     );
+    holder.assert_refused_at_rest(&mut instances, &mut steps, &mut moves, &running);
     let mut steps = UnitSteps::new();
     steps.start_unit_step(StepReach::WholeUnit, endless_step());
     holder.assert_release_waits(
@@ -1109,6 +1140,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         &absent,
         "every key waits while a checkpoint visits every branch",
     );
+    holder.assert_refused_at_rest(&mut instances, &mut steps, &mut moves, &absent);
 }
 
 /// A claimant's forget of a key whose branch runs here again stops that branch as a step. The key
@@ -1213,6 +1245,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             ClaimProgress::Located {
                 key: key(name),
                 result: Ok(Some(unit)),
+                offer: None,
             },
         );
         assert!(
