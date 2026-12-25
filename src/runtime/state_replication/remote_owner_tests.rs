@@ -47,6 +47,7 @@ fn rev(lsm: u64) -> nervix_models::CheckpointRevision {
 #[derive(Clone, Copy)]
 enum CheckpointStreamCase {
     Complete,
+    ChangeLocalOnDescription,
     DescriptionNotReady,
     WrongDigest,
     WrongOpenedLength,
@@ -85,30 +86,44 @@ async fn observed_remote_owner(
         .expect("joining the loopback cluster attaches its dispatcher");
     let transport = &dispatcher.interconnect;
     transport.register_outbound_target(node.clone(), NodeEndpoint::from(transport.local_addr()));
+    let state_store = runtime
+        .inner
+        .state_store
+        .clone()
+        .expect("the loopback replica has a state store");
     transport
-        .register_handler::<StateSyncRequest, _, _>(move |_context, request| async move {
-            sleep(answer_delay).await;
-            StateSyncResponse {
-                result: if matches!(stream_case, CheckpointStreamCase::DescriptionNotReady) {
-                    Err(RemoteOperationFailure::not_ready(
-                        RemoteOperationSubject::state(&request.placement),
-                    ))
-                } else {
-                    Ok(Some(StateSnapshotEnvelope {
-                        lineage: nervix_models::CheckpointLineage::new(0),
-                        lsm: 7,
-                        length: if matches!(stream_case, CheckpointStreamCase::UnboundedLength) {
-                            u64::MAX
-                        } else {
-                            3
-                        },
-                        digest: if matches!(stream_case, CheckpointStreamCase::WrongDigest) {
-                            [0; 32]
-                        } else {
-                            *blake3::hash(&[1, 2, 3]).as_bytes()
-                        },
-                    }))
-                },
+        .register_handler::<StateSyncRequest, _, _>(move |_context, request| {
+            let state_store = state_store.clone();
+            async move {
+                sleep(answer_delay).await;
+                if matches!(stream_case, CheckpointStreamCase::ChangeLocalOnDescription) {
+                    state_store
+                        .persist_latest_snapshot(&request.placement, 8, &[4, 5, 6])
+                        .expect("a newer local copy replaces the described one");
+                }
+                StateSyncResponse {
+                    result: if matches!(stream_case, CheckpointStreamCase::DescriptionNotReady) {
+                        Err(RemoteOperationFailure::not_ready(
+                            RemoteOperationSubject::state(&request.placement),
+                        ))
+                    } else {
+                        Ok(Some(StateSnapshotEnvelope {
+                            lineage: nervix_models::CheckpointLineage::new(0),
+                            lsm: 7,
+                            length: if matches!(stream_case, CheckpointStreamCase::UnboundedLength)
+                            {
+                                u64::MAX
+                            } else {
+                                3
+                            },
+                            digest: if matches!(stream_case, CheckpointStreamCase::WrongDigest) {
+                                [0; 32]
+                            } else {
+                                *blake3::hash(&[1, 2, 3]).as_bytes()
+                            },
+                        }))
+                    },
+                }
             }
         })
         .expect("the checkpoint handler registers once");
@@ -760,6 +775,59 @@ async fn a_live_source_that_cannot_supply_its_copy_retries_forced_recovery() {
             .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
             .await;
     }
+}
+
+/// Another source's copy of the described revision does not make a local copy's newer replacement
+/// safe to ignore. Selection must run again so it can discover that newer local revision.
+#[nervix_primitives::test]
+async fn a_replaced_local_copy_retries_even_when_a_peer_has_the_described_revision() {
+    let (owner, placement, _directory) = remote_owner(
+        Duration::ZERO,
+        CheckpointStreamCase::ChangeLocalOnDescription,
+    )
+    .await;
+    let store = owner
+        .runtime
+        .inner
+        .state_store
+        .as_ref()
+        .expect("the runtime has a state store");
+    store
+        .persist_latest_snapshot(&placement, 7, &[1, 2, 3])
+        .expect("the first local copy persists");
+
+    let failure = owner
+        .runtime
+        .forced_recovery_checkpoint(
+            &placement,
+            std::slice::from_ref(&owner.node),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .err()
+        .expect("a peer's older copy cannot replace the newer local save");
+    assert!(
+        failure.current_context().is_budget_expiry(),
+        "the changed local selection retries recovery: {failure:#}"
+    );
+    assert_eq!(
+        owner
+            .runtime
+            .stored_runtime_state_snapshot(&placement)
+            .expect("the current local copy can be read")
+            .expect("the current local copy still exists")
+            .lsm,
+        8
+    );
+    owner
+        .runtime
+        .inner
+        .remote_dispatcher
+        .load_full()
+        .expect("attached dispatcher")
+        .interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
 }
 
 #[nervix_primitives::test]

@@ -483,10 +483,9 @@ impl Runtime {
                 });
             }
             // A departed source may be skipped. A changed local selection or a live source whose
-            // described copy cannot be received may have a newer current copy. Try another
-            // source of the same revision before retrying, but never select an older state in its
-            // place.
-            let mut live_failure = None;
+            // described copy cannot be received may have a newer current copy. Retry even if a
+            // different source can still supply the described revision: that revision may now be
+            // older than the copy whose selection changed.
             for candidate in same_revision {
                 nervix_primitives::task::consume_budget().await;
                 let copy = match self.forced_recovery_copy(placement, candidate).await {
@@ -497,10 +496,7 @@ impl Runtime {
                         }
                         continue;
                     }
-                    Err(error) => {
-                        live_failure = Some(error);
-                        continue;
-                    }
+                    Err(error) => return Err(error),
                 };
                 debug!(
                     domain = placement.domain.as_str(),
@@ -515,9 +511,6 @@ impl Runtime {
                     copy: Some(copy),
                     reset_cause,
                 });
-            }
-            if let Some(error) = live_failure {
-                return Err(error);
             }
         }
         Ok(ForcedRecoveryCheckpoint {
