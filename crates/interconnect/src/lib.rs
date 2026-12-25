@@ -47,6 +47,7 @@ pub use branch_ownership::{
 pub mod backup;
 mod capability_publication;
 mod client_endpoints;
+mod client_producer_rows;
 pub mod domain_stop;
 pub mod entity_drop;
 mod relay_message_span;
@@ -94,12 +95,13 @@ pub use client_endpoints::{
     ClientEndpoint, ClientEndpointEntity, ClientEndpointsAwaitedRequest,
     ClientEndpointsAwaitedResponse,
 };
+pub use client_producer_rows::{ForwardedProducerRows, ForwardedProducerRowsPart};
 #[cfg(feature = "shuttle")]
 pub use connection::IncomingQueue;
 pub use connection::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
     DuplexSender, EncodedMessage, IncomingByteStream, IncomingEnvelopes, MemberLink,
-    RelayAdmission, RelayCancellationGuard, RelaySendProgress,
+    RelayAdmission, RelayCancellationGuard, RelaySendProgress, RelayUndecidedRun,
 };
 pub use entropy::TransportEntropy;
 pub use handoff_releases::{
@@ -1929,7 +1931,10 @@ pub enum TransportError {
     RelayRowDescriptions { limit: u64 },
     #[error("relay delivery was cancelled before runtime admission")]
     RelayCancelled,
-    #[error("relay delivery outcome is indeterminate after a peer process epoch change")]
+    /// The peer holds no verdict on the delivery: a newer run of it replaced the one that was
+    /// asked, its record of the attempt is gone, or one of the two nodes does not list the other as
+    /// a live member yet.
+    #[error("the peer cannot tell what became of the relay delivery")]
     RelayIndeterminate,
     #[error("relay delivery was rejected before runtime admission: {0}")]
     RelayRejected(String),

@@ -22,20 +22,23 @@ use nervix_client_wire::{
     ClientRequest, OpenIngestorDisposition, OpenIngestorOutcome, ProducerAdmissionChanged,
     ProducerCreditDisposition, ProducerCreditId, ProducerCreditOutcome, ProducerCreditRefusal,
     ProducerEnded, ProducerId, ProducerOpened, ReplyBody, RequestId, SubmissionOutcome,
-    SubmitBatchRequest,
+    SubmissionRowsPart, SubmitBatchRequest,
 };
 use nervix_models::{
     AckWindow, ClientAttachmentId, ClientEndpointContract, ClientProducerAdmission,
     ClientProducerDescription, ClientProducerEndReason, ClientProducerGrant, ClientProducerLimits,
-    ClientProducerPolicy, ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal,
-    IngestorName,
+    ClientProducerPolicy, ClientProducerRefusal, ClientRowOutcome, ClientRowResult,
+    ClientSubmissionOutcome, ClientSubmissionRefusal, IngestorName,
 };
 use nervix_primitives::sync::{Arc, StdArc, mpsc};
 
-use super::{DEADLINE, Loopback, detached_exchange, domain, field, install, open_transaction};
+use super::{
+    DEADLINE, Loopback, detached_exchange, domain, field, install, open_transaction, reply_frame,
+};
 use crate::{
     ClientError, Producer, ProducerBatch, ProducerConnection, ProducerEnd, ProducerOutcome,
-    ProducerReopenReason, SubmissionId, SubmissionUncertainty, exchange::Exchange,
+    ProducerReopenReason, SubmissionId, SubmissionUncertainty,
+    exchange::{Exchange, ExchangeReader, ReaderFlow, SESSION_LIMITS},
 };
 
 pub(super) fn ingestor() -> IngestorName {
@@ -436,7 +439,7 @@ async fn only_a_temporary_refusal_is_sent_again_and_the_same_bytes_are_sent() {
         .answer(
             attempt,
             outcome(ClientSubmissionOutcome::OutcomeUnknown(
-                nervix_models::ClientOutcomeUncertainty::Interrupted,
+                nervix_models::ClientOutcomeUncertainty::OwnerLost,
             )),
         )
         .await;
@@ -448,12 +451,109 @@ async fn only_a_temporary_refusal_is_sent_again_and_the_same_bytes_are_sent() {
         matches!(
             unknown,
             ProducerOutcome::OutcomeUnknown {
-                cause: SubmissionUncertainty::Interrupted,
+                cause: SubmissionUncertainty::OwnerLost,
                 ..
             }
         ),
         "an unknown outcome is reported, never replayed: {unknown:?}"
     );
+}
+
+#[nervix_primitives::test]
+async fn row_parts_remain_pending_until_complete_or_the_connection_is_lost() {
+    for lost in [false, true] {
+        let mut loopback = Loopback::new(Some(domain("tenant")));
+        let producer = open(&mut loopback, 1).await;
+        let id = producer
+            .submit(batch(b"three rows"))
+            .await
+            .assured("the producer takes the batch");
+        let (request, _) = next_batch(&mut loopback).await;
+        let generation = loopback
+            .client
+            .inner
+            .exchange
+            .lock()
+            .await
+            .generation
+            .clone();
+        let emitters = loopback.client.inner.events.emitters.clone();
+        let mut reader = ExchangeReader::new(
+            loopback.pending.clone(),
+            emitters,
+            generation,
+            SESSION_LIMITS,
+        );
+        let part = |offset, row, result| {
+            reply_frame(
+                request,
+                ReplyBody::SubmissionRowsPart(Box::new(SubmissionRowsPart {
+                    row_count: NonZeroU32::new(3).assured("three rows"),
+                    total_results: NonZeroU32::new(2).assured("two noncompleted rows"),
+                    offset,
+                    incomplete: vec![ClientRowOutcome { row, result }],
+                })),
+            )
+        };
+        let first = ClientRowResult::failed(nervix_models::ClientProcessingFailure::Rejected);
+        assert_eq!(
+            reader.route(part(0, 0, first.clone())).await,
+            ReaderFlow::Continue
+        );
+        let pending = producer.pending_submissions();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, id);
+        assert_eq!(pending[0].outcome, None);
+
+        let received = if lost {
+            drop(reader);
+            loopback.replace_exchange().await;
+            producer
+                .rejoin(id)
+                .await
+                .assured("the sent batch remains available to rejoin")
+        } else {
+            assert_eq!(
+                reader.route(part(1, 2, ClientRowResult::Interrupted)).await,
+                ReaderFlow::Continue
+            );
+            loopback
+                .eventually("complete row results become pending outcomes", |_| {
+                    producer.pending_submissions()[0].outcome.is_some()
+                })
+                .await;
+            producer
+                .rejoin(id)
+                .await
+                .assured("the complete submission is available to rejoin")
+        };
+        if lost {
+            assert!(matches!(
+                received,
+                ProducerOutcome::OutcomeUnknown {
+                    cause: SubmissionUncertainty::SessionLost,
+                    ..
+                }
+            ));
+        } else {
+            assert_eq!(
+                received,
+                ProducerOutcome::Rows(Box::new(nervix_models::ClientSubmissionRows {
+                    row_count: NonZeroU32::new(3).assured("three rows"),
+                    incomplete: vec![
+                        ClientRowOutcome {
+                            row: 0,
+                            result: first
+                        },
+                        ClientRowOutcome {
+                            row: 2,
+                            result: ClientRowResult::Interrupted
+                        },
+                    ],
+                }))
+            );
+        }
+    }
 }
 
 #[nervix_primitives::test]

@@ -205,6 +205,17 @@ message in memory, keeps its acknowledgement open, and applies backpressure. Whe
 resolution restarts at the first declaration. Whole-branch eviction drops both state and suspended
 work.
 
+A normal processor runs each branch independently, so a `REQUIRED WAIT` in one branch does not
+hold up another branch. An emitter or a reingestor combines all branches from its relays in one
+arrival order: while its domain runs, a batch parked on `REQUIRED WAIT` stops further relay reads
+so later batches stay behind it in that exact order, while the task keeps answering force-flushes,
+keepalives, drops and retries. Once its domain [stops](domains-and-time.md#stopping-a-domain) on
+every node (or its node saves with no other node running the domain), the emitter or reingestor
+drains queued relay batches into that same ordered `REQUIRED WAIT` queue so the stop can rest and
+list every retained batch as cut. If state arrives before teardown, waiting batches resume strictly
+in arrival order; if the stop is called off, backpressure returns and nothing is lost, repeated or
+reordered.
+
 A retained message is released when the row it waits for arrives, whether the relay's unit runs on
 the processor's node or on another, with no polling interval. Its node learns of a row on another
 node from that node, which it asks once for all the units its retained messages wait on there.
@@ -796,6 +807,13 @@ window. Rows the window confirmed after that copy are lost: no source sends them
 is counted twice. While the branch itself continues, a crash loses at most the rows accepted since
 the window's newest copy, which is the contract [Inferencer State And
 Recovery](inferencer-state.md#replay-skips-and-duplicates) states for carried tensors.
+
+A node that was only out of reach still runs the window when it learns that another node took it
+over. From then on it confirms no further row. Each one is refused, so its source sends it again,
+and the new owner counts it. In front of a `DETACHED` window the input relay on the same node does
+this, because it answers for the window's rows. Where the new owner went on from a copy of the
+window, it also sends the result once the window's time runs out, and the former owner sends none
+any more.
 
 A window continues only in a branch that still exists. Its parametrizer's partition keeps the list
 of branches, and that list reaches a replica apart from the copies of their windows. When the node

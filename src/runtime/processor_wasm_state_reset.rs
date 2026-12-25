@@ -34,7 +34,7 @@ use super::{
 
 pub(super) struct ProcessorWasmStateResetContext<'a> {
     /// The unit's own context. The branches a reset starts run inside it, as every other branch of
-    /// the unit does, so what becomes of the unit reaches them too.
+    /// the unit does, so whatever the unit is told reaches them too.
     unit: &'a ProcessorRuntimeContext,
     template: &'a Arc<BranchTemplate>,
 }

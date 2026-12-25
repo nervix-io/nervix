@@ -73,10 +73,19 @@ fn every_declared_emitter_renders_its_entity_options_body_modes_and_policies() {
                 "create-emitter-construction",
                 "create-emitter-flush",
                 "create-error-arm-add",
-                "create-emitter-retry-backoff",
-                "create-emitter-retry-max",
             ] {
                 assert!(rendered.contains(control), "{}: {control}", kind.phrase());
+            }
+            if !kind.capabilities().publishing_modes.is_empty() {
+                for control in ["create-emitter-retry-backoff", "create-emitter-retry-max"] {
+                    assert!(rendered.contains(control), "{}: {control}", kind.phrase());
+                }
+            } else {
+                assert!(
+                    !rendered.contains("create-emitter-retry-backoff"),
+                    "{} declares no publishing modes",
+                    kind.phrase()
+                );
             }
             for option in kind.capabilities().options {
                 assert!(
