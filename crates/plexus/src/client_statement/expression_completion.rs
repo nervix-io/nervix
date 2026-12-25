@@ -78,6 +78,13 @@ impl StateTableStatement {
             (StateTableTarget::MaterializedRelay(relay), StateTable::Record) => {
                 Some(SemanticReference::RelayField(relay.clone()))
             }
+            (
+                StateTableTarget::Processor(StateInspectedProcessor::Inferencer(_)),
+                StateTable::Section(ProcessorStateSection::State),
+            ) => Some(SemanticReference::StateTableColumn {
+                target: self.target.clone(),
+                table: named.clone(),
+            }),
             (StateTableTarget::MaterializedRelay(_), StateTable::Section(_))
             | (StateTableTarget::Processor(_), _) => None,
         }

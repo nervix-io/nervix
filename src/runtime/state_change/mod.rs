@@ -17,6 +17,7 @@
 
 pub(in crate::runtime) mod branch;
 mod counters;
+mod inferencer;
 mod judge;
 mod keys;
 pub(in crate::runtime) mod lookup;
@@ -32,7 +33,7 @@ use std::future::Future;
 use arrow_schema::FieldRef;
 use nervix_models::{
     BranchKeyFingerprint, DeduplicatorName, DomainName, DomainNodeRef, DomainNodeUnitRef,
-    ModelKind, NodeRef, NodeUnitRef, ParametrizerName, RelayName, Unit,
+    InferencerName, ModelKind, NodeRef, NodeUnitRef, ParametrizerName, RelayName, Unit,
 };
 use nervix_primitives::sync::{
     Arc, CancellationToken, DropGuard, Mutex, MutexGuard, StdArc, mpsc, watch,
@@ -46,6 +47,7 @@ pub(crate) use self::{
     record_update::RecordUpdate,
 };
 use self::{
+    inferencer::InferencerStateChange,
     judge::{Judgement, RowsToJudge},
     keys::KeysChange,
     moves::VisitedKeys,
@@ -53,13 +55,15 @@ use self::{
     records::RelayRecordsChange,
 };
 use super::{
-    BranchKey, ProcessorUnitRead, RelayUnitRef, Runtime, UnitRestore,
+    BranchKey, ProcessorUnitRead, RelayProcessorOperationTemplate, RelayUnitRef, Runtime,
+    UnitRestore,
     entity_gate::{NodeQuiesceCounters, NodeQuiesceWorkGuard, OwnershipHandoffFreezeWatch},
     materialized_partition_moves::RelayStateCommand,
     parametrizer_partition::BranchTableView,
     partition_claims::UnitPartitionTransition,
     partition_holdings::UnitHoldings,
 };
+use crate::registry::InferencerStatePlan;
 
 /// A unit's one place for a page of changes, for as long as the unit's task runs.
 ///
@@ -127,6 +131,11 @@ pub(crate) enum ChangedTable {
         fields: usize,
         change: RecordChange,
     },
+    /// The carried state record each branch of a stateful inferencer keeps.
+    InferencerState {
+        inferencer: InferencerName,
+        change: RecordChange,
+    },
 }
 
 /// What becomes of the records a statement selects.
@@ -146,6 +155,9 @@ impl ChangedTable {
                 NodeRef::new(ModelKind::Deduplicator, deduplicator)
             }
             Self::RelayRecord { relay, .. } => NodeRef::new(ModelKind::Relay, relay),
+            Self::InferencerState { inferencer, .. } => {
+                NodeRef::new(ModelKind::Inferencer, inferencer)
+            }
         }
     }
 }
@@ -211,6 +223,13 @@ enum StateOwner {
         fields: usize,
         change: RecordChange,
     },
+    /// The supervisor of a stateful inferencer's unit, whose branch tasks keep carried tensors.
+    Inferencer {
+        reads: mpsc::Sender<ProcessorUnitRead>,
+        restore: watch::Receiver<UnitRestore>,
+        plan: InferencerStatePlan,
+        change: RecordChange,
+    },
 }
 
 impl StateOwner {
@@ -218,7 +237,9 @@ impl StateOwner {
     /// never does.
     async fn restored(&self) {
         let mut restore = match self {
-            Self::Deduplicator { restore, .. } => restore.clone(),
+            Self::Deduplicator { restore, .. } | Self::Inferencer { restore, .. } => {
+                restore.clone()
+            }
             // The unit of a relay has its rows before its task runs.
             Self::Relay { .. } => return,
         };
@@ -278,6 +299,26 @@ impl Runtime {
                     let owner = StateOwner::Relay {
                         commands: task.commands.clone(),
                         fields: *fields,
+                        change: change.clone(),
+                    };
+                    (owner, task.change_turn.clone(), transition)
+                }
+                ChangedTable::InferencerState { change, .. } => {
+                    let unit_ref = NodeUnitRef::new(node.clone(), unit);
+                    let task = execution.node_tasks.get(&unit_ref)?;
+                    let routing = self.domain_routing(domain)?.load_full();
+                    let installed = routing.processor_plans.get(&unit_ref)?;
+                    let template = installed.template.processors.get(&node.identifier)?;
+                    let RelayProcessorOperationTemplate::Inferencer {
+                        state: Some(plan), ..
+                    } = &template.operation
+                    else {
+                        return None;
+                    };
+                    let owner = StateOwner::Inferencer {
+                        reads: task.reads.clone(),
+                        restore: task.restore.clone(),
+                        plan: plan.clone(),
                         change: change.clone(),
                     };
                     (owner, task.change_turn.clone(), transition)
@@ -447,6 +488,24 @@ impl StateChangeUnit {
                     visited,
                     commands,
                     fields: *fields,
+                    condition,
+                    change,
+                    stop,
+                }
+                .change(page)
+                .await
+            }
+            StateOwner::Inferencer {
+                reads,
+                plan,
+                change,
+                ..
+            } => {
+                InferencerStateChange {
+                    unit: self,
+                    visited,
+                    reads,
+                    plan,
                     condition,
                     change,
                     stop,

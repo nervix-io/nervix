@@ -2102,6 +2102,36 @@ mod tests {
             )]
         );
 
+        // An inferencer's state table accepts UPDATE and offers its state schema fields in SET,
+        // while header stays read-only.
+        let inferencer_target =
+            StateTableTarget::Processor(nervix_models::StateInspectedProcessor::Inferencer(
+                nervix_models::InferencerName::parse("running").assured("valid inferencer name"),
+            ));
+        let inferencer_table = FieldName::parse("state").assured("valid table name");
+        for list in [
+            "UPDATE INFERENCER running STATE state SET ",
+            "UPDATE INFERENCER running STATE state SET total = [0.0, 0.0], ",
+        ] {
+            assert_eq!(
+                suggest_client_expectations(list, list.len()),
+                [CompletionExpectation::Semantic(
+                    SemanticReference::StateTableColumn {
+                        target: inferencer_target.clone(),
+                        table: inferencer_table.clone(),
+                    }
+                )],
+                "{list:?} names a field of the inferencer state"
+            );
+        }
+        assert_eq!(
+            suggest_client_expectations(
+                "UPDATE INFERENCER running STATE header SET ",
+                "UPDATE INFERENCER running STATE header SET ".len()
+            ),
+            Vec::new()
+        );
+
         // No update accepts the table, so no field of it can be named.
         let refused = "UPDATE DEDUPLICATOR seen STATE keys SET ";
         assert_eq!(

@@ -1541,6 +1541,7 @@ impl Compiler {
                 for arg in args {
                     if !matches!(arg.inner, Expr::Literal(Literal::Null))
                         && unconstrained_numeric(arg).is_none()
+                        && !is_unconstrained_numeric_list(arg)
                     {
                         element = Some(self.infer_expr_type_expected(arg, None)?);
                         break;
@@ -1554,6 +1555,45 @@ impl Compiler {
                 });
                 for slot in &mut expected {
                     *slot = element.clone();
+                }
+            }
+            FunctionName::ListAdd
+            | FunctionName::ListSub
+            | FunctionName::ListMul
+            | FunctionName::ListDiv => {
+                let mut common = None;
+                for arg in args {
+                    if !matches!(arg.inner, Expr::Literal(Literal::Null))
+                        && !is_unconstrained_numeric_list(arg)
+                    {
+                        common = Some(self.infer_expr_type_expected(arg, None)?);
+                        break;
+                    }
+                }
+                let common = common.or_else(|| outer_expected.cloned());
+                for slot in &mut expected {
+                    *slot = common.clone();
+                }
+            }
+            FunctionName::ListAddScalar
+            | FunctionName::ListSubScalar
+            | FunctionName::ListMulScalar
+            | FunctionName::ListDivScalar
+                if args.len() == 2 =>
+            {
+                let list_type = if !matches!(args[0].inner, Expr::Literal(Literal::Null))
+                    && !is_unconstrained_numeric_list(&args[0])
+                {
+                    Some(self.infer_expr_type_expected(&args[0], None)?)
+                } else {
+                    outer_expected.cloned()
+                };
+                expected[1] = list_type.as_ref().and_then(list_leaf_element_type);
+                expected[0] = list_type;
+            }
+            FunctionName::ListAbs => {
+                if let Some(first) = expected.first_mut() {
+                    *first = outer_expected.cloned();
                 }
             }
             FunctionName::Contains if args.len() == 2 => {
@@ -3741,6 +3781,46 @@ fn resolve_integer_literal<T: TryFrom<i128, Error = std::num::TryFromIntError>>(
 enum UnconstrainedNumeric {
     Integer,
     Float,
+}
+
+/// Whether `expr` is an array/vec literal whose elements are all unconstrained numeric literals
+/// (or nested unconstrained numeric lists), so its leaf element type should be inferred from a
+/// sibling list operand or outer assignment target.
+fn is_unconstrained_numeric_list(expr: &SpannedExpr) -> bool {
+    let Expr::Call {
+        function: FunctionName::Array | FunctionName::Vec,
+        args,
+    } = &expr.inner
+    else {
+        return false;
+    };
+    if args.is_empty() {
+        return false;
+    }
+    let mut has_numeric = false;
+    for arg in args {
+        if matches!(arg.inner, Expr::Literal(Literal::Null)) {
+            continue;
+        }
+        if unconstrained_numeric(arg).is_some() || is_unconstrained_numeric_list(arg) {
+            has_numeric = true;
+            continue;
+        }
+        return false;
+    }
+    has_numeric
+}
+
+/// The leaf element type of a (possibly nested) `List` or `FixedSizeList` Arrow type.
+fn list_leaf_element_type(data_type: &DataType) -> Option<DataType> {
+    let mut current = match data_type {
+        DataType::List(field) | DataType::FixedSizeList(field, _) => field.data_type(),
+        _ => return None,
+    };
+    while let DataType::List(field) | DataType::FixedSizeList(field, _) = current {
+        current = field.data_type();
+    }
+    Some(current.clone())
 }
 
 fn unconstrained_numeric(expr: &SpannedExpr) -> Option<UnconstrainedNumeric> {
