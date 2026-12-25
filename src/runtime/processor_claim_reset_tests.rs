@@ -1121,13 +1121,16 @@ fn a_claim_waits_for_a_reset_that_only_its_holders_node_applied() {
         let mut unit = CountingUnit::claimant().await;
         let beta = tenant("beta");
         let mut holder = PlayedHolder::beside(&unit);
+        let every_branch = WasmStateResetScope::AllBranches;
+        let mut applied = unit.generations.holder.clone();
+        applied.begin_reset(&every_branch);
+        // The claimant's node plays the holder's here, and a claim takes whatever is published on
+        // its node for a step of its own node. So the holder's part is published before the claim.
+        let since_the_reset = unit.released_in(&applied, &beta, 2);
         let waiting = unit.claim(&beta).await;
         let released = holder.asked_to_release(&beta).await;
-        let reset = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
+        let reset = unit.close_for_reset(every_branch).await;
         unit.prepare(&reset, None).await;
-        let mut applied = unit.generations.holder.clone();
-        applied.begin_reset(reset.reset.scope());
-        let since_the_reset = unit.released_in(&applied, &beta, 2);
 
         released.answer(Ok(released_with(vec![since_the_reset.clone()])));
 
