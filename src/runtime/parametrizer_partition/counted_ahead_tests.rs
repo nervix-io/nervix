@@ -428,6 +428,63 @@ fn a_part_restored_ahead_of_the_table_starts_unless_the_table_has_passed_its_bra
     );
 }
 
+/// An owner that started again goes on from the last table it saved, so it can give a number a second
+/// time. A node that was out of reach holds a table that has passed such a branch, and brings a part
+/// of it back before the owner's present table arrives. The part starts nothing by itself, and rows
+/// that name the branch go on without a count. The present table finds the part's count: the branch
+/// it names goes on like any other, and one that it does not name either is over for good.
+#[nervix_primitives::test]
+async fn a_part_of_a_branch_that_an_outdated_table_has_passed_goes_on_by_the_present_one() {
+    let runtime = Runtime::default();
+    schedule_parametrizer(&runtime, &domain("default"));
+    let partition = runtime.install_test_branch_partition(
+        &domain("default"),
+        &by_tenant(),
+        Unit::SINGLE,
+        node("node-2"),
+        [],
+    );
+    let service = &partition.service;
+    partition.replace(7, [(tenant("acme"), 1)]);
+    let gamma = restored(&runtime, &tenant("gamma"), 4);
+    let delta = restored(&runtime, &tenant("delta"), 5);
+    for (name, incarnation, part) in [("gamma", 4, &gamma), ("delta", 5, &delta)] {
+        assert!(part.is_removed(), "the table has passed the branch");
+        let rows = received(&runtime, Unit::SINGLE, &tenant(name), incarnation).now_or_never();
+        assert!(
+            matches!(rows, Some(None)),
+            "rows of a branch that is over go on without a count, found {rows:?}"
+        );
+    }
+    drop(restored(&runtime, &tenant("epsilon"), 3));
+    let read = runtime
+        .branch_work_for_readers(
+            &domain("default"),
+            &by_tenant(),
+            Unit::SINGLE,
+            &tenant("epsilon"),
+            3,
+        )
+        .expect("a session hears of the end of the branch whose rows it reads");
+    assert!(
+        read.is_removed(),
+        "a session waits for no branch that is over, though the view still counts for its part"
+    );
+
+    let present = OwnersTable {
+        owner: node("node-2"),
+        table: test_fixtures::test_table(6, [(tenant("acme"), 1), (tenant("gamma"), 4)]),
+    };
+    service.replace_view(present, &runtime.former_views(service));
+    assert_counts_in(service, &tenant("gamma"), 4, &gamma);
+    assert!(gamma.is_living(), "the branch lives, and so does its part");
+    assert!(delta.is_removed(), "no table names the branch");
+    assert!(
+        service.view.load().work(&tenant("delta"), 5).is_none(),
+        "the view keeps no count of a branch that is over"
+    );
+}
+
 /// Keys divided among `count` partitions by their fingerprint.
 fn direct(count: NonZeroU16) -> RelayPartitioning {
     RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(count))

@@ -2978,8 +2978,10 @@ partition count changes, the key can still lie in another partition, which numbe
 its own table. What a table lacks says nothing then, and the owner is asked.
 
 A branch's own parts keep the handle they took when they were created. A part that is restored
-before the table that names its branch counts ahead of the table in the same way, and one whose
-branch is over starts nothing before its unit ends it. A domain that starts creates the parts it
+before the table that names its branch counts ahead of the table in the same way. A part whose branch
+the table has passed starts nothing before its unit ends it. That table can be outdated without the
+node knowing, so the view keeps the part's count as well. If the owner's present table names the
+branch after all, the part goes on with that count. A domain that starts creates the parts it
 restores before it publishes its schedule, so they find the partition of their key among the
 installed ones, each of which says how its parametrizer divides the keys.
 

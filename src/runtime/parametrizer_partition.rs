@@ -1847,7 +1847,7 @@ impl Runtime {
             return Some(work);
         }
         if self.branch_is_over(&service, key, incarnation) {
-            return Some(service.ended_work(key, incarnation));
+            return service.count_outlived_part(key, incarnation);
         }
         service.count_ahead(key, incarnation, &self.former_views(&service))
     }
@@ -1881,6 +1881,26 @@ impl Runtime {
     /// be reached either, the rows count ahead of the table, and no processor takes them before
     /// the partition has named their branch.
     pub(super) async fn received_branch_work(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+        key: &BranchKey,
+        incarnation: u64,
+    ) -> Option<BranchWork> {
+        let work = self
+            .find_received_branch(domain, parametrizer, unit, key, incarnation)
+            .await?;
+        // A part of a branch that is over keeps its count here until the part's unit ends it.
+        if work.is_removed() {
+            return None;
+        }
+        Some(work)
+    }
+
+    /// The count this node has of a branch whose rows it received, or begins for them. The branch
+    /// can be over.
+    async fn find_received_branch(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,

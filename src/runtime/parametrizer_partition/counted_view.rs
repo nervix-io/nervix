@@ -46,7 +46,8 @@ pub(super) struct BranchViewEntry {
     pub(super) decided: Option<DecidedBranch>,
     /// The counts of the key's lifetimes that the table does not name, by their number. The rows of
     /// such a branch, or a part of it, came to this node before a table that names it, or the view
-    /// was just installed in place of another one and its table has not arrived.
+    /// was just installed in place of another one and its table has not arrived. Or the table has
+    /// passed the branch, which is over then, and a part of it is here all the same.
     awaited: BTreeMap<u64, BranchWork>,
 }
 
@@ -577,7 +578,9 @@ impl ParametrizerPartitionService {
     pub(super) fn table_ends(&self, key: &BranchKey, incarnation: u64) -> bool {
         let view = self.view.load();
         view.owner.as_ref() == Some(&self.scheduled_owner)
-            && view.work(key, incarnation).is_none()
+            && view
+                .work(key, incarnation)
+                .is_none_or(BranchWork::is_removed)
             && self.unnamed_lifetimes().are_over(view.version, incarnation)
     }
 
@@ -598,10 +601,29 @@ impl ParametrizerPartitionService {
         }
     }
 
-    /// The count of a branch that is over, for a part of it that this node restored all the same.
-    /// The part starts nothing before its unit ends it.
+    /// The count of a branch that is over, for a session that has yet to read rows of it.
     pub(super) fn ended_work(&self, key: &BranchKey, incarnation: u64) -> BranchWork {
         BranchWork::removed(key.clone(), incarnation, self.clock.clone())
+    }
+
+    /// The count of a branch that this node's table has passed, for a part of it that this node
+    /// restored all the same. The part starts nothing before its unit ends it. `None` for a view
+    /// that was given up.
+    ///
+    /// The table can be outdated without this node knowing. So the view keeps the count, and the
+    /// part goes on with it if the owner's present table names the branch after all.
+    pub(super) fn count_outlived_part(
+        &self,
+        key: &BranchKey,
+        incarnation: u64,
+    ) -> Option<BranchWork> {
+        let _updating = self.view_updates.begin()?;
+        let current = self.view.load_full();
+        // Another part of the branch can have the count already, or a table has named it just now.
+        if let Some(work) = current.work(key, incarnation) {
+            return Some(work.clone());
+        }
+        Some(self.keep_count(&current, key, self.ended_work(key, incarnation)))
     }
 
     /// The count of `key`'s branch of `incarnation`, when the last table this node had of the
@@ -691,6 +713,17 @@ impl ParametrizerPartitionService {
         incarnation: u64,
     ) -> BranchWork {
         let work = BranchWork::unnamed(key.clone(), incarnation, self.clock.clone());
+        self.keep_count(current, key, work)
+    }
+
+    /// Keep `work` in the view as the count of a branch of `key` that the table of `current`, this
+    /// view, does not name. The caller holds the update of the view.
+    fn keep_count(
+        &self,
+        current: &BranchTableView,
+        key: &BranchKey,
+        work: BranchWork,
+    ) -> BranchWork {
         let mut view = current.before_a_further_count();
         view.await_name(key, work.clone());
         self.view.store(StdArc::new(view));

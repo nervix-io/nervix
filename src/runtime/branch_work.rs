@@ -330,8 +330,8 @@ impl BranchWork {
         Self::with(key, incarnation, clock, Naming::Unnamed)
     }
 
-    /// The count of a branch that is over, for a part that outlived it here and starts nothing
-    /// before it ends.
+    /// The count of a branch that is over, for what outlived it here. Nothing starts in it, unless
+    /// a table names the branch after all.
     pub(crate) fn removed(key: BranchKey, incarnation: u64, clock: DomainClockLifecycle) -> Self {
         Self::with(key, incarnation, clock, Naming::Over)
     }
