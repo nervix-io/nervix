@@ -67,7 +67,22 @@ impl FaultInjection {
 
     pub fn restore_gossip_for_node(&self, node: &ClusterNodeName) {
         self.inner.blocked_gossip_nodes.remove(node);
-        self.inner.gossip_links.send_replace(());
+        self.inner.gossip_links.send_modify(|_| {});
+    }
+
+    /// Holds every gossip exchange `sending_node` opens with `receiving_node`, for as long as the
+    /// scenario runs. Each of the two still exchanges gossip with every other node.
+    pub fn block_gossip_between(
+        &self,
+        sending_node: ClusterNodeName,
+        receiving_node: ClusterNodeName,
+    ) {
+        self.inner.gossip_links.send_modify(|blocked| {
+            blocked.insert(GossipLink {
+                sending_node,
+                receiving_node,
+            });
+        });
     }
 
     /// Holds one gossip exchange that reached `receiving_node` for as long as its link from
@@ -78,11 +93,15 @@ impl FaultInjection {
         receiving_node: &ClusterNodeName,
     ) {
         let mut links = self.inner.gossip_links.subscribe();
+        let link = GossipLink {
+            sending_node: sending_node.clone(),
+            receiving_node: receiving_node.clone(),
+        };
         loop {
             nervix_primitives::task::consume_budget().await;
             // Marked seen before the links are read, so a link opened meanwhile ends the wait.
-            drop(links.borrow_and_update());
-            if !self.gossip_exchange_is_blocked(sending_node, receiving_node) {
+            let link_is_blocked = links.borrow_and_update().contains(&link);
+            if !link_is_blocked && !self.gossip_exchange_is_blocked(sending_node, receiving_node) {
                 return;
             }
             links

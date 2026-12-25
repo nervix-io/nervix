@@ -11,7 +11,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::{EmitterHost, EmitterStartResult};
+use nervix_connector::{EmitterHost, EmitterStartResult, MappedSqlDecimal};
 use nervix_connector_postgres::{
     PostgresConflictAction, PostgresPool, PostgresTableEmitter, PostgresTableEmitterConfig,
 };
@@ -44,14 +44,19 @@ impl EmitterComposition for PostgresTableEmitterPlan {
     fn connector_plan(
         &self,
         _unit: &EmitterUnit<'_>,
-        _input: &MappedRows,
+        input: &MappedRows,
     ) -> EmitterStartResult<PostgresTableEmitterConfig> {
-        Ok(self.connector_config())
+        Ok(self.connector_config(MappedSqlDecimal::in_schema(
+            input.projection.mapped_schema(),
+        )))
     }
 }
 
 impl PostgresTableEmitterPlan {
-    pub(super) fn connector_config(&self) -> PostgresTableEmitterConfig {
+    pub(super) fn connector_config(
+        &self,
+        decimals: Vec<MappedSqlDecimal>,
+    ) -> PostgresTableEmitterConfig {
         let conflict_action = match &self.conflict_action {
             nervix_models::PostgresConflictAction::None => PostgresConflictAction::None,
             nervix_models::PostgresConflictAction::DoNothing { target } => {
@@ -68,6 +73,7 @@ impl PostgresTableEmitterPlan {
         PostgresTableEmitterConfig {
             table: self.table.clone(),
             columns: self.mapping.columns.clone(),
+            decimals,
             conflict_action,
             batch: self.batch,
         }

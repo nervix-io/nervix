@@ -50,11 +50,6 @@ impl RefusingServer {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
-                #[expect(
-                    clippy::result_large_err,
-                    reason = "tungstenite requires an unboxed HTTP rejection response in its \
-                              handshake callback"
-                )]
                 let refuse = |_: &tokio_tungstenite::tungstenite::handshake::server::Request,
                               _: tokio_tungstenite::tungstenite::handshake::server::Response| {
                     let mut answer =
