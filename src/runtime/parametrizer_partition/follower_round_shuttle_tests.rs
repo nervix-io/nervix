@@ -516,7 +516,7 @@ impl Way {
     async fn restore_a_unit(self) -> RestoredCopy {
         let runtime = Runtime::default();
         let service = &self.nodes.follower;
-        runtime.install_partition_service(service);
+        runtime.install_partition_service(service, None);
         let table = runtime
             .table_of_claims(&service.subject.domain, &transition_into(service))
             .assured("the follower holds a table of its owner from the start");
@@ -637,7 +637,7 @@ impl Nodes {
     /// that unit may offer the key to the partition's unit.
     async fn until_beta_may_be_offered(&self) {
         let runtime = Runtime::default();
-        runtime.install_partition_service(&self.home);
+        runtime.install_partition_service(&self.home, None);
         let domain = &self.home.subject.domain;
         let transition = transition_into(&self.home);
         let mut created = self.home.created.subscribe();
