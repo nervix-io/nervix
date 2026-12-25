@@ -309,7 +309,8 @@ remainder boundary.
 
 Every proof names its solver, CaDiCaL for all current proofs, and its budget in `timeout_seconds`.
 The budget is 45 seconds unless measurement shows a proof needs more: the bounded writer's two step
-proofs have 90 seconds after the accepting step timed out at 45. The runner also bounds each
+proofs have 90 seconds after the accepting step timed out at 45, and the decimal proofs that compare
+256-bit integers or run a whole rounding have between 90 and 300. The runner also bounds each
 verifier invocation, compilation included, at 600 seconds. A timeout leaves the claim unverified
 and fails the run. A proof that does not finish is split by its natural partition, by unit, by
 membership or by step as the families above are, and never shrunk below the claim it registers.
@@ -331,6 +332,7 @@ ClickUp task. The mutation is never committed. The families were qualified this 
 | Bounded writes | The refusal latch removed | A one-byte write accepted after a refused two-byte write under a three-byte limit |
 | Replica progress | `>=` changed to `==` when a report is recorded | A stale report overwriting a newer one, failing the changed-flag assertion |
 | Whole-unit durations | The halfway comparison weakened | -1,500,000,000 nanoseconds written as -1 second instead of -2 |
+| Decimal rounding | A half that goes away from zero left where it is; a half sent to the odd multiple; a multiple itself moved up; the number of digits to keep read without its sign; one digit more dropped; the farther multiple taken on the wrong side below zero; a result of one digit too many admitted; a number below zero moved toward zero; a gain of digits computed as a loss; each alone | Half of a step beside the count 170141183460469231731687303715884105726 left at the lower multiple; a remainder of 2 under a step of 4 sent to the odd multiple 170141183460469231731687303715884105727; nothing left over and still moved up; a `DECIMAL<12, 10>` rounded to -171 digits and keeping them all; a `DECIMAL<31, 31>` rounded to 16 digits by a step of 10^16 instead of 10^15; -0.62 rounded to 1.00 instead of -1.00; 9999.32 rounded up to 10000.00 in six digits; -0.98 moved to 0 instead of -1; -7550.02 moved to -0.7551 instead of refused |
 | Float conversions | The whole-number check removed, the integer range limit made inclusive, the `F32` underflow check removed and the overflow check widened to the infinities, each alone | The largest subnormal converted to `U8` as 0; 256 converted to `U8` and 2^63 to `I64`, each saturated; -6.44e-232 narrowed to zero; `inf` refused although it keeps its value |
 | Parametrizer branch shares | The remainder boundary made inclusive, then the minimum share removed in a separate run | An extra share and an overflow at the boundary, and a partition with no share after removing the minimum |
 | Branch lifetimes of published state | The arm that makes state naming no lifetime unparametrized work's own removed; a later lifetime required to be more than one ahead; a created branch leaving a later lifetime's state; a removed branch leaving its own state; each alone | Unparametrized work withdrawing its own state; the next lifetime's state withdrawn instead of left, at incarnations 15852670688344145918 and one above; a created branch leaving incarnation 14411518807585587193's state; a removed branch leaving its own |
