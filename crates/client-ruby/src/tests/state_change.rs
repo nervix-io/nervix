@@ -95,22 +95,23 @@ fn keys() -> crate::state_change::StateChangeReport {
     })
 }
 
-/// A deletion of the record of a relay that runs without branches, whose task ended meanwhile.
+/// An update of the record of a relay that runs without branches, of which a value could not be
+/// computed.
 fn record() -> crate::state_change::StateChangeReport {
     let mut failed_branches = FailedBranchChanges::default();
     failed_branches.add(FailedBranchChange {
         unit: Unit::SINGLE,
         branch: None,
-        failure: StateChangeFailure::Interrupted,
+        failure: StateChangeFailure::AssignmentFailed,
     });
     view(StateChangeReport {
         target: target(ModelKind::Relay, "profiles"),
         table: StateTable::Record,
-        operation: StateChangeOperation::Delete,
+        operation: StateChangeOperation::Update,
         partitions: vec![PartitionStateChange {
             unit: Unit::SINGLE,
             counts: StateChangeCounts::of_branch(0, 0),
-            outcome: PartitionChangeOutcome::Failed(StateChangeFailure::Interrupted),
+            outcome: PartitionChangeOutcome::Failed(StateChangeFailure::AssignmentFailed),
         }],
         failed_branches,
     })
@@ -149,9 +150,10 @@ raise 'where and why' unless failed.map { |entry| [entry.partition, entry.failur
 raise 'the branches not shown' unless keys.failed_branches_not_shown == 7
 record = RubyStateChangeFixture.record
 raise 'the record table' unless [record.entity_kind, record.entity, record.table] == %w[RELAY profiles record]
+raise 'the other operation' unless record.operation == nx::StateChangeOperation::UPDATE
 raise 'one unit has no number' unless record.partitions.map(&:partition) == [nil]
 branch = record.failed_branches.first
-raise 'no branch to name' unless [branch.partition, branch.branch, branch.failure] == [nil, nil, failures::INTERRUPTED]
+raise 'no branch to name' unless [branch.partition, branch.branch, branch.failure] == [nil, nil, failures::ASSIGNMENT_FAILED]
 raise 'nothing more' unless record.failed_branches_not_shown.zero?
 first = partitions.first
 keys = partitions = failed = nil

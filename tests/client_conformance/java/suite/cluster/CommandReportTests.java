@@ -13,7 +13,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 /**
- * The typed reports of a DROP, a STOP and a DELETE of state rows: what a dropped entity discarded, how
+ * The typed reports of a DROP, a STOP and a change of state rows: what a dropped entity discarded, how
  * a stop ended and what it cut, and what each partition changed. Each test creates its own graph.
  */
 @Tag("cluster")
@@ -159,15 +159,45 @@ public final class CommandReportTests {
                 }
                 assertEquals(1, rest);
             }
+
+            String relay = "signals_" + deduplicator;
+            waitUntil(() -> recordsKept(session, relay, "state.reading >= 0") == 4, "the relay did not keep four readings");
+            // Dividing by the reading fails for the sensor whose reading is zero, which keeps its record.
+            try (var outcome = session.command(
+                    "UPDATE RELAY " + relay + " MATERIALIZED STATE record SET reading = 100 / state.reading;", cancel)) {
+                assertEquals(Nervix.Disposition.FAILED, outcome.disposition());
+                Nervix.StateChangeReport updated = outcome.stateChange();
+                assertEquals("RELAY", updated.entityKind());
+                assertEquals(relay, updated.entity());
+                assertEquals("record", updated.table());
+                assertEquals(Nervix.StateChangeOperation.UPDATE, updated.operation());
+                assertEquals(1, updated.failedBranches().size());
+                assertEquals(Nervix.StateChangeFailure.ASSIGNMENT_FAILED, updated.failedBranches().getFirst().failure());
+                assertEquals(3, updated.partitions().stream().mapToLong(Nervix.PartitionStateChange::rowsChanged).sum());
+            }
+            assertEquals(1, recordsKept(session, relay, "state.reading = 0"));
+            assertEquals(3, recordsKept(session, relay, "state.reading > 10"));
             try (var outcome = session.command("SHOW NODES;", cancel)) {
                 assertNull(outcome.stateChange());
             }
         }
     }
 
+    /** How many of the records {@code relay} keeps satisfy {@code condition}. */
+    private static long recordsKept(Nervix.Session session, String relay, String condition) {
+        try (var cancel = deadline();
+                var outcome = session.command(
+                    "SHOW RELAY " + relay + " MATERIALIZED STATE record WHERE " + condition + " FORMAT JSON;", cancel);
+                var inspection = outcome.stateInspection();
+                var table = inspection.table()) {
+            return table.rows();
+        }
+    }
+
     /**
      * Has {@code deduplicator} let one reading of each of four sensors through, which it remembers in
-     * the sensor's own branch. The first sensor's reading is zero.
+     * the sensor's own branch, where relay {@code signals_<deduplicator>} keeps the reading as its
+     * record. The first sensor's reading is zero.
      */
     private static void readingsSeenByADeduplicator(Nervix.Session session, String domain, String deduplicator) {
         for (String statement : List.of(
@@ -177,7 +207,7 @@ public final class CommandReportTests {
                 "CREATE PARAMETRIZER by_sensor_" + deduplicator + " SCHEMA sensor_" + deduplicator
                     + " TTL 1h PARTITIONS 2 MAX BRANCHES 64 EVICT LRU;",
                 "CREATE RELAY signals_" + deduplicator + " SCHEMA signal_" + deduplicator
-                    + " PARAMETRIZED BY by_sensor_" + deduplicator + ";",
+                    + " PARAMETRIZED BY by_sensor_" + deduplicator + " WITH MATERIALIZED STATE LAST BY TIMESTAMP;",
                 "CREATE RELAY fresh_" + deduplicator + " SCHEMA signal_" + deduplicator
                     + " PARAMETRIZED BY by_sensor_" + deduplicator + ";",
                 "CREATE CLIENT PRODUCER INGESTOR signals_in_" + deduplicator + " FROM SCHEMA signal_" + deduplicator + " "

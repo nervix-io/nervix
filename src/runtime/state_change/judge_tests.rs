@@ -1,6 +1,7 @@
 //! Layer: test harness.
 //! - **Owns.** That a condition decides each branch of a page on its own: rows that match, rows it
-//!   fails on, and rows too large to evaluate together or at all.
+//!   fails on, and rows too large to evaluate together or at all. That only an executor that closed
+//!   ends a statement early.
 //! - **Depends on.** The compiled condition and an executor whose bulk memory a test can outgrow.
 //! - **Must not know.** Which task keeps the rows or what happens to the ones that match.
 
@@ -234,6 +235,33 @@ fn numbered_rows_name_the_branch_and_the_place_of_each_row() {
         .map(|row| numbered.branch_of(row))
         .collect::<Vec<_>>();
     assert_eq!(holding, [0, 0, 2, 2, 2, 4]);
+}
+
+/// An executor closes as its node turns off, which is no failure of the rows. A chunk too large for
+/// the node's memory is divided, and whatever else fails belongs to the rows of the chunk.
+#[test]
+fn only_a_closed_executor_ends_a_statement_early() {
+    let closed_pool = Report::new(ExecutionError::PoolClosed { class: "data path" })
+        .change_context(StateTableFilterError::Execution);
+    let closed_budget = Report::new(AdmissionError::BudgetClosed { class: "bulk" })
+        .change_context(StateTableFilterError::Admission);
+    for closed in [closed_pool, closed_budget] {
+        assert!(matches!(ChunkRefusal::of(&closed), ChunkRefusal::Closed));
+    }
+
+    let too_large = Report::new(AdmissionError::ExceedsBudget {
+        class: "bulk",
+        requested: 9,
+        capacity: 8,
+    })
+    .change_context(StateTableFilterError::Admission);
+    assert!(matches!(
+        ChunkRefusal::of(&too_large),
+        ChunkRefusal::TooLarge
+    ));
+
+    let failed = Report::new(StateTableFilterError::Execution);
+    assert!(matches!(ChunkRefusal::of(&failed), ChunkRefusal::Failed));
 }
 
 #[nervix_primitives::test]
