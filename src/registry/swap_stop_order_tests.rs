@@ -139,9 +139,10 @@ fn every_kind_of_reader_stops_in_the_order_rows_flow_through_them_whatever_their
 fn a_correlator_stops_after_the_parts_that_feed_either_of_its_sides() {
     let shape = "CREATE JUNCTION y_left FROM a UNPARAMETRIZED TO b INHERIT ALL FLUSH IMMEDIATE; \
                  CREATE JUNCTION z_right FROM m UNPARAMETRIZED TO c INHERIT ALL FLUSH IMMEDIATE; \
-                 CREATE CORRELATOR pairs LEFT FROM b RIGHT FROM c CORRELATE WHERE left.k = \
-                 right.k MATCH EARLIEST MAX TIME 30s ON CORRELATION TIMEOUT DROP, DROP \
-                 UNPARAMETRIZED TO failed SET k = left.k, v = right.v FLUSH IMMEDIATE;";
+                 CREATE CORRELATOR pairs LEFT FROM b RIGHT FROM c CORRELATE BY SCHEMA rec_key \
+                 LEFT INHERIT k RIGHT INHERIT k MATCH EARLIEST MAX TIME 30s ON CORRELATION \
+                 TIMEOUT DROP, DROP UNPARAMETRIZED TO failed SET k = left.k, v = right.v FLUSH \
+                 IMMEDIATE;";
     let existing = schedule("correlator_sides", shape);
     let gated = [
         node(ModelKind::Correlator, "pairs"),

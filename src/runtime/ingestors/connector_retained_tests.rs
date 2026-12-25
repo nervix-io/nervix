@@ -394,8 +394,13 @@ async fn a_stop_waits_for_the_rest_of_unacknowledged_input_it_began_to_decode() 
         let codec = host.codec.name.clone();
         let faults = &fixture.runtime.inner.fault_injection;
         faults.hold_payload_decoding(codec.clone(), 1);
-        let mut looped =
-            nervix_primitives::task::spawn(async move { input.take_in(&mut host).await });
+        let mut looped = nervix_primitives::task::spawn(async move {
+            let acknowledgement = input.take_in(&mut host).await?;
+            // A copy's loop hands on its open group as it ends. That can hold the last row as well,
+            // where the copy had decoded it by the time it saw the stop.
+            host.flush().await?;
+            Ok::<_, Report<IngestorIntakeError>>(acknowledgement)
+        });
         nervix_primitives::time::timeout(SOON, faults.wait_for_payload_decoding_hold(&codec))
             .await
             .expect("the copy decodes the first message of the input");
