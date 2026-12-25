@@ -4832,6 +4832,11 @@ unit's work, and a planned move can freeze the unit before the state arrives. [A
 claimed key in](#a-planned-move-of-a-claimant-takes-no-key-in), so the page waits for the end of the
 move.
 
+A node that stops can [give a claim up](#records-of-one-key-in-two-partitions), because a node the
+claim needs is gone for good. The key's state then still lies with its holder, so the unit drops the
+page's question without an answer instead of calling the state gone. The page waits for the unit's
+end, and the statement goes on with the unit's next task.
+
 The decision is a synchronous function of `nervix-branches` with [proofs of its
 own](./kani-proofs.md#the-registered-families). A relay changes a claimed record only once the
 holder has forgotten its copy, because a read that finds no record in the current unit continues

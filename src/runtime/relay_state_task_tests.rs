@@ -22,9 +22,10 @@ use nervix_execution::{CapacityWaits, MemoryClass};
 use nervix_interconnect::{
     PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject, ReleasedKey,
     RemoteOperationFailure, RuntimeState,
+    state_change::{HolderVisit, VisitedKey},
 };
 use nervix_models::{
-    DomainStatus, MaterializedRelayState, ModelKind, ModelName, NodeRef, NodeUnitRef,
+    DomainStatus, KeyVisit, MaterializedRelayState, ModelKind, ModelName, NodeRef, NodeUnitRef,
     ParametrizerPartitionEpoch, ParseAsType, PartitionEpochNumber, SchemaFingerprint, Timestamp,
 };
 use nervix_primitives::{
@@ -35,9 +36,13 @@ use nervix_primitives::{
 use super::{
     lost_owners::LOST_OWNER_REFUSAL,
     materialized_partition_moves::{RowClaimProgress, RowHolderRequest, RowHolderStep, TakenRow},
-    materialized_state::MaterializedRelayStateRead,
+    materialized_state::{MaterializedRelayStateRead, PublishedMaterializedRow},
     partition_claims::{CatalogedKey, PartitionClaimError, ReadCatalog},
     partition_holdings::ask_holder,
+    state_change::{
+        lookup::StatePlace,
+        moves::{RangeVisits, VisitedKeys},
+    },
     stored_revision::StoredRevision,
     *,
 };
@@ -260,15 +265,10 @@ async fn a_materialized_unit_refuses_the_batches_of_a_row_once_a_node_that_has_t
     let claimant = start_claimant(&runtime).await;
     let holder = Unit::partition(1);
     let beta = string_branch_key("tenant", "beta").assured("a tenant forms a branch key");
-    let lost = || {
-        Report::new(PartitionClaimError::OwnerLost {
-            entity: claimant.unit.entity.node.clone(),
-        })
-    };
 
     let unread = claimant.park_row(&runtime, &beta, 1).await;
     claimant
-        .report(RowClaimProgress::CatalogRead(Err(lost())))
+        .report(RowClaimProgress::CatalogRead(Err(claimant.lost_owner())))
         .await;
     assert_refused_for_a_lost_owner(unread).await;
 
@@ -283,7 +283,7 @@ async fn a_materialized_unit_refuses_the_batches_of_a_row_once_a_node_that_has_t
     let failed = RowClaimProgress::Claimed {
         key: beta.clone(),
         holder,
-        result: Err(lost()),
+        result: Err(claimant.lost_owner()),
     };
     claimant.report(failed).await;
     assert_refused_for_a_lost_owner(unclaimed).await;
@@ -318,6 +318,65 @@ async fn a_materialized_unit_refuses_the_batches_of_a_row_once_a_node_that_has_t
         })
         .await
         .assured("the state task stops");
+}
+
+/// A statement that changes rows has the unit ask for a row as a batch does, and that can end the
+/// same way. The row then still lies with its holder, so the unit cannot say that the branch has
+/// none. It drops the statement's question, and the statement asks the unit's next run. Only a
+/// holder that answers tells that there is no row.
+#[nervix_primitives::test]
+async fn a_materialized_unit_answers_no_statement_about_a_row_once_a_node_that_has_to_help_move_it_is_lost()
+ {
+    let runtime = Runtime::default();
+    let claimant = start_claimant(&runtime).await;
+    let holder = Unit::partition(1);
+    let beta = string_branch_key("tenant", "beta").assured("a tenant forms a branch key");
+    let claimed = |result| RowClaimProgress::Claimed {
+        key: beta.clone(),
+        holder,
+        result,
+    };
+
+    // The unit takes its commands in order, and looks for the row before it takes the next one.
+    let unread = claimant.seek(&beta).await;
+    claimant
+        .report(RowClaimProgress::CatalogRead(Err(claimant.lost_owner())))
+        .await;
+    assert_unanswered(unread).await;
+
+    let unclaimed = claimant.seek(&beta).await;
+    let catalog = ReadCatalog::naming([CatalogedKey {
+        key: beta.clone(),
+        holder,
+    }]);
+    claimant
+        .report(RowClaimProgress::CatalogRead(Ok(catalog)))
+        .await;
+    claimant.report(claimed(Err(claimant.lost_owner()))).await;
+    assert_unanswered(unclaimed).await;
+
+    let found = claimant.seek(&beta).await;
+    claimant.report(claimed(Ok(None))).await;
+    let places = timeout(Duration::from_secs(30), found)
+        .await
+        .assured("the holder's answer settles where the row is")
+        .assured("the unit answers the statement");
+    assert!(matches!(places.as_slice(), [StatePlace::Absent]));
+    claimant
+        .task
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        })
+        .await
+        .assured("the state task stops");
+}
+
+/// Asserts that the unit drops a statement's question without an answer, while it runs on.
+async fn assert_unanswered(question: oneshot::Receiver<Vec<StatePlace<PublishedMaterializedRow>>>) {
+    let answer = timeout(Duration::from_secs(30), question)
+        .await
+        .assured("the unit drops the question of a claim it gave up");
+    assert!(answer.is_err(), "the unit cannot tell where the row is");
 }
 
 /// Asserts that a batch goes back to its source because a node that has to help move the batch's
@@ -388,6 +447,43 @@ impl ClaimantFixture {
             .send(RelayStateCommand::PartitionClaim(progress))
             .await
             .assured("the unit takes the report");
+    }
+
+    /// Asks the unit for the row of `key`, as a statement that changes the unit's rows does once it
+    /// heard from unit 1 that the row left it.
+    async fn seek(
+        &self,
+        key: &BranchKey,
+    ) -> oneshot::Receiver<Vec<StatePlace<PublishedMaterializedRow>>> {
+        let left = RangeVisits::of(&[HolderVisit {
+            holder: Unit::partition(1),
+            start: holder_start(1),
+            keys: vec![VisitedKey {
+                fingerprint: key.fingerprint(),
+                visit: KeyVisit::Left,
+            }],
+        }]);
+        let (response, found) = oneshot::channel();
+        let lookup = RecordLookup::new(
+            VisitedKeys::Placed(Arc::new(left)),
+            [Some(key.clone())],
+            response,
+        );
+        self.task
+            .commands
+            .send(RelayStateCommand::ChangeRecords(RecordsChange::Find(
+                lookup,
+            )))
+            .await
+            .assured("the unit takes the question");
+        found
+    }
+
+    /// Why a claim step ended whose node waited for another one that is gone for good.
+    fn lost_owner(&self) -> Report<PartitionClaimError> {
+        Report::new(PartitionClaimError::OwnerLost {
+            entity: self.unit.entity.node.clone(),
+        })
     }
 }
 

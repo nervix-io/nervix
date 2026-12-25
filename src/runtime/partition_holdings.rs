@@ -1365,18 +1365,25 @@ impl Runtime {
     /// publishes here differs from what it names, at once when it does now.
     ///
     /// A node that saves what it holds to stop goes on answering. Its save waits for input that a
-    /// unit on the asking node can hold up until that unit hears of the change. A question that is
-    /// still open when the node ends fails with the node's connections.
+    /// unit on the asking node can hold up until that unit hears of the change. A request answered
+    /// once every unit here has ended names no unit, so the asking node asks this node's next run
+    /// instead, and no question that is still open holds up the end of this one.
     pub(crate) async fn partition_holdings_changed(
         &self,
         request: PartitionHoldingsAwaitedRequest,
     ) -> PartitionHoldingsAwaitedResponse {
         let registry = &self.inner.partition_holdings;
         let mut changes = registry.subscribe();
+        let mut stop_steps = self.stop_steps();
         loop {
             nervix_primitives::task::consume_budget().await;
             // Marked seen before the units are read, so a change after the read wakes the wait.
             changes.mark_unchanged();
+            if stop_steps.borrow_and_update().every_unit_has_ended() {
+                return PartitionHoldingsAwaitedResponse {
+                    changed: Vec::new(),
+                };
+            }
             let changed = request
                 .units
                 .iter()
@@ -1397,10 +1404,17 @@ impl Runtime {
             if !changed.is_empty() {
                 return PartitionHoldingsAwaitedResponse { changed };
             }
-            changes.changed().await.verified(
-                "the waiting question borrows the registry, which keeps the sender it subscribed \
-                 to",
-            );
+            nervix_primitives::select! {
+                biased;
+                change = changes.changed() => change.verified(
+                    "the waiting question borrows the registry, which keeps the sender it \
+                     subscribed to",
+                ),
+                step = stop_steps.changed() => step.verified(
+                    "the waiting question borrows the runtime, which keeps the sender it \
+                     subscribed to",
+                ),
+            }
         }
     }
 }
@@ -1467,6 +1481,20 @@ mod tests {
                 revision: 0,
             },
         )
+    }
+
+    /// What another node asks that knows that [`holding_unit`] publishes nothing, and waits until
+    /// that changes.
+    fn await_holding_unit() -> PartitionHoldingsAwaitedRequest {
+        let unit = holding_unit();
+        PartitionHoldingsAwaitedRequest {
+            units: vec![AwaitedUnitHoldings {
+                domain: unit.entity.domain,
+                entity: unit.entity.node,
+                unit: unit.unit,
+                known: Some(UnitHoldingsRevision::Unpublished),
+            }],
+        }
     }
 
     /// Any number of claimants can ask a unit for a step at once, and a command that comes after all
@@ -1563,19 +1591,8 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_node_that_saves_what_it_holds_still_tells_what_its_units_publish() {
         let runtime = Runtime::default();
-        let unit = holding_unit();
-        let ask = |known: Option<UnitHoldingsRevision>| {
-            runtime.partition_holdings_changed(PartitionHoldingsAwaitedRequest {
-                units: vec![AwaitedUnitHoldings {
-                    domain: unit.entity.domain.clone(),
-                    entity: unit.entity.node.clone(),
-                    unit: unit.unit,
-                    known,
-                }],
-            })
-        };
         runtime.mark_node_saving(DomainsElsewhere::NONE);
-        let mut waiting = std::pin::pin!(ask(Some(UnitHoldingsRevision::Unpublished)));
+        let mut waiting = std::pin::pin!(runtime.partition_holdings_changed(await_holding_unit()));
         assert!(
             waiting.as_mut().now_or_never().is_none(),
             "the unit published nothing yet"
@@ -1588,8 +1605,29 @@ mod tests {
         let [change] = answer.changed.as_slice() else {
             panic!("the answer names the one unit that changed, found {answer:?}");
         };
-        assert_eq!(change.unit, unit.unit);
+        assert_eq!(change.unit, holding_unit().unit);
         assert_ne!(change.holdings, UnitHoldingsRevision::Unpublished);
+    }
+
+    /// Nothing a question waits for happens on a node whose units have all ended. The question then
+    /// ends without naming a unit, so the node closes its connections without waiting for it.
+    #[nervix_primitives::test]
+    async fn a_question_about_a_units_holdings_ends_with_the_units_of_the_node_it_asks() {
+        let runtime = Runtime::default();
+        let mut waiting = std::pin::pin!(runtime.partition_holdings_changed(await_holding_unit()));
+        assert!(
+            waiting.as_mut().now_or_never().is_none(),
+            "the unit published nothing yet"
+        );
+
+        runtime.shutdown().await;
+        let answer = waiting
+            .now_or_never()
+            .expect("the end of the node's units ends the question at once");
+        assert!(
+            answer.changed.is_empty(),
+            "an ended unit tells nothing new, found {answer:?}"
+        );
     }
 
     /// A node learns that another one owns its unit before it stops its own run of it. A part the

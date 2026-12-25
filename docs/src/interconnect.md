@@ -3792,9 +3792,10 @@ planned move froze it publishes its holdings once more when the freeze ends, so 
 taken again even when the move was cancelled and nothing else changed. The owner answers as soon as
 what a named unit publishes differs from what the request names, at once when it differs now. It
 goes on answering while it [saves what it holds](shutdown.md#saving-what-the-node-holds) to stop,
-because the save can wait for a record that only the asking node's claim lets go on. A question
-still open when the owner ends fails with its connection, and the asking node then asks the owner's
-next run. A step waits at the node that owned the holder when it joined.
+because the save can wait for a record that only the asking node's claim lets go on. Once all its
+units have ended, it answers every question that is still open without naming a unit, so none of them
+holds up the end of its connections, and the asking node then asks the owner's next run. A step waits
+at the node that owned the holder when it joined.
 Once a planned move gave the holder to another node and that one refuses the step as well, the step
 joins the wait there. The request has the lifetime, the retries and the one-per-pair bound of
 [Awaited Materialized Units](#awaited-materialized-units); a holder this node owns is waited for on

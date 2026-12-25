@@ -601,6 +601,13 @@ impl RepartitionedUnit {
         completion
     }
 
+    /// Why a claim step ended whose node waited for another one that is gone for good.
+    fn lost_owner(&self) -> Report<PartitionClaimError> {
+        Report::new(PartitionClaimError::OwnerLost {
+            entity: self.fixture.template.owner.node.clone(),
+        })
+    }
+
     /// Waits until the window of `key`, whose branch goes on as the claimed lifetime 4, holds rows
     /// of `latencies` in that order.
     async fn until_window_holds(&self, key: &BranchKey, latencies: &[i64]) {
@@ -697,6 +704,17 @@ async fn assert_refused_for_a_lost_owner(completion: AckCompletion) {
     assert_eq!(
         ack_outcome(completion).await,
         AckOutcome::NoAck(LOST_OWNER_REFUSAL.to_string())
+    );
+}
+
+/// Asserts that the unit drops a statement's question without an answer, while it runs on.
+async fn assert_unanswered(question: oneshot::Receiver<Vec<StatePlace<UnitBranch>>>) {
+    let answer = timeout(WAIT, question)
+        .await
+        .expect("the unit drops the question of a claim it gave up");
+    assert!(
+        answer.is_err(),
+        "the unit cannot tell where the state of the key is"
     );
 }
 
@@ -1632,11 +1650,6 @@ async fn a_unit_refuses_the_input_of_a_key_once_a_node_that_has_to_help_move_it_
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     let beta = tenant("beta");
-    let lost = || {
-        Report::new(PartitionClaimError::OwnerLost {
-            entity: unit.fixture.template.owner.node.clone(),
-        })
-    };
 
     let unread = unit.send(&input, &beta, 10).await;
     // A checkpoint takes every queued input before it answers.
@@ -1644,7 +1657,11 @@ async fn a_unit_refuses_the_input_of_a_key_once_a_node_that_has_to_help_move_it_
         .checkpoint()
         .await
         .expect("the processor checkpoints its branches");
-    report(&processor, ClaimProgress::CatalogRead(Err(lost()))).await;
+    report(
+        &processor,
+        ClaimProgress::CatalogRead(Err(unit.lost_owner())),
+    )
+    .await;
     assert_refused_for_a_lost_owner(unread).await;
     unit.until_counts(UnitPartitionCounts::default()).await;
 
@@ -1653,7 +1670,7 @@ async fn a_unit_refuses_the_input_of_a_key_once_a_node_that_has_to_help_move_it_
     unit.until_counts(ONE_CLAIM).await;
     let failed = ClaimProgress::Claimed {
         key: beta.clone(),
-        result: Err(lost()),
+        result: Err(unit.lost_owner()),
         offer: None,
     };
     report(&processor, failed).await;
@@ -1665,6 +1682,63 @@ async fn a_unit_refuses_the_input_of_a_key_once_a_node_that_has_to_help_move_it_
     report(&processor, installed_claim(&beta, 4)).await;
     unit.until_window_holds(&beta, &[30]).await;
     assert_eq!(ack_outcome(next).await, AckOutcome::Ack);
+    processor.stop().await;
+}
+
+/// A statement that changes the state of a key has the unit ask for the key as a record does, and
+/// that can end the same way. The state then still lies with its holder, so the unit cannot say that
+/// the key has none. It drops the statement's question, and the statement asks the unit's next run.
+#[nervix_primitives::test]
+async fn a_unit_answers_no_statement_about_a_key_once_a_node_that_has_to_help_move_it_is_lost() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let beta = tenant("beta");
+    let sought = UnitPartitionCounts {
+        claiming: 0,
+        ..ONE_CLAIM
+    };
+
+    let unread = seek(&processor, &beta).await;
+    unit.until_counts(sought).await;
+    report(
+        &processor,
+        ClaimProgress::CatalogRead(Err(unit.lost_owner())),
+    )
+    .await;
+    assert_unanswered(unread).await;
+    unit.until_counts(UnitPartitionCounts::default()).await;
+
+    let unclaimed = seek(&processor, &beta).await;
+    unit.until_counts(sought).await;
+    report_catalog(&processor, &[&beta]).await;
+    unit.until_counts(ONE_CLAIM).await;
+    let failed = ClaimProgress::Claimed {
+        key: beta.clone(),
+        result: Err(unit.lost_owner()),
+        offer: None,
+    };
+    report(&processor, failed).await;
+    assert_unanswered(unclaimed).await;
+    unit.until_counts(UnitPartitionCounts::default()).await;
+
+    let found = seek(&processor, &beta).await;
+    unit.until_counts(ONE_CLAIM).await;
+    report(&processor, installed_claim(&beta, 4)).await;
+    let places = timeout(WAIT, found)
+        .await
+        .expect("the claim brings the key's branch here")
+        .expect("the unit answers the statement");
+    assert!(
+        matches!(
+            places.as_slice(),
+            [StatePlace::Here {
+                state: UnitBranch::Running { .. },
+                own: false,
+            }]
+        ),
+        "the unit still knew the key's holder, and asked it for the key again"
+    );
     processor.stop().await;
 }
 
