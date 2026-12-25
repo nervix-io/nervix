@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Sourced by the degraded-links, mixed-instability, relocated-chain and stopped-confirmations
-# scenarios after partition-scenario.sh. Owns
+# Sourced by the degraded-links, mixed-instability, relocated-chain, stopped-confirmations,
+# backup-moving-keys and moved-rows scenarios after partition-scenario.sh. Owns
 # degrading one directed node link with Pumba netem: the qualified profiles, measuring the link with
 # ICMP and with a transfer its receiver counts, installing one owned netem configuration on the sender
 # after every node interface proved default, and healing it through the injector's SIGTERM. A failed
@@ -510,4 +510,30 @@ link_degradation_heal() {
     link_ping "${case_dir}/ping-healed.txt" "${sender}" "${receiver}" healed
     "${script_dir}/verify-degraded-evidence.sh" effect healed \
         "${baseline}" "${case_dir}/ping-healed.json"
+}
+
+# Delays the link from SENDER to RECEIVER until link_delay_heal, and proves on the link itself that it is
+# slow. LINK_DIR keeps the evidence. A delay that no controller heals ends with the run's time.
+link_delay_start() {
+    local link_dir="$1"
+    local sender="$2"
+    local receiver="$3"
+    mkdir -p "${link_dir}"
+    link_ping "${link_dir}/ping-baseline.txt" "${sender}" "${receiver}" baseline
+    link_degradation_start "${link_dir}" "${sender}" "${receiver}" delay "${project_name}-slow-link" \
+        "${overall_timeout}"
+    link_degradation_verify "${link_dir}" "${sender}" "${receiver}" delay
+    link_ping "${link_dir}/ping-fault.txt" "${sender}" "${receiver}" delay
+    "${script_dir}/verify-degraded-evidence.sh" effect delay "${link_dir}/ping-baseline.json" \
+        "${link_dir}/ping-fault.json" >"${link_dir}/effect-verdict.txt" 2>&1 \
+        || link_degradation_fail injection "the link from ${sender} to ${receiver} did not slow down"
+}
+
+# Ends what link_delay_start began on the link from SENDER to RECEIVER, and requires its former speed.
+link_delay_heal() {
+    local link_dir="$1"
+    local sender="$2"
+    local receiver="$3"
+    link_degradation_heal "${link_dir}" "${sender}" "${receiver}" "$(<"${link_dir}/injector-id.txt")" \
+        "${link_dir}/ping-baseline.json"
 }

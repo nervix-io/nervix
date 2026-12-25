@@ -793,6 +793,13 @@
           "run": ["repartition", "--partitioning", "inherited-group", "--growth", "sequential", "--fault", "holder-crash"]
         },
         {
+          "id": "moved-rows",
+          "shard": 14,
+          "budget_minutes": 12,
+          "note": "rows that move to new partitions while a drain moves those partitions; budget estimated before the first CI measurement",
+          "run": ["moved-rows"]
+        },
+        {
           "id": "credential-renewal",
           "shard": 14,
           "budget_minutes": 8,

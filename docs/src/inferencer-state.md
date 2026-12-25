@@ -39,12 +39,13 @@ Restore](./backup-and-restore.md) owns the archive's statements, sections and li
 | Vocabulary | Inferencer Models and state facts | The state declaration: the state schema's name, the `INITIALIZE` value and the `SAVE` output of every field, and the `INPUTS` bindings that read a field whole; `InferencerModelFingerprint`, the identity of one model binding and its declarations; the typed state summary a description reports; the reset causes a forced recovery records. |
 | Language | Plexus | The `STATE SCHEMA`, `INITIALIZE` and `SAVE` clauses of `CREATE INFERENCER` and its `state.<field>` input bindings, their canonical text and completion, `SHOW CREATE INFERENCER`, `DESCRIBE INFERENCER` and `SHOW INFERENCER ... STATE`, lowered into Models. |
 | Engines and infrastructure | The inferencer snapshot frame (`src/inferencer_state_snapshot.rs`) | The one current frame: its signature, the revision, the branch incarnation, ordered tensor shapes and exact float bits, the conservative footprint every bound is derived from, and typed refusals of a frame it does not recognize. |
-| Engines and infrastructure | The runtime state store | Writing a snapshot under its placement, the durability barrier, the latest-snapshot index, and removing snapshots of a replaced placement. |
+| Engines and infrastructure | The runtime state store | Writing a snapshot under its placement, the durability barrier, the latest-snapshot index, keeping a replaced snapshot readable for as long as something holds it, and removing snapshots of a replaced placement. |
 | Engines and infrastructure | The interconnect | The branch-local runtime-state kind tag `6`, its placement envelope, checkpoint descriptions and bulk fetches, unit observation for descriptions and owner pages for state inspection. |
 | Engines and infrastructure | The backup archive | The inferencer state descriptor and the raw `state.bin` section of ordered little-endian `F32` bits. |
 | Decisions | Registry validation and planning | The state schema reference and its field types, complete `INITIALIZE` and `SAVE` coverage, exact port shapes, distinct model ports, deterministic `INITIALIZE` values of each field's exact type, the derived snapshot bound, the model fingerprint computed once per scheduled revision, the typed state plan and the archive plan a restore must match. |
 | Data plane | The branch task | The branch's native session and carried tensors, the model run of each admitted batch, installing successors and publishing a generation after each batch that advanced the state. |
 | Data plane | The shared periodic branch-state owner | The published generations of one branch, their revision sequence, replica progress, checkpoint-catalog registration, and persistence through the inferencer snapshot codec. |
+| Data plane | The described copies of a branch (`src/runtime/described_copies.rs`) | Which stored copy each replica was told of last, the turn in which the branch's stored copy is replaced, and keeping a replaced copy for the replicas that still have to fetch it. |
 | Data plane | The snapshot task and the replica task | Requesting a changed branch's publication, persisting the newest publication on the snapshot interval and once more when the branch stops, offering it, and fetching offered checkpoints onto replicas. |
 | Control plane | Ownership handoff and forced recovery | Capturing the frozen publication, transferring and restoring it before activation, and staging the newest surviving snapshot or recording a reset. |
 | Control plane | Backup and restore | Capturing each branch's tensors at a cut, checking their identity, and installing restored bits under the scheduled fingerprints. |
@@ -94,7 +95,8 @@ The carried tensors are the only inferencer state Nervix makes durable.
 | The branch incarnation | The branch lifecycle, which the unit checkpoints separately | With the lifecycle; see [Shutdown And Recovery](./shutdown.md#what-survives) |
 | The ONNX session and its allocations | The branch task | Nothing; reloaded from the pinned version |
 | Input a route buffers, output a route has not dispatched, and their acknowledgements | The branch task | Nothing |
-| Snapshot progress and replica observations | The owner's memory | Nothing |
+| A replaced copy the owner keeps for a replica that still has to fetch it | The owner's stable storage | Nothing: a restarted owner deletes it, and the replica asks again |
+| Snapshot progress, replica observations and which copy each replica was told of | The owner's memory | Nothing |
 
 A model run never leaves state in the session. The state enters a run as model input values and
 returns as model output values, which become the branch's next generation without passing through
@@ -247,8 +249,9 @@ Each stateful branch has a snapshot task that runs under the runtime, not under 
 2. When the cluster's `RUNTIME_STATE_SNAPSHOT_INTERVAL` (thirty seconds by default) has elapsed since
    its previous write, it encodes the newest published generation, if it is newer than the last one
    persisted, writes it to the state store under the branch's placement and announces the revision
-   to the unit's replicas. Installing the cluster parameters wakes it, and a changed interval starts
-   a fresh period.
+   to the unit's replicas. A generation the store holds already, because a replica asked for it, is
+   announced without being written again. Installing the cluster parameters wakes it, and a changed
+   interval starts a fresh period.
 3. When the branch stops, the task makes its last write of what the branch published last,
    including when an enforced stop already ended the branch task; an evicted branch's last
    write is its empty generation. A graceful domain stop completes only after these writes. When
@@ -263,14 +266,30 @@ it backwards. Every failure counts in `nervix_inferencer_snapshot_failures_total
 A replica learns of changed branches from the owner's checkpoint catalog, which records every
 publication, in rounds that run when the replica task starts, when the owner offers a checkpoint and
 when the owner offers what changed among the entity's branches, which it does at most once every
-publication interval while they change. For each changed branch the owner answers with its newest
-published generation, encoded at request time and stored before the owner describes it, and the
-replica fetches it through the bulk pool from the owner's store, writing each chunk to its own
-store as it arrives; the copy becomes the replica's checkpoint once its length and digest match. A
-replica can therefore hold a generation newer than the owner's last periodic write, and no copy of
-it lives only in either node's memory. A rebinding or a redeclaration starts a branch's generations
-from the beginning, and the replica takes those of the new state whatever number the copy it held of
-the state before had. See [Cluster
+publication interval while they change. For each changed branch the replica asks the owner, which
+offers it a generation at least as new as the branch was when the question arrived: the newest one at
+that moment, or a later one that the store took while the question waited its turn. The owner stores
+the generation before it describes it, and the replica fetches it through the bulk pool from the
+owner's store, writing each chunk to its own store as it arrives; the copy becomes the replica's
+checkpoint once its length and digest match. A replica can therefore hold a generation newer than the
+owner's last periodic write, and no copy of it lives only in either node's memory.
+
+A replica can fetch the generation it was offered however far the branch goes on meanwhile. A busy
+branch publishes after every batch, so two replicas that ask in the same round are offered different
+generations, and storing the second one replaces the first. The owner keeps a replaced generation
+that a replica still has to fetch in its store beside the newer one, so both replicas get their copy
+in that round. While a branch keeps changing, a replica that has finished its previous round starts
+the next one in every publication interval. The owner deletes the kept generation once the replica
+has opened it, asks again or is no longer assigned to the unit, so its store holds at most one
+replaced generation of a branch for each replica. Replicas that ask while the branch publishes
+nothing new share one stored copy.
+
+What is kept for a replica ends with the branch's state on that owner: when the unit moves, when
+another partition claims the branch, when the branch is evicted and when the owner restarts. A fetch
+that such a change overtakes is refused, and the replica asks again in its next round.
+
+A rebinding or a redeclaration starts a branch's generations from the beginning, and the replica takes
+those of the new state whatever number the copy it held of the state before had. See [Cluster
 Interconnect](./interconnect.md#membership-consensus-and-bulk-transfer).
 
 ## Planned Handoff
@@ -278,11 +297,12 @@ Interconnect](./interconnect.md#membership-consensus-and-bulk-transfer).
 A planned handoff, by `RELOCATE`, a node drain or a placement change, moves each branch with every
 input the source admitted. The handoff gates the inferencer's input relays and freezes its
 branches once their admitted work completes. Freezing makes the routed publication current: it
-reflects every input the source admitted before the hold, while the store holds at most the last
-periodic snapshot. The capture therefore encodes that publication, and falls back to the store only
-for a branch without a routed state, as in a stopped domain.
+reflects every input the source admitted before the hold, while the store can still hold an earlier
+one. The capture therefore stores that publication unless the store holds it already, and falls back
+to what the store holds only for a branch without a routed state, as in a stopped domain. Until the
+schedule changes, a replica that was offered an earlier generation can still fetch that one.
 
-The source stores each captured snapshot and describes it by its revision, length and digest. The
+The source describes each stored snapshot by its revision, length and digest. The
 destination fetches it through the bulk stream into its own store and verifies it, keeps it there
 as the prepared copy until activation, and restores it when the branch starts, reading it once
 under one `restore_metadata` charge of its exact length. A fetch, verification or restore failure ends the handoff before the schedule changes.
@@ -455,6 +475,7 @@ nodes with interleaved records of two branches, and through checks over the prod
 | Planned handoff | `inferencer_state_handoff.feature` "Relocating a stateful inferencer moves both branch sums exactly", "A drained owner hands both inferencer branch sums to its successor" and "An entity-paused alteration upstream of a stateful inferencer keeps both branch sums"; the Shuttle check `shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_freeze`; the owner tests `a_handoff_carries_an_inferencer_publication_newer_than_its_stored_snapshot` and `a_handoff_without_a_routed_inferencer_state_carries_the_stored_snapshot` |
 | Owner loss and fencing | `inferencer_state_lifecycle.feature` "A promoted inference replica continues both branches from at least their confirmed checkpoints"; `inferencer_state_handoff.feature` "Losing the owner without a replica restarts both branches from INITIALIZE and reports the lost lifecycle" and "A returning former owner is fenced and receives its successor's sums when ownership moves back"; `inferencer_state_rebinding.feature` "The state a rebound model carries survives the loss of its owner"; the owner test `forced_recovery_resets_an_inferencer_branch_without_surviving_tensors_to_initial`, for a branch whose lifecycle survives without its tensors; the [`stateful` chaos scenarios](./cluster-chaos.md#stateful), whose `chaos_running` count after the fault must hold at least each branch's records before the milestone; the [`replaced-state` chaos scenario](./cluster-chaos.md#replaced-state), whose sums after the loss go on from what the rebound model carried |
 | Acknowledgements | `inferencer_state_acknowledgement.feature` "A stateful inferencer acknowledges every record of the batches it admits", "Records a promoted inference replica emits are acknowledged to their source" and "A stateful inferencer's source stays unacknowledged until its emitter's broker takes the results" |
+| Every replica gets the generation it was offered | `inferencer_state_replicas.feature` "Two replicas take a copy of both branches in every publication interval of an inferencer that takes batches all the time, on 3 nodes"; the Shuttle checks `shuttle_replicas_fetch_the_copy_they_were_told_of_while_the_branch_goes_on` and `shuttle_an_ownership_move_and_a_node_that_leaves_take_no_described_copy_away`; the owner tests in `src/runtime/inferencer_state_tests.rs` and `the_first_replica_fetches_the_copy_it_was_told_of_after_the_second_one_asked` |
 | Replica transfer under partition | The Turmoil scenario `transport::materialized::inferencer_branch_state_transfers_reconnect_to_the_replacement_owner` |
 | Backup and restore | `inferencer_backup.feature`; the Shuttle check `shuttle_a_forced_inferencer_publication_holds_every_row_acknowledged_before_the_cut` |
 | The derived bound | `inferencer_state_lifecycle.feature` "An inferencer whose declared state exceeds a snapshot section is refused before storage"; `inferencer_named_state.feature` "An incomplete, non-constant or mistyped named state declaration is refused before activation" and "Model inputs read named state fields whole, exactly once and at their exact shape" |
