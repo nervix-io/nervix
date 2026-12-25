@@ -215,8 +215,10 @@ ownership. State the target contract and name any contradiction and the layer it
 - An ingestor unit's quiesce, with what its `ON QUIESCE` mode kept, lasts as long as the node runs
   the unit, never only as long as one copy of it, for every connector. The end of a hold ends the
   pause alone. What was kept is delivered before anything read after it, oldest first, by the next
-  copy too. A drop, a stop, a shutdown or a unit that leaves the node ends the quiesce and reports
-  how many payloads it still kept.
+  copy too. An unchanged push listener the next copy can reuse has one reader at a time and keeps
+  taking input under the original pause mode through the handoff. Close a changed subscription
+  before starting its replacement. A drop, a stop, a shutdown or a unit that leaves the node ends
+  the quiesce and reports how many payloads it still kept.
 - Every server-side runtime entity that binds a configured listening port runs on every live node,
   with a listener independent of leadership and placement that stays present across every cluster
   event: leader changes, node joins, node restarts and recovery.

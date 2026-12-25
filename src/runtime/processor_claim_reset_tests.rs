@@ -10,7 +10,7 @@
 //!   behind that ends first.
 //! - **Depends on.** The claimant unit of the claim settlement tests, the production supervisor
 //!   loop, a guest that counts its input, the runtime's entity gates, a loopback cluster in which
-//!   the unit's node owns the unit's partition, and the threads a node runs its units on.
+//!   the unit's node owns the unit's partition, and the stack a node gives its runtime workers.
 //! - **Must not know.** How the control plane drives a reset on several nodes, or how a key's state
 //!   travels between them.
 
@@ -20,7 +20,6 @@
 )]
 
 use nervix_branches::BranchRegistry;
-use nervix_execution::{ExecutionConfig, RuntimeThreadOverrides, RuntimeThreadSettings};
 use nervix_interconnect::{ReleasedBranch, ReleasedCheckpoint, ReleasedKey};
 use nervix_models::{
     CheckpointLineage, CoordinationIdentity, EntityGateTargets, ResourceName, WasmProcessorLimits,
@@ -33,7 +32,10 @@ use crate::runtime::{
     installed_revision_fixtures::{replace_test_domain_revision, set_test_guest_generations},
     parametrizer_partition::ParametrizerPartition,
     state_checkpoint_transfer::envelope_of,
-    test_fixtures::{compiled_wasm_guest, scheduled_unit_without_reads},
+    test_fixtures::{
+        counting_guest::compiled_wasm_guest, node_worker_stack::on_a_node_worker_stack,
+        scheduled_unit_without_reads,
+    },
 };
 
 /// A guest that counts the batches its branch takes and saves the count. It decides no input, so
@@ -81,22 +83,6 @@ const ONE_HELD: UnitPartitionCounts = UnitPartitionCounts {
     waiting: 0,
     claimed: 0,
 };
-
-/// Runs `test` on the runtime a node starts with, with one worker. In a debug build the path of one
-/// batch through a guest fills nearly all of the 2 MiB of stack that a test's own thread has.
-fn on_a_nodes_runtime(test: impl Future<Output = ()>) {
-    RuntimeThreadSettings::resolve(
-        RuntimeThreadOverrides::default(),
-        None,
-        ExecutionConfig::default().permits,
-        None,
-        None,
-    )
-    .expect("the declared defaults of a node's threads fit together")
-    .build()
-    .expect("the node's runtime starts")
-    .block_on(test);
-}
 
 /// A reset of guest state as the control plane drives it on the unit's node, whose gate it holds
 /// from before the preparation until the reset ended.
@@ -770,7 +756,7 @@ fn released_with(checkpoints: Vec<ReleasedCheckpoint>) -> PartitionClaimOutcome 
 /// row that waited for the claim is the first one it counts.
 #[test]
 fn a_claim_that_reports_between_a_resets_preparation_and_its_commit_starts_its_key_afresh() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let mut unit = CountingUnit::claimant().await;
         let beta = tenant("beta");
         let waiting = unit.claim(&beta).await;
@@ -792,7 +778,7 @@ fn a_claim_that_reports_between_a_resets_preparation_and_its_commit_starts_its_k
 #[cfg(feature = "testing")]
 #[test]
 fn a_claim_that_settles_while_a_reset_is_prepared_leaves_its_row_to_the_fresh_guest() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let mut unit = CountingUnit::claimant().await;
         let beta = tenant("beta");
         let waiting = unit.claim(&beta).await;
@@ -826,7 +812,7 @@ fn a_claim_that_settles_while_a_reset_is_prepared_leaves_its_row_to_the_fresh_gu
 /// claim brought.
 #[test]
 fn an_aborted_reset_leaves_every_key_its_state_and_its_rows() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let mut unit = CountingUnit::claimant().await;
         let [beta, zeta] = ["beta", "zeta"].map(tenant);
         let _first = unit.send(&zeta).await;
@@ -851,7 +837,7 @@ fn an_aborted_reset_leaves_every_key_its_state_and_its_rows() {
 /// begin afresh once the request was repeated.
 #[test]
 fn a_unit_refuses_the_rows_of_a_reset_that_stopped_before_it_was_ready() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let mut unit = CountingUnit::claimant().await;
         let [beta, zeta] = ["beta", "zeta"].map(tenant);
         let _first = unit.send(&zeta).await;
@@ -895,7 +881,7 @@ fn a_unit_refuses_the_rows_of_a_reset_that_stopped_before_it_was_ready() {
 #[cfg(feature = "testing")]
 #[test]
 fn a_sibling_branch_takes_its_rows_in_every_phase_of_a_reset() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let mut unit = CountingUnit::claimant().await;
         let [beta, zeta] = ["beta", "zeta"].map(tenant);
         unit.begin(&[&beta, &zeta]).await;
@@ -934,7 +920,7 @@ fn a_sibling_branch_takes_its_rows_in_every_phase_of_a_reset() {
 /// the reset.
 #[test]
 fn a_branch_its_partition_ends_during_a_reset_ends_once_the_unit_committed_it() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let mut unit = CountingUnit::claimant().await;
         let zeta = tenant("zeta");
         unit.begin(&[&zeta]).await;
@@ -961,7 +947,7 @@ fn a_branch_its_partition_ends_during_a_reset_ends_once_the_unit_committed_it() 
 /// the key had.
 #[test]
 fn a_holder_gives_no_moved_key_away_between_a_resets_preparation_and_its_commit() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let mut unit = CountingUnit::holder().await;
         let beta = tenant("beta");
         let release = |reply| HolderStep::Release {
@@ -1005,7 +991,7 @@ fn a_holder_gives_no_moved_key_away_between_a_resets_preparation_and_its_commit(
 /// key old, so the key's guest counts on in the unit the key moves to.
 #[test]
 fn a_moving_key_keeps_its_state_whichever_lifetimes_its_two_units_are_in() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let beta = tenant("beta");
         let first = WasmStateGenerations::first();
         let mut reset_twice = first.clone();
@@ -1044,7 +1030,7 @@ fn a_moving_key_keeps_its_state_whichever_lifetimes_its_two_units_are_in() {
 /// has nothing of the new lifetime. So the row that waited is the first one the key's guest counts.
 #[test]
 fn a_key_released_before_a_reset_leaves_its_replaced_state_behind() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let generations = GuestGenerations::of_a_claimant_added_after_a_reset();
         let mut unit = CountingUnit::claimant_in(generations).await;
         let beta = tenant("beta");
@@ -1069,7 +1055,7 @@ fn a_key_released_before_a_reset_leaves_its_replaced_state_behind() {
 /// guest counts on.
 #[test]
 fn a_key_released_before_its_holders_recovery_keeps_the_state_the_next_owner_has() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let mut unit = CountingUnit::claimant().await;
         let beta = tenant("beta");
         let mut holder = PlayedHolder::beside(&unit);
@@ -1093,7 +1079,7 @@ fn a_key_released_before_its_holders_recovery_keeps_the_state_the_next_owner_has
 /// begins. So it waits for the revision, and the key's guest begins with the row that waited.
 #[test]
 fn a_claim_takes_no_state_over_while_its_node_applies_a_reset() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let mut unit = CountingUnit::claimant().await;
         let beta = tenant("beta");
         let mut holder = PlayedHolder::beside(&unit);
@@ -1132,7 +1118,7 @@ fn a_claim_takes_no_state_over_while_its_node_applies_a_reset() {
 /// in the holder since the reset.
 #[test]
 fn a_claim_waits_for_a_reset_that_only_its_holders_node_applied() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let mut unit = CountingUnit::claimant().await;
         let beta = tenant("beta");
         let mut holder = PlayedHolder::beside(&unit);
@@ -1182,7 +1168,7 @@ async fn unit_with_a_prepared_reset() -> (CountingUnit, AckCompletion) {
 /// refused, and its source sends it again.
 #[test]
 fn a_unit_that_stops_during_a_reset_still_names_the_branches_it_covers() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let (unit, waiting) = unit_with_a_prepared_reset().await;
 
         unit.processor.stop().await;
@@ -1196,7 +1182,7 @@ fn a_unit_that_stops_during_a_reset_still_names_the_branches_it_covers() {
 /// too, in the lifetime it had.
 #[test]
 fn a_unit_handed_over_during_a_reset_hands_over_the_branches_it_covers() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let (unit, waiting) = unit_with_a_prepared_reset().await;
 
         let mut lifetimes = Vec::new();
@@ -1213,7 +1199,7 @@ fn a_unit_handed_over_during_a_reset_hands_over_the_branches_it_covers() {
 /// other row of the unit.
 #[test]
 fn a_unit_dropped_during_a_reset_releases_the_rows_that_wait_for_it() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let (unit, waiting) = unit_with_a_prepared_reset().await;
 
         drop_unit(unit.processor).await;

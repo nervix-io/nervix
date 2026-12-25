@@ -529,6 +529,8 @@ pub(crate) struct DomainDrainStatus {
     pub(crate) outstanding_acks: usize,
     pub(crate) buffered_emitter_messages: usize,
     pub(crate) emitter_publishing: Vec<EmitterPublishingDrainStatus>,
+    /// What else the node reads while the domain's units rest; none before they do.
+    pub(crate) rest: Option<DomainRestStatus>,
 }
 
 impl DomainDrainStatus {
@@ -626,6 +628,15 @@ pub(super) struct NodeQuiesceCounters {
     /// Rows or records the node's processors hold until their time or their partner, which no
     /// drain or handoff waits for and a stop cuts.
     held: AtomicUsize,
+    /// The node's branches whose WASM guest took input in since it was last asked to flush. A guest
+    /// can keep that input where no other count shows it. Only the drain of a planned move waits for
+    /// it, because the copy of a guest's state never holds it.
+    unflushed_guests: DrainCount,
+    /// The node's branches that hold a record which waits for what only other input brings, while its
+    /// source waits for the answer. Only the drain of a paused domain reads it, while the domain's
+    /// units rest: one of them can have left that input. A record parked on `REQUIRED WAIT` waits like
+    /// this too, and the domain's acknowledgement roots count it.
+    waiting_records: AtomicUsize,
     /// The relay queues the node's tasks read. A queued batch is none of the node's work until the
     /// node takes it, and only the drain of a planned move tells one reader's backlog from another's.
     inputs: QuiesceInputs,
@@ -652,6 +663,11 @@ pub(super) struct NodeQuiesceContribution {
     /// Rows or records a processor holds until their time or their partner; no drain or handoff
     /// waits for them, and only a stop's view and report read them.
     held: usize,
+    /// WASM guests that took input in since they were last asked to flush, which only the drain of a
+    /// planned move waits for.
+    unflushed_guests: usize,
+    /// Branches that hold a record which waits for what only other input brings.
+    waiting_records: usize,
 }
 
 impl NodeQuiesceContribution {
@@ -671,6 +687,8 @@ impl From<BranchQuiesceDepths> for NodeQuiesceContribution {
                 .assured("both counts total batches this processor already holds in memory"),
             parked: depths.pending_materialized,
             held: depths.held_rows,
+            unflushed_guests: usize::from(depths.unflushed_guest),
+            waiting_records: usize::from(depths.waiting_record),
         }
     }
 }
@@ -715,6 +733,31 @@ impl NodeQuiesceCounters {
         self.force_flushes.load(Ordering::Acquire)
     }
 
+    /// The force-flush obligations this node has taken on and not completed, for an observation that
+    /// has just told the node's units what becomes of them. A unit reads that as it begins the flush
+    /// it owes, so an obligation this read misses belongs to a flush that sees it, for the reason
+    /// [`Self::admitted_work_after_quiesce`] gives.
+    pub(super) fn force_flush_obligations_after_quiesce(&self) -> usize {
+        self.force_flushes.fetch_add(0, Ordering::AcqRel)
+    }
+
+    /// This node's branches whose WASM guest took input in since it was last asked to flush.
+    pub(super) fn unflushed_guests(&self) -> usize {
+        self.unflushed_guests.load(Ordering::Acquire)
+    }
+
+    /// The count of `unflushed_guests`, which wakes a drain registered with it when one is flushed or
+    /// ends.
+    pub(super) fn unflushed_guest_count(&self) -> &DrainCount {
+        &self.unflushed_guests
+    }
+
+    /// Whether a branch of this node holds a record that waits for what only other input brings. The
+    /// branch counts it before it lets go of the turn that left the record waiting.
+    pub(super) fn holds_waiting_record(&self) -> bool {
+        self.waiting_records.load(Ordering::Acquire) != 0
+    }
+
     /// How often work arrived where this node keeps it until a force flush releases it, while a
     /// drain observed this node's admitted work.
     pub(super) fn buffered_admissions(&self) -> u64 {
@@ -722,16 +765,40 @@ impl NodeQuiesceCounters {
     }
 
     pub(super) fn outstanding_work_for(&self, purpose: EntityGatePurpose) -> usize {
-        if purpose.keeps_parked_work() {
-            // A handoff carries parked messages to the destination, and a partition change to the
-            // unit's next supervisor. Read flush obligations first: acquiring a completed flush
-            // also observes work it resumed from parking.
-            return self
-                .force_flush_obligations()
-                .checked_add(self.admitted_work())
-                .assured("both counts total work items this node already holds in memory");
+        match purpose {
+            EntityGatePurpose::OwnershipHandoff => self.work_before_a_copy(),
+            // A partition change carries parked messages to the unit's next supervisor.
+            EntityGatePurpose::PartitionChange => self.owed_flushes_and_admitted_work(),
+            EntityGatePurpose::ModelAlteration | EntityGatePurpose::WasmStateReset(_) => {
+                self.outstanding_work()
+            }
         }
-        self.outstanding_work()
+    }
+
+    /// The flushes this node owes and the work it admitted. The flushes are read first: acquiring a
+    /// completed one also observes the work it resumed from parking.
+    fn owed_flushes_and_admitted_work(&self) -> usize {
+        self.force_flush_obligations()
+            .checked_add(self.admitted_work())
+            .assured("both counts total work items this node already holds in memory")
+    }
+
+    /// The work a planned move waits for before it copies what this node's units save. Parked
+    /// messages are none of it, since the move carries them to the destination.
+    ///
+    /// A row goes from the node's hands to its guest, and a flush brings what the guest makes of it
+    /// into a route's buffer, which is admitted work again. So the admitted work is read before the
+    /// guests and once more after them. Whoever moves the row counts it at its next place before it
+    /// leaves the last one, and each read acquires the update it reads, so one of the reads finds it.
+    fn work_before_a_copy(&self) -> usize {
+        let held = self
+            .owed_flushes_and_admitted_work()
+            .checked_add(self.unflushed_guests())
+            .assured("every count totals items or branches this node already holds in memory");
+        if held != 0 {
+            return held;
+        }
+        self.admitted_work()
     }
 
     /// The count of `admitted_work`, which wakes a drain registered with it when work leaves.
@@ -842,11 +909,29 @@ impl NodeQuiesceCounters {
             self.admitted
                 .add_announced(next.admitted - previous.admitted, &self.buffered_admissions);
         }
+        if next.unflushed_guests > previous.unflushed_guests {
+            self.unflushed_guests
+                .add(next.unflushed_guests - previous.unflushed_guests);
+        }
         Self::raise(&self.parked, previous.parked, next.parked);
+        Self::raise(
+            &self.waiting_records,
+            previous.waiting_records,
+            next.waiting_records,
+        );
         if previous.admitted > next.admitted {
             self.admitted.subtract(previous.admitted - next.admitted);
         }
+        if previous.unflushed_guests > next.unflushed_guests {
+            self.unflushed_guests
+                .subtract(previous.unflushed_guests - next.unflushed_guests);
+        }
         Self::lower(&self.parked, previous.parked, next.parked);
+        Self::lower(
+            &self.waiting_records,
+            previous.waiting_records,
+            next.waiting_records,
+        );
         if held > holding {
             self.outstanding.subtract(held - holding);
         }
@@ -988,8 +1073,8 @@ pub(super) struct BranchQuiesceGauges {
     published: NodeQuiesceContribution,
 }
 
-/// The three depths a processor contributes to its node's quiesce accounting, read together so
-/// one observation reports a single consistent view of the processor.
+/// The depths a processor contributes to its node's quiesce accounting, read together so one
+/// observation reports a single consistent view of the processor.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct BranchQuiesceDepths {
     pub(super) collected_inputs: usize,
@@ -999,6 +1084,13 @@ pub(super) struct BranchQuiesceDepths {
     /// or rows a window retains whose acknowledgements stay pending, which no drain waits for and
     /// a stop cuts.
     pub(super) held_rows: usize,
+    /// Whether the processor's WASM guest took input in since it was last asked to flush. It can
+    /// keep those rows where no other depth shows them, and only the drain of a planned move waits
+    /// until it was asked again.
+    pub(super) unflushed_guest: bool,
+    /// Whether the processor holds a record that waits for what only other input brings, while its
+    /// source waits for the answer. A paused domain's units rest only while no branch holds one.
+    pub(super) waiting_record: bool,
 }
 
 impl BranchQuiesceGauges {
@@ -1009,7 +1101,13 @@ impl BranchQuiesceGauges {
         }
     }
 
-    pub(super) fn observe(&mut self, branch: &BranchRuntime, processor: &ModelName) {
+    /// Publishes what the branch's `processor` holds, in a unit on `course`.
+    pub(super) fn observe(
+        &mut self,
+        branch: &BranchRuntime,
+        processor: &ModelName,
+        course: UnitCourse,
+    ) {
         let depths = match branch.processors.get(processor) {
             Some(processor) => BranchQuiesceDepths {
                 collected_inputs: processor
@@ -1026,6 +1124,8 @@ impl BranchQuiesceGauges {
                     .map(|output| output.pending.len())
                     .sum(),
                 held_rows: processor.operation.held_rows(),
+                unflushed_guest: processor.operation.has_unflushed_guest(),
+                waiting_record: processor.operation.holds_waiting_record(course),
             },
             None => BranchQuiesceDepths::default(),
         };
@@ -2877,6 +2977,7 @@ impl Runtime {
             outstanding_acks: self.domain_outstanding_work(domain),
             buffered_emitter_messages,
             emitter_publishing,
+            rest: None,
         }
     }
 }

@@ -59,7 +59,7 @@ impl CountingUnit {
 /// saved under a later owner. So the unit goes on from its own count once it starts again.
 #[test]
 fn a_unit_goes_on_from_what_it_saved_since_it_took_a_key_over_from_a_later_history() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let unit = CountingUnit::claimant().await;
         let beta = tenant("beta");
         let mut holder = PlayedHolder::beside(&unit);
@@ -82,7 +82,7 @@ fn a_unit_goes_on_from_what_it_saved_since_it_took_a_key_over_from_a_later_histo
 /// two states by their numbers, so the state that comes back is numbered after the one it left.
 #[test]
 fn the_state_of_a_key_that_comes_back_is_newer_than_the_state_it_left() {
-    on_a_nodes_runtime(async {
+    on_a_node_worker_stack(async {
         let unit = CountingUnit::claimant().await;
         let beta = tenant("beta");
         let placement = unit.unit.guest_placement(&beta);

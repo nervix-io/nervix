@@ -270,6 +270,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/stopped-requests.plexus`, `fixtures/generate-stopped-requests.jq` | The [stopped-requests](#stopped-requests) domain's graph, whose endpoint takes about two seconds to decode a request, and the records its clients post one after another |
 | `fixtures/stopped-confirmations.plexus`, `fixtures/generate-stopped-confirmations.jq` | The [stopped-confirmations](#stopped-confirmations) domain's graph and its burst records: a Kafka source that waits for acknowledgements, one relay, and an emitter that holds its records until a `STOP` flushes them |
 | `fixtures/relocated-chain.plexus`, `fixtures/generate-relocated-chain.jq` | The [relocated-chain](#relocated-chain) domain's graph and its burst readings: a collecting junction that feeds a window from an acknowledged and an unacknowledged source, a second window with an unacknowledged source of its own, and six interleaved branches per source |
+| `fixtures/moved-timers.plexus`, `fixtures/generate-moved-timers.jq` | The [moved-timers](#moved-timers) domain's graph and its readings: a window three seconds wide behind a source without acknowledgements, and payloads that each hold the three readings of a branch of their own |
 | `fixtures/observed-handoff.plexus`, `fixtures/generate-observed-handoff.jq` | The [observed-handoff](#observed-handoff) domain's graph and its burst records: a Kafka reader with one instance for each of its topic's 32 partitions, and one record for every partition in each burst |
 | `fixtures/moved-partition.plexus`, `fixtures/generate-moved-partition.jq` | The [moved-partition](#moved-partition) domain's graph and its payments: a deduplicator behind an acknowledged and an unacknowledged source, and one payment for each new customer, every customer a branch of its own |
 | `fixtures/moved-rows.plexus`, `fixtures/generate-moved-rows.jq` | The [moved-rows](#moved-rows) domain's graph and its orders: a materialized relay that remembers the first order of every customer, a junction that names each second order after it, and a first and a second order for each customer, every customer a branch of its own |
@@ -559,8 +560,8 @@ take. Besides the scenarios the table names for it, [held-rows](#held-rows) take
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
 | `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-rate-limit`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `cbor-decimal`, `window-terminal`, `returning-branch`, `moved-branch`, `replaced-owner`, `returned-replica`, `replaced-state`, `relocated-chain`, `observed-handoff`, `moved-partition`, `moved-rows`, `interrupted-copy`, `traded-keys`, `new-keys`, `reset-moving-keys`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `iceberg-commit-drop`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `kept-records`, `wasm-replica-loss`, `wasm-reset-owner-loss`, `crowded-relays`, `many-rows` and `crowded-links` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
-`hostname-handover` takes `--expect-failure` as well; [its section](#hostname-handover) shows the
-command.
+`hostname-handover` and `moved-timers` take `--expect-failure` as well; their sections, [Hostname
+Handover](#hostname-handover) and [Moved Timers](#moved-timers), show the command.
 
 The focused checks run parts of the runner on their own:
 
@@ -609,6 +610,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-stopped-requests` | The option rules of [stopped-requests](#stopped-requests), its record generator, when a round makes its `STOP`, how the client's ledger is read, when a run exercised the stop, and its verdict on a run whose requests all completed and on one whose requests in hand were told that processing failed |
 | `just test-chaos-stopped-confirmations` | The option rules of [stopped-confirmations](#stopped-confirmations), its record generator, which node gets which part, when a round's records count as at rest in the emitter, how a statement and the source's position are read, when a refused statement ends the rounds, and its verdict on a run whose source confirmed everything and on one whose `STOP`s left positions unconfirmed and records delivered twice |
 | `just test-chaos-relocated-chain` | The option rules of [relocated-chain](#relocated-chain), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on exact ledgers, readings either window passed over, a last result that is missing, a result produced twice, a window without results, negative outcomes and a refused move |
+| `just test-chaos-moved-timers` | The option rules of [moved-timers](#moved-timers), its load generator, the width and the branch limit its graph declares, the results it expects from accepted readings, its count of the windows that fell due during a move, and its verdict on an exact ledger, a result both servers sent, a result neither sent, results of too many and too few readings, and a refused move |
 | `just test-chaos-observed-handoff` | The option rules of [observed-handoff](#observed-handoff), its record generator, the transaction it makes, the changes that count as exercised, and its verdict on an exact ledger, a stalled reader whose change was reported as failed, a record delivered twice, a committed change reported as failed although its records arrived, and a change refused before its commit |
 | `just test-chaos-moved-partition` | The option rules of [moved-partition](#moved-partition), its record generator, the node it reads from a drain's answer, the drains that count as exercised, and its verdict on an exact ledger, customers whose second payment passed after their first one or instead of it, a payment that never arrived, one delivered twice, one no source accepted, a refused drain and a negative answer to a source |
 | `just test-chaos-moved-rows` | The option rules of [moved-rows](#moved-rows), its order generator and the orders its output must hold, where it places the graph, the statements of its change, the partitions it reads from a parametrizer's description, the drains that count as exercised, when the change counts as ended, and its verdict on an exact ledger, customers whose row was lost, a row another order replaced, a missing order, one delivered twice, a refused drain, a change that stays open and a negative answer to the source |
@@ -1237,6 +1239,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `wasm-reset-owner-loss` | 3 | SIGKILL of the node that runs a WASM processor, ten seconds after an operator reset two of its branches and more records followed | 1 s, and eleven burst loads of an unacknowledged and an acknowledged source | 180, 1,200 s |
 | `held-rows` | 3 | SIGKILL of the node that runs a reorderer while the reorderer holds 1,000 notifications that arrived out of order, with one state replica | 10 min, and one burst load per source | 1,000, 1,800 s |
 | `relocated-chain` | 3 | Four rounds of `RELOCATE` while readings cross a slow link on their way to a window: a collecting junction together with the window it feeds, from two nodes, and a window alone | 1 s, and burst loads of one acknowledged and two unacknowledged sources | 180, 1,800 s |
+| `moved-timers` | 3 | Six rounds of one `RELOCATE` of a window whose results fall due one after another while it moves | 1 s, and 900 payloads per round one by one from a source without acknowledgements | 180, 1,200 s |
 | `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
 | `moved-partition` | 3 | None; 25 ms on every link between two nodes while `DRAIN NODE` moves the partition that owns the branches of a stream, three times | 1 s, and before every drain a burst of 400 new customers' payments per source, all of them sent again at the end | 180, 1,200 s |
 | `moved-rows` | 3 | None; 180 ms on the link from the leader to a follower while a declared parametrizer goes from 4 to 12 partitions and `DRAIN NODE` moves the new partitions of a materialized relay from the leader to that follower | 1 s, and a burst of an order for each of 4,000 customers before the change and after it | 180, 1,800 s |
@@ -4953,6 +4956,40 @@ on, the evidence of the slow link, the accepted readings, the expected and obser
 test-chaos-relocated-chain` checks the option rules, the burst generator, the expected results, the
 lost readings and the verdict without Docker.
 
+### Moved Timers
+
+`just chaos run moved-timers --nodes 3 --image IMAGE` reproduces the defect [Send a result that falls
+due while its processor moves to another server only once](https://app.clickup.com/t/1k5v1m797rk)
+repairs: a planned move copies what a window holds and then ends the window on its former server.
+When the time of a window runs out in between, the former server still sends its result, and the new
+one, which starts from the copy, sends it again.
+
+The domain `chaos_timers` installs `fixtures/moved-timers.plexus`. A Kafka source without
+acknowledgements feeds `timer_window`, which is three seconds wide and lists the readings each result
+counted. Every payload holds the three readings of a branch of its own, so a window holds all it will
+count from the moment it opens, and falls due three seconds later. The cluster's leader runs the
+source, both relays and the emitter, and the window runs on one of the other two nodes.
+
+Each of six rounds uses the same 900 branches again:
+
+1. The payloads arrive one after another, each with a producer of its own, which takes several
+   seconds. The windows open one after another and fall due in the same way.
+2. Once 20 results of the round have left, one `RELOCATE` takes the window to the node it does not
+   run on.
+3. The round ends when all its results have left and no other result followed for longer than the
+   window is wide. So a branch never holds readings of two rounds.
+
+The verdict is strict. `window-readings-expected.jq` derives the results from the accepted readings,
+one for each branch and round, and [the strict verdict](#the-strict-verdict) requires exactly those,
+every field included. A result that both servers sent is `duplicate-records`, and one that neither
+sent is `missing-records`. The verdict (`verify-moved-timers.jq`) adds `moves-refused` with the rounds
+of the refused moves. The run counts how many windows fell due between the start of each `RELOCATE`
+and its answer (`moved-timers-due.jq`), and fails as an observation when a move met none, since its
+ledger would say nothing about that move. `moved-timers/` holds the nodes, the accepted readings, the
+expected and observed results, each `RELOCATE` answer with its times, those counts, the settlement
+observations and the counter evidence. `just test-chaos-moved-timers` checks the option rules, the
+load generator, the expected results, those counts and the verdict without Docker.
+
 ### Observed Handoff
 
 ```bash
@@ -6160,6 +6197,7 @@ the scenario without Docker.
 ```bash
 just chaos run kept-records --image nervix:al2023
 just chaos run kept-records --image <image of the base revision> --expect-failure missing-records
+just chaos run kept-records --kept-records-session clean --image nervix:al2023
 ```
 
 This is the chaos reproduction of [Graceful Lifecycle: Deliver the records an ingestor kept during
@@ -6169,12 +6207,18 @@ the ingestor's pause buffer, and its next copy delivers it, also when the pause 
 copy starts. [Kept Connections](#kept-connections) makes endpoint ingestors go through the same
 moment. This scenario does it for an ingestor that reads a broker, which runs on one node only.
 
+Use `--kept-records-session clean` to check that a decoder change keeps the subscription itself
+reading between graph copies. This uses a clean MQTT session at QoS 0 and applies the same strict
+delivery verdict. The broker keeps no backlog for the ingestor during a disconnect.
+
 **The graph.** `fixtures/kept-records.plexus` runs in its own domain, `chaos_kept_records`:
 
 - The MQTT ingestor `chaos_kept_records_source` reads the topic `chaos/kept-records` with `SESSION
   PERSISTENT QOS 1 MODE ACK SEQUENTIAL` and `ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP
   OLDEST`. It acknowledges a record as soon as its pause buffer has it, so the broker never sends
   that record again: one the buffer loses is gone.
+- The clean-session run starts the same graph with `SESSION CLEAN QOS 0 MODE NO ACK` on that
+  ingestor. The broker observer and publisher use the same ledger and delivery checks.
 - Its records go through a relay parametrized by branch, with two partitions, to an emitter in `MODE
   ACK SEQUENTIAL`, which writes `chaos_kept_records_output`. So the output keeps the order of each
   branch.
@@ -6218,6 +6262,10 @@ leaves out. A run that shows no symptom passes only if three such pauses had kep
 run without them and without a symptom fails as an injection failure. A symptom needs none of it: it
 fails the run as the product's. A single node has no other to wait for and starts the next copy
 within two milliseconds, too soon to aim at, so the scenario takes three.
+
+The clean-session run requires three pauses with at least 20 publications between graph copies,
+with a five millisecond margin at each end. Its verdict reports how many of those messages were
+delivered or missing.
 
 The delay also keeps the limit away from the moment the old copy stops. When a limit passes before
 that, the copy reads again and is then replaced with a record in hand. The broker has no
@@ -7103,7 +7151,7 @@ shards:
 | 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `observed-handoff` 12; `kept-records` 12; `reset-moving-keys` 12 |
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10; `kept-connections-3` 15; `wasm-reset-owner-loss` 15 |
 | 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12; `kept-connections-1` 12; `moved-branch-holder-crash` (`--fault holder-crash`) 15 |
-| 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14; `database-failure-node-volume` (`--fault node-volume`) 20 |
+| 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14; `database-failure-node-volume` (`--fault node-volume`) 20; `moved-timers` 12 |
 | 6 | `partition-follower` 9; `partition-asymmetric` 7; `partition-leader` 7; `partition-quorum-loss` 8; `degraded-delay`, `degraded-jitter`, `degraded-random-loss`, `degraded-burst-loss`, `degraded-rate-limit`, `degraded-combined` 10 each; `paused-subscriber` 12; `state-defaults` 8; `stopped-rate-limit` 10; `stopped-poll-1` 10 |
 | 7 | `domain-time-1` 7; `domain-time-1-cluster-restart` 8; `domain-time-3` 7; `domain-time-3-cluster-restart` 10; `domain-time-3-voter-crash` 12; `domain-time-3-voter-pause` 20; `domain-time-3-voter-stop` 15; `paused-endpoint-3` 12; `stopped-poll-3` 12; `stopped-confirmations` 12 |
 | 8 | `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20; `stopped-intake-3` 12; `hostname-handover` 12; `moved-partition` 12 |
@@ -7353,6 +7401,13 @@ A few soak entries need explanation:
   revision took just over seven minutes without the verifier self-check, which a suite runs once for
   every entry. Its four rounds took about two and a half of them. The first runs on the CI worker
   against the image of the fix measure it again.
+- **`moved-timers`.** The chaos reproduction of [Send a result that falls due while its processor
+  moves to another server only once](https://app.clickup.com/t/1k5v1m797rk), so a window that two
+  servers finish cannot return unnoticed. It joins one of the lightest shards with 12 minutes. On a
+  loaded developer worker, a run against the image of the base revision took just over seven minutes
+  without the verifier self-check, which a suite runs once for every entry. Its six rounds took
+  about five and a half of them. The first runs on the CI worker against the image of the fix
+  measure it again.
 - **`hostname-handover`.** The chaos reproduction of [Publish a hostname's complete set of routes
   together when domains change](https://app.clickup.com/t/1k5v1m78qnw), so a node that shows two
   owners of a hostname, or neither, while it catches up cannot return unnoticed. It joins soak shard

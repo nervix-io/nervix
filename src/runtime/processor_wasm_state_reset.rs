@@ -33,22 +33,18 @@ use super::{
 };
 
 pub(super) struct ProcessorWasmStateResetContext<'a> {
-    runtime: &'a Runtime,
-    domain: &'a DomainName,
+    /// The unit's own context. The branches a reset starts run inside it, as every other branch of
+    /// the unit does, so what becomes of the unit reaches them too.
+    unit: &'a ProcessorRuntimeContext,
     template: &'a Arc<BranchTemplate>,
 }
 
 impl<'a> ProcessorWasmStateResetContext<'a> {
     pub(super) fn new(
-        runtime: &'a Runtime,
-        domain: &'a DomainName,
+        unit: &'a ProcessorRuntimeContext,
         template: &'a Arc<BranchTemplate>,
     ) -> Self {
-        Self {
-            runtime,
-            domain,
-            template,
-        }
+        Self { unit, template }
     }
 }
 
@@ -141,12 +137,16 @@ fn begins_from_view(
 /// Starts each of `branches`, which a reset stopped, with the lifetime it handed over, in place of
 /// the changing slot its key kept.
 async fn restore_processor_wasm_state_reset_branches(
-    runtime: &Runtime,
-    domain: &DomainName,
+    unit: &ProcessorRuntimeContext,
     template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     branches: VecDeque<PreparedWasmStateResetBranch>,
 ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
+    let ProcessorRuntimeContext {
+        runtime_handle: runtime,
+        domain,
+        ..
+    } = unit;
     let processor = ModelName::from(&template.owner.node.identifier);
     // No step ends the slots once a restore fails, so none of them outlives this one.
     for branch in &branches {
@@ -169,7 +169,7 @@ async fn restore_processor_wasm_state_reset_branches(
             "the missing or replacement branch installs one retained task under its branch key \
              and incarnation",
             spawn_processor_branch_task(
-                ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
+                unit.clone(),
                 template,
                 key.clone(),
                 pending_materialized,
@@ -401,25 +401,27 @@ impl ProcessorWasmStateResetContext<'_> {
         // the partition owner's one published view. A removed key must not be revived.
         let published_view = if preparation.published {
             match self.template.parametrizer.as_ref() {
-                Some(parametrizer) => match self.runtime.branch_partition_view_for_unit(
-                    self.domain,
-                    parametrizer,
-                    self.template.owner.unit,
-                ) {
-                    Ok(view) => Some(view),
-                    Err(error) => {
-                        let error = error.change_context(
-                            WasmStateResetRuntimeError::BranchDecisionUnavailable {
-                                processor: processor.clone(),
-                            },
-                        );
-                        return PreparationStart::Ended(PreparationEnd::of(
-                            then,
-                            Err(error),
-                            fence,
-                        ));
+                Some(parametrizer) => {
+                    match self.unit.runtime_handle.branch_partition_view_for_unit(
+                        &self.unit.domain,
+                        parametrizer,
+                        self.template.owner.unit,
+                    ) {
+                        Ok(view) => Some(view),
+                        Err(error) => {
+                            let error = error.change_context(
+                                WasmStateResetRuntimeError::BranchDecisionUnavailable {
+                                    processor: processor.clone(),
+                                },
+                            );
+                            return PreparationStart::Ended(PreparationEnd::of(
+                                then,
+                                Err(error),
+                                fence,
+                            ));
+                        }
                     }
-                },
+                }
                 None => None,
             }
         } else {
@@ -473,8 +475,8 @@ impl ProcessorWasmStateResetContext<'_> {
             reason,
             then,
         };
-        let runtime = self.runtime.clone();
-        let domain = self.domain.clone();
+        let runtime = self.unit.runtime_handle.clone();
+        let domain = self.unit.domain.clone();
         let template = Arc::clone(self.template);
         steps.start_unit_step(StepReach::Reset(scope), async move {
             let outcome = prepare_reset_targets(&runtime, &domain, &template, reached).await;
@@ -582,8 +584,7 @@ impl ProcessorWasmStateResetContext<'_> {
             error,
         } = shortfall;
         let restored = restore_processor_wasm_state_reset_branches(
-            self.runtime,
-            self.domain,
+            self.unit,
             self.template,
             instances,
             stopped.into(),
@@ -702,8 +703,7 @@ async fn prepare_reset_targets(
 }
 
 pub(super) async fn abort_processor_wasm_state_reset(
-    runtime: &Runtime,
-    domain: &DomainName,
+    unit: &ProcessorRuntimeContext,
     template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     request: &CommandExecutionReference,
@@ -721,14 +721,7 @@ pub(super) async fn abort_processor_wasm_state_reset(
     let current = prepared
         .take()
         .verified("the reset preparation was observed immediately before this take");
-    restore_processor_wasm_state_reset_branches(
-        runtime,
-        domain,
-        template,
-        instances,
-        current.unstarted,
-    )
-    .await
+    restore_processor_wasm_state_reset_branches(unit, template, instances, current.unstarted).await
 }
 
 /// How a published reset's commit goes on.
@@ -797,8 +790,11 @@ impl ProcessorWasmStateResetContext<'_> {
         reset: &nervix_models::WasmStateReset,
         prepared: &mut Option<PreparedWasmStateReset>,
     ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
-        let runtime = self.runtime;
-        let domain = self.domain;
+        let ProcessorRuntimeContext {
+            runtime_handle: runtime,
+            domain,
+            ..
+        } = self.unit;
         let template = self.template;
         let processor = ModelName::from(&template.owner.node.identifier);
         let current = prepared
@@ -842,7 +838,7 @@ impl ProcessorWasmStateResetContext<'_> {
                 "the missing or replacement branch installs one retained task under its branch \
                  key and incarnation",
                 spawn_processor_branch_task(
-                    ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
+                    self.unit.clone(),
                     template,
                     key.clone(),
                     VecDeque::new(),
