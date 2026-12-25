@@ -33,7 +33,7 @@ use crate::{
     runtime::{
         entity_gate::DomainDrainStatus,
         processor_unit_steps::{ChangingBranch, LeaveCause, StepDone, stop_branches},
-        test_fixtures::place_test_units,
+        test_fixtures::{install_committed_test_domain_revision, place_test_units},
     },
     runtime_ack::AckRootTracker,
 };
@@ -157,7 +157,7 @@ impl OpenWindowFixture {
         course: UnitCourse,
     ) -> Arc<ProcessorBranchSlot> {
         let revision = self.revision_on(domain, &source());
-        install_test_domain_revision(node, domain, revision, self.routing());
+        install_committed_test_domain_revision(node, domain, revision, self.routing());
         // The check runs the unit's one branch itself, so nothing answers the unit's commands.
         let (commands, _unanswered) = mpsc::channel(1);
         let unit = scheduled_unit_without_reads(commands, nervix_primitives::task::spawn(async {}));

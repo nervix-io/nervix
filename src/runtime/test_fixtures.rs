@@ -2048,22 +2048,44 @@ pub(super) fn test_topology_revision(
 }
 
 /// Installs `revision` as the execution of `domain` through the path that installs every rebuilt
-/// execution, which announces it to the waits on what it commits. Its units read the clock the node
-/// has for the domain, as those of every built execution do. Only on a node without the domain does
-/// the execution get a clock of its own.
+/// execution, which announces it to the waits on what it commits.
 pub(super) fn install_test_domain_revision(
     runtime: &Runtime,
     domain: &DomainName,
     revision: Arc<ExecutionRevision>,
     routing: DomainRoutingSnapshot,
 ) {
-    let domain_clock = if runtime.inner.domains.contains_key(domain) {
-        runtime
-            .bind_domain_clock(domain)
-            .assured("the test's node runs the domain it installed")
-    } else {
-        test_domain_clock(domain)
-    };
+    install_test_execution(
+        runtime,
+        domain,
+        revision,
+        routing,
+        test_domain_clock(domain),
+    );
+}
+
+/// Installs `revision` as [`install_test_domain_revision`] does, on the clock of the domain
+/// `runtime` committed, so what the execution runs hears a later commit of the domain and the save
+/// of its node.
+pub(super) fn install_committed_test_domain_revision(
+    runtime: &Runtime,
+    domain: &DomainName,
+    revision: Arc<ExecutionRevision>,
+    routing: DomainRoutingSnapshot,
+) {
+    let clock = runtime
+        .bind_domain_clock(domain)
+        .assured("the test committed the domain it installs");
+    install_test_execution(runtime, domain, revision, routing, clock);
+}
+
+fn install_test_execution(
+    runtime: &Runtime,
+    domain: &DomainName,
+    revision: Arc<ExecutionRevision>,
+    routing: DomainRoutingSnapshot,
+    domain_clock: super::DomainClock,
+) {
     let (shutdown, _) = watch::channel(false);
     runtime.install_domain_execution(
         domain,
@@ -2586,6 +2608,7 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         task_end: nervix_primitives::sync::CancellationToken::new(),
         client_stop: nervix_connector::ClientReceiveStop::default(),
+        cut_report: Arc::default(),
         lost_in_flight: None,
         runtime,
         clock: test_domain_clock(&domain),

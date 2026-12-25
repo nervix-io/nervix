@@ -11,8 +11,9 @@
 //! A round asks every node that can hold the domain's work, all at once, three questions in turn.
 //! The first stands: each node releases the work in motion it holds with force-flush generations
 //! and announces each new view, until every node's newest view shows none. The second confirms:
-//! every node starts the generation that confirms nothing is still moving and answers with its
-//! view. The third settles: each node answers once that generation completed on it, or as soon as
+//! every node reads its view, starts the generation that confirms nothing is still moving, and
+//! answers with that view: read later, it would take a participant at work on the generation for
+//! work that moved. The third settles: each node answers once that generation completed on it, or as soon as
 //! it holds work in motion again. The drain rests only when every node's settled view is quiet with
 //! every obligation complete and no relay of any node admitted a batch, and no acknowledgement set
 //! out from any node, between its confirming view and its settled one. A node that has not applied
@@ -329,9 +330,8 @@ enum StepOutcome {
     Moved,
 }
 
-/// Whether a round rests: every node's settled view is quiet with every obligation complete, the
-/// same nodes answered both steps, and each node's motion, the batches its relays admitted and the
-/// acknowledgements that set out from it, stands where its confirming view counted it.
+/// Whether a round rests: the same nodes answered both steps, and each rests in its settled view
+/// since its confirming one.
 fn rested(
     confirming: &BTreeMap<ClusterNodeName, StopDrainStatus>,
     settled: &BTreeMap<ClusterNodeName, StopDrainStatus>,
@@ -343,7 +343,7 @@ fn rested(
         let Some(confirmed) = confirming.get(node) else {
             return false;
         };
-        if view.moving() || view.flush_obligations != 0 || view.motion != confirmed.motion {
+        if !view.rests_since(confirmed) {
             return false;
         }
     }
