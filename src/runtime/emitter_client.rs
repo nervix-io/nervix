@@ -23,17 +23,13 @@ use arrow_ipc::writer::StreamWriter;
 use async_trait::async_trait;
 use bytes::Bytes;
 use error_stack::Report;
-use futures_util::{
-    StreamExt as _,
-    future::Either,
-    stream::{self, FuturesUnordered},
-};
+use futures_util::{future::Either, stream::FuturesUnordered};
 use nervix_connector::{
     EmitterFinish, EmitterFinishResult, EmitterLifecycle, EmitterRecordId, EmitterRecordPosition,
     EmitterWriteError, RejectedEmitterMember,
 };
 use nervix_models::{EmitterBatchPolicy, MessageErrorOperation, Timestamp};
-use nervix_primitives::time::uuid_v7;
+use nervix_primitives::{stream, time::uuid_v7};
 
 use super::{
     internal_batch_payloads::{PreparedContent, PreparedPayload},
