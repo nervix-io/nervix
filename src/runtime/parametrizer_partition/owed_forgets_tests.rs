@@ -64,9 +64,9 @@ async fn a_partition_that_started_again_has_a_key_forgotten_once_the_replica_has
         };
         moving.keep_copies_on(&node, &[REPLICA]).await;
         let moved = moving.is_asked_for(&node).await;
-        let before = node.offered_registry(moving.claimant);
 
         node.stop_partition(moving.claimant).await;
+        let left = node.offered_registry(moving.claimant);
         node.start_partitions(&scheduled_with_copies(
             &moving.epoch,
             &[moving.claimant],
@@ -79,8 +79,9 @@ async fn a_partition_that_started_again_has_a_key_forgotten_once_the_replica_has
             .await;
         let offered = node.offered_registry(moving.claimant);
         assert!(
-            offered > before,
-            "the replica has no news to report: it was offered revision {offered} after {before}"
+            offered > left,
+            "the replica has no news to report: it is offered revision {offered}, and the stopped \
+             partition had offered {left}"
         );
 
         node.replica_stored_registry(REPLICA, moving.claimant);
