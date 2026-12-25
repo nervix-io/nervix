@@ -30,6 +30,8 @@ struct ScheduledPartition<'revision> {
     /// The node that decides about the partition's branches.
     owner: ClusterNodeName,
     partitioning: RelayPartitioning,
+    /// The order in which the partition's tables keep its keys.
+    order: BranchKeyOrder,
     /// The partition's share of the branches the declaration allows.
     limit: NonZeroUsize,
     ttl: Duration,
@@ -45,6 +47,7 @@ impl<'revision> ScheduledPartition<'revision> {
             let Some(declaration) = &node.parametrizer else {
                 continue;
             };
+            let order = declared_key_order(node)?;
             let ttl = parse_duration_text(&declaration.ttl)
                 .change_context(BranchOwnershipError::InvalidTtl)?;
             let epoch = match revision.partition_epochs.get(&declaration.name) {
@@ -79,6 +82,7 @@ impl<'revision> ScheduledPartition<'revision> {
                     },
                     owner,
                     partitioning,
+                    order: order.clone(),
                     limit,
                     ttl,
                 });
@@ -125,6 +129,20 @@ fn scheduled_peers(
         .collect()
 }
 
+/// The order in which the tables of the parametrizer that `node` schedules keep its keys.
+fn declared_key_order(
+    node: &ExecutionNode,
+) -> error_stack::Result<BranchKeyOrder, BranchOwnershipError> {
+    let schema = match &node.resolved_parametrization {
+        Some(parametrization) => parametrization.schema(),
+        None => None,
+    };
+    let Some(schema) = schema else {
+        return Err(Report::new(BranchOwnershipError::UnresolvedKeySchema));
+    };
+    Ok(BranchKeyOrder::of(&schema.fields))
+}
+
 impl Runtime {
     /// Apply a changed share before a scheduled owner resumes. A new owner has no local view yet;
     /// an existing owner publishes its removals after the registry has been persisted.
@@ -163,7 +181,7 @@ impl Runtime {
         let (RegistrySave::Stored | RegistrySave::Superseded) =
             self.persist_partition_registry(owner)?;
         if let Some(service) = service {
-            service.publish(&publication);
+            service.publish_own(owner, &publication);
         }
         Ok(())
     }
@@ -239,13 +257,11 @@ impl Runtime {
 
     fn build_partition_owner(
         &self,
-        node: &ExecutionNode,
-        subject: &BranchPartitionSubject,
-        limit: NonZeroUsize,
-        ttl: Duration,
+        partition: &ScheduledPartition<'_>,
         peers: &[ClusterNodeName],
         retained: Option<(Vec<BranchSnapshotEntry<BranchKey>>, u64)>,
     ) -> error_stack::Result<ParametrizerPartition, BranchOwnershipError> {
+        let ScheduledPartition { node, subject, .. } = partition;
         let placement = self
             .run_state_placement_for_unit(
                 &subject.domain,
@@ -258,10 +274,10 @@ impl Runtime {
             .change_context(BranchOwnershipError::StatePlacement)?;
         let mut owner = ParametrizerPartition::new(
             subject.clone(),
-            limit,
-            ttl,
+            partition.limit,
+            partition.ttl,
             peers.to_vec(),
-            BranchRegistry::new(),
+            partition.order.clone(),
             placement.checkpoint_lineage.clone(),
         );
         let restored = self
@@ -274,6 +290,9 @@ impl Runtime {
                 incarnation,
             } in entries
             {
+                let Some(key) = owner.table.ordered(key) else {
+                    return Err(Report::new(BranchOwnershipError::Restore));
+                };
                 owner.restore_entry(key, last_ingestion, incarnation);
             }
             owner.registry.set_version(version);
@@ -292,6 +311,9 @@ impl Runtime {
                 .change_context(BranchOwnershipError::Restore)?
             {
                 let key = key.ok_or_else(|| Report::new(BranchOwnershipError::Restore))?;
+                let Some(key) = owner.table.ordered(key) else {
+                    return Err(Report::new(BranchOwnershipError::Restore));
+                };
                 owner.restore_entry(key, last_ingestion, incarnation);
             }
             owner.registry.set_version(lsm);
@@ -338,8 +360,7 @@ impl Runtime {
         // longer decides.
         let mut _claiming = None;
         if let Some(existing) = &existing {
-            let goes_on = existing.subject == partition.subject
-                && existing.scheduled_owner == partition.owner;
+            let goes_on = existing.stands_for(&partition.subject, &partition.owner);
             if goes_on {
                 // A claim under way ends in this same owner, which it reads anew at each step. The
                 // turn to claim lasts for as long as the partition that holds the key cannot be
@@ -395,14 +416,7 @@ impl Runtime {
             }
         }
         let owner = if runs_here {
-            Some(self.build_partition_owner(
-                partition.node,
-                &partition.subject,
-                partition.limit,
-                partition.ttl,
-                peers,
-                retained,
-            )?)
+            Some(self.build_partition_owner(partition, peers, retained)?)
         } else {
             None
         };
@@ -423,6 +437,7 @@ impl Runtime {
             owner,
             partition.owner.clone(),
             partition.partitioning,
+            partition.order.clone(),
             self.next_branch_place_request(),
             OwnershipHandoffFreezeState::of_unit(self, service_key),
         );
