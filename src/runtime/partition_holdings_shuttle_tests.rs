@@ -29,8 +29,8 @@ use nervix_primitives::sync::{
 };
 
 use super::{
-    HolderStart, KeyPartitionTarget, MisplacedKey, MisplacedKeys, PartitionHoldingsRegistry,
-    UnitHoldings, UnitMovesFence,
+    HolderStart, KeyPartitionTarget, MisplacedHold, MisplacedKey, MisplacedKeys,
+    PartitionHoldingsRegistry, UnitHoldings, UnitMovesFence,
 };
 use crate::{runtime::BranchKey, runtime_schema::RuntimeValue};
 
@@ -241,25 +241,22 @@ fn moving_key() -> BranchKey {
     .assured("one typed fixture field forms a concrete key")
 }
 
-/// The holding unit's holdings: the moving key live, released or forgotten, after `moves` moves.
-fn holder_holdings(key: Option<bool>, moves: u64) -> UnitHoldings {
+/// The holding unit's holdings after `moves` moves, with the moving key given away as far as `hold`
+/// says.
+fn holder_holdings(hold: MisplacedHold, moves: u64) -> UnitHoldings {
+    let held = moving_key();
     let mut misplaced = MisplacedKeys::new();
-    let mut released = 0;
-    if let Some(is_released) = key {
-        let held = moving_key();
-        misplaced.insert(
-            held.fingerprint(),
-            MisplacedKey {
-                key: held,
-                target: KeyPartitionTarget::Known(Unit::partition(5)),
-                released: is_released,
-            },
-        );
-        released = u64::from(is_released);
-    }
+    misplaced.insert(
+        held.fingerprint(),
+        MisplacedKey {
+            key: held,
+            target: KeyPartitionTarget::Known(Unit::partition(5)),
+            hold,
+        },
+    );
     UnitHoldings {
         misplaced,
-        released,
+        released: u64::from(hold.is_released()),
         moves,
         ..holdings(0)
     }
@@ -311,16 +308,16 @@ fn page(
 /// One key's claim races a read of every branch that reads the claimant first when
 /// `claimant_first`, and the holder first otherwise. The claim runs in the order the units take
 /// its steps: the holder publishes its release, the claimant stamps the key's arrival, makes its
-/// state visible and stamps its install, and the holder forgets the key and publishes its removal.
-/// The read takes both units' stamps, then each unit's page, and checks each page's stamp against
-/// the first. Whatever the interleaving, the read answers the key from exactly one unit or is
-/// refused.
+/// state visible and stamps its install, and the holder forgets the key and publishes that, though
+/// its node has not stored it yet. The read takes both units' stamps, then each unit's page, and
+/// checks each page's stamp against the first. Whatever the interleaving, the read answers the key
+/// from exactly one unit or is refused.
 fn a_read_racing_a_claim(claimant_first: bool) {
     shuttle::future::block_on(async {
         let registry = StdArc::new(PartitionHoldingsRegistry::default());
         let holder = unit_of(1);
         let claimant = unit_of(5);
-        let held = registry.register(holder.clone(), holder_holdings(Some(false), 0));
+        let held = registry.register(holder.clone(), holder_holdings(MisplacedHold::Kept, 0));
         let claiming = registry.register(claimant.clone(), claimant_holdings(0));
         let holder_answers = StdArc::new(AtomicBool::new(true));
         let claimant_answers = StdArc::new(AtomicBool::new(false));
@@ -329,12 +326,13 @@ fn a_read_racing_a_claim(claimant_first: bool) {
             let holder_answers = holder_answers.clone();
             let claimant_answers = claimant_answers.clone();
             async move {
-                registry.publish(&held, holder_holdings(Some(true), 1));
+                registry.publish(&held, holder_holdings(MisplacedHold::Released, 1));
                 registry.publish(&claiming, claimant_holdings(1));
                 claimant_answers.store(true, Ordering::SeqCst);
                 registry.publish(&claiming, claimant_holdings(2));
                 holder_answers.store(false, Ordering::SeqCst);
-                registry.publish(&held, holder_holdings(None, 2));
+                let forgotten = MisplacedHold::Forgotten { since: 1 };
+                registry.publish(&held, holder_holdings(forgotten, 2));
             }
         });
         let read = nervix_primitives::task::spawn({

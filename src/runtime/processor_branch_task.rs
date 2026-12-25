@@ -35,7 +35,6 @@ use super::{
     processor_partition_moves::{
         ClaimProgress, HolderKeyRequest, HolderStepStart, KeyAdmission, ProcessorBranchSlot,
         ProcessorPartitionMoves, begin_holder_step, finish_forget, finish_release,
-        refuse_forget_while_frozen,
     },
     processor_unit_steps::{
         StepDone, StepReach, UnitSteps, begin_owner_removals, finish_branch_stops,

@@ -20,7 +20,7 @@ use crate::runtime::{
     RelayPartitioning,
     parametrizer_partition::test_table_view,
     partition_claims::KeyPartitionTarget,
-    partition_holdings::MisplacedKey,
+    partition_holdings::{MisplacedHold, MisplacedKey},
     test_fixtures::{holder_start, named, u32_branch_key},
 };
 
@@ -402,7 +402,7 @@ fn holdings(keys: impl IntoIterator<Item = BranchKey>) -> UnitHoldings {
                 let misplaced = MisplacedKey {
                     key: key.clone(),
                     target: KeyPartitionTarget::Known(Unit::partition(1)),
-                    released: false,
+                    hold: MisplacedHold::Kept,
                 };
                 (key.fingerprint(), misplaced)
             })

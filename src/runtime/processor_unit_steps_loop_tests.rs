@@ -16,12 +16,14 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_interconnect::{PartitionClaimOutcome, PartitionClaimStep};
+use nervix_interconnect::PartitionClaimOutcome;
 use nervix_models::{DiscardedWorkKind, StateInspectionBranchSelection as Selection};
 
 use super::*;
 use crate::runtime::{
-    entity_drop::DiscardedWorkCounts, processor_partition_moves::HolderKeyRequest,
+    entity_drop::DiscardedWorkCounts,
+    partition_holdings::HolderReply,
+    processor_partition_moves::{HolderKeyRequest, HolderStep},
 };
 
 /// Whether a branch's batch waits for a data-path permit of `executor`, which a [`FilledCpuPlace`]
@@ -239,7 +241,7 @@ impl GrowingUnit {
         processor: &RunningProcessor,
         key: &Option<BranchKey>,
     ) -> AskedRelease {
-        let (response, released) = oneshot::channel();
+        let (reply, released) = HolderReply::channel();
         timeout(
             WAIT,
             processor
@@ -247,8 +249,7 @@ impl GrowingUnit {
                 .send(ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
                     epoch: self.transition.epoch,
                     key: key.clone(),
-                    step: PartitionClaimStep::Release,
-                    response,
+                    step: HolderStep::Release(reply),
                 })),
         )
         .await

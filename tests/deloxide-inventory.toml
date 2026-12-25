@@ -8085,8 +8085,8 @@ scenario = "A domain drain cannot exceed a live node's shutdown budget on <clust
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "A held consumer runs its assignment callback on a connector control worker and acquires the rejection-floor lock. Broker execution, async wakes and the connector's native control turn are outside detector evidence."
-examples = 2
+coverage = "A held consumer runs its assignment callback on a connector control worker and acquires the rejection-floor lock, which it takes again to record what the hold paused, with a quiet driver and with one that logs. Broker execution, async wakes and the connector's native control turn are outside detector evidence."
+examples = 4
 feature = "tests/features/runtime/ingestor_rate_limit.feature"
 id = "scenario.kafka-allowance-rebalance"
 invariant = "The held group member concedes and regains its partition during a rebalance, then admits the next unread record once when the allowance returns."
@@ -8095,8 +8095,8 @@ scenario = "A rate-limited Kafka ingestor pauses a partition that leaves and ret
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: a held consumer runs its assignment callback on a connector control worker and acquires the rejection-floor lock. Broker execution, async wakes and the connector's native control turn are outside detector evidence."
-examples = 2
+coverage = "Under scheduling stress: a held consumer runs its assignment callback on a connector control worker and acquires the rejection-floor lock, which it takes again to record what the hold paused, with a quiet driver and with one that logs. Broker execution, async wakes and the connector's native control turn are outside detector evidence."
+examples = 4
 feature = "tests/features/runtime/ingestor_rate_limit.feature"
 id = "stress.kafka-allowance-rebalance"
 invariant = "The held group member concedes and regains its partition during a rebalance, then admits the next unread record once when the allowance returns."

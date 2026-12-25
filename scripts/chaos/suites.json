@@ -243,7 +243,7 @@
         },
         {
           "id": "relay-holds",
-          "shard": 4,
+          "shard": 2,
           "budget_minutes": 20,
           "note": "the chaos reproduction of batches refused in front of a relay a planned operation held",
           "run": ["relay-holds", "--nodes", "3"]
@@ -986,6 +986,13 @@
           "budget_minutes": 15,
           "note": "the chaos reproduction of the claims that asked a holder to forget a branch before the new partition's saved list named it",
           "run": ["moved-branch", "--nodes", "3"]
+        },
+        {
+          "id": "moved-branch-holder-crash",
+          "shard": 4,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the partitions that confirmed a forget before they saved it; budget estimated before the first CI measurement",
+          "run": ["moved-branch", "--nodes", "3", "--fault", "holder-crash"]
         },
         {
           "id": "replaced-state",

@@ -448,6 +448,7 @@ mod state_store;
 pub mod state_unit_benchmark;
 mod stop_step;
 pub(crate) use stop_step::RuntimeStopStep;
+mod stored_revision;
 mod subscription_interests;
 mod subscription_predicate;
 #[cfg(test)]

@@ -732,7 +732,7 @@ resubmitting an outcome that might already have produced output.
 | Undecided request routing | On the step or background task that sends a replay session's attach, a scenario-shaped upload or a restore stream. A redirect that names a node of the cluster sends the request there next; any other answer that decides nothing sends it to the next node in node order. The request keeps its identity and its existing bound | `LeaderRoutes::after` in `tests/common/command_recovery.rs`, used by the replay attach in `tests/scenarios.rs`, the shaped uploads in `tests/common/cluster.rs` and the restore streams in `tests/backup/restore.rs` |
 | Armed command observations | On the command's background task or the step awaiting a named request. Earlier unresolved outcomes repeat the original request; a witness retains its node and command stage, and preserves the raw outcome only for an attempt that can reach that boundary on that node. A scenario whose requests outlive a delayed quorum has them repeated while a node answers that it does not lead or cannot confirm its lease, and keeps the first other answer. Named cancellation follows the repeated request's correlation id | `tests/common/command_probe.rs`, `tests/session_protocol/mod.rs`, and the command steps in `tests/scenarios.rs` |
 | Publication-relative receipt timing | A runtime task owns the subscription read before publication and retains its receipt timestamp. The assertion bounds completion after the HTTP publishing step returns; scenario teardown cancels an unfinished reader before stopping nodes | `tests/common/runner_observation.rs`, `tests/common/raw_session.rs` and the timed subscription steps in `tests/scenarios.rs` |
-| Synchronous step work | One task on the runtime's blocking pool per job a step hands off the runner task, such as reading, verifying or rewriting a backup archive, preparing ONNX fixtures or inspecting a stopped node's database; the step awaits the job and fails with its panic | `tests/common/runner_offload.rs` |
+| Synchronous step work | One task on the runtime's blocking pool per job a step hands off the runner task, such as reading, verifying or rewriting a backup archive, preparing ONNX fixtures, inspecting a stopped node's database or asking the Kafka broker about a failed scenario's consumer groups; the step awaits the job and fails with its panic | `tests/common/runner_offload.rs` |
 | Runner-lag observer | A tick polled beside the whole run on the runner task, which logs every stall of that task of one second or more | `tests/common/runner_lag.rs`, wrapped around the run in `tests/scenarios.rs` |
 | gRPC receivers | Tasks on the binary's runtime, one listener, one task per connection and one per call, owned by the scenario that started them | The gRPC receiver fixture, `tests/common/grpc_receiver.rs` |
 | Broker observers | One task on the binary's runtime per observer, which reads the broker's client and hands each message to the step over a bounded channel and is aborted when the scenario drops the observer. A core NATS observer has no task of its own, because its client already buffers what the server delivers | The cluster fixture, `tests/common/cluster.rs`, the delivery owner, `tests/common/broker_observer.rs`, and the NATS observer, `tests/common/nats_observer.rs` |
@@ -4951,6 +4951,11 @@ neither a passing replay nor a final leader snapshot establishes why an earlier 
 Compare the same cluster's request, processing and reply boundaries with runner load and scheduler
 evidence; the Cucumber task's stall detector does not observe every node worker.
 
+The default also selects `librdkafka=debug`. The Kafka driver writes the debug lines a client's
+`debug` key asks for only when the process that creates the client records that target at `debug`,
+so without the directive a scenario that sets the key would drive a driver that stays quiet. A
+client without the key writes nothing more.
+
 The default selects nothing more verbose than `debug`, which
 `the_scenario_default_selects_nothing_more_verbose_than_debug` in
 `src/application/tracing_setup_filter_tests.rs` holds. A scenario run records through one process
@@ -5011,6 +5016,7 @@ or extend the client's deadline.
 | --- | --- |
 | A step assertion | The step fails with its message; Cucumber retries the scenario and repeats the failure at the end of the report |
 | A status wait that expired | The step fails with the elapsed time, the last status text, and the last typed failure |
+| A rate-limit step that missed a payload | The step fails with the payloads it still expected and what the scenario's sources say of themselves: the `DESCRIBE INGESTOR` of every ingestor of its domain, with its status and hold counters, and, where the scenario has a Kafka broker, the offsets its topics hold and the state, members and committed offsets of its consumer groups. The cluster and the broker are asked at once within one status diagnostic budget, and a question neither answers becomes a line of the message |
 | A node that never became ready | The step fails with every attempt's record, and a failed construction logs `cluster start failed:` |
 | A teardown diagnostic that failed or timed out | The node's `status_error=` or `status_timeout=` line, and cleanup continues |
 | A node a scenario stopped that outlived its watchdog | The step fails with the node's stop record: how long it had been stopping, the shutdown phase it was in, and whether its own deadline had passed |

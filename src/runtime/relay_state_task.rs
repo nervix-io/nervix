@@ -32,7 +32,7 @@ use nervix_interconnect::{RemoteOperationFailure, RemoteOperationSubject};
 use super::{
     materialized_partition_moves::{
         MaterializedPartitionMoves, MovingRelayUnit, ParkedRowBatch, RelayStateCommand,
-        RowAdmission, RowClaimProgress, RowHolderRequest, SettledRows,
+        RowAdmission, RowClaimProgress, SettledRows,
     },
     materialized_state::RecordMove,
     parametrizer_partition::FollowedBranch,
@@ -167,19 +167,19 @@ impl RelayStateRun {
         });
     }
 
-    /// Resolves when the unit can go on with claims that waited for this node, and never while none
-    /// does.
-    async fn claims_can_go_on(&mut self) {
+    /// Resolves when the unit's moves can go on with what they left waiting for this node, and never
+    /// while nothing waits.
+    async fn moves_can_go_on(&mut self) {
         match self.moves.as_mut() {
             Some(moves) => moves.can_go_on().await,
             None => std::future::pending().await,
         }
     }
 
-    /// Goes on with the claims that waited for this node.
-    fn go_on_with_claims(&mut self) {
+    /// Goes on with what the unit's moves left waiting for this node.
+    async fn go_on_with_moves(&mut self) {
         if let Some(moves) = self.moves.as_mut() {
-            moves.go_on(&self.runtime, self.state.read());
+            moves.go_on(&self.runtime, self.state.read()).await;
         }
     }
 
@@ -247,6 +247,37 @@ impl RelayStateRun {
             moves.retain_held(self.state.read());
         }
         flow
+    }
+
+    /// Handles one event of the unit's relay interaction, and breaks once the interaction has
+    /// stopped. `work` counts the event as work of the unit until it is handled; a batch that waits
+    /// for its key's claim keeps it.
+    async fn handle(
+        &mut self,
+        event: RelayInteractionEvent<RelayStateCommand>,
+        work: Option<NodeQuiesceWorkGuard>,
+    ) -> ControlFlow<()> {
+        match event {
+            RelayInteractionEvent::Batch { relay, batch } => {
+                debug_assert_eq!(relay, self.relay);
+                self.receive(batch, work).await
+            }
+            RelayInteractionEvent::Wake => ControlFlow::Continue(()),
+            RelayInteractionEvent::ForceFlush(completion) => {
+                completion.complete();
+                ControlFlow::Continue(())
+            }
+            RelayInteractionEvent::Command(command) => self.command(command).await,
+            RelayInteractionEvent::Stopped(reason) => {
+                debug!(
+                    domain = self.domain.as_str(),
+                    relay = self.relay.as_str(),
+                    ?reason,
+                    "materialized relay interaction stopped"
+                );
+                ControlFlow::Break(())
+            }
+        }
     }
 
     /// Takes one batch of the relay: applies it, unless its key's row may lie in another unit and
@@ -360,47 +391,27 @@ impl RelayStateRun {
     async fn command(&mut self, command: RelayStateCommand) -> ControlFlow<()> {
         match command {
             RelayStateCommand::PartitionKey(request) => {
-                self.answer_claimant(request);
+                match self.moves.as_mut() {
+                    Some(moves) => {
+                        moves
+                            .answer_holder(&self.runtime, &mut self.state, request)
+                            .await;
+                    }
+                    None => {
+                        let subject = RemoteOperationSubject::entity(
+                            &self.domain,
+                            ModelKind::Relay,
+                            ModelName::from(&self.relay),
+                        );
+                        request.reject(RemoteOperationFailure::not_ready(subject));
+                    }
+                }
                 ControlFlow::Continue(())
             }
             RelayStateCommand::PartitionClaim(progress) => self.claim_progressed(progress).await,
             RelayStateCommand::TransitionRetired => self.retire().await,
             RelayStateCommand::ChangeRecords(change) => self.change_records(change).await,
         }
-    }
-
-    /// Takes one claim step another unit asks of this one.
-    ///
-    /// A row is forgotten as work of the unit's own, so a move that captures the unit's rows either
-    /// finds it gone or takes it to the unit's next owner. In the second case the claimant is
-    /// refused, and asks again once that owner, or this unit after its freeze, publishes what it
-    /// holds: the row would otherwise stay there with nobody left to ask for its end. A release is
-    /// answered all the same, because batches that wait for the row at its claimant may be what the
-    /// claimant's own move waits for.
-    fn answer_claimant(&mut self, request: RowHolderRequest) {
-        let not_ready = || {
-            RemoteOperationFailure::not_ready(RemoteOperationSubject::entity(
-                &self.domain,
-                ModelKind::Relay,
-                ModelName::from(&self.relay),
-            ))
-        };
-        let Some(moves) = self.moves.as_mut() else {
-            request.reject(not_ready());
-            return;
-        };
-        let forget = if request.ends_copy() {
-            let Some(work) = self.freeze.begin_own_work(&self.counters) else {
-                moves.refuse_forget();
-                request.reject(not_ready());
-                return;
-            };
-            Some(work)
-        } else {
-            None
-        };
-        moves.answer_holder(&self.runtime, &mut self.state, request);
-        drop(forget);
     }
 
     /// Applies one claim's progress. A claimed row is installed as work of the unit's own, so a move
@@ -492,9 +503,11 @@ impl RelayStateRun {
             forgotten,
             batches,
         } = settled;
-        if let Some(forgotten) = forgotten {
-            self.state
-                .note_forgotten(&Some(forgotten.key), forgotten.holder);
+        if let Some(page) = forgotten {
+            for key in page.keys() {
+                nervix_primitives::task::consume_budget().await;
+                self.state.note_forgotten(&key, page.holder);
+            }
         }
         if let Some(claimed) = claimed {
             let branch = Some(claimed.key.clone());
@@ -523,7 +536,9 @@ impl RelayStateRun {
             );
             let revision = self.state.read().current_lsm();
             if let Some(moves) = self.moves.as_mut() {
-                moves.installed(&self.runtime, self.state.read(), claimed, revision);
+                moves
+                    .installed(&self.runtime, self.state.read(), claimed, revision)
+                    .await;
             }
         }
         for parked in batches {
@@ -560,8 +575,8 @@ impl Drop for RelayStateRun {
 
 /// What woke a materialized relay unit's state task.
 enum StateTaskWake<T> {
-    /// The unit's ownership freeze ended, or the unit went on with claims that waited for this
-    /// node: the task looks again at what it waits for.
+    /// The unit's ownership freeze ended, or the unit went on with moves that waited for this node:
+    /// the task looks again at what it waits for.
     LookAgain,
     /// The parametrizer partition published a removal or a drain, or replaced its table here.
     PartitionChanged,
@@ -641,7 +656,7 @@ impl Runtime {
                         entity: NodeRef::new(ModelKind::Relay, relay_model_name),
                         schema: state.read().schema().clone(),
                         transition,
-                        persisted: runtime.persisted_row_revisions(state.read()),
+                        saves: runtime.relay_saves(state.read()),
                     };
                     Some(state.read().with_held_keys(|held| {
                         MaterializedPartitionMoves::begin(
@@ -722,8 +737,8 @@ impl Runtime {
                 let next = nervix_primitives::select! {
                     biased;
                     () = freeze.changed(), if frozen => StateTaskWake::LookAgain,
-                    () = run.claims_can_go_on() => {
-                        run.go_on_with_claims();
+                    () = run.moves_can_go_on() => {
+                        run.go_on_with_moves().await;
                         StateTaskWake::LookAgain
                     }
                     () = until_branch_partition_change(
@@ -765,31 +780,7 @@ impl Runtime {
                     }
                 };
                 let (event, work) = work.into_parts();
-                let flow = match event {
-                    RelayInteractionEvent::Batch {
-                        relay: input_relay,
-                        batch,
-                    } => {
-                        debug_assert_eq!(input_relay, relay);
-                        run.receive(batch, work).await
-                    }
-                    RelayInteractionEvent::Wake => ControlFlow::Continue(()),
-                    RelayInteractionEvent::ForceFlush(completion) => {
-                        completion.complete();
-                        ControlFlow::Continue(())
-                    }
-                    RelayInteractionEvent::Command(command) => run.command(command).await,
-                    RelayInteractionEvent::Stopped(reason) => {
-                        debug!(
-                            domain = domain.as_str(),
-                            relay = relay.as_str(),
-                            ?reason,
-                            "materialized relay interaction stopped"
-                        );
-                        ControlFlow::Break(())
-                    }
-                };
-                if flow.is_break() {
+                if run.handle(event, work).await.is_break() {
                     break 'state_task;
                 }
             }

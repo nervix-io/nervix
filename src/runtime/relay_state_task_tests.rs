@@ -4,7 +4,8 @@
 //!
 //! - **Owns.** Focused tests of one materialized relay unit's state task in a partition
 //!   transition: what it parks, what a retired transition does with it, what it leaves undone while
-//!   its node copies the paused domain, and which rows a late forget still deletes.
+//!   its node copies the paused domain, and which rows a late forget still deletes; the holding
+//!   units that the tests of its forgets share.
 //! - **Depends on.** The relay state task, its partition moves and the runtime test fixtures.
 //! - **Must not know.** Production control-plane orchestration, how the leader retires a
 //!   transition, or how a claim crosses nodes.
@@ -18,7 +19,7 @@ use std::time::Duration;
 
 use nervix_execution::{CapacityWaits, MemoryClass};
 use nervix_interconnect::{
-    PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, ReleasedKey,
+    PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject, ReleasedKey,
     RemoteOperationFailure, RuntimeState,
 };
 use nervix_models::{
@@ -31,8 +32,10 @@ use nervix_primitives::{
 };
 
 use super::{
-    materialized_partition_moves::{RowClaimProgress, TakenRow},
+    materialized_partition_moves::{RowClaimProgress, RowHolderRequest, RowHolderStep, TakenRow},
     materialized_state::MaterializedRelayStateRead,
+    partition_holdings::ask_holder,
+    stored_revision::StoredRevision,
     *,
 };
 #[cfg(feature = "shuttle")]
@@ -45,6 +48,28 @@ use crate::{
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
+
+#[cfg(feature = "testing")]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "relay_forget_confirmation_tests.rs"]
+mod forget_confirmation;
+#[cfg(feature = "shuttle")]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "relay_forget_shuttle_tests.rs"]
+mod forget_shuttle_tests;
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "relay_claim_offer_tests.rs"]
+mod claim_offers;
 
 fn direct(count: u16) -> ResolvedParametrizerPartitions {
     ResolvedParametrizerPartitions::Direct(
@@ -166,14 +191,10 @@ async fn a_frozen_materialized_unit_takes_in_a_claimed_row_only_once_its_freeze_
         holder: claimant.unit.unit,
         claimant: Unit::partition(1),
     };
+    let lambda = string_branch_key("tenant", "lambda");
     let answer = timeout(
         Duration::from_secs(30),
-        runtime.answer_materialized_holder_step(
-            &claimant.task.commands,
-            &subject,
-            string_branch_key("tenant", "lambda"),
-            PartitionClaimStep::Release,
-        ),
+        runtime.release_materialized_row(&claimant.task.commands, &subject, &lambda),
     )
     .await
     .assured("a frozen unit answers its commands")
@@ -231,8 +252,10 @@ async fn start_claimant(runtime: &Runtime) -> ClaimantFixture {
         mut spec,
         input,
         read,
+        persistence,
         schema,
     } = prepare_unit(runtime, &domain, transition.clone(), []).await;
+    drop(persistence);
     spec.parametrizer = None;
     let entity = NodeRef::new(ModelKind::Relay, &spec.relay).in_domain(&domain);
     let task = runtime.spawn_relay_state_task(&domain, spec);
@@ -280,9 +303,28 @@ fn request_beta_release(
     let beta = string_branch_key("tenant", "beta");
     spawn(async move {
         runtime
-            .answer_materialized_holder_step(&commands, &subject, beta, PartitionClaimStep::Release)
+            .release_materialized_row(&commands, &subject, &beta)
             .await
     })
+}
+
+/// Asks the unit behind `commands` to forget beta's row, and returns the wait for the save that
+/// leaves the row out once the unit has taken the forget.
+async fn forget_beta(
+    commands: &mpsc::Sender<RelayStateCommand>,
+    subject: &PartitionClaimSubject,
+) -> Result<StoredRevision, RemoteOperationFailure> {
+    let beta = string_branch_key("tenant", "beta").assured("a tenant forms a branch key");
+    ask_holder(commands, subject, |reply| {
+        RelayStateCommand::PartitionKey(RowHolderRequest {
+            epoch: subject.epoch,
+            step: RowHolderStep::Forget {
+                keys: vec![PartitionCatalogKey::from(&beta)],
+                reply,
+            },
+        })
+    })
+    .await
 }
 
 fn gamma_batch(schema: &Arc<CompiledSchema>) -> RelayRecordBatch {
@@ -295,7 +337,79 @@ fn gamma_batch(schema: &Arc<CompiledSchema>) -> RelayRecordBatch {
     .assured("the sibling row builds")
 }
 
+/// The value of the row that `read` shows for `key`.
+fn value_of(read: &MaterializedRelayStateRead, key: &BranchKey) -> Option<RuntimeValue> {
+    let record = read.record(&Some(key.clone()))?;
+    record.row.value("value").assured("the row has its schema")
+}
+
+/// The branch of tenant `name` that came from the external partition 1, as unit 1 of
+/// [`prepare_inherited_holder`] holds it.
+fn inherited_tenant(name: &str) -> BranchKey {
+    inherited_tenant_key(name, 1, PartitionEpochNumber::FIRST.next())
+}
+
+/// Sends the running unit 1 an older record of `key`, of value 2, over its `input`, and returns
+/// once the unit's row has that value. No other unit answers in these tests, so the unit is told
+/// through `commands` that the key lies in it.
+async fn bring_back(
+    key: &BranchKey,
+    schema: &Arc<CompiledSchema>,
+    input: &ReadersOnlyRelay,
+    commands: &mpsc::Sender<RelayStateCommand>,
+    read: &MaterializedRelayStateRead,
+) {
+    let batch = RelayRecordBatch::single(
+        schema.clone(),
+        Some(key.clone()),
+        relay_row(2, 2),
+        AckSet::empty(),
+    )
+    .assured("the row builds");
+    input.publish(batch).await;
+    let located = RowClaimProgress::Located {
+        key: key.clone(),
+        result: Ok(Some(Unit::partition(1))),
+    };
+    commands
+        .send(RelayStateCommand::PartitionClaim(located))
+        .await
+        .assured("the state task takes the key's location");
+    // A newer row of a branch that already holds one announces nothing, so the test reads it.
+    timeout(Duration::from_secs(30), async {
+        while value_of(read, key) != Some(RuntimeValue::I64(2)) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .assured("the unit applies the record to the row it holds");
+}
+
 impl HolderFixture {
+    /// Runs `prepared` on a node without a state store, where nothing saves its rows.
+    fn start(runtime: &Runtime, prepared: PreparedHolder) -> Self {
+        let PreparedHolder {
+            domain,
+            unit:
+                PreparedUnit {
+                    spec,
+                    input,
+                    read,
+                    persistence,
+                    schema,
+                },
+            subject,
+        } = prepared;
+        drop(persistence);
+        Self {
+            task: runtime.spawn_relay_state_task(&domain, spec),
+            input,
+            read,
+            subject,
+            schema,
+        }
+    }
+
     async fn submit_gamma(&self) {
         self.input.publish(gamma_batch(&self.schema)).await;
     }
@@ -306,6 +420,7 @@ struct PreparedUnit {
     spec: RelayStateTaskSpec,
     input: ReadersOnlyRelay,
     read: MaterializedRelayStateRead,
+    persistence: MaterializedRelayStatePersistence,
     schema: Arc<CompiledSchema>,
 }
 
@@ -361,6 +476,7 @@ async fn prepare_unit(
         spec,
         input,
         read,
+        persistence: assignment.persistence,
         schema,
     }
 }
@@ -405,17 +521,55 @@ async fn prepare_holder(runtime: &Runtime, sibling_value: Option<i64>) -> Prepar
 }
 
 async fn start_holder(runtime: &Runtime, sibling_value: Option<i64>) -> HolderFixture {
-    let PreparedHolder {
+    HolderFixture::start(runtime, prepare_holder(runtime, sibling_value).await)
+}
+
+/// Unit 1 of a parametrizer that inherits its partitions, whose number grew from four to eight. It
+/// holds a row of value 1 for each key of `held`, and unit 5 took all of them over. The unit's
+/// partition has placed the keys of `placed_anew` again since, for older records of them.
+async fn prepare_inherited_holder(
+    runtime: &Runtime,
+    held: &[&BranchKey],
+    placed_anew: &[&BranchKey],
+) -> PreparedHolder {
+    let domain = domain("default");
+    install_unpaced_test_domain(runtime, &domain);
+    let inherited = |count: u16| {
+        RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Inherited(
+            std::num::NonZeroU16::new(count).assured("the fixture uses positive partition counts"),
+        ))
+    };
+    let transition = UnitPartitionTransition {
+        parametrizer: named("by_tenant"),
+        epoch: PartitionEpochNumber::FIRST.next(),
+        current: inherited(8),
+        previous: inherited(4),
+        unit: Unit::partition(1),
+    };
+    let partition = runtime.install_test_branch_partition_of_epoch(
+        &domain,
+        &transition.parametrizer,
+        transition.unit,
+        transition.epoch,
+        named("node-1"),
+    );
+    partition.replace(1, placed_anew.iter().map(|key| ((*key).clone(), 2)));
+    let mut rows = Vec::new();
+    for key in held {
+        rows.push((Some((*key).clone()), relay_row(1, 1)));
+    }
+    let subject = PartitionClaimSubject {
+        domain: domain.clone(),
+        entity: NodeRef::new(ModelKind::Relay, named::<RelayName>("profiles")),
+        epoch: transition.epoch,
+        holder: transition.unit,
+        claimant: Unit::partition(5),
+    };
+    let unit = prepare_unit(runtime, &domain, transition, rows).await;
+    PreparedHolder {
         domain,
         unit,
         subject,
-    } = prepare_holder(runtime, sibling_value).await;
-    HolderFixture {
-        task: runtime.spawn_relay_state_task(&domain, unit.spec),
-        input: unit.input,
-        read: unit.read,
-        subject,
-        schema: unit.schema,
     }
 }
 
@@ -429,36 +583,27 @@ async fn a_frozen_holder_gives_a_row_away_and_forgets_it_only_once_its_freeze_en
     let runtime = Runtime::default();
     let holder = start_holder(&runtime, None).await;
     let beta = string_branch_key("tenant", "beta");
-    let ask = |step| {
-        timeout(
-            budget,
-            runtime.answer_materialized_holder_step(
-                &holder.task.commands,
-                &holder.subject,
-                beta.clone(),
-                step,
-            ),
-        )
-    };
+    let forget = || timeout(budget, forget_beta(&holder.task.commands, &holder.subject));
     let entity = holder.subject.entity.in_domain(&holder.subject.domain);
     let freeze = TestUnitFreeze::of(
         &runtime,
         DomainNodeUnitRef::new(entity, holder.subject.holder),
     );
 
-    let released = ask(PartitionClaimStep::Release)
-        .await
-        .assured("a frozen unit answers a release");
+    let released = timeout(
+        budget,
+        runtime.release_materialized_row(&holder.task.commands, &holder.subject, &beta),
+    )
+    .await
+    .assured("a frozen unit answers a release");
     assert!(
         matches!(released, Ok(PartitionClaimOutcome::Released { .. })),
         "{released:?}"
     );
-    let forgotten = ask(PartitionClaimStep::Forget)
-        .await
-        .assured("a frozen unit answers a forget");
+    let forgotten = forget().await.assured("a frozen unit answers a forget");
     assert!(
         matches!(forgotten, Err(RemoteOperationFailure::NotReady { .. })),
-        "{forgotten:?}"
+        "a frozen unit is not ready to forget a row"
     );
     assert!(
         holder.read.record(&beta).is_some(),
@@ -473,13 +618,8 @@ async fn a_frozen_holder_gives_a_row_away_and_forgets_it_only_once_its_freeze_en
         .await
         .assured("the unit publishes its holdings again once its freeze ended")
         .assured("the node keeps the registry of its units' holdings");
-    let forgotten = ask(PartitionClaimStep::Forget)
-        .await
-        .assured("the unit answers a forget");
-    assert!(
-        matches!(forgotten, Ok(PartitionClaimOutcome::Forgotten)),
-        "{forgotten:?}"
-    );
+    let forgotten = forget().await.assured("the unit answers a forget");
+    assert!(forgotten.is_ok(), "the unit takes the forget it refused");
     assert!(holder.read.record(&beta).is_none());
     holder
         .task
@@ -514,12 +654,7 @@ async fn a_materialized_row_release_waits_for_bulk_room_beside_other_input_and_c
     let missing = string_branch_key("tenant", "lambda");
     let other = timeout(
         budget,
-        runtime.answer_materialized_holder_step(
-            &holder.task.commands,
-            &holder.subject,
-            missing,
-            PartitionClaimStep::Release,
-        ),
+        runtime.release_materialized_row(&holder.task.commands, &holder.subject, &missing),
     )
     .await
     .assured("the holder still answers another request while encoding waits")
@@ -739,12 +874,7 @@ impl MovingRows {
         };
         let answer = self
             .runtime
-            .answer_materialized_holder_step(
-                &commands,
-                &subject,
-                string_branch_key("tenant", absent),
-                PartitionClaimStep::Release,
-            )
+            .release_materialized_row(&commands, &subject, &string_branch_key("tenant", absent))
             .await
             .assured("a unit answers for a row that belongs to the other one now");
         assert_eq!(answer, PartitionClaimOutcome::NotHeld);
@@ -1020,111 +1150,64 @@ fn shuttle_a_row_taken_over_around_a_pause_is_in_one_of_the_two_copies() {
 async fn a_late_forget_leaves_the_row_an_older_record_brought_back_since_the_claim() {
     let budget = Duration::from_secs(30);
     let runtime = Runtime::default();
-    let domain = domain("default");
-    install_unpaced_test_domain(&runtime, &domain);
-    let inherited = |count: u16| {
-        RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Inherited(
-            std::num::NonZeroU16::new(count).assured("the fixture uses positive partition counts"),
-        ))
-    };
-    let transition = UnitPartitionTransition {
-        parametrizer: named("by_tenant"),
-        epoch: PartitionEpochNumber::FIRST.next(),
-        current: inherited(8),
-        previous: inherited(4),
-        unit: Unit::partition(1),
-    };
-    let [renewed, given_away, awaited] = ["renewed", "given_away", "awaited"]
-        .map(|name| inherited_tenant_key(name, 1, transition.epoch));
-    // The partition gave all three keys away. It has placed two of them anew for older records.
-    let partition = runtime.install_test_branch_partition_of_epoch(
-        &domain,
-        &transition.parametrizer,
-        transition.unit,
-        transition.epoch,
-        named("node-1"),
-    );
-    partition.replace(1, [(renewed.clone(), 2), (awaited.clone(), 2)]);
-    let mut held = Vec::new();
-    for key in [&renewed, &given_away, &awaited] {
-        held.push((Some(key.clone()), relay_row(1, 1)));
-    }
-    let unit = prepare_unit(&runtime, &domain, transition.clone(), held).await;
-    let subject = PartitionClaimSubject {
-        domain: domain.clone(),
-        entity: NodeRef::new(ModelKind::Relay, &unit.spec.relay),
-        epoch: transition.epoch,
-        holder: transition.unit,
-        claimant: Unit::partition(5),
-    };
-    let read = unit.read;
-    let value = |key: &BranchKey| -> Option<RuntimeValue> {
-        let record = read.record(&Some(key.clone()))?;
-        record.row.value("value").assured("the row has its schema")
-    };
-    let task = runtime.spawn_relay_state_task(&domain, unit.spec);
+    let [renewed, given_away, awaited] = ["renewed", "given_away", "awaited"].map(inherited_tenant);
+    let taken_over = [&renewed, &given_away, &awaited];
+    let prepared = prepare_inherited_holder(&runtime, &taken_over, &[&renewed, &awaited]).await;
+    let holder = HolderFixture::start(&runtime, prepared);
+    let HolderFixture {
+        task,
+        input,
+        read,
+        subject,
+        schema,
+    } = &holder;
     for key in [&renewed, &given_away] {
-        let batch = RelayRecordBatch::single(
-            unit.schema.clone(),
-            Some(key.clone()),
-            relay_row(2, 2),
-            AckSet::empty(),
-        )
-        .assured("the row builds");
-        unit.input.publish(batch).await;
-        // No other unit answers in this runtime, so the test tells the unit where the key lies.
-        let located = RowClaimProgress::Located {
-            key: key.clone(),
-            result: Ok(Some(transition.unit)),
-        };
-        task.commands
-            .send(RelayStateCommand::PartitionClaim(located))
-            .await
-            .assured("the state task takes the key's location");
-        // A newer row of a branch that already holds one announces nothing, so the test reads it.
-        timeout(budget, async {
-            while value(key) != Some(RuntimeValue::I64(2)) {
-                sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .assured("the unit applies the record to the row it holds");
+        bring_back(key, schema, input, &task.commands, read).await;
     }
 
-    for key in [&renewed, &given_away, &awaited] {
-        let forget = runtime.answer_materialized_holder_step(
-            &task.commands,
-            &subject,
-            Some(key.clone()),
-            PartitionClaimStep::Forget,
-        );
-        let forgotten = timeout(budget, forget)
-            .await
-            .assured("the unit answers a forget at once")
-            .assured("the unit has nothing left to do for the claimant");
-        assert_eq!(forgotten, PartitionClaimOutcome::Forgotten);
+    let mut keys = Vec::new();
+    for key in taken_over {
+        keys.push(PartitionCatalogKey::from(key));
     }
+    let forget = ask_holder(&task.commands, subject, |reply| {
+        RelayStateCommand::PartitionKey(RowHolderRequest {
+            epoch: subject.epoch,
+            step: RowHolderStep::Forget { keys, reply },
+        })
+    });
+    let stored = timeout(budget, forget)
+        .await
+        .assured("the unit answers a forget at once")
+        .assured("a unit in the claimant's epoch takes the forget");
+    assert!(
+        timeout(budget, stored.reached())
+            .await
+            .assured("no forget waits for a save on a node without a state store"),
+        "the claimant has nothing left to ask"
+    );
 
     assert_eq!(
-        value(&renewed),
+        value_of(read, &renewed),
         Some(RuntimeValue::I64(2)),
         "the row an older record brought back stays"
     );
     assert_eq!(
-        value(&given_away),
+        value_of(read, &given_away),
         None,
         "the row of a key the partition gave away is forgotten, whatever wrote it last"
     );
     assert_eq!(
-        value(&awaited),
+        value_of(read, &awaited),
         None,
         "until the older record reaches the unit, the row here is the one that was taken over"
     );
-    task.stop(crate::runtime::TaskStopWait::Finish {
-        report_after: Duration::from_secs(1),
-    })
-    .await
-    .assured("the state task stops");
+    holder
+        .task
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        })
+        .await
+        .assured("the state task stops");
 }
 
 /// A materialized relay unit deletes the row of a branch its parametrizer partition removes, and

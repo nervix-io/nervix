@@ -23,8 +23,8 @@ use arrow_buffer::BooleanBuffer;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::Executor;
 use nervix_interconnect::{
-    BranchDecisionKind, EntityDrainRequest, EntityGatePurpose, PartitionClaimOutcome,
-    PartitionClaimStep, PartitionClaimSubject,
+    BranchDecisionKind, EntityDrainRequest, EntityGatePurpose, PartitionCatalogKey,
+    PartitionClaimOutcome, PartitionClaimSubject,
 };
 use nervix_model_harness::shuttle::{check_interleavings, check_pct, check_random};
 use nervix_models::{
@@ -53,8 +53,10 @@ use crate::{
         ProcessorRuntimeContext, RelayPartitioning, RelayRecordBatch, RuntimeEnvironment,
         RuntimeSettings, RuntimeState, RuntimeStatePlacement, TaskStopWait,
         entity_gate::shuttle_tests::held_drain,
+        materialized_partition_moves::{RowHolderRequest, RowHolderStep},
         materialized_state::{MaterializedRelayStateOriginator, MaterializedRelayStateRead},
         parametrizer_partition::TestBranchPartition,
+        partition_holdings::ask_holder,
         processor_branch_task::{
             ProcessorBranchCommand, ProcessorBranchStopMode, ProcessorUnitStart,
             spawn_processor_unit,
@@ -1277,26 +1279,32 @@ impl RelayNode {
             holder: self.unit,
             claimant: Unit::partition(1),
         };
-        let ask = |step| {
-            self.runtime.answer_materialized_holder_step(
-                &self.task.commands,
-                &subject,
-                beta(),
-                step,
-            )
-        };
-        let released = ask(PartitionClaimStep::Release)
+        let key = beta();
+        let released = self
+            .runtime
+            .release_materialized_row(&self.task.commands, &subject, &key)
             .await
             .assured("the unit answers in the change it takes part in");
         match released {
             PartitionClaimOutcome::NotHeld => return false,
             PartitionClaimOutcome::Released { .. } => {}
-            PartitionClaimOutcome::Forgotten => panic!("a release is answered as a release"),
         }
-        let forgotten = ask(PartitionClaimStep::Forget)
-            .await
-            .assured("the unit answers in the change it takes part in");
-        assert_eq!(forgotten, PartitionClaimOutcome::Forgotten);
+        let key = key.assured("the relay is parametrized by tenant");
+        let forgotten = ask_holder(&self.task.commands, &subject, |reply| {
+            RelayStateCommand::PartitionKey(RowHolderRequest {
+                epoch: subject.epoch,
+                step: RowHolderStep::Forget {
+                    keys: vec![PartitionCatalogKey::from(&key)],
+                    reply,
+                },
+            })
+        })
+        .await;
+        // Nothing stores the records here, so the check does not wait for a save without this one.
+        assert!(
+            forgotten.is_ok(),
+            "the unit takes the forget in the change it takes part in"
+        );
         true
     }
 

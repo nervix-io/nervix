@@ -7406,6 +7406,7 @@ dependencies = [
  "shuttle",
  "thiserror 2.0.21",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -11008,7 +11009,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.39.0"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#1141471d7bdd0dfe1e4b18aa97698e2280f7b73e"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#49232ecf5df276167327042e1be08dcba55ee40d"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -11025,7 +11026,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.10.0+2.12.1"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#1141471d7bdd0dfe1e4b18aa97698e2280f7b73e"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#49232ecf5df276167327042e1be08dcba55ee40d"
 dependencies = [
  "aws-lc-fips-sys",
  "aws-lc-sys",
