@@ -536,7 +536,7 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
         (
             "server_command_correlator_state_table.nxsm",
             reply(
-                36,
+                38,
                 ReplyBody::Command(Box::new({
                     let mut outcome = command_outcome(CommandDisposition::Completed {
                         already_existed: false,

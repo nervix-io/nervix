@@ -38812,6 +38812,77 @@ async fn when_https_payload_is_posted(
         .expect("failed to post https payload");
 }
 
+#[then(expr = "every node serves an empty Prometheus exposition for host {string} path {string}")]
+async fn then_every_node_serves_an_empty_prometheus_exposition(
+    world: &mut ScenarioWorld,
+    host: String,
+    path: String,
+) {
+    assert_empty_prometheus_exposition(world, &host, &path, None).await;
+}
+
+#[then(
+    expr = "every node serves an empty Prometheus exposition for host {string} path {string} \
+            using CA from resource directory {string}"
+)]
+async fn then_every_node_serves_an_empty_prometheus_exposition_over_https(
+    world: &mut ScenarioWorld,
+    host: String,
+    path: String,
+    resource_directory: String,
+) {
+    let ca_pem = resource_directory_ca_pem(world, &resource_directory);
+    assert_empty_prometheus_exposition(world, &host, &path, Some(&ca_pem)).await;
+}
+
+async fn assert_empty_prometheus_exposition(
+    world: &ScenarioWorld,
+    host: &str,
+    path: &str,
+    ca_pem: Option<&str>,
+) {
+    let host = expand_placeholders(world, host);
+    let path = expand_placeholders(world, path);
+    for node in world.cluster().node_ids() {
+        let response = world
+            .cluster()
+            .request_endpoint(&node, reqwest::Method::GET, &host, &path, ca_pem)
+            .await
+            .unwrap_or_else(|error| panic!("could not scrape {node}: {error}"));
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{node}");
+        assert_eq!(
+            response.headers()[reqwest::header::CONTENT_TYPE],
+            "text/plain; version=0.0.4; charset=utf-8",
+            "{node}"
+        );
+        let body = response.bytes().await.expect("the scrape body can be read");
+        assert!(body.is_empty(), "{node} answered with {body:?}");
+    }
+}
+
+#[then(expr = "every node answers {string} for host {string} path {string} with status {int}")]
+async fn then_every_node_answers_an_endpoint_request_with_status(
+    world: &mut ScenarioWorld,
+    method: String,
+    host: String,
+    path: String,
+    status: u16,
+) {
+    let method = method
+        .parse::<reqwest::Method>()
+        .expect("valid HTTP method");
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    for node in world.cluster().node_ids() {
+        let response = world
+            .cluster()
+            .request_endpoint(&node, method.clone(), &host, &path, None)
+            .await
+            .unwrap_or_else(|error| panic!("could not send {method} to {node}: {error}"));
+        assert_eq!(response.status().as_u16(), status, "{method} on {node}");
+    }
+}
+
 #[then(
     expr = "the leader HTTPS listener for host {string} presents the certificate from resource \
             directory {string}"
