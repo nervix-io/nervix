@@ -128,7 +128,7 @@ pub enum Statement {
     ShowRelayMaterializedState(ShowRelayMaterializedState),
     ShowProcessorState(ShowProcessorState),
     ShowWasmProcessorState(ShowWasmProcessorState),
-    DeleteState(crate::DeleteState),
+    ChangeState(crate::ChangeState),
     ShowClusterStatus(ShowClusterStatus),
     ShowTransactions(ShowTransactions),
     DescribeTransaction(DescribeTransaction),
@@ -241,7 +241,7 @@ impl Statement {
             | Self::ShowRelayMaterializedState(_)
             | Self::ShowProcessorState(_)
             | Self::ShowWasmProcessorState(_)
-            | Self::DeleteState(_)
+            | Self::ChangeState(_)
             | Self::ShowClusterStatus(_)
             | Self::ShowNodes(_)
             | Self::ShowTransactions(_)
@@ -423,6 +423,42 @@ impl ModelKind {
                 | Self::Reorderer
                 | Self::WindowProcessor
         )
+    }
+
+    /// Whether a processor of this kind starts results of its own as time passes, from state for
+    /// which no record waits any more: a window whose time runs out, and a WASM guest whose
+    /// requested timeout comes. A domain whose records are all finished can still have such a result
+    /// begin.
+    ///
+    /// The match names every kind and has no arm for the rest, so a new kind does not compile until
+    /// it declares this.
+    pub fn starts_results_in_time(self) -> bool {
+        match self {
+            Self::WindowProcessor | Self::WasmProcessor => true,
+            Self::Inferencer
+            | Self::Junction
+            | Self::Deduplicator
+            | Self::Correlator
+            | Self::Reorderer => false,
+            Self::Schema
+            | Self::WireJsonSchema
+            | Self::WireCborSchema
+            | Self::WireAvroSchema
+            | Self::Codec
+            | Self::Client
+            | Self::Vhost
+            | Self::Parametrizer
+            | Self::Endpoint
+            | Self::SignalingProtocol
+            | Self::Generator
+            | Self::Ingestor
+            | Self::Reingestor
+            | Self::Relay
+            | Self::Lookup
+            | Self::Emitter
+            | Self::Placement
+            | Self::Udf => false,
+        }
     }
 
     /// Whether the schedule places entities of this kind on nodes, which run them: a relay, a

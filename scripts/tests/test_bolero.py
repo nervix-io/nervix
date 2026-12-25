@@ -231,9 +231,21 @@ class InventoryTests(unittest.TestCase):
             "client-state-inspection",
             "client-state-inspection-malformed",
             "client-published-processor-sections",
-            "interconnect-state-inspection",
-            "interconnect-processor-state-inspection",
-            "interconnect-state-inspection-malformed",
+            "interconnect-state-counts",
+            "interconnect-state-counts-malformed",
+            "interconnect-state-table-page",
+            "interconnect-state-table-page-malformed",
+            "interconnect-state-table-descriptor-room",
+            "state-table-pages",
+            "state-table-moving-keys",
+            "deduplicator-key-order",
+            "branch-table-order",
+            "branch-table-key-conformance",
+            "branch-table-records-malformed",
+            "branch-key-order",
+            "branch-key-order-conformance",
+            "branch-key-range",
+            "branch-key-position",
             "state-inspection-cursor",
             "state-inspection-sealed-continuation",
             "state-inspection-sealed-continuation-malformed",
@@ -440,6 +452,8 @@ class InventoryTests(unittest.TestCase):
             "decimal-text-reading",
             "decimal-comparison",
             "decimal-rescale",
+            "decimal-arithmetic",
+            "decimal-rounding",
             "decimal-unscaled-bytes",
             "deadlock-evidence",
             "deadlock-order-normalization",
@@ -539,6 +553,8 @@ class InventoryTests(unittest.TestCase):
             "rate-limit-utc-generations",
             "vm-decimal-rounding-floats",
             "vm-decimal-rounding-integers",
+            "vm-decimal-operators",
+            "vm-decimal-functions",
             "vm-duration-addition",
             "vm-duration-subtraction",
             "vm-duration-negation",
@@ -674,6 +690,8 @@ class InventoryTests(unittest.TestCase):
             "held-memory-wire",
             "client-endpoints-awaited-wire",
             "described-held-memory",
+            "prometheus-exposition-emitter",
+            "prometheus-exposition-emitter-plan",
         })
         self.assertEqual({target.package for target in inventory.targets}, {
             "nervix-cli",
@@ -779,9 +797,7 @@ class InventoryTests(unittest.TestCase):
             "backup-native-lifecycle": 10,
             "backup-runtime-state-records": 35,
             "backup-streamed-state-records": 33,
-            "consensus-raft-records-malformed": 147,
-            "interconnect-processor-state-inspection": 35,
-            "interconnect-state-inspection": 35,
+            "consensus-raft-records-malformed": 149,
             "partition-transition-wire": 9,
             "branch-ownership-wire": 6,
             "relay-wire-messages": 48,
@@ -804,16 +820,16 @@ class InventoryTests(unittest.TestCase):
             "codec-native-decimals": 2,
             "emitter-batch-packing": 36,
             "codec-bounded-encodings": 36,
-            "plexus-model": 105,
-            "plexus-archive-model": 109,
-            "plexus-statement": 125,
-            "plexus-statement-text": 123,
-            "plexus-format-document": 122,
-            "plexus-format-text": 121,
-            "models-archived-models": 115,
-            "consensus-state-records": 168,
-            "consensus-state-corruption": 168,
-            "consensus-raft-records": 169,
+            "plexus-model": 106,
+            "plexus-archive-model": 110,
+            "plexus-statement": 127,
+            "plexus-statement-text": 125,
+            "plexus-format-document": 124,
+            "plexus-format-text": 123,
+            "models-archived-models": 117,
+            "consensus-state-records": 170,
+            "consensus-state-corruption": 170,
+            "consensus-raft-records": 171,
             "domain-writes": 8,
             "client-config-schema": 36,
             "console-client-drafts": 36,
@@ -844,12 +860,12 @@ class InventoryTests(unittest.TestCase):
 
             "inferencer-state-snapshots-malformed": 15,
             "inferencer-native-snapshot-projection": 2,
-            "console-emitter-drafts": 34,
+            "console-emitter-drafts": 35,
             "console-processor-drafts": 36,
             "console-placement-drafts": 22,
-            "client-requests": 40,
-            "client-producer-link-frames": 36,
-            "client-producer-link-frames-malformed": 36,
+            "client-requests": 41,
+            "client-producer-link-frames": 37,
+            "client-producer-link-frames-malformed": 37,
             "restore-installation-wire": 7,
             "wasm-state-descriptors": 33,
             "pulsar-message-metadata": 2,
@@ -861,9 +877,9 @@ class InventoryTests(unittest.TestCase):
         targets = {target.id: target for target in bolero.load_inventory().targets}
         for name, version in (
             ("client-state-inspection", 34),
-            ("state-inspection-cursor", 32),
+            ("state-inspection-cursor", 33),
             ("interconnect-wasm-state-inspection", 27),
-            ("wasm-state-inspection-cursor", 21),
+            ("wasm-state-inspection-cursor", 22),
             ("client-published-processor-sections", 8),
         ):
             with self.subTest(target=name):
@@ -871,12 +887,14 @@ class InventoryTests(unittest.TestCase):
                 self.assertEqual(targets[name].max_input_bytes, 512)
                 self.assertEqual(targets[name].random_iterations, 128)
 
-    def test_inference_inspection_transport_domain_has_header_and_state_sections(self) -> None:
-        target = next(target for target in bolero.load_inventory().targets
-                      if target.id == "interconnect-processor-state-inspection")
-        self.assertEqual(target.domain_version, 35)
-        self.assertEqual(target.max_input_bytes, 1024)
-        self.assertTrue((target.corpus / "inference-tensor-layout").is_file())
+    def test_state_read_transport_domains_are_bounded_and_have_malformed_input(self) -> None:
+        targets = {target.id: target for target in bolero.load_inventory().targets}
+        for name in ("interconnect-state-counts", "interconnect-state-table-page"):
+            for target in (targets[name], targets[f"{name}-malformed"]):
+                with self.subTest(target=target.id):
+                    self.assertEqual(target.domain_version, 1)
+                    self.assertEqual(target.max_input_bytes, 1024)
+                    self.assertEqual(target.random_iterations, 256)
 
     def test_invalid_case_budget_and_duplicate_id_fail(self) -> None:
         text = bolero.INVENTORY.read_text()

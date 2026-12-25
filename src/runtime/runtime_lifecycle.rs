@@ -246,7 +246,7 @@ impl Runtime {
                 listener_accept_retry_delay,
                 vm_settings: settings.vm,
                 udf_settings: settings.udf,
-                inspection_instances: AtomicU64::new(0),
+                materialized_state_instances: AtomicU64::new(0),
                 inspection_settings: settings.inspection,
                 state_memory: super::state_memory::StateMemoryObservations::default(),
                 dns,
@@ -1136,6 +1136,7 @@ impl Runtime {
         if ending.asks_emitters {
             // Before any of them learns its deadline: an attempt the deadline ends fails no record.
             execution.keep_emitter_failures();
+            execution.freeze_reingestor_required_waits();
         }
         for emitter_task in execution.emitter_tasks.values() {
             emitter_task.finish_by(emitter_finish_deadline);
@@ -1337,8 +1338,7 @@ impl Runtime {
         let route_stop = self.domain_route_stop(domain);
         self.stop_domain_ingestors(domain, route_stop, self.graceful_task_stop())
             .await;
-        if let Some((_, mut execution)) = self.inner.executions.remove(domain) {
-            execution.routing.deactivate();
+        if let Some(execution) = self.withdraw_domain_execution(domain, None, None) {
             self.stop_domain_execution(domain, execution, self.emitter_finish_deadline())
                 .await;
         }
@@ -1434,7 +1434,7 @@ impl Runtime {
             .collect::<Vec<_>>();
         let mut endings = Vec::with_capacity(domains.len());
         for domain in domains {
-            let Some((domain, mut execution)) = self.inner.executions.remove(&domain) else {
+            let Some(mut execution) = self.take_domain_execution(&domain, None, None) else {
                 continue;
             };
             let ending = ExecutionEnding {
@@ -1447,6 +1447,7 @@ impl Runtime {
             // listed a second time by the emitter it reaches.
             if ending.asks_emitters {
                 execution.keep_emitter_failures();
+                execution.freeze_reingestor_required_waits();
             }
             let cuts = match stop {
                 ExecutionsStop::Save => self.cut_by_save(&domain),
@@ -1505,7 +1506,7 @@ impl Runtime {
                     stop.client_stop(self),
                 )
                 .await;
-            self.clear_domain_ingestor_quiescence(&domain);
+            self.clear_domain_ingestor_quiescence(&domain).await;
             cuts.extend(held.list());
             if !cuts.is_empty() {
                 cuts_by_domain.insert(domain, cuts);

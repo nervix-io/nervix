@@ -272,7 +272,7 @@ impl Runtime {
                     nervix::lifecycle_call,
                     "one catalog key is claimed from its previous partition during this \
                      repartition epoch",
-                    self.take_over_cataloged_key(service, turn, &cataloged.key),
+                    self.take_over_cataloged_key(service, turn, cataloged.key),
                 )
                 .await
                 .is_ok()
@@ -339,12 +339,19 @@ impl Runtime {
         &self,
         service: &Arc<ParametrizerPartitionService>,
         turn: &MutexGuard<'_, ()>,
-        key: &BranchKey,
+        key: BranchKey,
     ) -> Result<(), RemoteOperationFailure> {
-        if let Some(former) = self.claim_partition_key(service, turn, key, None).await? {
+        let Some(key) = service.ordered(key) else {
+            // The other partition still runs the schedule of another key schema, and lists only
+            // keys of this one once it does not.
+            return Err(RemoteOperationFailure::not_ready(subject_failure(
+                &service.subject,
+            )));
+        };
+        if let Some(former) = self.claim_partition_key(service, turn, &key, None).await? {
             // The owner keeps its mark until the former partition confirms, so the next pass asks
             // again.
-            self.forget_claimed_partition_key(service, turn, key, former)
+            self.forget_claimed_partition_key(service, turn, key.key(), former)
                 .await
                 .reported("have a claimed key's former partition forget it");
         }
@@ -466,8 +473,13 @@ impl Runtime {
                 };
                 let owner = &mut *installed;
                 let backup_publication = runtime.backup_publication(&owner.subject.domain);
-                if let Some(publication) =
-                    snapshot.and_then(|snapshot| owner.expire(snapshot.now()))
+                // A branch whose unit rests can hold a result that fell due, for whoever goes on
+                // from its state. So none is removed until the units run on, and a scan that is due
+                // waits until then.
+                let removes_branches = !lifecycle.units_rest();
+                if removes_branches
+                    && let Some(publication) =
+                        snapshot.and_then(|snapshot| owner.expire(snapshot.now()))
                     && !runtime
                         .publish_partition_removals(
                             &service,
@@ -479,7 +491,8 @@ impl Runtime {
                 {
                     continue;
                 }
-                if owner.limit_needs_trim
+                if removes_branches
+                    && owner.limit_needs_trim
                     && let Some(publication) = owner.trim_to_limit(None)
                     && !runtime
                         .publish_partition_removals(
@@ -492,7 +505,7 @@ impl Runtime {
                 {
                     continue;
                 }
-                if scan_due {
+                if scan_due && removes_branches {
                     next_expiration_scan = Instant::now() + scan_interval;
                 }
                 if let Err(error) = runtime.persist_partition_registry(owner) {

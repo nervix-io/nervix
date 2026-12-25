@@ -553,6 +553,11 @@ test-window-collection-completion *args: build-deps build-plexus-format build-te
 test-partition-state-inspection *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/runtime/partition_state_inspection{,}.feature") }} {{ quote(args) }}
 
+# Read the state of every kind of entity through its public statements: in key order and in small
+# replies, by conditions on the branch key, and while keys move between partitions.
+test-state-reads *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/runtime/{state_reads_in_key_order,state_table_inspection,state_inspection_continuations,materialized_state_inspection,processor_state_inspection,published_processor_state_inspection,inferencer_state_inspection,wasm_state_inspection,partition_state_inspection}.feature") }} {{ quote(args) }}
+
 # Exercise domain entity metadata through the public command path.
 test-entity-labels *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
@@ -1859,9 +1864,10 @@ test-scenarios-reuse *args: tests-deps test-client-python-api-run
 # Capture the web console images the book publishes. The capture tool starts a real nervix-server,
 # seeds it with nervix-cli, and drives the console in a browser, so the images are build output
 # rather than repository content and the book stages them from target/.
-docs-screenshots: build-web-console
+docs-screenshots: build-web-console download-onnxruntime
     #!/usr/bin/env bash
     set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo build --package nervix-server --bin nervix-server --package nervix-cli --bin nervix-cli
     npm --prefix scripts/console-screenshots ci
     node scripts/console-screenshots/capture.mjs \
@@ -2161,7 +2167,7 @@ test-deadlock-probes features="deloxide" *args:
 # The packages whose `shuttle_` checks `test-shuttle` explores, as the Shuttle inventory lists them,
 # and whose test builds `shuttle-clippy-targets` lints. scripts/tests/test_shuttle_checks.py holds
 # this list to the inventory.
-shuttle_test_packages := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-connector", "nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-rabbitmq", "nervix-connector-redis", "nervix-connector-sqs", "nervix-connector-syslog", "nervix-connector-websockets", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys"]
+shuttle_test_packages := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-connector", "nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-prometheus", "nervix-connector-rabbitmq", "nervix-connector-redis", "nervix-connector-sqs", "nervix-connector-syslog", "nervix-connector-websockets", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys"]
 
 # Explore every registered Shuttle check of a production owner, each in its own process: under the
 # exploration it declares, then under the uncontrolled-nondeterminism detector. The inventory in
@@ -4394,6 +4400,7 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench task_handles --features benchmarks -- target/task-handles-smoke.json
     cargo bench --profile dev --package nervix-server --bench state_replication --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench processor_branches --features benchmarks -- --test
+    cargo bench --profile dev --package nervix-server --bench branch_table --features benchmarks -- target/branch-table-smoke.json --smoke
     cargo bench --profile dev --package nervix-server --bench state_units --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_sketches --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_collection --features benchmarks -- --test
@@ -4498,6 +4505,16 @@ bench-relay-interaction *args: build-web-console
 # match its left ones, at 1, 16 and 256 rows. Extra arguments are forwarded to Criterion.
 bench-processor-branches *args: build-web-console
     cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
+
+# Measure what one parametrizer partition's branch table costs: finding the branch of a record
+# among 100, 10,000 and 100,000 branches when most keys are present and when most are new, creating,
+# retiring and expiring branches, and the bytes the owner and each follower keep for a branch.
+bench-branch-table output="target/branch-table.json": build-web-console
+    cargo bench --package nervix-server --bench branch_table --features benchmarks -- {{ quote(output) }}
+
+# Measure an exact preserved build when comparing the branch table before and after a source change.
+bench-branch-table-executable executable output:
+    {{ quote(executable) }} {{ quote(output) }}
 
 # Measure what a whole unit whose state a statement can change spends on each batch while no
 # statement runs on it: a deduplicator and a materialized relay, at 1, 16 and 256 rows. Extra
@@ -4826,7 +4843,7 @@ clippy_messaging_connector_packages_1 := ["nervix-connector-kafka", "nervix-conn
 clippy_messaging_connector_packages_2 := ["nervix-connector-redis", "nervix-connector-sqs", "nervix-connector-syslog", "nervix-connector-websockets", "nervix-connector-zeromq"]
 
 # The libraries linted under the Shuttle mode, by lane: the connectors, and the runtime below them.
-clippy_shuttle_connector_packages_1 := ["nervix-connector-fake", "nervix-connector", "nervix-connector-http", "nervix-connector-otel", "nervix-connector-sentry", "nervix-connector-clickhouse"]
+clippy_shuttle_connector_packages_1 := ["nervix-connector-fake", "nervix-connector", "nervix-connector-http", "nervix-connector-otel", "nervix-connector-prometheus", "nervix-connector-sentry", "nervix-connector-clickhouse"]
 
 clippy_shuttle_connector_packages_2 := ["nervix-connector-iceberg", "nervix-connector-mongodb", "nervix-connector-mysql", "nervix-connector-postgres", "nervix-connector-mqtt", "nervix-connector-nats"]
 
@@ -4850,6 +4867,7 @@ clippy_shuttle_test_packages_2 := [
     "nervix-connector",
     "nervix-connector-kafka",
     "nervix-connector-mqtt",
+    "nervix-connector-prometheus",
     "nervix-connector-rabbitmq",
     "nervix-connector-redis",
     "nervix-connector-sqs",
@@ -6205,6 +6223,11 @@ test-chaos-held-rows:
 test-chaos-relocated-chain:
     exec bash scripts/chaos/tests/relocated-chain-self-test.sh
 
+# Run the moved-timers option checks, its load generator, its expected results, its count of the
+# windows that fell due during a move and its strict verdict without the other external harness checks.
+test-chaos-moved-timers:
+    exec bash scripts/chaos/tests/moved-timers-self-test.sh
+
 # Run the credential-renewal option checks, its in-place file replacement, its certificate probe
 # against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing,
 # symptomatic and unjudgeable evidence, without the other external harness checks or Docker.
@@ -6235,6 +6258,12 @@ test-chaos-moved-partition:
 # it reads and its strict verdict without the other external harness checks.
 test-chaos-moved-rows:
     exec bash scripts/chaos/tests/moved-rows-self-test.sh
+
+# Run the interrupted-copy option checks, its record generator, the parts it gives the nodes, how it
+# reads what a node received, which cuts count and its strict verdict without the other external
+# harness checks.
+test-chaos-interrupted-copy:
+    exec bash scripts/chaos/tests/interrupted-copy-self-test.sh
 
 # Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
 # reads and its strict verdict without the other external harness checks.

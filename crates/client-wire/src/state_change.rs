@@ -28,6 +28,7 @@ use crate::{
 
 wire_enum!(ALL_STATE_CHANGE_OPERATIONS: StateChangeOperation => wire::StateChangeOperation {
     Delete,
+    Update,
 });
 
 wire_enum!(ALL_STATE_CHANGE_CANCELLATIONS:
@@ -43,6 +44,7 @@ wire_enum!(ALL_STATE_CHANGE_FAILURES: StateChangeFailure => wire::StateChangeFai
     RowsTooLarge,
     Interrupted,
     Refused,
+    AssignmentFailed,
 });
 
 /// Encodes what a statement changed in a state table.

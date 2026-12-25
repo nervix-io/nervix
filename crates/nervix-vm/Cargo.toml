@@ -35,6 +35,7 @@ md5 = { workspace = true }
 meticulous = { workspace = true }
 nervix-approx-into = { workspace = true }
 nervix-crypto = { workspace = true }
+nervix-decimal = { workspace = true }
 nervix-execution = { workspace = true }
 nervix-models = { workspace = true, features = ["arrow"] }
 nervix-simd-kernels = { workspace = true }
@@ -56,6 +57,7 @@ uuid = { workspace = true, features = ["v4", "v7"] }
 xxhash-rust = { workspace = true }
 
 [dev-dependencies]
+bigdecimal = { workspace = true }
 bolero = { workspace = true }
 criterion = { workspace = true }
 fastrand = { workspace = true }

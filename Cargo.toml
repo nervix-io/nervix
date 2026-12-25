@@ -81,6 +81,7 @@ shuttle = [
   "nervix-connector-nats/shuttle",
   "nervix-connector-otel/shuttle",
   "nervix-connector-postgres/shuttle",
+  "nervix-connector-prometheus/shuttle",
   "nervix-connector-pulsar/shuttle",
   "nervix-connector-rabbitmq/shuttle",
   "nervix-connector-redis/shuttle",
@@ -155,6 +156,7 @@ ciborium = { workspace = true }
 ciborium-ll = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 clap_complete = { workspace = true }
+equivalent = { workspace = true }
 error-stack = { workspace = true }
 eventsource-stream = { workspace = true }
 faster-hex = { workspace = true }
@@ -380,6 +382,11 @@ required-features = ["benchmarks"]
 
 [[bench]]
 harness = false
+name = "branch_table"
+required-features = ["benchmarks"]
+
+[[bench]]
+harness = false
 name = "state_units"
 required-features = ["benchmarks"]
 
@@ -594,6 +601,7 @@ bigdecimal = { version = "0.4.11", default-features = false, features = [
   "std",
 ] }
 blake3 = "1"
+bnum = { version = "0.13.0", default-features = false }
 # The newest generator derive requires indexmap 2.11.2 exactly. The workspace needs newer IndexMap.
 bolero = "0.13.4"
 byte-unit = "5.2"
@@ -621,6 +629,7 @@ data-encoding = "2.11"
 # The deadlock detector of the `deloxide` diagnostic mode. Qualify release updates through the
 # nervix-primitives adapter and the Deloxide lanes.
 deloxide = { version = "1.1.0", default-features = false }
+equivalent = "1"
 # Product signatures use the Result alias and context contracts of 0.5.
 error-stack = "0.5"
 # The maintained fork strips the full UTF-8 BOM; upstream 0.2.3 slices inside that character.

@@ -39,7 +39,7 @@ use nervix_primitives::sync::{
     Arc, StdArc, StdWeak,
     atomic::{AtomicBool, Ordering},
     blocking::Mutex as SyncMutex,
-    oneshot, watch,
+    watch,
 };
 use nervix_recovery::Discarded as _;
 use tracing::debug;
@@ -199,12 +199,11 @@ impl Client {
                         let exchange = self.inner.exchange.lock().await;
                         (exchange.requests(), exchange.generation.clone())
                     };
-                    let (answer, answered) = oneshot::channel();
                     let request = request.clone();
                     let client = self.clone();
                     let poison = self.inner.events.emitters.poison.clone();
-                    poison.spawn("an emitter consumer's open", async move {
-                        let result = async {
+                    let attempt = poison
+                        .run_to_its_end("an emitter consumer's open", async move {
                             let reply = request_on_exchange(
                                 &exchange,
                                 ClientRequest::OpenEmitter(request.clone()),
@@ -271,15 +270,9 @@ impl Client {
                                 inner.exchange_ended(&attachment.generation);
                             }
                             Ok(EmitterConsumer { inner })
-                        }
-                        .await;
-                        if let Err(Ok(consumer)) = answer.send(result) {
-                            drop(consumer);
-                        }
-                    });
-                    let attempt = answered
+                        })
                         .await
-                        .unwrap_or_else(|_| Err(Report::new(ClientError::SessionClosed)));
+                        .and_then(|result| result);
                     let report = match attempt {
                         Ok(consumer) => return Ok(consumer),
                         Err(report) => report,
@@ -903,23 +896,13 @@ impl EmitterConsumer {
             return Ok(EmitterCloseDisposition::Closed);
         };
         let deadline = self.inner.client.inner.connector.request_timeout();
-        let (answer, answered) = oneshot::channel();
         let poison = attachment.exchange.poison.clone();
-        poison.spawn("an emitter consumer's close", async move {
-            let closed = close_consumer(attachment.exchange.clone(), attachment.id, deadline).await;
-            answer
-                .send(closed)
-                .discarded("a cancelled close still releases its attachment");
-        });
-        match answered.await {
-            Ok(closed) => closed,
-            // The close's task ended without an answer: its panic poisoned the session, or the
-            // session closed.
-            Err(_) => {
-                poison.check()?;
-                Err(Report::new(ClientError::SessionClosed))
-            }
-        }
+        poison
+            .run_to_its_end(
+                "an emitter consumer's close",
+                close_consumer(attachment.exchange.clone(), attachment.id, deadline),
+            )
+            .await?
     }
 }
 

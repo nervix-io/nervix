@@ -46,8 +46,8 @@ use crate::{
     CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema, DescribeBackup,
     DescribeTransaction, DomainPace, DomainStartPoint, EmitterBatchPolicy, EmitterBody,
     EmitterEntity, EmitterEnvelope, EmitterPublishing, EmitterRetryPolicy, EmitterValueMapping,
-    EnvelopeClause, ExistingUserPolicy, Expression, FieldScope, Float64Literal, FlushPolicy,
-    InferencerInputSource, InferencerStateDeclaration, InferencerStateInitial,
+    EnvelopeClause, ExistingUserPolicy, Expression, FieldReference, FieldScope, Float64Literal,
+    FlushPolicy, InferencerInputSource, InferencerStateDeclaration, InferencerStateInitial,
     InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorMapping,
     InferencerTensorSchema, IngestTimestampSource, IngestorInput, Inheritance, InputCollectPolicy,
     InspectionFormat, Invocation, JsonType, Literal, MaterializedStateDependency,
@@ -336,6 +336,50 @@ fn node_property_path(field: &str) -> Option<String> {
     Some(format!("{}.{group}.{property}", crate::NODE_SCOPE))
 }
 
+/// A field is written as an expression spells it, so a diagnostic names it the way the statement
+/// does.
+impl std::fmt::Display for FieldReference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&field_reference_to_plexus(self))
+    }
+}
+
+/// The field an expression reads, as the expression spells it: the bare field, or its scope and the
+/// field.
+fn field_reference_to_plexus(reference: &FieldReference) -> String {
+    if let FieldScope::Node = reference.scope
+        && let Some(path) = node_property_path(reference.field.as_str())
+    {
+        return path;
+    }
+    let prefix = match &reference.scope {
+        FieldScope::Bare => None,
+        FieldScope::Message => Some("message".to_string()),
+        FieldScope::Input => Some("input".to_string()),
+        FieldScope::Output => Some("output".to_string()),
+        FieldScope::Branch => Some("branch".to_string()),
+        FieldScope::Left => Some("left".to_string()),
+        FieldScope::Right => Some("right".to_string()),
+        FieldScope::RelayState { relay } => Some(format!(
+            "relay_state.{}",
+            NamePosition::Qualified.spell(relay.as_str())
+        )),
+        FieldScope::Metadata => Some("metadata".to_string()),
+        FieldScope::Payload => Some("payload".to_string()),
+        FieldScope::PartialOutput => Some("partial_output".to_string()),
+        FieldScope::Error => Some("error".to_string()),
+        FieldScope::Node => Some(crate::NODE_SCOPE.to_string()),
+        FieldScope::State => Some("state".to_string()),
+        FieldScope::OrderingKey => Some(crate::ORDERING_KEY_SCOPE.to_string()),
+        FieldScope::CorrelationKey => Some(crate::CORRELATION_KEY_SCOPE.to_string()),
+    };
+    let field = reference.field.as_str();
+    match prefix {
+        Some(prefix) => format!("{prefix}.{}", NamePosition::Qualified.spell(field)),
+        None => NamePosition::Bare.spell(field).into_owned(),
+    }
+}
+
 pub fn expression_to_plexus(
     expression: &Expression,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
@@ -346,39 +390,7 @@ pub fn expression_to_plexus(
         Expression::Literal(Literal::String(value)) => Ok(string_literal(value)),
         Expression::Literal(Literal::Duration(value)) => Ok(value.to_string()),
         Expression::Literal(Literal::Null) => Ok("NULL".to_string()),
-        Expression::Field(reference) => {
-            if let FieldScope::Node = reference.scope
-                && let Some(path) = node_property_path(reference.field.as_str())
-            {
-                return Ok(path);
-            }
-            let prefix = match &reference.scope {
-                FieldScope::Bare => None,
-                FieldScope::Message => Some("message".to_string()),
-                FieldScope::Input => Some("input".to_string()),
-                FieldScope::Output => Some("output".to_string()),
-                FieldScope::Branch => Some("branch".to_string()),
-                FieldScope::Left => Some("left".to_string()),
-                FieldScope::Right => Some("right".to_string()),
-                FieldScope::RelayState { relay } => Some(format!(
-                    "relay_state.{}",
-                    NamePosition::Qualified.spell(relay.as_str())
-                )),
-                FieldScope::Metadata => Some("metadata".to_string()),
-                FieldScope::Payload => Some("payload".to_string()),
-                FieldScope::PartialOutput => Some("partial_output".to_string()),
-                FieldScope::Error => Some("error".to_string()),
-                FieldScope::Node => Some(crate::NODE_SCOPE.to_string()),
-                FieldScope::State => Some("state".to_string()),
-                FieldScope::OrderingKey => Some(crate::ORDERING_KEY_SCOPE.to_string()),
-                FieldScope::CorrelationKey => Some(crate::CORRELATION_KEY_SCOPE.to_string()),
-            };
-            let field = reference.field.as_str();
-            Ok(match prefix {
-                Some(prefix) => format!("{prefix}.{}", NamePosition::Qualified.spell(field)),
-                None => NamePosition::Bare.spell(field).into_owned(),
-            })
-        }
+        Expression::Field(reference) => Ok(field_reference_to_plexus(reference)),
         Expression::Unary {
             operator,
             expression,
@@ -1145,7 +1157,7 @@ impl Statement {
                 show.page.as_ref(),
                 show.format.as_ref(),
             ),
-            Self::DeleteState(delete) => delete.to_canonical_plexus(),
+            Self::ChangeState(change) => change.to_canonical_plexus(),
             Self::ShowClusterStatus(_) => Ok("SHOW CLUSTER STATUS;".to_string()),
             Self::ShowNodes(show) => {
                 let mut text = "SHOW NODES".to_string();
@@ -1195,8 +1207,8 @@ fn processor_state_head(processor: &crate::StateInspectedProcessor) -> String {
     )
 }
 
-impl crate::DeleteState {
-    /// Renders the statement with the clauses it needs, omitting the default of deleting every row
+impl crate::ChangeState {
+    /// Renders the statement with the clauses it needs, omitting the default of changing every row
     /// and of waiting without a limit.
     pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
         let head = match &self.target {
@@ -1205,9 +1217,16 @@ impl crate::DeleteState {
         };
         let mut text = format!(
             "{} {head} {}",
-            crate::StateChangeOperation::Delete.keyword(),
+            self.change.operation().keyword(),
             self.table.as_str()
         );
+        match &self.change {
+            crate::StateRowChange::Delete => {}
+            crate::StateRowChange::Update(assignments) => {
+                text.push_str(" SET ");
+                text.push_str(&assignments_to_plexus(assignments.iter())?);
+            }
+        }
         if let Some(condition) = &self.where_clause {
             text.push_str(" WHERE ");
             text.push_str(&expression_to_plexus(condition)?);
@@ -2440,17 +2459,13 @@ fn collect_policy_to_plexus(policy: &InputCollectPolicy) -> String {
     format!("COLLECT FOR {}{max_batch_size}", policy.collect_for)
 }
 
-/// The comma-separated assignments of a `SET` that constructs a record, in their written order.
-fn assignments_to_plexus(
-    assignments: &[Assignment],
+/// The comma-separated assignments of a list on one line, in their written order.
+fn assignments_to_plexus<'a>(
+    assignments: impl IntoIterator<Item = &'a Assignment>,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
-    let mut texts = Vec::with_capacity(assignments.len());
+    let mut texts = Vec::new();
     for assignment in assignments {
-        texts.push(format!(
-            "{} = {}",
-            assignment_target_to_plexus(&assignment.target),
-            expression_to_plexus(&assignment.value)?
-        ));
+        texts.push(assignment_to_plexus(assignment)?);
     }
     Ok(texts.join(", "))
 }
@@ -3775,7 +3790,7 @@ fn ack_window_to_plexus(window: &AckWindow) -> String {
 }
 
 impl EmitterPublishing<'_> {
-    pub fn to_canonical_plexus(&self) -> String {
+    pub fn to_canonical_plexus_opt(&self) -> Option<String> {
         let retry = |policy: &EmitterRetryPolicy| {
             format!("RETRY POLICY {}", emitter_retry_policy_to_plexus(policy))
         };
@@ -3788,23 +3803,28 @@ impl EmitterPublishing<'_> {
                 )
             };
         match self {
+            EmitterPublishing::None => None,
             EmitterPublishing::ClientAck {
                 window,
                 ack_timeout,
                 retry_policy,
-            } => confirmed("ACK", window, ack_timeout, retry_policy),
+            } => Some(confirmed("ACK", window, ack_timeout, retry_policy)),
             EmitterPublishing::NoAck { retry_policy } => {
-                format!("NO ACK {}", retry(retry_policy))
+                Some(format!("NO ACK {}", retry(retry_policy)))
             }
             EmitterPublishing::BrokerAck {
                 window,
                 ack_timeout,
                 retry_policy,
-            } => confirmed("ACK", window, ack_timeout, retry_policy),
+            } => Some(confirmed("ACK", window, ack_timeout, retry_policy)),
             EmitterPublishing::RequestAck { retry_policy } => {
-                format!("ACK {}", retry(retry_policy))
+                Some(format!("ACK {}", retry(retry_policy)))
             }
         }
+    }
+
+    pub fn to_canonical_plexus(&self) -> String {
+        self.to_canonical_plexus_opt().unwrap_or_default()
     }
 }
 
@@ -3817,10 +3837,10 @@ fn emitter_destination_parts(
 ) -> error_stack::Result<(String, Vec<Clause>), CanonicalPlexusError> {
     let presentation = destination.entity_presentation()?;
     let reference = presentation.reference_to_plexus();
-    let mut clauses = vec![Clause::line(format!(
-        "MODE {}",
-        destination.publishing().to_canonical_plexus()
-    ))];
+    let mut clauses = Vec::new();
+    if let Some(mode) = destination.publishing().to_canonical_plexus_opt() {
+        clauses.push(Clause::line(format!("MODE {mode}")));
+    }
     match body {
         EmitterBody::Codec { codec } => {
             clauses.push(Clause::line(format!("ENCODE USING {}", codec.as_str())))

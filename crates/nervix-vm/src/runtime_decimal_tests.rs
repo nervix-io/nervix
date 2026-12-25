@@ -52,7 +52,7 @@ fn field(name: &str, data_type: DataType) -> Field {
 
 /// Compiles `source` over `input` into `outputs`, or returns the message of the stage that
 /// refused it: lowering, which reads the Plexus, or compilation, which types it.
-fn compile(
+pub(super) fn compile(
     source: &str,
     input: &StdArc<Schema>,
     outputs: Vec<Field>,
@@ -80,7 +80,7 @@ fn compile(
     .map_err(|error| format!("{error:#}"))
 }
 
-fn column<'a>(batch: &'a TypedBatch, name: &str) -> &'a TypedArray {
+pub(super) fn column<'a>(batch: &'a TypedBatch, name: &str) -> &'a TypedArray {
     let index = batch
         .schema()
         .index_of(name)
@@ -401,6 +401,7 @@ fn refusal(source: &str, output: DataType) -> String {
     let input = StdArc::new(Schema::new(vec![
         field("price", price()),
         field("wide", wide()),
+        field("fine", DataType::Decimal128(38, 20)),
         field("amount", DataType::Float64),
         field("count", DataType::Int64),
         field("prices", prices()),
@@ -413,33 +414,99 @@ fn refusal(source: &str, output: DataType) -> String {
 }
 
 #[test]
-fn a_decimal_takes_comparisons_only() {
+fn an_operator_refuses_a_decimal_beside_another_kind_of_number() {
+    let advice = "a DECIMAL combines only with a DECIMAL, so convert the other number with \
+                  CAST::<DECIMAL<p, s>>(...), or write a constant as PARSE::<DECIMAL<p, s>>('...')";
+    for source in [
+        "SET result = input.price + input.count",
+        "SET result = input.count - input.price",
+        "SET result = input.price * input.amount",
+        "SET result = input.amount / input.wide",
+        "SET result = input.price % 2",
+        "SET result = input.price * 1.1",
+        "SET result = 2 * input.price",
+    ] {
+        let message = refusal(source, price());
+        assert!(
+            message.contains("requires matching operand types") && message.contains(advice),
+            "{source}: {message}"
+        );
+    }
+    for source in [
+        "SET result = input.price > input.amount",
+        "SET result = input.count = input.price",
+        "SET result = input.wide IS DISTINCT FROM input.count",
+    ] {
+        let message = refusal(source, DataType::Boolean);
+        assert!(
+            message.contains("requires matching operand types") && message.contains(advice),
+            "{source}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_decimal_is_refused_where_nothing_calculates_with_it() {
     for (source, output, expected) in [
         (
-            "SET result = input.price + input.price",
+            "SET result = input.fine * input.fine",
             price(),
-            "a DECIMAL takes comparisons only",
+            "the product has 40 digits after the point, and a result of these operands holds at \
+             most 38",
         ),
         (
-            "SET result = input.price * input.wide",
+            "SET result = input.price + input.text",
             price(),
-            "a DECIMAL takes comparisons only",
+            "binary operator Add requires matching operand types, found Decimal128(10, 2) and Utf8",
         ),
         (
-            "SET result = input.price % input.price",
+            "SET result = bitwise_and(input.price, input.price)",
             price(),
-            "a DECIMAL takes comparisons only",
+            "requires integer input",
         ),
-        ("SET result = -input.price", price(), "not valid"),
         (
-            "SET result = abs(input.price)",
+            "SET result = bitwise_not(input.price)",
             price(),
-            "requires numeric input",
+            "requires integer input",
         ),
-        ("SET result = round(input.price)", price(), "numeric"),
+        (
+            "SET result = shift_left(input.price, 1)",
+            price(),
+            "requires integer input",
+        ),
+        (
+            "SET result = bit_count(input.price)",
+            DataType::Int64,
+            "requires integer input",
+        ),
+        (
+            "SET result = to_hex(input.price)",
+            DataType::Utf8,
+            "function 'to_hex' requires",
+        ),
+        (
+            "SET result = is_nan(input.price)",
+            DataType::Boolean,
+            "requires floating-point input",
+        ),
+        (
+            "SET result = is_finite(input.wide)",
+            DataType::Boolean,
+            "requires floating-point input",
+        ),
+        (
+            "SET result = round(input.price, input.price)",
+            price(),
+            "requires integer input",
+        ),
         (
             "SET result = sum::<I64>(input.prices)",
             DataType::Int64,
+            "requires numeric input",
+        ),
+        (
+            "SET result = mean::<F64>(input.prices)",
+            DataType::Float64,
             "requires numeric input",
         ),
         (
@@ -462,16 +529,6 @@ fn a_decimal_takes_comparisons_only() {
             "SET result = list_quantile(input.prices, 0.5)",
             price(),
             "numeric",
-        ),
-        (
-            "SET result = mean::<F64>(input.prices)",
-            DataType::Float64,
-            "requires numeric input",
-        ),
-        (
-            "SET result = input.price > input.amount",
-            DataType::Boolean,
-            "requires matching operand types",
         ),
         (
             "SET result = input.price = 1",

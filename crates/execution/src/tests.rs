@@ -1524,6 +1524,51 @@ async fn a_job_runs_inline_or_behind_its_semaphore_as_its_form_says() {
     assert_eq!((control.admitted, control.completed), (1, 1));
 }
 
+/// A cooperative loop lets the other tasks of its worker run once it has gone through a unit of
+/// items or of their bytes, whichever comes first.
+#[nervix_primitives::test]
+async fn a_cooperative_loop_yields_after_a_unit_of_items_or_of_bytes() {
+    let half = crate::COOPERATIVE_UNIT_BYTES / 2;
+    for (bytes, items) in [
+        (0, crate::COOPERATIVE_UNIT_ITEMS),
+        (1, crate::COOPERATIVE_UNIT_ITEMS),
+        (half, 2),
+        (half + 1, 2),
+        (crate::COOPERATIVE_UNIT_BYTES, 1),
+        (u64::MAX, 1),
+    ] {
+        let mut units = crate::CooperativeUnits::new();
+        for round in 0..3 {
+            for item in 1..=items {
+                let mut step = std::pin::pin!(units.item_of_bytes(bytes));
+                let yielded = futures_util::poll!(step.as_mut()).is_pending();
+                let what = format!("item {item} of round {round} with {bytes} bytes");
+                assert_eq!(yielded, item == items, "{what}");
+                if yielded {
+                    assert!(step.await, "{what} ends a unit and says so");
+                }
+            }
+        }
+    }
+}
+
+/// A job whose time follows the items it visits runs inline for as many as one cooperative unit
+/// holds, and behind its semaphore for one more.
+#[test]
+fn a_job_of_items_runs_inline_for_one_cooperative_unit() {
+    let form = |items| crate::CpuForm::for_items(items, CpuSemaphore::Control);
+    for items in [0, 1, crate::COOPERATIVE_UNIT_ITEMS] {
+        assert_eq!(form(items), crate::CpuForm::Inline, "{items} items");
+    }
+    for items in [crate::COOPERATIVE_UNIT_ITEMS + 1, usize::MAX] {
+        assert_eq!(
+            form(items),
+            crate::CpuForm::Behind(CpuSemaphore::Control),
+            "{items} items"
+        );
+    }
+}
+
 #[cfg(not(feature = "turmoil"))]
 async fn connector_blocking_isolation() {
     let executor = small_executor();

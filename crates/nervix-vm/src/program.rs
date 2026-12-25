@@ -559,6 +559,7 @@ pub enum FunctionName {
     Reverse,
     Right,
     Round,
+    RoundHalfEven,
     Rpad,
     SplitPart,
     Split,
@@ -1230,8 +1231,9 @@ impl FunctionName {
         names
     }
 
-    /// Builtins a node selector can use with only the committed node record as input.
-    pub fn node_selector_completion_names() -> Vec<String> {
+    /// The ordinary builtins that give the same arguments the same value every time and do nothing
+    /// else.
+    pub fn deterministic_completion_names() -> Vec<String> {
         let mut names = Self::ordinary_completion_names();
         names.retain(|name| {
             let Some(semantics) = crate::builtin_function_semantics(&Self::parse(name)) else {
@@ -1239,6 +1241,12 @@ impl FunctionName {
             };
             semantics.volatility == crate::Volatility::Immutable && !semantics.has_side_effects
         });
+        names
+    }
+
+    /// Builtins a node selector can use with only the committed node record as input.
+    pub fn node_selector_completion_names() -> Vec<String> {
+        let mut names = Self::deterministic_completion_names();
         names.push(Self::Tag.as_str().to_string());
         names
     }
@@ -1316,6 +1324,7 @@ impl FunctionName {
             "reverse" => Self::Reverse,
             "right" => Self::Right,
             "round" => Self::Round,
+            "round_half_even" => Self::RoundHalfEven,
             "rpad" => Self::Rpad,
             "split_part" => Self::SplitPart,
             "split" => Self::Split,
@@ -1454,6 +1463,7 @@ impl FunctionName {
             Self::Reverse => "reverse",
             Self::Right => "right",
             Self::Round => "round",
+            Self::RoundHalfEven => "round_half_even",
             Self::Rpad => "rpad",
             Self::SplitPart => "split_part",
             Self::Split => "split",
@@ -1645,5 +1655,17 @@ mod completion_tests {
         assert!(!names.contains(&"read_header".to_string()));
         assert!(!names.contains(&"write_header".to_string()));
         assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn the_deterministic_catalog_is_the_ordinary_one_without_the_volatile_calls() {
+        let deterministic = FunctionName::deterministic_completion_names();
+        let mut left_out = FunctionName::ordinary_completion_names();
+        left_out.retain(|name| !deterministic.contains(name));
+        assert_eq!(left_out, ["now", "uuid_v4", "uuid_v7"]);
+
+        let mut of_a_node = deterministic;
+        of_a_node.push("tag".to_string());
+        assert_eq!(FunctionName::node_selector_completion_names(), of_a_node);
     }
 }

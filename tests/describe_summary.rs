@@ -1,5 +1,5 @@
 //! Steps for a streamed `DESCRIBE` summary: an owner held alive but slow, the parts that arrive
-//! before it, and an operator's interrupt.
+//! before it, and an operator's interrupt, which stops a read of state rows in the same way.
 
 use std::time::Duration;
 
@@ -21,14 +21,16 @@ use nervix_primitives::{
 
 use crate::{ScenarioWorld, docstring, expand_placeholders};
 
-/// A `DESCRIBE` a client runs in the background, and every part it has received so far.
+/// A `DESCRIBE` or a read of state rows that a client runs in the background, and every part it has
+/// received so far.
 pub(crate) struct BackgroundDescribe {
     records: StdArc<Mutex<Vec<DescribeRecord>>>,
     cancellation: CancellationToken,
     task: AbortOnDropHandle<Result<CommandOutcome, Report<ClientError>>>,
 }
 
-fn described_entity(world: &ScenarioWorld, kind: &str, name: &str) -> DomainNodeRef {
+/// The entity of the scenario's domain that a step names by the kind its `DESCRIBE` writes.
+pub(crate) fn described_entity(world: &ScenarioWorld, kind: &str, name: &str) -> DomainNodeRef {
     let kind = match kind {
         "DEDUPLICATOR" => ModelKind::Deduplicator,
         "REORDERER" => ModelKind::Reorderer,
@@ -156,6 +158,7 @@ fn when_holdings_answer_hold_released(
 }
 
 #[when(expr = "client {string} runs this DESCRIBE in the background")]
+#[when(expr = "client {string} runs this state read in the background")]
 async fn when_client_describes_in_background(
     world: &mut ScenarioWorld,
     name: String,
@@ -355,28 +358,30 @@ async fn then_background_describe_completes(
 }
 
 #[when("the background DESCRIBE is interrupted")]
+#[when("the background state read is interrupted")]
 fn when_background_describe_interrupted(world: &mut ScenarioWorld) {
     world
         .background_describe
         .as_ref()
-        .verified("a preceding step started a background DESCRIBE")
+        .verified("a preceding step started a read in the background")
         .cancellation
         .cancel();
 }
 
 #[then(expr = "within {string} the background DESCRIBE ends as cancelled with nothing changed")]
+#[then(expr = "within {string} the background state read ends as cancelled with nothing changed")]
 async fn then_background_describe_cancelled(world: &mut ScenarioWorld, limit: String) {
     let limit = parse_duration_text(&limit).assured("the scenario duration is valid");
     let describe = world
         .background_describe
         .take()
-        .verified("a preceding step started a background DESCRIBE");
+        .verified("a preceding step started a read in the background");
     let ended = nervix_primitives::time::timeout(limit, describe.task)
         .await
-        .expect("an interrupted DESCRIBE ends at once")
-        .assured("the background DESCRIBE task is never aborted while awaited");
+        .expect("an interrupted read ends at once")
+        .assured("the task of a background read is never aborted while awaited");
     let report = match ended {
-        Ok(outcome) => panic!("the interrupted DESCRIBE completed: {}", outcome.message),
+        Ok(outcome) => panic!("the interrupted read completed: {}", outcome.message),
         Err(report) => report,
     };
     assert!(
@@ -387,6 +392,6 @@ async fn then_background_describe_cancelled(world: &mut ScenarioWorld, limit: St
                 ..
             }
         ),
-        "the interrupted DESCRIBE ended otherwise: {report:?}"
+        "the interrupted read ended otherwise: {report:?}"
     );
 }

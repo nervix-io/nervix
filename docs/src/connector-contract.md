@@ -208,11 +208,12 @@ emitter that stages its writes also answers `staged_commit`, `commit` and `aband
 [Staged commits](#staged-commits) describes. [Ingestor boundary](#ingestor-boundary) and
 [Emitter boundary](#emitter-boundary) define each family's operations.
 
-A stop ends an ingestor with `close`, and an emitter with `finish` and then `close`. Only an emitter
-finishes, because only an emitter's transport client can still hold records that a publish already
-reported delivered. The host lets the instance go only afterwards, and then cancels the token its
-handle's `cancellation` service hands out, so a connector never cuts work a planned stop still
-waits for.
+A terminal stop ends an ingestor with `close`, and an emitter with `finish` and then `close`.
+Only an emitter finishes, because only an emitter's transport client can still hold records that a
+publish already reported delivered. The host lets the instance go only afterwards, and then
+cancels the token its handle's `cancellation` service hands out. When a graph copy gives an
+unchanged live listener to its successor, the connector, its handle and its mounted files keep
+their transport lifetime.
 
 `open(plan, host)` is the one constructor of every entity a connector crate implements. The host
 calls no other function of the crate to build an instance, and an instance takes every service
@@ -2651,6 +2652,12 @@ whose configuration their node renders once for all of them, as
 [MQTT's](#shared-instance-configuration) are, each take a plan of their own that shares the rendered
 entries.
 
+When an unchanged push listener passes from one graph copy to another, the retiring graph copy
+settles its last read, then hands the connector to a reader that only fills the unit's existing
+pause buffer or counts drops. That reader stops and settles its last read before the new graph
+copy takes the connector. A changed subscription follows the normal lifecycle and the old
+transport closes before the next one subscribes.
+
 The broker, paced and request-scoped loops each drain what their unit's quiesce buffer retained once
 the ingestor resumes, oldest first and before they read on. The buffer lasts as long as the node
 runs the unit, so the loop of the next instance drains what the one before it left; see [What a
@@ -3973,7 +3980,7 @@ the emitter's transient error that `DESCRIBE EMITTER` shows and as an error even
 | NATS SUBJECT | Nothing after a write whose connection flushed; after a failed or timed-out write, its pending count and connection expectation until the client's buffer is settled | Drains and flushes the Core NATS client by the deadline, then verifies the pending write's connection. A connection change fails finish with the uncertain record count; a driver failure retains its typed cause; an expired deadline reports the pending count. Only a flush on the expected connection answers Flushed |
 | NATS STREAM | Nothing a completed publish reported delivered: JetStream answers each record | Nothing to send |
 | ZeroMQ | Nothing a publish reported delivered: a completed send has flushed its frame to a peer's socket, and a send that ran out of `timeout_ms` failed its record | Nothing to send |
-| RabbitMQ, Redis Pub/Sub, SQS, Sentry, OTEL, HTTP, Syslog, ClickHouse, Postgres, MySQL, MongoDB, client emitters | Nothing: a publish returns once its transport answered for or wrote each record | Nothing to send |
+| RabbitMQ, Redis Pub/Sub, SQS, Sentry, OTEL, HTTP, Syslog, ClickHouse, Postgres, MySQL, MongoDB, client emitters, Prometheus exposition | Nothing: a publish returns once its transport answered for or wrote each record (or updated the in-memory exposition series) | Nothing to send |
 | Iceberg | Rows it staged and has not committed, which only a commit publishes | Nothing to send: a stop commits the staged rows before it finishes, and teardown leaves them uncommitted, as [Shutdown And Recovery](./shutdown.md#emitters) describes |
 
 A drop destroys an emitter without a stop and without a finish. The host first removes the
@@ -4169,12 +4176,13 @@ delivered before it and offers every other still-owned source row to the emitter
 requests retain their separate deadline-bounded final flush and transport finish, and a stopped
 interaction performs its final drain before the loop exits.
 
-While work is deferred the loop takes no further input, except while every node stops the domain:
-then it takes everything its relays hold, so nothing upstream waits for the destination. An emitter
-with a `REQUIRED WAIT` dependency takes no input even then. A teardown that reports what it cuts
-asks the task what it still holds. The task lets the attempt it has on the wire run to its outcome,
-begins no other, and answers before it finishes its client. [A retry while its domain
-stops](./data-plane-concurrency.md#a-retry-while-its-domain-stops) owns both rules and their checks.
+While work is deferred or parked on `REQUIRED WAIT` the loop takes no further input, except while
+every node stops the domain: then it takes everything its relays hold in arrival order, so nothing
+upstream waits for the destination or missing state. A teardown that reports what it cuts asks the
+task what it still holds. The task lets the attempt it has on the wire run to its outcome, begins
+no other, and answers before it finishes its client. [A retry or `REQUIRED WAIT` while its domain
+stops](./data-plane-concurrency.md#a-retry-or-required-wait-while-its-domain-stops) owns both rules
+and their checks.
 
 An ownership handoff closes ingestor admission and boundary dispatch while installed routes and
 emitters finish their admitted work and requested flush. Engagement confirms the closed admission
@@ -5453,7 +5461,7 @@ scheduled, so a capped hint reads shorter there.
   The manual sections of [Redis ingestion](./ingestors.md#redis-pubsub) and
   [emission](./emitters.md#redis-pubsub) define the public behavior, and
   [Database client pools](./database-client-pools.md) the bounds.
-- **Prometheus query.** `PROMETHEUS QUERY` is an ingestor; the crate has no emitter. It implements
+- **Prometheus query.** `PROMETHEUS QUERY` is the ingestor entity of the Prometheus crate. It implements
   `IngestorConnector` and `PacedIngestorConnector`. Its plan carries configuration only: the API
   root its client's `addr` names, the statement's query and `MAX BODY SIZE`, and the client's other
   resolved entries. The composition root makes that plan with
@@ -5497,6 +5505,23 @@ scheduled, so a capped hint reads shorter there.
   only mode, and its position class and acknowledgement confirmation are `none`. Of its two quiesce
   modes, `BUFFER` keeps the host polling while the ingestor is paused and `SUSPEND` does not.
   [Prometheus ingestion](./ingestors.md#prometheus) defines the public behavior.
+- **Prometheus exposition.** `PROMETHEUS EXPOSITION` is the emitter entity of the Prometheus crate.
+  It implements `EmitterConnector` and `RowEmitter`, publishes onto a domain `PROMETHEUS ENDPOINT`
+  with no `MODE` clause, no client, no codec, no reopen policy, and single-instance execution
+  (`EmitterInstancingCapability::Single`). Its plan (`PrometheusEmitterPlan::Exposition`) carries
+  the endpoint name, validated metric name, optional non-empty `HELP`, `COUNTER` or `GAUGE` kind,
+  `MAX SERIES` bound, and lowered `VALUES` (`value`) plus optional `LABELS` projections. At open
+  it takes the endpoint's `prometheus::Registry` through `EmitterHost::exposition_registry`
+  (`host_service(listener)`) and registers one per-emitter `Collector` backed by a drop guard so
+  teardown or reopen unregisters cleanly without leaving a stale family or hitting `AlreadyReg`.
+  The emitter task owns a `HashMap` of single-series `IntCounter`/`Counter` and `Gauge` handles
+  carrying `domain`, `emitter`, and the series' user labels as const labels; `publish` updates
+  handles in source order and republishes `Arc<Vec<SeriesHandle>>` through
+  `nervix_primitives::publication::ArcSwap` only when a new series is added. Invalid rows (negative
+  counter increment, null or non-finite value, null label) and `MAX SERIES` overflow are rejected
+  per row without failing infrastructure; `finish` answers `NothingHeld`. Declared bounds: one
+  bounded series table capped by `MAX SERIES` (`RejectNewSeries`), no network waits, and no driver
+  limits. [Prometheus exposition](./emitters.md#prometheus) defines the public behavior.
 - **Sentry event.** `SENTRY EVENT` is an emitter; the crate has no ingestor. It implements
   `EmitterConnector` and `RecordEmitter`, and the composition root asserts at compile time that its
   `KIND` is the vocabulary's event entity. Its plan carries configuration only: the project its
@@ -6040,7 +6065,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
 | `HTTP REQUEST`, `WEBSOCKETS CONNECTION`, `PROMETHEUS QUERY`, `SENTRY EVENT`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `SYSLOG COLLECTOR` | The operation addresses a service endpoint. | Access to the external service. |
 | `ZEROMQ PULL`, `ZEROMQ PUSH` | None. The entity declares that its peer answers nothing: the address locates a peer socket, not a queue, topic or table a lookup could confirm, so `verify_entity` performs no lookup. | None. |
-| `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT`, `SYSLOG LISTENER`, `CLIENT PRODUCER`, `CLIENT CONSUMER` | The operation uses a listener or a Nervix client session. | The listener or session's access rules. |
+| `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT`, `PROMETHEUS EXPOSITION`, `SYSLOG LISTENER`, `CLIENT PRODUCER`, `CLIENT CONSUMER` | The operation uses a listener, a domain exposition endpoint, or a Nervix client session. | The listener, endpoint, or session's access rules. |
 
 The host records each external interaction it owns through the node's connector-interaction metric
 families. The typed outcome used by the data plane also selects the observation. For example, a

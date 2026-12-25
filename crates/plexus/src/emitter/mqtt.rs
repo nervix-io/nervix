@@ -65,7 +65,11 @@ fn paired_mode<'src>()
     ));
     let refused = with_qos_context(mode()).try_map_with(|mode: MqttTopicPublishingMode, extra| {
         let qos: MqttQos = *extra.ctx();
-        match unmet_pairing(mode.publishing().kind(), qos) {
+        let kind = mode
+            .publishing()
+            .kind()
+            .assured("MQTT TOPIC emitters declare a publishing mode");
+        match unmet_pairing(kind, qos) {
             Some(unmet) => Err(Rich::custom(extra.span(), unmet.to_string())),
             None => Ok(mode),
         }

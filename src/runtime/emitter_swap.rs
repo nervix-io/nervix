@@ -124,6 +124,7 @@ impl Runtime {
             struct EmitterSpawnInputs {
                 shutdown: watch::Sender<bool>,
                 codecs: HashMap<CodecName, Arc<CompiledCodec>>,
+                endpoint_routes: HashMap<EndpointName, EndpointRoute>,
                 deps: EmitterTaskDeps,
                 inputs: Vec<EmitterInput>,
             }
@@ -240,6 +241,7 @@ impl Runtime {
                         Some(EmitterSpawnInputs {
                             shutdown: execution.shutdown.clone(),
                             codecs: execution.codecs.clone(),
+                            endpoint_routes: execution.endpoint_routes.clone(),
                             deps,
                             inputs,
                         })
@@ -253,6 +255,7 @@ impl Runtime {
                             domain,
                             shutdown_tx: &spawn.shutdown,
                             codecs: &spawn.codecs,
+                            endpoint_routes: &spawn.endpoint_routes,
                             deps: spawn.deps,
                         },
                         desired_emitter.as_ref().clone(),

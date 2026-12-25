@@ -20,7 +20,7 @@ use std::{path::PathBuf, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::CommandRequest;
-use nervix_consensus::LeaderTenure;
+use nervix_consensus::{LeaderTenure, LeadershipObservation};
 use nervix_interconnect::{
     EntityGatePurpose, EntityGateRequest, ReconcileOwnershipHandoffPreparationsRequest,
     RemoteOperationFailure,
@@ -717,7 +717,8 @@ async fn a_coordinators_leadership_ends_with_its_own_term() {
 
 /// A question only the leader may ask waits for this node to observe its asker leading instead of
 /// being refused: the leader itself is answered at once, and another node's question keeps waiting
-/// while this node observes no such leadership.
+/// while this node observes no such leadership. The node that asks learns the same way that another
+/// one leads, so that it stops asking.
 #[nervix_primitives::test]
 async fn a_leader_only_question_waits_until_its_asker_is_seen_leading() {
     let TestService {
@@ -743,6 +744,18 @@ async fn a_leader_only_question_waits_until_its_asker_is_seen_leading() {
         .await
         .is_err(),
         "a question from a node this node does not see leading waits"
+    );
+    assert_eq!(
+        timeout(SERVICE_STEP, service.wait_for_successor_of(&other))
+            .await
+            .assured("this node sees itself leading in the place of the other one"),
+        LeadershipObservation::Leader(local.clone())
+    );
+    assert!(
+        timeout(STILL_WAITING, service.wait_for_successor_of(&local))
+            .await
+            .is_err(),
+        "nobody succeeds the node that leads"
     );
     drop(service);
     drop(registry);

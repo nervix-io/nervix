@@ -69,10 +69,12 @@ leaving sibling calls and their shared parent token intact.
 Cancelling a waiter never rolls back admitted work. Prepare a durable command once and execute
 the same handle again to recover an uncertain, cancelled or expired attempt. Session-local
 subscription and clock commands have no durable outcome identity: a repeat can be refused after
-the first took effect, so the application inspects its state or events. A `DELETE ... STATE` has none
-either. After its wait was cancelled it goes on until it is done, its `CANCEL AFTER` passes or its
-session closes, the session's next command waits behind it, and executing it again deletes the rows
-that match then. Cancelling a producer
+the first took effect, so the application inspects its state or events. A `DELETE ... STATE` and an
+`UPDATE ... STATE` have none either. After its wait was cancelled such a statement goes on until it is
+done, its `CANCEL AFTER` passes or its session closes, the session's next command waits behind it, and
+executing it again changes the rows that match then. When the session is lost, the shared runtime
+sends a `DELETE` again and reports an `UPDATE` as uncertain, because running one twice could change a
+row twice. Cancelling a producer
 outcome wait leaves its submission with the producer; releasing a delivery never settles it.
 Cancelling a call that has just reopened the session leaves the session's restoration running, so
 every subscription, clock, producer and consumer the session held is opened there again.
@@ -326,7 +328,8 @@ preserved. They are distinct from the Arrow IPC exposed by batches.
 Refusals retain their typed reason and have no page counts, units or continuation. Empty pages
 remain successful pages. Unit classification is `Single`, `Partition` or `Instance`; its optional
 index preserves the current unit identity. JVM unsigned 64-bit metadata stays in Java `long`
-bits. A continuation remains opaque to every binding; server selection and fencing rules own it.
+bits. A continuation remains opaque to every binding;
+[State Inspection](state-inspection.md#continuations) owns what it means and when it is refused.
 
 The native owner tests compare complete JSON, exact frame bytes and schema metadata while testing
 independent close/GC lifetimes. The host's registered bounded inspection property checks the
@@ -377,8 +380,11 @@ with the Rust client's production owners. Deloxide does not observe the separate
 server diagnostic-image evidence concerns the server processes, not host memory ownership.
 
 Applications observe dispositions, execution references, typed failures, interruption/restoration
-events, overflow, endpoint state, credit and submission outcomes. Conformance probes print the
-common report oracle and finish with `PASS` after their required cleanup. Host suite results are
+events, overflow, endpoint state, credit and submission outcomes. The SDKs carry the row count and
+each typed noncompleted row from the same assembled Rust outcome. The endpoint conformance probe
+submits two rows to different branches, acknowledges one delivery, rejects the other, and checks
+that the reported row index identifies only the rejection on one and three nodes. Conformance
+probes print the common report and finish with `PASS` after their required cleanup. Host suite results are
 emitted after teardown and checked against exact inventory identities. Server metrics and logs
 remain server observations; the bindings add no independent
 retry counters or outcome inference. Logs, measurements and qualification reports are recorded

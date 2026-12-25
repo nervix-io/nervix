@@ -118,3 +118,90 @@ async fn a_panic_in_a_restoration_fails_the_call_that_waits_for_it_with_the_fata
         "the call ends with the fatal failure, not {failed:?}"
     );
 }
+
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn a_poisoned_session_fails_recover_session_without_waiting_for_retry_deadline() {
+    use std::time::Duration;
+
+    use crate::{
+        Client, ConnectOptions,
+        client::{RecoveryDeadline, RecoveryMode},
+    };
+
+    const WORK: &str = "an injected session panic before reconnect";
+    let server = super::session::TestServer::start().await;
+    let options = ConnectOptions {
+        retry_timeout: Duration::from_secs(30),
+        retry_backoff: Duration::from_secs(10),
+        retry_max_backoff: Duration::from_secs(10),
+        ..ConnectOptions::default()
+    };
+    let client = Client::connect_with_options(format!("http://{}", server.address), None, options)
+        .await
+        .assured("the test client connects to the loopback server");
+    client.inner.events.emitters.poison.poison(WORK);
+
+    let outcome = nervix_primitives::time::timeout(
+        Duration::from_secs(2),
+        client.recover_session(RecoveryMode::Replace, RecoveryDeadline::RetryBudget),
+    )
+    .await
+    .assured(
+        "recover_session must return at once on a poisoned session without waiting for retry \
+         backoff",
+    );
+    let Err(failed) = outcome else {
+        panic!("a poisoned session must not recover");
+    };
+    assert!(
+        matches!(failed.current_context(), ClientError::Fatal { work: WORK }),
+        "recover_session must report the fatal failure, not {failed:?}"
+    );
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn a_panic_during_reconnect_backoff_wakes_recover_session_with_the_fatal_failure() {
+    use std::time::Duration;
+
+    use crate::{
+        Client, ConnectOptions,
+        client::{RecoveryDeadline, RecoveryMode},
+    };
+
+    const WORK: &str = "an injected session panic during reconnect backoff";
+    let server = super::session::TestServer::start().await;
+    let options = ConnectOptions {
+        retry_timeout: Duration::from_secs(30),
+        retry_backoff: Duration::from_secs(10),
+        retry_max_backoff: Duration::from_secs(10),
+        ..ConnectOptions::default()
+    };
+    let client = Client::connect_with_options(format!("http://{}", server.address), None, options)
+        .await
+        .assured("the test client connects to the loopback server");
+    // Stop the server so the first reconnect attempt fails and enters the 10-second backoff sleep.
+    drop(server);
+
+    let recovering_client = client.clone();
+    let recovering = nervix_primitives::task::spawn(async move {
+        recovering_client
+            .recover_session(RecoveryMode::Replace, RecoveryDeadline::RetryBudget)
+            .await
+    });
+    nervix_primitives::time::sleep(Duration::from_millis(200)).await;
+    client.inner.events.emitters.poison.poison(WORK);
+
+    let outcome = nervix_primitives::time::timeout(Duration::from_secs(2), recovering)
+        .await
+        .assured("recover_session must wake immediately when poisoned during retry backoff")
+        .assured("the recovery task completes");
+    let Err(failed) = outcome else {
+        panic!("a session poisoned during backoff must not recover");
+    };
+    assert!(
+        matches!(failed.current_context(), ClientError::Fatal { work: WORK }),
+        "recover_session must report the fatal failure, not {failed:?}"
+    );
+}
