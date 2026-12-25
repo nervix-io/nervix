@@ -306,6 +306,12 @@ impl RemoteDispatcher {
     /// delivery waits for a charge with room for all of it. The wait for the charge ends with the
     /// delivery's channel or producer and fails once the delivery's bound passes, and a charge
     /// larger than the whole class is refused at once.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the delivery's owner supplies how the encoded body, the \
+                                   records and the channel position become its relay payload; \
+                                   it builds that value and waits for nothing")
+    )]
     pub(super) async fn prepare_delivery(
         &self,
         course: DeliveryCourse<'_>,
@@ -433,6 +439,12 @@ impl RemoteDispatcher {
     /// exists, and no more than this node writes in one message. Registrations and positions are
     /// integers of a fixed width, so the ones this node hands out later take exactly as many bytes
     /// as the ones counted here, and so does the body's length.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the delivery's owner supplies how a body, records and a \
+                                   channel position become its relay payload; it builds the \
+                                   value whose question is counted and waits for nothing")
+    )]
     async fn question_len(
         &self,
         outbound: &OutboundRelayBody<'_>,
