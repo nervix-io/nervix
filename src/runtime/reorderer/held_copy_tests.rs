@@ -48,11 +48,11 @@ const OVERDUE: Duration = Duration::from_nanos(1);
 pub(super) const LIFETIME: u64 = 41;
 
 /// The reorderer every node of these tests runs. It orders the rows of relay `incoming` by `rank`.
-pub(super) fn by_rank() -> ModelName {
+pub(in crate::runtime) fn by_rank() -> ModelName {
     named("by_rank")
 }
 
-fn row_schema() -> Arc<CompiledSchema> {
+pub(in crate::runtime) fn row_schema() -> Arc<CompiledSchema> {
     test_schema(&[("id", ParseAsType::I64), ("rank", ParseAsType::I64)])
 }
 
@@ -89,6 +89,16 @@ pub(super) const AUDIT: Route = Route {
     relay: "audit",
     flush: Duration::from_secs(7200),
 };
+
+/// The reorderer with one route, for a unit that a check runs itself. It holds each row for `hold`.
+#[cfg(feature = "shuttle")]
+pub(in crate::runtime) fn holding_rows_for(hold: Duration) -> BranchTemplate {
+    let route = Route {
+        flush: hold,
+        ..LATE
+    };
+    ReordererNode::template(&[route], hold, row_schema())
+}
 
 pub(super) struct ReordererNode {
     runtime: Runtime,

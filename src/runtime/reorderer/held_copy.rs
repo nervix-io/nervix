@@ -472,7 +472,7 @@ pub(in crate::runtime) fn report_lost_branches(
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 #[path = "held_copy_tests.rs"]
-mod tests;
+pub(in crate::runtime) mod tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "held_copy_shuttle_tests.rs"]

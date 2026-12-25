@@ -674,6 +674,7 @@ checks = [
   "runtime::unit_sync::owner::shuttle_tests::shuttle_a_sync_outlives_the_writers_and_the_replica_a_reassignment_replaces",
   "runtime::unit_sync::owner::shuttle_tests::shuttle_a_sync_saves_again_after_a_move_that_is_given_up",
   "runtime::unit_sync::owner::shuttle_tests::shuttle_a_sync_saves_every_record_its_unit_answered_before_it",
+  "runtime::unit_sync::owner::shuttle_tests::shuttle_a_sync_saves_the_rows_a_unit_keeps_from_a_move_that_is_given_up",
   "runtime::unit_sync::owner::shuttle_tests::shuttle_a_sync_waits_for_the_history_its_unit_goes_on_in",
   "runtime::wasm_checkpoint::shuttle_tests::shuttle_a_held_input_resolves_once_after_its_guest_is_saved",
   "runtime::wasm_checkpoint::shuttle_tests::shuttle_a_held_input_whose_delivery_failed_is_negatively_acknowledged",

@@ -1,11 +1,11 @@
-//! The unit of one deduplicator on a server with a state store, for checks that run it in every
+//! The unit of one processor on a server with a state store, for checks that run it in every
 //! schedule.
 //!
 //! Layer: test harness.
 //!
 //! - **Owns.** The state database the schedules of a check share, which each of them finds empty, a
-//!   server that runs the unit with its branches and all of their writers, and the account of the
-//!   records the unit answered.
+//!   server that runs the unit with its branches and all of their writers, the account of the
+//!   records the unit answered, and what its branches publish of the rows they hold.
 //! - **Depends on.** The runtime's installation of a schedule, the production loop of a processor's
 //!   unit and a state store in a temporary directory.
 //! - **Must not know.** What a sync concludes from any of it, or what disturbs the unit while one
@@ -30,7 +30,7 @@ use nervix_models::{
     CheckpointLineage, CheckpointRevision, ClusterNodeName, ClusterParameterChange,
     ClusterParameterUpdates, ClusterParameterValues, ClusterSchedule, DataPlaneSettingOverrides,
     DataPlaneSettings, DomainName, Model, ModelKind, NodeRef, NodeUnitRef, PartitionOwnership,
-    RelayName, Unit,
+    Unit,
 };
 use nervix_primitives::{
     sync::{Arc, blocking, watch},
@@ -45,8 +45,8 @@ use super::{
 use crate::{
     registry::{ExecutionRevision, PlannedClusterRevision},
     runtime::{
-        AckOutcome, AckSet, BranchKey, DomainNodeUnitRef, DomainRoutingSnapshot,
-        PersistedRuntimeStateEntry, PlacementTasks, ProcessorBranchHandoff,
+        AckOutcome, AckSet, BranchKey, BranchTemplate, DomainNodeUnitRef, DomainRoutingSnapshot,
+        OwnershipHandoffResult, PersistedRuntimeStateEntry, PlacementTasks, ProcessorBranchHandoff,
         ProcessorRuntimeContext, RelayBroadcast, RelayRecordBatch, RelayRuntimeFanIn,
         ReorderKeyPart, Runtime, RuntimeEnvironment, RuntimeSettings, RuntimeStateKind,
         RuntimeStatePlacement, RuntimeStateStore,
@@ -56,11 +56,16 @@ use crate::{
         domain,
         entity_swap_restore::EntitySwapJournal,
         install_test_domain_revision, install_unpaced_test_domain, named, nonzero_capacity, picked,
+        processor_branch_task::UnitCheckpointPurpose,
         processor_unit_steps::deduplicator_branch_removal_tests::{
             deduplicator, unique_users, user_schema,
         },
+        published_generation::Generation,
+        reorderer::held_copy::tests::{by_rank, holding_rows_for, row_schema},
+        reorderer_state::{ReordererGeneration, ReplicatedReordererState},
+        scheduled_node::ScheduledNodeTask,
         spawn_processor_node_runtime_with_handoffs,
-        state_replication::{FollowedEntity, InProcessOwner},
+        state_replication::{FollowedEntity, InProcessOwner, routing::ReplicatedState},
         string_branch_key,
         test_fixtures::FreezingMove,
     },
@@ -83,18 +88,55 @@ pub(super) const LATER_HISTORY: CheckpointLineage = CheckpointLineage::new(11);
 /// The domain of the graph.
 const DOMAIN: &str = "shop";
 
-/// The relay the deduplicator reads.
-const INPUT: &str = "orders";
-
-/// The graph. The unit's loop runs from a template of its own, so the graph only says which states
-/// the unit keeps and where.
-const GRAPH: [&str; 4] = [
+/// The graph. A unit's loop runs from a template of its own, so the graph only says which states
+/// each unit keeps and where.
+const GRAPH: [&str; 9] = [
     "CREATE SCHEMA known_user (user_id I64)",
     "CREATE RELAY orders SCHEMA known_user UNPARAMETRIZED",
     "CREATE RELAY unique_orders SCHEMA known_user UNPARAMETRIZED",
     "CREATE DEDUPLICATOR unique_users FROM orders DEDUPLICATE ON SCHEMA known_user INHERIT ALL \
      MAX TIME 10m UNPARAMETRIZED TO unique_orders INHERIT ALL FLUSH IMMEDIATE",
+    "CREATE SCHEMA ranked_row (id I64, rank I64)",
+    "CREATE SCHEMA row_rank (rank I64)",
+    "CREATE RELAY incoming SCHEMA ranked_row UNPARAMETRIZED",
+    "CREATE RELAY late SCHEMA ranked_row UNPARAMETRIZED",
+    "CREATE REORDERER by_rank FROM incoming DETACHED BY SCHEMA row_rank INHERIT ALL MAX TIME 400d \
+     UNPARAMETRIZED TO late INHERIT ALL FLUSH EACH 400d MAX BATCH SIZE 1MiB",
 ];
+
+/// Which processor of the graph a server runs.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum CheckedProcessor {
+    /// The deduplicator, whose branches remember the user of every record they answered.
+    Deduplicator,
+    /// The reorderer, whose branches hold every row back for longer than any schedule lasts.
+    Reorderer,
+}
+
+impl CheckedProcessor {
+    fn node(self) -> NodeRef {
+        match self {
+            Self::Deduplicator => NodeRef::new(ModelKind::Deduplicator, deduplicator()),
+            Self::Reorderer => NodeRef::new(ModelKind::Reorderer, by_rank()),
+        }
+    }
+
+    /// What each of its branches keeps for the next one of its key.
+    fn branch_state(self) -> RuntimeStateKind {
+        match self {
+            Self::Deduplicator => RuntimeStateKind::Deduplicator,
+            Self::Reorderer => RuntimeStateKind::Reorderer,
+        }
+    }
+
+    /// What its unit runs, over the relay it reads.
+    fn template(self) -> BranchTemplate {
+        match self {
+            Self::Deduplicator => unique_users(),
+            Self::Reorderer => holding_rows_for(NEVER),
+        }
+    }
+}
 
 /// The state database a server of every schedule opens. Opening one forces files to disk, so a check
 /// opens it once, outside the model, and the server of each schedule first removes what the one
@@ -135,14 +177,19 @@ impl CheckStore {
             .assured("the fixture schedules a complete domain")
     }
 
-    /// The one server of a schedule over this store, `name`, which holds no state, knows the domain
-    /// and runs nothing of it yet.
+    /// The one server of a schedule over this store, `name`, which is to run the unit of `processor`.
+    /// It holds no state, knows the domain and runs nothing of it yet.
     ///
     /// Its regular saves never come, until [`CheckedServer::save_every`] says otherwise, and a round
     /// of copies that failed is never repeated, so a check finds what such a repeat would hide. A
     /// branch publishes its first change at once, and every later one at most once per
     /// `publication_interval`.
-    pub(super) fn server(&self, name: &str, publication_interval: Duration) -> CheckedServer {
+    pub(super) fn server(
+        &self,
+        processor: CheckedProcessor,
+        name: &str,
+        publication_interval: Duration,
+    ) -> CheckedServer {
         let environment = RuntimeEnvironment {
             db: Some(self.shared.database.clone()),
             ..RuntimeEnvironment::transient(Executor::default())
@@ -162,10 +209,8 @@ impl CheckStore {
             runtime,
             domain,
             name: named(name),
-            unit: NodeUnitRef::new(
-                NodeRef::new(ModelKind::Deduplicator, deduplicator()),
-                Unit::SINGLE,
-            ),
+            processor,
+            unit: NodeUnitRef::new(processor.node(), Unit::SINGLE),
         };
         server.forget_the_schedule_before();
         server.save_every(NEVER);
@@ -173,24 +218,54 @@ impl CheckStore {
     }
 }
 
-/// A server that owns the deduplicator's unit and runs it, and the relay the unit reads.
+/// A server that owns the unit of its processor and runs it, and the relay the unit reads.
 pub(super) struct OwnedUnit {
     pub(super) server: CheckedServer,
     pub(super) input: UnitInput,
 }
 
 impl OwnedUnit {
-    /// The unit on [`OWNER`] over `store`, in [`FIRST_HISTORY`], with `replicas` to keep copies of
-    /// it. A branch it begins beyond `most_branches` drives out the one that was idle the longest.
-    ///
-    /// The schedule picks whether a branch publishes what it changes as soon as it can, or keeps
-    /// every change after its first to itself until something asks for it.
+    /// The deduplicator's unit on [`OWNER`] over `store`, in [`FIRST_HISTORY`], with `replicas` to
+    /// keep copies of it. A branch it begins beyond `most_branches` drives out the one that was idle
+    /// the longest.
     pub(super) fn start(
         store: &CheckStore,
         replicas: &[&str],
         most_branches: Option<NonZeroUsize>,
     ) -> Self {
-        let server = store.server(OWNER, picked(&[NEVER, SOON]));
+        Self::run(
+            store,
+            CheckedProcessor::Deduplicator,
+            replicas,
+            most_branches,
+        )
+    }
+
+    /// The reorderer's unit on [`OWNER`] over `store`, in [`FIRST_HISTORY`] and without a replica,
+    /// once the branch of each of `tenants` holds back one row. No source waits for an answer to
+    /// them, so a planned move takes the unit for one that has no work left.
+    pub(super) async fn holding_rows(store: &CheckStore, tenants: &[&str]) -> Self {
+        let unit = Self::run(store, CheckedProcessor::Reorderer, &[], None);
+        for tenant in tenants {
+            task::consume_budget().await;
+            unit.input.hand_row(tenant).await;
+        }
+        for tenant in tenants {
+            task::consume_budget().await;
+            unit.server.until_row_held(tenant).await;
+        }
+        unit
+    }
+
+    /// The schedule picks whether a branch publishes what it changes as soon as it can, or keeps
+    /// every change after its first to itself until something asks for it.
+    fn run(
+        store: &CheckStore,
+        processor: CheckedProcessor,
+        replicas: &[&str],
+        most_branches: Option<NonZeroUsize>,
+    ) -> Self {
+        let server = store.server(processor, OWNER, picked(&[NEVER, SOON]));
         let plan = store.plan(OWNER, replicas);
         server.install(&plan, FIRST_HISTORY);
         server.place_unit(&plan);
@@ -200,7 +275,7 @@ impl OwnedUnit {
     }
 }
 
-/// A server that follows the plans a check hands it, and runs the deduplicator's unit when it is
+/// A server that follows the plans a check hands it, and runs the unit of its processor when it is
 /// told to.
 #[derive(Clone)]
 pub(super) struct CheckedServer {
@@ -208,7 +283,8 @@ pub(super) struct CheckedServer {
     pub(super) domain: DomainName,
     /// The name under which the cluster knows the server.
     pub(super) name: ClusterNodeName,
-    /// The deduplicator's one unit.
+    processor: CheckedProcessor,
+    /// The processor's one unit.
     pub(super) unit: NodeUnitRef,
 }
 
@@ -252,7 +328,7 @@ impl CheckedServer {
         let node = revision
             .nodes
             .get(&self.unit.node)
-            .assured("the fixture's graph has the deduplicator");
+            .assured("the fixture's graph has the processor");
         let placement = self
             .runtime
             .build_scheduled_node_placement(
@@ -283,17 +359,15 @@ impl CheckedServer {
         most_branches: Option<NonZeroUsize>,
         handoffs: Vec<ProcessorBranchHandoff>,
     ) -> UnitInput {
-        let mut template = unique_users();
+        let mut template = self.processor.template();
         template.branch_max_branches = most_branches;
+        let input = template.root_relay.clone();
         let relay = RelayBroadcast::with_capacity(nonzero_capacity(4));
         let task = spawn_processor_node_runtime_with_handoffs(
             ProcessorRuntimeContext::new(self.runtime.clone(), self.domain.clone()),
             &self.shutdown(),
             template,
-            vec![(
-                named::<RelayName>(INPUT),
-                RelayRuntimeFanIn::new(relay.new_receiver()),
-            )],
+            vec![(input, RelayRuntimeFanIn::new(relay.new_receiver()))],
             handoffs,
             NEVER,
         );
@@ -327,11 +401,12 @@ impl CheckedServer {
             let runtime = self.runtime.clone();
             let copies = copies.clone();
             let shutdown = self.shutdown().subscribe();
+            let branch_state = self.processor.branch_state();
             async move {
                 let followed = FollowedEntity {
                     branch_lru: list,
                     lifecycle,
-                    branch_states: Some(RuntimeStateKind::Deduplicator),
+                    branch_states: Some(branch_state),
                     copies,
                 };
                 runtime
@@ -426,6 +501,26 @@ impl CheckedServer {
         }
     }
 
+    /// Has the unit's branches hand over one after another, as a planned move does with the `purpose`
+    /// it has once it captures the unit's state.
+    pub(super) async fn capture(
+        &self,
+        purpose: UnitCheckpointPurpose,
+    ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
+        let commands = self
+            .runtime
+            .inner
+            .executions
+            .get(&self.domain)
+            .assured("the check installed a plan first")
+            .node_tasks
+            .get(&self.unit)
+            .assured("the check started the unit's loop")
+            .commands
+            .clone();
+        ScheduledNodeTask::checkpoint_via(&commands, purpose).await
+    }
+
     /// Follows `plan`, which gives the unit another owner or other replicas, in the order in which a
     /// server applies one, up to the announcement: that is [`Self::announce`].
     pub(super) async fn reassign(&self, plan: &PlannedClusterRevision, history: CheckpointLineage) {
@@ -506,6 +601,60 @@ impl CheckedServer {
                 "the store holds {stored:?} of {tenant}, which answered {users:?}"
             );
         }
+    }
+
+    /// Asserts that the newest copy of the branch of each of `tenants`, the one a replica gets, has the
+    /// row the branch holds back, and that the store has that copy.
+    pub(super) fn assert_stores_rows_of(&self, tenants: &[&str]) {
+        for tenant in tenants {
+            let held = self
+                .held_rows(tenant)
+                .assured("a branch that holds a row keeps a copy of it");
+            let newest = held.generations.load();
+            assert!(
+                has_rows(&newest),
+                "the newest copy of the branch of {tenant} lacks the row the branch holds back"
+            );
+            let key = string_branch_key("tenant", tenant);
+            let stored = self
+                .stored(RuntimeStateKind::Reorderer, key)
+                .map(|copy| copy.lsm);
+            assert_eq!(
+                stored,
+                Some(newest.revision),
+                "the store has the newest copy of the branch of {tenant}"
+            );
+        }
+    }
+
+    /// Waits until the branch of `tenant` holds back a row, published or not.
+    async fn until_row_held(&self, tenant: &str) {
+        loop {
+            task::consume_budget().await;
+            if let Some(held) = self.held_rows(tenant)
+                && (held.generations.is_live_dirty() || has_rows(&held.generations.load()))
+            {
+                return;
+            }
+            task::yield_now().await;
+        }
+    }
+
+    /// What this server keeps of the rows that the branch of `tenant` holds back, once the branch
+    /// began.
+    fn held_rows(&self, tenant: &str) -> Option<Arc<ReplicatedReordererState>> {
+        let key = string_branch_key("tenant", tenant);
+        let placement = self.placement(RuntimeStateKind::Reorderer, key);
+        let route = self
+            .runtime
+            .inner
+            .state_replication_routing
+            .resolve(&placement)?;
+        let state = route.state()?;
+        let ReplicatedState::Reorderer(held) = state.as_ref() else {
+            panic!("a reorderer keeps the rows it holds back");
+        };
+        Some(held.clone())
     }
 
     /// The revision of the list of the unit's branches that this server told its replicas of last. An
@@ -635,6 +784,28 @@ impl UnitInput {
             "the deduplicator takes the record in"
         );
         answered.note(tenant, user);
+    }
+
+    /// Hands the unit one row for the branch of `tenant`. No source waits for an answer to it, so this
+    /// returns before the branch has it.
+    async fn hand_row(&self, tenant: &str) {
+        let row = test_runtime_row([
+            ("id".to_string(), RuntimeValue::I64(1)),
+            ("rank".to_string(), RuntimeValue::I64(1)),
+        ]);
+        let key = string_branch_key("tenant", tenant);
+        let record = RelayRecordBatch::single(row_schema(), key, row, AckSet::empty())
+            .assured("one test row forms a relay batch");
+        let sent = self.relay.broadcast(record).await;
+        assert!(sent.is_ok(), "the unit's loop reads its relay");
+    }
+}
+
+/// Whether `copy` has a row that its branch holds back.
+fn has_rows(copy: &Generation<Option<ReordererGeneration>>) -> bool {
+    match &copy.value {
+        Some(held) => held.holds_rows(),
+        None => false,
     }
 }
 

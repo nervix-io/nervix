@@ -27,7 +27,7 @@ use shuttle::rand::{Rng as _, thread_rng};
 
 use super::*;
 use crate::runtime::{
-    named,
+    OwnershipHandoffError, named,
     test_fixtures::let_the_raced_work_go_on,
     unit_sync::{
         fixtures::OWNER,
@@ -253,6 +253,69 @@ async fn a_sync_beside_a_move_that_is_given_up(store: CheckStore) {
     save_what_was_answered(&server, &answered).await;
     server.stop().await;
     server.assert_stores(&answered.by_now());
+}
+
+/// A planned move has the branches of a frozen reorderer hand over one after another, and is given up
+/// wherever that stands, while a sync has the unit save.
+///
+/// A branch hands over a copy without the rows it holds back, and goes on with these rows once the
+/// move is given up. The sync ends with the rows of every branch in the store, and nothing takes them
+/// out of a branch's copy afterwards. A hand-over that went on after the unit did would empty a copy
+/// that the sync already counts, and a branch that still took its unit for frozen would have its empty
+/// copy saved as everything it holds.
+#[test]
+fn shuttle_a_sync_saves_the_rows_a_unit_keeps_from_a_move_that_is_given_up() {
+    explore(a_sync_beside_a_hand_over_that_outlasts_its_move);
+}
+
+async fn a_sync_beside_a_hand_over_that_outlasts_its_move(store: CheckStore) {
+    const TENANTS: [&str; 2] = ["acme", "beta"];
+
+    let unit = OwnedUnit::holding_rows(&store, &TENANTS).await;
+    let server = &unit.server;
+    let planned = server.begin_move().await;
+    let captured = task::spawn({
+        let server = server.clone();
+        let purpose = planned.checkpoint();
+        async move { server.capture(purpose).await }
+    });
+    let sync = task::spawn({
+        let server = server.clone();
+        async move {
+            server
+                .runtime
+                .save_unit(server.asked(FIRST_HISTORY), |_| {})
+                .await
+                .expect("a move that is given up fails no save")
+        }
+    });
+    let_the_raced_work_go_on().await;
+    planned.give_up();
+    let saved = sync
+        .await
+        .assured("a panicking check task fails its Shuttle execution");
+    let captured = captured
+        .await
+        .assured("a panicking check task fails its Shuttle execution");
+    if let Err(refused) = captured {
+        assert!(
+            matches!(
+                refused.current_context(),
+                OwnershipHandoffError::MoveEnded { .. }
+            ),
+            "only the end of its move keeps a branch from handing over: {refused:#}"
+        );
+    }
+    server.assert_stores_rows_of(&TENANTS);
+    assert!(
+        server
+            .runtime
+            .replicas_of_saved(&saved, None)
+            .await
+            .is_some(),
+        "nothing froze the unit after the sync saved it"
+    );
+    server.stop().await;
 }
 
 /// The unit's replicas change while a sync has it save. The owner replaces the unit's writers and

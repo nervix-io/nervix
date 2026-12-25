@@ -28,8 +28,8 @@ use crate::runtime::{
     unit_sync::{
         fixtures::REPLICA,
         shuttle_fixtures::{
-            AnsweredUsers, CheckStore, CheckedServer, FIRST_HISTORY, NEVER, OwnedUnit,
-            ReplacedCopies, UsersByTenant,
+            AnsweredUsers, CheckStore, CheckedProcessor, CheckedServer, FIRST_HISTORY, NEVER,
+            OwnedUnit, ReplacedCopies, UsersByTenant,
         },
     },
 };
@@ -80,7 +80,9 @@ async fn a_sync_beside_a_replica_that_copies(stores: Stores) {
         server: owner,
         input,
     } = OwnedUnit::start(&stores.owner, &[REPLICA], None);
-    let replica = stores.replica.server(REPLICA, NEVER);
+    let replica = stores
+        .replica
+        .server(CheckedProcessor::Deduplicator, REPLICA, NEVER);
     let plan = stores.replica.plan(owner.name.as_str(), &[REPLICA]);
     replica.install(&plan, FIRST_HISTORY);
     replica.copy_branches_of(&owner, UnitCopies::default());
