@@ -317,14 +317,12 @@ impl WindowGenerations {
         Self {
             input: MaterializedGeneration::new(
                 revision,
-                0,
                 branch_generation,
                 input_schema,
                 input_records,
             ),
             arguments: MaterializedGeneration::new(
                 revision,
-                0,
                 branch_generation,
                 argument_schema,
                 argument_records,
@@ -754,8 +752,8 @@ impl WindowCheckpointPieces {
             incarnation,
             first_sequence: None,
             rows: 0,
-            input: SealedContainerPieces::new(staging, revision, 0, branch_generation),
-            arguments: SealedContainerPieces::new(staging, revision, 0, branch_generation),
+            input: SealedContainerPieces::new(staging, revision, branch_generation),
+            arguments: SealedContainerPieces::new(staging, revision, branch_generation),
         }
     }
 
@@ -793,7 +791,7 @@ impl WindowCheckpointPieces {
         records: Vec<MaterializedGenerationRecord>,
     ) -> MaterializedGeneration {
         let branch_generation = self.incarnation.unwrap_or_default();
-        MaterializedGeneration::new(self.revision, 0, branch_generation, schema, records)
+        MaterializedGeneration::new(self.revision, branch_generation, schema, records)
     }
 
     /// Seal `entries`, the next retained rows in admission order, in bounded groups.

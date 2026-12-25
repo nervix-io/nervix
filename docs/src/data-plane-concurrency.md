@@ -614,7 +614,7 @@ restore-stress selection; the bulk stream's async waits and transport faults
 remain outside the detector and have their own Turmoil and Cucumber evidence.
 
 Materialized capture shares row carriers under the existing assignment barrier, together with the
-revision, ownership fence and branch generation. Membership insertion and eviction use that same
+revision, owner history and branch generation. Membership insertion and eviction use that same
 barrier; ordinary updates of existing branches keep their existing admission protocol. Fresh backup
 capture admits its bounded row-view metadata before allocation. Archive conversion stages one
 identity/Arrow group at a time. Native loading bounds row-view metadata by the resolved relay memory
@@ -3037,11 +3037,20 @@ missing live row does not fall back to a pre-eviction stored snapshot.
 Cold installation and public observation retain their lifecycle registries.
 
 A snapshot capture holds the assignment boundary only long enough to take immutable row views,
-their revision, their ownership fence, and their branch generation. The Arrow columns stay shared,
-and sealing and encoding happen after the boundary is released. A snapshot from an earlier
-assignment or branch generation cannot restore state that a newer owner or eviction superseded.
-Installation also refuses a lower revision within the same fence and branch generation. A cached
-sealed snapshot answers a current read only when its revision and assignment fence still match.
+their revision, their owner history, and their branch generation. The Arrow columns stay shared,
+and sealing and encoding happen after the boundary is released. A capture whose assignment ended
+before it was sealed is given up. A snapshot from an earlier owner history or branch generation
+cannot restore state that a newer owner or eviction superseded, and installation refuses a lower
+revision within the same history. A cached sealed snapshot answers a current read only when its
+owner history and revision still match.
+
+A sealed snapshot says nothing about the assignment it was captured under. The binding of an
+assignment carries a count of this node's own assignments, which another replica of the same relay
+need not share, so the count stays inside the process. Every node that keeps the rows of one
+revision therefore saves the same bytes, and a [recovery](shutdown.md#when-the-former-owner-is-gone)
+can tell by their digests that its copies agree. A node that is assigned the relay again keeps the
+snapshot it has sealed.
+
 One sealed generation is cached and one build is admitted per placement; outstanding readers and
 captures keep only their selected row views and shared Arrow carriers. Publication never copies a
 row payload or a whole relay for an established update. Snapshot archives and storage ownership
@@ -3169,8 +3178,8 @@ through evaluation and dispatch, leaving relay admission available for the work 
 read. A full cache pool returns the current complete read without caching or waiting for retention
 space; its transient state-read admission ends with that read. Each occurrence describes the
 currently selected owner again. Reuse requires the same owner, placement and complete sealed
-envelope: length, digest, revision, fence and branch generation. A revision alone cannot identify
-contents after restart or restore. A changed envelope drops the retained generation before
+envelope: length, digest, owner history, revision and branch generation. A revision alone cannot
+identify contents after restart or restore. A changed envelope drops the retained generation before
 replacement admission. Local routing, failed reads, paused domain time, a closed source gate and
 ending intake release that view. The cache is task-local and volatile; it adds no shared map, lock,
 waiter or publication protocol. An outstanding read shares the immutable snapshot and keeps its

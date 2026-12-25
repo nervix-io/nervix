@@ -296,6 +296,71 @@ Feature: SYNC waits for a server that is down and never claims a safety it did n
       window_processor payment_window: reached, 0 asked
       """
 
+  # A relay moves twice, and one server keeps a copy of its rows all along. That server then starts
+  # again from the copy on its own disk. It takes the owner's next rows like the other replica does,
+  # however often each server has set up its part of the relay before.
+  @domain_sync_replica_restarted
+  Scenario: A SYNC reaches a replica that started again after the relay it copies had moved
+    Given a 3 node nervix-server process cluster is started with state snapshot interval "10h"
+    And the server process cluster leader is saved as placeholder "leader"
+    And a server process cluster node other than placeholder "leader" is saved as placeholder "first"
+    And a server process cluster node other than placeholders "leader" and "first" is saved as placeholder "replica"
+    And the server process cluster is configured with these Plexus commands
+      """
+      ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 2, NODE_UNAVAILABILITY_TIMEOUT = 5m;
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA payment (tenant STRING, payment_id I64);
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY payments SCHEMA payment PARAMETRIZED BY tenants
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE CLIENT PRODUCER INGESTOR payments_in FROM SCHEMA payment
+        MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO payments INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      SYNC DURABLE TO ALL REPLICAS;
+      """
+    And client "operator" is connected to server process node "{{leader}}"
+    When client "operator" executes these Plexus commands
+      """
+      RELOCATE RELAY payments ONTO NODE {{first}} IGNORE PREFERENCES;
+      SYNC DURABLE TO ALL REPLICAS;
+      RELOCATE RELAY payments ONTO NODE {{leader}} IGNORE PREFERENCES;
+      """
+    And within "60s" client "operator" opens producer "payments" on ingestor "payments_in" expecting fields "tenant STRING, payment_id I64"
+    And producer "payments" submits batch "before" with rows
+      | tenant | payment_id |
+      | alpha  | 1          |
+      | beta   | 1          |
+    Then batch "before" completes
+    When client "operator" executes these Plexus commands
+      """
+      SYNC DURABLE TO ALL REPLICAS;
+      """
+    And server process node "{{replica}}" receives SIGKILL
+    Then server process node "{{replica}}" is terminated by SIGKILL
+    When server process node "{{replica}}" restarts from its existing database
+    And producer "payments" submits batch "after" with rows
+      | tenant | payment_id |
+      | beta   | 2          |
+      | alpha  | 2          |
+    Then batch "after" completes
+    When client "operator" submits this Plexus command request
+      """
+      SYNC DURABLE TO ALL REPLICAS CANCEL AFTER 60s;
+      """
+    Then the typed sync report is
+      """
+      domain: {{domain}}
+      level: DURABLE TO ALL REPLICAS
+      ending: reached
+      ingestor payments_in: reached, 2 asked
+      parametrizer tenants: reached, 2 asked
+      relay payments: reached, 2 asked
+      """
+
   # A disk that failed once can no longer promise anything, so the server that has it stops. The
   # statement must not answer that the state is on that disk.
   @domain_sync_disk_failure

@@ -181,10 +181,6 @@ pub(super) struct ReplicatedMaterializedRelayState {
     /// Advances whenever a branch appears in or leaves this state. A capture records it, so a
     /// snapshot sealed before an eviction cannot resurrect the branch that eviction dropped.
     branch_generation: AtomicU64,
-    /// The highest ownership fence whose snapshot has been installed here. A snapshot sealed under
-    /// an assignment the owner has already left behind arrives stale, and installing it would undo
-    /// what the current assignment published.
-    installed_fence: AtomicU64,
     /// The owner history that numbers the rows held here: the one whose snapshot was restored or
     /// installed last. An owner that goes on in a later history keeps numbering on in this one.
     installed_lineage: AtomicU64,
@@ -419,9 +415,6 @@ impl ReplicatedMaterializedRelayState {
             .branch_generation
             .store(restored.branch_generation, Ordering::SeqCst);
         state
-            .installed_fence
-            .store(restored.fence, Ordering::SeqCst);
-        state
             .installed_lineage
             .store(restored.lineage.raft_index(), Ordering::SeqCst);
         state.current_lsm.adopt(restored.revision);
@@ -476,7 +469,6 @@ impl ReplicatedMaterializedRelayState {
             observations: None,
             _observe: None,
             branch_generation: AtomicU64::new(0),
-            installed_fence: AtomicU64::new(0),
             installed_lineage: AtomicU64::new(nothing.lineage.raft_index()),
             current_lsm: LsmSequence::restored(nothing.lsm),
             saves: watch::Sender::new(SaveProgress::restored(nothing)),
@@ -705,8 +697,8 @@ impl MaterializedRelayStateRead {
         self.state.assignment.roles().primary_node.clone()
     }
 
-    /// Take one immutable generation of this state: its records, the revision they stand at, the
-    /// assignment that owns them, and the branch lifecycle they belong to.
+    /// Take one immutable generation of this state: its records, the revision they stand at, and the
+    /// branch lifecycle they belong to.
     ///
     /// The barrier excludes every change to which branches exist, so the records and the branch
     /// lifecycle describe the same moment exactly. Replacing an existing branch's record is
@@ -727,7 +719,7 @@ impl MaterializedRelayStateRead {
     pub(super) fn capture(&self) -> MaterializedGeneration {
         self.state
             .assignment
-            .serialize_with(|binding| self.capture_generation(binding.fence()))
+            .serialize(|| self.capture_generation())
     }
 
     /// How many records this state holds now: the row views capturing it copies.
@@ -757,7 +749,7 @@ impl MaterializedRelayStateRead {
     pub(super) fn capture_for_inspection(
         &self,
         charge: Reservation,
-    ) -> Result<(MaterializedGeneration, Reservation), Report<MaterializedSnapshotError>> {
+    ) -> Result<InspectedGeneration, Report<MaterializedSnapshotError>> {
         self.state.assignment.serialize_with(|binding| {
             let records = self.state.publications.entries.load().len();
             let bytes = records
@@ -772,7 +764,11 @@ impl MaterializedRelayStateRead {
             charge
                 .grow_to(bytes.max(1))
                 .change_context(MaterializedSnapshotError::Admission)?;
-            Ok((self.capture_generation(binding.fence()), charge))
+            Ok(InspectedGeneration {
+                generation: self.capture_generation(),
+                assignment: binding,
+                charge,
+            })
         })
     }
 
@@ -793,7 +789,7 @@ impl MaterializedRelayStateRead {
         &self,
         executor: &Executor,
     ) -> Result<(MaterializedGeneration, Reservation), Report<MaterializedSnapshotError>> {
-        self.state.assignment.serialize_with(|binding| {
+        self.state.assignment.serialize(|| {
             let bytes = self
                 .state
                 .publications
@@ -813,7 +809,7 @@ impl MaterializedRelayStateRead {
             let charge = executor
                 .try_reserve(MemoryClass::Bulk, bytes.max(1))
                 .map_err(|error| error.change_context(MaterializedSnapshotError::Admission))?;
-            Ok((self.capture_generation(binding.fence()), charge))
+            Ok((self.capture_generation(), charge))
         })
     }
 
@@ -824,7 +820,7 @@ impl MaterializedRelayStateRead {
             reason = "snapshot callers hold the assignment barrier while sharing branch row views"
         )
     )]
-    fn capture_generation(&self, fence: u64) -> MaterializedGeneration {
+    fn capture_generation(&self) -> MaterializedGeneration {
         let revision = self.state.current_lsm.current();
         let branch_generation = self.state.branch_generation.load(Ordering::SeqCst);
         let entries = self.state.publications.entries.load();
@@ -843,7 +839,6 @@ impl MaterializedRelayStateRead {
         });
         MaterializedGeneration::new(
             revision,
-            fence,
             branch_generation,
             self.state.schema.clone(),
             records,
@@ -955,10 +950,12 @@ impl MaterializedRelayStateRead {
         // critical section that captures the rows.
         let CapturedRun {
             lineage,
+            assignment,
             generation,
         } = self.state.assignment.serialize_with(|binding| CapturedRun {
             lineage: self.sealed_run(run, binding),
-            generation: self.capture_generation(binding.fence()),
+            assignment: binding,
+            generation: self.capture_generation(),
         });
         if after_revision.is_some_and(|after| {
             nervix_models::CheckpointRevision::new(lineage, generation.revision()) <= after
@@ -970,11 +967,11 @@ impl MaterializedRelayStateRead {
         // Sealing runs outside the barrier, so the assignment that authorized this capture may
         // have been superseded while it ran. Serving that generation would present state this
         // node no longer owns as current.
-        let fence = self.state.assignment.current_binding().fence();
-        if fence != generation.fence() {
+        let current = self.state.assignment.current_binding();
+        if current != assignment {
             return Err(Report::new(MaterializedSnapshotError::OwnershipChanged {
-                captured: generation.fence(),
-                current: fence,
+                captured: assignment.generation(),
+                current: current.generation(),
             }));
         }
         *self.state.sealed.lock() = Some(sealed.clone());
@@ -1030,7 +1027,6 @@ impl MaterializedRelayStateRead {
         let binding = self.state.assignment.current_binding();
         if sealed.descriptor.lineage != self.sealed_run(run, binding)
             || sealed.descriptor.revision != self.state.current_lsm.current()
-            || sealed.descriptor.fence != binding.fence()
         {
             return None;
         }
@@ -1142,10 +1138,25 @@ enum SealedRun {
     Held,
 }
 
-/// One generation, and the owner run whose rows it holds, read in one critical section.
+/// One generation, the owner run whose rows it holds and the assignment of this node that
+/// authorized the capture, read in one critical section.
 struct CapturedRun {
     lineage: nervix_models::CheckpointLineage,
+    assignment: StateAssignmentBinding,
     generation: MaterializedGeneration,
+}
+
+/// What an operator's inspection captured of this state.
+///
+/// The fields drop in order, so the row views are freed before the memory admitted for them is
+/// given back.
+pub(super) struct InspectedGeneration {
+    pub(super) generation: MaterializedGeneration,
+    /// The assignment of this node the rows were captured under, which tells this node's captures
+    /// of one state object apart.
+    pub(super) assignment: StateAssignmentBinding,
+    /// The memory the inspection admitted for the row views.
+    pub(super) charge: Reservation,
 }
 
 /// Whether the retained generation answers a requester, and with what. An answer of `None` inside
@@ -1478,15 +1489,6 @@ impl MaterializedRelaySnapshotInstaller {
                         },
                     ));
                 }
-                let installed_fence = self.read.state.installed_fence.load(Ordering::SeqCst);
-                if restored.lineage == installed_lineage && restored.fence < installed_fence {
-                    return Err(Report::new(
-                        RuntimeStateOperationError::MaterializedSnapshotFence {
-                            received: restored.fence,
-                            current: installed_fence,
-                        },
-                    ));
-                }
                 // Within one owner run a branch generation names one set of branches, so only a
                 // snapshot of another generation or of another run may hold other branches than
                 // the one it replaces.
@@ -1505,7 +1507,6 @@ impl MaterializedRelaySnapshotInstaller {
                 }
                 self.read.state.publications.entries.store(StdArc::new(entries));
                 self.read.state.branch_generation.store(restored.branch_generation, Ordering::SeqCst);
-                self.read.state.installed_fence.store(restored.fence, Ordering::SeqCst);
                 self.read.state.installed_lineage.store(restored.lineage.raft_index(), Ordering::SeqCst);
                 self.read.state.current_lsm.adopt(restored.revision);
                 *self.read.state.sealed.lock() = None;
@@ -1828,7 +1829,6 @@ mod tests {
             MaterializedGeneration::new(
                 1,
                 1,
-                1,
                 schema.clone(),
                 vec![MaterializedGenerationRecord {
                     _identity: None,
@@ -1837,12 +1837,11 @@ mod tests {
                 }],
             ),
         );
-        let generation = |revision: u64, fence: u64, branch_generation: u64| {
+        let generation = |revision: u64, branch_generation: u64| {
             RestoredMaterializedSnapshot::from_captured_generation(
                 &executor,
                 MaterializedGeneration::new(
                     revision,
-                    fence,
                     branch_generation,
                     schema.clone(),
                     vec![MaterializedGenerationRecord {
@@ -1854,7 +1853,7 @@ mod tests {
             )
         };
         installer
-            .install(generation(2, 3, 3))
+            .install(generation(2, 3))
             .assured("a newer snapshot is admissible");
 
         let refusal = installer
@@ -1871,25 +1870,12 @@ mod tests {
             "{refusal:?}"
         );
         let refusal = installer
-            .install(generation(4, 3, 2))
+            .install(generation(4, 2))
             .expect_err("a snapshot from an earlier branch lifecycle is refused");
         assert!(
             matches!(
                 refusal.current_context(),
                 RuntimeStateOperationError::MaterializedSnapshotBranchGeneration {
-                    received: 2,
-                    current: 3
-                }
-            ),
-            "{refusal:?}"
-        );
-        let refusal = installer
-            .install(generation(4, 2, 3))
-            .expect_err("a snapshot sealed under a superseded fence is refused");
-        assert!(
-            matches!(
-                refusal.current_context(),
-                RuntimeStateOperationError::MaterializedSnapshotFence {
                     received: 2,
                     current: 3
                 }
@@ -1922,7 +1908,6 @@ mod tests {
             let mut restored = RestoredMaterializedSnapshot::from_captured_generation(
                 &executor,
                 MaterializedGeneration::new(
-                    revision,
                     revision,
                     revision,
                     schema.clone(),
@@ -2074,7 +2059,6 @@ mod tests {
             let mut restored = RestoredMaterializedSnapshot::from_captured_generation(
                 &executor,
                 MaterializedGeneration::new(
-                    revision,
                     revision,
                     branch_generation,
                     schema.clone(),

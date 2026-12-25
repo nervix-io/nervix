@@ -957,8 +957,8 @@ async fn read_descriptor<R: RkyvMessage>(
 /// deadline as `deadline`. Receiving, checking and opening the container then draw only on what
 /// was admitted, so none of them fails for memory, and the opened rows keep their share until they
 /// are presented. The container is verified against its digest before it is opened, must have
-/// exactly the declared layout, and must agree with the descriptor's origin, fence, row count and
-/// last branch.
+/// exactly the declared layout, and must agree with the descriptor's origin, row count and last
+/// branch.
 pub(crate) async fn receive_materialized_page(
     executor: &Executor,
     mut stream: impl PageStream,
@@ -1361,7 +1361,6 @@ fn validate_received_snapshot(
         None => None,
     };
     if snapshot.revision != descriptor.origin.revision
-        || snapshot.fence != descriptor.fence
         || snapshot.branch_generation != descriptor.origin.generation
         || u64::try_from(snapshot.records.len()).assured("bounded records fit u64") != count
         || last_branch != descriptor.last_branch

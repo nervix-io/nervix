@@ -1133,7 +1133,6 @@ impl SessionServiceImpl {
                 revision: page.generation.revision(),
                 stage: page.stage,
             },
-            fence: page.generation.fence(),
             counts: page.counts,
             offset: page.offset,
             last_branch: page.last_branch,
@@ -1442,9 +1441,8 @@ fn update_owner_fingerprint(
     replicas: &[ClusterNodeName],
     descriptor: &MaterializedStatePageDescriptor,
 ) {
-    let identity =
-        serde_json::to_vec(&(unit, owner, replicas, &descriptor.origin, descriptor.fence))
-            .assured("captured identities are JSON values");
+    let identity = serde_json::to_vec(&(unit, owner, replicas, &descriptor.origin))
+        .assured("captured identities are JSON values");
     fingerprint.update(
         &u64::try_from(identity.len())
             .assured("a bounded identity fits u64")

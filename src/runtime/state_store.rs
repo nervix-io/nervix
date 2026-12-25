@@ -413,13 +413,10 @@ impl StateAssignmentBinding {
             .then_some(StateAssignmentToken { binding: self })
     }
 
-    /// The ownership fence this binding acts under. A capture records it so a snapshot sealed
-    /// under a superseded assignment is refused instead of installed.
-    pub(in crate::runtime) fn fence(self) -> u64 {
-        self.generation()
-    }
-
-    fn generation(self) -> u64 {
+    /// How many assignments of the state this process has made, this one included. It orders the
+    /// assignments of one state object on this node. Another node counts its own, and so does this
+    /// one after a restart, so it never becomes part of a copy that leaves the process.
+    pub(in crate::runtime) fn generation(self) -> u64 {
         self.packed >> CAPABILITY_TAG_BITS
     }
 
@@ -663,7 +660,7 @@ impl StateAssignmentAuthority {
 
     /// Run `action` under the barrier with the assignment in force while it runs.
     ///
-    /// A capture that must record which assignment it observed reads the fence in the same
+    /// A capture that must record which assignment it observed reads the binding in the same
     /// critical section as the contents, so the two cannot describe different moments: `rebind`
     /// publishes under the same barrier and keeps it until every operation admitted under the
     /// assignment it replaced has finished.
@@ -804,11 +801,6 @@ pub(in crate::runtime) enum RuntimeStateOperationError {
          generation {current} is installed"
     )]
     MaterializedSnapshotBranchGeneration { received: u64, current: u64 },
-    #[error(
-        "refused a materialized relay snapshot sealed under ownership fence {received} while \
-         fence {current} is installed"
-    )]
-    MaterializedSnapshotFence { received: u64, current: u64 },
     #[error("runtime state checkpoint failed: {0}")]
     Checkpoint(String),
     #[error("runtime state replication failed: {0}")]

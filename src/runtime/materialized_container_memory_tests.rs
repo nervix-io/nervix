@@ -498,7 +498,6 @@ async fn a_container_header_takes_exactly_its_archive() {
         &executor,
         SealedSnapshotHeader {
             revision: u64::MAX,
-            fence: u64::MAX,
             branch_generation: u64::MAX,
             records: u64::MAX,
             groups: u32::MAX,

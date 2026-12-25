@@ -636,7 +636,7 @@ use materialized_snapshot::{
     SealedSource, empty_sealed_container, inspect_sealed_container,
 };
 use materialized_state::{
-    MaterializedRelaySnapshotInstaller, MaterializedRelayStateAssignment,
+    InspectedGeneration, MaterializedRelaySnapshotInstaller, MaterializedRelayStateAssignment,
     MaterializedRelayStateOriginator, MaterializedRelayStatePersistence,
     MaterializedRelayStateRead, ReplicatedMaterializedRelayState,
 };

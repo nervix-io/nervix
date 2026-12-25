@@ -95,7 +95,6 @@ impl InterconnectStreamRequest for ReadMaterializedStatePage {
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
 pub struct MaterializedStatePageDescriptor {
     pub origin: StateInspectionOrigin,
-    pub fence: u64,
     pub counts: StateInspectionCounts,
     pub offset: u64,
     pub last_branch: Option<BranchKeyFingerprint>,
@@ -571,7 +570,6 @@ mod tests {
                                     StateInspectionStage::Stored
                                 },
                             },
-                            fence: arbitrary.positive_u64().get(),
                             counts: StateInspectionCounts {
                                 branches: rows,
                                 rows,

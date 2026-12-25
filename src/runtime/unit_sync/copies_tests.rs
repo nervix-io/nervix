@@ -197,7 +197,6 @@ impl SyncedServer {
             MaterializedGeneration::new(
                 changes,
                 changes,
-                changes,
                 row.arrow_schema(),
                 vec![MaterializedGenerationRecord {
                     _identity: None,

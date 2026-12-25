@@ -1556,7 +1556,7 @@ fn tenant_generation(tenants: &[&str], payload: usize) -> MaterializedGeneration
         });
     }
     let schema = records[0].row.arrow_schema();
-    MaterializedGeneration::new(7, 3, 5, schema, records)
+    MaterializedGeneration::new(7, 5, schema, records)
 }
 
 /// The schema a materialized page of `generation` decodes against.
@@ -1581,7 +1581,6 @@ fn materialized_descriptor(generation: &MaterializedGeneration) -> MaterializedS
             revision: generation.revision(),
             stage: StateInspectionStage::Live,
         },
-        fence: generation.fence(),
         counts: StateInspectionCounts {
             branches: records,
             rows: records,

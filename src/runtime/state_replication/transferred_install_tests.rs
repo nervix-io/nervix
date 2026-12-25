@@ -49,7 +49,7 @@ async fn transferred_container(executor: &Executor) -> (StdArc<ArrowSchema>, Vec
         });
     }
     let schema = records[0].row.arrow_schema();
-    let container = MaterializedGeneration::new(7, 3, 5, schema.clone(), records)
+    let container = MaterializedGeneration::new(7, 5, schema.clone(), records)
         .encode_resident_container(executor)
         .await
         .assured("a bounded generation encodes");

@@ -2980,7 +2980,7 @@ It retains the upload's disk-quota owner through that job. There is no full chec
 staged-reader reservation. Incomplete transfers expire under the node's staging quota.
 Materialized restoration first converts archive-owned identities and exact-schema Arrow sections
 to a staged native sealed file. That file uses these same begin/chunk/finish requests, preserving
-its revision and branch generation and establishing its ownership fence in the new cluster.
+its revision and branch generation.
 For a stopped domain, owner capture selects materialized checkpoint readers from the same database
 snapshot as the other captured state. Each reader retains its selected namespace and chunks until
 bounded identity conversion and raw Arrow staging finish. Running and paused domains use fresh generation
@@ -3404,11 +3404,12 @@ message shape or execution mode.
 Domain routing retains each materialized relay unit's installed-state publication from the shared
 state-replication routing owner. A branch dependency resolves only its own partition's owner, and
 each generator unit enumerates only its source unit's rows. They use that unit's immutable index,
-while the selected route validates its retained assignment identity. Retirement ends the exact
-state intake before removing its member; an ending predecessor cannot withdraw its replacement.
-Materialized installation refuses a lower revision, fence or branch generation before changing
-live rows. Transport decoding and the snapshot container remain owned by their existing engines;
-this publication introduces no wire or stored-container variant.
+while the selected route validates its retained assignment identity. Retirement ends the exact state
+intake before removing its member; an ending predecessor cannot withdraw its replacement.
+Materialized installation refuses an earlier owner history, and within the same history a lower
+revision or branch generation, before changing live rows. Transport decoding and the snapshot
+container remain owned by their existing engines; this publication introduces no wire or
+stored-container variant.
 
 A materialized dependency reader observes its selected unit's delivery fence before reading local
 state or requesting remote state; a sibling unit's fence leaves its read available. The reader may
@@ -3421,7 +3422,7 @@ Execution failures and transport failures remain errors.
 
 Generator scans describe their selected source owner on every occurrence. They retain one
 verified decoded generation and fetch bytes only when the owner, placement or complete sealed
-envelope changes. The envelope's digest, length, revision, ownership fence and branch generation
+envelope changes. The envelope's digest, length, owner history, revision and branch generation
 all participate in reuse, so a restarted owner with changed contents at an equal or lower revision
 requires another transfer. A failed description never authorizes serving the retained view.
 After a precondition retry, the cache retains the envelope actually verified with its contents,

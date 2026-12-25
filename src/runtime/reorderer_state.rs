@@ -401,8 +401,8 @@ impl ReordererCopy {
         executor: &Executor,
         staging: &SnapshotStaging,
     ) -> SnapshotResult<StagedArtifact> {
-        let mut rows = SealedContainerPieces::new(staging, revision, 0, generation.incarnation);
-        let mut order = SealedContainerPieces::new(staging, revision, 0, generation.incarnation);
+        let mut rows = SealedContainerPieces::new(staging, revision, generation.incarnation);
+        let mut order = SealedContainerPieces::new(staging, revision, generation.incarnation);
         let mut row_count = 0_u64;
         for portion in portions {
             nervix_primitives::task::consume_budget().await;

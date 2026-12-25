@@ -367,7 +367,7 @@ async fn each_materialized_relay_installs_its_branch_owner_in_the_same_routing_e
 }
 
 #[nervix_primitives::test]
-async fn rebinding_reseals_the_current_revision_under_its_current_fence() {
+async fn a_rebinding_keeps_the_sealed_bytes_of_the_current_revision() {
     let executor = Executor::new(nervix_execution::ExecutionConfig::default())
         .assured("valid executor budgets");
     let runtime = super::super::Runtime::new();
@@ -400,12 +400,22 @@ async fn rebinding_reseals_the_current_revision_under_its_current_fence() {
         .await
         .assured("seal succeeds")
         .assured("one revision exists");
-    assert_eq!(current.descriptor.revision, sealed.descriptor.revision);
-    assert!(
-        current.descriptor.fence > sealed.descriptor.fence,
-        "a cached snapshot must describe the current assignment"
+    assert_eq!(
+        current.descriptor, sealed.descriptor,
+        "the retained copy of a revision answers under every assignment"
     );
-    assert_eq!(current.descriptor.fence, successor.read().capture().fence());
+    let mut sealed_again = successor
+        .read()
+        .capture()
+        .seal(&executor, &runtime.inner.snapshot_staging)
+        .await
+        .assured("the successor's own capture seals");
+    // Sealing a capture leaves naming the owner's history to its caller.
+    sealed_again.descriptor.lineage = sealed.descriptor.lineage;
+    assert_eq!(
+        sealed_again.descriptor, sealed.descriptor,
+        "a sealed copy says nothing about the assignment it was captured under"
+    );
     successor
         .update_last_by_timestamp(&None, row(3, 3, 3))
         .assured("successor originates");
@@ -518,7 +528,6 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
                     .block_on(captured.seal(&executor, &snapshot_runtime.inner.snapshot_staging))
                     .assured("a current generation seals");
                 assert_eq!(sealed.descriptor.revision, captured.revision());
-                assert_eq!(sealed.descriptor.fence, captured.fence());
                 assert_eq!(sealed.descriptor.branch_generation, branch_generation);
                 let restored = runtime
                     .block_on(async {
@@ -535,7 +544,6 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
                     })
                     .assured("a sealed generation opens");
                 assert_eq!(restored.revision, captured.revision());
-                assert_eq!(restored.fence, captured.fence());
                 assert_eq!(restored.branch_generation, branch_generation);
                 assert_eq!(restored.records.len(), expected.len());
                 for record in &restored.records {
@@ -692,7 +700,6 @@ mod shuttle_checks {
             .update_last_by_timestamp(&None, row(3, 3, 3))
             .assured("successor assignment");
         let captured = successor.read().capture();
-        assert_eq!(captured.fence(), state.assignment.current_binding().fence());
         assert_row(&captured.records()[0].row, &row(3, 3, 3));
         retiring
             .join()
@@ -856,7 +863,7 @@ fn inspection_and_backup_capture_share_carriers_within_the_resolved_metadata_bud
     let captured = read
         .capture_for_inspection(views)
         .assured("inspection admits row views independently of backup grouping metadata");
-    let generation = &captured.0;
+    let generation = &captured.generation;
     assert_eq!(generation.records().len(), count);
     assert!(
         generation

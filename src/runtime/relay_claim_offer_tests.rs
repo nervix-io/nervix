@@ -147,7 +147,7 @@ impl ChangingRelay {
             });
         }
         let container =
-            MaterializedGeneration::new(RESTORED, 1, 1, self.schema.arrow_schema(), records)
+            MaterializedGeneration::new(RESTORED, 1, self.schema.arrow_schema(), records)
                 .encode_resident_container(&Executor::default())
                 .await
                 .assured("a handful of rows encodes");

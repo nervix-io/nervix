@@ -93,7 +93,7 @@ impl FenceModel {
         Self {
             authority,
             first,
-            returned_generation: AtomicU64::new(first.binding.fence()),
+            returned_generation: AtomicU64::new(first.binding.generation()),
             running_generations,
         }
     }
@@ -123,7 +123,7 @@ impl FenceModel {
             .running_generations
             .get(operation_thread)
             .assured("the model holds a slot for every operation thread it spawns");
-        let generation = token.binding.fence();
+        let generation = token.binding.generation();
         self.authority
             .authorize(token, StateCapability::Originate, || {
                 running_generation.enter(generation);
@@ -144,7 +144,7 @@ impl FenceModel {
         let published = self
             .authority
             .rebind(StateReplicationRoles::owned_by(None), None, 2, |_| {})
-            .fence();
+            .generation();
         self.returned_generation.store(published, Ordering::SeqCst);
         for running_generation in &self.running_generations {
             let Some(running) = running_generation.running() else {

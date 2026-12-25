@@ -25,8 +25,8 @@ use nervix_models::{
 };
 
 use super::{
-    MaterializedGeneration, MaterializedGenerationRecord, RestoredMaterializedSnapshot, Runtime,
-    RuntimeStateKind, Timestamp,
+    InspectedGeneration, MaterializedGeneration, MaterializedGenerationRecord,
+    RestoredMaterializedSnapshot, Runtime, RuntimeStateKind, Timestamp,
     materialized_snapshot::ResidentEncodingPlan,
     state_table_filter::{
         ChunkColumns, CompiledStateTableFilter, STATE_TABLE_FILTER_CHUNK_ROWS,
@@ -283,12 +283,12 @@ impl Runtime {
                     let admitted = state_charge
                         .take()
                         .ok_or_else(|| Report::new(StatePageReadError::Admission))?;
-                    // Keep the generation and its admission in one owner: tuple fields drop in
+                    // Keep the generation and its admission in one owner: its fields drop in
                     // order, so row-view metadata is freed before its charge is released.
                     let captured = state
                         .capture_for_inspection(admitted)
                         .change_context(StatePageReadError::Admission)?;
-                    let generation = &captured.0;
+                    let generation = &captured.generation;
                     reserve_views(&mut records, generation.records().len(), &mut charge)?;
                     records.extend_from_slice(generation.records());
                     reserve_views(&mut sources, 1, &mut source_charge)?;
@@ -296,10 +296,14 @@ impl Runtime {
                         branch.map(|branch| branch.fingerprint()),
                         state.inspection_instance(),
                         generation.revision(),
-                        generation.fence(),
+                        captured.assignment.generation(),
                         generation.branch_generation(),
                     ));
-                    let (generation, admitted) = captured;
+                    let InspectedGeneration {
+                        generation,
+                        charge: admitted,
+                        ..
+                    } = captured;
                     drop(generation);
                     state_charge = Some(admitted);
                     Ok::<_, Report<StatePageReadError>>(())
@@ -314,9 +318,8 @@ impl Runtime {
                 let mut digest = nervix_crypto::digest::Sha256::new();
                 digest.update(b"nervix/state-inspection/unit-generations");
                 let mut revision = 0;
-                let mut fence = 0;
                 let mut generation = 0;
-                for (branch, instance, rev, source_fence, membership) in sources {
+                for (branch, instance, rev, assignment, membership) in sources {
                     match branch {
                         Some(branch) => {
                             digest.update(&[1]);
@@ -326,16 +329,14 @@ impl Runtime {
                     }
                     digest.update(&instance.to_be_bytes());
                     digest.update(&rev.to_be_bytes());
-                    digest.update(&source_fence.to_be_bytes());
+                    digest.update(&assignment.to_be_bytes());
                     digest.update(&membership.to_be_bytes());
                     revision = revision.max(rev);
-                    fence = fence.max(source_fence);
                     generation = generation.max(membership);
                 }
                 Ok::<_, Report<StatePageReadError>>(Some(PageSource {
                     generation: MaterializedGeneration::new(
                         revision,
-                        fence,
                         generation,
                         captured_schema,
                         records,
@@ -415,7 +416,6 @@ impl Runtime {
         let generation = match &stored {
             Some(stored) => MaterializedGeneration::new(
                 stored.revision,
-                stored.fence,
                 stored.branch_generation,
                 schema.clone(),
                 stored
@@ -428,7 +428,7 @@ impl Runtime {
                     })
                     .collect(),
             ),
-            None => MaterializedGeneration::new(0, 0, 0, schema.clone(), Vec::new()),
+            None => MaterializedGeneration::new(0, 0, schema.clone(), Vec::new()),
         };
         Ok(PageSource {
             generation,
@@ -629,7 +629,7 @@ impl CaptureMemory {
     ) -> Result<Self, Report<StatePageReadError>> {
         let too_large = || Report::new(StatePageReadError::CaptureTooLarge);
         let views = bytes_of::<MaterializedGenerationRecord>(census.records)?;
-        // Each captured state's branch, instance, revision, fence and branch generation.
+        // Each captured state's branch, instance, revision, assignment and branch generation.
         let sources =
             bytes_of::<(Option<BranchKeyFingerprint>, u64, u64, u64, u64)>(census.states)?;
         let state = bytes_of::<MaterializedGenerationRecord>(census.largest)?;
@@ -1378,7 +1378,6 @@ impl PageWalk {
         }
         let selected = MaterializedGeneration::new(
             generation.revision(),
-            generation.fence(),
             generation.branch_generation(),
             schema,
             selected,

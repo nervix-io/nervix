@@ -1512,7 +1512,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let schema = rows[0].row.arrow_schema();
-        let generation = MaterializedGeneration::new(80, 0, 80, schema.clone(), rows);
+        let generation = MaterializedGeneration::new(80, 80, schema.clone(), rows);
         // Sealing a full section takes several times the section in bulk memory, which a node
         // whose bulk class is this read's default does not have: the container is sealed by a
         // node of a larger class, and read back here.

@@ -521,7 +521,7 @@ their own.
 | Inferencer tensors | Current inference routes provide immutable published generations. The cut freezes one generation per active lifecycle key, superseding its stored checkpoint. Quiesced and live captures request the scheduled primary's branch checkpoint, publishing its current session and lifecycle without running the model; live capture keeps intake running and retains crash-consistent semantics. Stopped cuts read the selected native checkpoint under bounded admission. Capture projects shapes and streams exact F32 bits into `state.bin`; its descriptor records the same publication revision and incarnation with the staged length/digest. The archive exposes no native snapshot frame. |
 | WASM guest save | The save stays in the cut's snapshot until its scheduled generation has been checked, so a superseded save is never opened. The storage job records a segmented header's bounded size, and staging admission uses that size without a database read on an async worker. Saves are opened one at a time: the inline checkpoint conversion is charged to `restore_metadata`, and the raw bytes stream into a quota-owned staged section under a bulk working charge of two persisted 64 KiB checkpoint segments beside the staged writer's output buffer, 192 KiB at the default bulk chunk, so neither another save nor an encoded guest section is held whole during the write. One read supplies the bytes and the descriptor's revision, and the staged writer seals the section's actual length and digest. A save the cut kept from memory streams from there under the bulk working charge alone, and the cut lets go of it once its section is staged; a branch that saves again meanwhile holds one more save until then. |
 | Kafka offsets and branch lifecycle | The checkpoint is read once into an aligned allocation charged to `restore_metadata`, its entries convert one at a time, and the record streams through the staged writer's output buffer, one resolved bulk chunk charged to `bulk`, into a staged file that seals its exact length and digest. Serializer scratch of one resolver per entry is charged beside it. Each section reserves the 64 MiB record limit of node staging while it is written. |
-| Materialized relay | Shared Arrow row views, typed branch keys, per-row watermarks, revision, ownership fence and branch generation, taken under the relay's assignment barrier with at most 8 MiB of row metadata charged first. Capture reads the entries current at the cut, including updates since the periodic snapshot, and never waits for that interval; a live capture takes the same complete generation under the barrier. An empty relay contributes an explicit empty generation. A stopped relay is read from its stored checkpoint view, one bounded group at a time, retaining the original Arrow bytes. |
+| Materialized relay | Shared Arrow row views, typed branch keys, per-row watermarks, revision and branch generation, taken under the relay's assignment barrier with at most 8 MiB of row metadata charged first. Capture reads the entries current at the cut, including updates since the periodic snapshot, and never waits for that interval; a live capture takes the same complete generation under the barrier. An empty relay contributes an explicit empty generation. A stopped relay is read from its stored checkpoint view, one bounded group at a time, retaining the original Arrow bytes. |
 | Deduplicator keyspace and window | Every key with its first-seen time and the branch incarnation the keys belong to, or every retained row with its aggregate arguments, admission sequence, watermarks and branch incarnation, every linear histogram's pending delayed removals and the window's copy kind, written as an rkyv descriptor beside bounded Arrow groups. A branch with no live publication on its owner, an inactive window with a sealed publication included, contributes its stored checkpoint. |
 
 A stored keyspace or window selection retains the cut's database view until its scheduled owner and
@@ -1188,10 +1188,10 @@ As the domain starts:
   restored offset starts as the ingestor declares.
 - A materialized relay binds the rows restored under the exact schema fingerprint and archived start
   generation before a branch or generator starts, with their typed keys, watermarks, revision and
-  branch generation; the restore sets the ownership fence to zero and the new assignment establishes
-  its own. A restored row lives exactly as long as the parametrizer partition holds its branch: the
-  partition restores each branch's incarnation and last activity from its own archived registry, and
-  the relay deletes the row when the partition removes the branch, never by a lifetime of its own.
+  branch generation. A restored row lives exactly as long as the parametrizer partition holds its
+  branch: the partition restores each branch's incarnation and last activity from its own archived
+  registry, and the relay deletes the row when the partition removes the branch, never by a lifetime
+  of its own.
 - A deduplicator branch holds every archived key, normalized as the restored `DEDUPLICATE ON SCHEMA`
   expressions key it, with the time it was first seen in the source cluster, so a key expires its
   `MAX TIME` after that first sighting. A branch whose incarnation differs from its restored
@@ -1494,9 +1494,8 @@ restored schedule remains the restore planner's contract, exercised by the publi
   `START`, comparing every descriptor field, identity and Arrow byte, including generations larger
   than the bulk budget. Its acknowledged materialized inputs keep an explicit event timestamp across
   retries, and an identical successful replay must preserve the exact revision count and every
-  archived field, even when a failed earlier attempt reached only part of the relay fan-out. The
-  restore resets the source ownership fence to zero in the stored checkpoint, while revisions and
-  branch generations stay exact.
+  archived field, even when a failed earlier attempt reached only part of the relay fan-out.
+  Revisions and branch generations stay exact.
 - The native metadata backup scenario restores lifecycle and Kafka metadata above the bulk budget
   stopped, interrupts its first re-export partway through a section, which publishes no archive, and
   re-exports it again with every value identical while each node stays within its bulk budget. It

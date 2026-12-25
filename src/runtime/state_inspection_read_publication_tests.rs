@@ -578,7 +578,6 @@ async fn a_remote_materialized_page_encodes_its_reply_from_what_it_set_aside() {
             revision: page.generation.revision(),
             stage: page.stage,
         },
-        fence: page.generation.fence(),
         counts: page.counts,
         offset: page.offset,
         last_branch: page.last_branch,

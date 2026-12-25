@@ -1222,6 +1222,14 @@ save cannot outrank a checkpoint from the owner that replaced it. The history or
 inputs; it does not give a returning node permission to run. That permission comes from the
 committed schedule and its admission checks.
 
+Every copy of one revision holds the same bytes, and a recovery relies on that. Of the copies it
+finds, it compares the lengths and digests of those with the newest revision. When two of them
+differ, nobody can say which one is right, and an older copy would silently undo changes. The
+recovery then uses none of them, the state starts empty, and `SHOW CLUSTER STATUS` names
+`conflicting_checkpoint`. So a copy tells what its owner's state held and nothing about the node
+that saved it. A replica that joined later than another one, was assigned the unit more often or
+restarted in between still keeps an equal copy.
+
 This includes what a former owner saves last. A node that was only out of reach learns of a unit's
 new owner while its own run of the unit still goes on, and that run saves the state of its branches
 and its list of branches once more as it stops. It saves them in the history in which it owned the

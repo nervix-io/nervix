@@ -182,7 +182,6 @@ impl SavingServer {
             MaterializedGeneration::new(
                 lsm,
                 lsm,
-                lsm,
                 row.arrow_schema(),
                 vec![MaterializedGenerationRecord {
                     _identity: None,
@@ -494,3 +493,6 @@ mod asked;
 
 #[path = "empty_copy_tests.rs"]
 mod empty_copies;
+
+#[path = "equal_copy_tests.rs"]
+mod equal_copies;

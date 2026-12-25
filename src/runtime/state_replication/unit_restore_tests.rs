@@ -108,7 +108,7 @@ impl PartitionedRelay {
                 ]),
             });
         }
-        MaterializedGeneration::new(revision, 1, 1, self.rows.clone(), records)
+        MaterializedGeneration::new(revision, 1, self.rows.clone(), records)
             .encode_resident_container(&Executor::default())
             .await
             .assured("a bounded generation encodes")
