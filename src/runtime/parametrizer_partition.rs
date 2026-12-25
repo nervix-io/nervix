@@ -75,7 +75,7 @@ pub(super) use self::{
     transition::{AnnouncedTable, KeyInUse},
 };
 use super::{
-    BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle, NodeSave,
+    BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle,
     OwnershipHandoffFreezeState, PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
     branch_lru_state::{BranchLruSnapshotError, encode_branch_lru_snapshot},
     partition_claims::{ForgetPage, PartitionClaimError, UnitPartitionTransition},

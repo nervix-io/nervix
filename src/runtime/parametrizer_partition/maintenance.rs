@@ -404,7 +404,7 @@ impl Runtime {
             let mut next_snapshot = Instant::now() + snapshot_interval;
             let mut next_tick = None::<Instant>;
             loop {
-                if *node_save.borrow() == NodeSave::Saving {
+                if node_save.borrow().is_saving() {
                     break;
                 }
                 // A tick is due one interval after the last one ended. Any other wake leaves it due
@@ -423,7 +423,7 @@ impl Runtime {
                     _ = capture_ends.changed() => MaintenanceWake::CaptureEnded,
                     () = members_returned(&mut member_returns) => MaintenanceWake::MembersReturned,
                 };
-                if *node_save.borrow() == NodeSave::Saving {
+                if node_save.borrow().is_saving() {
                     break;
                 }
                 let Ok(service) = runtime.branch_partition_service(&subject) else {

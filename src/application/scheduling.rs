@@ -58,6 +58,7 @@ use crate::{
     runtime::OwnershipHandoffError,
 };
 
+mod domains_elsewhere;
 mod settings;
 pub use settings::{ReplicaCount, SchedulingSettings};
 
@@ -1494,12 +1495,7 @@ impl SessionServiceImpl {
     /// this node's executions, so installations end for good before it stops any; terminal
     /// teardown ends the wait of any application that asks for the turn meanwhile.
     async fn save_local_node_for_shutdown(&self) {
-        let save = self.inner.runtime.begin_local_save();
-        let report = self
-            .inner
-            .runtime_admission
-            .save_ending_installations(save, &self.inner.drain_support_shutdown)
-            .await;
+        let report = self.save_beside_other_nodes().await;
         for (domain, cuts) in &report.cuts {
             for cut in cuts.list() {
                 Self::report_shutdown_cut(domain, &cut);
@@ -1527,7 +1523,9 @@ impl SessionServiceImpl {
                 "graceful shutdown ended an ingestor's session and cut the payloads its pause \
                  retained"
             ),
-            // Only a stop that ends at once cuts work in motion, and a save waits for all of it.
+            // A save waits for work in motion. It cuts only what began after its last look: an
+            // attempt of a retry whose destination gave no answer in time, or a relay that took a
+            // batch as the executions were told to stop.
             StopCutReason::Enforcement => warn!(
                 domain = domain.as_str(),
                 entity_kind = %cut.entity.kind.as_ref(),
