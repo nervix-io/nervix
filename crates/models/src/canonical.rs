@@ -3750,7 +3750,7 @@ fn ack_window_to_plexus(window: &AckWindow) -> String {
 }
 
 impl EmitterPublishing<'_> {
-    pub fn to_canonical_plexus(&self) -> String {
+    pub fn to_canonical_plexus_opt(&self) -> Option<String> {
         let retry = |policy: &EmitterRetryPolicy| {
             format!("RETRY POLICY {}", emitter_retry_policy_to_plexus(policy))
         };
@@ -3763,23 +3763,28 @@ impl EmitterPublishing<'_> {
                 )
             };
         match self {
+            EmitterPublishing::None => None,
             EmitterPublishing::ClientAck {
                 window,
                 ack_timeout,
                 retry_policy,
-            } => confirmed("ACK", window, ack_timeout, retry_policy),
+            } => Some(confirmed("ACK", window, ack_timeout, retry_policy)),
             EmitterPublishing::NoAck { retry_policy } => {
-                format!("NO ACK {}", retry(retry_policy))
+                Some(format!("NO ACK {}", retry(retry_policy)))
             }
             EmitterPublishing::BrokerAck {
                 window,
                 ack_timeout,
                 retry_policy,
-            } => confirmed("ACK", window, ack_timeout, retry_policy),
+            } => Some(confirmed("ACK", window, ack_timeout, retry_policy)),
             EmitterPublishing::RequestAck { retry_policy } => {
-                format!("ACK {}", retry(retry_policy))
+                Some(format!("ACK {}", retry(retry_policy)))
             }
         }
+    }
+
+    pub fn to_canonical_plexus(&self) -> String {
+        self.to_canonical_plexus_opt().unwrap_or_default()
     }
 }
 
@@ -3792,10 +3797,10 @@ fn emitter_destination_parts(
 ) -> error_stack::Result<(String, Vec<Clause>), CanonicalPlexusError> {
     let presentation = destination.entity_presentation()?;
     let reference = presentation.reference_to_plexus();
-    let mut clauses = vec![Clause::line(format!(
-        "MODE {}",
-        destination.publishing().to_canonical_plexus()
-    ))];
+    let mut clauses = Vec::new();
+    if let Some(mode) = destination.publishing().to_canonical_plexus_opt() {
+        clauses.push(Clause::line(format!("MODE {mode}")));
+    }
     match body {
         EmitterBody::Codec { codec } => {
             clauses.push(Clause::line(format!("ENCODE USING {}", codec.as_str())))

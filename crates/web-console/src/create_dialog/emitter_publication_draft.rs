@@ -76,19 +76,21 @@ impl PublicationDraft {
 
     #[cfg(test)]
     pub(super) fn from_publication(publication: EmitterPublishing<'_>) -> Self {
-        let retry = publication.retry_policy();
+        let Some(retry) = publication.retry_policy() else {
+            return Self::default();
+        };
         let window = match publication {
             EmitterPublishing::ClientAck { window, .. }
             | EmitterPublishing::BrokerAck { window, .. } => match window {
                 AckWindow::Sequential => WindowDraft::Sequential,
                 AckWindow::Parallel { max } => WindowDraft::Parallel(max.to_string()),
             },
-            EmitterPublishing::NoAck { .. } | EmitterPublishing::RequestAck { .. } => {
-                WindowDraft::Unselected
-            }
+            EmitterPublishing::NoAck { .. }
+            | EmitterPublishing::RequestAck { .. }
+            | EmitterPublishing::None => WindowDraft::Unselected,
         };
         Self {
-            kind: Some(publication.kind()),
+            kind: publication.kind(),
             window,
             ack_timeout: publication.ack_timeout().unwrap_or_default().to_string(),
             retry_backoff: retry.pacing.backoff.clone(),

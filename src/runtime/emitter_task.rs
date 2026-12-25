@@ -100,6 +100,9 @@ pub(in crate::runtime) struct EmitterConnectorContext {
     /// What the host does with the records a transfer that broke had already written, as the
     /// emitter's `ON LOST IN FLIGHT` declares it; absent where no transfer can break partway.
     pub(super) lost_in_flight: Option<nervix_models::LostInFlightAction>,
+    /// The endpoint's Prometheus exposition registry, installed for `PROMETHEUS EXPOSITION`
+    /// emitters from the domain revision's `endpoint_routes`.
+    pub(super) exposition_registry: Option<StdArc<prometheus::Registry>>,
 }
 
 impl EmitterConnectorContext {
@@ -1110,8 +1113,17 @@ impl EmitterTask {
             domain,
             shutdown_tx,
             codecs,
+            endpoint_routes,
             deps,
         } = build;
+        let exposition_registry = match &plan.connector {
+            EmitterConnectorPlan::Prometheus(PrometheusEmitterPlan::Exposition(exposition)) => {
+                endpoint_routes
+                    .get(&exposition.endpoint)
+                    .and_then(|route| route.kind.prometheus_registry().cloned())
+            }
+            _ => None,
+        };
         let EmitterTaskDeps {
             input_schema,
             input_parametrization,
@@ -1383,16 +1395,27 @@ impl EmitterTask {
                 clock: domain_clock.clone(),
                 remote_ack_timing: runtime.remote_ack_timing().clone(),
                 lost_in_flight: plan.lost_in_flight,
+                exposition_registry,
             };
             let _registration = super::emitter_supervision::EmitterTaskRegistration::new(&context);
             let failure_status = context.status.clone();
             let _failure_observation = context
                 .interactions
                 .bind_failure_source(move || failure_status.failures().is_some());
-            let backoff = RuntimeReconnectBackoff::from_policy(
-                plan.retry_policy,
-                runtime.inner.connector_host.retry,
-            );
+            let backoff = match plan.reopen_policy {
+                EmitterReopenPolicy::Retry(policy) => {
+                    RuntimeReconnectBackoff::from_policy(policy, runtime.inner.connector_host.retry)
+                }
+                EmitterReopenPolicy::None => {
+                    matches!(
+                        plan.connector,
+                        EmitterConnectorPlan::Prometheus(PrometheusEmitterPlan::Exposition(_))
+                    )
+                    .then_some(())
+                    .assured("only PROMETHEUS EXPOSITION emitters plan without a reopen policy");
+                    RuntimeReconnectBackoff::default()
+                }
+            };
             let buffer = EmitterBatchBuffer::new(
                 &context,
                 &flush_policy_updates.borrow_and_update(),

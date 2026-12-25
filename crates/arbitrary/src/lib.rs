@@ -158,7 +158,7 @@ mod tests {
                     assert_eq!(emitter.connector.kind(), kind, "{domain:?}");
                     assert!(
                         kind.capabilities()
-                            .accepts_publishing_mode_kind(emitter.connector.publishing().kind()),
+                            .accepts_publishing(emitter.connector.publishing()),
                         "{domain:?} {kind:?}"
                     );
                     assert_eq!(
@@ -172,8 +172,7 @@ mod tests {
                                 .connector
                                 .publishing()
                                 .retry_policy()
-                                .lost_in_flight
-                                .is_some(),
+                                .is_some_and(|policy| policy.lost_in_flight.is_some()),
                             "a current NATS SUBJECT emitter must write its action: {domain:?}"
                         );
                     }

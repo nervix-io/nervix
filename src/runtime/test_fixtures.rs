@@ -2586,6 +2586,7 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         client_stop: nervix_connector::ClientReceiveStop::default(),
         cut_report: Arc::default(),
         lost_in_flight: None,
+        exposition_registry: None,
         runtime,
         clock: test_domain_clock(&domain),
         domain,

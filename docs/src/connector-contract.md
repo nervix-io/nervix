@@ -3973,7 +3973,7 @@ the emitter's transient error that `DESCRIBE EMITTER` shows and as an error even
 | NATS SUBJECT | Nothing after a write whose connection flushed; after a failed or timed-out write, its pending count and connection expectation until the client's buffer is settled | Drains and flushes the Core NATS client by the deadline, then verifies the pending write's connection. A connection change fails finish with the uncertain record count; a driver failure retains its typed cause; an expired deadline reports the pending count. Only a flush on the expected connection answers Flushed |
 | NATS STREAM | Nothing a completed publish reported delivered: JetStream answers each record | Nothing to send |
 | ZeroMQ | Nothing a publish reported delivered: a completed send has flushed its frame to a peer's socket, and a send that ran out of `timeout_ms` failed its record | Nothing to send |
-| RabbitMQ, Redis Pub/Sub, SQS, Sentry, OTEL, HTTP, Syslog, ClickHouse, Postgres, MySQL, MongoDB, client emitters | Nothing: a publish returns once its transport answered for or wrote each record | Nothing to send |
+| RabbitMQ, Redis Pub/Sub, SQS, Sentry, OTEL, HTTP, Syslog, ClickHouse, Postgres, MySQL, MongoDB, client emitters, Prometheus exposition | Nothing: a publish returns once its transport answered for or wrote each record (or updated the in-memory exposition series) | Nothing to send |
 | Iceberg | Rows it staged and has not committed, which only a commit publishes | Nothing to send: a stop commits the staged rows before it finishes, and teardown leaves them uncommitted, as [Shutdown And Recovery](./shutdown.md#emitters) describes |
 
 A drop destroys an emitter without a stop and without a finish. The host first removes the
@@ -5453,7 +5453,7 @@ scheduled, so a capped hint reads shorter there.
   The manual sections of [Redis ingestion](./ingestors.md#redis-pubsub) and
   [emission](./emitters.md#redis-pubsub) define the public behavior, and
   [Database client pools](./database-client-pools.md) the bounds.
-- **Prometheus query.** `PROMETHEUS QUERY` is an ingestor; the crate has no emitter. It implements
+- **Prometheus query.** `PROMETHEUS QUERY` is the ingestor entity of the Prometheus crate. It implements
   `IngestorConnector` and `PacedIngestorConnector`. Its plan carries configuration only: the API
   root its client's `addr` names, the statement's query and `MAX BODY SIZE`, and the client's other
   resolved entries. The composition root makes that plan with
@@ -5497,6 +5497,23 @@ scheduled, so a capped hint reads shorter there.
   only mode, and its position class and acknowledgement confirmation are `none`. Of its two quiesce
   modes, `BUFFER` keeps the host polling while the ingestor is paused and `SUSPEND` does not.
   [Prometheus ingestion](./ingestors.md#prometheus) defines the public behavior.
+- **Prometheus exposition.** `PROMETHEUS EXPOSITION` is the emitter entity of the Prometheus crate.
+  It implements `EmitterConnector` and `RowEmitter`, publishes onto a domain `PROMETHEUS ENDPOINT`
+  with no `MODE` clause, no client, no codec, no reopen policy, and single-instance execution
+  (`EmitterInstancingCapability::Single`). Its plan (`PrometheusEmitterPlan::Exposition`) carries
+  the endpoint name, validated metric name, optional non-empty `HELP`, `COUNTER` or `GAUGE` kind,
+  `MAX SERIES` bound, and lowered `VALUES` (`value`) plus optional `LABELS` projections. At open
+  it takes the endpoint's `prometheus::Registry` through `EmitterHost::exposition_registry`
+  (`host_service(listener)`) and registers one per-emitter `Collector` backed by a drop guard so
+  teardown or reopen unregisters cleanly without leaving a stale family or hitting `AlreadyReg`.
+  The emitter task owns a `HashMap` of single-series `IntCounter`/`Counter` and `Gauge` handles
+  carrying `domain`, `emitter`, and the series' user labels as const labels; `publish` updates
+  handles in source order and republishes `Arc<Vec<SeriesHandle>>` through
+  `nervix_primitives::publication::ArcSwap` only when a new series is added. Invalid rows (negative
+  counter increment, null or non-finite value, null label) and `MAX SERIES` overflow are rejected
+  per row without failing infrastructure; `finish` answers `NothingHeld`. Declared bounds: one
+  bounded series table capped by `MAX SERIES` (`RejectNewSeries`), no network waits, and no driver
+  limits. [Prometheus exposition](./emitters.md#prometheus) defines the public behavior.
 - **Sentry event.** `SENTRY EVENT` is an emitter; the crate has no ingestor. It implements
   `EmitterConnector` and `RecordEmitter`, and the composition root asserts at compile time that its
   `KIND` is the vocabulary's event entity. Its plan carries configuration only: the project its
@@ -6040,7 +6057,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
 | `HTTP REQUEST`, `WEBSOCKETS CONNECTION`, `PROMETHEUS QUERY`, `SENTRY EVENT`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `SYSLOG COLLECTOR` | The operation addresses a service endpoint. | Access to the external service. |
 | `ZEROMQ PULL`, `ZEROMQ PUSH` | None. The entity declares that its peer answers nothing: the address locates a peer socket, not a queue, topic or table a lookup could confirm, so `verify_entity` performs no lookup. | None. |
-| `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT`, `SYSLOG LISTENER`, `CLIENT PRODUCER`, `CLIENT CONSUMER` | The operation uses a listener or a Nervix client session. | The listener or session's access rules. |
+| `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT`, `PROMETHEUS EXPOSITION`, `SYSLOG LISTENER`, `CLIENT PRODUCER`, `CLIENT CONSUMER` | The operation uses a listener, a domain exposition endpoint, or a Nervix client session. | The listener, endpoint, or session's access rules. |
 
 The host records each external interaction it owns through the node's connector-interaction metric
 families. The typed outcome used by the data plane also selects the observation. For example, a

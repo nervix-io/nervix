@@ -38,6 +38,7 @@ mod otel;
 )]
 mod plan_properties;
 mod postgres;
+mod prometheus;
 mod pulsar;
 mod rabbitmq;
 mod redis;
@@ -82,6 +83,7 @@ impl EmitterConnectorStarter {
             EmitterConnectorPlan::MySql(MySqlEmitterPlan::Table(plan)) => plan,
             EmitterConnectorPlan::MongoDb(MongoDbEmitterPlan::Collection(plan)) => plan,
             EmitterConnectorPlan::Iceberg(IcebergEmitterPlan::Table(plan)) => plan.as_ref(),
+            EmitterConnectorPlan::Prometheus(PrometheusEmitterPlan::Exposition(plan)) => plan,
         }
     }
 
@@ -147,10 +149,10 @@ mod tests {
     pub(super) fn plan(connector: EmitterConnectorPlan) -> EmitterStartPlan {
         EmitterStartPlan {
             label: connector.kind().connector().keyword().to_ascii_lowercase(),
-            retry_policy: ParsedRetryPolicy {
+            reopen_policy: EmitterReopenPolicy::Retry(ParsedRetryPolicy {
                 backoff: Duration::from_millis(10),
                 max_backoff: Duration::from_millis(100),
-            },
+            }),
             give_up_after: None,
             lost_in_flight: None,
             connector,

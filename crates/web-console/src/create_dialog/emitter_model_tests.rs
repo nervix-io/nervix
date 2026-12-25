@@ -68,6 +68,9 @@ fn destination(entity: &EmitterEntity) -> EmitterDestinationDraft {
         EmitterReference::Client(client) => {
             draft.reference = Some(SelectedReference::chosen(ModelName::from(client.client)))
         }
+        EmitterReference::Endpoint(endpoint) => {
+            draft.reference = Some(SelectedReference::chosen(ModelName::from(endpoint)))
+        }
         EmitterReference::Schema(schema) => {
             draft.reference = Some(SelectedReference::chosen(ModelName::from(schema)))
         }
@@ -151,6 +154,17 @@ fn destination(entity: &EmitterEntity) -> EmitterDestinationDraft {
             draft.catalog = Some(SelectedReference::chosen(client.clone()));
             draft.commit_each = value.commit_each.clone();
             draft.max_commit_size = value.max_commit_size.to_string();
+        }
+        EmitterEntity::Prometheus(PrometheusEmitter::Exposition(value)) => {
+            draft.metric_name = value.metric.name.to_string();
+            draft.metric_help = value.metric.help.clone();
+            draft.metric_kind = Some(match value.metric.kind {
+                PrometheusMetricKind::Counter => MetricChoice::Counter,
+                PrometheusMetricKind::Gauge => MetricChoice::Gauge,
+            });
+            draft.max_series = value.max_series.to_string();
+            draft.values = mappings(&value.values);
+            draft.labels = mappings(&value.labels);
         }
     }
     draft
@@ -484,17 +498,17 @@ fn assert_publication(
     window: &str,
     lost_in_flight: Option<nervix_models::LostInFlightAction>,
 ) {
-    assert_eq!(actual.kind(), mode);
+    assert_eq!(actual.kind(), Some(mode));
     assert_eq!(
         actual.retry_policy(),
-        &EmitterRetryPolicy {
+        Some(&EmitterRetryPolicy {
             pacing: RetryPolicy {
                 backoff: "1ms".to_string(),
                 max_backoff: "1s".to_string()
             },
             give_up_after: Some("10m".to_string()),
             lost_in_flight,
-        }
+        })
     );
     match actual {
         EmitterPublishing::ClientAck { window: actual, .. }
@@ -503,7 +517,9 @@ fn assert_publication(
             (AckWindow::Parallel { max }, "parallel") => assert_eq!(max.get(), 3),
             _ => panic!("the selected ACK window must retain its shape"),
         },
-        EmitterPublishing::NoAck { .. } | EmitterPublishing::RequestAck { .. } => {
+        EmitterPublishing::NoAck { .. }
+        | EmitterPublishing::RequestAck { .. }
+        | EmitterPublishing::None => {
             assert_eq!(window, "none")
         }
     }
@@ -645,7 +661,10 @@ fn rabbitmq_no_ack_requires_an_explicit_action_in_the_form() {
         draft.publication.lost_in_flight = Some(LostInFlightAction::Fail);
         let connector = draft.build().assured("the form has an explicit action");
         assert_eq!(
-            connector.publishing().retry_policy().lost_in_flight,
+            connector
+                .publishing()
+                .retry_policy()
+                .and_then(|policy| policy.lost_in_flight),
             Some(LostInFlightAction::Fail)
         );
     }
@@ -700,7 +719,12 @@ fn a_give_up_after_field_reaches_the_retry_policy_and_an_empty_one_retries_witho
     let limited = draft
         .build()
         .assured("a NO ACK Kafka emitter with a complete retry policy builds");
-    let retry = limited.connector.publishing().retry_policy().clone();
+    let retry = limited
+        .connector
+        .publishing()
+        .retry_policy()
+        .assured("Kafka emitters declare a retry policy")
+        .clone();
     assert_eq!(retry.pacing.backoff, "250ms");
     assert_eq!(retry.pacing.max_backoff, "30s");
     assert_eq!(retry.give_up_after.as_deref(), Some("10m"));
@@ -715,7 +739,7 @@ fn a_give_up_after_field_reaches_the_retry_policy_and_an_empty_one_retries_witho
             .connector
             .publishing()
             .retry_policy()
-            .give_up_after,
+            .and_then(|policy| policy.give_up_after.as_deref()),
         None
     );
 }

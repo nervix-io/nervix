@@ -2893,3 +2893,156 @@ fn a_routing_key_is_an_exact_non_null_non_sensitive_string() {
         );
     }
 }
+
+#[test]
+fn prometheus_exposition_enforces_family_consistency_and_contract_rules() {
+    let domain: DomainName = named("validation");
+    let expression =
+        |text: &str| nervix_plexus::parse_expression(text).expect("the case expression parses");
+    let make_emitter = |name: &str,
+                        metric_name: &str,
+                        help: Option<&str>,
+                        kind: nervix_models::PrometheusMetricKind,
+                        labels: &[&str]| {
+        let mut emitter = kafka_emitter();
+        emitter.name = named(name);
+        emitter.body = nervix_models::EmitterBody::Values;
+        emitter.connector = Box::new(EmitterEntity::Prometheus(
+            nervix_models::PrometheusEmitter::Exposition(
+                nervix_models::PrometheusExpositionEmitter {
+                    endpoint: named("metrics_ep"),
+                    metric: nervix_models::PrometheusExpositionMetric {
+                        name: nervix_models::PrometheusMetricName::parse(metric_name)
+                            .expect("valid metric name"),
+                        help: help.map(str::to_owned),
+                        kind,
+                    },
+                    max_series: std::num::NonZeroU64::new(100).expect("positive max series"),
+                    values: vec![nervix_models::EmitterValueMapping {
+                        column: "value".to_owned(),
+                        expression: expression("1"),
+                    }],
+                    labels: labels
+                        .iter()
+                        .map(|label| nervix_models::EmitterValueMapping {
+                            column: (*label).to_owned(),
+                            expression: expression("input.region"),
+                        })
+                        .collect(),
+                },
+            ),
+        ));
+        emitter
+    };
+
+    let first = make_emitter(
+        "orders_a",
+        "orders_total",
+        Some("Completed orders"),
+        nervix_models::PrometheusMetricKind::Counter,
+        &["region", "status"],
+    );
+    let mut models = ModelIndex::new();
+    models.insert(Model::Emitter(first.clone()));
+
+    // Same family with matching kind, HELP, and label-name set (different order) is accepted.
+    let compatible = make_emitter(
+        "orders_b",
+        "orders_total",
+        Some("Completed orders"),
+        nervix_models::PrometheusMetricKind::Counter,
+        &["status", "region"],
+    );
+    validate_emitter_publishing_contract(
+        &domain,
+        &ModelName::from(&compatible.name),
+        &models,
+        &compatible,
+    )
+    .expect("compatible second emitter sharing a family is accepted");
+
+    // Conflicting kind, HELP, or label names must be refused with PrometheusMetricFamilyMismatch.
+    for conflicting in [
+        make_emitter(
+            "orders_kind",
+            "orders_total",
+            Some("Completed orders"),
+            nervix_models::PrometheusMetricKind::Gauge,
+            &["region", "status"],
+        ),
+        make_emitter(
+            "orders_help",
+            "orders_total",
+            Some("Different help"),
+            nervix_models::PrometheusMetricKind::Counter,
+            &["region", "status"],
+        ),
+        make_emitter(
+            "orders_labels",
+            "orders_total",
+            Some("Completed orders"),
+            nervix_models::PrometheusMetricKind::Counter,
+            &["region"],
+        ),
+    ] {
+        let error = validate_emitter_publishing_contract(
+            &domain,
+            &ModelName::from(&conflicting.name),
+            &models,
+            &conflicting,
+        )
+        .expect_err("conflicting family declaration must be refused");
+        assert!(
+            matches!(
+                error.current_context(),
+                RegistryError::PrometheusMetricFamilyMismatch { .. }
+            ),
+            "expected PrometheusMetricFamilyMismatch, got {error:?}"
+        );
+    }
+
+    // Empty HELP and reserved label names are refused even if constructed directly as a Model.
+    let empty_help = make_emitter(
+        "orders_empty_help",
+        "other_metric",
+        Some(""),
+        nervix_models::PrometheusMetricKind::Gauge,
+        &[],
+    );
+    let error = validate_emitter_publishing_contract(
+        &domain,
+        &ModelName::from(&empty_help.name),
+        &models,
+        &empty_help,
+    )
+    .expect_err("empty HELP must be refused");
+    assert!(matches!(
+        error.current_context(),
+        RegistryError::InvalidConnectorDeclaration {
+            issue: ConnectorDeclarationIssue::EmptyPrometheusHelp,
+            ..
+        }
+    ));
+
+    let reserved_label = make_emitter(
+        "orders_reserved_label",
+        "other_metric",
+        None,
+        nervix_models::PrometheusMetricKind::Gauge,
+        &["domain"],
+    );
+    let error = validate_emitter_publishing_contract(
+        &domain,
+        &ModelName::from(&reserved_label.name),
+        &models,
+        &reserved_label,
+    )
+    .expect_err("reserved domain label must be refused");
+    assert!(matches!(
+        error.current_context(),
+        RegistryError::InvalidConnectorDeclaration {
+            issue: ConnectorDeclarationIssue::InvalidPrometheusLabelName { .. },
+            ..
+        }
+    ));
+}

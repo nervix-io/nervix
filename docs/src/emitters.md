@@ -304,14 +304,16 @@ partition of the new count, and instance `i` of `INSTANCES n` serves the new par
 mod n = i`.
 
 Whether an entity can run several instances is declared by the entity, and the
-[capability reference](connector-capabilities.md) lists it. `CLIENT CONSUMER`, `ICEBERG TABLE` and
-`MQTT TOPIC` emitters run one instance and refuse the clause with their reason, such as
-`ICEBERG TABLE emitters commit through one table writer, so they refuse INSTANCES`:
+[capability reference](connector-capabilities.md) lists it. `CLIENT CONSUMER`, `ICEBERG TABLE`,
+`MQTT TOPIC` and `PROMETHEUS EXPOSITION` emitters run one instance and refuse the clause with
+their reason, such as `ICEBERG TABLE emitters commit through one table writer, so they refuse INSTANCES`:
 
 - a client consumer delivers its rows to application sessions through one consumer stream;
 - an Iceberg emitter stages its rows and commits each snapshot of the table through one writer;
 - an MQTT broker keeps one session per client identifier, so a second connection with the emitter's
-  identifier would take the first one's session over.
+  identifier would take the first one's session over;
+- a Prometheus exposition emitter exposes one metric family under its emitter label, so multiple
+  instances would duplicate its series identity.
 
 `SHOW CREATE EMITTER` writes `INSTANCES` after the input list and leaves the single default
 instance unwritten. `SHOW CLUSTER STATUS` lists each instance as `unit=instance:<i>` with its owner.
@@ -473,6 +475,7 @@ whether they are sent again, counted as delivered or failed.
 | Iceberg | `ACK` | Successful catalog commit |
 | HTTP | `ACK` | Complete successful response headers |
 | Client | `ACK SEQUENTIAL`; `ACK PARALLEL MAX <n>` | A current consumer attempt's explicit application ACK |
+| Prometheus Exposition | None (no `MODE` clause) | The emitter applies each valid row in memory to its exposition series and republishes the snapshot for scraping |
 
 ### Lost in flight
 
@@ -1776,7 +1779,7 @@ Each emitter that writes transport headers declares a
 | `NATS STREAM` | `ordered_repeats`, exact names | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
 | `SQS QUEUE` | `last_wins`, exact names; STRING as String; U8, I8, U16, I16, U32, I32, U64, I64 as Number; BYTES as Binary | one value per name, the last one written for it; the order of names is not declared; a name matches only a name spelled the same, letter case included; a value's exact type decides the type it travels as |
 
-`CLIENT CONSUMER`, `HTTP REQUEST`, `REDIS PUBSUB`, `ZEROMQ PUSH`, `SENTRY EVENT`, `SYSLOG COLLECTOR`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `CLICKHOUSE TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION`, `ICEBERG TABLE` refuse `write_header`: their records write no headers of their own.
+`CLIENT CONSUMER`, `HTTP REQUEST`, `REDIS PUBSUB`, `ZEROMQ PUSH`, `SENTRY EVENT`, `SYSLOG COLLECTOR`, `PROMETHEUS EXPOSITION`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `CLICKHOUSE TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION`, `ICEBERG TABLE` refuse `write_header`: their records write no headers of their own.
 <!-- connector-matrix:emit-headers:end -->
 
 Where an emitter keeps one value per name, a second `write_header` whose name is a string literal equal,
@@ -5563,13 +5566,97 @@ table that cannot be used as configured, a failure to open the emitter, or an an
 not name. Rows the emitter staged give up together, as a batch failure whose report names no row,
 as [Giving up](#giving-up) describes.
 
+### Prometheus
+
+<!-- connector-matrix:emit-prometheus-exposition:start -->
+```plexus,ignore
+CREATE PROMETHEUS EXPOSITION EMITTER <name>
+  FROM <relay>
+  TO <endpoint>
+  (METRIC 'orders_total' HELP 'Completed orders' COUNTER | METRIC 'queue_depth' HELP 'Queue depth' GAUGE)
+  (MAX SERIES 10000)
+    VALUES { '<field>' = <expression>, ... }
+  [LABELS {'region' = region}]
+  <construction>
+  FLUSH IMMEDIATE;
+```
+
+Angle brackets and alternatives form a synopsis; option values shown are declared examples. This entity takes no MODE clause.
+
+| Capability | Declaration |
+| --- | --- |
+| Reference | PROMETHEUS endpoint |
+| Locator and validation rule | Not offered: The referenced PROMETHEUS ENDPOINT owns the host and path scraped by Prometheus, and METRIC names the exposed metric family; this body has no separate external-name locator. |
+| Modes (complete bodies after MODE) | None (no MODE clause) |
+| Options in statement order | `METRIC 'orders_total' HELP 'Completed orders' COUNTER` (composed clause); `METRIC 'queue_depth' HELP 'Queue depth' GAUGE` (composed clause); required<br>`MAX SERIES 10000` (positive count); required<br>`LABELS {'region' = region}` (named expressions); optional; omitted when unset |
+| Headers | Not offered: Exposition metrics carry labeled numeric samples in Prometheus text format on a domain PROMETHEUS ENDPOINT; transport headers are not a per-record mapping. |
+| Connector events | None declared. |
+| Instancing | single: expose one metric family per emitter |
+| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
+| BATCH | unavailable: update in-memory exposition series directly |
+| Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
+| Batch transformation required | no |
+| Envelope | Not offered: This implementation updates in-memory Prometheus series directly from VALUES and LABELS; it declares no per-record envelope clauses. |
+| PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; metric values and labels are declared in VALUES and LABELS. |
+| External code (`error.external_code`) | Not offered: Rows are validated and applied in memory to the endpoint's Prometheus registry; no external service answers with a code. |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
+| Buffers | the series held for exposition: set by MAX SERIES; when full, rejects a row that would create a new series under the emitter's message-error policy; existing series keep updating |
+| Network waits | The connector waits on no network peer of its own. |
+| Driver limits | None declared. |
+| Stalled-peer checks | None: no client deadline key bounds a wait. |
+
+See the [PROMETHEUS EXPOSITION capability and mirror reference](connector-capabilities.md#prometheus-exposition-emit).
+<!-- connector-matrix:emit-prometheus-exposition:end -->
+
+```plexus
+CREATE VHOST telemetry telemetry.example.com;
+CREATE PROMETHEUS ENDPOINT orders_metrics ON telemetry PATH '/metrics';
+
+CREATE PROMETHEUS EXPOSITION EMITTER orders_total
+  FROM orders
+  TO orders_metrics
+  METRIC 'orders_total' HELP 'Completed orders' COUNTER
+  MAX SERIES 10000
+  VALUES { 'value' = 1 }
+  LABELS { 'region' = input.region, 'status' = input.status }
+  FLUSH IMMEDIATE
+  ON REJECTED ERROR LOG;
+```
+
+A `PROMETHEUS EXPOSITION EMITTER` exposes `COUNTER` or `GAUGE` series on a domain
+`PROMETHEUS ENDPOINT` so Prometheus can scrape them in text exposition format. It names an
+endpoint (`TO <endpoint>`), takes no client, no codec, no `MODE`, no `BATCH`, and no `INSTANCES`.
+
+- `METRIC '<name>' [HELP '<text>'] (COUNTER | GAUGE)` declares the metric family name (validated
+  against `[a-zA-Z_:][a-zA-Z0-9_:]*`), optional non-empty `HELP` text, and metric kind. When
+  `HELP` is omitted, no `# HELP` line is emitted. Multiple exposition emitters in the same domain
+  may share a metric family name only when their kind, `HELP`, and label names agree.
+- `MAX SERIES <n>` bounds the number of distinct label sets the emitter holds in memory. A row
+  that would introduce a new label set beyond `MAX SERIES` is rejected as a `LIMIT` message error
+  under the emitter's error arms rather than failing the emitter.
+- `VALUES { 'value' = <expression> }` accepts an integer-family or `F64` expression. Counters add
+  each non-negative value (`inc_by`); gauges replace the series value (`set`, last row wins within
+  a write). Null values, non-finite floats (`NaN`, infinities), and negative counter increments are
+  rejected as `VALIDATION` message errors.
+- `LABELS { '<name>' = <expression>, ... }` is optional and accepts `STRING` expressions only,
+  with no implicit stringification. Every label name must match `[a-zA-Z_][a-zA-Z0-9_]*`;
+  `__`-prefixed names as well as `domain` and `emitter` are refused at `CREATE` and `ALTER`.
+  Nervix attaches `domain` and `emitter` automatically to every exposed series. A row with a null
+  label value is rejected as a `VALIDATION` message error. Because the endpoint is unauthenticated
+  external emission, sensitive expressions in `VALUES` or `LABELS` require explicit leakage.
+- Series are held only on the node that owns the emitter unit; scraping the endpoint on another
+  live node in the domain returns an empty exposition for that emitter. Closing or dropping the
+  emitter unregisters its collector from the endpoint registry so no stale family remains.
+
 ## Codec Behavior On Emission
 
 `ENCODE USING <codec>` follows the emitter it encodes for, because whether a codec applies is a
 property of the emitter. Kafka, Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ, SQS and Sentry publish an
 encoded payload and require it. ClickHouse, Postgres, MySQL, and MongoDB map columns with `VALUES`
 and do not take a codec. OTEL maps signal fields and attributes with `VALUES` and takes no codec.
-Iceberg writes typed records and takes none.
+Iceberg writes typed records and takes none. Prometheus exposition maps `VALUES` and `LABELS`
+directly and takes no codec.
 
 JAQ-native codecs can reshape outbound payloads with `ON EMITTING` before writing the selected
 format:
@@ -5660,6 +5747,7 @@ out the additional mode- and transport-specific duplicate and loss conditions.
 | MySQL | Retry after an ambiguous transaction result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a committed insert can survive a crash before Nervix observes success | `ON CONFLICT` |
 | MongoDB | Retry after a write the server never answered, lost ACK, or attached sibling failure; a failed write concern adds none, since its retry carries only the documents the write left unresolved | Any failure after detached relay acceptance; a committed write can survive a crash before Nervix observes success; a document the server applied under a write concern it could not satisfy is delivered, and lost if the deployment later rolls the write back | `ON CONFLICT` |
 | Iceberg | Redelivery after a lost ACK, an attached sibling failure, or an emitter that ended before a retry learned whether the catalog applied its commit; appends repeat rows | Crash before catalog commit loses staged work unless the attached ingestor redelivers; detached mode accepts that loss | None; appends are not idempotent |
+| Prometheus Exposition | Redelivery after a lost upstream ACK or attached sibling failure increments a counter again (gauges overwrite with the latest value) | Process crash or teardown clears in-memory series on that node; detached mode does not hold upstream ACKs | Gauges overwrite the series value; counters are additive |
 
 The [publishing-mode table](#publishing-modes) names each transport's exact completion point.
 `ATTACHED` waits only for that declared point and cannot make an earlier `NO ACK` boundary durable.
