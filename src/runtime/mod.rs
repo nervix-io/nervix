@@ -503,7 +503,7 @@ pub(crate) use deduplicator_archive::{
     restored_keyspace_bytes,
 };
 use domain_clock::{
-    DomainCadenceOccurrence, DomainCadenceStart, LogicalDeadline,
+    DomainCadenceOccurrence, DomainCadenceStart, DomainStopping, LogicalDeadline,
     checked_add_duration_to_timestamp, wait_for_branch_deadline,
 };
 #[cfg(test)]
@@ -622,7 +622,7 @@ use kafka_offset_state::{
 pub(crate) use local_drain::LocalDomainDrainStatus;
 use local_drain::LocalIntake;
 use local_save::NodeSave;
-pub(crate) use local_save::{EndedSave, LocalSave, LocalSaveReport};
+pub(crate) use local_save::{DomainsElsewhere, EndedSave, LocalSave, LocalSaveReport};
 use lookup_hash_map::{
     LookupHashMapCall, LookupHashMapCallKey, collect_program_field_refs,
     compile_lookup_hash_map_calls, rewrite_lookup_hash_map_program,
@@ -727,7 +727,8 @@ pub(in crate::runtime) use relay_channel::{
     RelayTryRecv,
 };
 use relay_interaction::{
-    RelayInteraction, RelayInteractionCommand, RelayInteractionEvent, RelayInteractionInput,
+    RelayInteraction, RelayInteractionCommand, RelayInteractionEvent, RelayInteractionFailure,
+    RelayInteractionInput,
 };
 use relay_processor_node::RelayProcessorError;
 pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};

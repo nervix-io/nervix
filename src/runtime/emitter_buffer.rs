@@ -1014,7 +1014,7 @@ impl EmitterPublishBatch {
         self.batch.message_count()
     }
 
-    fn unresolved_messages(&self) -> u64 {
+    pub(super) fn unresolved_messages(&self) -> u64 {
         let mut messages = 0;
         for row in &self.rows {
             if !row.is_resolved() {
@@ -1072,7 +1072,7 @@ impl EmitterPublishBatch {
     /// Fails every acknowledgement this batch still owes with `reason`, because nothing will
     /// answer it otherwise: the emitter's task ends with the batch, or the batch's source branch
     /// retired.
-    fn fail_owed(&self, reason: &str) {
+    pub(super) fn fail_owed(&self, reason: &str) {
         for (row, acks) in self.batch.acks.iter().enumerate() {
             if BufferedRow::owes(&self.rows, row) {
                 acks.no_ack(reason);
@@ -1500,6 +1500,8 @@ impl EmitterBatchBuffer {
         self.cadence.deadline()
     }
 
+    /// Takes `batch` in and answers whether the buffer has reached its size boundary. A failure
+    /// takes nothing in, so the caller still owns the batch it passed and handles it once.
     pub(super) fn push(
         &mut self,
         context: &EmitterConnectorContext,
@@ -1508,8 +1510,8 @@ impl EmitterBatchBuffer {
         let Some(flush_policy) = self.flush_policy else {
             return Err(Report::new(EmitterRuntimeError::FlushPolicyNotInitialized));
         };
-        self.retain(batch);
         self.arm_cadence(context, flush_policy)?;
+        self.retain(batch);
         // What the batches keep for their error routes has an allowance of its own, so a buffer
         // holds at most about twice the bound, and batching changes only where the kept rows
         // outweigh the records the emitter publishes.

@@ -18,6 +18,7 @@ use std::num::NonZeroUsize;
 
 use arch_into::ArchInto as _;
 use error_stack::Report;
+use meticulous::OptionExt as _;
 use nervix_execution::{
     Attempt, BudgetedBuffer, Cancellation, ChargedBytes, CpuForm, CpuSemaphore, Executor,
     MemoryClass, Reservation,
@@ -60,9 +61,48 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0xfa, 0xfc, 0xb8, 0xb3, 0x5b, 0xb2, 0x51, 0x36, 0x23, 0xfc, 0xf3, 0x81, 0x8a, 0xce, 0x80, 0xc7,
-    0x4e, 0x62, 0x21, 0xad, 0x29, 0x50, 0x58, 0x13, 0xbe, 0x80, 0x66, 0xc3, 0x17, 0x5c, 0xcd, 0x78,
+    0x2a, 0xe3, 0x8f, 0x5a, 0xe4, 0xb8, 0x43, 0xdf, 0xb7, 0x29, 0x45, 0xbb, 0x51, 0x85, 0x12, 0x4b,
+    0xc9, 0x5c, 0x8c, 0xd0, 0xef, 0x05, 0x0b, 0x1f, 0x9e, 0x25, 0x73, 0x14, 0x79, 0x74, 0x14, 0xf9,
 ]);
+
+/// A request's place among the requests of its joint stream, by which its answer names it.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct JointRequestNumber(u64);
+
+impl JointRequestNumber {
+    /// The number of a stream's first request.
+    pub(crate) const FIRST: Self = Self(0);
+
+    /// The number of the request after this one.
+    pub(crate) fn next(self) -> Self {
+        let next = self
+            .0
+            .checked_add(1)
+            .assured("no stream lives long enough to carry 2^64 requests");
+        Self(next)
+    }
+}
+
+/// One frame the asking node writes on a joint stream.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) enum JointAsk {
+    /// One request, numbered in the order the asking node sends them.
+    Request {
+        number: JointRequestNumber,
+        request: crate::request::RequestEnvelope,
+    },
+    /// The caller of the request with this number stopped waiting for its answer, so whatever still
+    /// works on it may stop. An answer that was already on its way crosses this frame.
+    Withdrawn { number: JointRequestNumber },
+}
+
+/// One frame the answering node writes on a joint stream: the answer to one request, in the order
+/// in which the requests' own work ends.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct JointAnswer {
+    pub(crate) number: JointRequestNumber,
+    pub(crate) result: Result<Vec<u8>, crate::request::RemoteRequestFailure>,
+}
 
 /// The first message of every connection: who dials, for which pool, and everything the dialing
 /// node brings to the cluster.
@@ -668,6 +708,10 @@ mod admission_tests;
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 #[path = "wire_admission_properties.rs"]
 mod admission_properties;
+
+#[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
+#[path = "wire_joint_properties.rs"]
+mod joint_properties;
 
 #[cfg(all(test, feature = "turmoil"))]
 mod simulation_checks {

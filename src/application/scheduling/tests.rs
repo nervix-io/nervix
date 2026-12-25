@@ -14,7 +14,8 @@
 use std::collections::BTreeSet;
 
 use nervix_models::{
-    ClusterNodeName, DomainName, Model, ModelKind, ScheduledDomain, WasmStateGenerations,
+    ClusterNodeName, ClusterSchedule, DomainName, Model, ModelKind, NodeSchedule, ScheduledDomain,
+    WasmStateGenerations,
 };
 use nonzero_ext::nonzero;
 
@@ -671,9 +672,8 @@ fn a_unit_with_every_replica_asked_for_keeps_its_assignment() {
     );
 }
 
-#[test]
-fn server_intakes_follow_live_membership_through_schedule_reconciliation() {
-    let domain = named::<DomainName>("payments");
+/// An ingestor of an HTTP endpoint, which runs on every node of `nodes`.
+fn endpoint_intake(nodes: Vec<ClusterNodeName>) -> NodeSchedule {
     let template = scheduled_node("source", ModelKind::Ingestor);
     let Model::Ingestor(mut ingestor) = template.node.config.as_ref().clone() else {
         panic!("the fixture creates an ingestor");
@@ -692,15 +692,73 @@ fn server_intakes_follow_live_membership_through_schedule_reconciliation() {
             )),
             codec: named("event_codec"),
         });
+    NodeSchedule::new(Model::Ingestor(ingestor), template.node.schema_fingerprint)
+        .placed_on(nodes.first().cloned(), nodes)
+}
+
+/// A stopping node's save asks which domains the nodes that stay run a part of: only those go on
+/// without it. An endpoint's ingestor runs on every node, so it says nothing about where the rest
+/// of its domain runs.
+#[test]
+fn a_domain_goes_on_where_a_staying_node_runs_a_part_of_it() {
+    let staying = BTreeSet::from([node_named("node-2"), node_named("node-3")]);
+    let every_node = vec![
+        node_named("node-1"),
+        node_named("node-2"),
+        node_named("node-3"),
+    ];
+    let schedule = [
+        ScheduledDomain::new(
+            named("ends_here"),
+            vec![
+                endpoint_intake(every_node.clone()),
+                scheduled_node_on("deliver", ModelKind::Emitter, "node-1"),
+            ],
+            Vec::new(),
+        ),
+        ScheduledDomain::new(
+            named("only_its_replicas_stay"),
+            vec![
+                scheduled_node("count", ModelKind::Deduplicator)
+                    .placed_on(Some(node_named("node-1")), every_node.clone()),
+            ],
+            Vec::new(),
+        ),
+        ScheduledDomain::new(
+            named("reads_on_a_staying_node"),
+            vec![
+                scheduled_node_on("read", ModelKind::Ingestor, "node-3"),
+                scheduled_node_on("deliver", ModelKind::Emitter, "node-1"),
+            ],
+            Vec::new(),
+        ),
+        ScheduledDomain::new(
+            named("runs_on_a_node_that_left"),
+            vec![scheduled_node_on("read", ModelKind::Ingestor, "node-4")],
+            Vec::new(),
+        ),
+        ScheduledDomain::new(named("runs_nothing"), Vec::new(), Vec::new()),
+    ]
+    .into_iter()
+    .collect::<ClusterSchedule>();
+
+    assert_eq!(
+        super::domains_elsewhere::domains_run_on(&schedule, &staying),
+        BTreeSet::from([named::<DomainName>("reads_on_a_staying_node")])
+    );
+    assert_eq!(
+        super::domains_elsewhere::domains_run_on(&schedule, &BTreeSet::new()),
+        BTreeSet::new(),
+        "no domain goes on once no other node stays"
+    );
+}
+
+#[test]
+fn server_intakes_follow_live_membership_through_schedule_reconciliation() {
+    let domain = named::<DomainName>("payments");
     let desired = ScheduledDomain::new(
         domain,
-        vec![
-            nervix_models::NodeSchedule::new(
-                Model::Ingestor(ingestor),
-                template.node.schema_fingerprint,
-            )
-            .placed_on(Some(node_named("node-2")), vec![node_named("node-2")]),
-        ],
+        vec![endpoint_intake(vec![node_named("node-2")])],
         Vec::new(),
     );
     let live = [

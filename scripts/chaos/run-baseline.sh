@@ -37,7 +37,7 @@ Required:
 
 Options:
   --binding-image IMAGE  Already-built Python binding image of the same source revision;
-                         required by the binding-endpoints scenario.
+                         required by the scenarios binding-endpoints and crowded-links.
   --nodes 1|3            Cluster topology (default: 3).
   --records N            Finite fixture size, 1..1000; mixed-instability 1..20000 and by default
                          twice its planned timeline plus 15 minutes of records (default: ${record_count}).
@@ -213,6 +213,8 @@ declare -A scenario_verdict_symptoms=(
         changed-records unexpected-records'
     [crowded-relays]='duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
+    [crowded-links]='lost-confirmations lost-submissions duplicate-records missing-records
+        changed-records unexpected-records'
     [many-rows]='duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
     [hostname-handover]='statement-refused mixed-routes hostname-gap released-routes-kept
@@ -398,6 +400,11 @@ while [[ "$#" -gt 0 ]]; do
             elif [[ "${scenario}" == many-rows ]]; then
                 # The load, one record a second, outlasts the settle bound, which an image that
                 # loses the bursts uses up. The final boundary ends the load early.
+                record_count=1000
+                overall_timeout=1200
+            elif [[ "${scenario}" == crowded-links ]]; then
+                # The load, one record a second, outlasts the client, which gives an answer that
+                # never comes two minutes. The final boundary ends the load early.
                 record_count=1000
                 overall_timeout=1200
             elif [[ "${scenario}" == slow-replica ]]; then
@@ -695,11 +702,10 @@ if [[ -n "${replay_dir}" ]]; then
 fi
 
 [[ -n "${image_ref}" ]] || setup_error '--image is required and must name an already-built Nervix image'
-if [[ -n "${binding_image_ref}" && "${scenario}" != binding-endpoints ]]; then
-    setup_error '--binding-image applies only to binding-endpoints'
-fi
-if [[ "${scenario}" == binding-endpoints && -z "${binding_image_ref}" ]]; then
-    setup_error 'binding-endpoints requires --binding-image'
+if binding_image_used_by "${scenario}"; then
+    [[ -n "${binding_image_ref}" ]] || setup_error "${scenario} requires --binding-image"
+elif [[ -n "${binding_image_ref}" ]]; then
+    setup_error "--binding-image applies only to ${binding_image_scenarios[*]}"
 fi
 case "${scenario}" in
     hostname-handover) ;;
@@ -708,6 +714,7 @@ case "${scenario}" in
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | database-failure | credential-renewal) ;;
     slow-replica) ;;
     many-rows) ;;
+    crowded-links) ;;
     held-rows | backup-moving-keys) ;;
     kept-connections | kept-records | node-file-failure) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
@@ -797,6 +804,7 @@ case "${scenario}" in
     repartition | database-failure | node-file-failure | credential-renewal) recovery_scenario=true ;;
     slow-replica) recovery_scenario=true ;;
     many-rows) recovery_scenario=true ;;
+    crowded-links) recovery_scenario=true ;;
     held-rows) recovery_scenario=true ;;
     kept-connections | kept-records) recovery_scenario=true ;;
 esac
@@ -832,6 +840,7 @@ case "${scenario}" in
     baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | parameter-live | acknowledgements | inferencer-errors | state-defaults | credential-renewal | crowded-relays) uses_pumba=false ;;
     slow-replica) uses_pumba=false ;;
     many-rows) uses_pumba=false ;;
+    crowded-links) uses_pumba=false ;;
     kept-connections | node-file-failure) uses_pumba=false ;;
 esac
 if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != stopped-rate-limit && "${scenario}" != stopped-poll && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != traded-keys && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${scenario}" != kept-connections && "${node_count}" != 3 ]]; then
@@ -1163,7 +1172,8 @@ export CHAOS_PROBE_IMAGE="${chaos_probe_image}"
 export CHAOS_PUMBA_IMAGE="${chaos_pumba_image}"
 export CHAOS_NETTOOLS_IMAGE="${chaos_nettools_image}"
 export CHAOS_PYTHON_IMAGE="${chaos_python_image}"
-# Compose validates even inactive services; the binding profile is enabled only with its image.
+# Compose validates even inactive services; a profile with a client service is enabled only with the
+# binding image.
 export CHAOS_BINDING_IMAGE="${image_ref}"
 export CHAOS_POSTGRES_IMAGE="${chaos_postgres_image}"
 export CHAOS_OBJECT_STORE_IMAGE="${chaos_object_store_image}"
@@ -1228,6 +1238,10 @@ case "${scenario}" in
         ;;
     held-rows)
         # One record a second keeps the fixture flowing until the held notifications have left.
+        load_interval_ms=1000
+        ;;
+    crowded-links)
+        # One record a second keeps the bounded fixture flowing until the client has ended.
         load_interval_ms=1000
         ;;
     node-file-failure)
@@ -1626,6 +1640,8 @@ elif [[ "${scenario}" == kept-records ]]; then
     compose_args+=(--file "${script_dir}/compose.kept-records.yaml" --profile kept-records)
 elif [[ "${scenario}" == binding-endpoints ]]; then
     compose_args+=(--profile binding)
+elif [[ "${scenario}" == crowded-links ]]; then
+    compose_args+=(--file "${script_dir}/compose.crowded-links.yaml" --profile crowded-links)
 elif [[ "${scenario}" == hostname-handover ]]; then
     compose_args+=(--profile hostname-handover)
 elif [[ "${scenario}" == lifetimes ]]; then
@@ -2361,15 +2377,18 @@ finish() {
             || "${scenario}" == replaced-state || "${scenario}" == paused-subscriber \
             || "${scenario}" == state-defaults || "${scenario}" == slow-replica \
             || "${scenario}" == credential-renewal || "${scenario}" == crowded-relays \
-            || "${scenario}" == many-rows \
+            || "${scenario}" == many-rows || "${scenario}" == crowded-links \
             || "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-loss ]]; then
             # A graceful stop, the key failures, an observed handoff, a moved partition, a replaced
             # owner, replaced states, a paused subscriber, the state defaults, a slow replica, a
-            # credential renewal, the crowded relays, the many rows and the loss of a WASM replica or
-            # of a reset processor's owner run only on three nodes, and an expected failure is part of
-            # their run.
+            # credential renewal, the crowded relays, the many rows, the crowded links and the loss of
+            # a WASM replica or of a reset processor's owner run only on three nodes, and an expected
+            # failure is part of their run.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${record_count}")"
+            if [[ "${scenario}" == crowded-links ]]; then
+                reproducer+="$(printf ' --binding-image %q' "${tool_image_ids[binding]:-${binding_image_ref}}")"
+            fi
             if ((${#expected_failure_symptoms[@]} > 0)); then
                 reproducer+="$(printf ' --expect-failure %q' "$(IFS=,; printf '%s' "${expected_failure_symptoms[*]}")")"
             fi
@@ -2526,7 +2545,7 @@ finish() {
             local case_directory
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
                 stopped-intake stopped-rate-limit stopped-poll alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch replaced-owner surviving-copy missing-copy equal-copies replaced-replica replaced-state observed-handoff moved-partition relocated-chain traded-keys new-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss crowded-relays capability-roll parameter-return \
-                many-rows \
+                many-rows crowded-links \
                 parameter-live prerequisite-refusal credential-renewal kept-connections kept-records \
                 node-file-failure/upload node-file-failure/replica node-file-failure/restore; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
@@ -3083,7 +3102,7 @@ if [[ "${scenario}" == kept-records ]]; then
     resolve_tool_image mosquitto "${CHAOS_MOSQUITTO_IMAGE}"
 fi
 if [[ -n "${binding_image_ref}" ]]; then
-    command -v python3 >/dev/null || setup_error 'the binding verifier requires Python 3'
+    command -v python3 >/dev/null || setup_error 'the binding controls require Python 3'
     resolve_tool_image binding "${binding_image_ref}"
     export CHAOS_BINDING_IMAGE="${tool_image_ids[binding]}"
 fi
@@ -3150,11 +3169,11 @@ if [[ -n "${binding_image_ref}" ]]; then
         || setup_error 'the installed binding wheel provenance does not match the product source revision'
     update_manifest '.tool_images.binding.provenance = $provenance[0]' \
         --slurpfile provenance "${artifact_dir}/diagnostics/binding-provenance.json"
-    # Keep the existing scenarios independent of host Python. Each binding run qualifies its own
-    # Python oracle even when it adopts the shared verifier record of a suite.
+    # Keep the other scenarios independent of host Python. Each run with a binding image qualifies the
+    # Python clients and their oracle even when it adopts the shared verifier record of a suite.
     run_bounded 30 env PYTHONDONTWRITEBYTECODE=1 \
         "PYTHONPATH=${script_dir}/../..${PYTHONPATH:+:${PYTHONPATH}}" \
-        python3 -m unittest scripts.chaos.tests.test_binding \
+        python3 -m unittest scripts.chaos.tests.test_binding scripts.chaos.tests.test_crowded_links \
         >"${artifact_dir}/diagnostics/binding-controls.txt" 2>&1 \
         || setup_error 'the binding verifier controls failed; see diagnostics/binding-controls.txt'
     update_manifest '.binding_verifier_self_check = {status: "passed", bound_seconds: 30,
@@ -4076,6 +4095,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=many-rows-scenario.sh
         source "${script_dir}/many-rows-scenario.sh"
         run_many_rows
+    elif [[ "${scenario}" == crowded-links ]]; then
+        # shellcheck source=crowded-links-scenario.sh
+        source "${script_dir}/crowded-links-scenario.sh"
+        run_crowded_links
     elif [[ "${scenario}" == hostname-handover ]]; then
         # shellcheck source=hostname-handover-scenario.sh
         source "${script_dir}/hostname-handover-scenario.sh"
@@ -4216,7 +4239,8 @@ ledger_args=()
 # either. The node-settings scenarios crash no node. Their graceful stops or parameter changes
 # retain every accepted payload, so their ledger is strict too, as is a credential renewal's, which
 # only retires connections.
-# The kept connections, kept records and many rows scenarios use their own domains as well.
+# The kept connections, kept records, many rows and crowded links scenarios use their own domains as
+# well.
 if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${backup_graph}" == true || "${recovery_scenario}" == true ]] \
     && [[ "${scenario}" != graceful-stop && "${scenario}" != stopped-intake \
         && "${scenario}" != stopped-poll && "${scenario}" != stopped-rate-limit \
@@ -4231,7 +4255,7 @@ if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}"
         && "${scenario}" != paused-subscriber \
         && "${scenario}" != kept-connections && "${scenario}" != kept-records \
         && "${scenario}" != crowded-relays \
-        && "${scenario}" != many-rows \
+        && "${scenario}" != many-rows && "${scenario}" != crowded-links \
         && "${node_settings_scenario}" != true \
         && "${scenario}" != credential-renewal ]]; then
     ledger_args+=(--allow-replay-duplicates)
