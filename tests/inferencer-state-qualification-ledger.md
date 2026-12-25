@@ -2,12 +2,15 @@
 
 This ledger is the acceptance record for
 [Stateful Inference 09](https://app.clickup.com/t/86bcyakvx) under the
-[stateful ONNX inference epic](https://app.clickup.com/t/86bcyaenx). It names the executable
-evidence for every guarantee [Inferencer State And
+[stateful ONNX inference epic](https://app.clickup.com/t/86bcyaenx), reconciled for named carried
+state (`STATE SCHEMA`, `INITIALIZE` and `SAVE`) by
+[Processor Keys 06](https://app.clickup.com/t/1k5v1m77hx6) under
+[EPIC: Schemaful processor keys and inferencer state](https://app.clickup.com/t/1k5v1m77hgt). It
+names the executable evidence for every guarantee [Inferencer State And
 Recovery](../docs/src/inferencer-state.md#guarantees-and-limits) advertises and the limits of the
-durability contract. Stateful Inference 09 retains the qualification results: the tested
-revisions, the commands, the selection and completion counts, the packaged image digests, the
-sanitizer seeds and the benchmark measurements.
+durability contract. Stateful Inference 09 and Processor Keys 06 retain the qualification results:
+the tested revisions, the commands, the selection and completion counts, the packaged image digests,
+the sanitizer seeds and the benchmark measurements.
 
 Run the public selection with:
 
@@ -30,15 +33,16 @@ just test-bolero inferencer
 just bench-inferencer-state-cluster
 ```
 
-The qualification ran on product source `5d985344268516f20a81194b041d836404370746`. Five later
-changes touch inferencer files and carry their own evidence: the graceful domain stop
-(`538e650f7`), which changed the benchmark helper; the configured backup staging buffer
-(`12f68a6ce`), which changed how inferencer capture and restore reserve their staging memory;
-the change that installs a batch's carried state only once the outputs of its jobs are joined,
-whose owner test the guarantee row it extends names; the change that lets every replica fetch the
-generation it was offered, whose guarantee row names its scenario, owner tests and Shuttle checks;
-and the change that keeps the tensors of a key which comes back to a partition it left, whose
-guarantee row names its scenario and owner tests.
+The original Stateful Inference 09 qualification ran on product source
+`5d985344268516f20a81194b041d836404370746`, followed by the graceful domain stop (`538e650f7`),
+configured backup staging buffer (`12f68a6ce`), joined-job state installation, named carried state
+([Processor Keys 04](https://app.clickup.com/t/1k5v1m77j1m), PR #1953, `7e0066ac69`), replica
+offered-copy catch-up (`5cb09d363c`, PR #2092), and key-ordered state reads (`47baf49208`, PR
+#2081). Combined single-revision requalification for the approved `STATE SCHEMA` / `INITIALIZE` /
+`SAVE` surface ran on `47baf49208` under [Processor Keys 06](https://app.clickup.com/t/1k5v1m77hx6).
+One later change touches inferencer files and carries its own evidence: it keeps the tensors of a
+key which comes back to a partition it left, and its guarantee row names its scenario and owner
+tests.
 
 ## Guarantees and evidence
 
