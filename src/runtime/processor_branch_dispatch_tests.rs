@@ -55,7 +55,7 @@ async fn report_of_dispatched_input(
             domain,
             template: &template,
             domain_clock,
-            held_rows: &continuing_held_rows(),
+            course: &course_that_runs_on(),
             saves: &UnitSaves::default(),
             told_to_end: &CancellationToken::new(),
             stop: &stop,

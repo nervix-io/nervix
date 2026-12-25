@@ -80,6 +80,11 @@ pull consumer an operator provisioned, which acknowledges each delivery. Give th
 ingestor's client a positive `max_pull_bytes` in its `INGESTOR` block. Read
 [Ingestors → NATS](../../../docs/src/ingestors.md#nats) for the client's authentication and TLS
 keys, the consumer checks, the pull byte limit, redelivery and what a stream keeps.
+For an alteration that pauses a push ingestor, read
+[Quiesce Modes](../../../docs/src/ingestors.md#quiesce-modes).
+A graph-only change can reuse its subscription or socket on the same node when the original
+listener has no rate limit. A change that needs a new subscription closes the old one first,
+so check whether the source retains input while neither listener is connected.
 For NATS publication, choose `NATS SUBJECT EMITTER` with `MODE NO ACK` and a required
 `ON LOST IN FLIGHT` action after its retry policy for Core NATS. Choose `RESEND`,
 `ASSUME DELIVERED` or `FAIL`. Choose `NATS STREAM EMITTER` with a provisioned `STREAM`, a literal

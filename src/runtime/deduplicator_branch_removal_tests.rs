@@ -171,7 +171,7 @@ impl DeduplicatorUnit {
             domain: &self.context.domain,
             template: &self.template,
             domain_clock: &self.domain_clock,
-            held_rows: &self.context.held_rows,
+            course: &self.context.course,
             saves: &self.context.saves,
             told_to_end: &CancellationToken::new(),
             stop: &stop,
@@ -184,7 +184,10 @@ impl DeduplicatorUnit {
             input.work,
         )
         .await?;
-        Some(held.input)
+        let HeldInput::Changing(input) = held else {
+            panic!("no partition tells the test unit of a later lifetime of a key it holds");
+        };
+        Some(input)
     }
 
     /// Hands the branch of `key` one record of `user`, and waits until the branch answered it.

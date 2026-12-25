@@ -113,6 +113,24 @@ pub(crate) enum IngestorConnectorStartError {
     },
 }
 
+impl IngestorConnectorPlan {
+    /// A live push listener remains useful to a new graph copy with the same input plan.
+    pub(super) fn retains_listener_during_replacement(&self) -> bool {
+        match self {
+            Self::Nats(NatsIngestorStartPlan::Subject(_))
+            | Self::Redis(RedisIngestorStartPlan::PubSub(_))
+            | Self::Syslog(SyslogIngestorStartPlan::Listener(_))
+            | Self::Websockets(WebsocketsIngestorStartPlan::Connection(_))
+            | Self::ZeroMq(ZeroMqIngestorStartPlan::Pull(_)) => true,
+            Self::Mqtt(MqttIngestorStartPlan::Topic(plan)) => {
+                plan.session == nervix_models::MqttSession::Clean
+                    || plan.qos == nervix_models::MqttQos::Qos0
+            }
+            _ => false,
+        }
+    }
+}
+
 impl RetiringIngestorInput {
     /// The MQTT topic input that is retired, absent when the retired input reads none.
     pub(super) fn mqtt_previous(&self) -> Option<&MqttTopicIngestorStartPlan> {
@@ -330,12 +348,12 @@ impl Runtime {
     fn retire_endpoint_input(&self, retirement: &RetiringIngestorInput) {
         let ingestor = &retirement.previous.ingestor;
         for unit in &retirement.units {
-            self.remove_ingestor_quiescence(
+            drop(self.remove_ingestor_quiescence(
                 &ingestor.domain,
                 &ingestor.name,
                 *unit,
                 IngestorQuiesceEnd::InputRetired,
-            );
+            ));
         }
     }
 
@@ -359,6 +377,19 @@ impl Runtime {
                 ingestor: ingestor.name.clone(),
                 unit: ingestor.unit,
             }));
+        }
+        let replacement_source = match (input, *suspended) {
+            (IngestorInputPlan::Transport(input), false) => Some(&input.source),
+            _ => None,
+        };
+        if let Some(previous) =
+            self.ingestor_quiesce_control(&ingestor.domain, &ingestor.name, ingestor.unit)
+            && previous
+                .listener_replacement
+                .close_if_changed(replacement_source)
+                .await
+        {
+            self.inner.ingestor_statuses.remove(&ingestor.runtime_key());
         }
         let quiesce = self.prepare_ingestor_quiescence(&ingestor.domain, ingestor);
 
@@ -391,9 +422,13 @@ impl Runtime {
         } = self.ingestor_dependencies(ingestor, input).await?;
         match input {
             BoundIngestorInput::Transport { codec, source } => {
+                let listener_source = source
+                    .retains_listener_during_replacement()
+                    .then(|| source.clone());
                 let connector = self.compose_transport(source, ingestor).await?;
                 self.host_ingestor(ingestor, quiesce, dependencies, connector, |host| {
                     connector::RuntimeIngestorHost::new(host, codec)
+                        .with_listener_source(listener_source)
                 });
             }
             BoundIngestorInput::Client { plan, generation } => {

@@ -36,10 +36,9 @@ use nervix_plexus::client_statement::{
     ClientStatement, ClientStatementGrammar, ParsedClientStatement,
 };
 use nervix_primitives::{
-    sync::{Arc, CancellationToken, Mutex, OwnedMutexGuard, StdArc as SharedClientArc, oneshot},
+    sync::{Arc, CancellationToken, Mutex, OwnedMutexGuard, StdArc as SharedClientArc},
     time::{Instant, sleep, uuid_v7},
 };
-use nervix_recovery::Discarded as _;
 use tonic::transport::Channel;
 use url::Url;
 
@@ -2268,25 +2267,12 @@ impl Client {
         work: &'static str,
         restoration: impl Future<Output = T> + Send + 'static,
     ) -> error_stack::Result<T, ClientError> {
-        let poison = &self.inner.events.emitters.poison;
-        let (answer, answered) = oneshot::channel();
-        // The guard stands inside the task that holds the answer, so a panic poisons the session
-        // before the unwinding drops the answer and wakes the caller.
-        let restoration = poison.guard(work, restoration);
-        nervix_primitives::task::spawn(async move {
-            answer
-                .send(restoration.await)
-                .discarded("a restoration runs to its end without the caller that began it");
-        });
-        match answered.await {
-            Ok(restored) => Ok(restored),
-            // The task ended without an answer: its panic poisoned the session, or its runtime
-            // shut down.
-            Err(_) => {
-                poison.check()?;
-                Err(Report::new(ClientError::SessionClosed))
-            }
-        }
+        self.inner
+            .events
+            .emitters
+            .poison
+            .run_to_its_end(work, restoration)
+            .await
     }
 
     /// Makes `exchange` the client's exchange. The installation keeps `guard` until it ends, also
@@ -2390,8 +2376,11 @@ impl Client {
         mode: RecoveryMode,
         deadline: RecoveryDeadline,
     ) -> error_stack::Result<SessionRecovery, ClientError> {
+        let poison = &self.inner.events.emitters.poison;
+        poison.check()?;
         let recovered = 'recovery: {
             let guard = self.reconnect_guard().await;
+            poison.check()?;
             let exchange = self.inner.exchange.lock().await.requests();
             if !matches!(mode, RecoveryMode::Replace) && exchange.pending.lock().is_open() {
                 break 'recovery SessionRecovery::Ready;
@@ -2408,25 +2397,35 @@ impl Client {
             let mut last_error = None;
             loop {
                 nervix_primitives::task::consume_budget().await;
+                poison.check()?;
                 let candidates = self.inner.servers.lock().await.reconnect_candidates();
                 if candidates.is_empty() {
                     break 'recovery SessionRecovery::Unavailable;
                 }
                 for server in candidates {
                     nervix_primitives::task::consume_budget().await;
-                    match nervix_primitives::declare_timer!(
-                        deadline,
-                        "Bounds the wait by the operation's deadline",
-                        nervix_primitives::time::timeout_at(
+                    let attempt = nervix_primitives::select! {
+                        biased;
+                        fatal = poison.poisoned() => return Err(fatal),
+                        attempt = nervix_primitives::declare_timer!(
                             deadline,
-                            self.reconnect_guarded(&server, &guard),
-                        )
-                    )
-                    .await
-                    {
+                            "Bounds the wait by the operation's deadline",
+                            nervix_primitives::time::timeout_at(
+                                deadline,
+                                self.reconnect_guarded(&server, &guard),
+                            )
+                        ) => attempt,
+                    };
+                    match attempt {
                         Ok(Ok(())) => break 'recovery SessionRecovery::Ready,
-                        Ok(Err(report)) => last_error = Some(report),
+                        Ok(Err(report)) => {
+                            if matches!(report.current_context(), ClientError::Fatal { .. }) {
+                                return Err(report);
+                            }
+                            last_error = Some(report);
+                        }
                         Err(_) => {
+                            poison.check()?;
                             return Err(last_error
                                 .unwrap_or_else(|| Report::new(ClientError::RetryDeadline)));
                         }
@@ -2434,11 +2433,16 @@ impl Client {
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if one_round || remaining.is_zero() {
+                    poison.check()?;
                     return Err(
                         last_error.unwrap_or_else(|| Report::new(ClientError::RetryDeadline))
                     );
                 }
-                nervix_primitives::declare_timer!(retry, "Reconnect loop over every known server", setting = "retry-backoff, retry-max-backoff" => sleep(delay.min(remaining))).await;
+                nervix_primitives::select! {
+                    biased;
+                    fatal = poison.poisoned() => return Err(fatal),
+                    () = nervix_primitives::declare_timer!(retry, "Reconnect loop over every known server", setting = "retry-backoff, retry-max-backoff" => sleep(delay.min(remaining))) => {}
+                }
                 let doubled = nervix_primitives::expect_lint!(
                     nervix::hidden_tunable,
                     "the connect retry delay keeps doubling until its repair task decides how it \

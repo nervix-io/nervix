@@ -125,7 +125,7 @@ pre-engagement failure.
 | --- | --- | --- |
 | `DYNAMIC` | `NO_PAUSE` | No execution gate or domain drain. Configuration, listener, or activation work may still be required. |
 | `ENTITY_PAUSE` | One named subgraph, its branch coverage, and admission relay gates | Hold new admission at those boundaries and drain the affected work while unrelated graph traffic continues. |
-| `DOMAIN_PAUSE` | The owning domain | Stop domain intake and generators and drain all attached execution work before publication. |
+| `DOMAIN_PAUSE` | The owning domain | Stop domain intake and generators, drain all attached execution work, and let windows and WASM processors rest before publication. |
 
 The pause requirement is a typed `NO_PAUSE`, `SUBGRAPH`, or `DOMAIN` value. The displayed level is
 derived from that value, so a domain level cannot carry an entity-only scope. A model change's
@@ -416,23 +416,24 @@ receiver-owned identity, adds no pause attempt and extends no lease. Preparation
 participant.
 
 Entity-gate and paused-domain drain replies follow work leaving the nodes they wait for: the
-coordinator asks every node at once, over the [drain exchange](./interconnect.md#drain-exchange).
-A node answers an entity gate once its part drained, and announces its part of a paused domain each
+coordinator asks every node at once, over the [drain exchange](./interconnect.md#drain-exchange). A
+node answers an entity gate once its part drained, and announces its part of a paused domain each
 time it changes, releasing what it holds, until every node's part drained. A node that can hold the
-records an entity gate's ingestors wait for delivers them while a participant waits, and is asked for
-no reading. A node announces nothing of a paused domain
-before it applied the revision that paused the domain on the coordinator, and answering never
-installs runtime state. A domain pause for a change that replaces a reorderer's ordering key, an
-edit of its key schema's fields, names that reorderer in its drain: its branches release the rows
-they hold in the order of the key that admitted them during the drain, while the rest of the domain
-still carries them on, and the replaced execution ends holding none of them. An entity pause that
-replaces the key releases them as the reorderer's unit hands its branches over, before the
-replacement takes input. A pause that ends without the change leaves the reorderer holding its
-rows again. Participant exchanges use their remaining operation budget and the applicable
-transport deadline. Local retry cadence and recovery
-concurrency remain node capabilities.
-[Node Settings](node-settings.md#control-plane-and-session-capabilities) owns these values and
-their change procedures.
+records an entity gate's ingestors wait for delivers them while a participant waits, and is asked
+for no reading. A node announces nothing of a paused domain before it applied the revision that
+paused the domain on the coordinator, and answering never installs runtime state. A paused domain
+that runs windows or WASM processors is asked again after its records settled: they rest then, and
+the drain ends once [none of them has a result under
+way](./data-plane-concurrency.md#a-paused-domain-at-rest). A domain pause for a change that
+replaces a reorderer's ordering key, an edit of its key schema's fields, names that reorderer in its
+drain: its branches release the rows they hold in the order of the key that admitted them during the
+drain, while the rest of the domain still carries them on, and the replaced execution ends holding
+none of them. An entity pause that replaces the key releases them as the reorderer's unit hands its
+branches over, before the replacement takes input. A pause that ends without the change leaves the
+reorderer holding its rows again. Participant exchanges use their remaining operation budget and the
+applicable transport deadline. Local retry cadence and recovery concurrency remain node
+capabilities. [Node Settings](node-settings.md#control-plane-and-session-capabilities) owns these
+values and their change procedures.
 
 The step changes from `UNATTEMPTED` to `APPLYING` when its authoritative effect transition is
 recorded. It becomes `APPLIED` only after required activation, ingestor readiness, handoff, and

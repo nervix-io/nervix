@@ -146,15 +146,20 @@ pub(super) struct ScheduledNodeTask {
     pub(super) change_turn: ChangeTurn,
     /// Where the claimants of the unit's keys take turns for a place among its commands.
     pub(super) claim_turn: ClaimStepTurn,
-    /// Whether the key the unit's held rows were admitted under ends with the unit, which its
-    /// branches read as they stop.
-    pub(super) held_rows: watch::Sender<HeldRowOrdering>,
+    /// What becomes of the unit, for its branches to read.
+    pub(super) course: watch::Sender<UnitCourse>,
     /// Cancelled once a handover or the drop of the processor tells the unit to end.
     pub(super) told_to_end: CancellationToken,
     pub(super) task: JoinHandle<()>,
 }
 
 impl ScheduledNodeTask {
+    /// Tells the unit's branches what becomes of the unit, before whatever makes it so: they stop,
+    /// or their node reads the work they hold, only afterwards.
+    pub(super) fn put_on_course(&self, course: UnitCourse) {
+        course.publish(&self.course);
+    }
+
     /// Tells the unit that it ends, beside the command that ends it: the command reaches the unit
     /// only after the input it holds, and that input may wait for the move of its partition, whose
     /// next owner this node can install only once the unit has ended. A stop needs no such signal,
@@ -163,17 +168,9 @@ impl ScheduledNodeTask {
         self.told_to_end.cancel();
     }
 
-    /// Tells the unit that the key its branches' held rows were admitted under ends with it, so
-    /// each branch releases those rows in that key's order as it stops, before the change that
-    /// replaces the key takes effect.
-    pub(super) fn end_held_row_ordering(&self) {
-        HeldRowOrdering::end(&self.held_rows);
-    }
-
-    /// Takes back an end of the key the unit's branches hold rows under, when the domain runs on
-    /// without the change that announced it: they hold their rows again.
-    pub(super) fn continue_held_row_ordering(&self) {
-        HeldRowOrdering::resume(&self.held_rows);
+    /// The course the unit is on.
+    pub(super) fn current_course(&self) -> UnitCourse {
+        *self.course.borrow()
     }
 
     pub(super) async fn abort_and_join(&mut self) {
@@ -185,9 +182,13 @@ impl ScheduledNodeTask {
     /// until it has: the task takes no further input, every branch releases what it holds as
     /// done, and the task answers what was released and ends. Only a task that can no longer
     /// answer fails it, and it is aborted then.
+    ///
+    /// The unit's course says so first. The task answers a drop only once its running steps have
+    /// ended, and one of them can wait for a relay to take what a removed branch still sends.
     pub(super) async fn discard(
         mut self,
     ) -> error_stack::Result<entity_drop::DiscardedWorkCounts, ScheduledNodeHandoffError> {
+        self.put_on_course(UnitCourse::Dropped);
         self.tell_to_end();
         let (response, receiver) = oneshot::channel();
         if self
@@ -299,6 +300,39 @@ mod tests {
             error_arms: nervix_models::ErrorArms::NONE,
             filter_where: None,
         })
+    }
+
+    /// A unit answers a drop only once its running steps have ended, and one of them can wait for a
+    /// relay to take what a removed branch still sends. The unit's course ends that wait, so it says
+    /// that the unit is dropped by the time the command reaches the unit.
+    #[nervix_primitives::test]
+    async fn a_drop_puts_its_unit_on_its_course_before_it_commands_the_unit() {
+        let (commands, mut commanded) = mpsc::channel(1);
+        let (reads, _unread) = mpsc::channel(1);
+        let (course, observed) = watch::channel(UnitCourse::RunsOn);
+        let task = nervix_primitives::task::spawn(async move {
+            let Some(ProcessorNodeCommand::Discard { response }) = commanded.recv().await else {
+                panic!("a drop has its unit discard what it holds");
+            };
+            assert_eq!(UnitCourse::current(&observed), UnitCourse::Dropped);
+            response
+                .send(entity_drop::DiscardedWorkCounts::default())
+                .assured("the drop waits for its unit's answer");
+        });
+        let unit = ScheduledNodeTask {
+            commands,
+            reads,
+            change_turn: ChangeTurn::default(),
+            claim_turn: ClaimStepTurn::default(),
+            course,
+            told_to_end: CancellationToken::new(),
+            task,
+        };
+        let released = unit
+            .discard()
+            .await
+            .assured("the unit answers the drop and ends");
+        assert_eq!(released, entity_drop::DiscardedWorkCounts::default());
     }
 
     #[test]
