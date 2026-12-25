@@ -72,14 +72,17 @@ impl Runtime {
                 .parametrizer_partitions
                 .get(&key)
                 .map(|installed| installed.value().clone());
-            if let Some(installed) = installed {
-                if Arc::ptr_eq(&installed, &service) {
+            if let Some(installed) = &installed {
+                if Arc::ptr_eq(installed, &service) {
                     continue;
                 }
-                self.retire_parametrizer_partition_service_handle(installed, false)
+                // The branches' parts on this node stay with the branches, so the service that goes
+                // back into place takes those the one it replaces holds now.
+                service.adopt_parts_of(installed);
+                self.retire_parametrizer_partition_service_handle(installed.clone(), false)
                     .await;
             }
-            let staged = (key.clone(), service.subject.epoch);
+            let staged = (key, service.subject.epoch);
             let was_staged = self
                 .inner
                 .previous_parametrizer_partitions
@@ -95,9 +98,7 @@ impl Runtime {
                 }
             }
             let has_owner = service.owner.lock().await.is_some();
-            self.inner
-                .parametrizer_partitions
-                .insert(key, service.clone());
+            self.install_partition_service(&service, installed.as_deref());
             if was_staged {
                 self.inner.previous_parametrizer_partitions.remove(&staged);
             }

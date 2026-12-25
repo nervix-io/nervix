@@ -255,6 +255,7 @@ async fn a_replaced_service_hands_its_parts_to_the_next() {
         named("node-2"),
         RelayPartitioning::Whole,
         2,
+        replaced.freeze.clone(),
         Some(&*replaced),
     );
     unit.follower

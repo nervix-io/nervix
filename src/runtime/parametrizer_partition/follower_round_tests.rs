@@ -308,6 +308,7 @@ pub(super) fn service(owner: Option<ParametrizerPartition>) -> Arc<ParametrizerP
         owning(),
         RelayPartitioning::Whole,
         1,
+        Default::default(),
         None,
     )
 }

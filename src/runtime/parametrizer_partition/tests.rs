@@ -35,6 +35,7 @@ fn promoted_owner_replaces_a_followers_newer_but_obsolete_table() {
         lost_owner.clone(),
         RelayPartitioning::Whole,
         1,
+        Default::default(),
         None,
     );
     assert!(

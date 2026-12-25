@@ -289,7 +289,7 @@ Every public method of a handle hands over one service:
 | `pool` | `pool::<K>` | Emitter | The pooled client the host leased for the emitter, as the [pooled-client service](#the-pooled-client-service) describes. |
 | `domain_offsets` | `domain_offsets` | Ingestor | The offsets an ingestor's domain keeps for it: a Kafka ingestor in `DOMAIN` offset mode reads, replaces and commits them, and registers for the next change of the partitions the cluster commits for it, through `DomainOffsets`, which the contract defines. |
 | `session_retirement` | `session_retirement` | Ingestor | The retirement an instance owes the broker session it resumes, which the cluster committed with the alteration that left the session holding a subscription the replacement does not declare. An MQTT topic ingestor takes it once when it opens, retires the session unless the handle says the host already did, records the retirement through `SessionRetirement` and only then subscribes, as [MQTT session retirement](#mqtt-session-retirement) describes. |
-| `listener` | `listener_bind_addr` | Ingestor | The address a listener of this node binds for the one its client configures. Only the test harness gives a node another address than the configured one; `SYSLOG LISTENER` takes it when it opens and binds it on every resume. |
+| `listener` | `listener_bind_addr` | Ingestor | The address this node's listener binds. The service returns the client's configured address, with a per-node override available to the test harness. `SYSLOG LISTENER` takes the address at `open` and uses it whenever `resume` needs to bind a socket. |
 | `signaling` | `signaling_protocol::<P>` | Ingestor | The signaling protocol the host compiled for an ingestor that names one, as the shared value its connector reads. |
 | `signaling` | `deliver_data` | WebSocket signaling session | Delivery of one accepted text or binary frame, including any reply the host owes on that socket. |
 
@@ -496,7 +496,7 @@ Every ingestor entity declares how the host runs all of its ingestors, and the g
 | --- | --- |
 | Execution | Whether the node a unit is scheduled on runs it, or every live node, because each binds a listener of its own: `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT` and `SYSLOG LISTENER`. |
 | Drive | Which host loop drives the connector: the broker loop reads one batch after another, the paced loop polls on the statement's `EVERY`, this node's listeners hand each request over on its own path, or application sessions submit batches. |
-| Flush of a read intake | When an intake the graph acknowledges nothing for leaves its ingest group: with the group, once it is full or idle, after every intake, as for `WEBSOCKETS CONNECTION`, or after every intake of a mode that acknowledges, as for `MQTT TOPIC`. An acknowledged batch dispatched as it is read is always a group of its own. A request is one too, and so is each intake batch of a poll. |
+| Flush of a read intake | When an intake the graph acknowledges nothing for leaves its ingest group: with the group, once it is full or idle, after every intake, as for `WEBSOCKETS CONNECTION`, or after every intake of a mode that acknowledges, as for `MQTT TOPIC`. An acknowledged batch dispatched as it is read is always a group of its own. A request is one too, and so is each intake batch of a poll. What a pause retained leaves its group as an intake nothing is acknowledged for does once it is replayed, and at the latest before the next acknowledged batch; each intake batch retained from a poll is a group of its own again. |
 | First poll and intake batch | Whether a polled entity's first poll is due as soon as its cadence binds (`HTTP REQUEST`) or one period later (`PROMETHEUS QUERY`), and the most messages of one poll that enter the graph together, which the host lowers to the rows one ingest group holds on its node. |
 | Node resolver | Whether the connector resolves every host it dials through its node's resolver. A node that runs without one refuses the start before anything of such a connector runs. |
 
@@ -2640,13 +2640,17 @@ whose configuration their node renders once for all of them, as
 [MQTT's](#shared-instance-configuration) are, each take a plan of their own that shares the rendered
 entries.
 
-The broker, paced and request-scoped loops each drain what their instance's quiesce buffer
-retained once the ingestor resumes, oldest first. A retained payload stays in its buffer, counted
-with its bytes, until its messages enter their ingest group, and the buffer hands out nothing
-behind it until then. The host waits for a data-path permit to unfold retained work. A shutdown or a
-new quiesce interrupts unfolding and returns the payload to the front. Once it leaves the buffer,
-the payload counts as work its execution unit admitted, as a live one does. A payload its codec
-refuses leaves the buffer as a decode rejection.
+The broker, paced and request-scoped loops each drain what their unit's quiesce buffer retained once
+the ingestor resumes, oldest first and before they read on. The buffer lasts as long as the node
+runs the unit, so the loop of the next instance drains what the one before it left; see [What a
+pause keeps for the next copy](./data-plane-concurrency.md#what-a-pause-keeps-for-the-next-copy). A
+retained payload stays in its buffer, counted with its bytes, until its messages enter their ingest
+group, and the buffer hands out nothing behind it until then. The host waits for a data-path permit
+to unfold retained work. A stop or a new quiesce interrupts unfolding and returns the payload to the
+front. Once it leaves the buffer, the payload counts as work its execution unit admitted, as a live
+one does. A payload its codec refuses leaves the buffer as a decode rejection. Input a loop had
+already read when a pause ended goes behind everything the buffer retained, and the host services
+the transport's `IngestorReadHold` while that input waits.
 
 HTTP and WebSocket endpoint declarations list their pause-buffer response timings per delivery
 mode. `RESPOND IMMEDIATE` completes admission while retaining the body. `RESPOND AFTER RESUME`
@@ -2693,19 +2697,25 @@ meanwhile:
 | Redis Pub/Sub | Nothing is read and no idle probe is sent: unread messages wait in the connection, where TCP holds Redis back. Redis closes the subscriber once its unsent messages pass its `client-output-buffer-limit`, and the ingestor subscribes again after its next read finds the connection closed. |
 | WebSocket client | The hold hook keeps reading, answering the server's pings and writing the client's own, and parks one data frame in a declared read-ahead that the next read hands over first. Once a frame is parked nothing further is read: unread frames stay with the transport, and a server that pings with a deadline can close the connection. The idle window restarts when reading resumes, so the held time is not counted as the peer's silence. |
 
-A waiting payload races the ingestor's stop and every new quiesce decision. The stop ends the
-intake as stopped: the payload never entered its ingest group, and the loop leaves its positions
-unconfirmed, so a transport that keeps positions presents it again by its own redelivery contract.
-A new decision, for an ingestor whose input passes through the quiesce control, hands the payload
-to the control as input that arrived under that decision: `BUFFER` retains it, `DROP` drops and
-counts it, and a suspension lets it dispatch, so it waits on. An ingestor whose input bypasses the
-control waits on whatever the decision. A wait ends in a refusal only once the node's executor
-admits no more work, which the host treats as the ingestor's stop.
+A waiting payload races the ingestor's stop and every new quiesce decision. The stop ends the intake
+as stopped: the payload never entered its ingest group, and the loop leaves its positions
+unconfirmed, so a transport that keeps positions presents it again by its own redelivery contract. A
+payload read in a mode that acknowledges nothing would not come again, so the host hands it to the
+quiesce control as a pause would: `BUFFER` retains it for the unit's next instance, within `MAX
+SIZE` and by its `ON OVERFLOW`, and the intake ends as taken in. Under any other mode, and while the
+domain stops, the node shuts down or the ingestor moves, the intake ends as stopped and the payload
+is lost with it. A new decision, for an ingestor whose input passes through the quiesce control,
+hands the payload to the control as input that arrived under that decision: `BUFFER` retains it,
+`DROP` drops and counts it, and a suspension lets it dispatch, so it waits on. An ingestor whose
+input bypasses the control waits on whatever the decision. A wait ends in a refusal only once the
+node's executor admits no more work, which the host treats as the ingestor's stop.
 
-A payload the pause buffer kept races them only until its first messages are decoded, and the
-buffer has it back when it loses. Then it leaves the buffer and nothing else holds it, so neither the
-stop nor a new decision ends it: the stop waits until the host has delivered all of it, in however
-many pieces the codec decodes it.
+A payload races them only until its first messages are decoded, and one that a pause kept returns to
+the front of the buffer when it loses. From then on no new decision ends it. Nothing else holds a
+payload then that was read in a mode that acknowledges nothing, or that was replayed from the
+buffer, so the stop does not end it either: the stop waits until the host has delivered all of it,
+in however many pieces the codec decodes it. An acknowledged batch still ends with the stop,
+unconfirmed.
 
 An enforced stop of the domain ends more than that wait, because the operator no longer lets the
 work finish. Right after the stop signal the host ends whatever its loop has under way for a
@@ -2843,9 +2853,9 @@ hold that outlasts the five-minute bound fails the rows, and the ingestor delive
 
 ### Read budgets and rate-limit holds
 
-An ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) is host policy: the entity declares only
-whether each delivery mode holds its source or immediately consumes excess payloads as `THROTTLED`
-errors, and the host owns the allowance of each execution unit, its waits and its rejections. A
+An ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) is host policy. The entity declares
+whether each delivery mode can budget reads before taking payloads. The host owns the allowance
+of each execution unit and consumes each excess payload as a `THROTTLED` error once read. A
 connector learns of an allowance through the size of the reads it is asked for and the optional
 `IngestorReadHold` session-control hook, which the host also drives while a payload it took waits for a data-path
 permit.
@@ -2865,46 +2875,54 @@ cadence; a quiesce change or a stop ends the hold, and every turn asks for the b
 `IngestorLoopServices::record_rate_limit_hold_started` counts each hold as it starts and
 `record_rate_limit_hold_ended` adds its length once it ended.
 
-The host drives that hook during both waits for the allowance, before a read and when the
-allowance is still refilling for a measured payload the host already holds, and while a payload it
-took waits for a data-path permit. An allowance hold passes its deadline; a wait for a data-path
-permit has none, and the host stops polling the hook once the payload has its permit. The hook services transport control without deciding the outcome of records already
-held by the host. A transport that must read to keep its session, such as a WebSocket client that
-answers pings, parks what it reads in a declared read-ahead that its next read hands over first,
-and reads nothing further once that read-ahead is full. A transport error before a read goes
-through the broker loop's [retry cadence](#retry-cadence). During intake the host reports and retries
-transport maintenance on the same cadence while the held batch continues through its allowance, its
-wait and normal settlement.
+The host drives that hook during a pre-read allowance wait and while admitted work waits for
+a data-path permit. A pre-read wait passes its allowance deadline. A wait for a data-path permit
+has no deadline, and the host stops polling the hook once the payload has its permit. The hook
+services transport control. A transport that must read to keep its session, such as a WebSocket
+client that answers pings, parks what it reads in a declared read-ahead that its next read hands
+over first. It reads nothing further once that read-ahead is full. A transport error before a
+read follows the broker loop's [retry cadence](#retry-cadence). During intake the host reports and
+retries transport maintenance on the same cadence while admitted work continues to settlement.
 
 Every Kafka consumer group and every WebSocket client offers the hook. A Kafka consumer's
-maintenance is due half of librdkafka's configured `max.poll.interval.ms` after the consumer's
-last poll, the cadence on which rust-rdkafka's stream wakes a reader waiting for records. A held
-consumer is therefore polled as often as a waiting one, and the other half of the interval is
-left, as the driver leaves it to a woken reader, for the maintenance job's executor admission and
-its native poll. The connector counts from the last poll it observed, one that handed a read its
-record or its own maintenance poll, never from the moment a read ended: a read that waits out its
-batch deadline or ends at a failure records no poll, so it does not postpone maintenance. A hold
-that ends before maintenance is due takes no control job, so a short hold never pauses fetching.
-In a blocking call behind the connector semaphore, it pauses the current assignment and polls the driver once. The
-stream wakes again for group events or at its native half-interval cadence.
-It yields after handling a rebalance callback, so the connector can pause newly assigned
-partitions before the next poll. The driver can discard prefetched copies as it pauses
-fetching. Its next read resumes fetching from the first unread position. The ingestor stores
-one identity for each topic partition it may have paused. When an admitted read resumes, it
-releases those pauses after any in-flight control poll finishes and leaves an inherited
-topology's partition pauses in force. Settlement and teardown also wait for an in-flight
-control poll. Domain-offset ingestors use explicit assignments and have no consumer-group
-membership to maintain.
+maintenance is due half of librdkafka's configured `max.poll.interval.ms` after the last poll that
+handed a read its record, the cadence on which rust-rdkafka's stream wakes a reader waiting for
+records. The other half of the interval is left, as the driver leaves it to a woken reader, for the
+executor admission of the job that starts the maintenance. A read that waits out its batch deadline
+or ends at a failure records no poll, so it does not postpone maintenance. A hold that ends before
+maintenance is due takes no control job, so a short hold never pauses fetching.
+
+Maintenance starts with one control job, a blocking call behind the connector semaphore that pauses
+every assigned partition. From then on the connector waits on the driver's stream as a read does,
+and the stream wakes it for group events and at its native half-interval cadence. The driver hands
+over no record of a paused partition. It queues its log lines, statistics and errors for the same
+reader, the log lines ahead of any group event, and each of them costs one poll on the async worker
+and no control job. A held consumer therefore hands its partitions over however much its driver
+logs, and a hold runs one control job to pause fetching, one for each rebalance and one to resume.
+
+A control job applies each rebalance the stream yields and, in the same job, pauses the partitions
+the group assigned, before the consumer is polled again. The driver may be starting those partitions
+at that very moment. Nervix's fork of librdkafka then performs the start and the pause in the order
+they were asked for, as [Integration-specific boundaries](#integration-specific-boundaries)
+describes. The consumer keeps the identity of each topic partition the hold paused, the ones the
+group has revoked since included, because librdkafka keeps a revoked partition paused for its next
+assignment. The driver can discard prefetched copies as it pauses fetching, and it fetches a
+partition from its first unread position once it is resumed. The next admitted read releases the
+hold's pauses in one job and leaves an inherited topology's partition pauses in force. A hold or a
+read that is stopped while its job runs leaves that job running with the consumer's control turn;
+the next one takes the turn after it, and pauses or resumes anew. Settlement and teardown first
+finish a rebalance the hold left unfinished. Domain-offset ingestors use explicit assignments and
+have no consumer-group membership to maintain.
 
 Kafka reads also service group changes while they are free to take records. When the group gives
 the consumer a set of partitions or takes them back, the driver yields the poll and the consumer
 keeps that one notice. A connector worker applies it before the ingestor polls for another record.
-The same worker applies a notice delivered during a held poll before the hold pauses its new
-assignment. The driver waits for its group thread to finish each assignment or revocation, with no
-timer of its own. If a read stops waiting, the notice stays with the consumer until a worker starts
-it. Once started, the worker keeps the consumer's control turn through the native reply. The next
-read, settlement or lifecycle operation waits for that turn. Retirement answers any notice the
-read already took before the native destructor handles the group's final revocation.
+A notice that arrives during a hold takes the same path. The driver waits for its group thread to
+finish each assignment or revocation, with no timer of its own. If a read stops waiting, the notice
+stays with the consumer until a worker starts it. Once started, the worker keeps the consumer's
+control turn through the native reply. The next read, settlement or lifecycle operation waits for
+that turn. Retirement answers any notice the read already took before the native destructor handles
+the group's final revocation.
 
 Kafka opens consumers, partition inspectors and both initial and replacement producers on
 connector workers. The client waits for a connector permit before it can read its local TLS files
@@ -2913,20 +2931,15 @@ and local file reads have no timer. Creation takes the retirement charge before 
 If its caller stops waiting after creation started, a resulting client still retires on a connector
 worker. An emitter waits for that retirement before opening another producer.
 
-A clause with `OF` is paid once the read returned: the host measures every payload of the read
-once, before decoding, and admits each in order, dispatching what it admitted before it holds a
-payload that does not fit yet. Admission happens inside `intake_unacknowledged` and
-`intake_acknowledged`, so an acknowledged batch's `ACK TIMEOUT` starts only once its last payload
-was admitted. A payload no allowance can ever admit, or whose measure fails, is consumed as a
-`rate_limit` rejection, like a decode rejection. A quiesce that meets an intake hold flushes the
-open ingest group at once and leaves the payload held. No drain waits for the allowance: the read
-that returned the payload does not count as [underway](#interrupted-reads) while the hold lasts. A
-stop that meets an intake hold ends the intake with `IngestorIntakeError::Stopped`: nothing the host
-had not yet taken in was dispatched, and the loop leaves the batch's positions unconfirmed, records
-them as an unconfirmed stop and ends, so the transport presents them again by its own redelivery
-contract. RabbitMQ counts a payload of `MODE NO ACK` as delivered and presents it to nobody again,
-so a stop loses it. [Deliver a record that a rate limit holds back when a STOP, a move or an
-alteration begins](https://app.clickup.com/t/1k5v1m796xp) records that loss.
+A clause with `OF` is paid once the read returns. The host measures the payloads once before
+decoding, then decides each in order. It records an excess payload as `THROTTLED` immediately. A
+cost above the burst or a failed measure is consumed through its corresponding `rate_limit`
+error. Admission happens inside `intake_unacknowledged` and `intake_acknowledged`, and the
+host includes an acknowledged refusal in the same settlement as the admitted part of the batch.
+The batch's `ACK TIMEOUT` begins after dispatch. A planned operation drains work already in hand,
+including the handling of a refusal. The only allowance wait is before a read, with unread
+payloads at their source. A quiesce can keep a payload only after the allowance admits it, and
+the unit delivers that retained payload without charging it again.
 
 ### Interrupted reads
 
@@ -4807,15 +4820,19 @@ scheduled, so a capped hint reads shorter there.
   ten seconds later only when the failure has a message, so without one a client would stay without
   a token, reporting nothing. It lets an offset commit that was never sent wait for its group's
   coordinator, as [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor)
-  describes; the released librdkafka looks the coordinator up again and again instead. Its `aws-lc`
-  feature compiles librdkafka with CMake against the libcrypto and libssl that `aws-lc-sys` builds
-  with its `ssl` feature: the same `aws-lc-sys` `aws-lc-rs` links, so Kafka TLS, SASL SCRAM and
-  OAUTHBEARER share the product's one AWS-LC. The fork's build reads the `links` metadata of the
-  AWS-LC crate its backend selects under that crate's versioned key, so a new `aws-lc-sys` release
-  changes only the version the fork requires. An upgrade of `aws-lc-rs` that moves to another
-  `aws-lc-sys` moves the fork in the same change, because `just ratchet` refuses a product that
-  links two; [Cryptography](cryptography.md) owns that rule and lists what librdkafka and the
-  libcurl of its OAUTHBEARER token requests implement themselves.
+  describes; the released librdkafka looks the coordinator up again and again instead. It numbers a
+  command to a partition and queues it in one step, so a pause or a resume that meets the driver
+  starting the partition takes effect before or after the start and undoes neither. The released
+  librdkafka can drop the start as outdated, and then the partition stays assigned and unread,
+  without an error, until its group assigns it again. It can drop the pause too, although the call
+  succeeded. Its `aws-lc` feature compiles librdkafka with CMake against the libcrypto and libssl
+  that `aws-lc-sys` builds with its `ssl` feature: the same `aws-lc-sys` `aws-lc-rs` links, so Kafka
+  TLS, SASL SCRAM and OAUTHBEARER share the product's one AWS-LC. The fork's build reads the `links`
+  metadata of the AWS-LC crate its backend selects under that crate's versioned key, so a new
+  `aws-lc-sys` release changes only the version the fork requires. An upgrade of `aws-lc-rs` that
+  moves to another `aws-lc-sys` moves the fork in the same change, because `just ratchet` refuses a
+  product that links two; [Cryptography](cryptography.md) owns that rule and lists what librdkafka
+  and the libcurl of its OAUTHBEARER token requests implement themselves.
 
 - **Pulsar client.** The Pulsar ingestor and emitter build on Nervix's fork of `pulsar-rs`,
   `nervix-io/pulsar-rs`, because the released crate discards delivered redelivery counts and
@@ -5579,6 +5596,16 @@ scheduled, so a capped hint reads shorter there.
   node, independent of leadership and placement. This includes Syslog and server endpoint
   listeners. The host owns their lifecycle across joins, restarts, elections, and shutdown;
   their transport implementations remain in their owning integration or server edge.
+- **Syslog listener and collector.** `SYSLOG LISTENER` declares `IngestorExecution::EveryNode`
+  and a read loop that flushes with its ingest group. The host runs one listener on each live
+  voter with the graph installed, including cordoned voters. It waits for room at intake and
+  manages the ingestor's quiesce buffer. The connector asks `IngestorHost::listener_bind_addr` for
+  its node's address at `open` and binds or rebinds there during `resume` when it needs a socket.
+  The client supplies a literal address. At `open`, `SYSLOG COLLECTOR` takes its resolver and TLS
+  policy from `EmitterHost`, checks its client configuration and loads TLS material. Its `resume`
+  resolves the destination and creates the UDP, TCP or TLS sender when one is needed.
+  The host drives both lifecycles through the shared contract. See [Syslog](syslog.md#ingestor)
+  for the listener and [Syslog emission](syslog.md#emitter) for the collector.
 - **Named Syslog and WebSocket clients.** Outbound Syslog UDP, TCP and TLS senders and WebSocket
   `ws` and `wss` ingestors resolve through the node's asynchronous resolver for each new connection
   attempt. The node resolver owns DNS cache and TTL policy; the connectors keep their framing,
@@ -5791,9 +5818,10 @@ scheduled, so a capped hint reads shorter there.
   left, they alone decide what the client is told. An ingestor whose next lifetime replies to frames
   otherwise, or whose route changed its signaling protocol, takes another seat, and the connections
   of the first close the same way, as do those that lose their last ingestor in `MODE ACK`.
-  Domain teardown removes only that domain's definitions and ends its bound lifetimes, preserving
-  other domains publishing the same host and path. The host continues to own quiesce, buffering,
-  decoding, routing, flush cadence, and error reporting.
+  Each host and path belongs to the one domain whose VHOST serves the hostname, and reaches only
+  that domain's ingestors. Domain teardown removes only that domain's routes and ends its bound
+  lifetimes. The host continues to own quiesce, buffering, decoding, routing, flush cadence, and
+  error reporting.
   Both entities execute on every live node, independently of leadership and placement. The host
   captures HTTP method, path, raw query, TCP peer and routed host, or WebSocket data-frame kind,
   upgrade path and TCP peer. Requested metadata columns are projected from this retained context,

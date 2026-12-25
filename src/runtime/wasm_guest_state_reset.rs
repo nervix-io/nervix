@@ -26,11 +26,11 @@ use super::*;
 /// replaced.
 ///
 /// A guest that asked leaves nothing behind that a later callback could continue from: its
-/// instance is dropped with its timers, and the state the callback would have checkpointed is
-/// exactly what the reset discards. The fence is what keeps the branch from quietly instantiating
-/// the guest again from the committed checkpoint of the lifetime being replaced, which is the one
-/// state the guest asked never to see again. It ends with the branch task, which the coordinated
-/// reset stops before it starts a fresh one.
+/// instance is dropped with its timers, and the state the callback would have saved is exactly what
+/// the reset discards. The fence is what keeps the branch from quietly instantiating the guest
+/// again from the newest save of the lifetime being replaced, which is the one state the guest
+/// asked never to see again. It ends with the branch task, which the coordinated reset stops before
+/// it starts a fresh one.
 #[derive(Debug)]
 pub(super) enum WasmGuestStateResetFence {
     /// No reset was requested; the guest runs normally.
@@ -269,10 +269,10 @@ pub(super) fn refuse_fenced_wasm_branch_input(
 /// is negatively acknowledged for its source to redeliver into the new lifetime. A callback that
 /// failed while asking is still asking, so its failure is reported and the request stands.
 ///
-/// Nothing is checkpointed: the state this callback would save is the state the reset discards,
-/// and the committed checkpoint it would replace is the one the guest asked never to be restored
-/// from. The live instance is dropped with its pending timeouts, and the fence closes so the
-/// branch cannot instantiate the guest again from that same committed checkpoint while it waits.
+/// Nothing is saved: the state this callback would save is the state the reset discards, and the
+/// save it would follow is the one the guest asked never to be restored from. The live instance is
+/// dropped with its pending timeouts, and the fence closes so the branch cannot instantiate the
+/// guest again from that same save while it waits.
 pub(super) fn request_wasm_guest_state_reset(
     context: WasmGuestStateResetContext<'_>,
     outcome: Result<Vec<nervix_wasm::WasmEnvelope>, Report<nervix_wasm::WasmGuestError>>,
@@ -306,8 +306,8 @@ pub(super) fn request_wasm_guest_state_reset(
 /// The guest-requested state resets that wait until the control plane coordinates them.
 ///
 /// They live in memory only. A node that stops before a request is coordinated loses it, and the
-/// guest that recreated from the same committed checkpoint asks again from its next callback,
-/// because asking is never proof that a new lifetime became durable.
+/// guest that a later start restores from the same lifetime's save asks again from its next
+/// callback, because asking is never proof that a new lifetime began.
 ///
 /// Each branch holds whether its own request still waits, so the queue never holds more than one
 /// request per branch that runs a guest here.

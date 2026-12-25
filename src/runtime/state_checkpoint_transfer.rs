@@ -38,16 +38,13 @@ use thiserror::Error;
 use super::{
     PersistedRuntimeStateEntry, Runtime, RuntimePersistenceError, RuntimeStatePlacement,
     RuntimeStateStore, StdArc,
-    state_replication::{
-        StateReplicationError,
-        routing::{ReplicatedState, StateReplicationRequest},
-    },
+    branch_lifecycle_state::BranchLifecycleCheckpoint,
+    state_replication::{StateReplicationError, routing::StateReplicationRequest},
     state_store::{
         checkpoint_reader::SelectedCopy,
         copies::{CopyReceiveError, CopyReceiver, HeldCopy, ReceivedCopy},
         generation::CheckpointMetadata,
     },
-    wasm_state::WasmGuestState,
 };
 
 #[derive(Debug, Error)]
@@ -78,57 +75,67 @@ pub(super) enum CheckpointTransferError {
     Read { lsm: u64 },
 }
 
-/// What an owner reads a checkpoint it describes or sends from. Neither form is a copy made for
-/// the transfer: the store and the WASM state already hold the bytes.
+/// The checkpoint this node describes or sends. Neither form is a copy made for the transfer: the
+/// store and the unit's lifecycle state already hold the bytes.
 pub(crate) struct CheckpointSource(Held);
 
 enum Held {
-    /// A checkpoint this node's store selects or holds, read through one database view that keeps
-    /// it readable whatever is selected later. Boxed: its reader holds that view, its chunk cursor
-    /// and the store's failure report, far more than the guest save beside it.
+    /// A copy this node's store selects or holds, read through one database view that keeps it
+    /// readable whatever is selected later. Boxed: its reader holds that view, its chunk cursor and
+    /// the store's failure report, far more than the lifecycle beside it.
     Stored(Box<SelectedCopy>),
-    /// A guest save the WASM state holds in memory, already on this node's stable storage.
-    Saved {
-        save: StdArc<WasmGuestState>,
-        lineage: nervix_models::CheckpointLineage,
-    },
+    /// The lifecycle a unit's replicas are told of, which its node holds in memory for them while
+    /// the store keeps a later one that the unit saved for this node alone.
+    Offered(StdArc<BranchLifecycleCheckpoint>),
 }
 
 impl CheckpointSource {
-    fn lineage(&self) -> nervix_models::CheckpointLineage {
-        match &self.0 {
-            Held::Stored(copy) => copy.metadata.lineage,
-            Held::Saved { lineage, .. } => *lineage,
-        }
-    }
     pub(super) fn stored(copy: SelectedCopy) -> Self {
         Self(Held::Stored(Box::new(copy)))
     }
 
-    pub(super) fn saved(
-        save: StdArc<WasmGuestState>,
-        lineage: nervix_models::CheckpointLineage,
-    ) -> Self {
-        Self(Held::Saved { save, lineage })
-    }
-
-    pub(crate) fn lsm(&self) -> u64 {
-        match &self.0 {
-            Held::Stored(copy) => copy.metadata.lsm,
-            Held::Saved { save, .. } => save.revision(),
-        }
+    pub(super) fn offered(lifecycle: StdArc<BranchLifecycleCheckpoint>) -> Self {
+        Self(Held::Offered(lifecycle))
     }
 
     fn revision(&self) -> nervix_models::CheckpointRevision {
-        nervix_models::CheckpointRevision::new(self.lineage(), self.lsm())
+        match &self.0 {
+            Held::Stored(copy) => copy.metadata.revision(),
+            Held::Offered(lifecycle) => lifecycle.revision(),
+        }
     }
 
     pub(crate) fn length(&self) -> u64 {
         match &self.0 {
             Held::Stored(copy) => copy.metadata.length,
-            Held::Saved { save, .. } => {
-                u64::try_from(save.stored().len()).verified("a guest save length fits u64")
-            }
+            Held::Offered(lifecycle) => u64::try_from(lifecycle.snapshot().payload.len())
+                .verified("the length of a lifecycle held in memory fits u64"),
+        }
+    }
+
+    /// What a receiver checks the copy against: its revision, length and digest. The store keeps
+    /// them beside a copy. A lifecycle held in memory is hashed in place in cooperative units, so a
+    /// large one never holds an async worker from its other tasks. Nothing is reserved: the bytes
+    /// are already held.
+    ///
+    /// Non-security BLAKE3: describes checkpoint consistency; the interconnect authenticates peers.
+    pub(crate) async fn describe(&self) -> StateSnapshotEnvelope {
+        let lifecycle = match &self.0 {
+            Held::Stored(copy) => return envelope_of(copy.metadata),
+            Held::Offered(lifecycle) => lifecycle,
+        };
+        let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
+        let mut hasher = blake3::Hasher::new();
+        for chunk in lifecycle.snapshot().payload.chunks(unit) {
+            hasher.update(chunk);
+            nervix_execution::yield_unit().await;
+        }
+        let revision = self.revision();
+        StateSnapshotEnvelope {
+            lineage: revision.lineage,
+            lsm: revision.lsm,
+            length: self.length(),
+            digest: *hasher.finalize().as_bytes(),
         }
     }
 
@@ -166,17 +173,9 @@ impl CheckpointSource {
                     .change_context(RuntimePersistenceError::StorageExecution)??;
                 Ok((buffer, Self(Held::Stored(copy))))
             }
-            Held::Saved { save, lineage } => {
-                let start = usize::try_from(offset).verified("a guest save offset fits usize");
-                let end = start
-                    .checked_add(size)
-                    .verified("a read ends within the save it reads");
-                let bytes = save
-                    .stored()
-                    .get(start..end)
-                    .verified("a read lies within the save it reads");
-                buffer.extend_from_slice(bytes);
-                Ok((buffer, Self::saved(save, lineage)))
+            Held::Offered(lifecycle) => {
+                append_range(&mut buffer, &lifecycle.snapshot().payload, offset, size);
+                Ok((buffer, Self::offered(lifecycle)))
             }
         }
     }
@@ -194,6 +193,19 @@ impl CheckpointSource {
             .await?;
         Ok((ChargedBytes::from_owned(chunk, charge), source))
     }
+}
+
+/// Appends the `size` bytes at `offset` of `held`, a checkpoint this node holds in memory, to
+/// `buffer`.
+fn append_range(buffer: &mut Vec<u8>, held: &[u8], offset: u64, size: usize) {
+    let start = usize::try_from(offset).verified("an offset into bytes held in memory fits usize");
+    let end = start
+        .checked_add(size)
+        .verified("a read ends within the checkpoint it reads");
+    let bytes = held
+        .get(start..end)
+        .verified("a read lies within the checkpoint it reads");
+    buffer.extend_from_slice(bytes);
 }
 
 /// A source read from its start one chunk at a time, each into the same buffer.
@@ -268,35 +280,6 @@ fn metadata_of(descriptor: &StateSnapshotEnvelope) -> CheckpointMetadata {
 }
 
 impl Runtime {
-    /// Describe `source` without copying it: a stored checkpoint carries its length and digest,
-    /// and a guest save is hashed in place in cooperative units, so a large save never holds an
-    /// async worker from its other tasks. Nothing is reserved: the bytes are already held.
-    ///
-    /// Non-security BLAKE3: describes checkpoint consistency; the interconnect authenticates peers.
-    pub(crate) async fn describe_checkpoint_source(
-        &self,
-        source: &CheckpointSource,
-    ) -> StateSnapshotEnvelope {
-        let save = match &source.0 {
-            Held::Stored(copy) => return envelope_of(copy.metadata),
-            Held::Saved { save, .. } => save.clone(),
-        };
-        // Hashing runs on this task in units of one cooperative unit each, yielding between them,
-        // so a large save never keeps the async worker from its other tasks.
-        let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
-        let mut hasher = blake3::Hasher::new();
-        for chunk in save.stored().chunks(unit) {
-            hasher.update(chunk);
-            nervix_execution::yield_unit().await;
-        }
-        StateSnapshotEnvelope {
-            lineage: source.lineage(),
-            lsm: save.revision(),
-            length: u64::try_from(save.stored().len()).verified("a guest save length fits u64"),
-            digest: *hasher.finalize().as_bytes(),
-        }
-    }
-
     /// The source of a copy this node holds for `placement`.
     pub(super) fn held_copy_source(
         &self,
@@ -321,9 +304,8 @@ impl Runtime {
         }))
     }
 
-    /// The state handle is selected at admission. A handoff may request a committed WASM revision
-    /// while a newer published revision awaits its replicas, so either exact retained revision can
-    /// satisfy the stream; no request may silently receive a different revision.
+    /// The state handle is selected at admission. Only the exact revision requested satisfies the
+    /// stream: no request may silently receive a different one.
     pub(crate) async fn stream_state_checkpoint(
         &self,
         request: FetchStateCheckpoint,
@@ -352,7 +334,7 @@ impl Runtime {
                 request.lsm
             ))));
         };
-        if source.lineage() != request.lineage {
+        if source.revision().lineage != request.lineage {
             return Err(Report::new(StreamHandlerError::new(format!(
                 "{placement} no longer holds the requested checkpoint history"
             ))));
@@ -364,7 +346,7 @@ impl Runtime {
     /// What `request` reads of the placement it admitted at revision `lsm`, or `None` when this
     /// node no longer holds that revision. A Kafka start seed captured for the read is charged
     /// through `executor`, which may draw from its caller's allowance.
-    async fn owned_checkpoint_source(
+    pub(super) async fn owned_checkpoint_source(
         &self,
         executor: &Executor,
         admitted: StateReplicationRequest,
@@ -396,13 +378,6 @@ impl Runtime {
                 return self.held_copy_source(&placement, &projected).map(Some);
             }
             StateCheckpointRead::Published | StateCheckpointRead::HandoffCapture => {}
-        }
-        if let Some(state) = admitted.state.as_ref()
-            && let ReplicatedState::WasmProcessor(state) = state.as_ref()
-            && let Some(save) = state.committed_save_at(lsm)
-        {
-            return Ok((placement.checkpoint_lineage.current() == revision.lineage)
-                .then(|| CheckpointSource::saved(save, placement.checkpoint_lineage.current())));
         }
         // The description stored the revision it described, so a fetch of it reads the store
         // without encoding the live state again; the receiver still checks the digest.
@@ -510,7 +485,7 @@ impl Runtime {
                 })
                 .change_context(failure())
             })?;
-        let described = self.describe_checkpoint_source(&source).await;
+        let described = source.describe().await;
         if described.revision() != descriptor.revision()
             || described.length != descriptor.length
             || described.digest != descriptor.digest
@@ -783,19 +758,18 @@ impl Runtime {
         }
     }
 
-    /// Receive `source`, what the runtime `owner` in this process holds of `placement`, into this
+    /// Receive `source`, what another runtime of this process holds of `placement`, into this
     /// node's store as the interconnect would, for owner tests and benchmarks.
     #[cfg(any(test, feature = "benchmarks"))]
     pub(super) async fn receive_in_process(
         &self,
-        owner: &Runtime,
         placement: &RuntimeStatePlacement,
         source: CheckpointSource,
     ) -> error_stack::Result<ReceivedCopy, StateReplicationError> {
         let failure = || StateReplicationError::Capture {
             placement: placement.clone(),
         };
-        let descriptor = owner.describe_checkpoint_source(&source).await;
+        let descriptor = source.describe().await;
         let store = self
             .inner
             .state_store

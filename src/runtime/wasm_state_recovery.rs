@@ -152,7 +152,7 @@ impl Runtime {
         lifetime: nervix_branches::BranchLifetime,
         rejection: WasmSavedStateRejection,
     ) {
-        let placement = &state.placement;
+        let placement = state.placement();
         let RuntimeState::WasmProcessor { generation, .. } = placement.state else {
             return;
         };

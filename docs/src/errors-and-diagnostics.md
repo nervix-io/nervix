@@ -303,6 +303,7 @@ provides.
 | Session edge | `ConsensusError::LeadershipLost` as the current context of a proposal report | A leader redirect in place of a failed command |
 | Transaction application | `RuntimeError`'s revision preparation and readiness timeouts as the current context | Apply the cluster state again and retry, in place of failing the transaction |
 | Quiesced backup cut | `RuntimeError::ApplicationDeadline` as the current context of its pause's application, then `DomainAlterError`'s pause application and drain timeouts as the current context | The cut's timeout with its active phase, in place of a failure to stop ingestion or a capture failure |
+| Live backup cut | The `DomainReadConflict` its comparison of the domain's committed records returns, not the failure of an owner | Capture the domain again; at the end of the budget, the cut's timeout above that conflict |
 | Session transaction binding | `SessionTransactionBindingError` as the current context | The `TransactionTakenOver` or `TransactionDetached` disposition |
 | Postgres, MySQL and ClickHouse emitters | The driver's SQLSTATE, code or named rejection in the current context | Classify the answer as a record rejection, a transient failure or a misconfiguration |
 | Connectors that resolve through a driver's DNS hook | `DnsLookupError::find_in` over the causes the driver wraps around the lookup | Keep the typed lookup failure beneath the connection failure |
@@ -730,8 +731,8 @@ callbacks return guest-error reports. It renders a failure only when returning a
 global-error reason; rejected snapshot bytes and rejected application state keep their distinct
 codes and text. The host retains a typed guest-call cause beneath the failed operation, so its
 runtime caller can still distinguish a resource limit, invalid emission, and a saved-state verdict
-without classifying a rendered string. Callback and checkpoint acknowledgement decisions stay the
-same; [WASM State And Recovery](./wasm-state.md) owns those boundaries.
+without classifying a rendered string. [WASM State And Recovery](./wasm-state.md#the-save) owns what
+a failed callback or save does to the inputs it held and to the branch's state.
 
 The reset coordinator preserves the typed `ConsensusError::LeadershipLost` beneath its publication
 error. Transaction application inspects that cause before rendering a diagnostic: authority loss
@@ -3271,7 +3272,7 @@ values. `RequestError` is a typed request that could not be admitted, encoded, d
 answered, with the peer's own `RemoteRequestFailure` when the peer's transport refused it.
 `RemoteOperationFailure` is the answering node's classified result of an operation it received,
 `Rejected`, `Unavailable`, `NotReady` or `Failed`, with a subject that is a domain, an entity, a
-state or a subscription interest.
+state, a subscription interest or a unit that is moving away from the node that runs it.
 [Failure Ownership And Persistence](./interconnect.md#failure-ownership-and-persistence) owns what
 each means for a requester.
 

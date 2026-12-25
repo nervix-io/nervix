@@ -51,6 +51,7 @@ fn install_partition(
         ClusterNodeName::parse("node-1").expect("valid owner"),
         two_partitions(),
         1,
+        OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject)),
         None,
     );
     runtime

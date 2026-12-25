@@ -3,7 +3,7 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Fresh guest initialization, the prepared reset residue held by a processor
-//!   supervisor, and durable initial checkpoints for a newly published state generation.
+//!   supervisor, and the first save of each fresh guest in a newly published state generation.
 //! - **Depends on.** Planned processor templates, branch runtimes, guest execution, and replicated
 //!   WASM state.
 //! - **Must not know.** Plexus text, consensus mutations, administrative protocols, or scheduling
@@ -23,7 +23,7 @@
 
 use error_stack::{Report, ResultExt as _};
 
-use super::{wasm_guest_save::GuestSave, *};
+use super::{wasm_guest_save::SealedGuestSave, *};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum WasmStateResetRuntimeError {
@@ -67,10 +67,10 @@ pub(crate) enum WasmStateResetRuntimeError {
     )]
     FreshInitialization { processor: ModelName },
     #[error(
-        "failed to persist the initial reset checkpoint of WASM processor '{}'",
+        "failed to start a branch of WASM processor '{}' from its fresh guest state",
         .processor.as_str()
     )]
-    InitialCheckpoint { processor: ModelName },
+    FreshBranch { processor: ModelName },
     #[error(
         "failed to record a reset branch's guest-state generation of WASM processor '{}' at its \
          parametrizer partition",
@@ -123,18 +123,29 @@ impl WasmStateResetPreparation {
     }
 }
 
+/// One branch a reset took out of its unit and has not started again.
 pub(super) struct PreparedWasmStateResetBranch {
     pub(super) key: Option<BranchKey>,
+    /// The incarnation the branch keeps. A reset gives a branch a fresh guest, not a new lifetime,
+    /// and the partition that decided this one ends a branch that runs under any other. Absent when
+    /// neither the unit nor a partition named one.
+    pub(super) incarnation: Option<u64>,
+    /// The lifetime every save of the branch's fresh guest names, the one the branch keeps.
+    pub(super) lifetime: nervix_branches::BranchLifetime,
+    /// The first state of the branch's fresh guest. Absent when no fresh guest came up, and once a
+    /// commit made it the branch's newest save.
     pub(super) initial_state: Option<Vec<u8>>,
+    /// What the branch the reset stopped handed over, from which an aborted reset restarts it.
     pub(super) previous: Option<ProcessorBranchHandoff>,
-    pub(super) activated: bool,
 }
 
 pub(super) struct PreparedWasmStateReset {
     pub(super) request: CommandExecutionReference,
     pub(super) scope: WasmStateResetScope,
     pub(super) published: bool,
-    pub(super) branches: Vec<PreparedWasmStateResetBranch>,
+    /// The branches whose fresh guests have not started, in the order the reset reached them. The
+    /// commit takes each one out as it starts it, so a reset applied again starts none twice.
+    pub(super) unstarted: VecDeque<PreparedWasmStateResetBranch>,
 }
 
 impl PreparedWasmStateReset {
@@ -144,6 +155,12 @@ impl PreparedWasmStateReset {
         scope: WasmStateResetScope,
     ) -> bool {
         &self.request == request && self.scope == scope
+    }
+
+    /// Whether the reset keeps branches out of their unit, which a lifecycle taken now would leave
+    /// out too.
+    pub(super) fn keeps_branches_out(&self) -> bool {
+        !self.unstarted.is_empty()
     }
 }
 
@@ -156,8 +173,8 @@ impl BranchTemplate {
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "state-generation replacement constructs a fresh guest before checkpoint \
-                      publication"
+            reason = "state-generation replacement constructs a fresh guest before the new \
+                      generation is published"
         )
     )]
     pub(super) async fn prepare_fresh_wasm_state(
@@ -267,12 +284,12 @@ impl BranchTemplate {
             .guest
             .save_state_with_spare_capacity(
                 nervix_wasm::WasmExecutionContext::new(execution_now),
-                GuestSave::SEAL_CAPACITY,
+                SealedGuestSave::SEAL_CAPACITY,
             )
             .await
             .map_err(|error| live.module.guest_failure(error, None))
             .change_context_lazy(fresh)?;
-        GuestSave::seal(guest, lifetime).change_context_lazy(fresh)
+        Ok(guest)
     }
 }
 
@@ -459,47 +476,71 @@ impl Runtime {
         Ok(())
     }
 
-    /// Make a fresh snapshot the first committed checkpoint of `generation`, the one the reset
-    /// began for the selected branch. This uses the same local durability and replica-confirmation
-    /// boundary as an ordinary callback checkpoint.
+    /// Make the first state of `branch`'s fresh guest the branch's newest save in `generation`, the
+    /// one the reset began for the branch, unless an earlier commit of the reset did. The save is
+    /// sealed with the lifetime the branch keeps through the reset.
+    ///
+    /// The save counts at once, as the one after any callback does. A reset whose owner is lost
+    /// before the first copy starts the new lifetime empty again, which is the same state.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "one replacement state generation installs and commits its initial checkpoint"
+            reason = "one replacement state generation installs its first save"
         )
     )]
-    pub(super) async fn commit_wasm_state_reset_checkpoint(
+    pub(super) fn save_fresh_wasm_state(
+        &self,
+        domain: &DomainName,
+        processor: &ModelName,
+        unit: Unit,
+        branch: &mut PreparedWasmStateResetBranch,
+        generation: WasmStateGeneration,
+    ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
+        let Some(bytes) = branch.initial_state.take() else {
+            return Ok(());
+        };
+        match self.fresh_wasm_state(domain, processor, unit, branch.key.clone(), generation) {
+            Ok(state) => {
+                let _publication = self.backup_publication(domain);
+                state.save(bytes, branch.lifetime);
+                Ok(())
+            }
+            Err(error) => {
+                branch.initial_state = Some(bytes);
+                Err(error)
+            }
+        }
+    }
+
+    /// The state of the branch `key` in `generation`, the one the reset began for it, in the history
+    /// in which this node's own run forms its state. The node must still own the unit.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "one replacement state generation installs its first save"
+        )
+    )]
+    fn fresh_wasm_state(
         &self,
         domain: &DomainName,
         processor: &ModelName,
         unit: Unit,
         key: Option<BranchKey>,
         generation: WasmStateGeneration,
-        stored: Vec<u8>,
-    ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
-        let failed = || WasmStateResetRuntimeError::InitialCheckpoint {
+    ) -> error_stack::Result<Arc<ReplicatedWasmProcessorState>, WasmStateResetRuntimeError> {
+        let failed = || WasmStateResetRuntimeError::FreshBranch {
             processor: processor.clone(),
         };
         let placement = self
-            .owner_wasm_state_placement_for_branch(domain, processor, unit, key, Some(generation))
+            .run_wasm_state_placement_for_branch(domain, processor, unit, key, Some(generation))
             .change_context_lazy(failed)?;
         let state = self
             .replicated_wasm_processor_state(placement)
             .change_context_lazy(failed)?;
-        let boundary = self
-            .wasm_checkpoint_boundary(&state)
+        self.check_wasm_state_authority(&state)
             .change_context_lazy(failed)?;
-        let captured = state.capture_sealed(stored, boundary);
-        let durable = self
-            .persist_wasm_checkpoint(&state, captured)
-            .await
-            .change_context_lazy(failed)?;
-        let completed = self
-            .confirm_wasm_checkpoint(&state, durable)
-            .await
-            .change_context_lazy(failed)?;
-        state.commit(completed);
-        Ok(())
+        Ok(state)
     }
 }

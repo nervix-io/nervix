@@ -6,9 +6,10 @@
 //!   checkpoints the cut archives, reattaching typed branch keys
 //!   from lifecycle checkpoints for the branches that need them, handing Kafka offset and
 //!   lifecycle checkpoints on in that snapshot and reading each one whole under its own admitted
-//!   charge, retaining WASM guest checkpoints until their scheduled generation is checked and
-//!   streaming selected saves one at a time, selecting stored materialized readers for stopped
-//!   domains or fresh shared Arrow rows
+//!   charge, taking each WASM guest's newest save after those offsets, from memory where the store
+//!   does not hold it yet and from its checkpoint otherwise, retaining it until its scheduled
+//!   generation is checked and streaming selected saves one at a time, selecting stored
+//!   materialized readers for stopped domains or fresh shared Arrow rows
 //!   under the assignment barrier for running and paused domains, and taking each active
 //!   deduplicator, window and inferencer branch from the generation its branch task published or, without
 //!   one, from its checkpoint.
@@ -51,7 +52,8 @@ use super::{
     BranchKey, BranchSnapshotEntry, CapturedDeduplicatorKeyspace, CapturedWindow,
     MaterializedGeneration, OwnershipHandoffError, OwnershipHandoffResult,
     ProcessorCheckpointPurpose, ReplicatedKafkaOffsetState, ReplicatedMaterializedRelayState,
-    Runtime, RuntimeStateKind, RuntimeStatePlacement, ScheduledNodeTask,
+    ReplicatedWasmProcessorState, Runtime, RuntimeStateKind, RuntimeStatePlacement,
+    RuntimeStateStore, ScheduledNodeTask,
     backup_capture_fence::{BackupCaptureFence, BackupPublication},
     branch_lru_state::{LifecycleBranches, NativeBranchLifecycle, write_branch_lru_snapshot},
     kafka_offset_state::{KafkaOffsetPositions, NativeKafkaOffsets, write_offset_payload},
@@ -60,29 +62,98 @@ use super::{
         checkpoint_reader::{AlignedCheckpoint, ListedCheckpoint},
         generation::CheckpointMetadata,
     },
+    wasm_state::GuestSave,
 };
 
-/// One WASM branch's durable guest save, retained in the cut's database view until selected for
-/// its staged section. The payload is opened only after the scheduled generation is checked.
+/// One WASM branch's newest guest save, retained by the cut until selected for its staged section.
+/// The payload is opened only after the scheduled generation is checked.
 pub(crate) struct CapturedGuestSave {
     pub(crate) placement: StatePlacementEnvelope,
     pub(crate) branch_fingerprint: Option<BranchKeyFingerprint>,
-    checkpoint: ListedCheckpoint,
-    stored_bytes: u64,
+    source: GuestSaveSource,
+}
+
+/// Where a cut found one branch's newest guest save.
+enum GuestSaveSource {
+    /// In the store the cut listed. The bytes stay in the cut's database view. Boxed: a listed
+    /// checkpoint holds that view and what it was listed as, far more than the shared save beside it.
+    Stored {
+        checkpoint: Box<ListedCheckpoint>,
+        stored_bytes: u64,
+    },
+    /// In the branch's memory alone. The cut shares the save with the branch until its section is
+    /// staged.
+    Memory(GuestSave),
+}
+
+/// A guest whose newest save this node keeps in memory, as a cut read it.
+struct ResidentGuest {
+    branch: super::Arc<ReplicatedWasmProcessorState>,
+    /// The newest save, or `None` when this node's store holds it as well.
+    unstored: Option<GuestSave>,
+}
+
+/// What a cut read from this node's store before it read any guest's newest save.
+struct StoredCut {
+    /// Every checkpoint the cut archives except the guests' own.
+    checkpoints: Vec<ListedCheckpoint>,
+}
+
+/// Everything a cut reads before it selects what it archives. Only [`StoredCut::read_guests`]
+/// makes one, so no guest's save is read before the offsets beside it.
+struct ReadCut {
+    /// Every checkpoint the cut archives except the guests' own.
+    checkpoints: Vec<ListedCheckpoint>,
+    guests: Vec<ResidentGuest>,
+    /// The guests' checkpoints, listed after their memory was read.
+    stored_guests: Vec<ListedCheckpoint>,
+}
+
+/// What a cut archives of the checkpoints it listed, except the guests' own.
+#[derive(Default)]
+struct CapturedCheckpoints {
+    native_metadata: Vec<CapturedNativeMetadata>,
+    branch_states: Vec<CapturedBranchState>,
+    materialized: Vec<CapturedStoredMaterializedRelay>,
 }
 
 impl CapturedGuestSave {
-    /// Covers the Fjall value and its decoded inline copy with room for conversion. Transfer
+    /// An upper bound of the save's size, which its staged section must have room for.
+    pub(crate) fn staged_bytes(&self) -> u64 {
+        match &self.source {
+            GuestSaveSource::Stored { stored_bytes, .. } => *stored_bytes,
+            GuestSaveSource::Memory(save) => save.stored().len().arch_into(),
+        }
+    }
+
+    /// The memory reading a stored save takes: the Fjall value and its decoded inline copy with
+    /// room for conversion. `None` for a save in memory, which is read where it lies. Transfer
     /// buffers are charged separately to the bulk staging reservation.
-    pub(crate) fn size_and_conversion_charge(
+    pub(crate) fn conversion_bytes(
         &self,
-    ) -> error_stack::Result<(u64, u64), BackupStateCaptureError> {
-        let conversion = self.stored_bytes.checked_mul(3).ok_or_else(|| {
+    ) -> error_stack::Result<Option<u64>, BackupStateCaptureError> {
+        let GuestSaveSource::Stored { stored_bytes, .. } = &self.source else {
+            return Ok(None);
+        };
+        let conversion = stored_bytes.checked_mul(3).ok_or_else(|| {
             Report::new(BackupStateCaptureError::Admission {
                 entity: self.placement.identifier.clone(),
             })
         })?;
-        Ok((self.stored_bytes, conversion))
+        Ok(Some(conversion))
+    }
+
+    /// The save's revision and a reader of its bytes, both from one read.
+    fn open(&self) -> error_stack::Result<(u64, Box<dyn Read + '_>), BackupStateCaptureError> {
+        match &self.source {
+            GuestSaveSource::Stored { checkpoint, .. } => {
+                let (revision, reader) = checkpoint
+                    .open_with_revision()
+                    .change_context(BackupStateCaptureError::Storage)?;
+                Ok((revision, Box::new(reader)))
+            }
+            GuestSaveSource::Memory(save) => Ok((save.revision().get(), Box::new(save.stored()))),
+        }
     }
 
     /// Read this one save from the cut and stream it to a quota-owned section. The returned
@@ -96,10 +167,7 @@ impl CapturedGuestSave {
         cancellation
             .check()
             .change_context(BackupStateCaptureError::Cancelled)?;
-        let (revision, mut reader) = self
-            .checkpoint
-            .open_with_revision()
-            .change_context(BackupStateCaptureError::Storage)?;
+        let (revision, mut reader) = self.open()?;
         let mut block = [0_u8; RESTORE_STATE_CHUNK_BYTES];
         let mut chunks = 0_u64;
         loop {
@@ -348,6 +416,16 @@ impl BranchStateIdentity {
             branch: stored.branch,
         }
     }
+
+    fn of_placement(placement: &RuntimeStatePlacement) -> Self {
+        Self {
+            node: NodeUnitRef::new(
+                NodeRef::new(placement.kind, placement.identifier.clone()),
+                placement.unit,
+            ),
+            branch: placement.branch_key.as_ref().map(BranchKey::fingerprint),
+        }
+    }
 }
 
 pub(crate) enum CapturedMaterializedState {
@@ -546,6 +624,23 @@ impl Runtime {
         BackupCaptureFence::publication(&self.backup_capture_fence(domain))
     }
 
+    /// Registers a publication that must not enter a cut of `domain` that asked for its instant
+    /// before it. The caller waits until that cut has ended.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a guest registers each save before it hands its state over"
+        )
+    )]
+    pub(super) async fn backup_publication_after_cuts(
+        &self,
+        domain: &DomainName,
+    ) -> BackupPublication {
+        let fence = self.backup_capture_fence(domain);
+        BackupCaptureFence::publication_after_cuts(&fence).await
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -697,8 +792,9 @@ impl Runtime {
         }
     }
 
-    /// Reclaims the chunk sets whose last hold was released where nothing selects them, as
-    /// [`super::RuntimeStateStore::reclaim_released_copies`] does, and returns the bytes removed.
+    /// Reclaims the chunk sets whose last hold was released or whose header a purge removed, where
+    /// nothing selects them, as [`super::RuntimeStateStore::reclaim_released_copies`] does, and
+    /// returns the bytes removed.
     pub(crate) fn reclaim_released_copies(
         &self,
         addresses: &std::collections::BTreeSet<Vec<u8>>,
@@ -756,8 +852,9 @@ impl Runtime {
         )
     }
 
-    /// The runtime state kinds a backup cut reads from this node's store: those every state the
-    /// declaration archives is stored as. A running domain's materialized relays are read from
+    /// The runtime state kinds a backup cut lists before it reads the guests' saves: those every
+    /// state the declaration archives is stored as, except the guests' own, which
+    /// [`StoredCut::read_guests`] lists. A running domain's materialized relays are read from
     /// their running state instead, so only a stopped domain's come from the store.
     fn backup_stored_kinds(status: &DomainStatus) -> Vec<RuntimeStateKind> {
         let mut kinds = Vec::new();
@@ -768,6 +865,9 @@ impl Runtime {
             let Some(state) = RuntimeStateKind::of_component(component) else {
                 continue;
             };
+            if state == RuntimeStateKind::WasmProcessor {
+                continue;
+            }
             let read_live = match status {
                 DomainStatus::Stopped => false,
                 // A stopping domain still runs its graph until its stop ends.
@@ -782,11 +882,11 @@ impl Runtime {
         kinds
     }
 
-    /// Publishes volatile state and reads it with durable WASM saves from one database snapshot.
-    /// The caller holds the domain cut or accepts a live checkpoint. Only the placements of
-    /// the cut's `primaries`, the entities its schedule names this node the primary of, are
-    /// sealed, listed, read and charged: a replica's copy is never archived, so it is never
-    /// touched.
+    /// Publishes volatile state, reads it with the stored checkpoints from one database snapshot,
+    /// and then reads every guest's newest save, from memory or the store. The caller holds the
+    /// domain cut or accepts a live checkpoint. Only the placements of the cut's `primaries`, the
+    /// entities its schedule names this node the primary of, are sealed, listed, read and charged:
+    /// a replica's copy is never archived, so it is never touched.
     ///
     /// Everything the cut holds is charged through `executor`, which draws from the capture's
     /// allowances: a share without room for the cut fails with the share it needs, and the
@@ -797,28 +897,36 @@ impl Runtime {
         cut: BackupCut<'_>,
         cancellation: &Cancellation,
     ) -> error_stack::Result<CapturedDomainState, BackupStateCaptureError> {
-        let BackupCut {
-            domain,
-            quiesced,
-            status,
-            primaries,
-        } = cut;
         let Some(store) = self.inner.state_store.as_ref() else {
             return Err(Report::new(BackupStateCaptureError::Unavailable));
         };
-        // Closing first waits for publishers registered before the cut. The forced Kafka and
+        // The fence closes once every publisher registered before it has left. The forced Kafka and
         // lifecycle snapshots therefore include all of their completed changes, and publishers
-        // admitted into the next generation cannot alter this database view.
-        let _cut = quiesced.then(|| BackupCaptureFence::close(&self.backup_capture_fence(domain)));
+        // admitted into the next generation cannot alter what this cut reads.
+        let _cut = if cut.quiesced {
+            let fence = self.backup_capture_fence(cut.domain);
+            let closed = BackupCaptureFence::close(&fence, cancellation)
+                .change_context(BackupStateCaptureError::Cancelled)?;
+            Some(closed)
+        } else {
+            None
+        };
+        let read = self
+            .read_stored_cut(store, cut)?
+            .read_guests(self, store, cut, cancellation)?;
+        self.captured_state(executor, cut, read, cancellation)
+    }
+
+    /// Publishes the Kafka offsets and branch lifecycles of `cut` to the store, and lists them
+    /// with every other checkpoint it archives except the guests' own.
+    fn read_stored_cut(
+        &self,
+        store: &RuntimeStateStore,
+        cut: BackupCut<'_>,
+    ) -> error_stack::Result<StoredCut, BackupStateCaptureError> {
         for state in self.inner.replicated_kafka_offset_states.iter() {
             let placement = state.key();
-            if &placement.domain != domain
-                || !primaries.contains(&NodeUnitRef::new(
-                    NodeRef::new(placement.kind, placement.identifier.clone()),
-                    placement.unit,
-                ))
-                || !self.runtime_state_placement_is_assigned_locally(placement)
-            {
+            if !self.owns_state_of_cut(cut, placement) {
                 continue;
             }
             let read = ReplicatedKafkaOffsetState::read(state.value());
@@ -831,13 +939,7 @@ impl Runtime {
         }
         for state in self.inner.replicated_branch_lifecycles.iter() {
             let placement = state.key();
-            if &placement.domain != domain
-                || !primaries.contains(&NodeUnitRef::new(
-                    NodeRef::new(placement.kind, placement.identifier.clone()),
-                    placement.unit,
-                ))
-                || !self.runtime_state_placement_is_assigned_locally(placement)
-            {
+            if !self.owns_state_of_cut(cut, placement) {
                 continue;
             }
             let Some(checkpoint) = state.value().latest() else {
@@ -848,9 +950,33 @@ impl Runtime {
                 .publish_captured_snapshot(placement, snapshot)
                 .change_context(BackupStateCaptureError::Storage)?;
         }
-        let kinds = Self::backup_stored_kinds(status);
+        let kinds = Self::backup_stored_kinds(cut.status);
+        let checkpoints = self.list_current_checkpoints(store, cut, &kinds)?;
+        Ok(StoredCut { checkpoints })
+    }
+
+    /// Whether `placement` is state of the cut's domain that this node owns for one of the cut's
+    /// `primaries`.
+    fn owns_state_of_cut(&self, cut: BackupCut<'_>, placement: &RuntimeStatePlacement) -> bool {
+        let entity = NodeUnitRef::new(
+            NodeRef::new(placement.kind, placement.identifier.clone()),
+            placement.unit,
+        );
+        &placement.domain == cut.domain
+            && cut.primaries.contains(&entity)
+            && self.runtime_state_placement_is_assigned_locally(placement)
+    }
+
+    /// The checkpoints of `kinds` that one database snapshot holds for the cut's `primaries` and
+    /// that their entities' current identities name.
+    fn list_current_checkpoints(
+        &self,
+        store: &RuntimeStateStore,
+        cut: BackupCut<'_>,
+        kinds: &[RuntimeStateKind],
+    ) -> error_stack::Result<Vec<ListedCheckpoint>, BackupStateCaptureError> {
         let listed = store
-            .snapshot_backup_domain(domain, &kinds)
+            .snapshot_backup_domain(cut.domain, kinds)
             .change_context(BackupStateCaptureError::Storage)?;
         let mut current = Vec::new();
         for checkpoint in listed.checkpoints {
@@ -859,10 +985,33 @@ impl Runtime {
                 NodeRef::new(stored.kind, stored.identifier.clone()),
                 stored.unit,
             );
-            if primaries.contains(&entity) && self.names_stored_state(domain, stored) {
+            if cut.primaries.contains(&entity) && self.names_stored_state(cut.domain, stored) {
                 current.push(checkpoint);
             }
         }
+        Ok(current)
+    }
+
+    /// Selects from what the cut read, and from what the branch tasks published, the state the
+    /// archive takes, each branch's under its typed key.
+    fn captured_state(
+        &self,
+        executor: &Executor,
+        cut: BackupCut<'_>,
+        read: ReadCut,
+        cancellation: &Cancellation,
+    ) -> error_stack::Result<CapturedDomainState, BackupStateCaptureError> {
+        let ReadCut {
+            checkpoints,
+            guests,
+            stored_guests,
+        } = read;
+        let BackupCut {
+            domain,
+            status,
+            primaries,
+            ..
+        } = cut;
         // A branch-local checkpoint takes its typed key from its entity's captured lifecycle. Only
         // the branches with such a checkpoint, or with a published generation, are looked up.
         #[cfg_attr(
@@ -873,7 +1022,7 @@ impl Runtime {
             )
         )]
         let mut needed = ahash::HashSet::default();
-        for checkpoint in &current {
+        for checkpoint in checkpoints.iter().chain(&stored_guests) {
             if checkpoint.placement.state.kind().is_branch_local() {
                 needed.insert(BranchStateIdentity::of_stored(&checkpoint.placement));
             }
@@ -881,7 +1030,19 @@ impl Runtime {
         for identity in self.published_branch_state_identities(domain, primaries) {
             needed.insert(identity);
         }
-        let keys = self.lifecycle_keys(executor, &current, &needed, cancellation)?;
+        for guest in &guests {
+            needed.insert(BranchStateIdentity::of_placement(guest.branch.placement()));
+        }
+        let mut keys = self.lifecycle_keys(executor, &checkpoints, &needed, cancellation)?;
+        // The offsets can cover the first input of a branch before a lifecycle names the branch,
+        // because a unit offers its new branches at most once every publication interval. The
+        // branch's guest is in memory then, and names the branch itself. Where a lifecycle names
+        // it too, that key wins, because it also carries where the branch came from.
+        for guest in &guests {
+            let placement = guest.branch.placement();
+            keys.entry(BranchStateIdentity::of_placement(placement))
+                .or_insert_with(|| placement.branch_key.clone());
+        }
         let mut branch_states = match status {
             DomainStatus::Stopped => Vec::new(),
             // A stopping domain still runs its graph until its stop ends.
@@ -909,139 +1070,104 @@ impl Runtime {
                 branch: captured.branch_fingerprint,
             });
         }
-        let mut guest_saves = Vec::new();
-        let mut native_metadata = Vec::new();
-        let mut stored_materialized = Vec::new();
-        for checkpoint in current {
-            cancellation
-                .check()
-                .change_context(BackupStateCaptureError::Cancelled)?;
-            let kind = checkpoint.placement.state.kind();
-            let publishes = matches!(
-                kind,
-                RuntimeStateKind::Deduplicator
-                    | RuntimeStateKind::WindowProcessor
-                    | RuntimeStateKind::Inferencer
-            );
-            // A stored keyspace or window that a published generation supersedes is never read.
-            if publishes
-                && published.contains(&BranchStateIdentity::of_stored(&checkpoint.placement))
-            {
-                continue;
-            }
-            let Some(placement) = restored_placement(domain, &checkpoint.placement, &keys) else {
-                continue;
-            };
-            let branch_fingerprint = placement.branch_key.as_ref().map(BranchKey::fingerprint);
-            match kind {
-                RuntimeStateKind::Inferencer => {
-                    branch_states.push(CapturedBranchState {
-                        placement: placement.to_remote(),
-                        branch_fingerprint,
-                        state: CapturedBranchStateKind::StoredInferencer(
-                            StoredBranchCheckpoint::new(checkpoint)?,
-                        ),
-                    });
-                }
-                RuntimeStateKind::KafkaOffset | RuntimeStateKind::BranchLru => {
-                    let stored_bytes = checkpoint.stored_bytes().change_context_lazy(|| {
-                        BackupStateCaptureError::StateSize {
-                            entity: placement.identifier.clone(),
-                        }
-                    })?;
-                    native_metadata.push(CapturedNativeMetadata {
-                        placement: placement.to_remote(),
-                        checkpoint,
-                        stored_bytes,
-                    });
-                }
-                RuntimeStateKind::WasmProcessor => {
-                    let stored_bytes = checkpoint.stored_bytes().change_context_lazy(|| {
-                        BackupStateCaptureError::StateSize {
-                            entity: placement.identifier.clone(),
-                        }
-                    })?;
-                    guest_saves.push(CapturedGuestSave {
-                        placement: placement.to_remote(),
-                        branch_fingerprint,
-                        checkpoint,
-                        stored_bytes,
-                    });
-                }
-                RuntimeStateKind::Deduplicator => {
-                    branch_states.push(CapturedBranchState {
-                        placement: placement.to_remote(),
-                        branch_fingerprint,
-                        state: CapturedBranchStateKind::StoredDeduplicator(
-                            StoredBranchCheckpoint::new(checkpoint)?,
-                        ),
-                    });
-                }
-                RuntimeStateKind::WindowProcessor => {
-                    branch_states.push(CapturedBranchState {
-                        placement: placement.to_remote(),
-                        branch_fingerprint,
-                        state: CapturedBranchStateKind::StoredWindow(StoredBranchCheckpoint::new(
-                            checkpoint,
-                        )?),
-                    });
-                }
-                RuntimeStateKind::MaterializedRelay => {
-                    let reader = checkpoint
-                        .open()
-                        .change_context(BackupStateCaptureError::Storage)?;
-                    stored_materialized.push(CapturedStoredMaterializedRelay {
-                        placement: placement.to_remote(),
-                        checkpoint:
-                            super::materialized_snapshot::CapturedMaterializedCheckpoint::new(
-                                executor.clone(),
-                                reader,
-                            ),
-                    });
-                }
-                // A backup leaves out the rows a reorderer holds, as the declaration of its state
-                // says.
-                RuntimeStateKind::BranchAggregated
-                | RuntimeStateKind::Correlator
-                | RuntimeStateKind::Reorderer => {}
-            }
-        }
+        let guest_saves =
+            self.captured_guest_saves(domain, guests, stored_guests, &keys, &mut published)?;
+        let captured = captured_checkpoints(
+            executor,
+            domain,
+            checkpoints,
+            &keys,
+            &published,
+            cancellation,
+        )?;
+        branch_states.extend(captured.branch_states);
         let materialized = match status {
-            DomainStatus::Stopped => CapturedMaterializedState::Stored(stored_materialized),
+            DomainStatus::Stopped => CapturedMaterializedState::Stored(captured.materialized),
             // A stopping domain still runs its graph until its stop ends.
             DomainStatus::Running | DomainStatus::Paused | DomainStatus::Stopping => {
-                let mut materialized = Vec::new();
-                for state in self.inner.replicated_materialized_stream_states.iter() {
-                    let placement = state.key();
-                    let entity = NodeUnitRef::new(
-                        NodeRef::new(placement.kind, placement.identifier.clone()),
-                        placement.unit,
-                    );
-                    if &placement.domain != domain
-                        || !primaries.contains(&entity)
-                        || !self.runtime_state_placement_is_assigned_locally(placement)
-                    {
-                        continue;
-                    }
-                    let (generation, charge) =
-                        ReplicatedMaterializedRelayState::read(state.value())
-                            .capture_for_backup(executor)
-                            .change_context(BackupStateCaptureError::Storage)?;
-                    materialized.push(CapturedMaterializedRelay {
-                        placement: placement.to_remote(),
-                        generation,
-                        charge: super::Arc::new(charge),
-                    });
-                }
-                CapturedMaterializedState::Current(materialized)
+                CapturedMaterializedState::Current(self.captured_materialized(executor, cut)?)
             }
         };
         Ok(CapturedDomainState {
             guest_saves,
-            native_metadata,
+            native_metadata: captured.native_metadata,
             materialized,
             branch_states,
         })
+    }
+
+    /// The newest save of every guest the cut archives: the one in memory where this node's store
+    /// did not hold it, and the stored one otherwise. The branches taken from memory join
+    /// `published`.
+    fn captured_guest_saves(
+        &self,
+        domain: &DomainName,
+        guests: Vec<ResidentGuest>,
+        stored: Vec<ListedCheckpoint>,
+        keys: &ahash::HashMap<BranchStateIdentity, Option<BranchKey>>,
+        published: &mut ahash::HashSet<BranchStateIdentity>,
+    ) -> error_stack::Result<Vec<CapturedGuestSave>, BackupStateCaptureError> {
+        let mut saves = Vec::with_capacity(stored.len());
+        for guest in guests {
+            let Some(save) = guest.unstored else {
+                continue;
+            };
+            let placement = guest.branch.placement();
+            let identity = BranchStateIdentity::of_placement(placement);
+            saves.push(CapturedGuestSave {
+                placement: self.captured_branch_placement(domain, placement, keys),
+                branch_fingerprint: identity.branch,
+                source: GuestSaveSource::Memory(save),
+            });
+            published.insert(identity);
+        }
+        for checkpoint in stored {
+            // The save in memory is newer than the stored one, or a write stored it since.
+            if published.contains(&BranchStateIdentity::of_stored(&checkpoint.placement)) {
+                continue;
+            }
+            let Some(placement) = restored_placement(domain, &checkpoint.placement, keys) else {
+                continue;
+            };
+            let stored_bytes = checkpoint.stored_bytes().change_context_lazy(|| {
+                BackupStateCaptureError::StateSize {
+                    entity: placement.identifier.clone(),
+                }
+            })?;
+            saves.push(CapturedGuestSave {
+                placement: placement.to_remote(),
+                branch_fingerprint: placement.branch_key.as_ref().map(BranchKey::fingerprint),
+                source: GuestSaveSource::Stored {
+                    checkpoint: Box::new(checkpoint),
+                    stored_bytes,
+                },
+            });
+        }
+        Ok(saves)
+    }
+
+    /// The generation each materialized relay of the cut's `primaries` publishes now.
+    fn captured_materialized(
+        &self,
+        executor: &Executor,
+        cut: BackupCut<'_>,
+    ) -> error_stack::Result<Vec<CapturedMaterializedRelay>, BackupStateCaptureError> {
+        let mut materialized = Vec::new();
+        for state in self.inner.replicated_materialized_stream_states.iter() {
+            let placement = state.key();
+            if !self.owns_state_of_cut(cut, placement) {
+                continue;
+            }
+            let (generation, charge) = ReplicatedMaterializedRelayState::read(state.value())
+                .capture_for_backup(executor)
+                .change_context(BackupStateCaptureError::Storage)?;
+            materialized.push(CapturedMaterializedRelay {
+                placement: placement.to_remote(),
+                generation,
+                charge: super::Arc::new(charge),
+            });
+        }
+        Ok(materialized)
     }
 
     /// The restore-metadata share a backup starts from. Native checkpoints convert one at a time,
@@ -1265,8 +1391,43 @@ impl Runtime {
         Ok(keys)
     }
 
-    /// The identities of the deduplicator and window generations this node's branch tasks of
-    /// `domain` published for `primaries`, whichever branches the cut's lifecycles hold.
+    /// The guests of the cut's `primaries` whose newest save this node keeps in memory, whichever
+    /// branches the cut's lifecycles hold. A branch that left its unit keeps no save in memory, so
+    /// only its stored one can be part of the cut.
+    fn resident_guests(
+        &self,
+        store: &RuntimeStateStore,
+        cut: BackupCut<'_>,
+        cancellation: &Cancellation,
+    ) -> error_stack::Result<Vec<ResidentGuest>, BackupStateCaptureError> {
+        let mut branches = Vec::new();
+        for state in self.inner.replicated_wasm_processor_states.iter() {
+            if self
+                .names_published_branch_state(cut.domain, cut.primaries, state.key())
+                .is_some()
+            {
+                branches.push(state.value().clone());
+            }
+        }
+        let mut guests = Vec::with_capacity(branches.len());
+        for branch in branches {
+            cancellation
+                .check()
+                .change_context(BackupStateCaptureError::Cancelled)?;
+            let stored = store
+                .latest_checkpoint_revision(branch.placement())
+                .change_context(BackupStateCaptureError::Storage)?;
+            let unstored = branch.held_beyond(stored);
+            if unstored.is_none() && branch.held_revision().is_none() {
+                continue;
+            }
+            guests.push(ResidentGuest { branch, unstored });
+        }
+        Ok(guests)
+    }
+
+    /// The identities of the deduplicator, window and inferencer generations this node's branch
+    /// tasks of `domain` published for `primaries`, whichever branches the cut's lifecycles hold.
     fn published_branch_state_identities(
         &self,
         domain: &DomainName,
@@ -1380,13 +1541,7 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
         keys: &ahash::HashMap<BranchStateIdentity, Option<BranchKey>>,
     ) -> nervix_interconnect::StatePlacementEnvelope {
-        let identity = BranchStateIdentity {
-            node: NodeUnitRef::new(
-                NodeRef::new(placement.kind, placement.identifier.clone()),
-                placement.unit,
-            ),
-            branch: placement.branch_key.as_ref().map(BranchKey::fingerprint),
-        };
+        let identity = BranchStateIdentity::of_placement(placement);
         let key = keys
             .get(&identity)
             .verified("only published states held by the captured lifecycle reach this projection");
@@ -1420,30 +1575,147 @@ impl Runtime {
         primaries: &ahash::HashSet<NodeUnitRef>,
         placement: &RuntimeStatePlacement,
     ) -> Option<BranchStateIdentity> {
-        let node = NodeUnitRef::new(
-            NodeRef::new(placement.kind, placement.identifier.clone()),
-            placement.unit,
-        );
+        let identity = BranchStateIdentity::of_placement(placement);
         if &placement.domain != domain
-            || !primaries.contains(&node)
+            || !primaries.contains(&identity.node)
             || !self.runtime_state_placement_is_assigned_locally(placement)
         {
             return None;
         }
-        let branch = placement.branch_key.as_ref().map(BranchKey::fingerprint);
         let slot = self
             .inner
             .state_identities
             .get(&nervix_models::DomainNodeUnitRef::new(
-                node.node.clone().in_domain(domain),
+                identity.node.node.clone().in_domain(domain),
                 placement.unit,
             ))?;
         let assignment = slot.load_full()?;
         if !assignment.identity.names(placement.state) {
             return None;
         }
-        Some(BranchStateIdentity { node, branch })
+        Some(identity)
     }
+}
+
+impl StoredCut {
+    /// Reads the newest save of every guest the cut archives, after everything else it reads from
+    /// this node's store.
+    ///
+    /// No guest's save in the archive is older than an offset beside it. An input's offset moves
+    /// only after the save that holds the input, so the saves read here hold every input the
+    /// offsets cover. A save leaves memory only once the store holds it, so one that left before
+    /// its branch was read here is in the listing that follows. A save can hold inputs the offsets
+    /// do not cover yet, which the source then sends again, as after a crash.
+    fn read_guests(
+        self,
+        runtime: &Runtime,
+        store: &RuntimeStateStore,
+        cut: BackupCut<'_>,
+        cancellation: &Cancellation,
+    ) -> error_stack::Result<ReadCut, BackupStateCaptureError> {
+        let guests = runtime.resident_guests(store, cut, cancellation)?;
+        let stored_guests =
+            runtime.list_current_checkpoints(store, cut, &[RuntimeStateKind::WasmProcessor])?;
+        Ok(ReadCut {
+            checkpoints: self.checkpoints,
+            guests,
+            stored_guests,
+        })
+    }
+}
+
+/// What the archive takes of the listed `checkpoints`, each branch's under its typed key in
+/// `keys`. A checkpoint is left unread when its branch is one of `published`, whose newer state the
+/// cut took already, or when its branch has no key, because it is not live.
+fn captured_checkpoints(
+    executor: &Executor,
+    domain: &DomainName,
+    checkpoints: Vec<ListedCheckpoint>,
+    keys: &ahash::HashMap<BranchStateIdentity, Option<BranchKey>>,
+    published: &ahash::HashSet<BranchStateIdentity>,
+    cancellation: &Cancellation,
+) -> error_stack::Result<CapturedCheckpoints, BackupStateCaptureError> {
+    let mut captured = CapturedCheckpoints::default();
+    for checkpoint in checkpoints {
+        cancellation
+            .check()
+            .change_context(BackupStateCaptureError::Cancelled)?;
+        let kind = checkpoint.placement.state.kind();
+        let publishes = matches!(
+            kind,
+            RuntimeStateKind::Deduplicator
+                | RuntimeStateKind::WindowProcessor
+                | RuntimeStateKind::Inferencer
+        );
+        // A stored checkpoint that a published generation supersedes is never read.
+        if publishes && published.contains(&BranchStateIdentity::of_stored(&checkpoint.placement)) {
+            continue;
+        }
+        let Some(placement) = restored_placement(domain, &checkpoint.placement, keys) else {
+            continue;
+        };
+        let branch_fingerprint = placement.branch_key.as_ref().map(BranchKey::fingerprint);
+        match kind {
+            RuntimeStateKind::Inferencer => {
+                captured.branch_states.push(CapturedBranchState {
+                    placement: placement.to_remote(),
+                    branch_fingerprint,
+                    state: CapturedBranchStateKind::StoredInferencer(StoredBranchCheckpoint::new(
+                        checkpoint,
+                    )?),
+                });
+            }
+            RuntimeStateKind::KafkaOffset | RuntimeStateKind::BranchLru => {
+                let stored_bytes = checkpoint.stored_bytes().change_context_lazy(|| {
+                    BackupStateCaptureError::StateSize {
+                        entity: placement.identifier.clone(),
+                    }
+                })?;
+                captured.native_metadata.push(CapturedNativeMetadata {
+                    placement: placement.to_remote(),
+                    checkpoint,
+                    stored_bytes,
+                });
+            }
+            RuntimeStateKind::Deduplicator => {
+                captured.branch_states.push(CapturedBranchState {
+                    placement: placement.to_remote(),
+                    branch_fingerprint,
+                    state: CapturedBranchStateKind::StoredDeduplicator(
+                        StoredBranchCheckpoint::new(checkpoint)?,
+                    ),
+                });
+            }
+            RuntimeStateKind::WindowProcessor => {
+                captured.branch_states.push(CapturedBranchState {
+                    placement: placement.to_remote(),
+                    branch_fingerprint,
+                    state: CapturedBranchStateKind::StoredWindow(StoredBranchCheckpoint::new(
+                        checkpoint,
+                    )?),
+                });
+            }
+            RuntimeStateKind::MaterializedRelay => {
+                let reader = checkpoint
+                    .open()
+                    .change_context(BackupStateCaptureError::Storage)?;
+                captured.materialized.push(CapturedStoredMaterializedRelay {
+                    placement: placement.to_remote(),
+                    checkpoint: super::materialized_snapshot::CapturedMaterializedCheckpoint::new(
+                        executor.clone(),
+                        reader,
+                    ),
+                });
+            }
+            // A guest's checkpoint is listed and captured apart from these, and a backup leaves out
+            // the rows a reorderer holds, as the declaration of its state says.
+            RuntimeStateKind::WasmProcessor
+            | RuntimeStateKind::BranchAggregated
+            | RuntimeStateKind::Correlator
+            | RuntimeStateKind::Reorderer => {}
+        }
+    }
+    Ok(captured)
 }
 
 /// The memory reading one native checkpoint into alignment and converting it takes: an inline
@@ -1558,10 +1830,25 @@ mod branch_state_shuttle_tests;
 mod tests {
     use meticulous::ResultExt as _;
     use nervix_interconnect::RuntimeState;
-    use nervix_models::{ModelKind, SchemaFingerprint, WasmStateGeneration};
+    use nervix_models::{ClusterNodeName, ModelKind, SchemaFingerprint, WasmStateGeneration};
 
     use super::*;
-    use crate::runtime::encode_branch_lru_snapshot;
+    use crate::runtime::{backup_capture_fence, encode_branch_lru_snapshot};
+
+    mod guest_saves;
+
+    impl Runtime {
+        /// Takes the instant of a quiesced cut of `domain` and keeps it, so that a test sees what
+        /// waits for the cut to end.
+        pub(in crate::runtime) fn hold_backup_cut(
+            &self,
+            domain: &DomainName,
+        ) -> backup_capture_fence::BackupCut {
+            let fence = self.backup_capture_fence(domain);
+            BackupCaptureFence::close(&fence, &Cancellation::cooperative())
+                .assured("a cooperative cut is never cancelled")
+        }
+    }
 
     #[test]
     fn connector_diagnostics_name_the_kafka_backup_offsets() {
@@ -1621,6 +1908,50 @@ mod tests {
     }
 
     fn schedule(runtime: &Runtime, domain: &DomainName, kind: ModelKind, entity: &ModelName) {
+        assign(runtime, domain, kind, entity, None);
+    }
+
+    /// Joins `runtime` to a cluster of its one node and schedules `entities` onto it, which makes
+    /// the state they keep in memory this node's own to a cut. Returns the node's name.
+    async fn schedule_onto_this_node(
+        runtime: &Runtime,
+        domain: &DomainName,
+        entities: impl IntoIterator<Item = NodeRef>,
+    ) -> ClusterNodeName {
+        let local = ClusterNodeName::parse("capture-node").assured("the node name is valid");
+        super::super::attach_loopback_cluster(runtime, &local).await;
+        for entity in entities {
+            let owners = super::super::state_assignment::CheckpointOwners {
+                primary: Some(local.clone()),
+                executors: [local.clone()].into_iter().collect(),
+                replicas: Default::default(),
+            };
+            assign(
+                runtime,
+                domain,
+                entity.kind,
+                &entity.identifier,
+                Some(owners),
+            );
+        }
+        local
+    }
+
+    fn store_of(runtime: &Runtime) -> &RuntimeStateStore {
+        runtime
+            .inner
+            .state_store
+            .as_ref()
+            .assured("state store is configured")
+    }
+
+    fn assign(
+        runtime: &Runtime,
+        domain: &DomainName,
+        kind: ModelKind,
+        entity: &ModelName,
+        checkpoint_owners: Option<super::super::state_assignment::CheckpointOwners>,
+    ) {
         runtime.publish_state_assignment(
             nervix_models::DomainNodeRef::node_in(domain.clone(), kind, entity.clone()),
             super::super::ScheduledStateAssignment {
@@ -1630,7 +1961,7 @@ mod tests {
                     schema_fingerprint: SchemaFingerprint::from_digest([4; 32]),
                     wasm_state_generations: Some(nervix_models::WasmStateGenerations::first()),
                 },
-                checkpoint_owners: None,
+                checkpoint_owners,
             },
         );
     }
@@ -1924,28 +2255,10 @@ mod tests {
     async fn a_running_cut_selects_an_inactive_windows_checkpoint_then_its_live_publication() {
         let dir = tempfile::tempdir().assured("state directory opens");
         let runtime = persisted_runtime(dir.path());
-        let local =
-            nervix_models::ClusterNodeName::parse("capture-node").assured("the node name is valid");
-        super::super::attach_loopback_cluster(&runtime, &local).await;
         let domain = DomainName::parse("orders").assured("domain is valid");
         let entity = ModelName::parse("window").assured("processor is valid");
         let kind = ModelKind::WindowProcessor;
-        runtime.publish_state_assignment(
-            nervix_models::DomainNodeRef::node_in(domain.clone(), kind, entity.clone()),
-            super::super::ScheduledStateAssignment {
-                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
-                identity: super::super::ScheduledStateIdentity {
-                    inferencer_model: None,
-                    schema_fingerprint: SchemaFingerprint::from_digest([4; 32]),
-                    wasm_state_generations: None,
-                },
-                checkpoint_owners: Some(super::super::state_assignment::CheckpointOwners {
-                    primary: Some(local.clone()),
-                    executors: [local].into_iter().collect(),
-                    replicas: Default::default(),
-                }),
-            },
-        );
+        schedule_onto_this_node(&runtime, &domain, [NodeRef::new(kind, entity.clone())]).await;
         let lifecycle = lifecycle_of(&domain, kind, &entity);
         let placement = RuntimeStatePlacement {
             checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),

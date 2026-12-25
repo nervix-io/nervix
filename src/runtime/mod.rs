@@ -269,6 +269,7 @@ mod filter_map;
 mod force_flush;
 mod forced_recovery_decision;
 mod generator;
+mod handoff_releases;
 mod held_batches;
 mod held_rows_journal;
 #[cfg(test)]
@@ -438,6 +439,7 @@ mod state_store;
 pub mod state_unit_benchmark;
 mod stop_step;
 pub(crate) use stop_step::RuntimeStopStep;
+mod stored_revision;
 mod subscription_interests;
 mod subscription_predicate;
 #[cfg(test)]
@@ -603,8 +605,8 @@ use ingest_metadata::{
     IngestMetadataProjection,
 };
 use ingest_rate_limit::{
-    AllowanceDecision, BoundRateLimit, PayloadCost, RateLimitRejection, RateLimitRejectionCause,
-    RateLimitReporting, UnitAllowance,
+    AllowanceDecision, BoundRateLimit, PayloadCost, RateLimitRejection, RateLimitReporting,
+    UnitAllowance,
 };
 pub(in crate::runtime) use ingestor_quiesce::{
     BufferedIngestMetadata, BufferedIngestPayload, IngestorQuiesceCause, IngestorQuiesceControl,
@@ -623,6 +625,7 @@ use kafka_offset_state::{
 pub(crate) use local_drain::LocalDomainDrainStatus;
 use local_drain::LocalIntake;
 use local_save::NodeSave;
+pub(crate) use local_save::{EndedSave, LocalSave, LocalSaveReport};
 use lookup_hash_map::{
     LookupHashMapCall, LookupHashMapCallKey, collect_program_field_refs,
     compile_lookup_hash_map_calls, rewrite_lookup_hash_map_program,
@@ -783,11 +786,12 @@ use test_fixtures::{
     named, nonzero_capacity, offloaded_route_program, offloaded_vm_settings, paced_domain_state,
     parametrized_by, parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, receiving_relay,
-    row_value, runtime_with_dns, scheduled_model, scheduled_unit_without_reads, single_unit_base,
-    single_unit_target, string_branch_key, tenant_parametrizer_schedule, test_domain_clock,
-    test_domain_clock_authority, test_event_relays, test_execution_revision,
-    test_ingestor_quiesce_control, test_inherited_key_plan, test_junction, test_key_declaration,
-    test_key_plan, test_named_parametrization, test_optional_schema, test_parametrization,
+    row_value, runtime_with_dns, scheduled_model, scheduled_statement,
+    scheduled_unit_without_reads, single_unit_base, single_unit_target, string_branch_key,
+    tenant_parametrizer_schedule, test_domain_clock, test_domain_clock_authority,
+    test_event_relays, test_execution_revision, test_ingestor_quiesce_control,
+    test_inherited_key_plan, test_junction, test_key_declaration, test_key_plan,
+    test_named_parametrization, test_optional_schema, test_parametrization,
     test_relay_boundary_services, test_repartitioning_revision, test_schema, test_tenant_relay,
     test_topology_revision, u32_branch_key, unpaced_domain_state,
     unparametrized_subscription_definition, validate_wasm_test_output_groups,
@@ -798,9 +802,9 @@ use test_fixtures::{
     with_inherit_all,
 };
 #[cfg(test)]
-pub(crate) use test_fixtures::{FilledCpuPlace, single_worker_executor};
+pub(crate) use test_fixtures::{FilledCpuPlace, RecordInMotion, single_worker_executor};
 #[cfg(all(test, feature = "shuttle"))]
-pub(crate) use test_fixtures::{RowHolder, picked};
+pub(crate) use test_fixtures::{RowHolder, let_the_raced_work_go_on, picked};
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,
@@ -827,7 +831,7 @@ use vm_input::{
     vm_typed_batch_to_runtime_batch,
 };
 use wasm_checkpoint::{
-    WasmCallbackReporting, WasmCheckpointHolds, checkpoint_wasm_guest_state,
+    WasmCallbackCompletion, WasmCallbackHolds, save_wasm_guest_for_handoff,
     wasm_callback_decided_tokens,
 };
 pub(crate) use wasm_guest_state_reset::GuestWasmStateResetRequest;
@@ -836,15 +840,15 @@ use wasm_guest_state_reset::{
     WasmGuestStateResetFence, refuse_fenced_wasm_branch_input, request_wasm_guest_state_reset,
 };
 use wasm_output::{
-    WasmCallbackOutput, WasmMaterializedOutput, WasmOutputContext, dispatch_wasm_output_envelopes,
+    WasmCallbackOutput, WasmMaterializedOutput, WasmOutputContext, WasmOutputDispatch,
+    dispatch_wasm_output_envelopes,
 };
 pub(crate) use wasm_processor::WasmInstanceError;
 use wasm_processor::{
     WasmBranchModule, WasmLiveInstance, WasmModuleFile, flush_branch_wasm_processor,
 };
 use wasm_state::{
-    CapturedWasmCheckpoint, CompletedWasmCheckpoint, LocallyDurableWasmCheckpoint,
-    ReplicatedWasmProcessorState, RestorableGuestState, WasmCheckpointBoundary, WasmGuestState,
+    GuestSave, ObservedGuestState, ReplicatedWasmProcessorState, RestorableGuestState,
 };
 pub(crate) use wasm_state_description::{
     WasmDescriptionPlan, WasmDescriptionSize, WasmDescriptionSource,

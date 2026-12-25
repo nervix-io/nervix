@@ -44,9 +44,21 @@ pub(crate) struct StateSyncAck {
 #[derive(Debug)]
 pub(in crate::runtime) struct RestorableBranchLifecycle {
     snapshot: PersistedRuntimeStateEntry,
-    /// The placement of the prepared checkpoint this is, when a transfer left it for the owner to
-    /// install once. The lifecycle this node holds or stores is not consumed by a restore.
-    transferred: Option<RuntimeStatePlacement>,
+    origin: RestorableLifecycleOrigin,
+}
+
+/// Where this node had the lifecycle a task restores its branches from, which says what the unit's
+/// replicas were told of.
+#[derive(Debug)]
+enum RestorableLifecycleOrigin {
+    /// A transfer left it as the prepared checkpoint of this placement, for the owner to install
+    /// once.
+    Transfer(RuntimeStatePlacement),
+    /// This node holds it in memory. It told the replicas of the lifecycle of revision `offered`, or
+    /// of none yet.
+    Memory { offered: Option<u64> },
+    /// Only this node's store keeps it, from before the process started.
+    Storage,
 }
 
 /// A copy a transfer left, read whole for the unit starting on this node, and the
@@ -77,6 +89,21 @@ impl RestorableBranchLifecycle {
         self.snapshot.lsm
     }
 
+    /// The revision of the unit's lifecycle that its replicas were told of, or nothing where this
+    /// node cannot say.
+    ///
+    /// They were told of every lifecycle a node stores, except by a unit that
+    /// `may_have_given_keys_away`: it stores one that lacks a forgotten key before they hear of it,
+    /// and the store does not say whether they have.
+    pub(in crate::runtime) fn offered_lsm(&self, may_have_given_keys_away: bool) -> Option<u64> {
+        match self.origin {
+            RestorableLifecycleOrigin::Transfer(_) => Some(self.snapshot.lsm),
+            RestorableLifecycleOrigin::Memory { offered } => offered,
+            RestorableLifecycleOrigin::Storage if may_have_given_keys_away => None,
+            RestorableLifecycleOrigin::Storage => Some(self.snapshot.lsm),
+        }
+    }
+
     /// The branches the lifecycle names, least recently active first.
     pub(in crate::runtime) fn branches(
         &self,
@@ -95,6 +122,7 @@ mod preparation;
 mod published_branch_state;
 mod replicated_states;
 
+use assignment_watch::AssignmentWatch;
 pub(in crate::runtime) use branch_offers::LifecycleAudience;
 pub(in crate::runtime) use checkpoint_announcement::CheckpointAnnouncementTasks;
 pub(in crate::runtime) use checkpoint_listing::OwnerCheckpointListing;
@@ -104,7 +132,7 @@ pub(in crate::runtime) use handoff::{
     OwnershipHandoffActivationAuthorization, PreparedRuntimeStateHandoff,
 };
 pub(in crate::runtime) use ingestor_unit_layout::ProjectedIngestorUnitSlice;
-pub(in crate::runtime) use lifecycle_saves::require_later_own_lifecycle;
+pub(in crate::runtime) use lifecycle_saves::settle_stored_lifecycle;
 use preparation::{ForcedRecoveryCheckpoint, RecoveryCandidate, RuntimeStatePreparationIdentity};
 pub(in crate::runtime) use preparation::{
     PreparedForcedRuntimeStateRecovery, PreparedRuntimeStateSnapshot,
@@ -182,13 +210,19 @@ impl Runtime {
         {
             return Ok(Some(RestorableBranchLifecycle {
                 snapshot,
-                transferred: Some(placement.clone()),
+                origin: RestorableLifecycleOrigin::Transfer(placement.clone()),
             }));
         }
-        if let Some(held) = self.held_branch_lifecycle(placement) {
+        let held = match self.branch_lifecycle(placement) {
+            Some(lifecycle) => lifecycle.held(),
+            None => None,
+        };
+        if let Some(held) = held {
             return Ok(Some(RestorableBranchLifecycle {
-                snapshot: held.snapshot().clone(),
-                transferred: None,
+                snapshot: held.newest.snapshot().clone(),
+                origin: RestorableLifecycleOrigin::Memory {
+                    offered: held.offered.as_ref().map(|offered| offered.lsm()),
+                },
             }));
         }
         let Some(stored) = self.stored_runtime_state_snapshot(placement)? else {
@@ -196,7 +230,7 @@ impl Runtime {
         };
         Ok(Some(RestorableBranchLifecycle {
             snapshot: stored,
-            transferred: None,
+            origin: RestorableLifecycleOrigin::Storage,
         }))
     }
 
@@ -211,7 +245,7 @@ impl Runtime {
         )
     )]
     pub(super) fn release_restored_branch_lru_snapshot(&self, restored: RestorableBranchLifecycle) {
-        let Some(placement) = restored.transferred else {
+        let RestorableLifecycleOrigin::Transfer(placement) = restored.origin else {
             return;
         };
         self.inner
@@ -412,15 +446,11 @@ impl Runtime {
             None => false,
         };
         if !current {
-            return Err(RuntimeStateOperationError::replication(
-                "runtime state replica assignment changed during synchronization",
-            ));
+            return Err(Report::new(RuntimeStateOperationError::Authority));
         }
         Ok(())
     }
 
-    /// Refuse a checkpoint `owner` sent of `placement` unless this node still replicates the
-    /// placement from that owner and the checkpoint is one of the placement.
     /// Check that this node still replicates `placement` from `owner` before it installs a copy
     /// the owner sent.
     fn verify_replica_copy(
@@ -478,7 +508,7 @@ impl Runtime {
             .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))
     }
 
-    /// Install `snapshot`, the owner's checkpoint of the branch state `placement` places, as this
+    /// Install `received`, the owner's checkpoint of the branch state `placement` places, as this
     /// replica's copy, when it is newer than `held`, what this replica holds of the branch, and
     /// `lifecycle`, the branch lifecycle this replica keeps for the entity, names the branch.
     /// Returns what this replica holds of the branch afterwards.
@@ -671,9 +701,10 @@ impl Runtime {
     /// the owner offering a newer checkpoint through `replication`. Returns `false` once the task
     /// should stop.
     ///
-    /// Nothing else wakes the task. The owner offers each newer checkpoint until it is delivered,
-    /// and a replica that cannot take an offer tells the owner so and says when it can again, which
-    /// has the owner offer its newest checkpoint then.
+    /// The owner offers each newer checkpoint until it is delivered, and a replica that cannot take
+    /// an offer tells the owner so and says when it can again, which has the owner offer its newest
+    /// checkpoint then. So nothing else has to wake a replica task, except after it took an offer
+    /// of a state its schedule does not name yet, as the task of a branch-keyed entity can.
     async fn wait_for_state_replica_sync_trigger(
         &self,
         shutdown_rx: &mut watch::Receiver<bool>,
@@ -1288,7 +1319,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn activate_prepared_ownership_handoff_unit(
+    pub(super) fn activate_prepared_ownership_handoff_unit(
         &self,
         revision: &ExecutionRevision,
         node: &ExecutionNode,
@@ -1434,7 +1465,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn activate_prepared_forced_ownership_recovery_unit(
+    pub(super) fn activate_prepared_forced_ownership_recovery_unit(
         &self,
         revision: &ExecutionRevision,
         node: &ExecutionNode,
@@ -1806,12 +1837,9 @@ impl Runtime {
         lifecycle.passive_checkpoint(placement).is_some()
     }
 
-    /// The copy a transfer left for `placement`, read whole from this node's store for the unit
-    /// starting here under one `restore_metadata` charge of its exact length, which the caller
-    /// holds while the unit decodes the copy. The charge waits for room while holding nothing of
-    /// the class, and covers exactly the copy read: when another copy replaced the one described
-    /// while the charge waited, the charge is given back and taken again for that copy. `None` when
-    /// no transfer left a copy: the unit then resumes from what the store holds, as a restart does.
+    /// The copy a transfer left for `placement`, as [`Self::read_selected_copy`] reads it for the
+    /// unit starting here. `None` when no transfer left a copy: the unit then resumes from what the
+    /// store holds, as a restart does.
     pub(in crate::runtime) async fn read_transferred_copy(
         &self,
         placement: &RuntimeStatePlacement,
@@ -1822,8 +1850,12 @@ impl Runtime {
         self.read_selected_copy(placement).await
     }
 
-    /// The copy of `placement` this node's store selects, whoever left it there, read as
-    /// [`Self::read_transferred_copy`] reads one. `None` when the store holds none.
+    /// The copy of `placement` this node's store selects, whoever left it there, read whole under
+    /// one `restore_metadata` charge of its exact length, which the caller holds while the unit
+    /// decodes the copy. The charge waits for room while holding nothing of the class, and covers
+    /// exactly the copy read: when another copy replaced the one described while the charge
+    /// waited, the charge is given back and taken again for that copy. `None` when the store
+    /// holds none.
     async fn read_selected_copy(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2013,8 +2045,8 @@ impl Runtime {
 
     /// What the live state `state` publishes for `placement` when its revision is after
     /// `after_lsm`, encoded from its current generation. Materialized state travels as a sealed
-    /// stream, guest saves are already held, and a reorderer's held rows are read from the store,
-    /// so none of them has one.
+    /// stream, a guest's save is copied as the bytes the guest returned, a lifecycle is already held,
+    /// and a reorderer's held rows are read from the store, so none of them has one.
     async fn live_state_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2052,17 +2084,12 @@ impl Runtime {
                 .change_context_lazy(capture)?;
                 Ok(snapshot.after(after_lsm))
             }
-            ReplicatedState::BranchLru(lifecycle) => {
-                let Some(held) = lifecycle.latest() else {
-                    return Ok(None);
-                };
-                Ok(held.snapshot().clone().after(after_lsm))
-            }
             // Held rows can exceed what one memory class holds, so they are stored in pieces and
             // never encoded here.
             ReplicatedState::WasmProcessor(_)
             | ReplicatedState::MaterializedRelay(_)
-            | ReplicatedState::Reorderer(_) => Ok(None),
+            | ReplicatedState::Reorderer(_)
+            | ReplicatedState::BranchLru(_) => Ok(None),
         }
     }
 
@@ -2814,6 +2841,7 @@ impl Runtime {
     }
 }
 
+mod assignment_watch;
 #[cfg(feature = "benchmarks")]
 pub mod benchmark;
 mod branch_offers;
@@ -2857,6 +2885,13 @@ mod inferencer_handoff_tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod held_rows_handoff_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod relay_writer_tests;
 
 #[cfg(all(test, not(feature = "loom")))]
 mod schedule_installation_tests;

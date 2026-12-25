@@ -187,8 +187,15 @@ not move while that read is in flight, but the host's other tasks keep running, 
 them run before its result arrives depends on the real thread, not the seed. The connection carrying
 the archive would then cut it into simulated TCP segments differently from run to run, and every
 segment draws its latency from the seed, so one segment more or fewer moves every later delay of
-the run. Building the archive keeps Tokio's file API: it happens before the upload opens its stream,
-and it sends nothing.
+the run.
+
+The client builds the archive through the same dispatch, although building sends nothing. Each
+wake-up from a real thread is one more look of the host's scheduler for work, and how many there are
+depends on how fast that thread is. Once in 31 looks, Tokio's scheduler takes a wake-up from outside
+its runtime, such as an arriving packet, before the tasks that are ready on the host. So one look
+more or fewer during the build can decide, many simulated seconds later, whether the host sends a
+packet before or after it reads another one in the same step. A plan that uploads looks for that
+thread itself, with `refuse_real_threads`, and fails the run when there is one.
 
 A node reads the module a WASM processor pins through its executor's ordinary blocking call, which
 runs as a task of the host in this build, for the same reason. On a real thread the machine would
@@ -209,8 +216,8 @@ its filesystem operation finishes. The runner bounds that stall in real time.
 For the same reason a CPU job cannot start a scheduler of its own in this build. Tokio refuses a
 second one on a thread that already drives tasks, and the panic ends the run. The guest of a WASM
 processor describes its state in such a job, so a whole-node check never runs
-`SHOW WASM PROCESSOR ... STATE` for a branch that has a checkpoint. `DESCRIBE WASM PROCESSOR` counts
-the checkpoints, and those awaiting replicas, without the guest.
+`SHOW WASM PROCESSOR ... STATE` for a branch whose guest has saved its state. `DESCRIBE WASM
+PROCESSOR` counts the checkpoints, and those awaiting replicas, without the guest.
 
 ### Time
 
@@ -254,7 +261,8 @@ AWS-LC.
 
 The transport's concurrent maps use per-process hash seeds. Every walk over one of them that causes
 effects runs in semantic key order, as [Cluster Interconnect](./interconnect.md#simulation-boundary)
-lists, so map order cannot reach a decision.
+lists, so map order cannot reach a decision. A replica's catch-up round likewise asks its owner for
+the branches it has to look at in the order of their keys.
 
 Whole-node fixtures give each incarnation its own transport, gossip and Raft streams derived from
 the scenario seed and host identity. Chitchat uses its stream for contact and update ordering.
@@ -416,8 +424,10 @@ defect, committed with its fix, so the regression set records what the simulatio
 sweep explores beyond them: `just test-turmoil-sweep` runs sixty-four consecutive seeds from 1000
 through every case by default. A seed that fails in a sweep leaves an ordinary record, and once the
 defect it found is fixed, it joins the committed seeds of its case. Seed 1036 of the receiver
-restart with a delayed relay response is the first such seed, and seed 7053 of the host isolation
-case, whose client dialled a host before the host had bound its port, the second.
+restart with a delayed relay response is the first such seed. Seed 7053 of the host isolation case,
+whose client dialled a host before the host had bound its port, is the second. Seed 47 of the case
+that partitions a WASM processor's replica, whose replica asked for its branches in the order of a
+hash map, is the third.
 
 ### Fresh-Process Attempts
 
@@ -425,9 +435,10 @@ For each seed, the driver writes a record marked running, then starts the test b
 exact test name, `--exact --include-ignored --test-threads=1 --nocapture`, and the attempt's
 request. That process runs the case once and writes back its outcome and trace. The driver waits for
 the run's real-time bound plus 30 seconds, then kills the process. A process that ends without
-writing its result yields an unreported outcome holding its ending and the last 40 lines of its
-output. A process that passes without running the requested case is a driver error, because the test
-and case names no longer match. After both attempts pass and agree, the record is removed.
+writing its result yields an unreported outcome holding its ending and two parts of its output: 40
+lines from its first panic, if it panicked, and its last 40 lines. A process that passes without
+running the requested case is a driver error, because the test and case names no longer match. After
+both attempts pass and agree, the record is removed.
 
 ## Failure Records
 
@@ -674,6 +685,8 @@ seeds twice each, in fresh processes; the sweep replaces the seeds without weake
 | a whole-cluster restart | `transport::node_loss::a_restarted_cluster_loses_only_a_node_that_stays_silent_for_the_interval` | 631, 633 | 240 s / 400,000 / 120 s | The leader and two nodes stop and the leader returns first, as a transport that has probed nobody: it records nothing while its own probes have failed for less than the interval. A node that returns within it answers as a run its record does not name yet and is never lost, and only the node that stays down is recorded lost, no sooner than the interval after the leader started. These five cases exercise the production probe, its history, its standing and its ruling over the transport. A register every host reads at once stands in for the replicated verdicts; their commands and fences, and what placement does with them, are covered by their owners' tests and the public scenarios. |
 | process-bound request across transport replacement | `transport::process_target::a_process_bound_request_cannot_reach_a_replacement_transport` | 137, 139 | 30 s / 50,000 / 90 s | An exact-process request succeeds; the receiver restarts its transport at the same address with a distinct authenticated process epoch; a request retaining the preceding epoch fails before its handler, and a request naming the replacement succeeds. The connection lease supplies the epoch fence without adding fields to each request payload. |
 | awaited client endpoint across a broken link | `transport::client_endpoints::an_awaited_client_endpoint_is_answered_once_it_executes_across_a_broken_link` | 661, 663 | 90 s / 200,000 / 90 s | The executing node holds a `client_endpoints_awaited` request naming two endpoints while neither executes. A partition lets liveness close the connection under it; once the link returns, the retried request reaches the node a second time and is held again. When one of the two endpoints starts, the answer names exactly that endpoint, and the request went twice, no more. This exercises the production request and answer shapes, their retry over the member link and the held answer; the serving node's per-node wait set and the refusal it announces are covered by their owner tests and the registered Shuttle checks. |
+| release of a hold behind a broken link | `transport::handoff_releases::a_release_behind_a_broken_link_is_answered_once_the_link_returns` | 671, 673 | 90 s / 200,000 / 90 s | The asked node answers a first `handoff_releases` question at once and holds the next one, since it has released nothing meanwhile. A partition lets liveness close the connection under that question, and the asked node releases a hold behind it. Nothing answers across the partition. Once the link returns, the question goes once more and is answered at once with the count that the asker missed. |
+| restart of the node whose release is awaited | `transport::handoff_releases::a_restarted_node_answers_at_once_though_it_released_as_many_holds` | 681, 683 | 90 s / 200,000 / 90 s | The asked node crashes under a held question and starts again as a run that has released as many holds as the run before it, which is none. The question goes once more, to the next run, and is answered at once, because the count it holds names the run before. These two cases exercise the production question, its count and its retry over the member link. The production count, the one question a node keeps for all its waiters, the count that a node passes on for another, and what a waiter does with an answer are covered by their owner tests, the registered Shuttle checks and the public scenarios. |
 | connection replacement while its predecessor drains | `transport::connection_replacement::a_replacement_carries_new_exchanges_while_its_predecessor_drains` | 141, 143 | 30 s / 50,000 / 90 s | A management connection holds a discovery exchange while the dialing node replaces its pool. The replacement answers a liveness request before the discovery exchange is released. The predecessor returns the original answer and both transports release their connections on shutdown. |
 
 The simulation target also holds 26 runner and driver checks, such as the supervision, bound, clock,
@@ -886,8 +899,9 @@ never cited as durability evidence.
 | `whole_nodes_retire_a_partition_transition_through_lost_answers_restarts_and_leader_changes` | 41 | 300 s / 30,000 / 45 s per plan | Three plans hold the leader's question about a parametrizer's partition transition on the node that runs every unit of its deduplicator, before any key moved. A question whose link breaks while it is held is asked again once the node returns, a node restarted while it holds the question has its new run asked, and after leadership moves the new leader asks its own question while the old one is withdrawn. Once the moved keys are sent, the transition retires on the answer of the owner's current run to the current leader |
 | `whole_nodes_complete_waiting_barriers_through_held_progress_exchanges` | 41 | 300 s / 30,000 / 45 s | Every node runs with a one-minute Raft heartbeat and runtime-state retry interval, and each relay creation must complete within five simulated seconds of the event that completes its barriers. A follower's link to the leader breaks under its own report while the leader holds its view exchange, and the released peer's reports complete the creation through the exchange sent again once the link returns. A follower cut off from an unfinished peer completes through the leader's view. A peer's report meets a broken link and is sent again once the link returns. Leadership moves to a follower while the barriers wait for a held peer, and they complete through the new leader's view. A partitioned peer is waited for until the leader's availability view retires it, and then no longer |
 | `whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives` | 41 | 300 s / 30,000 / 45 s | A parametrizer partition runs on one follower and its materialized relay on the other, and every node scans for expired branches every 100 ms. With every message between the two held, the partition removes an idle branch by its 5-second TTL. The relay's node still holds the branch and its row 3 seconds after the TTL, because only the partition decides when a branch ends. It deletes the row once the held messages arrive |
+| `whole_nodes_count_on_through_a_partition_of_a_guests_replica` | 41, 47 | 300 s / 30,000 / 45 s | A WASM processor counts the rows of two branches that take turns. Its whole graph runs on one follower, the other follower is its state's only replica, and the cordoned leader can take the place of neither. The replica is partitioned until the schedule names no replica, while a producer keeps sending: every row is answered within one simulated second and raises its branch's count by exactly one. After the repair the replica returns to the schedule and receives the newest save of both branches, although the next periodic write is ten minutes away. Then the owner crashes, and the promoted replica counts both branches on without a gap or a repeat |
 | `whole_nodes_release_a_parked_message_through_its_held_question_across_link_loss_failover_and_moves` | 41 | 300 s / 30,000 / 45 s per plan | Three plans park a deduplicator's message with `REQUIRED WAIT` on one follower while the tenant's row of its materialized relay is missing on the other, so the parked message's node holds one question on the relay's owner. The link between the two breaks while the owner holds the question and the row is written meanwhile: the message stays parked while the answer cannot cross, and is released within 15 simulated seconds of the repair, once pings end the broken connection and the question is asked again over a new one. The owner crashes while it holds the question: the message stays parked through the failover, and is released within 2 simulated seconds of its row reaching the new owner. The relay's unit moves to the leader while the question is held: the message is released within 2 simulated seconds of its row reaching the new owner. No plan asks the owner again on a timer |
-| `whole_nodes_confirm_a_copy_again_once_its_owner_is_back` | 41 | 300 s / 30,000 / 45 s | A WASM processor that saves its state after every record runs on one follower, and its one replica on the other. The replica stores the second record's checkpoint and holds back its acknowledgement until the link between the two is broken and each has dropped the other, which ends the acknowledgement. `DESCRIBE WASM PROCESSOR` then counts the checkpoint among those awaiting replicas. Within 30 simulated seconds of the repair it counts none, with no newer checkpoint in between, and the record's producer is answered |
+| `whole_nodes_confirm_a_copy_again_once_its_owner_is_back` | 41 | 300 s / 30,000 / 45 s | A WASM processor that saves its state after every record runs on one follower, and its one replica on the other. The replica stores the second record's checkpoint and holds back its acknowledgement until the link between the two is broken and each has dropped the other, which ends the acknowledgement. The record's producer is answered meanwhile, as no record waits for a copy. `DESCRIBE WASM PROCESSOR` then counts the checkpoint among those awaiting replicas. Within 30 simulated seconds of the repair it counts none, with no newer checkpoint in between |
 | `whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost` | 41 | 300 s / 30,000 / 45 s | A reorderer, a correlator and a junction run on one follower, each with one replica. The first two hold rows of two branches when that follower crashes, 5 seconds after the last row, so each replica holds a copy of every state replicas keep. `SHOW CLUSTER STATUS` then names the correlator's records with the cause `no_replica` as the only reset, and none for the reorderer and the junction. The nodes that took over hold all four rows of the reorderer and no record of the correlator |
 | `whole_nodes_delete_each_state_row_once_while_its_owner_is_cut_off_restarts_or_gives_it_away` | 41 | 300 s / 30,000 / 45 s per plan | Three plans delete one deduplicator key from each of two partitions through a follower while the other follower runs both, and meet the statement before either partition is changed. With the link between the two broken, the keys go and the statement goes on waiting; after the repair it reports them, each once. The owner crashes and starts again from its saved keys, and the statement changes both partitions there. With the link broken, the owner changes one partition and both move to the leader; after the repair the statement takes over what the former owner had counted and changes only the other one. The next copy of a deleted key passes in each plan |
 | `whole_nodes_end_a_called_off_delete_while_the_rows_owner_cannot_be_reached` | 41 | 300 s / 30,000 / 45 s | A follower deletes one deduplicator key from each of two partitions that the other follower runs. The link between the two breaks, the owner changes one partition, and the client calls the statement off. The leader still reaches both nodes, so neither leaves the cluster, and yet the statement ends: both partitions are cancelled, with nothing counted. After the repair the owner lets go of the partition it had not changed, and the same statement deletes exactly that key |
@@ -896,9 +910,17 @@ never cited as durability evidence.
 | `whole_nodes_answer_a_returning_node_from_one_committed_revision_after_snapshot_catch_up` | 41 | 300 s / 30,000 / 45 s | The same with every node sealing a snapshot after 8 entries and keeping 2, so the leader purges the log the follower needs while it is down. The follower answers both domains from the newest revision only after installing a snapshot past its old log |
 | `whole_nodes_trust_a_leader_that_reloaded_renewed_credentials` | 41 | 300 s / 30,000 / 45 s | A follower asked to reload its unchanged files changes nothing. The leader's interconnect files are renewed from the same authority and it presents its earlier certificate until it is asked to reload them, then presents the renewed one to every new connection. A commit replicates through the connections the leader opened again with its renewed credentials. A follower restarts, so every connection between it and the leader is dialled afresh, and with the other follower cut off a commit needs both of them to trust each other's certificates |
 | `whole_nodes_hand_a_hostname_over_whole_on_a_node_that_returns` | 41 | 300 s / 30,000 / 45 s per plan | Two plans cut a follower off while one domain gives a hostname up and another domain with other paths takes it over. A client asks the follower for every path of the hostname, round after round. It finds the first domain's routes until every node has prepared both changes, and from one answer on only the second domain's. No answer is a refusal, and the first domain never answers again. In one plan the other follower's progress reports and replies arrive late. In the other, leadership moves to that follower while its reports are still held, and the returned node learns from the new leader itself that every node is prepared |
+| `whole_nodes_commit_a_transaction_again_after_a_failover_changed_its_plan` | 41 | 300 s / 30,000 / 45 s | The deduplicator's owner is cut off and recorded lost while the leader's new schedule is held back. A client opens a transaction and creates a relay in it. The leader then publishes the new schedule, so the server refuses the commit as planned from a stale preview, applies nothing and keeps the transaction open. The client inspects the transaction and commits it again, and the relay exists |
 
 Each test's semantic trace records the actual leader, placement, command outcomes and fault
 steps. The runner compares two fresh processes for each committed seed.
+
+A leader reacts to a lost node, a restart or its own election in its own time, so it can publish a
+domain's next schedule between a transaction's last statement and its commit. A plan that commits
+after one of these uses the fixture's `commit`, which does what the contract asks of a client: it
+inspects the transaction whose preview went stale and commits it again, and it fails on every other
+refusal. A plan that commits only before its first fault sends a plain `COMMIT`, so an unexpected
+schedule change in a quiet cluster still fails its run.
 
 ## Adding A Bounded Scenario
 
@@ -963,6 +985,8 @@ qualification run found no further product defect and no behavior-affecting trac
 | HTTP/2 reset retention read the system clock, so the restarted host could finish recovery at two different times with the same seed | The HTTP/2 stack records and expires locally reset streams on Tokio's paused clock in Turmoil | The whole-node fault scenario, seed 41, and the fork's paused-clock test covering the retention boundary |
 | The native client read the archive it uploads through Tokio's file API, whose reads finish on real threads. Whether a read finished before the connection's next write decided how many simulated TCP segments carried the archive, and a different count moved every later delay drawn from the seed. Two fresh processes of seed 41 saw the cut-off follower observe its sources leave 110 ms apart, another CI run saw the join after an upload diverge by the same 110 ms, and repeated local runs of the first case diverged in 4 of 40 pairs | The client reads the archive through the boundary's blocking dispatch, which a simulated host runs inside the step that awaits it | Seed 41 of the resource replication case, and of the join after an upload |
 | A node read the module of a WASM processor through Tokio's file API, so a real thread decided how much the node's other tasks sent before the processor started, and with it every later delay drawn from the seed. In 24 fresh processes of seed 41, the first checkpoint of a new processor was confirmed at nine different simulated times, up to 0.95 s apart | The node reads the module through `Executor::run_blocking`, which a simulated host runs inside the step that awaits it | Seed 41 of the case that confirms a copy again once its owner is back |
+| A replica asked its owner for the changed branches in the order of a hash map, which every process draws anew. The branch it asked for first was read one revision earlier than the other, so the next round fetched one branch in some processes and two in others, and every later delay drawn from the seed moved. CI's two runs of seed 41 saw a returned replica hold the newest saves at 28.70 s and at 28.89 s, and 16 fresh processes of seed 47 at 30.34 s in 12 and at 30.54 s in 4 | A catch-up round takes its branches in the order of their keys | Seed 47 of the case that partitions a WASM processor's replica, and `a_round_takes_its_branches_in_the_order_of_their_keys` |
+| The native client built the archive it uploads through Tokio's file API. Building sends nothing, but every wake-up from a real thread is one more look of the host's scheduler for work, and once in 31 looks that scheduler takes a wake-up from outside its runtime before the host's own tasks. After an owner's crash, the observer read the end of its connection before it sent its next request in 1 of 30 fresh processes of seed 41 and after it in the others, and every later delay moved | The client builds the archive through the boundary's blocking dispatch, as it reads it, and a plan that uploads fails when the client started a real thread for it | Every plan that uploads |
 
 ## Guarantees And Limits
 

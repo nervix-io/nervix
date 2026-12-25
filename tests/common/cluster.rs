@@ -141,6 +141,7 @@ use super::{
         REDIS_ADDR, REDIS_SMALL_BULK_LIMIT_ADDR, SQS_ENDPOINT, SQS_TLS_ENDPOINT,
     },
     kafka_group_member::ExternalKafkaGroupMember,
+    kafka_group_report::describe_scenario_groups,
     nats_observer::NatsObserver,
     node_liveness::{
         NodeStartupError, NodeTaskState, NodeTaskTerminalOutcome, NodeTaskWaitOutcome,
@@ -3037,6 +3038,23 @@ impl Cluster {
         Ok(member)
     }
 
+    /// What the Kafka broker says until `answers` passes about the consumer groups and topics named
+    /// after `test_id`, or `None` when the scenario started no Kafka broker.
+    pub(crate) async fn describe_kafka_groups(
+        &self,
+        test_id: &str,
+        answers: PhaseDeadline,
+    ) -> Option<String> {
+        let Ok(config) = kafka_client_config(&self.dependencies) else {
+            return None;
+        };
+        let test_id = test_id.to_owned();
+        let described = crate::common::runner_offload::off_the_runner(move || {
+            describe_scenario_groups(&config, &test_id, answers)
+        });
+        Some(described.await)
+    }
+
     /// Whether the Kafka broker knows `topic`. The metadata request names the topic from a
     /// consumer, which never lets the broker create it.
     pub(crate) fn kafka_topic_exists(&self, topic: &str) -> io::Result<bool> {
@@ -4650,6 +4668,13 @@ impl Cluster {
             nervix_models::DomainName::parse(domain).expect("a scenario domain is valid"),
             std::num::NonZeroUsize::new(count).expect("a refusal count is positive"),
         );
+    }
+
+    pub(crate) fn fail_next_wasm_reset_readiness_publication(&self, domain: &str) {
+        self.fault_injection
+            .fail_next_wasm_reset_readiness_publication(
+                nervix_models::DomainName::parse(domain).expect("a scenario domain is valid"),
+            );
     }
 
     pub(crate) fn fail_wasm_reset_publications(&self, domain: &str) {

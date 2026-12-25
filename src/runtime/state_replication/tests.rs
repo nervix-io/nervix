@@ -1343,7 +1343,7 @@ async fn deduplicator_snapshot_task_persists_published_keys_on_interval() {
         .spawn_published_branch_state_snapshot_task(
             &shutdown_tx,
             PublishedBranchState::Deduplicator(state.clone()),
-            snapshot_request_tx,
+            Some(snapshot_request_tx),
             (),
         )
         .expect("persisted runtime should spawn a snapshot task");
@@ -1407,7 +1407,7 @@ async fn deduplicator_snapshot_task_persists_published_keys_after_the_branch_tas
         .spawn_published_branch_state_snapshot_task(
             &shutdown_tx,
             PublishedBranchState::Deduplicator(state.clone()),
-            snapshot_request_tx,
+            Some(snapshot_request_tx),
             (),
         )
         .expect("persisted runtime should spawn a snapshot task");
@@ -1944,7 +1944,7 @@ async fn state_sync_request_returns_latest_snapshot_only_when_lsm_advances() {
         .await
         .expect("initial state sync request should succeed")
         .expect("an explicit empty checkpoint should be returned");
-    assert_eq!(initial.lsm(), 0);
+    assert_eq!(initial.describe().await.lsm, 0);
     let unchanged_initial = runtime
         .capture_state_checkpoint(&placement, Some(0))
         .await
@@ -1972,7 +1972,7 @@ async fn state_sync_request_returns_latest_snapshot_only_when_lsm_advances() {
         .await
         .expect("state sync request should succeed")
         .expect("snapshot should be returned");
-    assert_eq!(first.lsm(), lsm);
+    assert_eq!(first.describe().await.lsm, lsm);
 
     let none = runtime
         .capture_state_checkpoint(&placement, Some(lsm))
@@ -2054,7 +2054,7 @@ async fn an_owner_reads_storage_only_for_a_placement_it_holds_no_state_for() {
         .await
         .expect("a stored checkpoint answers")
         .expect("storage holds a newer checkpoint of a placement without state");
-    assert_eq!(stored.lsm(), 3);
+    assert_eq!(stored.describe().await.lsm, 3);
     let nothing_newer = runtime
         .capture_state_checkpoint(&unheld, Some(3))
         .await
@@ -2136,7 +2136,7 @@ async fn a_returning_former_owner_serves_its_stored_history_as_a_replica() {
         .await
         .expect("the replica can describe its saved copy")
         .expect("the saved copy is available");
-    let described = runtime.describe_checkpoint_source(&source).await;
+    let described = source.describe().await;
     assert_eq!(described.lineage, former);
     assert_eq!(described.lsm, 50);
     let recovered = runtime
@@ -2315,7 +2315,9 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
     );
 
     let revision = match &state {
-        PublishedBranchState::Inferencer(_) | PublishedBranchState::Reorderer(_) => {
+        PublishedBranchState::Inferencer(_)
+        | PublishedBranchState::Reorderer(_)
+        | PublishedBranchState::WasmProcessor(_) => {
             unreachable!("this fixture constructs deduplicator and window publications")
         }
         PublishedBranchState::Deduplicator(state) => {

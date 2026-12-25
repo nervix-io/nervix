@@ -18,7 +18,7 @@ pub(super) fn diagnostic_installation_writers_and_purges() {
     forced_recovery_preserves_checkpoint_after_fingerprint_change();
     purging_removes_only_guest_state_of_superseded_generations();
     a_schema_change_replaces_only_schema_bound_state();
-    guest_checkpoints_and_replica_installs_return_once_synchronized();
+    a_replica_installation_returns_once_synchronized_and_a_guest_save_never_waits_for_it();
     forced_recovery_publishes_staged_guest_state_in_the_committed_generation();
 }
 
@@ -855,45 +855,35 @@ fn checkpoint_header_decodes_from_unaligned_storage() {
     assert_eq!(decoded, expected);
 }
 
-/// Guest checkpoints and replica installations run as ordinary blocking calls of the store and
-/// return only once a synchronization covered them. A replica installation hands back the
-/// checkpoint it wrote, and refuses one that is not newer than the checkpoint already stored for
-/// that generation.
+/// A replica installation runs as an ordinary blocking call of the store and returns only once a
+/// synchronization covered it. It hands back the checkpoint it wrote, and refuses one that is not
+/// newer than the checkpoint already stored for that generation. A guest's own save reaches the
+/// store without a synchronization of its own, as every periodic write does.
 #[nervix_primitives::test]
-async fn guest_checkpoints_and_replica_installs_return_once_synchronized() {
+async fn a_replica_installation_returns_once_synchronized_and_a_guest_save_never_waits_for_it() {
     let dir = tempfile::tempdir().expect("temporary runtime state directory should open");
     let store = open_store(&dir);
     let placement = wasm_guest_placement("acme", 1);
-    let guest = super::super::ReplicatedWasmProcessorState::new(
-        placement.clone(),
-        None,
-        Default::default(),
-    )
-    .expect("a branch without a save opens");
-    let captured = guest.capture(
-        vec![1, 2, 3],
-        nervix_branches::BranchLifetime::new(Some(1)),
-        super::super::WasmCheckpointBoundary::LocalStorage,
-    );
+    let lineage = nervix_models::CheckpointLineage::new(0);
 
-    store
-        .persist_wasm_checkpoint(&placement, captured.saved())
+    let written = store
+        .persist_shared_snapshot(
+            &placement,
+            CheckpointRevision::new(lineage, 1),
+            vec![1, 2, 3],
+        )
         .await
-        .expect("the guest checkpoint should reach stable storage");
-    assert_eq!(store.durability.rounds(), 1);
+        .expect("the guest's save should reach the store");
+    assert!(written, "the store held no copy before this one");
+    assert_eq!(store.durability.rounds(), 0);
     let stored = store
         .latest_snapshot(&placement)
         .expect("guest state should load")
-        .expect("the checkpointed guest state is stored");
-    let sealed = crate::runtime::wasm_guest_save::GuestSave::new(
-        nervix_branches::BranchLifetime::new(Some(1)),
-        vec![1, 2, 3],
-    )
-    .encode();
-    assert_eq!((stored.lsm, stored.payload), (1, sealed));
+        .expect("the saved guest state is stored");
+    assert_eq!((stored.lsm, stored.payload), (1, vec![1, 2, 3]));
 
     let older = PersistedRuntimeStateEntry {
-        lineage: nervix_models::CheckpointLineage::new(0),
+        lineage,
         lsm: 1,
         payload: vec![9],
     };
@@ -905,7 +895,7 @@ async fn guest_checkpoints_and_replica_installs_return_once_synchronized() {
         None
     );
     let newer = PersistedRuntimeStateEntry {
-        lineage: nervix_models::CheckpointLineage::new(0),
+        lineage,
         lsm: 5,
         payload: vec![7],
     };
@@ -916,7 +906,7 @@ async fn guest_checkpoints_and_replica_installs_return_once_synchronized() {
     assert_eq!(installed, Some(newer));
     assert_eq!(
         store.durability.rounds(),
-        2,
+        1,
         "only the installation that wrote a checkpoint synchronizes"
     );
 }
