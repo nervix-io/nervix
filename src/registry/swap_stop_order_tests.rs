@@ -13,6 +13,7 @@ use crate::registry::test_fixtures::example_graph_models;
 const BASE: &str = "
     CREATE UNPACED DOMAIN stops;
     CREATE SCHEMA rec ( k STRING, v I64 );
+    CREATE SCHEMA rec_key ( k STRING );
     CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( k string, v integer );
     CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
     CREATE VHOST edge stops.example.com;
@@ -125,10 +126,9 @@ fn a_processor_stops_before_the_swap_holds_the_relay_it_writes_into(
     #[case] later: &str,
 ) {
     let shape = format!(
-        "CREATE SCHEMA rec_key ( k STRING ); CREATE JUNCTION {first} FROM a UNPARAMETRIZED TO b \
-         INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB; CREATE DEDUPLICATOR {later} FROM b \
-         DEDUPLICATE ON SCHEMA rec_key INHERIT k MAX TIME 60s UNPARAMETRIZED TO c INHERIT ALL \
-         FLUSH IMMEDIATE;"
+        "CREATE JUNCTION {first} FROM a UNPARAMETRIZED TO b INHERIT ALL FLUSH EACH 1h MAX BATCH \
+         SIZE 1MiB; CREATE DEDUPLICATOR {later} FROM b DEDUPLICATE ON SCHEMA rec_key INHERIT k MAX \
+         TIME 60s UNPARAMETRIZED TO c INHERIT ALL FLUSH IMMEDIATE;"
     );
     let existing = schedule("two_processors", &shape);
     let gated = [
@@ -285,10 +285,11 @@ fn a_processor_stops_before_the_hold_its_own_error_arm_or_correlation_timeout_le
         "a row that fails before z_checked's route reaches a_reader's input through the arm"
     );
 
-    let timeout = "CREATE CORRELATOR z_pairs LEFT FROM a RIGHT FROM b CORRELATE WHERE left.k = \
-                   right.k MATCH EARLIEST MAX TIME 30s ON CORRELATION TIMEOUT SEND TO failed, \
-                   DROP UNPARAMETRIZED TO c SET k = left.k, v = right.v FLUSH IMMEDIATE; CREATE \
-                   JUNCTION a_reader FROM failed UNPARAMETRIZED TO m INHERIT ALL FLUSH IMMEDIATE;";
+    let timeout = "CREATE CORRELATOR z_pairs LEFT FROM a RIGHT FROM b CORRELATE BY SCHEMA rec_key \
+                   LEFT INHERIT k RIGHT INHERIT k MATCH EARLIEST MAX TIME 30s ON CORRELATION \
+                   TIMEOUT SEND TO failed, DROP UNPARAMETRIZED TO c SET k = left.k, v = right.v \
+                   FLUSH IMMEDIATE; CREATE JUNCTION a_reader FROM failed UNPARAMETRIZED TO m \
+                   INHERIT ALL FLUSH IMMEDIATE;";
     let existing = schedule("processor_correlation_timeout", timeout);
     let gated = [
         node(ModelKind::Correlator, "z_pairs"),
@@ -403,10 +404,10 @@ fn an_error_route_carries_rows_toward_a_held_relay() {
 #[test]
 fn a_correlation_timeout_carries_only_its_own_sides_rows_toward_a_held_relay() {
     let shape = format!(
-        "{} {} CREATE CORRELATOR pairs LEFT FROM a RIGHT FROM b CORRELATE WHERE left.k = right.k \
-         MATCH EARLIEST MAX TIME 30s ON CORRELATION TIMEOUT SEND TO failed, DROP UNPARAMETRIZED \
-         TO c SET k = left.k, v = right.v FLUSH IMMEDIATE; CREATE JUNCTION replaced FROM failed \
-         UNPARAMETRIZED TO m INHERIT ALL FLUSH IMMEDIATE;",
+        "{} {} CREATE CORRELATOR pairs LEFT FROM a RIGHT FROM b CORRELATE BY SCHEMA rec_key LEFT \
+         INHERIT k RIGHT INHERIT k MATCH EARLIEST MAX TIME 30s ON CORRELATION TIMEOUT SEND TO \
+         failed, DROP UNPARAMETRIZED TO c SET k = left.k, v = right.v FLUSH IMMEDIATE; CREATE \
+         JUNCTION replaced FROM failed UNPARAMETRIZED TO m INHERIT ALL FLUSH IMMEDIATE;",
         ingestor_into("left_feed", "ingress", "a"),
         ingestor_into("right_feed", "other_ingress", "b"),
     );

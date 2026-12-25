@@ -61,18 +61,21 @@ async fn a_handoff_carries_an_inferencer_publication_newer_than_its_stored_snaps
     runtime.publish_state_replication_route(&placement, ReplicatedState::Inferencer(state.clone()));
 
     let carried = runtime
-        .uncaptured_handoff_checkpoint(&placement)
+        .store_inference_handoff_checkpoint(&placement)
         .await
-        .expect("the frozen branch's publication should encode")
+        .expect("the frozen branch's publication should be stored")
         .expect("the frozen branch's publication should be carried");
-    let published = state
-        .snapshot_after(None, &runtime.inner.executor)
-        .await
-        .expect("the publication should encode")
-        .expect("the branch has a publication");
+    let stored = store
+        .latest_snapshot(&placement)
+        .expect("the store reads its own copy")
+        .expect("the source keeps what its handoff carries");
 
     assert_eq!(carried.lsm, 3);
-    assert_eq!(carried, published);
+    assert_eq!(
+        carried,
+        crate::runtime::state_checkpoint_transfer::envelope_of(CheckpointMetadata::of(&stored)),
+        "the handoff describes the copy the new owner fetches"
+    );
 }
 
 #[nervix_primitives::test]
@@ -110,25 +113,19 @@ async fn stopped_inference_releases_its_native_copy_after_the_final_checkpoint()
     );
     runtime.publish_state_replication_route(&placement, ReplicatedState::Inferencer(state.clone()));
 
+    let save =
+        || state.persist_published(store, runtime.executor(), &runtime.inner.snapshot_staging);
     state.publish(None);
-    let older = state
-        .snapshot_after(None, runtime.executor())
-        .await
-        .expect("a publication should encode")
-        .expect("published once");
-    store
-        .persist_latest_snapshot(&placement, older.lsm, &older.payload)
-        .expect("write the older copy");
+    assert_eq!(save().await.expect("write the older copy"), Some(1));
     state.publish(None);
     runtime.release_stopped_graph_state(&placement.domain);
     assert!(routing.resolve(&placement).is_some());
 
-    let latest = state
-        .snapshot_after(None, runtime.executor())
-        .await
-        .expect("a publication should encode")
-        .expect("published again");
-    state.generations.record_persisted(latest.lsm);
+    assert_eq!(save().await.expect("write the newest copy"), Some(2));
+    let latest = store
+        .latest_snapshot(&placement)
+        .expect("the store reads its own copy")
+        .expect("the newest copy is stored");
     store
         .purge_entity(
             &placement.domain,
@@ -254,5 +251,60 @@ async fn forced_recovery_resets_an_inferencer_branch_without_surviving_tensors_t
     assert!(
         decoded.branch.is_none(),
         "the staged generation must carry no tensors, so the branch restores INITIAL"
+    );
+}
+
+/// An inferencer branch takes a batch between the questions of its two replicas, so the owner
+/// stores a newer copy for the second one. The first still fetches the copy it was told of.
+#[nervix_primitives::test]
+async fn the_first_replica_fetches_the_copy_it_was_told_of_after_the_second_one_asked() {
+    let dir = tempdir().expect("temporary runtime state directory should open");
+    let db = Database::builder(dir.path())
+        .open()
+        .expect("database should open");
+    let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+        .expect("runtime should open persisted state");
+    let placement = inferencer_placement("acme");
+    let state = Arc::new(ReplicatedInferencerState::from_generations(
+        placement.clone(),
+        crate::runtime::published_generation::PublishedGenerations::restored(0, None),
+    ));
+    let request_of = |replica: &str| StateReplicationRequest {
+        placement: placement.clone(),
+        state: Some(nervix_primitives::sync::StdArc::new(
+            ReplicatedState::Inferencer(state.clone()),
+        )),
+        owner: true,
+        asked_by: Some(named(replica)),
+    };
+    state.publish(None);
+    let first = runtime
+        .answer_state_sync_request(request_of("node-2"), None)
+        .await
+        .expect("the owner answers its first replica")
+        .expect("the owner has a publication")
+        .describe()
+        .await;
+    state.publish(None);
+    let second = runtime
+        .answer_state_sync_request(request_of("node-3"), None)
+        .await
+        .expect("the owner answers its second replica")
+        .expect("the owner has a publication")
+        .describe()
+        .await;
+    assert_eq!((first.lsm, second.lsm), (1, 2));
+    let fetched = runtime
+        .owned_checkpoint_source(
+            runtime.executor(),
+            request_of("node-2"),
+            nervix_interconnect::StateCheckpointRead::Published,
+            nervix_models::CheckpointRevision::new(first.lineage, first.lsm),
+        )
+        .await
+        .expect("the owner looks the revision up");
+    assert!(
+        fetched.is_some(),
+        "the first replica is refused the revision it was described"
     );
 }

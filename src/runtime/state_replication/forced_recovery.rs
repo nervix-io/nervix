@@ -495,6 +495,7 @@ impl Runtime {
                         placement: route.placement().clone(),
                         state: Some(state),
                         owner: true,
+                        asked_by: None,
                     },
                     None,
                 )

@@ -11,6 +11,7 @@ use crate::registry::test_fixtures::example_graph_models;
 const BASE: &str = "
     CREATE UNPACED DOMAIN behind;
     CREATE SCHEMA rec ( k STRING, v I64 );
+    CREATE SCHEMA rec_key ( k STRING );
     CREATE SCHEMA tally ( total I64 );
     CREATE SCHEMA row_order ( v I64 );
     CREATE RELAY incoming SCHEMA rec UNPARAMETRIZED;
@@ -161,9 +162,9 @@ fn a_wasm_processor_that_a_forced_recovery_takes_away_confirms_its_rows_itself()
 #[test]
 fn the_relay_beside_a_detached_reader_that_keeps_rows_confirms_them() {
     let correlator = "CREATE CORRELATOR reader LEFT FROM incoming RIGHT FROM answers DETACHED \
-                      CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 10m ON CORRELATION \
-                      TIMEOUT DROP, DROP UNPARAMETRIZED TO outgoing SET k = left.k, v = right.v \
-                      FLUSH IMMEDIATE;";
+                      CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k MATCH EARLIEST \
+                      MAX TIME 10m ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO outgoing \
+                      SET k = left.k, v = right.v FLUSH IMMEDIATE;";
     let waiting = junction("DETACHED", "USING MATERIALIZED STATE kept REQUIRED WAIT");
     let cases = [
         (
