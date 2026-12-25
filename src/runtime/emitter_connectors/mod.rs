@@ -39,7 +39,7 @@ mod otel;
 mod plan_properties;
 mod postgres;
 mod prometheus;
-pub(super) use prometheus::resolve_exposition_registry;
+pub(super) use self::prometheus::resolve_exposition_registry;
 mod pulsar;
 mod rabbitmq;
 mod redis;
