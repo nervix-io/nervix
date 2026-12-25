@@ -2214,54 +2214,7 @@ pub(super) fn test_repartitioning_revision(
     epoch: &nervix_models::ParametrizerPartitionEpoch,
     followers: impl IntoIterator<Item = nervix_models::Model>,
 ) -> Arc<ExecutionRevision> {
-    let parametrizer = named::<ParametrizerName>("by_tenant");
-    let key = CreateSchema {
-        labels: Default::default(),
-        name: named("tenant_key"),
-        fields: vec![SchemaField {
-            name: named("tenant"),
-            ty: ParseAsType::String,
-            optional: false,
-            sensitive: false,
-        }],
-    };
-    let declared = match epoch.partitions {
-        nervix_models::ResolvedParametrizerPartitions::Direct(count) => {
-            nervix_models::ParametrizerPartitions::Direct(count)
-        }
-        nervix_models::ResolvedParametrizerPartitions::Inherited(_) => {
-            nervix_models::ParametrizerPartitions::Inherited
-        }
-    };
-    let mut units = epoch.partitions.units();
-    units.extend(epoch.holding_units());
-    let divided = |model: nervix_models::Model| {
-        NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]))
-            .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
-                parametrizer.clone(),
-                key.clone(),
-                epoch.partitions,
-            )))
-            .with_units(&units)
-            .placed_on(Some(named("node-1")), vec![named("node-1")])
-    };
-    let mut nodes = test_event_relays(&[]);
-    nodes.push(scheduled_model(nervix_models::Model::Schema(key.clone())));
-    nodes.push(divided(nervix_models::Model::Parametrizer(
-        CreateParametrizer {
-            labels: Default::default(),
-            name: parametrizer.clone(),
-            schema: key.name.clone(),
-            ttl: "5m".to_string(),
-            partitions: declared,
-            max_branches: nonzero_ext::nonzero!(1024u64),
-        },
-    )));
-    for follower in followers {
-        nodes.push(divided(follower));
-    }
-    let scheduled = ScheduledDomain::new(domain.clone(), nodes, Vec::new())
-        .with_partition_epochs(BTreeMap::from([(parametrizer.clone(), epoch.clone())]));
+    let scheduled = scheduled_domains::scheduled_repartitioning(domain, epoch, "node-1", followers);
     ExecutionRevision::from_scheduled(&scheduled)
         .assured("the test fixture schedules a complete domain revision")
 }

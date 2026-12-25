@@ -965,3 +965,8 @@ impl StagedIdentities {
 #[cfg(all(test, feature = "testing"))]
 #[path = "swap_stops_tests.rs"]
 mod tests;
+
+// The fixtures build a whole running domain, which only a test build does.
+#[cfg(all(test, feature = "testing"))]
+#[path = "swap_stops_recount_tests.rs"]
+mod recount_tests;

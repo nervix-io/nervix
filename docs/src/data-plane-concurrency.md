@@ -4190,9 +4190,13 @@ table as the branch came in:
 
 A unit waits for no answer when its node decides the partition itself, or when the table names every
 moved key that the lifecycle names. The wait also ends when the owner's node leaves the membership,
-and when a plan installs the partition anew on the node, since that plan can itself wait for the unit
-to hand its branches over. The unit then keeps every copy it could not tell apart, because an
-unanswered table must not end a branch.
+and when a plan that installs the partition anew begins on the node
+(`Runtime::abandon_tables_replaced_by`). That plan waits for the unit to hand its branches over, and
+it can do so [before it installs any partition](#the-holds-of-a-schedule-swap). The owner may have
+gone on to the next partition count by then, and answer nothing about this one any more. The unit
+then keeps every copy it could not tell apart, because an unanswered table must not end a branch. A
+plan that fails leaves the partition as it is, and a unit that restores after that waits for the
+owner's word again.
 
 A key stays undecided, and its holder is told nothing, until the unit's node holds a table that may
 decide. A unit that restores no such key reads nothing at its start. The next input of an inherited
@@ -4766,6 +4770,12 @@ processor empties first, while it still serves (`Runtime::empty_processors`). It
 held by then, so only what had already left them still comes in. It hears at once that it ends, so
 it no longer waits for anything that only comes after its end, such as the end of a [move of its
 partition](#moving-a-parametrizer-partition).
+
+A processor that still restores its branches takes no input before it knows them, and for that it
+can wait for the word of its partition's owner. A change of the partition count replaces that owner,
+but the swap installs the next partitions only after its stages. So from its start on nothing here
+waits for the word of an owner it replaces ([Settling an installed
+claim](#settling-an-installed-claim)).
 
 The swap has each of these units flush, and waits until none of them holds anything. It reads the
 batches a unit has yet to take from its queues before the work the unit has in hand. A unit counts a

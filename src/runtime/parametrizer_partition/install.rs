@@ -101,6 +101,35 @@ impl<'revision> ScheduledPartition<'revision> {
     }
 }
 
+impl ParametrizerPartitionService {
+    /// Whether this service stays in its place as its node installs the partition as `subject`,
+    /// which `owner` owns: the partition goes on in the same epoch under the same owner.
+    fn goes_on_as(&self, subject: &BranchPartitionSubject, owner: &ClusterNodeName) -> bool {
+        self.subject == *subject && self.scheduled_owner == *owner
+    }
+
+    /// Whether this service stays in its place as its node installs `revision`.
+    pub(super) fn goes_on_in(&self, revision: &ExecutionRevision) -> bool {
+        let parametrizer = &self.subject.parametrizer;
+        let node = NodeRef::new(ModelKind::Parametrizer, ModelName::from(parametrizer));
+        let Some(scheduled) = revision.nodes.get(&node) else {
+            return false;
+        };
+        let Some(owner) = scheduled.unit_execution_node(self.subject.unit) else {
+            return false;
+        };
+        let epoch = match revision.partition_epochs.get(parametrizer) {
+            Some(epoch) => epoch.number,
+            None => PartitionEpochNumber::FIRST,
+        };
+        let subject = BranchPartitionSubject {
+            epoch,
+            ..self.subject.clone()
+        };
+        self.goes_on_as(&subject, owner)
+    }
+}
+
 /// The nodes other than `local_node_id` that run a part of `revision`'s graph.
 ///
 /// Scheduled graph peers receive every publication. An entry point on another node joins this set
@@ -338,9 +367,7 @@ impl Runtime {
         // longer decides.
         let mut _claiming = None;
         if let Some(existing) = &existing {
-            let goes_on = existing.subject == partition.subject
-                && existing.scheduled_owner == partition.owner;
-            if goes_on {
+            if existing.goes_on_as(&partition.subject, &partition.owner) {
                 // A claim under way ends in this same owner, which it reads anew at each step. The
                 // turn to claim lasts for as long as the partition that holds the key cannot be
                 // reached, and the rest of the schedule must not wait for that.
