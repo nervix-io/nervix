@@ -224,7 +224,7 @@ impl RequiredWaitQueue {
                     };
                 }
             };
-            let snapshot = std::sync::Arc::clone(routing.load());
+            let snapshot = nervix_primitives::sync::StdArc::clone(routing.load());
             let resolution = runtime
                 .resolve_materialized_dependencies(
                     &snapshot,
@@ -315,7 +315,7 @@ impl RequiredWaitQueue {
                     };
                 }
             };
-            let snapshot = std::sync::Arc::clone(routing.load());
+            let snapshot = nervix_primitives::sync::StdArc::clone(routing.load());
             let resolution = runtime
                 .resolve_materialized_dependencies(
                     &snapshot,
