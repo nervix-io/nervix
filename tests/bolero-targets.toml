@@ -1601,6 +1601,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/decimal/src/__fuzz__/properties__bolero_two_values_calculate_as_big_integers_do/corpus"
+domain_version = 1
+features = []
+id = "decimal-arithmetic"
+invariant = "The sum, difference, product, quotient and remainder of two decimals of any digits have the digits the documented rule names and the value an independent big-integer reference gives, a quotient cut toward zero; a product with too many digits after the point has no digits at all, a zero divisor and a result beyond its digits have no value, and 128-bit and 256-bit lanes agree."
+manifest = "Cargo.toml"
+max_input_bytes = 128
+package = "nervix-decimal"
+random_iterations = 512
+source = "crates/decimal/src/properties_tests.rs"
+test = "properties::bolero_two_values_calculate_as_big_integers_do"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/decimal/src/__fuzz__/properties__bolero_a_value_rounds_to_the_multiple_its_rule_names/corpus"
+domain_version = 1
+features = []
+id = "decimal-rounding"
+invariant = "A decimal rounded to any count of digits, and one moved to other digits with its rounding named, is the multiple an independent big-integer reference picks under each of the five rules, or is refused exactly when that multiple leaves its digits; a change of digits that loses nothing gives the same value whatever its rule, and 128-bit and 256-bit lanes agree."
+manifest = "Cargo.toml"
+max_input_bytes = 96
+package = "nervix-decimal"
+random_iterations = 512
+source = "crates/decimal/src/properties_tests.rs"
+test = "properties::bolero_a_value_rounds_to_the_multiple_its_rule_names"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/decimal/src/__fuzz__/properties__bolero_unscaled_bytes_read_back_as_the_value_or_are_refused/corpus"
 domain_version = 1
 features = []
@@ -4725,7 +4755,7 @@ corpus = "crates/nervix-vm/src/numeric/__fuzz__/numeric__decimal_rounding__tests
 domain_version = 1
 features = []
 id = "vm-decimal-rounding-floats"
-invariant = "Every lane of generated F64 and F32 columns rounds to the float nearest the exact decimal expansion's rounding, halves away from zero, by bits; a value already holding no more fractional digits is unchanged, rounding is symmetric about zero, a digit count beyond the bound reads as its end, a null value or count nulls the lane without failing it, and only a non-finite result fails."
+invariant = "Under each rule for halves, away from zero and to the even neighbour, every lane of generated F64 and F32 columns rounds by bits to the float nearest the rounding a big-integer reference makes of its exact decimal expansion; a value already holding no more fractional digits is unchanged, rounding is symmetric about zero, a digit count beyond the bound reads as its end, a count every lane shares gives what the same count written in each lane gives, a null value or count nulls the lane without failing it, and only a non-finite result fails."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-vm"
@@ -4737,16 +4767,46 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/nervix-vm/src/numeric/__fuzz__/numeric__decimal_rounding__tests__bolero_rounded_integer_columns_match_a_wide_reference/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "vm-decimal-rounding-integers"
-invariant = "Every lane of a generated column of each integer width rounds to the multiple of a power of ten a 128-bit reference computes, halves away from zero, and fails exactly when that multiple leaves the type; a null value or count nulls the lane without failing it, and a digit column of any integer type reads each count clamped to the bound with its nulls kept."
+invariant = "Under each rule for halves, away from zero and to the even neighbour, every lane of a generated column of each integer width rounds to the multiple of a power of ten a 128-bit reference computes and fails exactly when that multiple leaves the type; a null value or count nulls the lane without failing it, a count every lane shares gives what the same count written in each lane gives, and a digit column of any integer type reads each count clamped to the bound with its nulls kept."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-vm"
 random_iterations = 256
 source = "crates/nervix-vm/src/numeric/decimal_rounding_tests.rs"
 test = "numeric::decimal_rounding::tests::bolero_rounded_integer_columns_match_a_wide_reference"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/runtime/__fuzz__/runtime__decimal_arithmetic__tests__bolero_decimal_operators_match_a_big_integer_reference/corpus"
+domain_version = 1
+features = []
+id = "vm-decimal-operators"
+invariant = "Each operator between two decimals of any digits gives a column of exactly the documented type whose every row is what a big-integer reference calculates, its value, a null, or an overflow or division by zero of that row alone naming the operation; an operand the author wrote as a constant gives what a column of it gives, a row gives the same alone and within a batch, and a product with more digits after the point than the limit is refused when it is compiled."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-vm"
+random_iterations = 128
+source = "crates/nervix-vm/src/runtime/decimal_arithmetic_tests.rs"
+test = "runtime::decimal_arithmetic::tests::bolero_decimal_operators_match_a_big_integer_reference"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/runtime/__fuzz__/runtime__decimal_arithmetic__tests__bolero_decimal_functions_match_a_big_integer_reference/corpus"
+domain_version = 1
+features = []
+id = "vm-decimal-functions"
+invariant = "Unary minus, abs, sign, ceil, floor, trunc, round and round_half_even keep a decimal's type, and every row is what a big-integer reference rounds it to, its value, a null, or an overflow of that row alone naming the function; a count written once gives what a column of it gives, a constant value gives what a column of it gives, and a row gives the same alone and within a batch."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-vm"
+random_iterations = 128
+source = "crates/nervix-vm/src/runtime/decimal_arithmetic_tests.rs"
+test = "runtime::decimal_arithmetic::tests::bolero_decimal_functions_match_a_big_integer_reference"
 test_target = "lib"
 
 [[target]]

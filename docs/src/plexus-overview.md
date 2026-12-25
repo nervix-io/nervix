@@ -702,8 +702,8 @@ Expression types match the full Nervix internal schema type set:
 - integers: `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`
 - floating point: `F32`, `F64`
 - other scalars: `BOOL`, `STRING`, `BYTES`, `DATETIME`, `DURATION`
-- exact decimal numbers: `DECIMAL<p, s>`, which take [comparisons and the functions of any
-  type](schemas-and-codecs.md#decimals)
+- exact decimal numbers: `DECIMAL<p, s>`, which take comparisons, [arithmetic and
+  rounding](filter-map-functions.md#decimal-arithmetic), and the functions of any type
 - lists: `ARRAY<...>` and `VEC<...>`
 
 A conversion or a JSON read that is the whole value assigned to a declared field takes the field's
