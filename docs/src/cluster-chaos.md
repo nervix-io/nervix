@@ -6150,7 +6150,8 @@ paths, one for each limit:
   only the number of each record, so that more rows than the server can follow still make a batch of
   6.4 MB. Its emitter writes the whole record from that number.
 - An acknowledged source on node-2 sends to a relay on node-3, so the small server has to take the
-  description.
+  description. The source reads on only once the records of its last read are answered, so one read
+  takes its whole burst and ends with the last message of it.
 - Another source without acknowledgements on node-2 sends to a second relay on node-3. A row is a
   list of 128 numbers, counted up from the number of its record, so the small server has to take
   16.4 MB of lists. The emitter writes the record from the first and the last number of its list, so

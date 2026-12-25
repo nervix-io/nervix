@@ -65,8 +65,10 @@ CREATE KAFKA TOPIC INGESTOR many_rows_unacked
     UNPARAMETRIZED
     FLUSH EACH 20s MAX BATCH SIZE 10MiB;
 
+// It reads on only once the records of its last read are answered, so one read has to take the whole
+// burst. The read ends with the last of the 260 messages, however long that one takes to arrive.
 CREATE KAFKA TOPIC INGESTOR many_rows_acked
-  FROM many_rows_source TOPIC 'chaos_many_rows_acked_input' OFFSET BY CONSUMER GROUP 'chaos_many_rows_acked' START AT EARLIEST MODE ACK PARALLEL MAX 1024 BATCH TIMEOUT 100ms ACK TIMEOUT 3m RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  FROM many_rows_source TOPIC 'chaos_many_rows_acked_input' OFFSET BY CONSUMER GROUP 'chaos_many_rows_acked' START AT EARLIEST MODE ACK PARALLEL MAX 260 BATCH TIMEOUT 1m ACK TIMEOUT 3m RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
   DECODE USING many_rows_unfold
   TO many_rows_to_small
     INHERIT ALL

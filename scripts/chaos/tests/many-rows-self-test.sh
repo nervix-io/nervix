@@ -82,6 +82,11 @@ for source in "${many_rows_sources[@]}"; do
     ((${burst_bytes[${source}]} < $(collected_bytes "${source}"))) \
         || fail "the ${source} burst takes ${burst_bytes[${source}]} bytes, more than its source collects into one batch"
 done
+# The acknowledged source reads on only once the records of its last read are answered. So one read has
+# to take its whole burst, and to end with the last message of it, not when a time is up.
+acked_messages=$((${many_rows_records[acked]} / many_rows_payload))
+grep -Eq "INGESTOR many_rows_acked [^;]* MODE ACK PARALLEL MAX ${acked_messages} BATCH TIMEOUT 1m " <<<"${graph_words}" \
+    || fail "the acknowledged source does not wait for the ${acked_messages} messages of its burst in one read"
 # The first two bursts have too many rows, not too many bytes: each is below the size of a batch that
 # the small server sends or takes at once, a sixth of its delivery memory. The lists are above it, and
 # a half of them is below it.
