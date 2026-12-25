@@ -86,9 +86,10 @@ C++ transfers the returned handle into its typed owner; the aliases are shown in
 
 Prepare a durable logical command once. If a wait ends as cancelled, expired or uncertain, retain
 that `nx_execution` and execute it again to learn the command's outcome (B-1). A new execution is a
-new logical command. A `DELETE ... STATE` keeps no outcome, and executing it again deletes again:
-see [Read What A State Change Did](#read-what-a-state-change-did). Inspect `nx_outcome_disposition`
-as well as the call's error: a successful call can return a failed command with diagnostics.
+new logical command. A `DELETE ... STATE` or `UPDATE ... STATE` keeps no outcome, and executing it
+again changes rows again: see [Read What A State Change Did](#read-what-a-state-change-did). Inspect
+`nx_outcome_disposition` as well as the call's error: a successful call can return a failed command
+with diagnostics.
 Execution references are borrowed UTF-8 bytes.
 
 ```c
@@ -178,11 +179,12 @@ C++ can own both handles with a typed deleter.
 
 ### Read What A State Change Did
 
-`nx_outcome_state_change` retains an `nx_state_change_report` after a `DELETE ... STATE <table>` that
-began, also when it was cancelled or failed on part of the table; every other outcome fails with
-`NX_ERROR_INVALID_ARGUMENT`. The disposition is `NX_DISPOSITION_COMPLETED` only when every partition
-was changed as asked; otherwise it is `NX_DISPOSITION_FAILED`, and what the report counts as changed
-stays changed. `nx_state_change_report_partition` reads one partition's number, which is absent for a
+`nx_outcome_state_change` retains an `nx_state_change_report` after a `DELETE ... STATE <table>` or
+`UPDATE ... STATE <table>` that began, also when it was cancelled or failed on part of the table; every
+other outcome fails with `NX_ERROR_INVALID_ARGUMENT`. The disposition is `NX_DISPOSITION_COMPLETED`
+only when every partition was changed as asked; otherwise it is `NX_DISPOSITION_FAILED`, and what the
+report counts as changed stays changed. `nx_state_change_report_operation` says which of the two
+statements it was. `nx_state_change_report_partition` reads one partition's number, which is absent for a
 graph node that runs as one unit, how many branches the statement examined and changed, how many rows
 it changed, and how many it left alone because a message that brought them is still in flight.
 `nx_state_change_report_partition_outcome` reads how that partition ended, with the
@@ -194,10 +196,16 @@ and an index outside its list returns false. Texts and fingerprints borrow the r
 the outcome and is released with `nx_state_change_report_free`. C++ can own it with a typed deleter.
 
 An `nx_cancel` ends only your wait. The statement goes on, and the session's next command waits
-behind it, until it is done, its `CANCEL AFTER` passes or the session is released. The cluster keeps
-no outcome of it: executing the same `nx_execution` again deletes the rows that match then, and a
-`SHOW` with the same condition lists what is left. A statement that meets a stopped domain or a
-partition whose node is gone waits for it, so write a `CANCEL AFTER <duration>` where that must end.
+behind it, until it is done, its `CANCEL AFTER` passes or the session is released. A statement that
+meets a stopped domain or a partition whose node is gone waits for it, so write a `CANCEL AFTER
+<duration>` where that must end.
+
+The cluster keeps no outcome of it, so executing the same `nx_execution` again runs the statement
+again on the rows that match then. After a `DELETE`, a `SHOW` with the same condition lists what is
+left. After an `UPDATE`, a `SHOW` of the table lists the values its rows have. Look there before you
+execute an `UPDATE` again: a second `SET quota = state.quota + 1` raises a quota twice. For the same
+reason the library never sends one again by itself, and an `UPDATE` whose session was lost fails with
+`NX_ERROR_UNCERTAIN`.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:state_change}}

@@ -1,9 +1,11 @@
-//! What a statement that changes a state table reports, with every ending of a partition and every
-//! reason a branch could not be changed.
+//! What a statement that changes a state table does to its rows, and what it reports, with every
+//! ending of a partition and every reason a branch could not be changed.
 //!
 //! Layer: test harness.
-//! - **Owns.** Bounded, canonical reports of a state change and the parts they are built from.
-//! - **Depends on.** The state change vocabulary and the shared entropy cursor.
+//! - **Owns.** Changes of rows with the assignments of an update, and bounded, canonical reports of
+//!   a state change and the parts they are built from.
+//! - **Depends on.** The state change vocabulary, generated assignments and the shared entropy
+//!   cursor.
 //! - **Must not know.** How a report travels, how it is rendered, or how a node changes state.
 
 #![cfg_attr(
@@ -16,9 +18,9 @@ use std::num::NonZeroUsize;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     BranchKeyFingerprint, FailedBranchChange, FailedBranchChanges, ModelKind, ModelName, NodeRef,
-    PartitionChangeOutcome, PartitionStateChange, StateChangeCancellation, StateChangeCounts,
-    StateChangeFailure, StateChangeOperation, StateChangeReport, StateTable, StateTableTarget,
-    Unit,
+    PartitionChangeOutcome, PartitionStateChange, StateAssignments, StateChangeCancellation,
+    StateChangeCounts, StateChangeFailure, StateChangeOperation, StateChangeReport, StateRowChange,
+    StateTable, StateTableTarget, Unit,
 };
 use strum::IntoEnumIterator as _;
 
@@ -65,6 +67,21 @@ impl Arbitrary<'_> {
     pub fn state_change_operation(&mut self) -> StateChangeOperation {
         let operations = StateChangeOperation::iter().collect::<Vec<_>>();
         self.element_of(&operations)
+    }
+
+    /// What a statement does to the rows it selects. An update writes one field or several, in any
+    /// scope a target can name, and its values are any expressions.
+    pub fn state_row_change(&mut self) -> StateRowChange {
+        match self.state_change_operation() {
+            StateChangeOperation::Delete => StateRowChange::Delete,
+            StateChangeOperation::Update => {
+                let mut assignments = self.assignments(1, true).into_iter();
+                let first = assignments
+                    .next()
+                    .assured("the list was asked for one assignment at least");
+                StateRowChange::Update(StateAssignments::new(first, assignments.collect()))
+            }
+        }
     }
 
     /// A state table of `kind`.

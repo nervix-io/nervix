@@ -345,7 +345,7 @@ REPLY 36 COMMAND failed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Re
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
 DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
 DIAGNOSTIC span=none message=str:
-STATE_CHANGE entity=Deduplicator/dedup_txns table=keys operation=Delete
+STATE_CHANGE entity=Relay/profiles table=record operation=Update
 STATE_CHANGE_UNIT placement=partition:0 branches_examined=18446744073709551615 branches_changed=3 rows_changed=7 rows_in_flight=1 outcome=applied
 STATE_CHANGE_UNIT placement=partition:1 branches_examined=18446744073709551615 branches_changed=3 rows_changed=7 rows_in_flight=1 outcome=cancelled cause=Requested
 STATE_CHANGE_UNIT placement=partition:2 branches_examined=18446744073709551615 branches_changed=3 rows_changed=7 rows_in_flight=1 outcome=cancelled cause=LimitPassed
@@ -354,9 +354,11 @@ STATE_CHANGE_UNIT placement=partition:4 branches_examined=18446744073709551615 b
 STATE_CHANGE_UNIT placement=partition:5 branches_examined=18446744073709551615 branches_changed=3 rows_changed=7 rows_in_flight=1 outcome=failed failure=RowsTooLarge
 STATE_CHANGE_UNIT placement=partition:6 branches_examined=18446744073709551615 branches_changed=3 rows_changed=7 rows_in_flight=1 outcome=failed failure=Interrupted
 STATE_CHANGE_UNIT placement=partition:7 branches_examined=18446744073709551615 branches_changed=3 rows_changed=7 rows_in_flight=1 outcome=failed failure=Refused
+STATE_CHANGE_UNIT placement=partition:8 branches_examined=18446744073709551615 branches_changed=3 rows_changed=7 rows_in_flight=1 outcome=failed failure=AssignmentFailed
 STATE_CHANGE_FAILED placement=partition:4 branch=0404040404040404040404040404040404040404040404040404040404040404 failure=ConditionFailed
 STATE_CHANGE_FAILED placement=partition:5 branch=0505050505050505050505050505050505050505050505050505050505050505 failure=RowsTooLarge
 STATE_CHANGE_FAILED placement=partition:6 branch=0606060606060606060606060606060606060606060606060606060606060606 failure=Interrupted
+STATE_CHANGE_FAILED placement=partition:8 branch=0808080808080808080808080808080808080808080808080808080808080808 failure=AssignmentFailed
 STATE_CHANGE_NOT_SHOWN branches=0
 FRAME server_command_state_change_applied.nxsm
 REPLY 39 COMMAND completed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345

@@ -73,7 +73,7 @@ fn change(arbitrary: &mut Arbitrary<'_>) -> StateTableChange {
         domain: arbitrary.name(),
         target,
         table,
-        operation: arbitrary.state_change_operation(),
+        row_change: arbitrary.state_row_change(),
         condition,
         revision: arbitrary.entropy().any_u64(),
         definition: NodeDefinitionFingerprint::from_digest(digest(arbitrary)),

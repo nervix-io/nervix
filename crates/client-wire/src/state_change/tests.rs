@@ -25,9 +25,9 @@ use crate::{
     },
 };
 
-/// A deletion from a deduplicator's keys that finished in partition 0, ended early in the next ones,
-/// one for each cause, and failed in the last ones, one for each reason. A partition that failed
-/// names a branch, except the one whose node refused the change.
+/// An update of a relay's records that finished in partition 0, ended early in the next ones, one
+/// for each cause, and failed in the last ones, one for each reason. A partition that failed names a
+/// branch, except the one whose node refused the change.
 pub(crate) fn state_change_example() -> StateChangeReport {
     let counts = StateChangeCounts {
         branches_examined: u64::MAX,
@@ -64,15 +64,15 @@ pub(crate) fn state_change_example() -> StateChangeReport {
         }
     }
     StateChangeReport {
-        target: NodeRef::new(ModelKind::Deduplicator, name::<ModelName>("dedup_txns")),
-        table: StateTable::Section(ProcessorStateSection::Keys),
-        operation: StateChangeOperation::Delete,
+        target: NodeRef::new(ModelKind::Relay, name::<ModelName>("profiles")),
+        table: StateTable::Record,
+        operation: StateChangeOperation::Update,
         partitions,
         failed_branches,
     }
 }
 
-/// A deletion that reached every branch of both partitions.
+/// A deletion from a deduplicator's keys that reached every branch of both partitions.
 pub(crate) fn applied_example() -> StateChangeReport {
     let applied = |number: u32, counts: StateChangeCounts| PartitionStateChange {
         unit: Unit::partition(number),
@@ -80,6 +80,9 @@ pub(crate) fn applied_example() -> StateChangeReport {
         outcome: PartitionChangeOutcome::Applied,
     };
     StateChangeReport {
+        target: NodeRef::new(ModelKind::Deduplicator, name::<ModelName>("dedup_txns")),
+        table: StateTable::Section(ProcessorStateSection::Keys),
+        operation: StateChangeOperation::Delete,
         partitions: vec![
             applied(
                 0,
@@ -101,11 +104,10 @@ pub(crate) fn applied_example() -> StateChangeReport {
             ),
         ],
         failed_branches: FailedBranchChanges::default(),
-        ..state_change_example()
     }
 }
 
-/// A deletion that went wrong on more branches than a report names.
+/// A deletion from a deduplicator's keys that went wrong on more branches than a report names.
 pub(crate) fn full_list_example() -> StateChangeReport {
     let unit = Unit::partition(2);
     let shown = (0..100_u8)
@@ -128,7 +130,7 @@ pub(crate) fn full_list_example() -> StateChangeReport {
         }],
         failed_branches: FailedBranchChanges::listed(shown, 4_000_000_003)
             .assured("a hundred branches in order fill the list"),
-        ..state_change_example()
+        ..applied_example()
     }
 }
 

@@ -128,7 +128,7 @@ pub enum Statement {
     ShowRelayMaterializedState(ShowRelayMaterializedState),
     ShowProcessorState(ShowProcessorState),
     ShowWasmProcessorState(ShowWasmProcessorState),
-    DeleteState(crate::DeleteState),
+    ChangeState(crate::ChangeState),
     ShowClusterStatus(ShowClusterStatus),
     ShowTransactions(ShowTransactions),
     DescribeTransaction(DescribeTransaction),
@@ -241,7 +241,7 @@ impl Statement {
             | Self::ShowRelayMaterializedState(_)
             | Self::ShowProcessorState(_)
             | Self::ShowWasmProcessorState(_)
-            | Self::DeleteState(_)
+            | Self::ChangeState(_)
             | Self::ShowClusterStatus(_)
             | Self::ShowNodes(_)
             | Self::ShowTransactions(_)

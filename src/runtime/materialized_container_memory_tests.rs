@@ -26,8 +26,8 @@ use super::{
 };
 use crate::{
     runtime_schema::{
-        RuntimeRecordMetadata, RuntimeRow, RuntimeValue, batch_payload_bytes, test_runtime_row,
-        write_ipc_stream,
+        RuntimeRecordMetadata, RuntimeRow, RuntimeSchemaError, RuntimeValue, batch_payload_bytes,
+        test_runtime_row, write_ipc_stream,
     },
     test_allocator::peak_of,
 };
@@ -413,6 +413,79 @@ fn layout_of(rows: &[RuntimeRow]) -> RowsLayout {
         layout.add(row).assured("a row of the schema is counted");
     }
     layout
+}
+
+/// A layout of some columns, in an order of its own, counts what a batch of these columns alone
+/// does, so whoever gathers a few columns of wide rows knows what that takes.
+#[test]
+fn a_layout_of_some_columns_counts_what_a_batch_of_them_alone_does() {
+    for rows in row_groups() {
+        let schema = rows[0].arrow_schema();
+        let sources = (0..schema.fields().len())
+            .rev()
+            .step_by(2)
+            .collect::<Vec<_>>();
+        let some = schema
+            .project(&sources)
+            .assured("the sources are columns of the schema");
+        let mut layout = RowsLayout::new(&some).assured("a test schema has a layout");
+        let mut alone = Vec::new();
+        for row in &rows {
+            layout
+                .add_columns(row, sources.iter().copied())
+                .assured("a row of the schema is counted");
+            let columns = row
+                .batch()
+                .batch()
+                .project(&sources)
+                .assured("the sources are columns of the row's batch");
+            let columns = RuntimeRecordBatch::from_record_batch(columns.schema(), columns)
+                .assured("a batch has the schema it names");
+            alone.push(
+                RuntimeRow::new(Arc::new(columns), row.row_index(), row.metadata().clone())
+                    .assured("a projection keeps every row"),
+            );
+        }
+        let alone = layout_of(&alone);
+        assert_eq!(layout.projected_buffers(), alone.projected_buffers());
+        assert_eq!(layout.body_bytes(), alone.body_bytes());
+        assert_eq!(layout.gather_working(), alone.gather_working());
+    }
+}
+
+/// A layout refuses a row it was not made for: one that is to give another number of columns than
+/// it has, or a column the row's batch lacks.
+#[test]
+fn a_layout_refuses_columns_it_or_the_row_does_not_have() {
+    let row = test_runtime_row([
+        ("quota".to_string(), RuntimeValue::I64(1)),
+        ("note".to_string(), RuntimeValue::String("n".to_string())),
+    ]);
+    let mut layout = RowsLayout::new(&row.arrow_schema()).assured("a test schema has a layout");
+    let mut refusal = |sources: &[usize]| {
+        layout
+            .add_columns(&row, sources.iter().copied())
+            .expect_err("the layout has two columns, and so has the row")
+            .current_context()
+            .to_string()
+    };
+
+    assert_eq!(
+        refusal(&[0]),
+        RuntimeSchemaError::ColumnCountMismatch {
+            expected: 2,
+            found: 1
+        }
+        .to_string()
+    );
+    assert_eq!(
+        refusal(&[0, 2]),
+        RuntimeSchemaError::ColumnOutOfBounds {
+            column: 2,
+            columns: 2
+        }
+        .to_string()
+    );
 }
 
 /// Sealing a group's columns holds at most what its seal charges: the projection of its rows into

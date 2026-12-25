@@ -14,8 +14,9 @@ use std::path::PathBuf;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    DeleteState, DomainName, ModelName, ParametrizerName, PartitionEpochNumber,
-    PartitionTransition, ReordererName, StateInspectedProcessor,
+    Assignment, AssignmentTarget, AssignmentTargetScope, ChangeState, DomainName, Literal,
+    ModelName, ParametrizerName, PartitionEpochNumber, PartitionTransition, ReordererName,
+    StateAssignments, StateInspectedProcessor, StateRowChange,
 };
 use nervix_primitives::sync::Arc;
 use nervix_recovery::Discarded as _;
@@ -94,22 +95,15 @@ impl Shop {
     /// The change `statement` makes, planned against the newest committed schedule.
     pub(in crate::application::state_change) async fn planned(
         &self,
-        statement: DeleteState,
+        statement: ChangeState,
     ) -> StateTableChange {
         let state = self.service.inner.consensus.current_runtime_state().await;
-        let domain = domain_of(&state.schedule);
-        let target = StateChangeTarget::named(
-            domain,
-            &statement.target,
-            &statement.table,
-            StateChangeOperation::Delete,
-        )
-        .assured("the fixture declares the target");
+        let target = target_of(domain_of(&state.schedule), &statement);
         StateTableChange {
             domain: named("default"),
             target: statement.target,
             table: target.table,
-            operation: StateChangeOperation::Delete,
+            row_change: statement.change,
             condition: statement.where_clause,
             revision: state.revision,
             definition: target.identity.definition,
@@ -132,32 +126,59 @@ fn domain_of(schedule: &ClusterSchedule) -> &ScheduledDomain {
         .assured("the fixture's domain holds graph nodes")
 }
 
-pub(in crate::application::state_change) fn keys_of_seen_txns() -> DeleteState {
-    DeleteState {
+pub(in crate::application::state_change) fn keys_of_seen_txns() -> ChangeState {
+    ChangeState {
         target: StateTableTarget::Processor(StateInspectedProcessor::Deduplicator(named(
             "seen_txns",
         ))),
         table: named("keys"),
+        change: StateRowChange::Delete,
         where_clause: None,
         cancel_after: None,
     }
 }
 
-fn record_of(relay: &str) -> DeleteState {
-    DeleteState {
+fn record_of(relay: &str) -> ChangeState {
+    ChangeState {
         target: StateTableTarget::MaterializedRelay(named(relay)),
         table: named("record"),
+        change: StateRowChange::Delete,
         where_clause: None,
         cancel_after: None,
     }
 }
 
-fn refusal(schedule: &ClusterSchedule, statement: &DeleteState) -> String {
+/// The change that sets `txn_id` to one in every selected row.
+fn set_txn_id() -> StateRowChange {
+    StateRowChange::Update(StateAssignments::new(
+        Assignment {
+            target: AssignmentTarget {
+                scope: AssignmentTargetScope::Bare,
+                field: named("txn_id"),
+            },
+            value: Expression::Literal(Literal::I64(1)),
+        },
+        Vec::new(),
+    ))
+}
+
+/// What `statement` names in `domain`, which declares it.
+fn target_of(domain: &ScheduledDomain, statement: &ChangeState) -> StateChangeTarget {
+    StateChangeTarget::named(
+        domain,
+        &statement.target,
+        &statement.table,
+        statement.change.operation(),
+    )
+    .assured("the fixture declares the target")
+}
+
+fn refusal(schedule: &ClusterSchedule, statement: &ChangeState) -> String {
     let refused = StateChangeTarget::named(
         domain_of(schedule),
         &statement.target,
         &statement.table,
-        StateChangeOperation::Delete,
+        statement.change.operation(),
     )
     .expect_err("the statement must be refused");
     format!("{refused:#}")
@@ -169,14 +190,7 @@ async fn a_statement_resolves_the_rows_and_the_branch_key_of_what_it_names() {
     let schedule = shop.schedule().await;
     let domain = domain_of(&schedule);
 
-    let keys = keys_of_seen_txns();
-    let keys = StateChangeTarget::named(
-        domain,
-        &keys.target,
-        &keys.table,
-        StateChangeOperation::Delete,
-    )
-    .assured("the deduplicator keeps keys");
+    let keys = target_of(domain, &keys_of_seen_txns());
     let TargetRows::DeduplicatorKeys { deduplicator, key } = &keys.rows else {
         panic!("a deduplicator's rows are its keys: {keys:?}");
     };
@@ -189,14 +203,7 @@ async fn a_statement_resolves_the_rows_and_the_branch_key_of_what_it_names() {
         Some(PartitionEpochNumber::FIRST)
     );
 
-    let record = record_of("profiles");
-    let record = StateChangeTarget::named(
-        domain,
-        &record.target,
-        &record.table,
-        StateChangeOperation::Delete,
-    )
-    .assured("the relay keeps a record");
+    let record = target_of(domain, &record_of("profiles"));
     let TargetRows::RelayRecord {
         relay,
         record: fields,
@@ -207,6 +214,12 @@ async fn a_statement_resolves_the_rows_and_the_branch_key_of_what_it_names() {
     assert_eq!(relay.as_str(), "profiles");
     assert_eq!(names(fields), ["tenant", "txn_id", "paid_at"]);
     assert_ne!(record.identity, keys.identity);
+
+    let update = ChangeState {
+        change: set_txn_id(),
+        ..record_of("profiles")
+    };
+    assert_eq!(target_of(domain, &update), record);
 
     shop.close().await;
 }
@@ -220,7 +233,7 @@ async fn a_statement_that_names_no_changeable_table_is_refused_with_what_would_b
     let shop = Shop::open().await;
     let schedule = shop.schedule().await;
 
-    let unknown = DeleteState {
+    let unknown = ChangeState {
         target: StateTableTarget::Processor(StateInspectedProcessor::Deduplicator(named(
             "elsewhere",
         ))),
@@ -234,7 +247,7 @@ async fn a_statement_that_names_no_changeable_table_is_refused_with_what_would_b
         refusal(&schedule, &record_of("incoming")),
         "relay 'incoming' keeps no materialized state"
     );
-    let unknown_table = DeleteState {
+    let unknown_table = ChangeState {
         table: named("rows"),
         ..keys_of_seen_txns()
     };
@@ -242,7 +255,16 @@ async fn a_statement_that_names_no_changeable_table_is_refused_with_what_would_b
         refusal(&schedule, &unknown_table),
         "unknown state table 'rows'; offered tables: keys"
     );
-    let waiting = DeleteState {
+    let rewritten_keys = ChangeState {
+        change: set_txn_id(),
+        ..keys_of_seen_txns()
+    };
+    assert_eq!(
+        refusal(&schedule, &rewritten_keys),
+        "table 'keys' of deduplicator 'seen_txns' does not accept UPDATE; tables of this \
+         deduplicator that accept a change: keys (DELETE); tables that accept UPDATE: relay record"
+    );
+    let waiting = ChangeState {
         target: StateTableTarget::Processor(StateInspectedProcessor::Reorderer(named::<
             ReordererName,
         >(
@@ -265,35 +287,55 @@ async fn a_statement_that_names_no_changeable_table_is_refused_with_what_would_b
 /// statement could have named instead.
 #[test]
 fn every_declared_table_accepts_a_change_or_says_which_tables_do() {
-    let mut accepted = Vec::new();
-    for kind in ModelKind::iter() {
-        for table in kind.state_tables() {
-            let target = NodeRef::new(kind, named::<ModelName>("target"));
-            if table.accepts(StateChangeOperation::Delete) {
-                accepted.push((kind, table));
-                continue;
-            }
-            let text = StateChangeRefusal::ChangeNotAccepted {
-                target,
-                table,
-                operation: StateChangeOperation::Delete,
-            }
-            .to_string();
-            assert!(
-                text.ends_with("tables that accept DELETE: relay record, deduplicator keys"),
-                "{text}"
-            );
-        }
-    }
-    assert_eq!(
-        accepted,
-        [
-            (ModelKind::Relay, StateTable::Record),
-            (
-                ModelKind::Deduplicator,
-                StateTable::Section(ProcessorStateSection::Keys)
+    let record = (ModelKind::Relay, StateTable::Record);
+    let keys = (
+        ModelKind::Deduplicator,
+        StateTable::Section(ProcessorStateSection::Keys),
+    );
+    for operation in StateChangeOperation::iter() {
+        let (accepting, named_instead) = match operation {
+            StateChangeOperation::Delete => (
+                vec![record, keys],
+                "tables that accept DELETE: relay record, deduplicator keys",
             ),
-        ]
+            StateChangeOperation::Update => {
+                (vec![record], "tables that accept UPDATE: relay record")
+            }
+        };
+        let mut accepted = Vec::new();
+        for kind in ModelKind::iter() {
+            for table in kind.state_tables() {
+                let target = NodeRef::new(kind, named::<ModelName>("target"));
+                if table.accepts(operation) {
+                    accepted.push((kind, table));
+                    continue;
+                }
+                let text = StateChangeRefusal::ChangeNotAccepted {
+                    target,
+                    table,
+                    operation,
+                }
+                .to_string();
+                assert!(text.ends_with(named_instead), "{text}");
+            }
+        }
+        assert_eq!(accepted, accepting);
+    }
+}
+
+/// A refusal lists a table once, with every change it accepts.
+#[test]
+fn a_refusal_names_every_change_a_table_of_the_same_kind_accepts() {
+    let unaccepted = UnacceptedChange::of(
+        &NodeRef::new(ModelKind::Relay, named::<ModelName>("profiles")),
+        StateTable::Section(ProcessorStateSection::Rows),
+        StateChangeOperation::Update,
+    )
+    .to_string();
+    assert_eq!(
+        unaccepted,
+        "table 'rows' of relay 'profiles' does not accept UPDATE; tables of this relay that \
+         accept a change: record (DELETE, UPDATE); tables that accept UPDATE: relay record"
     );
 }
 
@@ -365,14 +407,7 @@ async fn a_condition_selects_only_the_units_it_can_hold_in() {
     let shop = Shop::open().await;
     let schedule = shop.schedule().await;
     let domain = domain_of(&schedule);
-    let statement = keys_of_seen_txns();
-    let target = StateChangeTarget::named(
-        domain,
-        &statement.target,
-        &statement.table,
-        StateChangeOperation::Delete,
-    )
-    .assured("the deduplicator keeps keys");
+    let target = target_of(domain, &keys_of_seen_txns());
     let every = (0..4).map(Unit::partition).collect::<Vec<_>>();
 
     let all = target.units(domain, None);
@@ -416,14 +451,7 @@ async fn while_keys_move_the_units_of_both_partition_counts_are_selected() {
         .await;
         let schedule = shop.schedule().await;
         let domain = domain_of(&schedule);
-        let statement = keys_of_seen_txns();
-        let target = StateChangeTarget::named(
-            domain,
-            &statement.target,
-            &statement.table,
-            StateChangeOperation::Delete,
-        )
-        .assured("the deduplicator keeps keys");
+        let target = target_of(domain, &keys_of_seen_txns());
         let current = std::num::NonZeroU16::new(count).assured("both counts are above zero");
         let moving = |holders| {
             Some(MovingKeys {
@@ -468,14 +496,7 @@ async fn while_records_place_the_keys_every_unit_may_hold_keys_for_others() {
     epoch.transition = Some(PartitionTransition {
         previous: ResolvedParametrizerPartitions::Inherited(nonzero!(4_u16)),
     });
-    let statement = keys_of_seen_txns();
-    let target = StateChangeTarget::named(
-        &domain,
-        &statement.target,
-        &statement.table,
-        StateChangeOperation::Delete,
-    )
-    .assured("the deduplicator keeps keys");
+    let target = target_of(&domain, &keys_of_seen_txns());
 
     let every = (0..8).map(Unit::partition).collect::<Vec<_>>();
     let units = target.units(&domain, None);
@@ -499,8 +520,8 @@ fn condition(text: &str) -> Expression {
     .assured("the fixture's statement parses");
     match parsed.into_iter().next().map(|parsed| parsed.statement) {
         Some(nervix_plexus::client_statement::ClientStatement::Server(
-            nervix_models::Statement::DeleteState(delete),
-        )) => delete.where_clause.assured("the statement has a condition"),
+            nervix_models::Statement::ChangeState(change),
+        )) => change.where_clause.assured("the statement has a condition"),
         other => panic!("the fixture's statement deletes state rows: {other:?}"),
     }
 }

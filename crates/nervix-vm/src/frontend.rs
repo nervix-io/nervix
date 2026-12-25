@@ -43,9 +43,11 @@ use crate::{
 mod conversion;
 mod list_statistics;
 mod processor_key;
+mod state_row_update;
 
 pub use conversion::{AssignmentTypes, DeclaredResult, lower_assignment_value};
 pub use processor_key::lower_processor_key;
+pub use state_row_update::lower_state_row_update;
 
 /// A compile-time frontend failure together with the semantic operation it belongs to.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -99,7 +101,7 @@ pub enum FrontendErrorKind {
     NodeScopeOutsideSelector,
     #[error("{found:?} is unavailable in a node selector. Use the node scope")]
     ScopeUnavailableInNodeSelector { found: FieldScope },
-    #[error("the state scope is available only in state table conditions")]
+    #[error("the state scope is available only in the conditions and SET lists of state tables")]
     StateScopeOutsideStateTable,
     #[error(
         "the {} scope is available only in state table conditions",
@@ -130,6 +132,22 @@ pub enum FrontendErrorKind {
     )]
     BareFieldUnavailableInStateTable {
         field: FieldName,
+        parametrized: bool,
+    },
+    #[error("SET of a state row must name a column of the row, found {found:?}")]
+    InvalidStateRowTarget { found: AssignmentTargetScope },
+    #[error("SET targets unknown column '{field}' of the state row")]
+    UnknownStateRowTarget { field: FieldName },
+    #[error(
+        "{found} is unavailable in SET of a state row. SET reads {}",
+        if *parametrized {
+            "state.<field>, branch.<field> and constants"
+        } else {
+            "state.<field> and constants"
+        }
+    )]
+    ReadUnavailableInStateRowUpdate {
+        found: FieldReference,
         parametrized: bool,
     },
     #[error("INHERIT is not valid for set-only routes")]

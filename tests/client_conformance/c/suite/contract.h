@@ -886,14 +886,14 @@ static void test_boundary_public_enumeration_domains(void) {
         NX_STOP_CUT_INGESTOR_PAUSE_BUFFER);
     DOMAIN(nx_stop_cut_reason, NX_STOP_CUT_REASON_ENFORCEMENT, NX_STOP_CUT_REASON_NOT_SAVED_YET,
         NX_STOP_CUT_REASON_SESSION_ENDED);
-    DOMAIN(nx_state_change_operation, NX_STATE_CHANGE_DELETE);
+    DOMAIN(nx_state_change_operation, NX_STATE_CHANGE_DELETE, NX_STATE_CHANGE_UPDATE);
     DOMAIN(nx_partition_change_outcome, NX_PARTITION_CHANGE_APPLIED, NX_PARTITION_CHANGE_CANCELLED,
         NX_PARTITION_CHANGE_FAILED);
     DOMAIN(nx_state_change_cancellation, NX_STATE_CHANGE_CANCELLATION_REQUESTED,
         NX_STATE_CHANGE_CANCELLATION_LIMIT_PASSED, NX_STATE_CHANGE_CANCELLATION_TARGET_CHANGED);
     DOMAIN(nx_state_change_failure, NX_STATE_CHANGE_FAILURE_CONDITION_FAILED,
         NX_STATE_CHANGE_FAILURE_ROWS_TOO_LARGE, NX_STATE_CHANGE_FAILURE_INTERRUPTED,
-        NX_STATE_CHANGE_FAILURE_REFUSED);
+        NX_STATE_CHANGE_FAILURE_REFUSED, NX_STATE_CHANGE_FAILURE_ASSIGNMENT_FAILED);
 }
 #undef DOMAIN
 
@@ -1273,22 +1273,27 @@ static bool suite_contains(const uint8_t *data, size_t length, const char *text)
     return false;
 }
 
+/* How many rows a SHOW ... STATE returned, all of them on its first page. */
+static uint64_t suite_state_rows(nx_session *session, const char *show) {
+    size_t mark = suite_mark();
+    nx_outcome *outcome = suite_completed(session, show);
+    nx_inspection *inspection = NULL;
+    suite_check(nx_outcome_inspection(outcome, &inspection));
+    HOLD(nx_inspection, inspection);
+    const uint8_t *name = NULL;
+    size_t name_len = 0, columns = 0, frames = 0;
+    uint64_t rows = 0;
+    bool table = nx_inspection_table(inspection, &name, &name_len, &rows, &columns, &frames);
+    suite_cleanup_to(mark);
+    REQUIRE(table);
+    return rows;
+}
+
 /* Rows reach a materialized relay's owner after their submission completes, so a read polls,
  * bounded at 30 seconds, until the owner reports the expected count. */
 static void suite_await_state_rows(nx_session *session, const char *show, uint64_t expected) {
     for (int attempt = 0; attempt < 120; ++attempt) {
-        size_t mark = suite_mark();
-        nx_outcome *outcome = suite_completed(session, show);
-        nx_inspection *inspection = NULL;
-        suite_check(nx_outcome_inspection(outcome, &inspection));
-        HOLD(nx_inspection, inspection);
-        const uint8_t *name = NULL;
-        size_t name_len = 0, columns = 0, frames = 0;
-        uint64_t rows = 0;
-        bool table = nx_inspection_table(inspection, &name, &name_len, &rows, &columns, &frames);
-        suite_cleanup_to(mark);
-        REQUIRE(table);
-        if (rows == expected) return;
+        if (suite_state_rows(session, show) == expected) return;
         struct timespec pause = {0, 250000000};
         nanosleep(&pause, NULL);
     }
@@ -1742,7 +1747,8 @@ static void test_stop_report_says_how_the_stop_ended_and_what_it_cut(void) {
 }
 
 /* Deduplicator c_seen has let one reading of each of four sensors through and remembers it in the
- * sensor's own branch. The first sensor's reading is zero. */
+ * sensor's own branch, where relay c_signals keeps the reading as its record. The first sensor's
+ * reading is zero. */
 static void suite_readings_seen_by_a_deduplicator(nx_session *session, const char *domain) {
     suite_completed(session, "CREATE SCHEMA c_signal ( sensor U32, reading I64 );");
     suite_completed(session, "CREATE SCHEMA c_sensor ( sensor U32 );");
@@ -1750,7 +1756,9 @@ static void suite_readings_seen_by_a_deduplicator(nx_session *session, const cha
     suite_completed(session,
         "CREATE PARAMETRIZER c_by_sensor SCHEMA c_sensor TTL 1h PARTITIONS 2 MAX BRANCHES 64 "
         "EVICT LRU;");
-    suite_completed(session, "CREATE RELAY c_signals SCHEMA c_signal PARAMETRIZED BY c_by_sensor;");
+    suite_completed(session,
+        "CREATE RELAY c_signals SCHEMA c_signal PARAMETRIZED BY c_by_sensor "
+        "WITH MATERIALIZED STATE LAST BY TIMESTAMP;");
     suite_completed(session, "CREATE RELAY c_fresh SCHEMA c_signal PARAMETRIZED BY c_by_sensor;");
     suite_completed(session,
         "CREATE CLIENT PRODUCER INGESTOR c_signals_in FROM SCHEMA c_signal "
@@ -1884,6 +1892,28 @@ static void test_state_change_report_says_what_each_partition_changed(void) {
     suite_check(nx_outcome_state_change(applied, &report));
     HOLD(nx_state_change_report, report);
     REQUIRE(suite_changed_rows(report, NX_PARTITION_CHANGE_APPLIED) == 1);
+
+    suite_await_state_rows(session,
+        "SHOW RELAY c_signals MATERIALIZED STATE record WHERE state.reading >= 0 FORMAT JSON;", 4);
+    /* Dividing by the reading fails for the sensor whose reading is zero, which keeps its record. */
+    nx_outcome *updated = suite_execute(session,
+        "UPDATE RELAY c_signals MATERIALIZED STATE record SET reading = 100 / state.reading;");
+    REQUIRE(nx_outcome_disposition(updated) == NX_DISPOSITION_FAILED);
+    report = NULL;
+    suite_check(nx_outcome_state_change(updated, &report));
+    HOLD(nx_state_change_report, report);
+    nx_state_change_report_entity(report, &kind, &kind_len, &name, &name_len);
+    REQUIRE(suite_equal(kind, kind_len, "RELAY") && suite_equal(name, name_len, "c_signals"));
+    nx_state_change_report_table(report, &name, &name_len);
+    REQUIRE(suite_equal(name, name_len, "record"));
+    REQUIRE(nx_state_change_report_operation(report) == NX_STATE_CHANGE_UPDATE);
+    REQUIRE(nx_state_change_report_failed_branch_count(report) == 1);
+    REQUIRE(nx_state_change_report_failed_branch(report, 0, &numbered, &failed_partition, &failure));
+    REQUIRE(failure == NX_STATE_CHANGE_FAILURE_ASSIGNMENT_FAILED);
+    REQUIRE(suite_state_rows(session,
+        "SHOW RELAY c_signals MATERIALIZED STATE record WHERE state.reading = 0 FORMAT JSON;") == 1);
+    REQUIRE(suite_state_rows(session,
+        "SHOW RELAY c_signals MATERIALIZED STATE record WHERE state.reading > 10 FORMAT JSON;") == 3);
 
     nx_outcome *other = suite_completed(session, "SHOW NODES;");
     nx_state_change_report *none = NULL;

@@ -66,8 +66,9 @@ public final class VocabularyTests {
         assertEquals(1, Nervix.StopCutReason.ENFORCEMENT.code());
         assertEquals(2, Nervix.StopCutReason.NOT_SAVED_YET.code());
         assertEquals(3, Nervix.StopCutReason.SESSION_ENDED.code());
-        assertArrayEquals(new Nervix.StateChangeOperation[] { Nervix.StateChangeOperation.DELETE }, Nervix.StateChangeOperation.values());
+        assertArrayEquals(new Nervix.StateChangeOperation[] { Nervix.StateChangeOperation.DELETE, Nervix.StateChangeOperation.UPDATE }, Nervix.StateChangeOperation.values());
         assertEquals(1, Nervix.StateChangeOperation.DELETE.code());
+        assertEquals(2, Nervix.StateChangeOperation.UPDATE.code());
         assertArrayEquals(new Nervix.PartitionChangeOutcome[] { Nervix.PartitionChangeOutcome.APPLIED, Nervix.PartitionChangeOutcome.CANCELLED, Nervix.PartitionChangeOutcome.FAILED }, Nervix.PartitionChangeOutcome.values());
         assertEquals(1, Nervix.PartitionChangeOutcome.APPLIED.code());
         assertEquals(2, Nervix.PartitionChangeOutcome.CANCELLED.code());
@@ -76,11 +77,12 @@ public final class VocabularyTests {
         assertEquals(1, Nervix.StateChangeCancellation.REQUESTED.code());
         assertEquals(2, Nervix.StateChangeCancellation.LIMIT_PASSED.code());
         assertEquals(3, Nervix.StateChangeCancellation.TARGET_CHANGED.code());
-        assertArrayEquals(new Nervix.StateChangeFailure[] { Nervix.StateChangeFailure.CONDITION_FAILED, Nervix.StateChangeFailure.ROWS_TOO_LARGE, Nervix.StateChangeFailure.INTERRUPTED, Nervix.StateChangeFailure.REFUSED }, Nervix.StateChangeFailure.values());
+        assertArrayEquals(new Nervix.StateChangeFailure[] { Nervix.StateChangeFailure.CONDITION_FAILED, Nervix.StateChangeFailure.ROWS_TOO_LARGE, Nervix.StateChangeFailure.INTERRUPTED, Nervix.StateChangeFailure.REFUSED, Nervix.StateChangeFailure.ASSIGNMENT_FAILED }, Nervix.StateChangeFailure.values());
         assertEquals(1, Nervix.StateChangeFailure.CONDITION_FAILED.code());
         assertEquals(2, Nervix.StateChangeFailure.ROWS_TOO_LARGE.code());
         assertEquals(3, Nervix.StateChangeFailure.INTERRUPTED.code());
         assertEquals(4, Nervix.StateChangeFailure.REFUSED.code());
+        assertEquals(5, Nervix.StateChangeFailure.ASSIGNMENT_FAILED.code());
         assertArrayEquals(new Nervix.CellState[] {
             Nervix.CellState.VALUE, Nervix.CellState.NULL, Nervix.CellState.REDACTED
         }, Nervix.CellState.values());

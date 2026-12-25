@@ -2263,11 +2263,11 @@ impl SessionServiceImpl {
                  restore stream beside the session"
                     .to_string(),
             ),
-            Statement::DeleteState(delete) => {
+            Statement::ChangeState(change) => {
                 let domain = domain
                     .as_ref()
                     .verified("this statement requires a request domain, which was resolved above");
-                Box::pin(self.delete_state(domain, delete, calling_off)).await
+                Box::pin(self.change_state(domain, change, calling_off)).await
             }
             Statement::StartDomain(_) => command_error(
                 "START runs only as an admitted command under its execution reference".to_string(),

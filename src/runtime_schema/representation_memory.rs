@@ -622,11 +622,21 @@ impl RowsLayout {
 
     /// Counts `row`, whose batch has this layout's schema, as one more row of the projection.
     pub(crate) fn add(&mut self, row: &RuntimeRow) -> error_stack::Result<(), RuntimeSchemaError> {
+        self.add_columns(row, 0..row.batch.batch().num_columns())
+    }
+
+    /// Counts `row` as one more row of the projection, whose columns are `sources` of the row's
+    /// batch, in this layout's order.
+    pub(crate) fn add_columns(
+        &mut self,
+        row: &RuntimeRow,
+        sources: impl ExactSizeIterator<Item = usize>,
+    ) -> error_stack::Result<(), RuntimeSchemaError> {
         let batch = row.batch.batch();
-        if batch.num_columns() != self.columns.len() {
+        if sources.len() != self.columns.len() {
             return Err(Report::new(RuntimeSchemaError::ColumnCountMismatch {
                 expected: self.columns.len(),
-                found: batch.num_columns(),
+                found: sources.len(),
             }));
         }
         let end = row.row.checked_add(1).ok_or_else(|| {
@@ -635,14 +645,20 @@ impl RowsLayout {
                 rows: batch.num_rows(),
             })
         })?;
-        for column in 0..self.columns.len() {
+        for (column, source) in sources.enumerate() {
             let Some(&start) = self.columns.get(column) else {
                 return Err(Report::new(RuntimeSchemaError::ColumnOutOfBounds {
                     column,
                     columns: self.columns.len(),
                 }));
             };
-            self.count(start, batch.column(column).as_ref(), row.row, end)?;
+            let Some(array) = batch.columns().get(source) else {
+                return Err(Report::new(RuntimeSchemaError::ColumnOutOfBounds {
+                    column: source,
+                    columns: batch.num_columns(),
+                }));
+            };
+            self.count(start, array.as_ref(), row.row, end)?;
         }
         self.rows = self.rows.checked_add(1).ok_or_else(|| {
             Report::new(RuntimeSchemaError::RowOutOfBounds {
