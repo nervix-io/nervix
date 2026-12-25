@@ -8,8 +8,8 @@
 //!
 //! - **Owns.** Which tables on this node an owner has to confirm for one unit, the question to the
 //!   owner, which questions its answer or its complete table covers, what a question that failed
-//!   waits for before the next one, and when whoever lists a partition's branches may go by the
-//!   table this node has.
+//!   waits for before the next one, when whoever lists a partition's branches may go by the
+//!   table this node has, and whether the node is about to give a table up.
 //! - **Depends on.** The partition services and their views, the plan revisions this node installs
 //!   and typed interconnect requests.
 //! - **Must not know.** What a caller ends or keeps, branch keys, or how the owner brings its
@@ -65,6 +65,8 @@ pub(super) struct TableConfirmation {
     /// The last question the owner itself answered, by its word or with its complete table. By then
     /// it had made up for everything this node had missed.
     confirmed: watch::Sender<u64>,
+    /// Whether this node is about to install the partition anew, and so to give this table up.
+    abandoned: watch::Sender<bool>,
     /// The turn to ask the owner. Whoever waits together shares one question.
     asking: Mutex<()>,
 }
@@ -76,6 +78,7 @@ impl TableConfirmation {
             needed: watch::channel(0).0,
             read: watch::channel(0).0,
             confirmed: watch::channel(0).0,
+            abandoned: watch::channel(false).0,
             asking: Mutex::new(()),
         }
     }
@@ -153,6 +156,30 @@ impl TableConfirmation {
         let mut confirmed = self.confirmed.subscribe();
         confirmed
             .wait_for(|confirmed| *confirmed >= question)
+            .await
+            .verified("this confirmation keeps its sender for as long as it is borrowed");
+    }
+
+    /// This node is about to install the partition anew.
+    pub(super) fn abandon(&self) {
+        self.abandoned.send_replace(true);
+    }
+
+    /// Takes [`Self::abandon`] back, for a partition that stays as it is installed after all.
+    pub(super) fn keep(&self) {
+        self.abandoned.send_replace(false);
+    }
+
+    /// Whether this node is about to install the partition anew.
+    pub(super) fn is_abandoned(&self) -> bool {
+        *self.abandoned.borrow()
+    }
+
+    /// Resolves once this node is about to install the partition anew.
+    pub(super) async fn until_abandoned(&self) {
+        let mut abandoned = self.abandoned.subscribe();
+        abandoned
+            .wait_for(|abandoned| *abandoned)
             .await
             .verified("this confirmation keeps its sender for as long as it is borrowed");
     }

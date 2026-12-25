@@ -31,8 +31,9 @@ use super::{
 };
 use crate::{
     runtime::{
-        RelayBoundaryFanout, RelayBoundaryServices, RelayBroadcast, RelayPartitioning,
-        RelayRecordBatch, RelayRuntimeFanIn, RelayStateTaskSpec, TaskStopWait, named,
+        RelayBoundaryFanout, RelayBoundaryServices, RelayBroadcast, RelayOwnerOrder,
+        RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn, RelayStateTaskSpec, TaskStopWait,
+        named,
     },
     runtime_ack::{AckRootTracker, AckSet},
     runtime_schema::{RuntimeRecordMetadata, RuntimeValue},
@@ -311,7 +312,7 @@ async fn a_record_is_listed_once_the_relays_task_applied_it() {
             Unit::SINGLE,
             &batch,
             &node.runtime.inner.fault_injection,
-            &watch::channel(false).1,
+            &watch::channel(RelayOwnerOrder::Serve).1,
         )
         .await
         .assured("the relay hands the batch to both of its consumers");
