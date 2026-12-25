@@ -6223,6 +6223,12 @@ test-chaos-observed-handoff:
 test-chaos-moved-partition:
     exec bash scripts/chaos/tests/moved-partition-self-test.sh
 
+# Run the moved-rows option checks, its order generator and expected orders, where it places the graph,
+# the partitions it reads from a description, the drains that count as exercised, the end of the change
+# it reads and its strict verdict without the other external harness checks.
+test-chaos-moved-rows:
+    exec bash scripts/chaos/tests/moved-rows-self-test.sh
+
 # Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
 # reads and its strict verdict without the other external harness checks.
 test-chaos-traded-keys:

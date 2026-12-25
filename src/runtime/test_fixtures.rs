@@ -2122,6 +2122,17 @@ impl FreezingMove {
 
     /// Gives the move up, so the unit goes on where it is.
     pub(super) fn give_up(self) {
+        self.end_hold();
+    }
+
+    /// Ends the hold of a move that committed, once its node runs the unit where the committed
+    /// schedule places it.
+    #[cfg(feature = "shuttle")]
+    pub(super) fn complete(self) {
+        self.end_hold();
+    }
+
+    fn end_hold(self) {
         self.freeze.remove(&self.coordination);
     }
 }
