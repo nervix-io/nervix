@@ -2523,6 +2523,38 @@ mod owed_activity_reports {
         assert_eq!(held.wait().await, AckOutcome::Ack);
     }
 
+    /// A branch a WASM state reset stops while it holds a batch whose report travels runs that batch
+    /// in the lifetime the reset ends, once the owner recorded the report, and hands over only then.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_branch_stopped_for_a_reset_runs_its_held_batch_before_it_hands_over() {
+        let branch = ReportingBranch::start().await;
+        let (answer, held) = branch.hand_owing_report().await;
+        let (response, mut handed_over) = oneshot::channel();
+        let mut stopping = std::pin::pin!(branch.stop(ProcessorBranchStopMode::Reset(response)));
+        assert!(
+            timeout(SETTLE, stopping.as_mut()).await.is_err(),
+            "the branch ended before its owner answered the report of the batch it holds"
+        );
+        assert!(
+            handed_over.try_recv().is_err(),
+            "the branch handed over while it still held a batch of the lifetime it ends"
+        );
+
+        assert!(
+            answer.send(BranchActivityRecord::Recorded).is_ok(),
+            "the stopping branch waits for the report it owes"
+        );
+
+        timeout(PROMPTLY, stopping)
+            .await
+            .expect("the branch ends once it ran the batch it held");
+        assert_eq!(held.wait().await, AckOutcome::Ack);
+        assert!(
+            handed_over.await.is_ok(),
+            "the branch hands the lifetime it ended over to the reset"
+        );
+    }
+
     /// A branch that ends with its unit runs a batch whose report travels without waiting for the
     /// owner, as the unit's own end asks the owner nothing: a domain's teardown takes the owner's
     /// execution off the node first, so the report could never be answered.

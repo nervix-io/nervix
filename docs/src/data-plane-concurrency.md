@@ -1514,7 +1514,8 @@ its unit runs it at once: a unit's end asks the owner nothing, since a domain's 
 owner's execution off the node first. A drop releases that batch as done and ends its report. The
 owner tests in `processor_branch_task_tests::owed_activity_reports` hold a report while the branch
 answers its commands and keeps its next batch waiting, refuse a batch whose branch the owner
-replaced, evict a branch that holds a batch, end one with its unit and drop one.
+replaced, evict a branch that holds a batch, stop one for a reset, end one with its unit and drop
+one.
 
 ## Mutable Execution State
 
