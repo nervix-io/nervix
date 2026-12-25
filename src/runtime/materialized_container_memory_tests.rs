@@ -432,7 +432,7 @@ fn a_layout_of_some_columns_counts_what_a_batch_of_them_alone_does() {
         let mut alone = Vec::new();
         for row in &rows {
             layout
-                .add_columns(row, sources.iter().copied())
+                .add_columns(row, &sources)
                 .assured("a row of the schema is counted");
             let columns = row
                 .batch()
@@ -464,7 +464,7 @@ fn a_layout_refuses_columns_it_or_the_row_does_not_have() {
     let mut layout = RowsLayout::new(&row.arrow_schema()).assured("a test schema has a layout");
     let mut refusal = |sources: &[usize]| {
         layout
-            .add_columns(&row, sources.iter().copied())
+            .add_columns(&row, sources)
             .expect_err("the layout has two columns, and so has the row")
             .current_context()
             .to_string()

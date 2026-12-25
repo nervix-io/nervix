@@ -110,7 +110,7 @@ impl RecordUpdate {
             RowsLayout::new(&schema).change_context(StateRowUpdateError::Projection)?;
         for (before, found) in records.iter().enumerate() {
             layout
-                .add_columns(found.record.row(), read.iter().copied())
+                .add_columns(found.record.row(), read)
                 .change_context(StateRowUpdateError::Projection)?;
             let gathered = layout.projected_buffers();
             if before > 0 && gathered.is_none_or(|bytes| bytes > COOPERATIVE_UNIT_BYTES) {
