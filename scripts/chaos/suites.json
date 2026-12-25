@@ -337,7 +337,7 @@
         },
         {
           "id": "moved-timers",
-          "shard": 14,
+          "shard": 18,
           "budget_minutes": 12,
           "note": "the chaos reproduction of results that both servers of a moved window sent",
           "run": ["moved-timers", "--nodes", "3"]
