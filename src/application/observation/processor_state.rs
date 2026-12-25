@@ -62,7 +62,7 @@ use crate::{
             ProcessorPageSection, ReceivedProcessorPage, receive_processor_page,
             stream_processor_page,
         },
-        state_table_filter::{CompiledStateTableFilter, StateTableScopes},
+        state_table_filter::{CompiledStateTableFilter, StateTableKey, StateTableScopes},
     },
     state_inspection_cursor::{ContinuationScope, InspectedState, StateInspectionCursor},
 };
@@ -72,26 +72,36 @@ pub(super) mod partition;
 
 /// One section of a processor's state before the owner appends its own columns: which section it
 /// is, the payload fields its rows carry, the complete disambiguated `state` columns for `WHERE`
-/// and flat-table presentation, for a reorderer the fields of its ordering key, which its rows
-/// carry after every `state` column, and for a window whether each evaluated argument carries
-/// sensitive input.
+/// and flat-table presentation, for a reorderer or a correlator side the fields of its key, which
+/// its rows carry after every `state` column, and for a window whether each evaluated argument
+/// carries sensitive input.
 #[derive(Debug, Clone)]
 struct SectionLayout {
     section: ProcessorStateSection,
     payload: Vec<SchemaField>,
     complete_fields: Vec<SchemaField>,
-    /// The fields of a reorderer's key, as its key schema declares them: the table's
-    /// `ordering_key` columns, under their declared names.
+    /// The fields of a reorderer's or a correlator side's key, as its key schema declares them:
+    /// the table's `ordering_key` or `correlation_key` columns, under their declared names.
     key: Vec<SchemaField>,
     sensitive_keys: Vec<bool>,
 }
 
 impl SectionLayout {
-    /// Every column a page of a reorderer's `pending` section carries, in the owner's order: its
-    /// `state` columns, then its ordering key's. The owner's key columns, `key_types`, must have
-    /// the declared key's types and optionality field by field: a key of another shape is not the
-    /// key the layout names, and the read is not ready for it.
-    fn pending_fields(
+    /// The key the section's rows carry after their `state` columns, under the scope its role
+    /// names: a reorderer's ordering key or the key a correlator's records wait under.
+    fn table_key(&self) -> Option<StateTableKey<'_>> {
+        let scope = self.section.key_scope()?;
+        Some(StateTableKey {
+            scope,
+            fields: &self.key,
+        })
+    }
+
+    /// Every column a page of a keyed section (a reorderer's `pending` or a correlator's `left` or
+    /// `right`) carries, in the owner's order: its `state` columns, then its key's. The owner's key
+    /// columns, `key_types`, must have the declared key's types and optionality field by field: a
+    /// key of another shape is not the key the layout names, and the read is not ready for it.
+    fn keyed_fields(
         &self,
         key_types: &[(ParseAsType, bool)],
     ) -> Result<Vec<SchemaField>, StateInspectionRejection> {
@@ -183,6 +193,8 @@ fn section_fields(
         | ProcessorStateSection::Accumulators
         | ProcessorStateSection::State => {}
         ProcessorStateSection::Left | ProcessorStateSection::Right => {
+            // The timing columns; the key a record waits under is the table's `correlation_key`
+            // columns, which keep their declared names apart from these.
             appended.push((
                 "received_at".to_string(),
                 ParseAsType::Datetime,
@@ -255,11 +267,16 @@ fn processor_layout(
                 .ok_or(StateInspectionRejection::UnknownEntity)?;
             let left = relay_schema_fields(schedule, correlator.config.left.relays())?;
             let right = relay_schema_fields(schedule, correlator.config.right.relays())?;
+            let key = schedule
+                .configured::<CreateSchema>(&correlator.config.correlate_by.schema)
+                .ok_or(StateInspectionRejection::NotReady)?
+                .fields
+                .clone();
             let mut left_section = SectionLayout {
                 section: ProcessorStateSection::Left,
                 payload: left,
                 complete_fields: Vec::new(),
-                key: Vec::new(),
+                key: key.clone(),
                 sensitive_keys: Vec::new(),
             };
             left_section.complete_fields = section_fields(&left_section, &[], &cancellation)?;
@@ -267,7 +284,7 @@ fn processor_layout(
                 section: ProcessorStateSection::Right,
                 payload: right,
                 complete_fields: Vec::new(),
-                key: Vec::new(),
+                key,
                 sensitive_keys: Vec::new(),
             };
             right_section.complete_fields = section_fields(&right_section, &[], &cancellation)?;
@@ -777,7 +794,7 @@ impl SessionServiceImpl {
                     parametrized,
                     branch: &branch_fields,
                     state: &section_layout.complete_fields,
-                    ordering_key: &section_layout.key,
+                    key: section_layout.table_key(),
                 },
                 udf_signatures,
             )?;
@@ -792,7 +809,7 @@ impl SessionServiceImpl {
             parametrized,
             &branch_fields,
             &section_layout.complete_fields,
-            &section_layout.key,
+            section_layout.table_key(),
         );
         let limits = self.inner.session_limits;
         let settings = self.inner.runtime.state_inspection_settings();
@@ -1329,7 +1346,7 @@ impl SessionServiceImpl {
                     parametrized,
                     branch: &branch_fields,
                     state: &single.complete_fields,
-                    ordering_key: &single.key,
+                    key: single.table_key(),
                 },
                 udfs.as_ref(),
             )
@@ -1706,10 +1723,10 @@ fn project_sections(
                 .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
             key_types.push((ty, field.is_nullable()));
         }
-        let fields = if layout.section == ProcessorStateSection::Pending {
-            // The owner appends a reorderer's key last, field by field as its key schema
-            // declares them, so its columns are the table's `ordering_key` columns.
-            layout.pending_fields(&key_types)?
+        let fields = if layout.section.key_scope().is_some() {
+            // The owner appends a reorderer's or a correlator side's key last, field by field as
+            // its key schema declares them, so its columns are the table's key columns.
+            layout.keyed_fields(&key_types)?
         } else {
             section_fields(layout, &key_types, cancellation)?
         };

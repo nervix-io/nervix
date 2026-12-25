@@ -1034,6 +1034,13 @@ test-inferencer-handoff *args: build-deps
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/cluster/inferencer_state_handoff*.feature") }} {{ quote(args) }}
 
+# Give both replicas of a busy stateful inferencer a copy of its state in every publication interval.
+test-inferencer-replicas *args: build-deps
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/cluster/inferencer_state_replicas*.feature") }} {{ quote(args) }}
+
 # Acknowledge every record a stateful inferencer admits in a batch, before and after an owner loss.
 test-inferencer-acknowledgement *args: build-deps
     #!/usr/bin/env bash

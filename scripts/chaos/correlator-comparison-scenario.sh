@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 # Sourced by run-baseline.sh after the external cluster and the baseline graph are ready. Owns the
-# correlator-comparison scenario, the chaos reproduction of Error Handling 06: a correlator whose
-# CORRELATE WHERE cannot be computed for some of the payments it receives, while the orders those
-# payments are compared with wait for payments of their own. The baseline path keeps its own traffic
+# correlator-comparison scenario, the chaos reproduction of Error Handling 06 and of Processor Keys
+# 03: a correlator whose key cannot be computed for some of the payments it receives, while the orders
+# those payments would meet wait for payments of their own. The baseline path keeps its own traffic
 # and exact ledger in its domain.
 #
 # The domain chaos_correlate installs fixtures/correlator-comparison.plexus. Two Kafka sources of
 # orders, one that acknowledges, in MODE ACK PARALLEL, and one without acknowledgements, in MODE NO
 # ACK, and a Kafka source of payments without acknowledgements each read their own topic into a
 # correlator that pairs an order with the payment of the same order_id in the same branch, MATCH
-# EARLIEST, and a Kafka emitter writes every pair to the output. The orders of even order numbers come
+# EARLIEST, by a key each side builds on its own (CORRELATE BY SCHEMA chaos_correlate_key), and a
+# Kafka emitter writes every pair to the output. The orders of even order numbers come
 # from the source that acknowledges and the others from the source without acknowledgements. Both are
 # produced as bursts before START, and the correlator holds every order before the payments are
 # produced, as one burst too. In each branch, a payment of zero units comes ahead of the payment of
-# every fifth order: dividing its amount by its units fails, so its comparison cannot be computed
-# against any waiting order. Every order has a later payment of its own.
+# every fifth order: dividing its amount by its units fails, so the payment's key cannot be computed
+# and it meets no waiting order. Every order has a later payment of its own.
 #
 # An image whose correlator takes a failed comparison for a match pairs the first such payment of a
 # branch with the branch's earliest order, and acknowledges every other waiting order of the branch
@@ -22,9 +23,9 @@
 # order: their pairs are missing. The source that acknowledges hides its own losses by reading its
 # orders again, which an image that refuses the acknowledgement of every record it pairs makes it
 # do. An image that fails only the payment whose comparison cannot be computed keeps every waiting
-# order for its own payment. The payments come from a source without acknowledgements, so a
-# payment refused is not read again; each is reported as an EVALUATION error of the operation
-# correlate.
+# order for its own payment, as a correlator that fails the arriving record whose key cannot be
+# computed does. The payments come from a source without acknowledgements, so a payment refused is
+# not read again; each is reported as an EVALUATION error of the operation correlate.
 #
 # The verdict is strict (verify-correlator-comparison.sh over verify-strict-delivery.sh): every
 # expected pair (expected-pairs.sh) exactly once and no other pair, no increase of a negative-outcome

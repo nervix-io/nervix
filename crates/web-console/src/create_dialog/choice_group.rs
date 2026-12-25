@@ -311,12 +311,10 @@ pub(super) fn selected_choice(
             }),
         (ChoiceControl::ProcessorKeySchema, ChoiceValue::Model(node)) => {
             signals.active_processor().is_some_and(|signal| {
-                signal.get().keyed().is_some_and(|keyed| {
-                    keyed
-                        .schema
-                        .as_ref()
-                        .is_some_and(|schema| schema.selects(ModelKind::Schema, node))
-                })
+                signal
+                    .get()
+                    .key_schema()
+                    .is_some_and(|schema| schema.selects(ModelKind::Schema, node))
             })
         }
         (ChoiceControl::ProcessorInputRelay, ChoiceValue::Model(node)) => {
@@ -601,11 +599,7 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
         }
         (ChoiceControl::ProcessorKeySchema, ChoiceValue::Model(node)) => {
             if let Some(signal) = signals.active_processor() {
-                signal.update(|draft| {
-                    if let Some(keyed) = draft.keyed_mut() {
-                        keyed.select_schema(&node);
-                    }
-                });
+                signal.update(|draft| draft.select_key_schema(&node));
             }
         }
         (ChoiceControl::ProcessorInputRelay, ChoiceValue::Model(node)) => {

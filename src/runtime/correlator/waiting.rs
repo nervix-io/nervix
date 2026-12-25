@@ -2,19 +2,130 @@
 //! of them.
 //!
 //! Layer: data plane.
-//! - **Owns.** How a record starts and stops waiting on either side of a correlator branch, each
-//!   side's journal of the records it holds, and taking out the records that time out or that the
-//!   branch releases.
-//! - **Depends on.** The correlator's waiting records and the held-rows journal.
-//! - **Must not know.** Correlator programs, comparisons or the branch task that runs them.
+//! - **Owns.** How a record starts and stops waiting on either side of a correlator branch, the
+//!   index of each side's waiting records by the key they wait under, pairing an arriving record
+//!   with the records waiting under an equal key, each side's journal of the records it holds, and
+//!   taking out the records that time out or that the branch releases.
+//! - **Depends on.** The correlator's waiting records, their keys and the held-rows journal.
+//! - **Must not know.** Correlator programs, how a key is computed or the branch task that runs
+//!   them.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use std::collections::hash_map::Entry;
+
 use super::*;
 use crate::{runtime::state_memory::slots, std_collection_memory};
+
+/// The records waiting on one side of a branch under one key, in the order they arrived, and the
+/// charge of that key while they wait.
+#[derive(Debug)]
+struct KeyGroup {
+    records: Vec<CorrelatorPendingMessage>,
+    key_bytes: u64,
+    _memory: Option<nervix_execution::HeldBytes>,
+}
+
+/// The records waiting on one side of a correlator branch, by the key each waits under. The
+/// arrival number each record took keeps their order across keys.
+#[derive(Debug, Default)]
+pub(super) struct WaitingSide {
+    groups: HashMap<CorrelationKeyValue, KeyGroup>,
+    /// The records that wait on this side.
+    records: usize,
+    /// The slots of every group's list, which the side's storage measure counts.
+    record_slots: usize,
+    /// The bytes the keys of this side's groups are charged with.
+    key_bytes: u64,
+    /// The arrival number the next record to wait takes.
+    next_arrival: u64,
+}
+
+impl WaitingSide {
+    /// Takes out the records waiting under `key`, in the order they arrived.
+    fn take(&mut self, key: &CorrelationKeyValue) -> Option<Vec<CorrelatorPendingMessage>> {
+        let group = self.groups.remove(key)?;
+        self.forget(&group);
+        Some(group.records)
+    }
+
+    /// Stops counting `group`, which left the side.
+    fn forget(&mut self, group: &KeyGroup) {
+        self.records = self
+            .records
+            .checked_sub(group.records.len())
+            .verified("a side counts every record its groups hold");
+        self.record_slots = self
+            .record_slots
+            .checked_sub(group.records.capacity())
+            .verified("a side counts the slots of every group it holds");
+        self.key_bytes = self
+            .key_bytes
+            .checked_sub(group.key_bytes)
+            .verified("a side counts the charge of every key it holds");
+    }
+
+    /// Every waiting record, in the order they arrived.
+    #[cfg(test)]
+    fn in_arrival_order(&self) -> Vec<&CorrelatorPendingMessage> {
+        let mut records = Vec::with_capacity(self.records);
+        for group in self.groups.values() {
+            records.extend(group.records.iter());
+        }
+        records.sort_unstable_by_key(|pending| pending.arrival);
+        records
+    }
+
+    /// Takes out every record that waited `max_time` by `now`, in the order they arrived.
+    fn take_timed_out(
+        &mut self,
+        max_time: Duration,
+        now: Timestamp,
+    ) -> Vec<CorrelatorPendingMessage> {
+        let mut timed_out = Vec::new();
+        let mut emptied = Vec::new();
+        let expired = |pending: &mut CorrelatorPendingMessage| {
+            checked_add_duration_to_timestamp(pending.received_at, max_time) <= now
+        };
+        for (key, group) in &mut self.groups {
+            // The records that stay keep their order and their group's list, so the slots the
+            // side counts for a group that keeps a record stay as they were.
+            timed_out.extend(group.records.extract_if(.., expired));
+            if group.records.is_empty() {
+                emptied.push(key.clone());
+            }
+        }
+        self.records = self
+            .records
+            .checked_sub(timed_out.len())
+            .verified("a side counts every record its groups hold");
+        for key in emptied {
+            let group = self
+                .groups
+                .remove(&key)
+                .verified("the emptied group was found in this side above");
+            self.forget(&group);
+        }
+        timed_out.sort_unstable_by_key(|pending| pending.arrival);
+        timed_out
+    }
+
+    /// Takes out every record, in the order they arrived.
+    fn take_all(&mut self) -> Vec<CorrelatorPendingMessage> {
+        let mut records = Vec::with_capacity(self.records);
+        for (_, group) in self.groups.drain() {
+            records.extend(group.records);
+        }
+        records.sort_unstable_by_key(|pending| pending.arrival);
+        self.records = 0;
+        self.record_slots = 0;
+        self.key_bytes = 0;
+        records
+    }
+}
 
 impl CorrelatorPendingMessage {
     /// `message`, arriving at `received_at` with the materialized state it was evaluated with.
@@ -28,6 +139,7 @@ impl CorrelatorPendingMessage {
             message,
             materialized_state,
             held: None,
+            arrival: 0,
         }
     }
 }
@@ -42,16 +154,52 @@ impl CorrelatorBranchState {
         }
     }
 
+    #[cfg(test)]
+    fn side(&self, side: CorrelatorSide) -> &WaitingSide {
+        match side {
+            CorrelatorSide::Left => &self.left,
+            CorrelatorSide::Right => &self.right,
+        }
+    }
+
+    fn side_mut(&mut self, side: CorrelatorSide) -> &mut WaitingSide {
+        match side {
+            CorrelatorSide::Left => &mut self.left,
+            CorrelatorSide::Right => &mut self.right,
+        }
+    }
+
+    /// The storage of the indexes of waiting records: each side's keys and the lists of records
+    /// under them, and the index of the materialized inputs they keep.
     pub(in crate::runtime) fn pending_storage_bytes(&self) -> u64 {
-        let capacity = self.pending_left.capacity() + self.pending_right.capacity();
-        let input_index =
+        let mut bytes =
             std_collection_memory::hash_set_bytes::<(usize, usize)>(self.waiting_inputs.capacity())
                 .assured("the index of waiting input batches fits in memory");
-        slots::<CorrelatorPendingMessage>(capacity) + input_index
+        for side in [&self.left, &self.right] {
+            let groups = std_collection_memory::hash_set_bytes::<(CorrelationKeyValue, KeyGroup)>(
+                side.groups.capacity(),
+            )
+            .assured("the index of waiting keys fits in memory");
+            bytes = bytes
+                .checked_add(groups)
+                .and_then(|bytes| {
+                    bytes.checked_add(slots::<CorrelatorPendingMessage>(side.record_slots))
+                })
+                .assured("the storage of waiting records fits in memory");
+        }
+        bytes
     }
 
     pub(in crate::runtime) fn retained_side_input_bytes(&self) -> u64 {
         self.waiting_input_bytes
+    }
+
+    /// The bytes of the keys the waiting records wait under, each distinct key counted once.
+    pub(in crate::runtime) fn retained_key_bytes(&self) -> u64 {
+        self.left
+            .key_bytes
+            .checked_add(self.right.key_bytes)
+            .assured("the keys a node holds in memory fit in 64 bits")
     }
 
     /// Read the materialized values once per arriving batch. Rows waiting from that batch share
@@ -112,34 +260,31 @@ impl CorrelatorBranchState {
         }
     }
 
-    /// A state whose records `left` and `right` already wait, each side in the given order.
+    /// The records waiting on `side`, in the order they arrived.
     #[cfg(test)]
-    pub(super) fn waiting_on(
-        left: Vec<CorrelatorPendingMessage>,
-        right: Vec<CorrelatorPendingMessage>,
-    ) -> Self {
-        let mut state = Self::default();
-        for pending in left {
-            state.wait_on(CorrelatorSide::Left, pending);
-        }
-        for pending in right {
-            state.wait_on(CorrelatorSide::Right, pending);
-        }
-        state
-    }
-
-    /// The records waiting on the left and on the right, each in the order they arrived.
     pub(in crate::runtime) fn waiting(
         &self,
-    ) -> (&[CorrelatorPendingMessage], &[CorrelatorPendingMessage]) {
-        (&self.pending_left, &self.pending_right)
+        side: CorrelatorSide,
+    ) -> Vec<&CorrelatorPendingMessage> {
+        self.side(side).in_arrival_order()
+    }
+
+    /// Every waiting record of both sides, in no particular order.
+    pub(in crate::runtime) fn every_waiting(
+        &self,
+    ) -> impl Iterator<Item = &CorrelatorPendingMessage> {
+        self.left
+            .groups
+            .values()
+            .chain(self.right.groups.values())
+            .flat_map(|group| &group.records)
     }
 
     /// How many records wait on both sides.
     pub(in crate::runtime) fn waiting_records(&self) -> usize {
-        self.pending_left
-            .len()
-            .checked_add(self.pending_right.len())
+        self.left
+            .records
+            .checked_add(self.right.records)
             .assured("records a node holds in memory are fewer than usize::MAX")
     }
 
@@ -150,10 +295,8 @@ impl CorrelatorBranchState {
 
     /// When the first waiting record times out, `max_time` after it arrived.
     pub(in crate::runtime) fn next_timeout(&self, max_time: Duration) -> Option<Timestamp> {
-        self.pending_left
-            .iter()
-            .chain(self.pending_right.iter())
-            .map(|entry| checked_add_duration_to_timestamp(entry.received_at, max_time))
+        self.every_waiting()
+            .map(|pending| checked_add_duration_to_timestamp(pending.received_at, max_time))
             .min()
     }
 
@@ -168,10 +311,47 @@ impl CorrelatorBranchState {
         (self.held_left.snapshot(), self.held_right.snapshot())
     }
 
-    /// Makes `pending` wait on `side`, after every record waiting there.
+    /// Settles what becomes of `incoming`, which arrived on `incoming_side` with `key`. When
+    /// records of the other side wait under an equal key, `incoming` pairs with the earliest or the
+    /// latest of them, as `match_policy` says, and every other record of that key leaves with it
+    /// and is acknowledged, since nothing else will pair it. Otherwise `incoming` waits under its
+    /// key. Records waiting under other keys are not looked at.
+    pub(in crate::runtime) fn correlate(
+        &mut self,
+        incoming_side: CorrelatorSide,
+        match_policy: CorrelatorMatchPolicy,
+        key: CorrelationKeyValue,
+        incoming: CorrelatorPendingMessage,
+    ) -> Option<(CorrelatorPendingMessage, CorrelatorPendingMessage)> {
+        let opposite = incoming_side.opposite();
+        let Some(mut matching) = self.side_mut(opposite).take(&key) else {
+            self.wait_on(incoming_side, key, incoming);
+            return None;
+        };
+        let selected_index = match match_policy {
+            CorrelatorMatchPolicy::Earliest => 0,
+            CorrelatorMatchPolicy::Latest => matching
+                .len()
+                .checked_sub(1)
+                .verified("a side keeps a key only while a record waits under it"),
+        };
+        let selected = matching.remove(selected_index);
+        self.stop_waiting(opposite, &selected);
+        for duplicate in matching {
+            self.stop_waiting(opposite, &duplicate);
+            duplicate.message.acks.ack_success();
+        }
+        Some(match incoming_side {
+            CorrelatorSide::Left => (incoming, selected),
+            CorrelatorSide::Right => (selected, incoming),
+        })
+    }
+
+    /// Makes `pending` wait on `side` under `key`, after every record waiting there.
     pub(in crate::runtime) fn wait_on(
         &mut self,
         side: CorrelatorSide,
+        key: CorrelationKeyValue,
         mut pending: CorrelatorPendingMessage,
     ) {
         self.hold_inputs(&pending.materialized_state);
@@ -181,15 +361,60 @@ impl CorrelatorBranchState {
                 .checked_add(1)
                 .assured("records a node holds in memory are fewer than usize::MAX");
         }
+        let line = self.line.clone();
         let (waiting, held) = match side {
-            CorrelatorSide::Left => (&mut self.pending_left, &mut self.held_left),
-            CorrelatorSide::Right => (&mut self.pending_right, &mut self.held_right),
+            CorrelatorSide::Left => (&mut self.left, &mut self.held_left),
+            CorrelatorSide::Right => (&mut self.right, &mut self.held_right),
         };
+        pending.arrival = waiting.next_arrival;
+        waiting.next_arrival = waiting
+            .next_arrival
+            .checked_add(1)
+            .assured("a branch side numbers fewer than 2^64 waiting records");
+        waiting.records = waiting
+            .records
+            .checked_add(1)
+            .assured("records a node holds in memory are fewer than usize::MAX");
+        // A key that already waits is the one this record waits under, so a group keeps one copy
+        // of its key, charged once, which the side's journal shares to show it.
+        let entry = waiting.groups.entry(key);
+        let key = entry.key().clone();
         pending.held = Some(held.hold(HeldCorrelatorRecord {
             row: pending.message.record.clone(),
             received_at: pending.received_at,
+            key: key.clone(),
         }));
-        waiting.push(pending);
+        match entry {
+            Entry::Occupied(mut entry) => {
+                let records = &mut entry.get_mut().records;
+                let slots_before = records.capacity();
+                records.push(pending);
+                waiting.record_slots = waiting
+                    .record_slots
+                    .checked_add(records.capacity())
+                    .and_then(|slots| slots.checked_sub(slots_before))
+                    .assured("a side counts the slots of every group it holds");
+            }
+            Entry::Vacant(entry) => {
+                let key_bytes = key.state_allocation_bytes();
+                waiting.key_bytes = waiting
+                    .key_bytes
+                    .checked_add(key_bytes)
+                    .assured("the keys a node holds in memory fit in 64 bits");
+                // Most keys see one record before their partner arrives, so a group starts with
+                // only the slot its first record takes.
+                let records = vec![pending];
+                waiting.record_slots = waiting
+                    .record_slots
+                    .checked_add(records.capacity())
+                    .assured("a side counts the slots of every group it holds");
+                entry.insert(KeyGroup {
+                    records,
+                    key_bytes,
+                    _memory: line.as_ref().map(|line| line.hold(key_bytes)),
+                });
+            }
+        }
     }
 
     /// Records that `pending`, which waited on `side`, waits no more.
@@ -223,23 +448,10 @@ impl CorrelatorBranchState {
         now: Timestamp,
     ) -> Vec<(CorrelatorSide, RelayMessage)> {
         let mut timed_out = Vec::new();
-        for side in [CorrelatorSide::Left, CorrelatorSide::Right] {
-            let waiting = match side {
-                CorrelatorSide::Left => std::mem::take(&mut self.pending_left),
-                CorrelatorSide::Right => std::mem::take(&mut self.pending_right),
-            };
-            let mut remaining = Vec::with_capacity(waiting.len());
-            for entry in waiting {
-                if checked_add_duration_to_timestamp(entry.received_at, max_time) <= now {
-                    self.stop_waiting(side, &entry);
-                    timed_out.push((side, entry.message));
-                } else {
-                    remaining.push(entry);
-                }
-            }
-            match side {
-                CorrelatorSide::Left => self.pending_left = remaining,
-                CorrelatorSide::Right => self.pending_right = remaining,
+        for side in CorrelatorSide::BOTH {
+            for pending in self.side_mut(side).take_timed_out(max_time, now) {
+                self.stop_waiting(side, &pending);
+                timed_out.push((side, pending.message));
             }
         }
         timed_out
@@ -247,88 +459,13 @@ impl CorrelatorBranchState {
 
     /// Takes out every waiting record, left first, each side in the order its records arrived.
     pub(in crate::runtime) fn release_all(&mut self) -> Vec<CorrelatorPendingMessage> {
-        let mut released = std::mem::take(&mut self.pending_left);
-        released.extend(std::mem::take(&mut self.pending_right));
+        let mut released = self.left.take_all();
+        released.extend(self.right.take_all());
         self.held_left.clear();
         self.held_right.clear();
         self.waiting_inputs.clear();
         self.waiting_input_bytes = 0;
         self.unanswered = 0;
         released
-    }
-}
-
-#[cfg(test)]
-#[cfg_attr(
-    nervix_lint,
-    nervix::layer(harness, reason = "test module remains outside product execution")
-)]
-mod tests {
-    use super::*;
-    use crate::{
-        runtime_ack::AckSet,
-        runtime_schema::{RuntimeValue, test_runtime_row},
-    };
-
-    /// A record that arrives at `received_at` and carries `acks`.
-    fn arriving(received_at: Timestamp, acks: AckSet) -> CorrelatorPendingMessage {
-        CorrelatorPendingMessage::arriving(
-            received_at,
-            RelayMessage {
-                key: None,
-                record: test_runtime_row([("id".to_string(), RuntimeValue::U32(1))]),
-                acks,
-            },
-            Arc::new(CorrelatorSideInputs::default()),
-        )
-    }
-
-    fn with_a_source() -> AckSet {
-        let (acks, _source) = AckSet::root();
-        acks
-    }
-
-    #[test]
-    fn a_branch_owes_an_answer_until_no_record_with_a_source_waits() {
-        let max_time = Duration::from_secs(60);
-        let now = Timestamp::now();
-        let mut state = CorrelatorBranchState::default();
-        for side in [CorrelatorSide::Left, CorrelatorSide::Right] {
-            state.wait_on(side, arriving(now, AckSet::empty()));
-        }
-        assert!(
-            !state.owes_an_answer(),
-            "nobody waits for a record of a DETACHED input"
-        );
-
-        state.wait_on(CorrelatorSide::Right, arriving(now, with_a_source()));
-        assert!(state.owes_an_answer());
-        let timed_out =
-            state.take_timed_out(max_time, checked_add_duration_to_timestamp(now, max_time));
-        assert_eq!(timed_out.len(), 3);
-        assert!(!state.owes_an_answer(), "every record timed out");
-
-        for _ in 0..2 {
-            state.wait_on(CorrelatorSide::Left, arriving(now, with_a_source()));
-        }
-        let candidates = take_correlator_opposite_pending(&mut state, CorrelatorSide::Right);
-        let pair = state
-            .settle_comparison(
-                CorrelatorSide::Right,
-                CorrelatorMatchPolicy::Earliest,
-                arriving(now, with_a_source()),
-                candidates,
-                Ok(BooleanBuffer::new_set(2)),
-            )
-            .assured("the comparison answered for both candidates");
-        assert!(pair.is_some());
-        assert!(
-            !state.owes_an_answer(),
-            "one match left with the pair and the other one was acknowledged"
-        );
-
-        state.wait_on(CorrelatorSide::Left, arriving(now, with_a_source()));
-        assert_eq!(state.release_all().len(), 1);
-        assert!(!state.owes_an_answer(), "the branch let go of every record");
     }
 }

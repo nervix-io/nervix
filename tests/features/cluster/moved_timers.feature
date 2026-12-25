@@ -372,6 +372,7 @@ Feature: A result that falls due while its graph node moves to another server le
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA rec ( tenant STRING, v I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE SCHEMA value_key ( v I64 );
       CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( tenant string, v integer );
       CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 16 EVICT LRU;
@@ -388,7 +389,7 @@ Feature: A result that falls due while its graph node moves to another server le
       CREATE CORRELATOR pairing
         LEFT FROM orders
         RIGHT FROM payments
-        CORRELATE WHERE left.v = right.v
+        CORRELATE BY SCHEMA value_key LEFT INHERIT v RIGHT INHERIT v
         MATCH EARLIEST
         MAX TIME 6s
         ON CORRELATION TIMEOUT SEND TO aside, DROP

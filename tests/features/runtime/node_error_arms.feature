@@ -505,6 +505,7 @@ Feature: Error arms of the node itself
       CREATE SCHEMA order_line ( order_id STRING, item STRING );
       CREATE SCHEMA payment ( order_id STRING, amount I64 );
       CREATE SCHEMA settled ( order_id STRING, amount I64 );
+      CREATE SCHEMA order_key ( order_id STRING );
       CREATE SCHEMA reading ( vector <vector_type> );
       CREATE SCHEMA score ( score F32 );
       CREATE SCHEMA metric ( value I32 );
@@ -519,7 +520,7 @@ Feature: Error arms of the node itself
         LEFT FROM orders
         RIGHT FROM payments
         ATTACHED
-        CORRELATE WHERE left.order_id = right.order_id
+        CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id
         MATCH EARLIEST
         MAX TIME 5m
         ON CORRELATION TIMEOUT DROP, DROP
