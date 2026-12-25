@@ -74,7 +74,8 @@ class BindingEvidenceTests(unittest.TestCase):
     def test_rejected_processing_is_counted_without_claiming_completion_or_an_effect(self):
         events = [event for event in passing_events() if event.get("identity") != "identity-2"]
         outcome = next(event for event in events if event.get("kind") == "outcome" and event["sequence"] == 2)
-        outcome.update(result="processing_failed", failure="rejected", message="acknowledgement rejected")
+        outcome.update(result="row_outcomes", row_count=1,
+                       incomplete=[{"row": 0, "result": "rejected", "message": "acknowledgement rejected"}])
         verdict = self.verify(events)
         self.assertEqual(verdict["verdict"], "pass", verdict)
         self.assertEqual(verdict["processing_failed"], 1)
@@ -84,7 +85,8 @@ class BindingEvidenceTests(unittest.TestCase):
     def test_failed_processing_may_have_an_exact_partial_effect(self):
         events = passing_events()
         next(event for event in events if event.get("kind") == "outcome" and event["sequence"] == 2).update(
-            result="processing_failed", failure="ack_timed_out", message="acknowledgement timed out")
+            result="row_outcomes", row_count=1,
+            incomplete=[{"row": 0, "result": "ack_timed_out", "message": "acknowledgement timed out"}])
         verdict = self.verify(events)
         self.assertEqual(verdict["verdict"], "pass", verdict)
         self.assertEqual(verdict["completed"], 2)
@@ -93,8 +95,19 @@ class BindingEvidenceTests(unittest.TestCase):
     def test_failed_processing_needs_a_declared_typed_cause(self):
         events = passing_events()
         next(event for event in events if event.get("kind") == "outcome" and event["sequence"] == 2).update(
-            result="processing_failed", failure="unrecognized", message="unrecognized")
-        with self.assertRaisesRegex(ValueError, "processing failure"):
+            result="row_outcomes", row_count=1,
+            incomplete=[{"row": 0, "result": "unrecognized", "message": "unrecognized"}])
+        with self.assertRaisesRegex(ValueError, "declared typed cause"):
+            self.verify(events)
+
+    def test_an_interrupted_row_is_unknown_and_must_have_its_original_index(self):
+        events = passing_events()
+        outcome = next(event for event in events if event.get("kind") == "outcome" and event["sequence"] == 2)
+        outcome.update(result="row_outcomes", row_count=1,
+                       incomplete=[{"row": 0, "result": "interrupted", "message": ""}])
+        self.assertEqual(self.verify(events)["unknown"], 1)
+        outcome["incomplete"][0]["row"] = 1
+        with self.assertRaisesRegex(ValueError, "original row index"):
             self.verify(events)
 
     def test_a_record_that_was_not_admitted_fails_and_names_its_refusal(self):
@@ -211,7 +224,7 @@ class BindingPublisherTests(unittest.TestCase):
             self.assertFalse(hold.exists())
 
     def test_every_result_advances_without_a_second_submission_and_records_its_cause(self):
-        outcomes = iter(["completed", "processing_failed", "outcome_unknown", "not_admitted", "completed"])
+        outcomes = iter(["completed", "row_outcomes", "outcome_unknown", "not_admitted", "completed"])
         sent = []
 
         class Producer:
@@ -228,9 +241,11 @@ class BindingPublisherTests(unittest.TestCase):
                         return f"SubmissionResult.{self.name.upper()}"
 
                 name = next(outcomes)
-                if name == "processing_failed":
-                    return SimpleNamespace(result=Result(name), failure=Result("rejected"),
-                                           message="acknowledgement rejected")
+                if name == "row_outcomes":
+                    return SimpleNamespace(
+                        result=Result(name), row_count=1,
+                        incomplete=[SimpleNamespace(row=0, result=Result("rejected"),
+                                                    message="acknowledgement rejected")])
                 if name == "not_admitted":
                     return SimpleNamespace(result=Result(name), refusal=Result("producer_ended"),
                                            message="the producer ended: closed")
@@ -245,9 +260,10 @@ class BindingPublisherTests(unittest.TestCase):
         self.assertEqual(sent, [record(i) for i in range(1, 6)])
         results = [event for event in events if event["kind"] == "outcome"]
         self.assertEqual([event["result"] for event in results],
-                         ["completed", "processing_failed", "outcome_unknown", "not_admitted", "completed"])
-        self.assertEqual(results[1]["failure"], "rejected")
-        self.assertEqual(results[1]["message"], "acknowledgement rejected")
+                         ["completed", "row_outcomes", "outcome_unknown", "not_admitted", "completed"])
+        self.assertEqual(results[1]["row_count"], 1)
+        self.assertEqual(results[1]["incomplete"],
+                         [{"row": 0, "result": "rejected", "message": "acknowledgement rejected"}])
         self.assertEqual(results[3]["refusal"], "producer_ended")
         self.assertEqual(results[3]["message"], "the producer ended: closed")
 

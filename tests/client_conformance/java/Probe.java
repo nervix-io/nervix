@@ -1008,7 +1008,8 @@ public final class Probe {
             return switch (info.result()) {
                 case COMPLETED -> "completed";
                 case NOT_ADMITTED -> "not_admitted " + lower(info.refusal()) + (info.defect() == null ? "" : " " + lower(info.defect()));
-                case PROCESSING_FAILED -> "processing_failed " + lower(info.failure());
+                case ROW_OUTCOMES -> "row_outcomes rows=" + info.rowCount() + " "
+                    + String.join(" ", info.incomplete().stream().map(row -> row.row() + ":" + lower(row.result())).toList());
                 case OUTCOME_UNKNOWN -> "outcome_unknown " + lower(info.uncertainty());
             };
         }
@@ -1110,9 +1111,25 @@ public final class Probe {
                 }
                 report("OUTCOME " + outcome(producer, first));
                 try (var scratch = new Scope()) {
-                    long second = submitRows(producer, inputSchema, List.of(Row.plain(10, "beta"))); report("SUBMITTED second");
-                    var rejected = next(consumer, scratch);
-                    try (var deadline = Nervix.Cancel.deadline(WAIT_MILLIS / 1000.0)) { report("REJECT " + lower(rejected.reject("application refused", deadline))); }
+                    long second = submitRows(producer, inputSchema, List.of(Row.plain(11, "acme"), Row.plain(10, "beta")));
+                    report("SUBMITTED second");
+                    String accepted = null, rejected = null;
+                    for (int i = 0; i < 2; i++) {
+                        var delivery = next(consumer, scratch);
+                        try (var batch = new Batch(delivery.batch())) {
+                            List<Long> ids = batch.ids(output);
+                            if (ids.equals(List.of(11L))) {
+                                accepted = ack(delivery);
+                            } else if (ids.equals(List.of(10L))) {
+                                try (var deadline = Nervix.Cancel.deadline(WAIT_MILLIS / 1000.0)) {
+                                    rejected = lower(delivery.reject("application refused", deadline));
+                                }
+                            }
+                        }
+                    }
+                    require(accepted != null && rejected != null, "each branch has one delivery");
+                    report("ACK " + accepted);
+                    report("REJECT " + rejected);
                     report("OUTCOME " + outcome(producer, second));
                 }
                 try (var scratch = new Scope(); var fifthBatch = Batch.build(inputSchema, List.of(Row.plain(24, "acme"), Row.plain(25, "acme")))) {

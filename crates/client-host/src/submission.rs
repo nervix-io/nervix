@@ -1,13 +1,13 @@
 //! The outcome of one submitted batch, as a host reads it.
 //!
-//! - **Owns.** The outcome classes, refusals, batch defects, processing failures and
-//!   uncertainties a host reads, and reading them and the server's message from an outcome.
+//! - **Owns.** The outcome classes, refusals, batch defects, row results and uncertainties a
+//!   host reads, and reading them and the server's messages from an outcome.
 //! - **Depends on.** The Rust client's producer outcomes and the vocabulary's submission causes.
 //! - **Must not know.** How the outcome was decided, or what a host does about it.
 
 use nervix_client_core::{
-    ClientBatchDefect, ClientProcessingFailure, ClientSubmissionRefusal, ProducerOutcome,
-    SubmissionUncertainty,
+    ClientBatchDefect, ClientProcessingFailure, ClientRowOutcome, ClientRowResult,
+    ClientSubmissionRefusal, ClientSubmissionRows, ProducerOutcome, SubmissionUncertainty,
 };
 
 use crate::failure::{Failure, FailureKind};
@@ -18,7 +18,7 @@ use crate::failure::{Failure, FailureKind};
 pub enum SubmissionResult {
     NotAdmitted = 1,
     Completed = 2,
-    ProcessingFailed = 3,
+    RowOutcomes = 3,
     OutcomeUnknown = 4,
 }
 
@@ -76,19 +76,39 @@ impl From<ClientBatchDefect> for BatchDefect {
     }
 }
 
-/// Why an admitted batch's acknowledgement failed, with its stable values.
+/// The result of an admitted row that did not complete, with stable values for hosts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
-pub enum ProcessingFailure {
+pub enum SubmissionRowResult {
     AckTimedOut = 1,
     Rejected = 2,
+    Interrupted = 3,
 }
 
-impl From<ClientProcessingFailure> for ProcessingFailure {
-    fn from(failure: ClientProcessingFailure) -> Self {
-        match failure {
-            ClientProcessingFailure::AckTimedOut => Self::AckTimedOut,
-            ClientProcessingFailure::Rejected => Self::Rejected,
+/// A typed row result read from its owning submission outcome.
+#[derive(Debug, Clone, Copy)]
+pub struct SubmissionRow<'a> {
+    pub row: u32,
+    pub result: SubmissionRowResult,
+    pub message: &'a str,
+}
+
+impl<'a> From<&'a ClientRowOutcome> for SubmissionRow<'a> {
+    fn from(entry: &'a ClientRowOutcome) -> Self {
+        let (result, message) = match &entry.result {
+            ClientRowResult::Failed { failure, message } => {
+                let result = match failure {
+                    ClientProcessingFailure::AckTimedOut => SubmissionRowResult::AckTimedOut,
+                    ClientProcessingFailure::Rejected => SubmissionRowResult::Rejected,
+                };
+                (result, message.as_str())
+            }
+            ClientRowResult::Interrupted => (SubmissionRowResult::Interrupted, ""),
+        };
+        Self {
+            row: entry.row,
+            result,
+            message,
         }
     }
 }
@@ -97,7 +117,6 @@ impl From<ClientProcessingFailure> for ProcessingFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum Uncertainty {
-    Interrupted = 1,
     OwnerLost = 2,
     SessionLost = 3,
 }
@@ -105,7 +124,6 @@ pub enum Uncertainty {
 impl From<SubmissionUncertainty> for Uncertainty {
     fn from(uncertainty: SubmissionUncertainty) -> Self {
         match uncertainty {
-            SubmissionUncertainty::Interrupted => Self::Interrupted,
             SubmissionUncertainty::OwnerLost => Self::OwnerLost,
             SubmissionUncertainty::SessionLost => Self::SessionLost,
         }
@@ -127,7 +145,7 @@ impl SubmissionOutcome {
         match &self.outcome {
             ProducerOutcome::NotAdmitted { .. } => SubmissionResult::NotAdmitted,
             ProducerOutcome::Completed => SubmissionResult::Completed,
-            ProducerOutcome::ProcessingFailed { .. } => SubmissionResult::ProcessingFailed,
+            ProducerOutcome::Rows(_) => SubmissionResult::RowOutcomes,
             ProducerOutcome::OutcomeUnknown { .. } => SubmissionResult::OutcomeUnknown,
         }
     }
@@ -137,9 +155,8 @@ impl SubmissionOutcome {
     pub fn message(&self) -> &str {
         match &self.outcome {
             ProducerOutcome::NotAdmitted { message, .. }
-            | ProducerOutcome::ProcessingFailed { message, .. }
             | ProducerOutcome::OutcomeUnknown { message, .. } => message,
-            ProducerOutcome::Completed => "",
+            ProducerOutcome::Completed | ProducerOutcome::Rows(_) => "",
         }
     }
 
@@ -154,7 +171,7 @@ impl SubmissionOutcome {
         match &self.outcome {
             ProducerOutcome::NotAdmitted { refusal, .. } => Ok(*refusal),
             ProducerOutcome::Completed
-            | ProducerOutcome::ProcessingFailed { .. }
+            | ProducerOutcome::Rows(_)
             | ProducerOutcome::OutcomeUnknown { .. } => Err(self.not_carried("refusal")),
         }
     }
@@ -177,15 +194,42 @@ impl SubmissionOutcome {
         }
     }
 
-    pub fn failure(&self) -> Result<ProcessingFailure, Failure> {
+    fn row_outcomes(&self) -> Option<&ClientSubmissionRows> {
         match &self.outcome {
-            ProducerOutcome::ProcessingFailed { failure, .. } => {
-                Ok(ProcessingFailure::from(*failure))
-            }
-            ProducerOutcome::NotAdmitted { .. }
-            | ProducerOutcome::Completed
-            | ProducerOutcome::OutcomeUnknown { .. } => Err(self.not_carried("processing failure")),
+            ProducerOutcome::Rows(rows) => Some(rows),
+            _ => None,
         }
+    }
+
+    /// The submitted row count when the server returned individual results.
+    pub fn row_count(&self) -> Option<u32> {
+        self.row_outcomes().map(|rows| rows.row_count.get())
+    }
+
+    /// How many rows failed or were interrupted, in original row order.
+    pub fn incomplete_count(&self) -> usize {
+        self.incomplete().len()
+    }
+
+    pub fn incomplete(&self) -> impl ExactSizeIterator<Item = SubmissionRow<'_>> {
+        let rows = match self.row_outcomes() {
+            Some(rows) => rows.incomplete.as_slice(),
+            None => &[],
+        };
+        rows.iter().map(SubmissionRow::from)
+    }
+
+    pub fn row(&self, position: usize) -> Result<SubmissionRow<'_>, Failure> {
+        let rows = self
+            .row_outcomes()
+            .ok_or_else(|| self.not_carried("row outcomes"))?;
+        let entry = rows.incomplete.get(position).ok_or_else(|| {
+            Failure::new(
+                FailureKind::Type,
+                format!("row outcome position {position} is out of range"),
+            )
+        })?;
+        Ok(SubmissionRow::from(entry))
     }
 
     pub fn uncertainty(&self) -> Result<Uncertainty, Failure> {
@@ -193,7 +237,7 @@ impl SubmissionOutcome {
             ProducerOutcome::OutcomeUnknown { cause, .. } => Ok(Uncertainty::from(*cause)),
             ProducerOutcome::NotAdmitted { .. }
             | ProducerOutcome::Completed
-            | ProducerOutcome::ProcessingFailed { .. } => Err(self.not_carried("uncertainty")),
+            | ProducerOutcome::Rows(_) => Err(self.not_carried("uncertainty")),
         }
     }
 }
