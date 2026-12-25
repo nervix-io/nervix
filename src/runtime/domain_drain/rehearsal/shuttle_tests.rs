@@ -3,7 +3,7 @@
 
 use std::future::Future;
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_primitives::{
     sync::{

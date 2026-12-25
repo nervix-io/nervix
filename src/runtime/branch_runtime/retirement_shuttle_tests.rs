@@ -25,7 +25,7 @@ use nervix_models::{
 
 use super::*;
 use crate::{
-    runtime_ack::{AckCompletion, AckOutcome, AckRootTracker, AckSet},
+    runtime_ack::{AckCompletion, AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
 

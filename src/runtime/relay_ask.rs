@@ -48,6 +48,7 @@ use nervix_interconnect::{
 };
 use nervix_models::{RemoteAckTiming, RemoteRuntimeRecordMetadata};
 use nervix_primitives::sync::{Mutex, MutexGuard, StdWeak, blocking::OnceLock};
+use nervix_recovery::Discarded as _;
 
 use super::{
     relay_part::RelayPart,
@@ -370,9 +371,14 @@ impl SharedRelayBody {
     /// What all rows of `batch`, the batch this belongs to, take once they are decoded. The first
     /// delivery measures it for all of them.
     fn decoded_bytes(&self, batch: &RuntimeRecordBatch) -> u64 {
-        *self
-            .decoded_bytes
-            .get_or_init(|| batch_payload_bytes(batch.batch()))
+        if let Some(bytes) = self.decoded_bytes.get() {
+            return *bytes;
+        }
+        let bytes = batch_payload_bytes(batch.batch());
+        self.decoded_bytes
+            .set(bytes)
+            .discarded("another delivery of the batch measured the same rows at the same time");
+        bytes
     }
 
     /// The encoded batch as the last ask left it, for the ask that is prepared next.
