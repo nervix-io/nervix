@@ -1141,6 +1141,25 @@ fn rounding_functions_send_halves_of_either_sign_by_their_own_rule() {
 }
 
 #[test]
+fn a_count_of_digits_every_row_shares_and_that_is_null_gives_null_and_no_failure() {
+    // One type of each storage width.
+    for value in [decimal(10, 2), decimal(50, 2)] {
+        let values = numbers(&["19.99", "-0.50"], value);
+        let input = operand_batch(value, &values, value, &values);
+        let mut assignments = Assignments::default();
+        for function in ["round", "round_half_even"] {
+            assignments.assign(
+                format!("{function}(input.left, TRY_PARSE::<I64>('nothing'))"),
+                value.arrow_data_type(),
+            );
+        }
+        for outcomes in assignments.run(&input) {
+            assert_eq!(outcomes, [Outcome::Null, Outcome::Null], "{value}");
+        }
+    }
+}
+
+#[test]
 fn an_arm_no_row_selects_neither_divides_nor_fails() {
     let total = decimal(10, 2);
     let quantity = decimal(5, 0);

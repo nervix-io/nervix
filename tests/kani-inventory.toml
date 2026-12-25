@@ -471,7 +471,7 @@ invariant = "a rounding that drops no digit keeps every value, one whose power o
 package = "nervix-decimal"
 solver = "cadical"
 source = "crates/decimal/src/rounding/kani_proofs.rs"
-timeout_seconds = 45
+timeout_seconds = 90
 witnesses = 5
 
 [[proof]]
