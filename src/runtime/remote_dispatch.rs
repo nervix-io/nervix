@@ -23,8 +23,8 @@
 
 use error_stack::ResultExt as _;
 use nervix_interconnect::{
-    RelayGrantRefusal, RelayQuestion, RelaySendProgress, RelayUndecidedRun, RemoteAckWatchCharge, RetryEnd,
-    TransportError,
+    RelayGrantRefusal, RelayQuestion, RelaySendProgress, RelayUndecidedRun, RemoteAckWatchCharge,
+    RetryEnd, TransportError,
 };
 
 use super::{

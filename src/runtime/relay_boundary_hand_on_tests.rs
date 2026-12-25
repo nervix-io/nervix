@@ -76,14 +76,7 @@ async fn a_hand_on_leaves_its_delivery_to_the_caller_and_keeps_each_branch_in_or
 
     let first_of_a = branch_batch("a");
     let OwnerHandOn::Remote(first) = services
-        .hand_owner_batch_on(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            &first_of_a,
-            &faults,
-            &orders,
-        )
+        .hand_owner_batch_on(&domain, &relay, Unit::SINGLE, &first_of_a, &faults, &orders)
         .await
     else {
         panic!("a batch with a consumer on another node leaves its delivery to the caller");
@@ -92,14 +85,7 @@ async fn a_hand_on_leaves_its_delivery_to_the_caller_and_keeps_each_branch_in_or
     let first_of_b = branch_batch("b");
     let other_branch = timeout(
         Duration::from_secs(1),
-        services.hand_owner_batch_on(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            &first_of_b,
-            &faults,
-            &orders,
-        ),
+        services.hand_owner_batch_on(&domain, &relay, Unit::SINGLE, &first_of_b, &faults, &orders),
     )
     .await
     .expect("a batch of another branch is handed on while the first waits for its consumer");
