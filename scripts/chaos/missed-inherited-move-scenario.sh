@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Sourced by run-baseline.sh after the external cluster and the baseline graph are ready. Owns the
-# grown-topic scenario: a Kafka topic that gets more partitions, whose producer then writes branches
-# to other partitions than before, while the node that keeps their windows is cut off from the
-# cluster, and that node's return, judged by strict result ledgers.
+# missed-inherited-move scenario: a Kafka topic that gets more partitions, whose producer then
+# writes branches to other partitions than before, while the node that keeps their windows is cut
+# off from the cluster, and that node's return, judged by strict result ledgers.
 #
-# The domain chaos_grown installs fixtures/grown-topic.plexus: a window that sums three readings per
-# branch, under a parametrizer whose partitions are those of the source's topic. The parts of the
-# nodes, and what a run waits for, are those of the missed-move scenario (missed-move-scenario.sh).
-# There the partition count is declared, and a new partition finds out by itself which branches it
-# takes over. Here only the producer decides where a branch lies, so a branch moves once a record of
-# it arrives in its new partition, and no partition can know of it before.
+# The domain chaos_grown installs fixtures/missed-inherited-move.plexus: a window that sums three
+# readings per branch, under a parametrizer whose partitions are those of the source's topic. The
+# parts of the nodes, and what a run waits for, are those of the missed-move scenario
+# (missed-move-scenario.sh). There the partition count is declared, and a new partition finds out by
+# itself which branches it takes over. Here only the producer decides where a branch lies, so a
+# branch moves once a record of it arrives in its new partition, and no partition can know of it
+# before.
 #
 # The source takes notes beside the readings, and a note does not go to the window. So a branch can
 # move while the window node is away, and nothing of that node's waits for it:
@@ -43,7 +44,7 @@
 # shellcheck source=missed-move-scenario.sh
 source "${script_dir}/missed-move-scenario.sh"
 
-branch_saves_scenario=grown-topic
+branch_saves_scenario=missed-inherited-move
 branch_saves_domain=chaos_grown
 branch_saves_group=chaos_grown
 branch_saves_input_topic=chaos_grown_input
@@ -51,12 +52,12 @@ branch_saves_output_topic=chaos_grown_totals
 branch_saves_window=grown_window
 branch_saves_parametrizer=by_grown_key
 
-grown_topic_notes_topic=chaos_grown_notes
-grown_topic_reached_bound=60
+missed_inherited_move_notes_topic=chaos_grown_notes
+missed_inherited_move_reached_bound=60
 
 # Installs the graph on the former node, moves the window onto its own node, and has every graph node
 # stay on the nodes that have its part.
-grown_topic_install() {
+missed_inherited_move_install() {
     local case_dir="$1"
     branch_saves_phase placement
     mkdir -p "${case_dir}/placement"
@@ -78,7 +79,7 @@ grown_topic_install() {
 # of its own inside one container.
 branch_saves_produce() {
     local step="$1"
-    local fixture="${artifact_dir}/fixtures/grown-topic-${step}.ndjson"
+    local fixture="${artifact_dir}/fixtures/missed-inherited-move-${step}.ndjson"
     branch_saves_fixture "${step}" "${fixture}"
     # The dollars belong to the shell inside the container.
     # shellcheck disable=SC2016
@@ -87,13 +88,13 @@ branch_saves_produce() {
             while IFS="$(printf "\t")" read -r partition record; do
                 printf "%s\n" "${record}" | kcat -b broker:9092 -P -t "$1" -p "${partition}" || exit 1
             done' sh "${branch_saves_input_topic}" \
-            >"${artifact_dir}/traffic/grown-topic-${step}.log" 2>&1 \
-        || recovery_fail controller "the ${step} records were not produced; see traffic/grown-topic-${step}.log"
+            >"${artifact_dir}/traffic/missed-inherited-move-${step}.log" 2>&1 \
+        || recovery_fail controller "the ${step} records were not produced; see traffic/missed-inherited-move-${step}.log"
 }
 
 # Prints the end of the source's topic and what its source has confirmed of it, each summed over the
 # partitions, as one JSON object.
-grown_topic_source_progress() {
+missed_inherited_move_source_progress() {
     local ends group
     ends="$(broker_offset_query /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server broker:9092 \
         --topic "${branch_saves_input_topic}" 2>/dev/null)" || return 1
@@ -114,7 +115,7 @@ branch_saves_settled() {
     local step="$2"
     local expected="$3"
     local progress output_end
-    progress="$(grown_topic_source_progress)" || return 1
+    progress="$(missed_inherited_move_source_progress)" || return 1
     output_end="$(topic_end_offset "${branch_saves_output_topic}")" || return 1
     jq -nc --argjson at_ms "$(epoch_ms)" --arg step "${step}" --argjson progress "${progress}" \
         --argjson output_end "${output_end}" --argjson expected "${expected}" \
@@ -125,28 +126,28 @@ branch_saves_settled() {
 
 # Grows the source's topic while the former node takes no new work, so the partitions the growth adds
 # go to the new node, and moves one branch of each former partition.
-grown_topic_change() {
+missed_inherited_move_change() {
     local case_dir="$1"
     branch_saves_phase 'partition change'
     partition_moves_cordon "${case_dir}" 'CORDON NODE' "${missed_move_former_node}"
     broker_admin /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:9092 --alter \
         --topic "^${branch_saves_input_topic}\$" --partitions "${missed_move_changed_partitions}" \
         >"${case_dir}/change.txt" 2>&1 \
-        || recovery_fail setup 'the broker did not grow the source; see grown-topic/change.txt'
+        || recovery_fail setup 'the broker did not grow the source; see missed-inherited-move/change.txt'
     wait_for 'the partitions of the change on their nodes' "${partition_moves_placement_bound}" \
         missed_move_taken_over "${case_dir}/changed" 0 \
-        || recovery_fail injection 'the partitions of the change are not on their nodes; see grown-topic/changed.txt'
+        || recovery_fail injection 'the partitions of the change are not on their nodes; see missed-inherited-move/changed.txt'
     partition_moves_cordon "${case_dir}" 'UNCORDON NODE' "${missed_move_former_node}"
     branch_saves_send "${case_dir}" early 0
     wait_for 'the early branches in their new partitions' "${missed_move_moves_bound}" \
         missed_move_settled "${case_dir}/early" 1 \
-        || recovery_fail product 'the early branches did not move; see grown-topic/early.txt'
+        || recovery_fail product 'the early branches did not move; see missed-inherited-move/early.txt'
 }
 
 # Runs STEP, a function of partition-scenario.sh that cuts nodes off from each other, for the links
 # between the window node and PEER alone. Those functions work on the hosts node_hosts names, and
 # each link has a cut of its own, so one can end while the other holds.
-grown_topic_on_link() {
+missed_inherited_move_on_link() {
     local peer="$1"
     shift
     local node_hosts=("$(branch_saves_host "${peer}")" "$(branch_saves_host "${missed_move_window_node}")")
@@ -154,29 +155,29 @@ grown_topic_on_link() {
 }
 
 # Cuts the window node off from PEER. DIR keeps the cut's evidence, and ORDINAL names its injectors.
-grown_topic_cut() {
+missed_inherited_move_cut() {
     local peer="$1"
     local dir="$2"
     local ordinal="$3"
     mkdir -p "${dir}"
-    grown_topic_on_link "${peer}" plan_isolation "${missed_move_window_node} from ${peer}" \
+    missed_inherited_move_on_link "${peer}" plan_isolation "${missed_move_window_node} from ${peer}" \
         "$(branch_saves_host "${missed_move_window_node}")" "${dir}/plan.json"
-    grown_topic_on_link "${peer}" install_partition "${dir}" "${ordinal}"
+    missed_inherited_move_on_link "${peer}" install_partition "${dir}" "${ordinal}"
     failure_category=product
 }
 
 # Ends the cut between the window node and PEER.
-grown_topic_heal() {
+missed_inherited_move_heal() {
     local peer="$1"
     local dir="$2"
     local ordinal="$3"
-    grown_topic_on_link "${peer}" heal_partition "${dir}" "${ordinal}"
+    missed_inherited_move_on_link "${peer}" heal_partition "${dir}" "${ordinal}"
     failure_category=product
 }
 
 # True once the late branches have moved too, by the description it keeps in OUTPUT: every new
 # partition of the parametrizer has taken two branches over, and no former one has any left.
-grown_topic_given_up() {
+missed_inherited_move_given_up() {
     local output="$1"
     missed_move_taken_over "${output}" 2 || return 1
     jq -e --argjson former "${missed_move_partitions}" '
@@ -186,7 +187,7 @@ grown_topic_given_up() {
 
 # True once the former node reaches the window node again: its own status, kept in OUTPUT, warns of
 # nothing about it.
-grown_topic_reached() {
+missed_inherited_move_reached() {
     local output="$1"
     partition_node_status "$(branch_saves_host "${missed_move_former_node}")" "${output}.txt" || return 1
     jq -e --arg window "${missed_move_window_node}" '
@@ -196,7 +197,7 @@ grown_topic_reached() {
 # Cuts the window node off while the late branches move, and lets it hear the former partitions
 # before the new ones. A run in which the window node was not lost to both others while the late
 # branches moved, or in which it may have heard the new partitions first, shows nothing.
-grown_topic_away() {
+missed_inherited_move_away() {
     local case_dir="$1"
     local away_dir="${case_dir}/away"
     local new_link="${away_dir}/new-node-link"
@@ -205,33 +206,33 @@ grown_topic_away() {
     branch_saves_phase cut
     node_fault_begin ''
     node_fault_expected_events=()
-    grown_topic_cut "${missed_move_new_node}" "${new_link}" 1
-    grown_topic_cut "${missed_move_former_node}" "${former_link}" 2
+    missed_inherited_move_cut "${missed_move_new_node}" "${new_link}" 1
+    missed_inherited_move_cut "${missed_move_former_node}" "${former_link}" 2
     wait_for "${missed_move_former_node} and ${missed_move_new_node} to take ${missed_move_window_node} for lost" \
         "${missed_move_lost_bound}" missed_move_out_of_reach "${away_dir}/lost" \
-        || recovery_fail injection "the cut did not make both others take ${missed_move_window_node} for lost; see grown-topic/away/lost"
+        || recovery_fail injection "the cut did not make both others take ${missed_move_window_node} for lost; see missed-inherited-move/away/lost"
 
     branch_saves_send "${case_dir}" late 0
     wait_for 'the late branches in their new partitions' "${missed_move_moves_bound}" \
-        grown_topic_given_up "${case_dir}/late" \
-        || recovery_fail product 'the late branches did not move; see grown-topic/late.txt'
+        missed_inherited_move_given_up "${case_dir}/late" \
+        || recovery_fail product 'the late branches did not move; see missed-inherited-move/late.txt'
     missed_move_out_of_reach "${away_dir}/late" \
-        || recovery_fail injection "${missed_move_window_node} came back before the late branches had moved; see grown-topic/away/late"
+        || recovery_fail injection "${missed_move_window_node} came back before the late branches had moved; see missed-inherited-move/away/late"
 
     branch_saves_phase 'half back'
-    grown_topic_heal "${missed_move_former_node}" "${former_link}" 2
-    wait_for "${missed_move_former_node} to reach ${missed_move_window_node} again" "${grown_topic_reached_bound}" \
-        grown_topic_reached "${away_dir}/half-back" \
-        || recovery_fail product "${missed_move_former_node} did not reach ${missed_move_window_node} again; see grown-topic/away/half-back.txt"
+    missed_inherited_move_heal "${missed_move_former_node}" "${former_link}" 2
+    wait_for "${missed_move_former_node} to reach ${missed_move_window_node} again" "${missed_inherited_move_reached_bound}" \
+        missed_inherited_move_reached "${away_dir}/half-back" \
+        || recovery_fail product "${missed_move_former_node} did not reach ${missed_move_window_node} again; see missed-inherited-move/away/half-back.txt"
     branch_saves_send "${case_dir}" staying 0
     # The window node compares its branches with the lists it knows as soon as one of them changes.
     branch_saves_hold
-    grown_topic_on_link "${missed_move_new_node}" installed_as_planned "${new_link}" \
+    missed_inherited_move_on_link "${missed_move_new_node}" installed_as_planned "${new_link}" \
         || recovery_fail injection "${missed_move_new_node} may have reached ${missed_move_window_node} before ${missed_move_former_node} did"
     branch_saves_observe "${case_dir}" told
 
     branch_saves_phase return
-    grown_topic_heal "${missed_move_new_node}" "${new_link}" 1
+    missed_inherited_move_heal "${missed_move_new_node}" "${new_link}" 1
     wait_for 'the whole cluster' "${missed_move_settle_bound}" \
         cluster_settled_and_connected "${away_dir}/settled" \
         || recovery_fail product "the cluster did not settle once ${missed_move_window_node} was back"
@@ -244,10 +245,10 @@ grown_topic_away() {
 # notes that left into totals.ndjson and notes.ndjson. Compares each with what the accepted records
 # call for, into totals.json and notes.json, and keeps the readings the window passed over in
 # lost.json.
-grown_topic_read_ledgers() {
+missed_inherited_move_read_ledgers() {
     local case_dir="$1"
     local end
-    end="$(grown_topic_source_progress | jq '.end')" \
+    end="$(missed_inherited_move_source_progress | jq '.end')" \
         || recovery_fail observation 'the end of the source topic could not be read'
     kcat -q -b broker:9092 -C -t "${branch_saves_input_topic}" -o beginning -c "${end}" \
         >"${case_dir}/accepted.ndjson" 2>"${case_dir}/accepted.stderr" \
@@ -259,7 +260,7 @@ grown_topic_read_ledgers() {
         >"${case_dir}/expected-totals.ndjson"
     jq -c 'select(.content == "note")' "${case_dir}/accepted.ndjson" >"${case_dir}/expected-notes.ndjson"
     branch_saves_read_topic "${branch_saves_output_topic}" "${case_dir}/totals.ndjson"
-    branch_saves_read_topic "${grown_topic_notes_topic}" "${case_dir}/notes.ndjson"
+    branch_saves_read_topic "${missed_inherited_move_notes_topic}" "${case_dir}/notes.ndjson"
     local ledger status
     for ledger in totals notes; do
         status=0
@@ -273,33 +274,33 @@ grown_topic_read_ledgers() {
 }
 
 # Judges the run into CASE_DIR/verdict.json and records each symptom as a finding.
-grown_topic_verify() {
+missed_inherited_move_verify() {
     local case_dir="$1"
     branch_saves_phase verdict
     failure_category=observation
-    grown_topic_read_ledgers "${case_dir}"
+    missed_inherited_move_read_ledgers "${case_dir}"
     jq -n -L "${script_dir}" --slurpfile totals "${case_dir}/totals.json" \
         --slurpfile notes "${case_dir}/notes.json" --slurpfile lost "${case_dir}/lost.json" \
         --slurpfile change "${case_dir}/change.json" \
-        -f "${script_dir}/verify-grown-topic.jq" >"${case_dir}/verdict.json" \
-        || recovery_fail observation 'could not judge the grown-topic evidence'
+        -f "${script_dir}/verify-missed-inherited-move.jq" >"${case_dir}/verdict.json" \
+        || recovery_fail observation 'could not judge the missed-inherited-move evidence'
     branch_saves_report "${case_dir}"
 }
 
-run_grown_topic() {
-    local case_dir="${artifact_dir}/grown-topic"
+run_missed_inherited_move() {
+    local case_dir="${artifact_dir}/missed-inherited-move"
     mkdir -p "${case_dir}"
     recovery_traffic_startup "${case_dir}"
-    grown_topic_install "${case_dir}"
+    missed_inherited_move_install "${case_dir}"
 
     branch_saves_send "${case_dir}" first 0
-    grown_topic_change "${case_dir}"
-    grown_topic_away "${case_dir}"
+    missed_inherited_move_change "${case_dir}"
+    missed_inherited_move_away "${case_dir}"
 
     branch_saves_complete "${case_dir}" 12
     missed_move_await_change "${case_dir}"
     branch_saves_observe "${case_dir}" completed
-    grown_topic_verify "${case_dir}"
+    missed_inherited_move_verify "${case_dir}"
     recovery_final_boundary
-    cp "${case_dir}/verdict.json" "${artifact_dir}/results/grown-topic-progress.json"
+    cp "${case_dir}/verdict.json" "${artifact_dir}/results/missed-inherited-move-progress.json"
 }

@@ -1,9 +1,10 @@
 BEGIN;
 
-// The graph of the grown-topic scenario: a window that sums three readings per branch, under a
-// parametrizer whose branches lie where their producer writes them. The producer sends readings and
-// notes. A reading goes to the window. A note passes it by and leaves for a topic of its own, so it
-// moves a branch to its new partition without a word to the node that keeps the windows.
+// The graph of the missed-inherited-move scenario: a window that sums three readings per branch,
+// under a parametrizer whose branches lie where their producer writes them. The producer sends
+// readings and notes. A reading goes to the window. A note passes it by and leaves for a topic of
+// its own, so it moves a branch to its new partition without a word to the node that keeps the
+// windows.
 
 CREATE SCHEMA grown_record (
   event_id STRING,

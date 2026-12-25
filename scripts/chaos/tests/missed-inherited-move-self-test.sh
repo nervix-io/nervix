@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Self-test of the grown-topic scenario: its option checks, its record generator, when it takes a
-# step's records for confirmed, the two cuts it makes and the order in which it ends them, what it
-# waits for while the window node is away, the results it expects from the accepted records, and its
-# strict verdict over synthetic ledgers. The nodes' parts and the moves a run waits for are the
-# missed-move scenario's, and missed-move-self-test.sh covers them. Every check runs without a
+# Self-test of the missed-inherited-move scenario: its option checks, its record generator, when it
+# takes a step's records for confirmed, the two cuts it makes and the order in which it ends them,
+# what it waits for while the window node is away, the results it expects from the accepted records,
+# and its strict verdict over synthetic ledgers. The nodes' parts and the moves a run waits for are
+# the missed-move scenario's, and missed-move-self-test.sh covers them. Every check runs without a
 # container or a product image.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,7 +13,7 @@ tmp_dir="$(mktemp -d)"
 trap 'rm -rf "${tmp_dir}"' EXIT
 
 fail() {
-    printf 'grown-topic self-test failed: %s\n' "$*" >&2
+    printf 'missed-inherited-move self-test failed: %s\n' "$*" >&2
     exit 1
 }
 
@@ -30,21 +30,21 @@ expect_setup_rejection() {
 
 # --- Options -------------------------------------------------------------------------------------
 
-grep -Fq 'grown-topic' <<<"$("${chaos_dir}/chaos.sh" list)" || fail 'scenario list omits grown-topic'
-expect_setup_rejection 'grown-topic takes no fault' '--fault applies only to' \
-    "${chaos_dir}/run-baseline.sh" --scenario grown-topic --image fixture --fault owner-partition
-expect_setup_rejection 'one node cannot be cut off' 'grown-topic requires --nodes 3' \
-    "${chaos_dir}/run-baseline.sh" --scenario grown-topic --image fixture --nodes 1
+grep -Fq 'missed-inherited-move' <<<"$("${chaos_dir}/chaos.sh" list)" || fail 'scenario list omits missed-inherited-move'
+expect_setup_rejection 'missed-inherited-move takes no fault' '--fault applies only to' \
+    "${chaos_dir}/run-baseline.sh" --scenario missed-inherited-move --image fixture --fault owner-partition
+expect_setup_rejection 'one node cannot be cut off' 'missed-inherited-move requires --nodes 3' \
+    "${chaos_dir}/run-baseline.sh" --scenario missed-inherited-move --image fixture --nodes 1
 expect_setup_rejection 'an expected failure names a symptom of the scenario' \
-    'grown-topic names no symptom branches-returned' \
-    "${chaos_dir}/run-baseline.sh" --scenario grown-topic --image fixture \
+    'missed-inherited-move names no symptom branches-returned' \
+    "${chaos_dir}/run-baseline.sh" --scenario missed-inherited-move --image fixture \
     --expect-failure readings-lost,branches-returned
 
 # --- The record generator ------------------------------------------------------------------------
 
 steps=(first early late staying completion)
 for step in "${steps[@]}"; do
-    jq -nc --arg run_id run --arg step "${step}" -f "${chaos_dir}/fixtures/generate-grown-topic.jq" \
+    jq -nc --arg run_id run --arg step "${step}" -f "${chaos_dir}/fixtures/generate-missed-inherited-move.jq" \
         >"${tmp_dir}/${step}.ndjson"
     cat "${tmp_dir}/${step}.ndjson"
 done >"${tmp_dir}/produced.ndjson"
@@ -92,12 +92,12 @@ jq -e -s --args '
     # The steps read the brokers' and the nodes' answers, which the test writes in their place.
     script_dir="${chaos_dir}"
     artifact_dir="${tmp_dir}"
-    scenario=grown-topic
+    scenario=missed-inherited-move
     unset CHAOS_STATE_SNAPSHOT_INTERVAL
     node_names=(node-1 node-2 node-3)
     node_hosts=(nervix-1 nervix-2 nervix-3)
-    # shellcheck source=../grown-topic-scenario.sh
-    source "${chaos_dir}/grown-topic-scenario.sh"
+    # shellcheck source=../missed-inherited-move-scenario.sh
+    source "${chaos_dir}/missed-inherited-move-scenario.sh"
     case_dir="${tmp_dir}/case"
     mkdir -p "${case_dir}"
     [[ "${missed_move_look_seconds}" == 30 ]] || fail 'the scenario does not keep the default snapshot interval'
@@ -178,10 +178,10 @@ jq -e -s --args '
         made+=("lost ${1##*/}")
         [[ "${1##*/}" != "${in_reach}" ]]
     }
-    grown_topic_given_up() {
+    missed_inherited_move_given_up() {
         made+=(given-up)
     }
-    grown_topic_reached() {
+    missed_inherited_move_reached() {
         made+=(reached)
     }
     branch_saves_phase() {
@@ -198,7 +198,7 @@ jq -e -s --args '
     }
     still_cut=true
     in_reach=''
-    grown_topic_away "${case_dir}"
+    missed_inherited_move_away "${case_dir}"
     diff - <(printf '%s\n' "${made[@]}") <<'STEPS' || fail 'the outage does not take its steps in order'
 begin
 cut 1 nervix-2>nervix-3 nervix-3>nervix-2
@@ -220,7 +220,7 @@ STEPS
     refuses() {
         local case_name="$1"
         local expected="$2"
-        (grown_topic_away "${case_dir}") && fail "${case_name} passes"
+        (missed_inherited_move_away "${case_dir}") && fail "${case_name} passes"
         grep -Fq "${expected}" "${tmp_dir}/failure.txt" || fail "${case_name} is not named: $(cat "${tmp_dir}/failure.txt")"
     }
     in_reach=lost
@@ -236,9 +236,9 @@ STEPS
 (
     script_dir="${chaos_dir}"
     artifact_dir="${tmp_dir}"
-    scenario=grown-topic
-    # shellcheck source=../grown-topic-scenario.sh
-    source "${chaos_dir}/grown-topic-scenario.sh"
+    scenario=missed-inherited-move
+    # shellcheck source=../missed-inherited-move-scenario.sh
+    source "${chaos_dir}/missed-inherited-move-scenario.sh"
     missed_move_former_node=node-1
     missed_move_window_node=node-3
     output="${tmp_dir}/observed"
@@ -255,12 +255,12 @@ STEPS
     }
     taken_over=true
     held 0
-    grown_topic_given_up "${output}" || fail 'late branches the former partitions gave up are not taken as such'
+    missed_inherited_move_given_up "${output}" || fail 'late branches the former partitions gave up are not taken as such'
     held 1
-    grown_topic_given_up "${output}" && fail 'a late branch its former partition still has passes for one it gave up'
+    missed_inherited_move_given_up "${output}" && fail 'a late branch its former partition still has passes for one it gave up'
     taken_over=false
     held 0
-    grown_topic_given_up "${output}" && fail 'late branches that did not move pass for ones that did'
+    missed_inherited_move_given_up "${output}" && fail 'late branches that did not move pass for ones that did'
 
     # The former node reaches the window node again, whatever it says of the new one.
     partition_node_status() {
@@ -268,11 +268,11 @@ STEPS
         jq -n --arg warning "${warning}" '{warnings: [$warning]}' >"${2%.txt}.json"
     }
     for warning in none "raft member 'node-2' is marked unavailable by application health"; do
-        grown_topic_reached "${output}" || fail "a former node that says \"${warning}\" is not taken to reach the window node"
+        missed_inherited_move_reached "${output}" || fail "a former node that says \"${warning}\" is not taken to reach the window node"
     done
     for warning in "raft member 'node-3' is not currently visible in gossip" \
         "raft member 'node-3' is marked unavailable by application health"; do
-        grown_topic_reached "${output}" && fail "a former node that says \"${warning}\" passes for one that reaches the window node"
+        missed_inherited_move_reached "${output}" && fail "a former node that says \"${warning}\" passes for one that reaches the window node"
     done
     exit 0
 ) || exit 1
@@ -295,9 +295,9 @@ findings() (
     local finished="$3"
     script_dir="${chaos_dir}"
     artifact_dir="${tmp_dir}"
-    scenario=grown-topic
-    # shellcheck source=../grown-topic-scenario.sh
-    source "${chaos_dir}/grown-topic-scenario.sh"
+    scenario=missed-inherited-move
+    # shellcheck source=../missed-inherited-move-scenario.sh
+    source "${chaos_dir}/missed-inherited-move-scenario.sh"
     recovery_fail() {
         fail "$2"
     }
@@ -307,7 +307,7 @@ findings() (
     branch_saves_phase() {
         return 0
     }
-    grown_topic_source_progress() {
+    missed_inherited_move_source_progress() {
         jq -n --argjson end "$(wc -l <"${tmp_dir}/accepted.ndjson")" '{end: $end, committed: $end}'
     }
     kcat() {
@@ -324,7 +324,7 @@ findings() (
     rm -rf "${judged}"
     mkdir -p "${judged}" "${tmp_dir}/results"
     jq -n --argjson finished "${finished}" '{finished: $finished}' >"${judged}/change.json"
-    grown_topic_verify "${judged}"
+    missed_inherited_move_verify "${judged}"
 )
 judged() {
     local case_name="$1"
@@ -334,7 +334,7 @@ judged() {
 }
 
 judged 'an exact run' "${tmp_dir}/exact.ndjson" "${tmp_dir}/exact-notes.ndjson" true </dev/null
-jq -e '. == {scenario: "grown-topic", verdict_file: "grown-topic/verdict.json", verdict: "pass", symptoms: []}' \
+jq -e '. == {scenario: "missed-inherited-move", verdict_file: "missed-inherited-move/verdict.json", verdict: "pass", symptoms: []}' \
     "${tmp_dir}/judged/verdict.json" >/dev/null || fail 'the exact ledgers did not pass'
 jq -e -s --args '
     map({branch_name, sequence, samples, total, readings: (.readings | length)})
@@ -349,19 +349,19 @@ results "${tmp_dir}/remembered.ndjson" >"${tmp_dir}/forgotten.ndjson"
 [[ "$(wc -l <"${tmp_dir}/forgotten.ndjson")" -eq "$(wc -l <"${tmp_dir}/exact.ndjson")" ]] \
     || fail 'a branch that lost its first reading does not complete a window'
 judged 'a run that lost readings' "${tmp_dir}/forgotten.ndjson" "${tmp_dir}/exact-notes.ndjson" false <<'FINDINGS'
-window-results; see grown-topic/verdict.json
-readings-lost run-grown-mu-1 run-grown-pi-1 run-grown-lambda-1 run-grown-delta-1; see grown-topic/verdict.json
-change-unfinished; see grown-topic/verdict.json
+window-results; see missed-inherited-move/verdict.json
+readings-lost run-grown-mu-1 run-grown-pi-1 run-grown-lambda-1 run-grown-delta-1; see missed-inherited-move/verdict.json
+change-unfinished; see missed-inherited-move/verdict.json
 FINDINGS
 
 sed 1d "${tmp_dir}/exact-notes.ndjson" >"${tmp_dir}/missing-note.ndjson"
 judged 'a run that lost a note' "${tmp_dir}/exact.ndjson" "${tmp_dir}/missing-note.ndjson" true \
-    <<<'note-results; see grown-topic/verdict.json'
+    <<<'note-results; see missed-inherited-move/verdict.json'
 { cat "${tmp_dir}/exact-notes.ndjson"; head -1 "${tmp_dir}/exact-notes.ndjson"; } >"${tmp_dir}/repeated-note.ndjson"
 judged 'a run that sent a note twice' "${tmp_dir}/exact.ndjson" "${tmp_dir}/repeated-note.ndjson" true \
-    <<<'note-results; see grown-topic/verdict.json'
+    <<<'note-results; see missed-inherited-move/verdict.json'
 sed 1d "${tmp_dir}/exact.ndjson" >"${tmp_dir}/missing-result.ndjson"
 judged 'a run that lost a result' "${tmp_dir}/missing-result.ndjson" "${tmp_dir}/exact-notes.ndjson" true \
-    <<<'window-results; see grown-topic/verdict.json'
+    <<<'window-results; see missed-inherited-move/verdict.json'
 
-printf 'grown-topic self-test passed\n'
+printf 'missed-inherited-move self-test passed\n'

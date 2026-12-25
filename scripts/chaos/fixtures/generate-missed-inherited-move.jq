@@ -1,9 +1,9 @@
-# The records the grown-topic scenario sends in step $step, in order, as {partition, record}: the
-# Kafka partition their producer writes them to, and the record. A reading's value is its sequence. A
-# note has sequence and value 0. When the topic grows from four partitions to eight, the producer
-# writes two branches of each former partition to a new one from then on. The early one sends a
-# reading there right after the change. The late one sends only a note, while the window node is cut
-# off. The staying branch of each former partition is new then:
+# The records the missed-inherited-move scenario sends in step $step, in order, as {partition,
+# record}: the Kafka partition their producer writes them to, and the record. A reading's value is
+# its sequence. A note has sequence and value 0. When the topic grows from four partitions to eight,
+# the producer writes two branches of each former partition to a new one from then on. The early one
+# sends a reading there right after the change. The late one sends only a note, while the window
+# node is cut off. The staying branch of each former partition is new then:
 #
 #   partition 0 to 4: beta early, mu late       omega stays in partition 0
 #   partition 1 to 5: zeta early, pi late       acme stays in partition 1
