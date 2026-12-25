@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The nodes of a schedule that statements describe, the one parametrizer of the
-//!   fixtures with the schema of its keys, and a domain in which that parametrizer's partition
-//!   count changes.
+//!   fixtures with the schema of its keys, a domain in which that parametrizer's partition count
+//!   changes, and a window that runs once for each of its keys.
 //! - **Depends on.** The language's statement parser and the runtime's other fixtures.
 //! - **Must not know.** What a test does with a schedule.
 
@@ -120,4 +120,20 @@ pub(in crate::runtime) fn scheduled_repartitioning(
     }
     ScheduledDomain::new(domain.clone(), nodes, Vec::new())
         .with_partition_epochs(BTreeMap::from([(parametrizer, epoch.clone())]))
+}
+
+/// The window `counts`, once for each tenant. It reads `incoming`, and waits for more rows than any
+/// test sends before it writes into `totals`.
+pub(in crate::runtime) fn tenant_window() -> nervix_models::Model {
+    let window = scheduled_statement(
+        "CREATE WINDOW PROCESSOR counts FROM incoming ATTACHED WIDTH 100 MESSAGES STEP 100 \
+         MESSAGES MAX STATE SIZE 1MiB UNPARAMETRIZED TO totals SET seq = COUNT(input.seq)",
+    );
+    let mut window = *window.node.config;
+    let nervix_models::Model::WindowProcessor(declared) = &mut window else {
+        panic!("the statement creates a window processor");
+    };
+    declared.parametrized_by =
+        nervix_models::NodeParametrization::parametrized_by(named("by_tenant"));
+    window
 }
