@@ -1117,11 +1117,11 @@ destination. The complete candidate is validated before the transaction commits 
 effective drain obligation as an `ALTER` replacement. A destination that remains unavailable can
 prevent that drain. The operator can repair it, or `STOP` the domain, change the emitter while
 stopped, and `START` again. A graceful `STOP` does not wait for a destination that stays
-unavailable: records the emitter holds for a retry and those that waited behind them are cut and
-listed in the stop's answer, while a publish attempt already on the wire runs to its outcome, so a
-destination that accepts a request and never answers needs `STOP ENFORCE AFTER <duration>`. An
-emitter with a `REQUIRED WAIT` dependency is the exception: the stop waits for the records behind
-its retry. Stopping discards prepared requests and retry state; attached work depends on its
+unavailable or for missing `REQUIRED WAIT` state: records the emitter holds for a retry or on
+`REQUIRED WAIT`, together with those that waited behind them, are cut and listed in the stop's
+answer, while a publish attempt already on the wire runs to its outcome, so a destination that
+accepts a request and never answers needs `STOP ENFORCE AFTER <duration>`. Stopping discards
+prepared requests, retry state and parked `REQUIRED WAIT` batches; attached work depends on its
 ingestor's redelivery contract, and an endpoint that applied a request before losing its response
 may see a duplicate.
 
@@ -1131,12 +1131,13 @@ flush; `MODE` controls when each record in that flush counts as published. `ATTA
 `DETACHED` are orthogonal: a detached emitter acknowledges upstream immediately but still performs
 its declared confirmations and retries for error visibility and backpressure.
 
-A stopping domain changes that. Once its domain [stops](domains-and-time.md#stopping-a-domain), such
-an emitter takes the rest of its input too, so nothing waits behind an unavailable destination. It
+A stopping domain changes that. Once its domain [stops](domains-and-time.md#stopping-a-domain), an
+emitter holding a retry or a `REQUIRED WAIT` batch takes the rest of its queued input too, in
+arrival order, so nothing waits behind an unavailable destination or missing required state. It
 does the same when its node shuts down and no other node goes on running the domain. While one does,
-it leaves that input to [its next owner](shutdown.md#saving-what-the-node-holds). An emitter with a
-`REQUIRED WAIT` dependency leaves its input in its relays in every case, because the wait for
-missing state would hold up the retry too.
+it leaves that input to [its next owner](shutdown.md#saving-what-the-node-holds). If a stop is
+called off (`STOP CANCEL AFTER` or `CANCEL`), backpressure returns and parked batches resume in
+arrival order once their state arrives.
 
 #### HTTP inspection and metrics
 
