@@ -19,8 +19,11 @@ use std::{
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
 
+use self::owner_questions::{LateAnswer, OwnerQuestions};
+
 pub(super) mod counting_guest;
 pub(super) mod node_worker_stack;
+mod owner_questions;
 
 pub(in crate::runtime) const STUPID_CHANNEL_CAPACITY_REMOVE_ME: NonZeroUsize = NonZeroUsize::MIN;
 
@@ -603,17 +606,16 @@ impl RelayOffers {
     }
 }
 
-/// The owner of a partition on another node, which takes every question about its branches and
-/// answers none, as an owner does that is itself held up while its connection stays alive.
+/// The owner of a partition on another node, which takes every question and answers none, as an
+/// owner does that is itself held up while its connection stays alive.
 pub(super) struct SilentOwner {
     pub(super) node: ClusterNodeName,
     /// The transport of the node beside the owner, which hears of the owner's departure.
     local: Transport,
     /// Kept so that the owner's listener stays up for as long as the test runs.
     _transport: Transport,
-    asked: watch::Receiver<bool>,
-    /// Whether the owner's node lost its graphs, so that it answers after all: with nothing.
-    without_graphs: watch::Sender<bool>,
+    asked: watch::Receiver<OwnerQuestions>,
+    late_answer: watch::Sender<Option<LateAnswer>>,
 }
 
 impl SilentOwner {
@@ -623,22 +625,13 @@ impl SilentOwner {
         let local_node = named::<ClusterNodeName>("node-1");
         let node = named::<ClusterNodeName>("node-2");
         let transport = authority.interconnect("test", &node).await;
-        let (asking, asked) = watch::channel(false);
-        let (without_graphs, runs_no_graph) = watch::channel(false);
+        let (asking, asked) = watch::channel(OwnerQuestions::default());
+        let (late_answer, answers) = watch::channel(None);
         transport
             .register_handler::<nervix_interconnect::BranchOwnershipRequest, _, _>(
-                move |_context, _request| {
-                    asking.send_replace(true);
-                    let mut runs_no_graph = runs_no_graph.clone();
-                    async move {
-                        runs_no_graph
-                            .wait_for(|runs_no_graph| *runs_no_graph)
-                            .await
-                            .assured("the owner lives as long as the test asks it");
-                        nervix_interconnect::BranchOwnershipResponse {
-                            result: Err(nervix_interconnect::BranchExchangeRefusal::RunsNoGraph),
-                        }
-                    }
+                move |_context, request| {
+                    asking.send_modify(|asked| asked.note(&request));
+                    LateAnswer::to(request, answers.clone())
                 },
             )
             .expect("the owner registers its handler once");
@@ -650,22 +643,25 @@ impl SilentOwner {
             local,
             _transport: transport,
             asked,
-            without_graphs,
+            late_answer,
         }
     }
 
     /// From now on the owner's node runs no graph, as one that restarted and could not build the
     /// committed ones, and says so to everybody who asks or has asked.
     pub(super) fn lose_graphs(&self) {
-        self.without_graphs.send_replace(true);
+        self.late_answer.send_replace(Some(LateAnswer::RunsNoGraph));
     }
 
     /// Waits until this owner was asked about a branch.
     pub(super) async fn until_asked(&mut self) {
-        timeout(Duration::from_secs(30), self.asked.wait_for(|asked| *asked))
-            .await
-            .expect("the partition's owner is asked about a branch")
-            .expect("the owner keeps its handler");
+        timeout(
+            Duration::from_secs(30),
+            self.asked.wait_for(|asked| asked.about_branches),
+        )
+        .await
+        .expect("the partition's owner is asked about a branch")
+        .expect("the owner keeps its handler");
     }
 
     /// Takes the owner's node out of the membership of the node beside it, as a node that died or

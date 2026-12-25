@@ -557,12 +557,8 @@ async fn a_removed_branch_that_no_list_named_is_told_to_send_nothing() {
             ProcessorBranchSlot::Live(task),
         ));
     }
-    let lists = UnitBranchLists {
-        runtime: &runtime,
-        domain: &domain,
-        parametrizer: &by_tenant,
-        transition: None,
-    };
+    let confirmation = ListConfirmation::without_restored_branches();
+    let lists = UnitBranchLists::new(&runtime, &domain, &by_tenant, None, &confirmation);
     assert!(
         lists.confirm(&instances),
         "one branch still waits for a list that names it"
@@ -1242,6 +1238,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             &holder.context,
             &holder.template,
             &mut instances,
+            &ListConfirmation::without_restored_branches(),
             ClaimProgress::Located {
                 key: key(name),
                 result: Ok(Some(unit)),

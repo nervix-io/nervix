@@ -831,7 +831,8 @@ the partition-transition holdings question and its answer with each unit's held,
 and claimed key counts, the four claim requests of a partition transition with the release of one
 key and the forget of several, the [joint streams](#joint-streams) that two of them travel on, with
 their numbered requests, withdrawals and answers, the `branch_publication` request with the revision
-a change follows and its answer with the revision a follower holds, and the [drain
+a change follows and its answer with the revision a follower holds, the question by which a follower
+has its branch table confirmed, with the revision it holds, and the [drain
 exchange](#drain-exchange)'s questions of every kind, each step of an entity gate's drain with the
 hold it asks about, each step of a paused domain's with the revision that paused it, the processors
 whose state its change ends and what a node also reads while the domain's units rest, each step of a
@@ -973,7 +974,7 @@ every kind of command that others wait for:
 | Use | Reserved slots | What its answer may wait for |
 | --- | ---: | --- |
 | Claims on a processor's or a relay's state | 32 | For a processor's release, the branch's last work: its activity reports, and room in the next relay for its output. For a forget, a save on the node that answers |
-| Shared commands, among them branch placements and activity reports | 32 | A claim of the partition's owner on another partition, and what the owner tells its followers |
+| Shared commands, among them branch placements, activity reports and a follower's question about its branch table | 32 | A claim of the partition's owner on another partition, and what the owner tells its followers |
 | Claims of one partition's owner on another partition | 32 | What the other partition's owner tells its followers |
 | What a partition's owner tells its followers | 32 | The pages of the owner's complete table |
 | Branch-table pages | 1 | Nothing |
@@ -2500,11 +2501,23 @@ The owner keeps the last revision each follower confirmed in this way, and nothi
 follower that confirmed the revision before a change gets the change alone. Any other follower that
 is behind has missed something. The request the owner was serving ended before the news was out, an
 answer was lost, the follower's node restarted or it was out of reach. The change alone would leave
-that out, so the follower gets the complete table instead. A follower out of reach is passed over
-and stays behind, so it gets the table once it is back: with the owner's next answer, or, when
-nothing else happens, with the owner's next expiry scan or snapshot, whichever comes first. A follower
+that out, so the follower gets the complete table instead: with the owner's next answer, or, when
+nothing else happens, with the owner's next expiry scan or snapshot, whichever comes first. A
+follower out of reach is passed over and stays behind. Its return wakes the owner, so it gets the
+table as soon as membership lists its node again, with no other answer or scan to wait for. A follower
 that fails does not keep the news from the others. An owner that restarted or took the partition over
 has a confirmation from nobody, so each follower gets the complete table before any single change.
+
+A follower cannot tell from its own table that it missed something, least of all when its process
+stood still meanwhile. So a unit that restored branches [has the table
+confirmed](branch-owned-runtime.md) before it ends one that the table does not name. It sends the
+owner a `ConfirmTable` request with the revision its node holds, or with none. The owner answers once
+the node holds the owner's present table: at once when the node had confirmed that revision, and
+otherwise after the node took the complete table as above. The request makes the node a follower if
+it was none. It travels on a shared command slot, because its answer can wait for what the owner
+tells its followers. For the same reason the answer shows that no round is still telling them about
+a branch the asking node's table names, so a unit asks as well before it [offers a key to another
+unit](data-plane-concurrency.md#keys-whose-records-never-arrive).
 
 A live node may hold no part of the partition although the schedule names it, because it [could not
 build the committed graphs](control-plane.md#a-node-that-runs-no-graph) and runs none. It answers the
@@ -4312,9 +4325,10 @@ and application progress reports, so their request counts, outcomes and latency 
 be evaluated independently. Operation `branch_publication` counts what partition owners tell their
 followers, `branch_table` the pages followers read, `branch_claim` the claims of one partition's
 owner on another, and `state_claim` those on a processor's or a relay's state, each apart from the
-shared placements and activity reports. A request on a [joint stream](#joint-streams) counts there
-like one with a stream of its own, while the stream itself counts as one leased stream however many
-requests wait on it. Only typed requests are counted there; a streamed
+shared placements, activity reports and questions about a branch table. A request on a [joint
+stream](#joint-streams) counts there like one with a stream of its own, while the stream itself
+counts as one leased stream however many requests wait on it. Only typed requests are counted
+there; a streamed
 response, such as a backup section fetch, appears in the bulk-transfer byte series. A client
 producer link's opening, failure, silence, and the producers it ends or detaches are logged at
 `debug` on both ends; the owning node's client-ingestor metrics count forwarded producers apart

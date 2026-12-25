@@ -52,6 +52,7 @@ use super::{
     OwnershipHandoffFreezeWatch, ProcessorBranchLifetime, ProcessorBranchTask,
     ProcessorNodeCommand, ProcessorRuntimeContext, RetainedStateOpening, Runtime, RuntimeStateKind,
     RuntimeStatePlacement, WindowRecoveries,
+    branch_listing::ListConfirmation,
     branch_lru_state::BranchLruSnapshotError,
     branch_runtime::branch_lru_placement,
     capacity_attempt::CapacityAttempt,
@@ -340,10 +341,9 @@ impl ProcessorPartitionMoves {
         );
         // The keys of an inherited parametrizer have no partition of their own to compare: each is
         // located when its first input asks for it, which finds a holder that still names it.
-        let may_owe_forgets = !transition.needs_key_lookup()
-            && entries.iter().any(|entry| {
-                !transition.misplaces(&entry.key) && transition.may_lie_elsewhere(&entry.key)
-            });
+        let may_owe_forgets = entries
+            .iter()
+            .any(|entry| transition.moves_here(&entry.key));
         let claimant = PartitionClaimant::for_transition(capacity, &transition);
         let builds = CancellationToken::new();
         let builds_end = builds.clone().drop_guard();
@@ -889,6 +889,7 @@ impl ProcessorPartitionMoves {
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
         instances: &mut ProcessorBranches,
+        confirmation: &ListConfirmation,
         progress: ClaimProgress,
     ) -> ClaimProgressOutcome {
         let runtime = &context.runtime_handle;
@@ -930,7 +931,7 @@ impl ProcessorPartitionMoves {
                     }
                 }
                 self.publish();
-                self.settle_owed_forgets(runtime, domain, instances);
+                self.settle_owed_forgets(runtime, domain, instances, confirmation);
             }
             ClaimProgress::CatalogRead(Err(error)) => {
                 error!(
@@ -1069,26 +1070,31 @@ impl ProcessorPartitionMoves {
     /// key, once a lifecycle this unit stored names it. The unit calls this when its catalog was
     /// read, and again whenever it compared its branches with its partition's table.
     ///
-    /// Not every restored branch is one this unit claimed. The unit confirms a forget once its own
-    /// node has stored it, but a replica's copy of the unit's lifecycle can be older. So a unit
-    /// restored from such a copy can bring back a key that another unit has taken over since. It
-    /// leaves such a key out as it restores, except inside a later transition whose count places
-    /// the key here again: the branch it brings back then can be outdated, while the key's newest
-    /// state lies in the other unit. The partition stores and publishes a key's lifetime before any
-    /// record of the key reaches this unit, so this unit claimed no branch whose lifetime the table
-    /// does not name. The unit ends such a branch as it compares its branches with the table, for
-    /// the first time at its start, and the key's next input claims the key from its holder.
+    /// Not every branch a lifecycle names is one this unit claimed. The unit confirms a forget once
+    /// its own node has stored it, but a replica's copy of the unit's lifecycle can be older. So a
+    /// unit that restores from such a copy can find a key there that another unit has taken over
+    /// since, and its restore leaves the key out, also inside a later transition whose count places
+    /// the key here again. Whether a branch it did bring back is one this unit claimed, the table
+    /// tells: the partition stores and publishes a key's lifetime before this unit takes a record of
+    /// the key in and before the key's holder offers it, so this unit claimed no branch whose
+    /// lifetime the table does not name.
     ///
     /// A key stays undecided while this node does not know that table, and while a step changes the
     /// key's branch: the partition can take over the key's lifetime while the unit stops a branch
-    /// the table did not name, and the table then names that branch as well.
+    /// the table did not name, and the table then names that branch as well. Every key is undecided
+    /// until the owner of the table confirmed it, since a table this node held from before can
+    /// still name a lifetime that ended.
     pub(super) fn settle_owed_forgets(
         &mut self,
         runtime: &Runtime,
         domain: &DomainName,
         instances: &mut ProcessorBranches,
+        confirmation: &ListConfirmation,
     ) {
-        if !self.may_owe_forgets || !self.claimant.has_read_catalog() {
+        if !self.may_owe_forgets
+            || !self.claimant.has_read_catalog()
+            || !confirmation.own_list_decides()
+        {
             return;
         }
         let mut owed = ReadCatalog::default();
