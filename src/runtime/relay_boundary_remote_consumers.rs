@@ -369,7 +369,7 @@ impl RelayBoundaryServices {
                         domain = domain.as_str(),
                         scope = %BranchScope::from(&batch.key),
                         target_node = %consumer.node_id,
-                        reason = %undelivered.end.reason(),
+                        error = %undelivered.end.reason(),
                         "detached remote delivery failed"
                     );
                 }
