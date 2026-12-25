@@ -1247,9 +1247,16 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   deadline, reporting what is outstanding when it passes. Choose an `ACK` mode where a stop must not
   lose emitted records; `Emitters` → `ACK Semantics And Effective Delivery` has the rule.
 - Name the connector and entity in every emitter head, such as `CREATE KAFKA TOPIC EMITTER`,
-  `CREATE HTTP REQUEST EMITTER`, `CREATE OTEL METRICS EMITTER`, or `CREATE ICEBERG TABLE EMITTER`.
+  `CREATE HTTP REQUEST EMITTER`, `CREATE OTEL METRICS EMITTER`, `CREATE ICEBERG TABLE EMITTER`, or
+  `CREATE PROMETHEUS EXPOSITION EMITTER`.
   After `TO`, write its reference, quoted external locator and entity options, then `MODE`, then
   its codec, `VALUES` mapping or `WITHOUT BODY`. Client consumers use `TO SCHEMA <schema> MODE ACK`.
+  `PROMETHEUS EXPOSITION EMITTER` targets a domain `PROMETHEUS ENDPOINT` (`TO <endpoint>`), takes
+  no `MODE` and no `INSTANCES`, writes `METRIC '<name>' [HELP '<text>'] (COUNTER | GAUGE)`,
+  `MAX SERIES <n>`, closed `VALUES { 'value' = <expr> }`, and optional
+  `LABELS { '<name>' = <expr>, ... }` (STRING only; `__`-prefixed, `domain`, and `emitter` are
+  reserved; emitters in one domain sharing a metric family must agree on kind, `HELP`, and label
+  names).
   Iceberg resolves its storage backend from its client; put required `NAMESPACE`, then `LOCATION`,
   `CATALOG` and `COMMIT EACH` before `MODE`. Put OTEL attributes, resource and scope with `VALUES`
   after `MODE`, then the required `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`.

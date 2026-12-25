@@ -11,8 +11,9 @@ use nervix_models::{
     ClickHouseTableName, ExternalNameError, IcebergNamespace, IcebergTableName,
     KafkaConsumerGroupName, KafkaTopicName, MongoDbCollectionName, MqttTopicFilter, MqttTopicName,
     MySqlTableName, NatsConsumerName, NatsPublishSubjectName, NatsQueueGroupName, NatsStreamName,
-    NatsSubjectName, PostgresTableName, PulsarSubscriptionName, PulsarTopicName, RabbitMqQueueName,
-    RedisChannelName, RedisChannelPattern, SqsQueueName,
+    NatsSubjectName, PostgresTableName, PrometheusLabelName, PrometheusMetricName,
+    PulsarSubscriptionName, PulsarTopicName, RabbitMqQueueName, RedisChannelName,
+    RedisChannelPattern, SqsQueueName,
 };
 
 /// Pieces arbitrary text is assembled from: what the rules admit, the separators and wildcards
@@ -152,6 +153,8 @@ macro_rules! for_every_external_name_type {
         $assertion!(IcebergNamespace, $text);
         $assertion!(MqttTopicName, $text);
         $assertion!(NatsPublishSubjectName, $text);
+        $assertion!(PrometheusMetricName, $text);
+        $assertion!(PrometheusLabelName, $text);
     };
 }
 
@@ -207,6 +210,14 @@ fn bolero_external_names_round_trip_through_every_representation() {
             assert_external_name_round_trips!(NatsStreamName, arbitrary.nats_stream_name());
             assert_external_name_round_trips!(NatsConsumerName, arbitrary.nats_consumer_name());
             assert_external_name_round_trips!(MqttTopicFilter, arbitrary.mqtt_topic_filter());
+            assert_external_name_round_trips!(
+                PrometheusMetricName,
+                arbitrary.prometheus_metric_name()
+            );
+            assert_external_name_round_trips!(
+                PrometheusLabelName,
+                arbitrary.prometheus_label_name()
+            );
         });
 }
 

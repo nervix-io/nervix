@@ -11,8 +11,9 @@ use nervix_models::{
     CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis, CreateClientS3,
     CreateClientSentry, CreateClientSqs, CreateClientSyslog, CreateClientZeroMq,
-    EmitterBatchLegality, FlushPolicy, OtelLogsEmitter, ProcessorInputs, RouteConstruction,
-    SentryEventEmitter,
+    EmitterBatchLegality, EndpointName, FlushPolicy, OtelLogsEmitter, ProcessorInputs,
+    PrometheusEmitter, PrometheusExpositionEmitter, PrometheusExpositionMetric,
+    PrometheusMetricKind, PrometheusMetricName, RouteConstruction, SentryEventEmitter,
 };
 use nonzero_ext::nonzero;
 use rstest::rstest;
@@ -725,11 +726,11 @@ fn decides_each_emitter_from_its_client_model(#[case] kind: EmitterKind) {
 
     assert_eq!(plan.label, kind.label());
     assert_eq!(
-        plan.retry_policy,
-        ParsedRetryPolicy {
+        plan.reopen_policy,
+        EmitterReopenPolicy::Retry(ParsedRetryPolicy {
             backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(1),
-        }
+        })
     );
 }
 
@@ -1149,11 +1150,11 @@ fn decides_a_broker_confirmation_window_timeout_and_retry_policy() {
         .expect("a Kafka emitter accepts an acknowledged broker mode");
 
     assert_eq!(
-        plan.retry_policy,
-        ParsedRetryPolicy {
+        plan.reopen_policy,
+        EmitterReopenPolicy::Retry(ParsedRetryPolicy {
             backoff: Duration::from_millis(25),
             max_backoff: Duration::from_secs(2),
-        }
+        })
     );
     let EmitterConnectorPlan::Kafka(KafkaEmitterPlan::Topic(connector)) = plan.connector else {
         panic!("a Kafka emitter must be planned as Kafka");
@@ -1627,4 +1628,54 @@ fn a_failed_resolution_fails_the_plan() {
         .expect_err("a failed resolution must not yield a plan");
 
     assert_eq!(failure, named::<ClientName>("upstream"));
+}
+
+#[test]
+fn prometheus_exposition_plan_carries_no_reopen_policy_and_keeps_value_at_column_zero() {
+    let endpoint: EndpointName = named("orders_metrics");
+    let metric = PrometheusExpositionMetric {
+        name: PrometheusMetricName::parse("orders_total").expect("valid metric name"),
+        help: Some("Completed orders".to_owned()),
+        kind: PrometheusMetricKind::Counter,
+    };
+    let max_series = std::num::NonZeroU64::new(64).expect("positive max series");
+    let emitter = emitter(EmitterEntity::Prometheus(PrometheusEmitter::Exposition(
+        PrometheusExpositionEmitter {
+            endpoint: endpoint.clone(),
+            metric: metric.clone(),
+            max_series,
+            values: vec![value_mapping("value", "input.id")],
+            labels: vec![
+                value_mapping("region", "input.region"),
+                value_mapping("value", "input.tag"),
+            ],
+        },
+    )));
+    let decided = EmitterStartPlan::decide(
+        &emitter,
+        EmitterClientModels {
+            client: None,
+            catalog_client: None,
+        },
+    )
+    .expect("Prometheus exposition emitter should plan without any client");
+
+    assert_eq!(decided.reopen_policy, EmitterReopenPolicy::None);
+    let plan = decided
+        .resolve_clients::<std::convert::Infallible>(|_| {
+            panic!("Prometheus exposition emitter uses no client")
+        })
+        .expect("no client resolution fails");
+    let EmitterConnectorPlan::Prometheus(PrometheusEmitterPlan::Exposition(exposition)) =
+        plan.connector
+    else {
+        panic!("expected a Prometheus exposition plan");
+    };
+    assert_eq!(exposition.endpoint, endpoint);
+    assert_eq!(exposition.metric, metric);
+    assert_eq!(exposition.max_series, max_series);
+    assert_eq!(exposition.mapping.columns, ["value", "region", "value"]);
+    assert_eq!(exposition.label_names.len(), 2);
+    assert_eq!(exposition.label_names[0].as_str(), "region");
+    assert_eq!(exposition.label_names[1].as_str(), "value");
 }
