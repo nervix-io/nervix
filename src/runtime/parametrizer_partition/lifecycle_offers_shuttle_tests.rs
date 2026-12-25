@@ -56,6 +56,8 @@ impl RegistryOffers for ModelRegistry {
 
     async fn save(&self) -> AskedRegistrySave {
         let entered = *self.count.borrow();
+        // A branch the partition creates while a registry is on its way to the disk is not in it.
+        nervix_primitives::task::yield_now().await;
         self.offered.send_replace(entered);
         AskedRegistrySave::Saved { entered }
     }
@@ -100,11 +102,11 @@ fn shuttle_a_creation_racing_the_partition_offers_is_never_left_unoffered() {
     check_interleavings(creations_racing_the_partition_offers);
 }
 
-/// A sync asks for the registry once the partition created a branch, while the partition creates
-/// another one and makes the offers both ask for. However the request lands against an offer in
+/// Two syncs ask for the registry, each once the partition created a branch, while the partition
+/// makes the offers both branches ask for. However a request lands against an offer or a save in
 /// hand, the sync is answered, and by then a stored registry names the branch created before it
-/// asked: an answer taken from an offer that began before the request would not have to.
-fn a_sync_racing_the_partition_offers() {
+/// asked: an answer taken from a save that began before the request would not have to.
+fn syncs_racing_the_partition_offers() {
     shuttle::future::block_on(async {
         let (count, created) = watch::channel(0_u64);
         let count = StdArc::new(count);
@@ -118,26 +120,36 @@ fn a_sync_racing_the_partition_offers() {
             },
             saves.join(),
         ));
-        let beside = nervix_primitives::task::spawn({
-            let count = count.clone();
-            async move { create(&count) }
-        });
-        create(&count);
-        let created_before = *count.borrow();
-        assert_eq!(saves.ask().answer().await, SaveAnswer::Saved);
-        let named = *offers.borrow();
-        assert!(
-            named >= created_before,
-            "the sync was answered with {named} of the {created_before} branches created before it"
-        );
+        let beside = nervix_primitives::task::spawn(sync_after_a_creation(
+            count.clone(),
+            saves.clone(),
+            offers.clone(),
+        ));
+        sync_after_a_creation(count, saves, offers).await;
         beside
             .await
-            .expect("the partition creates its other branch");
+            .expect("a panicking check task fails its Shuttle execution");
         follow.abort();
     });
 }
 
+/// Has the partition create a branch and a sync ask for the registry that names it.
+async fn sync_after_a_creation(
+    count: StdArc<watch::Sender<u64>>,
+    saves: UnitSaves,
+    offers: watch::Receiver<u64>,
+) {
+    create(&count);
+    let created_before = *count.borrow();
+    assert_eq!(saves.ask().answer().await, SaveAnswer::Saved);
+    let named = *offers.borrow();
+    assert!(
+        named >= created_before,
+        "the sync was answered with {named} of the {created_before} branches created before it"
+    );
+}
+
 #[test]
 fn shuttle_a_sync_racing_the_partition_offers_gets_every_branch_created_before_it() {
-    check_interleavings(a_sync_racing_the_partition_offers);
+    check_interleavings(syncs_racing_the_partition_offers);
 }

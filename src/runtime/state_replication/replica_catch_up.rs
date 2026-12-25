@@ -522,8 +522,9 @@ impl Runtime {
             Ok(None) => return StepOutcome::Settled(held),
             Err(error) => {
                 warn!(error = %format_args!("{error:#}"), "failed to sync replicated branch state");
-                // A copy that arrived damaged, or that this node's store failed to take, is never
-                // fetched again: the replica stops taking the entity's offers.
+                // No offer has this node fetch a copy again that arrived damaged or that its store
+                // failed to take: the replica stops taking the entity's offers. Only a sync that
+                // waits for the copy asks for it again.
                 if StateReplicationError::declines_later_offers(&error) {
                     self.say_not_ready(owner.node(), branch_lru);
                 }

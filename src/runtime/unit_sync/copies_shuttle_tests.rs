@@ -55,15 +55,14 @@ enum Replaced {
     BranchCopies,
 }
 
-/// The replica copies a unit whose owner saves for a sync, and the sync follows the copy. An offer
-/// the owner made before the sync's changes arrives at any time, and so does the replacement of the
-/// task that copies.
+/// The replica holds what the owner of its unit saved once. The owner saves again, for a sync, and
+/// the sync follows the replica's copy. An offer the owner made before the sync's changes arrives at
+/// any time meanwhile, and so does the replacement of the task that copies.
 ///
 /// The replica says that it holds the unit exactly once its store does. A round that took the
 /// earlier offer for the newest one would ask the owner for nothing, and as no later offer follows,
 /// the sync would wait for good. So would one that missed the end of a round, or that went on
-/// waiting for rounds of a task that has ended. A look that judged a copy by an older list of
-/// branches would leave out the branch that began last.
+/// waiting for rounds of a task that has ended.
 #[test]
 fn shuttle_a_followed_copy_misses_no_round_and_no_replacement() {
     let stores = Stores {
@@ -90,7 +89,13 @@ async fn a_sync_beside_a_replica_that_copies(stores: Stores) {
 
     let answered = AnsweredUsers::default();
     input.send("acme", 1, &answered).await;
+    let first = saved_for_a_copy(&owner).await;
+    until_held(&replica, &first, &answered.by_now()).await;
+    // The replica holds everything this offer names.
     let earlier = Offer::by(&owner);
+    input.send("acme", 2, &answered).await;
+    input.send("beta", 1, &answered).await;
+    let newest = saved_for_a_copy(&owner).await;
     let carrier = task::spawn({
         let replica = replica.clone();
         async move {
@@ -106,8 +111,21 @@ async fn a_sync_beside_a_replica_that_copies(stores: Stores) {
             replace_the_copy(&replica, &owner).await;
         }
     });
-    input.send("acme", 2, &answered).await;
-    input.send("beta", 1, &answered).await;
+    until_held(&replica, &newest, &answered.by_now()).await;
+
+    for raced in [carrier, replacement] {
+        task::consume_budget().await;
+        raced
+            .await
+            .assured("a panicking check task fails its Shuttle execution");
+    }
+    replica.stop().await;
+    owner.stop().await;
+}
+
+/// Has the unit of `owner` save for a sync, and answers with what the sync then asks a replica of the
+/// unit.
+async fn saved_for_a_copy(owner: &CheckedServer) -> UnitCopyRequest {
     let saved = owner
         .runtime
         .save_unit(owner.asked(FIRST_HISTORY), |_| {})
@@ -118,23 +136,13 @@ async fn a_sync_beside_a_replica_that_copies(stores: Stores) {
     marks
         .states
         .retain(|mark| mark.state.kind() == RuntimeStateKind::BranchLru);
-    let request = UnitCopyRequest {
+    UnitCopyRequest {
         coordination: CoordinationIdentity::new(owner.name.clone(), 1, 1),
         domain: owner.domain.clone(),
         unit: owner.unit.clone(),
         durable: false,
         marks,
-    };
-    until_held(&replica, &request, &answered.by_now()).await;
-
-    for raced in [carrier, replacement] {
-        task::consume_budget().await;
-        raced
-            .await
-            .assured("a panicking check task fails its Shuttle execution");
     }
-    replica.stop().await;
-    owner.stop().await;
 }
 
 /// Follows the copy `replica` keeps until the replica says that it holds the unit at the marks of

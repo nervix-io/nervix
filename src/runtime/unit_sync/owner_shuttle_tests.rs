@@ -61,9 +61,9 @@ where
 /// wherever it stands, and another one runs to its end.
 ///
 /// That one finds in the store what the unit had answered as it began. A save that took a writer's
-/// earlier answer for its own, that passed over a branch that began meanwhile, or that a withdrawn
-/// save took along would leave a record out. One that counted on the branch that was driven out
-/// would wait for good, which Shuttle reports as a deadlock.
+/// earlier answer for its own, or that passed over a branch that began meanwhile, would leave a
+/// record out. One that a withdrawn save took along, or that counted on the branch that was driven
+/// out, would wait for good, which Shuttle reports as a deadlock.
 #[test]
 fn shuttle_a_sync_saves_every_record_its_unit_answered_before_it() {
     explore(syncs_beside_a_unit_at_work);
@@ -261,8 +261,7 @@ async fn a_sync_beside_a_move_that_is_given_up(store: CheckStore) {
 /// A branch hands over a copy without the rows it holds back, and goes on with these rows once the
 /// move is given up. The sync ends with the rows of every branch in the store, and nothing takes them
 /// out of a branch's copy afterwards. A hand-over that went on after the unit did would empty a copy
-/// that the sync already counts, and a branch that still took its unit for frozen would have its empty
-/// copy saved as everything it holds.
+/// that the sync already counts.
 #[test]
 fn shuttle_a_sync_saves_the_rows_a_unit_keeps_from_a_move_that_is_given_up() {
     explore(a_sync_beside_a_hand_over_that_outlasts_its_move);
@@ -322,9 +321,8 @@ async fn a_sync_beside_a_hand_over_that_outlasts_its_move(store: CheckStore) {
 /// goes on in the same history.
 ///
 /// The sync ends with everything the unit had answered, and what it saved stands for the unit under
-/// its new replicas, which the sync gets to know. One that took a replaced writer for a unit that is
-/// gone, or a replaced replica for something to save again, would never reach a level while replicas
-/// change.
+/// its new replicas, which the sync gets to know. One that took a replaced replica for something to
+/// save again would never reach a level while replicas change.
 #[test]
 fn shuttle_a_sync_outlives_the_writers_and_the_replica_a_reassignment_replaces() {
     explore(a_sync_beside_a_replaced_replica);
@@ -366,9 +364,8 @@ async fn a_sync_beside_a_replaced_replica(store: CheckStore) {
 /// learned of it.
 ///
 /// The sync waits for the history and then ends with everything the unit had answered, and it marks
-/// the list of the branches in the history its replicas follow. One that looked between the two steps
-/// in which the server takes the history over could take a superseded save for a failed one, and one
-/// that missed the end of the second would wait for good.
+/// the list of the branches in the history its replicas follow. One that missed the moment in which
+/// the server takes the history over would wait for good.
 #[test]
 fn shuttle_a_sync_waits_for_the_history_its_unit_goes_on_in() {
     explore(a_sync_beside_a_later_history);

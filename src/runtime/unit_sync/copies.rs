@@ -258,6 +258,10 @@ impl FollowedCopy<'_> {
     /// unless the round failed. As long as rounds bring something the next one follows at once, and
     /// a round that brought nothing is repeated after the pause this server leaves before it asks
     /// another one again: nothing announces that whatever failed it is over.
+    ///
+    /// None of this depends on the owner's offers. A server declines them when one comes before the
+    /// server is ready for it or when a copy arrived damaged, and nothing says that it takes them
+    /// again while the sync waits.
     async fn catch_up(&mut self) -> error_stack::Result<(), UnitCopyError> {
         // What this server held when the tasks were last woken.
         let mut woken_at = None;
@@ -266,16 +270,8 @@ impl FollowedCopy<'_> {
             let reading = self.read().await?;
             let brought_nothing = woken_at.as_ref() == Some(&reading);
             let mut is_behind = false;
-            let mut takes_offers = false;
             for placement in self.behind(&reading) {
                 is_behind = true;
-                // The owner of a copy this server declined offers its newest state again once this
-                // server says that it takes offers, which wakes the task. Until then a round would
-                // only repeat what made this server decline.
-                if self.runtime.declines_offers_of(placement) {
-                    continue;
-                }
-                takes_offers = true;
                 if !brought_nothing {
                     self.runtime.ask_owner_for_newest(placement);
                 }
@@ -286,7 +282,6 @@ impl FollowedCopy<'_> {
             if !brought_nothing {
                 woken_at = Some(reading);
             }
-            let repeats = brought_nothing && takes_offers;
             nervix_primitives::select! {
                 finished = self.rounds.changed() => {
                     if finished.is_err() {
@@ -301,7 +296,7 @@ impl FollowedCopy<'_> {
                     setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
                         self.runtime.branch_follow_retry_interval()
                     )
-                ), if repeats => {
+                ), if brought_nothing => {
                     woken_at = None;
                 }
             }

@@ -73,6 +73,24 @@ impl SyncedServer {
         }
     }
 
+    /// Assert that a sync which takes `unit` for one that is owned as `ownership` says waits until it
+    /// is.
+    async fn assert_waits_for_owner(&self, unit: &NodeUnitRef, ownership: PartitionOwnership) {
+        let mut waits = Vec::new();
+        {
+            let asked = UnitSave {
+                ownership,
+                ..self.asked(unit, false)
+            };
+            let mut save = pin!(self.runtime.save_unit(asked, |wait| waits.push(wait)));
+            assert!(
+                poll!(&mut save).is_pending(),
+                "the server owns it otherwise"
+            );
+        }
+        assert_eq!(waits, [SyncWait::Owner]);
+    }
+
     async fn save(&self, unit: &NodeUnitRef, durable: bool) -> SavedUnit {
         let saved = self.runtime.save_unit(self.asked(unit, durable), |_| {});
         timeout(WAIT, saved)
@@ -346,27 +364,30 @@ async fn a_unit_the_server_owns_otherwise_is_not_saved_for_the_sync() {
     server.work().await;
     let latest = unit(ModelKind::Relay, "latest");
     let CheckpointLineage(installed) = server.lineage(&latest);
-    let later = PartitionOwnership::OneServer {
-        lineage: CheckpointLineage::new(
-            installed
-                .checked_add(1)
-                .assured("a test's history is far from the last one"),
-        ),
-    };
+    let lineage = CheckpointLineage::new(
+        installed
+            .checked_add(1)
+            .assured("a test's history is far from the last one"),
+    );
+    let later = PartitionOwnership::OneServer { lineage };
+    server.assert_waits_for_owner(&latest, later).await;
     // A graph node can also have been replaced by one of the same name that every server runs.
-    for ownership in [later, PartitionOwnership::EveryServer] {
-        let mut waits = Vec::new();
-        {
-            let mut asked = server.asked(&latest, false);
-            asked.ownership = ownership;
-            let mut save = pin!(server.runtime.save_unit(asked, |wait| waits.push(wait)));
-            assert!(
-                poll!(&mut save).is_pending(),
-                "the server owns it otherwise"
-            );
-        }
-        assert_eq!(waits, [SyncWait::Owner]);
-    }
+    server
+        .assert_waits_for_owner(&latest, PartitionOwnership::EveryServer)
+        .await;
+    // A server takes a later history over in two steps. After the first one the unit's assignment
+    // names it already, and what the unit saves still belongs to the history before.
+    let current = server
+        .runtime
+        .installed_assignment(&server.domain, &latest)
+        .assured("the unit is installed");
+    let mut assignment = current.as_ref().clone();
+    assignment.checkpoint_lineage = lineage;
+    server.runtime.publish_unit_state_assignment(
+        DomainNodeUnitRef::new(latest.node.in_domain(&server.domain), latest.unit),
+        assignment,
+    );
+    server.assert_waits_for_owner(&latest, later).await;
     assert_eq!(
         server.stored(&latest, RuntimeStateKind::MaterializedRelay),
         None,
