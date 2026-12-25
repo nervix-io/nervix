@@ -2229,16 +2229,18 @@ since registry validation reads the declaration they leave. An automatic inherit
 observed after the commit and is never refused; see
 [Inherited Partitions](./partitioned-branches.md#the-branch-maximum-of-an-observed-count).
 
-`ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` to a count other than the current one, while the
-parametrizer's previous partition count still has keys to move, is refused before anything is
+`ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` to a count other than the current one, while
+the parametrizer's previous partition count still has keys to move, is refused before anything is
 committed with `TransactionPlanningError::ParametrizerPartitionsStillMoving`, which names the
 operation, the domain, the parametrizer and both counts, such as `parametrizer 'by_tenant' in domain
-'payments' is still moving keys placed under its previous partition count 4 to its current count 8; change its partition count again once
-DESCRIBE PARAMETRIZER reports no previous partitions`. A claim that cannot move a key, because its holder's
-owner does not answer or refuses, keeps the key's records parked and tries again; it reports a
-`PartitionClaimError` naming the entity and unit at `warn`. `DESCRIBE PARAMETRIZER` reports `keys pending:
-unavailable` with the `TransitionHoldingsError` that names the unit whose owner did not answer. A domain build whose committed schedule lacks a unit its relay
-needs reports `ExecutionBuildError::RelayUnitNotScheduled`, naming the relay and the unit.
+'payments' is still moving keys placed under its previous partition count 4 to its current count 8;
+change its partition count again once DESCRIBE PARAMETRIZER reports no previous partitions`. A claim
+that cannot move a key, because its holder's owner does not answer or refuses, keeps the key's
+records waiting and tries again; it reports a `PartitionClaimError` naming the entity and unit at
+`warn`. `DESCRIBE PARAMETRIZER` reports `keys pending: unavailable` with the
+`TransitionHoldingsError` that names the unit whose owner did not answer. A domain build whose
+committed schedule lacks a unit its relay needs reports
+`ExecutionBuildError::RelayUnitNotScheduled`, naming the relay and the unit.
 
 The domain-wide placement editor retains typed name and positive-integer rank parse failures
 under `PlacementDraftError` and preserves the editable draft. The server decides hop applicability

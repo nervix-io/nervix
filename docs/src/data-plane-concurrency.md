@@ -6470,8 +6470,7 @@ frequency for each affected registry, including the execution-owned immutable MQ
 Emitter tasks are keyed by `NodeUnitRef`, and the emitter status, readiness, confirmation-wait,
 buffer and pool-wait registries by `DomainNodeUnitRef`, so two instances of one emitter on one node
 never share a registry entry; each task resolves its entries when it starts and retains the handles
-on record paths. An instance registers one receiver per relay unit it serves through the relay's
-existing unit audiences, the same registration a partitioned processor uses, and its relay
+on record paths. An instance registers as one reader of each relay unit it serves, and its relay
 interaction keys its sources by relay and unit. A batch of partition `p` therefore reaches only the
 instance that serves `p`, and a partition's handoff fence waits only for the backlog of its own
 readers. No new synchronization protocol or cross-location memory-ordering claim is introduced: the

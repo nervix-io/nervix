@@ -648,9 +648,9 @@ request reference with a different scope or reason is rejected.
 
 1. **Gate.** The leader engages the reset's branch-selective gate on every live node for each input
    relay of the processor, bound to its coordination identity and scope, and waits for dispatches
-   already admitted to that scope. It asks the nodes one after another, a node that sends batches
-   into such a relay owned by another node before that owner
-   ([Data-Plane Concurrency](data-plane-concurrency.md#dispatch-gate-engagement)).
+   already admitted to that scope. It asks the nodes one after another, the nodes that own none of
+   these relays before the owners of the relays ([Data-Plane
+   Concurrency](data-plane-concurrency.md#dispatch-gate-engagement)).
 2. **Prepare.** The owner stops each selected branch at its callback boundary through the
    processor's command lane. A selected branch first runs the input that already waits for it, and
    completed callbacks with their buffered output are finalized once through the ordinary output,
@@ -723,9 +723,9 @@ The branch then fences itself: it refuses, and negatively acknowledges, every in
 stops its task, so it can never instantiate the guest again from the lifetime being replaced. The
 owner holds at most one request per branch in memory and hands it to the leader, and drops it
 instead when the committed schedule, or for a branch its partition's record, shows the branch has
-already left the generation it was made from. The request reference is derived from the domain, processor, branch, and generation, so every
-request the guests of one lifetime make is the same reset, and the first request from the next
-lifetime is a new one.
+already left the generation it was made from. The request reference is derived from the domain,
+processor, branch, and generation, so every request the guests of one lifetime make is the same
+reset, and the first request from the next lifetime is a new one.
 
 A reset that fails is reported as a runtime error naming the processor and domain. If it failed
 before the owner stopped the branch, the branch stays fenced, and each input it refuses states the
