@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use futures_util::FutureExt as _;
 use nervix_interconnect::{
-    PartitionTransitionAnswer, PartitionTransitionResponse, StateClaimRequest,
+    PartitionTransitionAnswer, PartitionTransitionResponse, ProcessorClaimRequest,
 };
 use nervix_models::ClusterNodeName;
 use nervix_primitives::time::timeout;
@@ -108,7 +108,7 @@ impl ClaimFromAnotherNode {
         let placement = placement_in(CLAIMANT);
         holder
             .transport
-            .register_handler::<StateClaimRequest, _, _>(move |_context, _request| {
+            .register_handler::<ProcessorClaimRequest, _, _>(move |_context, _request| {
                 let outcome = PartitionClaimOutcome::Released {
                     key: ReleasedKey::Branch(released.clone()),
                     start: holder_start(1),

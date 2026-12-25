@@ -133,8 +133,9 @@ pub use partition_transition::{
     PartitionHoldingsResponse, PartitionKeyLocation, PartitionKeyOfferEnd,
     PartitionKeyOfferRequest, PartitionKeyOfferResponse, PartitionReleaseTime,
     PartitionTransitionAnswer, PartitionTransitionDrainRequest, PartitionTransitionDrainStatus,
-    PartitionTransitionRequest, PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint,
-    ReleasedKey, ReleasedRow, StateClaimRequest, UnitHoldingsRevision, UnitPartitionHoldings,
+    PartitionTransitionRequest, PartitionTransitionResponse, ProcessorClaimRequest,
+    ProcessorForgetRequest, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
+    StateClaimRequest, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;
@@ -151,7 +152,7 @@ pub use request::{
     ApplicationHealthProbe, DomainClockAttachReceipt, DomainClockAttachRequest,
     HandlerRegistrationError, InterconnectDuplexRequest, InterconnectRequest,
     InterconnectStreamRequest, RemoteRequestFailure, RequestContext, RequestError, RequestFitError,
-    RequestSubquota, StreamHandlerError, StreamingResponse,
+    RequestStream, RequestSubquota, StreamHandlerError, StreamingResponse, UnansweredRequests,
 };
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
 pub use retry::{LinkState, PeerRetry, PeerRunChanges, RetryEnd, Undelivered};
@@ -1454,6 +1455,12 @@ impl Transport {
         node: ClusterNodeName,
         broken: nervix_primitives::sync::CancellationToken,
     ) {
+        const {
+            assert!(
+                matches!(M::STREAM, RequestStream::Own),
+                "a joint stream is leased for many requests, so no one request arms its break"
+            );
+        }
         self.inner
             .break_link_on_next_request_for_test(node, M::NAME, broken);
     }
@@ -1846,6 +1853,9 @@ pub enum TransportError {
     ShuttingDown,
     #[error("connection to {0} is closed")]
     Closed(NodeEndpoint),
+    /// The report beneath names what ended the stream for every request on it.
+    #[error("the stream this request shared with others ended before its answer")]
+    JointStreamEnded,
     #[error("peer handshake is invalid: {0}")]
     InvalidHandshake(String),
     /// A refused stream opening: the status the peer answered and its diagnostic text. The text is
@@ -1980,6 +1990,7 @@ impl TransportError {
             | Self::DeadlinePassed { .. }
             | Self::BulkReceiveWindowRefused { .. }
             | Self::Closed(_)
+            | Self::JointStreamEnded
             | Self::RemoteRejected { .. }
             | Self::RelayGrant(_)
             | Self::RelayGrantRefused(_)
@@ -2032,6 +2043,15 @@ impl TransportError {
         match self {
             Self::Io(_) | Self::Closed(_) => true,
             Self::Http2(error) => error.is_io() || error.is_go_away(),
+            _ => false,
+        }
+    }
+
+    /// Whether the peer reset the stream this failed on. A peer does so to a stream of its own once
+    /// nobody there waits for what the stream still owes it.
+    pub(crate) fn is_peer_reset(&self) -> bool {
+        match self {
+            Self::Http2(error) => error.is_reset() && error.is_remote(),
             _ => false,
         }
     }

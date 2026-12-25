@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** The retry of a stream whose connection is lost while its request is sent, while its
 //!   peer opens it, and after a part of it arrived, over a cable replaced before the loss or after
-//!   it.
+//!   it, and of a stream its peer turns away because it renewed its credentials.
 //! - **Depends on.** Two bound production transports and the cable between them.
 //! - **Must not know.** What a stream carries, or who keeps what had arrived of it.
 
@@ -16,6 +16,7 @@
 use nervix_primitives::task::JoinHandle;
 
 use super::{cable::Cable, *};
+use crate::observation::ConnectionDirection;
 
 /// Two transports that live on while the cable between them is cut.
 struct CabledTransports {
@@ -315,5 +316,51 @@ async fn a_stream_whose_connection_is_lost_while_its_request_is_sent_is_requeste
     drop(held);
 
     assert_eq!(whole(reader).await, b"");
+    cabled.shutdown().await;
+}
+
+/// A peer that renewed its credentials takes no new stream on the connections from before, and
+/// finishes the streams they carry. A stream it turns away is requested again over the next
+/// connection, beside the unfinished one.
+#[nervix_primitives::test]
+async fn a_stream_turned_away_by_a_peer_with_new_credentials_is_requested_again() {
+    let mut cabled = CabledTransports::new(TransportOptions::default()).await;
+    let _requests = cabled.answer_in_halves();
+    let half_read = StdArc::new(Notify::new());
+    let unfinished = cabled.read_whole(|| ResourceStreamRequest, StdArc::clone(&half_read));
+    timeout(Duration::from_secs(10), half_read.notified())
+        .await
+        .expect("the first half arrives");
+
+    cabled
+        .ends
+        .transport_b
+        .replace_tls(cabled.ends.reissued_tls_b())
+        .await
+        .expect("the peer's own identity is reissued");
+
+    // The peer's notice crosses the requests sent here, so the first of them may still travel on
+    // the connection that carries the unfinished stream. They go on until the peer serves this node
+    // on two connections. The second one is dialled only once a stream was turned away.
+    timeout(Duration::from_secs(30), async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let reader = cabled.read_whole(|| ResourceStreamRequest, StdArc::new(Notify::new()));
+            assert_eq!(whole(reader).await, b"halfrest");
+            let connections = cabled.ends.transport_b.snapshot().connections;
+            if connections[ConnectionDirection::Inbound.index()][PoolClass::Bulk.index()] == 2 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the peer turns a stream away once its notice arrived");
+    assert!(
+        !unfinished.is_finished(),
+        "the first connection still carries the stream it took"
+    );
+
+    cabled.replace_cable().await;
+    assert_eq!(whole(unfinished).await, b"halfrest");
     cabled.shutdown().await;
 }

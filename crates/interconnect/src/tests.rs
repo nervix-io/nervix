@@ -356,6 +356,11 @@ impl ConnectedTransports {
     pub(crate) fn reissued_tls_a(&self) -> TlsConfigBundle {
         self._authority.issue("test-cluster", &self.node_a)
     }
+
+    /// New credentials for the second transport's own identity, from the fixture's authority.
+    fn reissued_tls_b(&self) -> TlsConfigBundle {
+        self._authority.issue("test-cluster", &self.node_b)
+    }
 }
 
 pub(crate) async fn connected_transports() -> ConnectedTransports {
@@ -722,8 +727,10 @@ mod bootstrap;
 mod broken_stream;
 mod cable;
 mod coordination;
+mod joint_requests;
 mod one_way_control;
 mod peer_retry;
+mod peer_rotation;
 mod relay_body_queue;
 mod relay_grant_capacity;
 mod relay_owners;
