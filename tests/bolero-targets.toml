@@ -2907,10 +2907,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 62
+domain_version = 63
 features = []
 id = "client-replies"
-invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop, stop, state change and sync reports of every kind, the loaded and refused graphs of a cluster status, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, replica revision, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, a producer's credit granted or not granted with its typed refusal included."
+invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop, stop, state change and sync reports of every kind, the loaded and refused graphs of a cluster status, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, replica revision, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, including typed producer row results with original indices, result counts, offsets and messages, and credit with its typed refusal."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-client-wire"
@@ -2997,10 +2997,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__malformed__bolero_current_frame_corruption_is_bounded/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "client-frame-corruption"
-invariant = "Truncation, offset, length, bit and size mutations of current valid frames, a WASM unit's and a guest branch's included, decode deterministically or fail within verification and collection budgets."
+invariant = "Truncation, offset, length, bit and size mutations of current valid frames, including WASM units, guest branches and a typed producer row result part, decode deterministically or fail within verification and collection budgets."
 manifest = "Cargo.toml"
 max_input_bytes = 64
 package = "nervix-client-wire"
@@ -4362,10 +4362,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/application/client_producers/__fuzz__/application__client_producers__link__properties__bolero_producer_link_frames_reach_the_other_end_whole/corpus"
-domain_version = 37
+domain_version = 38
 features = []
 id = "client-producer-link-frames"
-invariant = "Every message that opens a client producer link, every frame its serving node sends and every answer of its owning node, with the authenticated user, complete sender heartbeat announcement, schema, limits, credit request and its answer, batch bytes with the credit it uses, clearance, producer description, refusal, outcome, admission state or end reason it carries, reaches the other end whole through the bounded duplex codec under the relay class and payload limit, and nothing stays charged."
+invariant = "Every message that opens a client producer link, every frame its serving node sends and every answer of its owning node, with the authenticated user, receive bound, complete sender heartbeat announcement, schema, limits, credit request and its answer, batch bytes with the credit it uses, clearance, producer description, refusal, batch outcome, typed row result part, admission state or end reason it carries, reaches the other end whole through the bounded duplex codec under the relay class and payload limit, and nothing stays charged."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-server"
@@ -4377,7 +4377,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/application/client_producers/__fuzz__/application__client_producers__link__properties__bolero_damaged_producer_link_frames_fail_typed_or_decode_to_a_frame/corpus"
-domain_version = 37
+domain_version = 38
 features = []
 id = "client-producer-link-frames-malformed"
 invariant = "A truncated, bit-flipped, overwritten, shortened or trailed frame of a client producer link, a frame read as another direction's type, and arbitrary bytes fail with the codec's typed decode failure, never as work the node could not admit or execute, or decode to a frame that encodes and decodes back to itself, and either way nothing stays charged."

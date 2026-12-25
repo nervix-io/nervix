@@ -21,6 +21,8 @@ mod moved_read;
 mod node_detection;
 #[path = "common/presented_certificate.rs"]
 mod presented_certificate;
+#[path = "whole_nodes_turmoil/producer_rows.rs"]
+mod producer_rows;
 #[path = "whole_nodes_turmoil/replanned_commit.rs"]
 mod replanned_commit;
 #[path = "whole_nodes_turmoil/required_wait.rs"]
@@ -1014,6 +1016,7 @@ enum Check {
     Resources,
     ResourceJoin,
     ForwardedConsumers,
+    ForwardedProducerRows(producer_rows::ResultLink),
     Placement,
     OneWayLoss(OneWayLossTarget),
     BackupOwnerDeparture,
@@ -1332,6 +1335,7 @@ impl Fixture {
             | Check::Resources
             | Check::ResourceJoin
             | Check::BackupOwnerDeparture
+            | Check::ForwardedProducerRows(_)
             | Check::Placement
             | Check::ReplicaFreshness
             | Check::ReturnedOwner
@@ -1621,6 +1625,16 @@ async fn exercise(
         }
         Check::ForwardedConsumers => {
             return forwarded_consumers_plan(trace, &first, &second).await;
+        }
+        Check::ForwardedProducerRows(link) => {
+            return producer_rows::exercise(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &leader,
+                link,
+            )
+            .await;
         }
         Check::RecordDelivery => {
             return record_delivery_plan(trace, faults, pauses, leader).await;

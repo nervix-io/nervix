@@ -1028,17 +1028,6 @@ func submissionLine(id uint64, outcome *session.SubmissionOutcome) (string, erro
 		}
 		return fmt.Sprintf("REPLY %d SUBMISSION not_admitted refusal=%s message=%s", id,
 			session.EnumNamesSubmissionRefusal[*refusal], message), nil
-	case session.SubmissionDispositionSubmissionFailed:
-		failed := new(session.SubmissionFailed)
-		if err := union(outcome.Disposition, failed); err != nil {
-			return "", err
-		}
-		failure := failed.Failure()
-		if failure == nil {
-			return "", errors.New("a failed submission has no failure")
-		}
-		return fmt.Sprintf("REPLY %d SUBMISSION failed failure=%s message=%s", id,
-			session.EnumNamesProcessingFailure[*failure], message), nil
 	case session.SubmissionDispositionSubmissionOutcomeUnknown:
 		unknown := new(session.SubmissionOutcomeUnknown)
 		if err := union(outcome.Disposition, unknown); err != nil {
@@ -1052,6 +1041,44 @@ func submissionLine(id uint64, outcome *session.SubmissionOutcome) (string, erro
 			session.EnumNamesOutcomeUncertainty[*cause], message), nil
 	}
 	return "", fmt.Errorf("undeclared submission disposition %d", outcome.DispositionType())
+}
+
+func submissionRowsLines(id uint64, part *session.SubmissionRowsPart) ([]string, error) {
+	if part.TotalResults() == 0 || part.TotalResults() > part.RowCount() ||
+		part.IncompleteLength() == 0 ||
+		uint64(part.Offset())+uint64(part.IncompleteLength()) > uint64(part.TotalResults()) {
+		return nil, errors.New("invalid submission row part counts")
+	}
+	lines := []string{fmt.Sprintf("REPLY %d SUBMISSION_ROWS rows=%d total=%d offset=%d",
+		id, part.RowCount(), part.TotalResults(), part.Offset())}
+	var previous uint32
+	for i := 0; i < part.IncompleteLength(); i++ {
+		entry := new(session.SubmissionRowOutcome)
+		if !part.Incomplete(entry, i) || entry.Result() == nil || entry.Row() >= part.RowCount() ||
+			(i > 0 && entry.Row() <= previous) {
+			return nil, errors.New("invalid submission row entry")
+		}
+		previous = entry.Row()
+		var cause string
+		switch *entry.Result() {
+		case session.SubmissionRowResultAckTimedOut:
+			cause = "ack_timed_out"
+		case session.SubmissionRowResultRejected:
+			cause = "rejected"
+		case session.SubmissionRowResultInterrupted:
+			if len(entry.Message()) != 0 {
+				return nil, errors.New("an interrupted row carries a message")
+			}
+			cause = "interrupted"
+		default:
+			return nil, fmt.Errorf("undeclared submission row result %d", *entry.Result())
+		}
+		if len(entry.Message()) > 256 {
+			return nil, errors.New("submission row message exceeds its bound")
+		}
+		lines = append(lines, fmt.Sprintf("ROW %d %s message=%s", entry.Row(), cause, text(entry.Message())))
+	}
+	return lines, nil
 }
 
 // downloadRequestLines renders the request of a backup download.
@@ -1416,6 +1443,12 @@ func serverLines(frame []byte, fields, keys []field) ([]string, error) {
 				return nil, err
 			}
 			return []string{line}, nil
+		case session.ReplyBodySubmissionRowsPart:
+			part := new(session.SubmissionRowsPart)
+			if err := union(value.Body, part); err != nil {
+				return nil, err
+			}
+			return submissionRowsLines(id, part)
 		case session.ReplyBodyCloseIngestorOutcome:
 			outcome := new(session.CloseIngestorOutcome)
 			if err := union(value.Body, outcome); err != nil {

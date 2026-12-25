@@ -3514,7 +3514,7 @@ one link to each owning node, opened by the first producer that needs it and sha
 producer it forwards there, so forwarding holds one stream per peer however many producers use it.
 Two opens racing for one owner start one link.
 
-The opening frame names the serving node and its sender heartbeat. The owner first returns
+The opening frame names the serving node, its receive-frame bound and its sender heartbeat. The owner first returns
 `LinkOpened` with its own heartbeat, before any producer answer or idle event. It refuses a link whose named node is
 not the peer it authenticated. Each forwarded producer then has a key the serving node assigns and
 never reuses within its process, so a late frame about an ended producer can never reach a later
@@ -3523,7 +3523,7 @@ ingestor, expected fields, credit, and the largest batch one submission may carr
 producer's `Submit` frames carrying the Arrow IPC
 bytes of each batch and its `Clear` frames, and finally `Close` or `Detach`. The owning node answers
 with `Opened` and the producer's description or `Refused` with its refusal, then the producer's
-`Admitting`, `Outcome` and `Admission` frames, and finally `Ended` with a reason or `Closed`. The
+`Admitting`, `Outcome`, `Rows` and `Admission` frames, and finally `Ended` with a reason or `Closed`. The
 serving node checked the committed domain, schedule and ingestor before it forwarded the open, so
 an owning node that runs no endpoint of the ingestor yet, as one that has not installed its domains
 again since it started, refuses it as `EndpointUnavailable` rather than classifying the endpoint
@@ -3537,6 +3537,14 @@ Frames of one producer keep their order in both directions, so its open precedes
 its outcomes, admission changes, and end follow the answer to its open. A batch travels at most once
 over the link, and the frames are validated and charged to the relay memory class like every other
 relay-pool operation.
+
+For an admitted batch with noncompleted rows, each `Rows` frame carries the producer and submission
+identities, the submitted row count, total entry count, and the offset of this part. Its ordered
+entries carry the original zero-based row index and the result code. Both nodes use the same
+bounded message for each failure code. The owning node sizes each part within its outbound relay
+encoded limit and the serving node's advertised receive bound. The first row fits inline in the
+frame envelope. The serving node keeps the cleared batch outstanding until the complete ordered
+table arrives. If the link is lost partway through the table, the batch's outcome is unknown.
 
 Every frame stays within what both nodes carry. The serving node encodes it within its own relay
 encoded limit (`--execution-relay-encoded-bytes`), and the owning node accepts it within its

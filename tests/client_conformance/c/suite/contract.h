@@ -861,15 +861,15 @@ static void test_boundary_public_enumeration_domains(void) {
     DOMAIN(nx_ack_window, NX_ACK_SEQUENTIAL, NX_ACK_PARALLEL);
     DOMAIN(nx_admission, NX_ADMISSION_OPEN, NX_ADMISSION_SUSPENDED);
     DOMAIN(nx_submission_result, NX_SUBMISSION_NOT_ADMITTED, NX_SUBMISSION_COMPLETED,
-        NX_SUBMISSION_PROCESSING_FAILED, NX_SUBMISSION_OUTCOME_UNKNOWN);
+        NX_SUBMISSION_ROW_OUTCOMES, NX_SUBMISSION_OUTCOME_UNKNOWN);
     DOMAIN(nx_submission_refusal, NX_REFUSAL_INVALID_BATCH, NX_REFUSAL_SUSPENDED, NX_REFUSAL_BUSY,
         NX_REFUSAL_DRAINING, NX_REFUSAL_PRODUCER_ENDED, NX_REFUSAL_CREDIT_EXCEEDED);
     DOMAIN(nx_batch_defect, NX_DEFECT_MALFORMED, NX_DEFECT_UNEXPECTED_MESSAGE,
         NX_DEFECT_COMPRESSED, NX_DEFECT_SCHEMA_MISMATCH, NX_DEFECT_NOT_ONE_BATCH,
         NX_DEFECT_TOO_MANY_ROWS, NX_DEFECT_TOO_LARGE, NX_DEFECT_INVALID_DATA);
-    DOMAIN(nx_processing_failure, NX_FAILURE_ACK_TIMED_OUT, NX_FAILURE_REJECTED);
-    DOMAIN(nx_submission_uncertainty, NX_UNCERTAINTY_INTERRUPTED, NX_UNCERTAINTY_OWNER_LOST,
-        NX_UNCERTAINTY_SESSION_LOST);
+    DOMAIN(nx_submission_row_result, NX_SUBMISSION_ROW_ACK_TIMED_OUT, NX_SUBMISSION_ROW_REJECTED,
+        NX_SUBMISSION_ROW_INTERRUPTED);
+    DOMAIN(nx_submission_uncertainty, NX_UNCERTAINTY_OWNER_LOST, NX_UNCERTAINTY_SESSION_LOST);
     DOMAIN(nx_inspection_column_scope, NX_INSPECTION_COLUMN_PARTITION, NX_INSPECTION_COLUMN_BRANCH,
         NX_INSPECTION_COLUMN_STATE, NX_INSPECTION_COLUMN_ORDERING_KEY,
         NX_INSPECTION_COLUMN_CORRELATION_KEY);
@@ -2652,16 +2652,29 @@ static void suite_failing_junction(nx_session *session, const char *prefix) {
     suite_completed(session, query);
 }
 
+static void suite_assert_rejected_rows(const nx_submission_outcome *outcome) {
+    REQUIRE(nx_submission_outcome_result(outcome) == NX_SUBMISSION_ROW_OUTCOMES);
+    REQUIRE(nx_submission_outcome_row_count(outcome) == 2);
+    REQUIRE(nx_submission_outcome_incomplete_count(outcome) == 2);
+    for (uint32_t expected = 0; expected < 2; ++expected) {
+        uint32_t row = UINT32_MAX;
+        nx_submission_row_result result = NX_SUBMISSION_ROW_ACK_TIMED_OUT;
+        const uint8_t *message = NULL;
+        size_t length = 0;
+        suite_check(nx_submission_outcome_row(outcome, expected, &row, &result, &message, &length));
+        REQUIRE(row == expected);
+        REQUIRE(result == NX_SUBMISSION_ROW_REJECTED);
+        REQUIRE(message != NULL && length > 0 && length <= 256);
+    }
+}
+
 /* Submits one batch to `<prefix>_in` and settles it. The junction's route logged the failure of
  * every row instead of acknowledging it, so the batch was admitted and its acknowledgement failed
  * as rejected downstream. */
 static void suite_submit_failing(nx_producer *producer, uint32_t first) {
     uint64_t submission = suite_submit(producer, suite_build(producer, first));
     nx_submission_outcome *outcome = suite_rejoin(producer, submission);
-    REQUIRE(nx_submission_outcome_result(outcome) == NX_SUBMISSION_PROCESSING_FAILED);
-    nx_processing_failure failure = NX_FAILURE_ACK_TIMED_OUT;
-    suite_check(nx_submission_outcome_failure(outcome, &failure));
-    REQUIRE(failure == NX_FAILURE_REJECTED);
+    suite_assert_rejected_rows(outcome);
     suite_drop(outcome);
     suite_check(nx_producer_close(producer, suite_deadline(120000)));
 }
@@ -2894,10 +2907,13 @@ static void test_b14_take_or_release_each_submission_and_read_its_outcome_class(
     nx_submission_outcome_message(outcome, &message, &message_len);
     REQUIRE(message_len == 0);
     nx_submission_refusal refusal = NX_REFUSAL_BUSY;
-    nx_processing_failure failure = NX_FAILURE_ACK_TIMED_OUT;
+    uint32_t row = UINT32_MAX;
+    nx_submission_row_result result = NX_SUBMISSION_ROW_ACK_TIMED_OUT;
     nx_submission_uncertainty uncertainty = NX_UNCERTAINTY_OWNER_LOST;
     suite_kind(nx_submission_outcome_refusal(outcome, &refusal), NX_ERROR_TYPE);
-    suite_kind(nx_submission_outcome_failure(outcome, &failure), NX_ERROR_TYPE);
+    REQUIRE(nx_submission_outcome_row_count(outcome) == 0);
+    REQUIRE(nx_submission_outcome_incomplete_count(outcome) == 0);
+    suite_kind(nx_submission_outcome_row(outcome, 0, &row, &result, NULL, NULL), NX_ERROR_TYPE);
     suite_kind(nx_submission_outcome_uncertainty(outcome, &uncertainty), NX_ERROR_TYPE);
     suite_check(nx_producer_pending(producer, NULL, NULL, 0, &count));
     REQUIRE(count == 0);
@@ -2928,9 +2944,7 @@ static void test_b14_take_or_release_each_submission_and_read_its_outcome_class(
                                     suite_deadline(120000), &settlement));
     REQUIRE(settlement == NX_SETTLEMENT_CONFIRMED);
     outcome = suite_rejoin(producer, submission);
-    REQUIRE(nx_submission_outcome_result(outcome) == NX_SUBMISSION_PROCESSING_FAILED);
-    suite_check(nx_submission_outcome_failure(outcome, &failure));
-    REQUIRE(failure == NX_FAILURE_REJECTED);
+    suite_assert_rejected_rows(outcome);
     // ANCHOR_END: submission_classes
     submission = suite_submit(producer, suite_build(producer, 1407));
     outcome = NULL;

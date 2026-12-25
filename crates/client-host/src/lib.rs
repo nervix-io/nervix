@@ -105,8 +105,8 @@ pub use state_change::{
     StateChangeFailure, StateChangeOperation, StateChangeReport,
 };
 pub use submission::{
-    BatchDefect, ProcessingFailure, SubmissionOutcome, SubmissionRefusal, SubmissionResult,
-    Uncertainty,
+    BatchDefect, SubmissionOutcome, SubmissionRefusal, SubmissionResult, SubmissionRow,
+    SubmissionRowResult, Uncertainty,
 };
 pub use suggestions::{CompletionKind, CompletionStatus, Suggestions};
 

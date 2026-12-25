@@ -192,7 +192,7 @@ codes!(settlement(host::Settlement) {Confirmed=1,StaleReference=2,WrongConsumer=
 codes!(reopen_reason(host::ReopenReason) {
     DomainStopped=1,EndpointRemoved=2,SchemaChanged=3,ContractChanged=4,GenerationChanged=5,ProtocolViolated=6,Refused=7,
 });
-codes!(submission_result(host::SubmissionResult) {NotAdmitted=1,Completed=2,ProcessingFailed=3,OutcomeUnknown=4});
+codes!(submission_result(host::SubmissionResult) {NotAdmitted=1,Completed=2,RowOutcomes=3,OutcomeUnknown=4});
 
 pub(crate) fn fields<'local>(
     env: &mut Env<'local>,
@@ -254,7 +254,7 @@ pub(crate) fn fields<'local>(
 
 codes!(submission_refusal(host::SubmissionRefusal) {InvalidBatch=1,Suspended=2,Busy=3,Draining=4,ProducerEnded=5,CreditExceeded=6});
 codes!(batch_defect(host::BatchDefect) {Malformed=1,UnexpectedMessage=2,Compressed=3,SchemaMismatch=4,NotOneBatch=5,TooManyRows=6,TooLarge=7,InvalidData=8});
-codes!(processing_failure(host::ProcessingFailure) {AckTimedOut=1,Rejected=2});
-codes!(uncertainty(host::Uncertainty) {Interrupted=1,OwnerLost=2,SessionLost=3});
+codes!(submission_row_result(host::SubmissionRowResult) {AckTimedOut=1,Rejected=2,Interrupted=3});
+codes!(uncertainty(host::Uncertainty) {OwnerLost=2,SessionLost=3});
 codes!(completion_status(host::CompletionStatus) {Ready=1,MissingContext=2,StaleContext=3,LookupFailed=4});
 codes!(completion_kind(host::CompletionKind) {Text=1,LocalDirectoryLookup=2});

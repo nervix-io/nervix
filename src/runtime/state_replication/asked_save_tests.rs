@@ -195,7 +195,7 @@ impl OwnedState {
         let rows = RestoredMaterializedSnapshot::open_relay(
             executor,
             &row(0).arrow_schema(),
-            RelayContainerSource::Sealed(SealedSource::borrowed(executor, &saved.payload)),
+            SealedSource::borrowed(executor, &saved.payload),
         )
         .await
         .assured("the saved rows open");

@@ -16,9 +16,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_models::{
-    LocalDatabase, LocalDatabaseOperation, LocalDatabaseStore, StateInspectionBranchSelection,
-};
+use nervix_models::{LocalDatabase, LocalDatabaseOperation, LocalDatabaseStore};
 
 use super::{lifecycle_offers::offered_branches, *};
 use crate::local_database::testing::RecordedFailures;
@@ -74,11 +72,7 @@ impl TwoBranches {
 /// Waits until `processor` has brought its branches back. It refuses to name them until then.
 async fn until_restored(processor: &RunningProcessor) {
     timeout(WAIT, async {
-        while processor
-            .inspected_branches(StateInspectionBranchSelection::All)
-            .await
-            .is_err()
-        {
+        while processor.inspected_branches().await.is_err() {
             sleep(Duration::from_millis(10)).await;
         }
     })

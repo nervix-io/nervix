@@ -1397,10 +1397,6 @@ function submissionLine(id: bigint, outcome: wire.SubmissionOutcome): string {
       );
       return `REPLY ${id} SUBMISSION not_admitted refusal=${wire.SubmissionRefusal[member(notAdmitted.refusal())]} message=${message}`;
     }
-    case wire.SubmissionDisposition.SubmissionFailed: {
-      const failed = member(outcome.disposition(new wire.SubmissionFailed()) as wire.SubmissionFailed | null);
-      return `REPLY ${id} SUBMISSION failed failure=${wire.ProcessingFailure[member(failed.failure())]} message=${message}`;
-    }
     case wire.SubmissionDisposition.SubmissionOutcomeUnknown: {
       const unknown = member(
         outcome.disposition(new wire.SubmissionOutcomeUnknown()) as wire.SubmissionOutcomeUnknown | null,
@@ -1410,6 +1406,28 @@ function submissionLine(id: bigint, outcome: wire.SubmissionOutcome): string {
     default:
       throw new Error(`undeclared submission disposition ${outcome.dispositionType()}`);
   }
+}
+
+function submissionRowsLines(id: bigint, part: wire.SubmissionRowsPart): string[] {
+  if (part.totalResults() === 0 || part.totalResults() > part.rowCount()
+      || part.incompleteLength() === 0 || part.offset() + part.incompleteLength() > part.totalResults()) {
+    throw new Error('invalid submission row part counts');
+  }
+  const lines = [`REPLY ${id} SUBMISSION_ROWS rows=${part.rowCount()} total=${part.totalResults()} offset=${part.offset()}`];
+  let previous = -1;
+  for (let index = 0; index < part.incompleteLength(); index += 1) {
+    const entry = member(part.incomplete(index));
+    const result = member(entry.result());
+    const message = bytesOf((encoding) => entry.message(encoding));
+    const causes = ['ack_timed_out', 'rejected', 'interrupted'];
+    if (entry.row() <= previous || entry.row() >= part.rowCount() || causes[result] === undefined
+        || message.length > 256 || (result === wire.SubmissionRowResult.Interrupted && message.length !== 0)) {
+      throw new Error('invalid submission row entry');
+    }
+    previous = entry.row();
+    lines.push(`ROW ${entry.row()} ${causes[result]} message=${text(message)}`);
+  }
+  return lines;
 }
 
 function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
@@ -1588,6 +1606,8 @@ function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
           return [
             submissionLine(id, member(reply.body(new wire.SubmissionOutcome()) as wire.SubmissionOutcome | null)),
           ];
+        case wire.ReplyBody.SubmissionRowsPart:
+          return submissionRowsLines(id, member(reply.body(new wire.SubmissionRowsPart()) as wire.SubmissionRowsPart | null));
         case wire.ReplyBody.CloseIngestorOutcome: {
           const outcome = member(reply.body(new wire.CloseIngestorOutcome()) as wire.CloseIngestorOutcome | null);
           const message = text(bytesOf((encoding) => outcome.message(encoding)));

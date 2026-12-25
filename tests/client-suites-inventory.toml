@@ -803,7 +803,7 @@ tier = "cluster"
 
 [[test]]
 host = "java"
-identity = "io.nervix.client.suite.ClusterTests#retriesKeepDeliveryIdentityAndRejectsReportProcessingFailure"
+identity = "io.nervix.client.suite.ClusterTests#retriesKeepDeliveryIdentityAndRejectionReportsItsRow"
 tier = "cluster"
 
 [[test]]

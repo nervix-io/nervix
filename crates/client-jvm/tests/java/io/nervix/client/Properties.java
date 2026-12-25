@@ -11,6 +11,25 @@ import java.util.List;
 
 /** Bounded valid cases driven by the registered Rust Bolero targets through an embedded JVM. */
 public final class Properties {
+    public static void submissionRows(Nervix.Submission submission) {
+        try (submission) {
+            var info = submission.info();
+            if (info.result() != Nervix.SubmissionResult.ROW_OUTCOMES
+                    || info.rowCount() != 5 || info.incomplete().size() != 3) {
+                throw new AssertionError("the submission must carry the three noncompleted rows");
+            }
+            var entries = info.incomplete();
+            if (entries.get(0).row() != 0 || entries.get(0).result() != Nervix.SubmissionRowResult.REJECTED
+                    || entries.get(0).message().isEmpty()
+                    || entries.get(1).row() != 2 || entries.get(1).result() != Nervix.SubmissionRowResult.ACK_TIMED_OUT
+                    || entries.get(1).message().isEmpty()
+                    || entries.get(2).row() != 4 || entries.get(2).result() != Nervix.SubmissionRowResult.INTERRUPTED
+                    || !entries.get(2).message().isEmpty()) {
+                throw new AssertionError("the JVM must preserve each index, result and diagnostic");
+            }
+        }
+    }
+
     private Properties() {}
     private static void require(boolean condition, String message) {
         if (!condition) throw new AssertionError(message);

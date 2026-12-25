@@ -549,7 +549,7 @@ exactly as described; the binding keeps no acknowledgement or reconnect state of
   it returns, and nothing is converted. `nx_producer_submit` waits for credit, checks the batch
   against the producer's schema and row limit, and returns the submission's identity;
   `nx_producer_rejoin` waits for its outcome and takes it, and `nx_submission_outcome_*` read its
-  class, typed cause and message. `nx_producer_pending` lists what the producer holds and
+  class, typed row results, and any batch-wide cause and message. `nx_producer_pending` lists what the producer holds and
   `nx_producer_release` lets a submission go. A host that writes canonical Arrow IPC itself submits
   it with `nx_producer_submit_ipc`, which copies it and leaves its checking to the server.
 - **Consuming.** `nx_consumer_next` returns a reference-counted `nx_delivery`: its identity,
@@ -600,8 +600,12 @@ takes unscaled words in native byte order, which `nx_decimal_words` writes from 
 
 A submission owns credit until its outcome is taken with `nx_producer_rejoin` or released with
 `nx_producer_release`. Cancelling a rejoin leaves that submission pending; use its original
-identity to wait again. Inspect Completed, NotAdmitted, ProcessingFailed and OutcomeUnknown as
-different classes, with their typed causes (B-14). A submission that was not sent when its session
+identity to wait again. Read the class with `nx_submission_outcome_result`. For
+`NX_SUBMISSION_ROW_OUTCOMES`, `nx_submission_outcome_row_count` gives the submitted count and
+`nx_submission_outcome_incomplete_count` gives the number of recorded entries. Read each entry with
+`nx_submission_outcome_row` to get its original zero-based index, cause and borrowed message. An
+index absent from the entries completed. The same functions and ownership rules apply in C++.
+See B-14 for the typed batch-wide refusal and uncertainty. A submission that was not sent when its session
 ended stays with its producer, which reopens the session for it without another call and sends it
 there.
 

@@ -321,11 +321,11 @@ public final class VocabularyTests {
         assertEquals(7, Nervix.ReopenReason.REFUSED.code());
 
         assertArrayEquals(new Nervix.SubmissionResult[] {
-            Nervix.SubmissionResult.NOT_ADMITTED, Nervix.SubmissionResult.COMPLETED, Nervix.SubmissionResult.PROCESSING_FAILED, Nervix.SubmissionResult.OUTCOME_UNKNOWN
+            Nervix.SubmissionResult.NOT_ADMITTED, Nervix.SubmissionResult.COMPLETED, Nervix.SubmissionResult.ROW_OUTCOMES, Nervix.SubmissionResult.OUTCOME_UNKNOWN
         }, Nervix.SubmissionResult.values());
         assertEquals(1, Nervix.SubmissionResult.NOT_ADMITTED.code());
         assertEquals(2, Nervix.SubmissionResult.COMPLETED.code());
-        assertEquals(3, Nervix.SubmissionResult.PROCESSING_FAILED.code());
+        assertEquals(3, Nervix.SubmissionResult.ROW_OUTCOMES.code());
         assertEquals(4, Nervix.SubmissionResult.OUTCOME_UNKNOWN.code());
 
         assertArrayEquals(new Nervix.SubmissionRefusal[] {
@@ -350,16 +350,20 @@ public final class VocabularyTests {
         assertEquals(7, Nervix.BatchDefect.TOO_LARGE.code());
         assertEquals(8, Nervix.BatchDefect.INVALID_DATA.code());
 
-        assertArrayEquals(new Nervix.ProcessingFailure[] {
-            Nervix.ProcessingFailure.ACK_TIMED_OUT, Nervix.ProcessingFailure.REJECTED
-        }, Nervix.ProcessingFailure.values());
-        assertEquals(1, Nervix.ProcessingFailure.ACK_TIMED_OUT.code());
-        assertEquals(2, Nervix.ProcessingFailure.REJECTED.code());
+        assertArrayEquals(new Nervix.SubmissionRowResult[] {
+            Nervix.SubmissionRowResult.ACK_TIMED_OUT, Nervix.SubmissionRowResult.REJECTED, Nervix.SubmissionRowResult.INTERRUPTED
+        }, Nervix.SubmissionRowResult.values());
+        assertEquals(1, Nervix.SubmissionRowResult.ACK_TIMED_OUT.code());
+        assertEquals(2, Nervix.SubmissionRowResult.REJECTED.code());
+        assertEquals(3, Nervix.SubmissionRowResult.INTERRUPTED.code());
+        var row = new Nervix.SubmissionRow(7, Nervix.SubmissionRowResult.REJECTED, "row rejected");
+        assertEquals(7, row.row());
+        assertEquals(Nervix.SubmissionRowResult.REJECTED, row.result());
+        assertEquals("row rejected", row.message());
 
         assertArrayEquals(new Nervix.Uncertainty[] {
-            Nervix.Uncertainty.INTERRUPTED, Nervix.Uncertainty.OWNER_LOST, Nervix.Uncertainty.SESSION_LOST
+            Nervix.Uncertainty.OWNER_LOST, Nervix.Uncertainty.SESSION_LOST
         }, Nervix.Uncertainty.values());
-        assertEquals(1, Nervix.Uncertainty.INTERRUPTED.code());
         assertEquals(2, Nervix.Uncertainty.OWNER_LOST.code());
         assertEquals(3, Nervix.Uncertainty.SESSION_LOST.code());
 
