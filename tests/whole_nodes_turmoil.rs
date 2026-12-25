@@ -5,6 +5,8 @@
 //! - **Depends on.** The complete server composition, native client, and the Turmoil scenario driver.
 //! - **Must not know.** The internal representation of the stores the restarted node reopens.
 
+#[path = "whole_nodes_turmoil/broken_transfer.rs"]
+mod broken_transfer;
 #[path = "whole_nodes_turmoil/credential_reload.rs"]
 mod credential_reload;
 #[path = "whole_nodes_turmoil/guest_replica.rs"]
@@ -39,6 +41,7 @@ use std::{
 };
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
+use broken_transfer::BrokenTransfer;
 use hostname_handover::HandoverFault;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{
@@ -510,6 +513,40 @@ fn whole_nodes_confirm_a_copy_again_once_its_owner_is_back() {
 }
 
 #[test]
+fn whole_nodes_ask_again_for_a_copy_whose_link_breaks_on_the_way() {
+    Scenario {
+        name: "a replica whose copy breaks off asks for it again without a new offer",
+        fault_plan: "let a second node take units, so that a deduplicator with four large keys \
+                     and no more input gets its first replica, cut the link under three copies in \
+                     a row while a part of each has arrived, let the next one complete, then \
+                     crash the owner and require the promoted replica to hold every key",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::BrokenTransfer(BrokenTransfer::ReplicaCopy))
+    });
+}
+
+#[test]
+fn whole_nodes_ask_again_for_a_moved_keys_state_whose_link_breaks_on_the_way() {
+    Scenario {
+        name: "a partition whose fetch of a moved key's state breaks off asks for it again",
+        fault_plan: "raise a partition count so that some tenants move to partitions on another \
+                     node, cut the link while a part of the first tenant's state has arrived, \
+                     mend it, then require a record of every tenant to pass and the transition to \
+                     end",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::BrokenTransfer(BrokenTransfer::MovedKey))
+    });
+}
+
+#[test]
 fn whole_nodes_keep_restarted_owner_checkpoints_across_a_partition_and_failover() {
     Scenario {
         name: "a replica follows the current history after its owner restarts behind a broken link",
@@ -887,6 +924,7 @@ enum Check {
     Barrier(BarrierFault),
     ReplicaFreshness,
     ReturnedOwner,
+    BrokenTransfer(BrokenTransfer),
     RestartedOwnerHistory,
     FormerOwnerHistory,
     GuestReplica,
@@ -1199,6 +1237,7 @@ impl Fixture {
             | Check::Placement
             | Check::ReplicaFreshness
             | Check::ReturnedOwner
+            | Check::BrokenTransfer(_)
             | Check::RestartedOwnerHistory
             | Check::FormerOwnerHistory
             | Check::GuestReplica
@@ -1294,7 +1333,10 @@ impl Fixture {
         }
         if matches!(
             check,
-            Check::ReplicaFreshness | Check::RestartedOwnerHistory | Check::FormerOwnerHistory
+            Check::ReplicaFreshness
+                | Check::BrokenTransfer(BrokenTransfer::ReplicaCopy)
+                | Check::RestartedOwnerHistory
+                | Check::FormerOwnerHistory
         ) {
             // Checkpoints are saved every second until the scenario stops them. A replica never
             // asks its owner on its own, so it holds only what its owner offers.
@@ -1305,6 +1347,9 @@ impl Fixture {
                 None,
             )
             .map_err(|report| io::Error::other(report.into_error()))?;
+        }
+        if let Check::BrokenTransfer(_) = check {
+            settings.peer_receive.bulk_window_bytes = Some(broken_transfer::ACCEPTED_AHEAD);
         }
         if check == Check::GuestReplica {
             // The engine's preemption quantum passes in real time. Within the scenario it never
@@ -1466,6 +1511,26 @@ async fn exercise(
         }
         Check::ReturnedOwner => {
             return returned_owner::returned_owner_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+            )
+            .await;
+        }
+        Check::BrokenTransfer(BrokenTransfer::ReplicaCopy) => {
+            return broken_transfer::broken_copy_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+            )
+            .await;
+        }
+        Check::BrokenTransfer(BrokenTransfer::MovedKey) => {
+            return broken_transfer::broken_claim_plan(
                 trace,
                 [&first, &second, &third],
                 &faults,
@@ -5672,10 +5737,20 @@ async fn retirement_fault_plan(
     for tenant in RETIREMENT_KEYS {
         publish_keyed(&reader, &domain, tenant, 2).await?;
     }
+    wait_for_retired_transition(&reader).await?;
+    trace.record(
+        "observer",
+        "the transition retired on the owner's answer to the current leader",
+    );
+    Ok(())
+}
+
+/// Waits until the first change of `by_tenant`'s partition count has ended.
+async fn wait_for_retired_transition(client: &Client) -> io::Result<()> {
     timeout(READY, async {
         loop {
             consume_budget().await;
-            if let Ok(outcome) = command(&reader, "DESCRIBE PARAMETRIZER by_tenant;").await
+            if let Ok(outcome) = command(client, "DESCRIBE PARAMETRIZER by_tenant;").await
                 && outcome.message.contains("partition epoch: 2")
                 && !outcome.message.contains("previous partitions")
             {
@@ -5685,12 +5760,7 @@ async fn retirement_fault_plan(
         }
     })
     .await
-    .map_err(|_| io::Error::other("the partition transition never retired"))?;
-    trace.record(
-        "observer",
-        "the transition retired on the owner's answer to the current leader",
-    );
-    Ok(())
+    .map_err(|_| io::Error::other("the partition transition never retired"))
 }
 
 /// Sends one record of `tenant` with `seq` through the keyed client producer, and waits for its

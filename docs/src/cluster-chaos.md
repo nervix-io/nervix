@@ -273,6 +273,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/observed-handoff.plexus`, `fixtures/generate-observed-handoff.jq` | The [observed-handoff](#observed-handoff) domain's graph and its burst records: a Kafka reader with one instance for each of its topic's 32 partitions, and one record for every partition in each burst |
 | `fixtures/moved-partition.plexus`, `fixtures/generate-moved-partition.jq` | The [moved-partition](#moved-partition) domain's graph and its payments: a deduplicator behind an acknowledged and an unacknowledged source, and one payment for each new customer, every customer a branch of its own |
 | `fixtures/moved-rows.plexus`, `fixtures/generate-moved-rows.jq` | The [moved-rows](#moved-rows) domain's graph and its orders: a materialized relay that remembers the first order of every customer, a junction that names each second order after it, and a first and a second order for each customer, every customer a branch of its own |
+| `fixtures/interrupted-copy.plexus`, `fixtures/generate-interrupted-copy.jq` | The [interrupted-copy](#interrupted-copy) domain's graph and its payments: an acknowledged source, a deduplicator that remembers each payment by a key of 8 KiB, and an emitter, none of them with branches |
 | `fixtures/paused-subscriber.plexus`, `fixtures/generate-paused-subscriber.jq` | The [paused-subscriber](#paused-subscriber) domain's graph, a Kafka reader, the relay a client follows and an emitter of the same records, and its numbered records |
 | `fixtures/traded-keys.plexus`, `fixtures/generate-traded-keys.jq` | The graph and the burst readings of [traded-keys](#traded-keys) and [new-keys](#new-keys): a window over two readings of each customer under a parametrizer of four partitions, an emitter that delivers each reading to the topic partition numbered like the parametrizer partition its key lies in, and 192 customers for each source whose keys take every way between four and six partitions and lie evenly in twelve, a quarter of them early and the others late |
 | `fixtures/grown-topic.plexus`, `fixtures/generate-grown-topic.jq` | The [grown-topic](#grown-topic) domain's graph and its orders: a parametrizer whose partitions follow a Kafka topic, a junction where a short order waits and a long one passes, a deduplicator that remembers every order of each customer, a row for each customer, and five rounds of orders from 64 customers, each with the partition of the topic it is written to |
@@ -356,10 +357,11 @@ A run needs a Linux Docker host with the following.
   mounts it into Pumba's container, after checking Pumba's version and its access with a dry run.
 - **Network fault support.** The partition, degraded-link, former-owner, backup-fault,
   restore-fault, graceful-stop, relocated-chain, stopped-confirmations, observed-handoff,
-  moved-partition, moved-rows, hostname-handover and kept-records scenarios, the `owner-partition`
-  and `voter-partition` faults and mixed instability need a kernel that offers the `prio`, `sfq` and
-  `netem` queueing disciplines and `iptables` inside container network namespaces. Each run proves
-  this on the worker before it starts; see [Network Preflight](#network-preflight).
+  moved-partition, moved-rows, interrupted-copy, hostname-handover and kept-records scenarios, the
+  `owner-partition` and `voter-partition` faults and mixed instability need a kernel that offers the
+  `prio`, `sfq` and `netem` queueing disciplines and `iptables` inside container network namespaces.
+  Each run proves this on the worker before it starts; see [Network
+  Preflight](#network-preflight).
   - GitHub-hosted `ubuntu-24.04` workers qualify once the job has loaded `sch_prio`, `sch_sfq` and
     `sch_netem`. The repository's CI shards run on them, and their job loads those modules before it
     pulls the image and stops the shard there when the kernel cannot provide one.
@@ -473,10 +475,10 @@ inspection where a verdict depends on them:
 
 | Setting | Default deployment | Changed for |
 | --- | --- | --- |
-| Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `replaced-owner`, `returned-replica`, `--fault owner-pause` and other `--fault voter-pause` deployments outside `domain-time`; 1 second for the one refused process of `prerequisite-refusal` |
-| Node unavailability timeout | 10 seconds | 15 seconds for `pause-resume`, `replaced-owner`, `returned-replica`, `--fault owner-pause` and `--fault voter-pause`; 30 seconds for `paused-subscriber`; 2 minutes for `moved-branch --fault holder-crash` |
+| Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `replaced-owner`, `returned-replica`, `interrupted-copy`, `--fault owner-pause` and other `--fault voter-pause` deployments outside `domain-time`; 1 second for the one refused process of `prerequisite-refusal` |
+| Node unavailability timeout | 10 seconds | 15 seconds for `pause-resume`, `replaced-owner`, `returned-replica`, `interrupted-copy`, `--fault owner-pause` and `--fault voter-pause`; 30 seconds for `paused-subscriber`; 2 minutes for `moved-branch --fault holder-crash` |
 | Raft snapshot entry threshold, covered log entries retained | 10,000; 1,000 | 64; 16 for `stale-follower` |
-| State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful`, `database-failure` and `lifetimes`; 1 second and one replica for `wasm-replica-loss` and `wasm-reset-owner-loss`; 1 second for `returning-branch` and `moved-branch`; 1 second and one replica for `replaced-state`; 1 hour and one replica for `replaced-owner` and `returned-replica`; one replica for `restore-fault` and `restore-volume` |
+| State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful`, `database-failure` and `lifetimes`; 1 second and one replica for `wasm-replica-loss`, `wasm-reset-owner-loss` and `interrupted-copy`; 1 second for `returning-branch` and `moved-branch`; 1 second and one replica for `replaced-state`; 1 hour and one replica for `replaced-owner` and `returned-replica`; one replica for `restore-fault` and `restore-volume` |
 | Branch expiration scan | The option's default, 30 seconds | 1 hour for `replaced-owner` and `returned-replica` |
 | Command retry validity | 15 minutes | 3 minutes for `restore-fault --fault reclamation-owner-crash` |
 | Interconnect relay receive bound | The executor's encoded relay limit | 8,192 bytes, node by node, for `capability-roll` |
@@ -555,7 +557,7 @@ take. Besides the scenarios the table names for it, [held-rows](#held-rows) take
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-rate-limit`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `cbor-decimal`, `window-terminal`, `returning-branch`, `moved-branch`, `replaced-owner`, `returned-replica`, `replaced-state`, `relocated-chain`, `observed-handoff`, `moved-partition`, `moved-rows`, `traded-keys`, `new-keys`, `grown-topic`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `iceberg-commit-drop`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `kept-records`, `wasm-replica-loss`, `wasm-reset-owner-loss`, `crowded-relays`, `many-rows` and `crowded-links` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-rate-limit`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `cbor-decimal`, `window-terminal`, `returning-branch`, `moved-branch`, `replaced-owner`, `returned-replica`, `replaced-state`, `relocated-chain`, `observed-handoff`, `moved-partition`, `moved-rows`, `interrupted-copy`, `traded-keys`, `new-keys`, `grown-topic`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `iceberg-commit-drop`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `kept-records`, `wasm-replica-loss`, `wasm-reset-owner-loss`, `crowded-relays`, `many-rows` and `crowded-links` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 `hostname-handover` takes `--expect-failure` as well; [its section](#hostname-handover) shows the
 command.
@@ -610,6 +612,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-observed-handoff` | The option rules of [observed-handoff](#observed-handoff), its record generator, the transaction it makes, the changes that count as exercised, and its verdict on an exact ledger, a stalled reader whose change was reported as failed, a record delivered twice, a committed change reported as failed although its records arrived, and a change refused before its commit |
 | `just test-chaos-moved-partition` | The option rules of [moved-partition](#moved-partition), its record generator, the node it reads from a drain's answer, the drains that count as exercised, and its verdict on an exact ledger, customers whose second payment passed after their first one or instead of it, a payment that never arrived, one delivered twice, one no source accepted, a refused drain and a negative answer to a source |
 | `just test-chaos-moved-rows` | The option rules of [moved-rows](#moved-rows), its order generator and the orders its output must hold, where it places the graph, the statements of its change, the partitions it reads from a parametrizer's description, the drains that count as exercised, when the change counts as ended, and its verdict on an exact ledger, customers whose row was lost, a row another order replaced, a missing order, one delivered twice, a refused drain, a change that stays open and a negative answer to the source |
+| `just test-chaos-interrupted-copy` | The option rules of [interrupted-copy](#interrupted-copy), its record generator, the part it gives each node by who leads the cluster, how it reads where the deduplicator runs and what a node received, the cuts that count, and its verdict on an exact ledger, a replica that gave its copy up, one that gave up while it already held a whole copy, payments that passed twice, and a payment that never arrived |
 | `just test-chaos-traded-keys` | The option rules of [traded-keys](#traded-keys), its record generator and the keys two partitions trade, the pairs it expects from accepted readings, when a described change counts as ended, the placement the run relies on, and its verdict on exact ledgers, partitions that wait for each other, a change that never ends, a reading delivered twice, a reading that left its former partition, and a window that lost its row |
 | `just test-chaos-new-keys` | The option rules of [new-keys](#new-keys), the partitions its late customers lie in, how it reads from the cluster status which partitions a drain moved, the order of its steps and where they end, and its verdict on new customers who wait for good |
 | `just test-chaos-grown-topic` | The option rules of [grown-topic](#grown-topic), its deployment overlay, its record generator, how a [placed burst](#burst-loads) reaches the partitions its lines name, when a description of the parametrizer shows that it follows the topic, that the first orders wait and that the change ended, and its verdict on an exact ledger, customers who were forgotten one way round or both, customers whose row is lost or replaced, an order delivered twice, an order that left another partition, orders that never arrive and a change that never ends |
@@ -895,6 +898,10 @@ containers keep their routes. Five scenarios install rules that are not a partit
 - [Observed Handoff](#observed-handoff) and [Moved Partition](#moved-partition) delay every node's
   egress toward the two other nodes with one netem rule on each node. The broker and the CLI keep
   their speed.
+- [Interrupted Copy](#interrupted-copy) delays the egress of one follower toward the other one with
+  one netem rule while it copies a state there, and drops everything the other one sends back with a
+  second rule, on that node's own interface, for 15 seconds at a time. The leader's links to both
+  stay whole.
 - [Kept Records](#kept-records) delays the egress of one follower toward the two other nodes with one
   netem rule, while it alters its ingestor.
 
@@ -1233,6 +1240,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
 | `moved-partition` | 3 | None; 25 ms on every link between two nodes while `DRAIN NODE` moves the partition that owns the branches of a stream, three times | 1 s, and before every drain a burst of 400 new customers' payments per source, all of them sent again at the end | 180, 1,200 s |
 | `moved-rows` | 3 | None; 180 ms on the link from the leader to a follower while a declared parametrizer goes from 4 to 12 partitions and `DRAIN NODE` moves the new partitions of a materialized relay from the leader to that follower | 1 s, and a burst of an order for each of 4,000 customers before the change and after it | 180, 1,800 s |
+| `interrupted-copy` | 3 | The link between a deduplicator's node and its replica drops while the replica's first copy is on its way, and again under each further copy that starts, up to four times; then SIGKILL of the deduplicator's node, with one state replica | 1 s, and a burst of 4,000 payments before the first copy, all of them sent again after the loss with 200 new ones | 180, 1,200 s |
 | `traded-keys` | 1 or 3 | None; a declared parametrizer goes from four to six partitions and back, so that two pairs of partitions take keys over from each other | 1 s, and bursts of one reading for each of 384 customers from an acknowledged and an unacknowledged source before and after each change | 180, 1,200 s |
 | `new-keys` | 3 | None; a declared parametrizer goes from four to twelve partitions, and once the change ended `DRAIN NODE` empties the node with most of the first four | 1 s, and bursts from the same two sources: readings of 96 customers before the change, after it and after the drain, and then of 288 customers no partition knows | 180, 1,200 s |
 | `grown-topic` | 1 or 3 | None; a Kafka topic goes from four to eight partitions, and an inherited parametrizer follows it while the orders of every customer arrive from two partitions | 1 s, and five bursts of an order for each of 64 customers, one before the topic grew and four after it | 180, 1,200 s |
@@ -5149,6 +5157,76 @@ observations, the accepted, expected and delivered ledgers and the counter evide
 test-chaos-moved-rows` checks the option rules, the order generator, where the graph is placed, how
 the partitions are read, the drains that count as exercised and the verdict without Docker.
 
+### Interrupted Copy
+
+```bash
+just chaos run interrupted-copy --image nervix:al2023
+just chaos run interrupted-copy --image <image of the base revision> \
+  --expect-failure payments-forgotten,copy-abandoned
+```
+
+This is the chaos reproduction of [State Replication: Ask again for a copy or a moved branch's state
+when the connection breaks on the way](https://app.clickup.com/t/1k5v1m79atb). A second node, the
+replica, keeps a copy of what a deduplicator remembers, and takes over when the deduplicator's node
+is lost. When the link between the two broke while the copy was on its way, the replica logged one
+warning and waited for the owner's next offer. An owner offers what changed, so without new input no
+offer came. Both nodes were connected again within seconds, and the replica still had nothing when
+the owner was lost later on.
+
+**The graph.** `fixtures/interrupted-copy.plexus` runs in its own domain, `chaos_interrupted`. An
+acknowledged Kafka source feeds a deduplicator that drops repeated payments, and an emitter delivers
+the others. Nothing in the domain has branches. The deduplicator remembers each payment by a key of
+8,192 bytes, so 4,000 payments make a state of at least 32,768,000 bytes, about thirty times what a
+node accepts ahead of a reader. The source, the relay it fills and the emitter run on the cluster's
+leader throughout. The deduplicator runs on one of the followers, the owner, together with the relay
+it fills, and a placement rule keeps these two together. One state replica is configured.
+
+**The cuts.** At first only the owner takes new units, so the deduplicator has no replica:
+
+1. The deduplicator sees all 4,000 payments. No payment comes in from here on until the owner is
+   lost.
+2. The owner's egress toward the other follower is delayed by 700 ms, which stretches a copy to about
+   half a minute. Then `UNCORDON NODE` lets that follower take new units. Graph nodes that have to run
+   together get a replica as soon as a node can take one, so it becomes the replica and starts to copy
+   what the deduplicator remembers.
+3. Once 262,144 bytes of a copy have arrived, the replica's egress toward the owner drops everything
+   for 15 seconds. The nodes run with the 15-second unavailability timeout, so each gives a
+   connection up after at most 11.25 silent seconds. The next copies that start are cut the same
+   way, up to four in all, and the run goes on as soon as no copy starts within a minute.
+4. The delay heals, and both nodes report each other connected. The run waits up to a minute for a
+   whole copy.
+5. SIGKILL takes the owner, and the replica takes the deduplicator over. Every payment is sent a
+   second time, and 200 new ones with them. Then the owner starts again.
+
+The leader reaches both followers throughout, so neither leaves the cluster while the link between
+them is cut, and nothing moves. The run cuts more than one copy because an offer that arrives while a
+copy is on its way makes the replica copy once more after it. A single cut could leave a replica
+that gives up with a whole copy.
+
+**The verdict.** Every cut must have ended a connection that carried a part of a copy, and no copy
+may have arrived whole while the run cut them. A run without that did not exercise the transfer and
+fails as an observation failure. The verdict (`verify-interrupted-copy.jq`) is strict:
+
+| Symptom | When |
+| --- | --- |
+| `copy-abandoned` | Both nodes were connected again, and the replica still received no whole copy. The verdict names the cuts and the bytes that arrived after the last one |
+| `payments-forgotten` | A payment's second one passed, so the replica took over without it. The verdict counts these payments and names up to twenty |
+| `missing-records`, `duplicate-records`, `changed-records`, `unexpected-records` | The first payment of a number, the new ones included, did not pass exactly once with its content, or a payment the source did not accept passed |
+| `negative-acknowledgements`, `emitter-failures` | A [negative-outcome counter](#negative-acknowledgements) of the scenario's source or its emitter rose |
+
+**On the base revision.** On a developer worker, the run against the image of the base revision cut
+two copies: the first one, and the one that an offer still waiting for the replica made it start. Of
+each, about 5 MB of the 32 MB had arrived. No third copy started, and no byte came within a minute
+after both nodes were connected again. After the loss the deduplicator started from nothing, and all
+4,000 payments passed a second time.
+
+`interrupted-copy/` holds the nodes' parts, one record per cut in `cuts.ndjson` with the metrics it
+was read from in `cut-N/`, what arrived after the last cut in `copy.json`, the deduplicator's
+description and the cluster's status at each step, the evidence of the loss in `loss/`, the accepted
+and delivered ledgers, the counter evidence and the faults' evidence. `just
+test-chaos-interrupted-copy` checks the option rules, the record generator, the nodes' parts, what is
+read from the status and the metrics, the cuts that count and the verdict without Docker.
+
 ### Traded Keys
 
 ```bash
@@ -6705,8 +6783,9 @@ Two kinds of violation are handled differently:
   - partitions: `results/partition-findings.ndjson`
   - the recovery, backup-fault, fresh-cluster restore, stateful, domain-time, mixed, graceful-stop,
     stopped-intake, stopped-poll, stopped-requests, stopped-confirmations, observed-handoff,
-    moved-partition, moved-rows, paused-subscriber, state-defaults, slow-replica, kept-connections,
-    kept-records, crowded-relays, many-rows, crowded-links and node-settings scenarios:
+    moved-partition, moved-rows, interrupted-copy, paused-subscriber, state-defaults, slow-replica,
+    kept-connections, kept-records, crowded-relays, many-rows, crowded-links and node-settings
+    scenarios:
     `results/recovery-findings.ndjson`
   - the hostname-handover scenario: `results/recovery-findings.ndjson` too
   - degraded links: `degraded/findings.ndjson`
@@ -6806,7 +6885,7 @@ Each run writes bounded evidence under `ARTIFACTS/RUN_ID/`, by default `target/c
 | `traffic/` | Accepted input, observed output, every Kafka end-offset read, the output-boundary polls, consumer groups, load timestamps and producer results |
 | `results/` | The verdicts: the scenario's result and progress, the ledger, the output boundary, load pacing, container images, a diagnostic run's evidence verdict, `finding.json`, and the symptoms of a scenario whose verdict names them, `symptoms.json`. Also the verifier self-check's output, `verifier-self-test.txt`, and in a run of a suite the record it adopted, `verifier-self-check.json` |
 | `diagnostics/` | The live event recording and its bounds, container inspection, Compose logs (a fresh-cluster restore adds `fresh-compose-ps.json` and `fresh-compose.log` for its second project), the image-package and startup-status records, preflight and healing records, cleanup output. Also `verifier-self-test/`, the evidence of a [verifier self-check](#the-verifier-self-check) that did not pass or left something behind |
-| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-owner/`, `returned-replica/`, `replaced-state/`, `observed-handoff/`, `moved-partition/`, `moved-rows/`, `traded-keys/`, `new-keys/`, `grown-topic/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `iceberg-commit-drop/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `kept-connections/`, `kept-records/`, `wasm-replica-loss/`, `wasm-reset-owner-loss/`, `crowded-relays/`, `many-rows/`, `crowded-links/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
+| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-owner/`, `returned-replica/`, `replaced-state/`, `observed-handoff/`, `moved-partition/`, `moved-rows/`, `interrupted-copy/`, `traded-keys/`, `new-keys/`, `grown-topic/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `iceberg-commit-drop/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `kept-connections/`, `kept-records/`, `wasm-replica-loss/`, `wasm-reset-owner-loss/`, `crowded-relays/`, `many-rows/`, `crowded-links/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
 | `node-launch/` | A node-settings run's launch settings: each node's `settings.env` and every change to them in `changes.ndjson` |
 | `hostname-handover/` | A [hostname-handover](#hostname-handover) run's plan, routes, posts, answers, installed revisions and verdict |
 | `deadlock/` | A diagnostic run's per-node evidence files, their inspections and qualifications, in `node-N/` for the run's nodes and `fresh-N/` for a fresh-cluster restore's |
@@ -7044,7 +7123,7 @@ shards:
 | 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21; `database-failure-consensus-volume` (`--fault consensus-volume`) 20 |
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20; `returning-branch` 15; `replaced-state` 12 |
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23; `moved-rows` 12; `credential-renewal` 8 |
-| 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20; `iceberg-commit-drop-1` 8; `held-rows` 12 |
+| 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20; `iceberg-commit-drop-1` 8; `held-rows` 12; `interrupted-copy` 15 |
 | 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20; `backup-moving-keys` 12; `node-file-failure` 12 |
 | 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22; `stateful-3-owner-restart-then-crash` 12 |
 | 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24; `new-keys` 12; `stopped-requests-1` 12; `returned-replica` 15 |
@@ -7123,6 +7202,14 @@ A few soak entries need explanation:
   one of the lightest, with 12 minutes. On a busy developer worker, runs took about four minutes
   without the verifier self-check, which a suite runs once for every entry. The first runs on the CI
   worker measure it again.
+- **`interrupted-copy`.** The chaos reproduction of [State Replication: Ask again for a copy or a
+  moved branch's state when the connection breaks on the
+  way](https://app.clickup.com/t/1k5v1m79atb), so a replica that gives its copy up when the link
+  breaks cannot return unnoticed. It joins shard 15, one of the lightest, with 15 minutes. On a busy
+  developer worker, a run against the image of the base revision took twelve and a half minutes, six
+  and a half of them for the verifier self-check that a suite runs once for every entry, and two for
+  copies that never come there. The first runs on the CI worker against the image of the fix measure
+  it again.
 - **`moved-branch`.** The chaos reproduction of [Partition moves: Ask the holder to forget a claimed
   key only after the claimant has persisted a lifecycle that names
   it](https://app.clickup.com/t/1k5v1m793x6), so a partition change that loses readings when a node

@@ -82,6 +82,10 @@ pub(super) use offered_claims::{OfferedKey, TakenOffer};
 #[path = "processor_partition_moves_shuttle_tests.rs"]
 mod shuttle_tests;
 
+#[cfg(test)]
+#[path = "processor_claim_fetch_tests.rs"]
+mod claim_fetch_tests;
+
 /// The branches of one processor unit, each live or released to the unit claiming it.
 pub(super) type ProcessorBranches = BranchRegistry<Option<BranchKey>, ProcessorBranchSlot>;
 
@@ -778,7 +782,14 @@ impl ProcessorPartitionMoves {
                         nervix_primitives::expect_lint!(
                             nervix::lifecycle_call,
                             "a claim moves one key's state between units once per key and epoch",
-                            runtime.claim_processor_key(&subject, &transition, state, &key, time)
+                            runtime.claim_processor_key(
+                                &subject,
+                                &transition,
+                                state,
+                                &key,
+                                time,
+                                &ended
+                            )
                         )
                     }
                 )
@@ -2105,7 +2116,8 @@ impl Runtime {
     /// Claims `key` for the claimant `subject` names, whose unit executes in `transition`: asks its
     /// holder to release it at `time`, fetches each released checkpoint over the bulk pool and
     /// installs it under the claimant's placement as that placement's newest revision. A branch that
-    /// the holder's partition goes on with after all stays there, and the holder resumes it.
+    /// the holder's partition goes on with after all stays there, and the holder resumes it. `ended`,
+    /// the end of the claimant's moves, ends a fetch that waits for a connection to the holder.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2120,6 +2132,7 @@ impl Runtime {
         state: RuntimeStateKind,
         key: &BranchKey,
         time: PartitionReleaseTime,
+        ended: &CancellationToken,
     ) -> error_stack::Result<ClaimedKey, PartitionClaimError> {
         let (released, start) = match self.request_partition_release(subject, key, time).await? {
             PartitionClaimOutcome::NotHeld => return Ok(ClaimedKey::Absent),
@@ -2184,13 +2197,15 @@ impl Runtime {
                     &checkpoint.snapshot,
                 )
             };
-            // A fetch that fails on the way is requested again by the transport, once a
-            // connection to the holder can carry it; the holder keeps what it released until this
-            // unit asks it to forget.
+            // A fetch whose connection is lost is requested again by the transport, once another
+            // connection to the holder can carry it. The holder keeps what it released until this
+            // unit asks it to forget. Nobody waits for the key any more once this unit's moves
+            // ended.
             let received = match self.inner.remote_dispatcher.load_full() {
                 Some(dispatcher) if !self.is_local_node(&holder_owner) => {
                     dispatcher
                         .retry_stream::<nervix_interconnect::FetchStateCheckpoint>(&holder_owner)
+                        .ended_by(ended)
                         .until_answered(receive)
                         .await
                 }
