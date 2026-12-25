@@ -265,8 +265,9 @@ impl PeerRuns {
                 return standing;
             }
             nervix_primitives::select! {
-                () = changed => {}
+                biased;
                 () = owner.closed.cancelled() => return PeerRunStanding::Ended,
+                () = changed => {}
             }
         }
     }

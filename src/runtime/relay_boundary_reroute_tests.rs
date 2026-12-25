@@ -36,7 +36,9 @@ use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling},
     runtime::{
         remote_dispatch::RemoteDispatchError,
-        test_fixtures::{attach_loopback_cluster_over, connect_transports},
+        test_fixtures::{
+            attach_loopback_cluster_over, connect_transports, receiver_run::ReceiverRun,
+        },
     },
     runtime_ack::{AckCompletion, AckOutcome, AckSet},
 };
@@ -810,7 +812,7 @@ async fn a_batch_whose_owner_left_before_it_granted_it_follows_the_route_that_re
 /// grant, exactly once, as soon as it lists this node as well.
 #[nervix_primitives::test]
 async fn a_batch_whose_owner_left_before_it_granted_it_goes_to_that_owner_when_it_returns() {
-    let (runtime, services, mut owner) = runtime_forwarding_to_a_live_owner().await;
+    let (runtime, services, owner) = runtime_forwarding_to_a_live_owner().await;
     let (batch, _acks, _completion) = acknowledged_batch();
     let forward =
         forward_to_an_owner_that_leaves_before_it_grants(&runtime, &services, &owner, batch).await;
@@ -823,19 +825,23 @@ async fn a_batch_whose_owner_left_before_it_granted_it_goes_to_that_owner_when_i
         .assured("attaching the loopback cluster attaches the dispatcher")
         .interconnect
         .clone();
-    owner.transport.replace_live_nodes(&BTreeSet::from([
-        sending.node_id().clone(),
-        owner.transport.node_id().clone(),
-    ]));
     connect_transports(&sending, &owner.transport);
-    let held = owner.hold_next().await;
-    assert_eq!(held.admission.admit(), RelayAdmissionDecision::Admitted);
+    let mut returned = ReceiverRun {
+        transport: owner.transport,
+        received: owner.received,
+    };
+    returned.hear_from(&sending);
+    returned.admit_next_batch().await;
     timeout(HANG_GUARD, forward)
         .await
         .expect("the delivery ends once its owner admitted the batch")
         .expect("the delivery task joins")
         .expect("the owner that returned admits the batch");
-    owner.stop_with_nothing_more().await;
+    assert!(
+        returned.received.try_recv().is_err(),
+        "the batch reaches the owner once"
+    );
+    returned.stop().await;
 }
 
 /// A delivery whose owner left and that no route change or return of that owner ever lets carry

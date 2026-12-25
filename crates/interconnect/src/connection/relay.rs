@@ -1142,9 +1142,20 @@ impl TransportState {
                 // metadata's charge is given back and is taken again as a part of the operation's;
                 // the connection's stream places bound the metadata meanwhile.
                 drop(metadata_memory);
+                let started = Instant::now();
                 let settled = self
                     .settled_standing(&relay_owner, peer_epoch, held_until, &mut respond)
                     .await?;
+                debug!(
+                    target: "nervix_relay_admission",
+                    source_node = %attempt.channel.peer_node_id,
+                    domain = %grant.metadata.domain,
+                    relay = %grant.metadata.relay,
+                    delivery = ?grant.delivery,
+                    ?settled,
+                    elapsed = ?started.elapsed(),
+                    "relay grant waited for live membership to list its sender"
+                );
                 let Some(settled) = settled else {
                     return Ok(());
                 };

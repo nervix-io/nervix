@@ -622,7 +622,8 @@ impl RunningJunctions {
 
     /// Starts the relays and the first junction, once for each tenant where `partition_on` owns the
     /// partition of their branches. The second junction, which reads the relay `between`, runs on
-    /// node-2, and the test takes in what reaches that node.
+    /// node-2, and the test takes in what reaches that node. This node has heard from node-2 and
+    /// from no other node.
     async fn start_with_a_reader_on_another_node(
         partition_on: Option<&'static str>,
     ) -> (Self, ReceiverRun) {
@@ -649,6 +650,10 @@ impl RunningJunctions {
         let (here, outcomes) = connected("node-1").await;
         let (transport, received) = connected("node-2").await;
         connect_transports(&here, &transport);
+        here.replace_live_nodes(&BTreeSet::from([
+            here.node_id().clone(),
+            transport.node_id().clone(),
+        ]));
         let domain = domain("default");
         let scheduled = layout.schedule(&domain);
         let runtime = node_running_over(Runtime::default(), here, &domain, scheduled).await;
@@ -1215,12 +1220,24 @@ enum NotHeardYet {
     ThisNode,
     /// The reader's node has not heard from the one that wakes up.
     TheReadersNode,
+    /// Neither has heard from the other, and the reader's node hears last.
+    BothNodes,
+}
+
+impl NotHeardYet {
+    fn by_this_node(self) -> bool {
+        matches!(self, Self::ThisNode | Self::BothNodes)
+    }
+
+    fn by_the_readers_node(self) -> bool {
+        matches!(self, Self::TheReadersNode | Self::BothNodes)
+    }
 }
 
 /// This node was frozen, and the cluster gave every part of it to node-3. As it wakes, it applies
 /// that change before it and the node of the reader behind the relay `between` list each other
-/// again: either this node has not heard from any other one yet, or the reader's node has not heard
-/// from this one. The first junction lets its row go and ends, and the relay's owner, which ends as
+/// again: this node has not heard from any other one yet, the reader's node has not heard from this
+/// one, or both. The first junction lets its row go and ends, and the relay's owner, which ends as
 /// well, is the row's only way to that reader. The row gets there once, as soon as both nodes list
 /// each other. That also holds for the row of a tenant, whose branch this node then has in no list
 /// any more: node-3 owns the partition too, and is not heard from.
@@ -1228,24 +1245,32 @@ enum NotHeardYet {
 #[nervix_primitives::test]
 async fn a_row_of_a_node_that_wakes_up_waits_until_it_and_its_readers_node_list_each_other(
     #[values(None, Some("node-1"))] partition_on: Option<&'static str>,
-    #[values(NotHeardYet::ThisNode, NotHeardYet::TheReadersNode)] not_heard_yet: NotHeardYet,
+    #[values(
+        NotHeardYet::ThisNode,
+        NotHeardYet::TheReadersNode,
+        NotHeardYet::BothNodes
+    )]
+    not_heard_yet: NotHeardYet,
 ) {
     let (junctions, mut reader) =
         RunningJunctions::start_with_a_reader_on_another_node(partition_on).await;
     let held = junctions.send("incoming", 1).await;
     junctions.until_the_junctions_hold_every_row().await;
 
-    match not_heard_yet {
-        NotHeardYet::ThisNode => junctions.wake_up_alone(&reader),
-        NotHeardYet::TheReadersNode => reader.lose_every_other_node(),
+    if not_heard_yet.by_this_node() {
+        junctions.wake_up_alone(&reader);
+    }
+    if not_heard_yet.by_the_readers_node() {
+        reader.lose_every_other_node();
     }
     let taken_after_a_while = async {
-        sleep(Duration::from_millis(500)).await;
-        match not_heard_yet {
-            NotHeardYet::ThisNode => junctions.hear_from(&reader),
-            NotHeardYet::TheReadersNode => {
-                reader.hear_from(&junctions.dispatcher().interconnect);
-            }
+        if not_heard_yet.by_this_node() {
+            sleep(Duration::from_millis(500)).await;
+            junctions.hear_from(&reader);
+        }
+        if not_heard_yet.by_the_readers_node() {
+            sleep(Duration::from_millis(500)).await;
+            reader.hear_from(&junctions.dispatcher().interconnect);
         }
         reader.admit_next_batch().await
     };

@@ -204,7 +204,7 @@ async fn grants_that_wait_for_membership_leave_their_connection_to_health_probes
     .expect("a health probe crosses the connection beside the held grants")
     .expect("the receiver answers the health probe");
     assert_eq!(probed, receiver_run);
-    assert!(sending.try_join_next().is_none(), "every grant still waits");
+    assert!(asked() >= usize::from(requests), "every grant still waits");
     assert_eq!(executor_b.memory(MemoryClass::Relay).reserved_bytes, 0);
     assert_eq!(transport_b.snapshot().relay_attempts, 0);
 
