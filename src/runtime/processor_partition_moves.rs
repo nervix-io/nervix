@@ -931,12 +931,7 @@ impl ProcessorPartitionMoves {
         let stored = self.lifecycle.await_claim(since);
         nervix_primitives::task::spawn(async move {
             if stored.reached().await {
-                nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "the units with older copies of a key this unit located here forget it once",
-                    forgets.forget(key, since, holders)
-                )
-                .await;
+                forgets.forget(key, since, holders).await;
             }
         });
     }

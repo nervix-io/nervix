@@ -15,13 +15,6 @@
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
-#![cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "each key a unit claimed is forgotten once by every other unit that has a copy"
-    )
-)]
 
 use std::collections::VecDeque;
 
@@ -59,6 +52,13 @@ pub(super) struct ClaimedKeyForgets {
     pub(super) ended: CancellationToken,
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "each key a unit claimed is forgotten once by every other unit that has a copy"
+    )
+)]
 impl ClaimedKeyForgets {
     /// Has each of `holders`, one after another, forget `key`, which the claimant's lifecycle names
     /// from revision `since` on. One that fails for good keeps the ones after it from being asked:

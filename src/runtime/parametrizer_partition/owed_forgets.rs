@@ -311,14 +311,10 @@ impl WithheldForgets {
                 continue;
             };
             let taken = TakenOver::within(registry, since);
-            let confirmed = nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "one wait at a time for the registry revision that names the keys a partition \
-                 took over",
-                self.runtime
-                    .until_replicas_hold(&taken, WhileMissing::Wait, &self.unended),
-            )
-            .await;
+            let confirmed = self
+                .runtime
+                .until_replicas_hold(&taken, WhileMissing::Wait, &self.unended)
+                .await;
             if confirmed.is_none() {
                 // The runtime publishes no schedule any more.
                 std::future::pending::<()>().await;
