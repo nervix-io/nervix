@@ -56,14 +56,16 @@ fn window() -> NodeRef {
 /// to `outgoing`, all on node-1.
 ///
 /// With a `fate` this is the schedule a change commits, which replaces the junction as well: it
-/// reads `spare` from then on. So the swap holds `totals`, and ends the window before it does.
+/// reads `spare` from then on. So the swap holds `totals`, and ends the window before it does. An
+/// altered window sends the rows it has no room for to `spare`: only an arm that sends to another
+/// relay than before has the window replaced, and any other new arm takes effect while it runs.
 fn schedule(domain: &DomainName, mode: AckMode, fate: Option<Fate>) -> ScheduledDomain {
     let mode = match mode {
         AckMode::Attached => "ATTACHED",
         AckMode::Detached => "DETACHED",
     };
     let arms = match fate {
-        Some(Fate::Altered) => "ON LIMIT ERROR LOG",
+        Some(Fate::Altered) => "ON LIMIT ERROR SEND TO spare SET seq = input.seq",
         Some(Fate::TakenOver) | None => "",
     };
     let spare = if fate.is_some() { ", spare" } else { "" };

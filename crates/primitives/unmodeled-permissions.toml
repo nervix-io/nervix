@@ -156,7 +156,11 @@ path = "src/runtime/state_store/durability_shuttle_tests.rs"
 reason = "Each record must change in the same scheduling step as the operation it records, so recording adds no scheduling point."
 
 [[permission]]
-items = ["sync::atomic::AtomicBool", "sync::atomic::AtomicUsize", "sync::atomic::Ordering"]
+items = [
+  "sync::atomic::AtomicBool",
+  "sync::atomic::AtomicUsize",
+  "sync::atomic::Ordering",
+]
 limit = "The records observe how many batches the processor is done with, and whether its guest let go of a row, and never synchronize the swap's wait; the queue, the work counts, the flushes and the wakeups under test are modeled."
 owner = "The Shuttle checks of a swap's wait until the processors it ends are empty."
 path = "src/runtime/swap_stops/emptying_shuttle_tests.rs"
