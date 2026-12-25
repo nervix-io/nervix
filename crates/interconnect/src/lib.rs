@@ -131,9 +131,11 @@ pub use partition_transition::{
     AwaitedUnitHoldings, BranchClaimRequest, ChangedUnitHoldings, PartitionCatalogKey,
     PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimSubject,
     PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionHoldingsRequest,
-    PartitionHoldingsResponse, PartitionKeyLocation, PartitionTransitionAnswer,
-    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PartitionTransitionRequest,
-    PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
+    PartitionHoldingsResponse, PartitionKeyLocation, PartitionKeyOfferEnd,
+    PartitionKeyOfferRequest, PartitionKeyOfferResponse, PartitionReleaseTime,
+    PartitionTransitionAnswer, PartitionTransitionDrainRequest, PartitionTransitionDrainStatus,
+    PartitionTransitionRequest, PartitionTransitionResponse, ProcessorClaimRequest,
+    ProcessorForgetRequest, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
     StateClaimRequest, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
@@ -151,7 +153,7 @@ pub use request::{
     ApplicationHealthProbe, DomainClockAttachReceipt, DomainClockAttachRequest,
     HandlerRegistrationError, InterconnectDuplexRequest, InterconnectRequest,
     InterconnectStreamRequest, RemoteRequestFailure, RequestContext, RequestError, RequestFitError,
-    RequestSubquota, StreamHandlerError, StreamingResponse,
+    RequestStream, RequestSubquota, StreamHandlerError, StreamingResponse, UnansweredRequests,
 };
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
 pub use retry::{LinkState, PeerRetry, PeerRunChanges, RetryEnd, Undelivered};
@@ -1454,6 +1456,12 @@ impl Transport {
         node: ClusterNodeName,
         broken: nervix_primitives::sync::CancellationToken,
     ) {
+        const {
+            assert!(
+                matches!(M::STREAM, RequestStream::Own),
+                "a joint stream is leased for many requests, so no one request arms its break"
+            );
+        }
         self.inner
             .break_link_on_next_request_for_test(node, M::NAME, broken);
     }
@@ -1702,6 +1710,25 @@ impl Transport {
         self.inner.register_outbound_target(node_id, endpoint);
     }
 
+    /// Take `target`'s address as the one `node_id` announced for itself in an exchange that
+    /// authenticated it.
+    ///
+    /// While membership holds the node live and dialling its registered endpoint does not lead to
+    /// it, its pool dials this address too, and authenticates the node there against the same
+    /// endpoint. An address announced for an endpoint the node is not registered at changes
+    /// nothing.
+    pub fn note_announced_address(&self, node_id: &ClusterNodeName, target: &PeerTarget) {
+        self.inner.note_announced_address(node_id, target);
+    }
+
+    /// Take `target`'s address as the one gossip lists `run` at. The pool uses it as
+    /// [`Self::note_announced_address`] describes, unless it already knows where the node's present
+    /// run is reached: an earlier run than the one it knows of changes nothing, and neither does any
+    /// run while gossip does not list the address the node announced itself.
+    pub fn note_reported_address(&self, run: &ClusterNodeIdentity, target: &PeerTarget) {
+        self.inner.note_reported_address(run, target);
+    }
+
     /// Add `node_id`'s pool target at `endpoint` only when the node has no target, and return the
     /// endpoint the node is dialled at afterwards: `endpoint`, or the one it already had. Unlike
     /// [`Self::register_outbound_target`], this never moves a node, so restoring the route to an
@@ -1887,6 +1914,9 @@ pub enum TransportError {
     },
     #[error("connection to {0} is closed")]
     Closed(NodeEndpoint),
+    /// The report beneath names what ended the stream for every request on it.
+    #[error("the stream this request shared with others ended before its answer")]
+    JointStreamEnded,
     #[error("peer handshake is invalid: {0}")]
     InvalidHandshake(String),
     /// A refused stream opening: the status the peer answered and its diagnostic text. The text is
@@ -2021,6 +2051,7 @@ impl TransportError {
             | Self::DeadlinePassed { .. }
             | Self::BulkReceiveWindowRefused { .. }
             | Self::Closed(_)
+            | Self::JointStreamEnded
             | Self::RemoteRejected { .. }
             | Self::RelayGrant(_)
             | Self::RelayGrantRefused(_)
@@ -2062,6 +2093,15 @@ impl TransportError {
                 *status == http::StatusCode::SERVICE_UNAVAILABLE.as_u16()
             }
             Self::Http2(error) => error.reason() == Some(h2::Reason::REFUSED_STREAM),
+            _ => false,
+        }
+    }
+
+    /// Whether the peer reset the stream this failed on. A peer does so to a stream of its own once
+    /// nobody there waits for what the stream still owes it.
+    pub(crate) fn is_peer_reset(&self) -> bool {
+        match self {
+            Self::Http2(error) => error.is_reset() && error.is_remote(),
             _ => false,
         }
     }

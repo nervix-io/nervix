@@ -46,6 +46,7 @@ Usage:
   just chaos run state-defaults --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run slow-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-result --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run cbor-decimal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-terminal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-branch --image IMAGE [--nodes 1|3] [--fault cluster-restart|holder-crash]
@@ -70,6 +71,7 @@ Usage:
   just chaos run kept-records --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run crowded-relays --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run many-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run crowded-links --image IMAGE --binding-image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run crowded-sender --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run hostname-handover --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run mixed-instability --image IMAGE [--seed N] [--duration 30m] [--policy POLICY]
@@ -259,6 +261,7 @@ correlator-comparison  Burst loads of orders from an acknowledged and an unackno
                        EVALUATION error for each payment whose comparison fails
                        topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 window-result  A failed window calculation beside a good result, with exact output ledgers
+cbor-decimal   A CBOR payment and its float readings cross a Kafka relay unchanged
                and source replay checks for acknowledged and unacknowledged Kafka input (three-node)
 inferencer-errors  Good and invalid model inputs from two Kafka sources on three nodes.
                    Both score destinations and the inferencer's own error ledger are exact.
@@ -279,9 +282,10 @@ returning-branch  A window branch that returns after its key's former branch end
                   every node that leaves a list of branches older than the returning branch's saved
                   window, judged by an exact result ledger (one-node, three-node by default)
 moved-branch  Branches that a partition count change moves to new partitions, and a crash of every
-              node, or of the former partitions' node alone, before the partitions' next regular
-              save, judged by an exact result ledger and by the branches every partition says it
-              holds (one-node, three-node by default)
+              node, after which the last of three starts late, or of the former partitions' node
+              alone, before the partitions' next regular save, judged by an exact result ledger, by
+              the branches every partition says it holds and by the nodes a leader gave up
+              (one-node, three-node by default)
 replaced-owner  A window whose node is paused until another one replaces it, which returns as the
                 replica of its successor and takes over again once that one is lost, judged by an
                 exact result ledger (three-node)
@@ -360,6 +364,10 @@ many-rows  A small server hands on a batch of 800,000 small records, more than i
            records with lists, larger than it can take at once, from an unacknowledged, an
            acknowledged and another unacknowledged Kafka source, judged strictly: every record
            exactly once and no negative acknowledgement (three-node)
+crowded-links  A client on another node confirms deliveries and submits batches to a server whose memory
+               for what other servers send is taken, judged strictly: every confirmation and every
+               submission answered, and every record exactly once (three-node)
+               requires --binding-image of the product source revision
 crowded-sender  A small server sends a large batch to each of sixteen relays on another small server
                 at once over a link held to 32 Mbit/s, from an acknowledged and an unacknowledged Kafka
                 source, more than its memory for deliveries holds while the receiver takes two at a
@@ -421,7 +429,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | replaced-owner | replaced-state | observed-handoff | moved-partition | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-sender)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | replaced-state | observed-handoff | moved-partition | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             slow-replica)

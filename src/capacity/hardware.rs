@@ -32,7 +32,13 @@ const NVML_LIBRARY: &str = "libnvidia-ml.so.1";
 /// The model of this host's first CPU, as the operating system reports it. Every CPU of one host
 /// is one model in practice; the first stands for them.
 pub fn detect_cpu_model() -> Detected<PropertyText> {
-    let mut system = sysinfo::System::new();
+    let mut system = match sysinfo::System::new() {
+        Ok(system) => system,
+        Err(error) => {
+            debug!(%error, "sysinfo could not initialize the CPU probe");
+            return Detected::Undetected(UndetectedReason::DetectionFailed);
+        }
+    };
     system.refresh_cpu_list(sysinfo::CpuRefreshKind::nothing());
     let Some(cpu) = system.cpus().first() else {
         return Detected::Undetected(UndetectedReason::NotReported);
@@ -198,7 +204,12 @@ mod tests {
     fn the_host_probes_answer_a_value_or_why_there_is_none() {
         match detect_cpu_model() {
             Detected::Value(model) => assert!(!model.as_str().is_empty()),
-            Detected::Undetected(reason) => assert_eq!(reason, UndetectedReason::NotReported),
+            Detected::Undetected(reason) => {
+                assert!(matches!(
+                    reason,
+                    UndetectedReason::NotReported | UndetectedReason::DetectionFailed
+                ));
+            }
         }
         let gpus = detect_gpus();
         assert_eq!(gpus.count(), gpus.devices().len());

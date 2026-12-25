@@ -372,9 +372,9 @@ impl RemoteDispatcher {
     /// [`Self::delivers_whole`] says so.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(
-            reason = "the delivery's sender puts its encoded rows into the payload its route sends"
-        )
+        nervix::dispatch(reason = "the delivery's owner supplies how the encoded body, the \
+                                   records and the channel position become its relay payload; \
+                                   it builds that value and waits for nothing")
     )]
     pub(super) async fn prepare_delivery(
         &self,
@@ -642,9 +642,9 @@ impl RemoteDispatcher {
     /// as the ones counted here, and so does the body's length.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(
-            reason = "the delivery's sender puts the counted rows into the payload its route sends"
-        )
+        nervix::dispatch(reason = "the delivery's owner supplies how a body, records and a \
+                                   channel position become its relay payload; it builds the \
+                                   value whose question is counted and waits for nothing")
     )]
     async fn question_len(
         &self,

@@ -330,6 +330,7 @@ fn bolero_postgres_conflict_plan() {
                 let PostgresTableEmitterConfig {
                     table: opened_table,
                     columns: opened_columns,
+                    decimals,
                     conflict_action,
                     batch: opened_batch,
                 } = PostgresTableEmitterPlan {
@@ -340,9 +341,10 @@ fn bolero_postgres_conflict_plan() {
                     conflict_action: policy.clone(),
                     batch,
                 }
-                .connector_config();
+                .connector_config(Vec::new());
                 assert_eq!(opened_table, table);
                 assert_eq!(opened_columns, mapping.columns);
+                assert!(decimals.is_empty());
                 assert_eq!(opened_batch, batch);
                 let read_back = match conflict_action {
                     PgAction::None => Declared::None,
@@ -436,9 +438,10 @@ fn bolero_mysql_conflict_plan() {
                 let MySqlTableEmitterConfig {
                     table,
                     columns,
+                    decimals,
                     conflict_action,
                     batch,
-                } = plan.connector_config();
+                } = plan.connector_config(Vec::new());
                 let read_back = match conflict_action {
                     MySqlAction::None => Declared::None,
                     MySqlAction::DoNothing => Declared::DoNothing,
@@ -446,6 +449,7 @@ fn bolero_mysql_conflict_plan() {
                 };
                 assert_eq!(table, plan.table);
                 assert_eq!(columns, plan.mapping.columns);
+                assert!(decimals.is_empty());
                 assert_eq!(batch, plan.batch);
                 assert_eq!(read_back, plan.conflict_action);
             }

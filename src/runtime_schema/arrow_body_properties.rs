@@ -326,6 +326,7 @@ async fn check_damaged_outcome(
                 matches!(
                     failure.current_context(),
                     ArrowBodyError::Decode { .. }
+                        | ArrowBodyError::DecimalOutsideDigits { .. }
                         | ArrowBodyError::Framing { .. }
                         | ArrowBodyError::TooManySections { .. }
                         | ArrowBodyError::NoSection

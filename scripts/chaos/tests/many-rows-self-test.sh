@@ -161,11 +161,11 @@ planned_status() {
 }
 cli_command() { printf '%s\n' "${status_answer}"; }
 status_answer="$(planned_status)"
-many_rows_placed "${case_dir}" || fail 'a graph on its planned nodes does not count as placed'
+planned_graph_placed chaos_many_rows many_rows_plan "${case_dir}" || fail 'a graph on its planned nodes does not count as placed'
 status_answer="$(planned_status | sed '/name=many_rows_to_small owner=/s/node-3/node-2/')"
-! many_rows_placed "${case_dir}" || fail 'a relay on another node counts as placed'
+! planned_graph_placed chaos_many_rows many_rows_plan "${case_dir}" || fail 'a relay on another node counts as placed'
 status_answer="$(planned_status | grep -v 'name=many_rows_acked ')"
-! many_rows_placed "${case_dir}" || fail 'a graph without one of its sources counts as placed'
+! planned_graph_placed chaos_many_rows many_rows_plan "${case_dir}" || fail 'a graph without one of its sources counts as placed'
 unset -f cli_command
 
 # --- What each source handed on --------------------------------------------------------------------

@@ -212,7 +212,9 @@ operation budget and ordered address-attempt policy are owned by `nervix-dns` an
 outbound connector transports; an attempt's lookup may take the whole of its deadline, and
 interconnect retains its socket and peer failure classification.
 The first address that accepts carries the TLS handshake, HTTP/2 and the connection hello, inside
-the same deadline; a failure there fails the attempt. The advertised host stays the TLS server
+the same deadline; a failure there fails the attempt. After a failed attempt the slot can also dial
+the address its peer announced, as [When A Peer's Name Does Not Lead To
+It](#when-a-peers-name-does-not-lead-to-it) describes. The advertised host stays the TLS server
 name, which the peer's certificate must name, and the authority of every request on the connection;
 a literal IPv6 host is written in brackets there. A bootstrap exchange is the one exception: it
 dials the exact seed address it was given, and the node it authenticates is dialled there until
@@ -231,8 +233,64 @@ backoff, the attempt is counted with reason `resolution` in
 `nervix_interconnect_connection_failures_total`, and the failure is logged at `debug` as
 `interconnect pool connection failed` with the peer's node, endpoint, pool class and slot. Only
 outbound pool connections are counted; the startup lookups and the bootstrap exchange are not. A
-peer whose name does not resolve stays a health target, and its probes fail as they would for a peer
-that cannot be reached.
+peer whose name does not resolve stays a health target. Unless it is reached at the address it
+announced, its probes fail as they would for a peer that cannot be reached.
+
+### When A Peer's Name Does Not Lead To It
+
+A peer can run while its name leads somewhere else. A node that asked for the name just before the
+peer's container existed was told that there is no such name, and a node that knew the peer before
+it moved was given the address the peer has left, where nobody or another server may answer now.
+The resolver keeps such an answer for its TTL, and a name server on the way can keep it too. So a
+pool slot has a second way to its peer: the address the peer announced.
+
+A node names its gossip identity address, the first address its own advertised endpoint resolved to
+as it started, in every gossip exchange it opens. The node that receives the exchange has
+authenticated its sender, and notes the address for the sender's endpoint. It also notes the address
+gossip lists for the peer's newest live run. In a large cluster it can take a restarted peer longer
+to open an exchange with a given node than it takes the other members to pass on where the peer runs
+now. They can pass on an earlier run too, so a node tells the runs apart:
+
+- What the peer says itself always counts.
+- An address gossip lists counts for a later run than the one gossip listed before.
+- An address the peer said itself stands until gossip lists a run there. After that it gives way to
+  a later run, and to no other.
+
+The name has the first dial of every connection, and is dialled exactly as if there were no second
+way: with the same questions to the name servers, setup deadline, retry back-off and failure
+reasons. Once an attempt by name has failed without trying the announced address, the slot dials
+that address beside the name, for as long as membership holds the peer live:
+
+- A dial to the announced address is a connection attempt of its own, with a whole connection setup
+  deadline and without a lookup. It checks the peer's certificate, node identity and hello against
+  the same endpoint as a dial by name. An address that belongs to another server by now costs
+  failed dials, and that server is never taken for the peer.
+- The first dial that sets a connection up ends the other. When that was the one to the announced
+  address, the slot logs it at `info`, with the peer's node, endpoint and address, the pool class and
+  the slot: `reached a peer at the address announced for it, because its advertised name did not lead
+  to it`.
+- Failed dials to the announced address pause on a retry back-off of their own. When another address
+  is announced meanwhile, it is dialled at once, in place of the earlier one, and its pauses start
+  from the first delay.
+- Failed dials of both ways are counted in `nervix_interconnect_connection_failures_total` and
+  logged at `debug`, each with its own reason, so a name that does not resolve goes on being counted
+  with reason `resolution`.
+
+A committed member that is not live is dialled by its name alone. It keeps its target for as long
+as it is a member, and its last address may belong to somebody else by then. So a node that was cut
+off from all the others for so long that neither side holds the other live comes back by name only:
+while no name leads from one side to the other, they stay apart.
+
+A node holds what a peer announced in memory only, with the peer's registration. New credentials
+keep it, and so does every health round that goes on dialling the peer. A peer registered at another
+endpoint starts without one. A node that is no member yet keeps its registration only once gossip
+lists its endpoint: until then every health round drops it, and the node's next exchange registers
+it anew.
+
+A name server that never answers takes an attempt's whole setup deadline, five seconds by default,
+so only then does the announced address have its first dial. A node whose own hosts file sends its
+advertised name to a loopback address, as some distributions do with `127.0.1.1`, announces an
+address no other node can use, and is reached by its name alone.
 
 ## Peer Identity And Authentication
 
@@ -741,7 +799,9 @@ command's replicated result carries, the stop report with one count of an entity
 node's teardown cut, the replicated command that calls off or forces through a waiting
 operation with the outcome its own record keeps, and the replicated commands that install and
 rotate the cluster's continuation secret, together with the `ROTATE CONTINUATION SECRET` statement
-the replicated command records keep.
+the replicated command records keep. The current fingerprint also covers the offer of a branch key by
+the unit that holds it outside its partition, and the time at which a holder releases a branch, which
+can be only while it is at rest.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
@@ -770,8 +830,9 @@ retry policy's optional `GIVE UP AFTER`, the client emitter description a forwar
 receives with that limit, and the dataflow node status that says whether an emitter's retried
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
 the partition-transition holdings question and its answer with each unit's held, claiming, waiting
-and claimed key counts, the two claim requests of a partition transition with the release of one key
-and the forget of several, the
+and claimed key counts, the four claim requests of a partition transition with the release of one
+key and the forget of several, the [joint streams](#joint-streams) that two of them travel on, with
+their numbered requests, withdrawals and answers, the
 `branch_publication` request with the revision a change follows and its answer with the revision a
 follower holds, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an
 entity gate's drain with the hold it asks about, a paused domain's with the revision that paused it,
@@ -917,7 +978,7 @@ every kind of command that others wait for:
 
 | Use | Reserved slots | What its answer may wait for |
 | --- | ---: | --- |
-| Claims on a processor's or a relay's state | 32 | The branch's last work: its activity reports, and room in the next relay for its output. For a forget also a save on the node that answers |
+| Claims on a processor's or a relay's state | 32 | For a processor's release, the branch's last work: its activity reports, and room in the next relay for its output. For a forget, a save on the node that answers |
 | Shared commands, among them branch placements and activity reports | 32 | A claim of the partition's owner on another partition, and what the owner tells its followers |
 | Claims of one partition's owner on another partition | 32 | What the other partition's owner tells its followers |
 | What a partition's owner tells its followers | 32 | The pages of the owner's complete table |
@@ -936,16 +997,26 @@ Units](#awaited-materialized-units) and [Awaited Partition Holdings](#awaited-pa
 send no command before they answer: their owners wait only for what their own node announces. So
 they take shared slots, at most one each per pair of nodes, and need no row of their own.
 
-Two commands wait for more than that:
+Two commands wait for more than that, and neither can keep a slot from what it waits for:
 
 - A stopping node asks its leader to drain it. The answer comes once the drain has ended, and the
   drain can use every kind of command above. The node sends one such request at a time, so it holds
   one shared slot and leaves the others to the drain.
-- A claim on a processor's state waits until the branch's last output has room in the next relay. The
-  processor that reads this relay takes no input while it waits for claims of its own, so the claims
-  of two processors in a row can wait for each other's slots. [Partition moves: Let two processors in
-  a row fetch the state of their moved branches at the same
-  time](https://app.clickup.com/t/1k5v1m796t7) closes this gap.
+- A release of a processor's key waits until the branch's last output has room in the next relay. The
+  processor that reads this relay may take no input until a claim of its own is answered, and that
+  claim is a command of the same kind. If each release held a slot, those of the first processor
+  could hold all of them, and the claim that makes room could never be sent. So all releases from one
+  node to another share one [joint stream](#joint-streams), and one slot. However many wait there,
+  the next one leaves at once. A domain's graph has no loops, so the release of the last processor in
+  a row waits for no other claim. It ends first, and the room it makes ends the ones before it.
+
+A processor's unit takes its steps in the order they arrive, so a forget can wait behind a release,
+and both can wait for a [planned move](data-plane-concurrency.md#moving-a-parametrizer-partition):
+a unit that holds a batch until such a move has ended takes no step before. A forget that a claim
+waits for, because an outdated copy of the key must go before its latest state is taken over,
+therefore travels with the releases. The forgets that follow a claim, for which only the end of the
+transition waits, share a joint stream of their own. It leaves at most 32 of them unanswered, and the
+others wait on their own node.
 
 Each reserved kind but the pages has as many slots as there are shared ones, so every placement a
 connection carries can have its own claim and its own news to followers in motion. Whoever owns a
@@ -967,7 +1038,15 @@ while an encoding or a decoding waits for room. Every peer brings its own connec
 capacity for each subquota follows the peers it has, and a slow peer holds back only the requests
 sent to it. Nothing bounds how many callers wait for slots: each waiter holds only its own message,
 as a job waiting for a worker of the executor does. Every admitted request is counted in flight by
-direction and subquota until it resolves.
+direction and subquota until it resolves. The requests of a [joint stream](#joint-streams) share one
+slot instead, and that stream encodes one request and decodes one answer at a time.
+
+An [offer of a partition key](data-plane-concurrency.md#keys-whose-records-never-arrive) keeps its
+shared management slot until the receiving unit has installed the key or given it up. A node has one
+offer under way per domain, and the claim an offer starts uses the Commands and bulk pools, so held
+offers never take a slot their own claims need. No step of a claim waits for an offer, so an offer
+stands above every row of the Commands table and closes no circle. A key whose encoded offer exceeds
+the management payload bound is not offered. It moves with its next record.
 
 These reserved slots mean that ordinary management traffic cannot consume the capacity required to
 resolve already-started relay work or determine whether a peer is healthy.
@@ -1018,6 +1097,16 @@ A connection stops granting stream leases the moment it begins to drain, whether
 the transport is shutting down. A lease checks for the drain only after it holds its slot, so it
 either returns that slot at once or was granted before the drain began and is one the drain waits
 for. The drain completes when every leased slot has returned, or the connection ends.
+
+A connection also stops granting leases once its peer takes no new stream on it. A peer does so when
+it replaces its credentials, when the connection's certificate expires, or when it stops: it sends an
+HTTP/2 GOAWAY and finishes the streams it already carries. HTTP/2 tells this only to whoever opens a
+stream, so the first opening that fails reports it to the connection's slot. The slot dials the next
+connection after its usual first pause, while the refused one drains beside it. An answer still owed
+on the refused connection can wait for a request that only the next connection can carry, so the slot
+never waits for the drain. For the same reason a joint stream checks before each request it sends
+whether its connection still takes new streams, and leaves the later requests to a stream on the next
+one.
 
 The accepting node binds connections by authenticated peer, traffic class and pool slot. A later
 binding from the same peer run can take the serving place while the predecessor finishes every
@@ -1110,6 +1199,7 @@ and its decoding for as long as the request lives. Each protocol's waits end as 
 | Protocol | What its frames wait for | What ends the wait |
 |---|---|---|
 | Typed request | The caller's encoding of the request, the peer's reading and decoding of it, the peer's encoding of the answer and the caller's reading and decoding of it | The caller's reset; the connection's end; the deadline the caller named |
+| Request on a joint stream | The same frames, one request and one answer of the stream at a time. The caller first waits for its turn where the kind limits how many requests go unanswered | The caller leaving, which withdraws its request at the peer; the stream's end; the deadline the caller named |
 | Connection handshake | The dialing node's hello and the accepting node's reading of it, then the accepting node's answer, accepted or refused, and the dialing node's reading of it | The dialing node's setup deadline, which closes the connection |
 | Relay admission status and cancellation | The sender's query, the receiver's reading of it, the watermark charge of a cancellation that fences a position the receiver never granted, the receiver's status and the sender's reading of it | The sender's reset; the connection's end |
 | Relay grant | The sender's grant request, the receiver's reading of it and the whole charge of the operation it grants, then the receiver's disposition and the sender's reading of it | The sender's reset; the connection's end; the wait the sender declared, its delivery's admission bound, after which the receiver answers a capacity refusal |
@@ -1146,12 +1236,18 @@ The reasons, protocol by protocol:
   says so, and the refusal answers it before any of it is read. A grant the receiver
   issued already holds its relay memory, so losing its answer would leave the grant held until the
   sender reconciles the indeterminate attempt.
+- **Requests on a joint stream.** A finished answer waits for its turn without a charge, and its
+  frame is encoded only when it is written, so a stream holds the room of one frame however many
+  answers it owes. If each answer held its own, those two nodes owe each other could fill the class
+  on both, and neither would have the room to read what frees the other's.
 - **Ack resolution.** An ack carries the outcome of a delivery its sender already resolved, which
   nothing presents again.
 - **Duplex streams.** One codec encodes and decodes every frame, the opening included, and every
   frame waits, in both directions. A frame reader gives back what it holds before it waits to grow,
   and hands each frame over with its bytes out of its charge, so the frame's decoding never waits
-  for room behind the reader. A client consumer
+  for room behind the reader. A receive its caller abandons during either wait leaves the wait to
+  the next receive, with its bytes and its place in the class's queue, so no frame is lost while the
+  stream lives. A client consumer
   stream's serving node sends heartbeats and a close besides its settlements, and a producer
   link's serving node sends clearances, which answer the owning node's admission, besides
   heartbeats, closes and detaches. A refused heartbeat or clearance would end the stream and every
@@ -1197,7 +1293,8 @@ operation's domain semantics.
    response after the receiver accepts that event. Cluster events and asynchronous acknowledgements
    use this form.
 2. **Typed request and response.** The request type declares its operation name, response type,
-   traffic class, admission subquota and live-target requirement. Remote typed errors are
+   traffic class, admission subquota and live-target requirement, and whether each request has a
+   stream of its own or shares a [joint stream](#joint-streams). Remote typed errors are
    kept distinct from transport failures. Application health and domain-clock progress use this form
    so their reserved quotas and typed outcomes apply independently of generic events.
 3. **Streamed response.** The receiver declares the exact byte length, then sends a flow-controlled
@@ -1222,11 +1319,16 @@ operation's domain semantics.
    answers it is awaiting, as Raft does for its append stream. The initiator's sender reports when the peer's flow control last accepted its
    bytes, so that protocol can tell a slow answer from a peer that accepts nothing. Receiving is
    cancel-safe on both ends. A frame is written as the receiver's flow-control grants admit it, and
-   a receiver that grants nothing holds the frame back for as long as the connection lives. A frame
-   is decoded under the pool's memory
-   admission, inline or behind the data-path semaphore, after it leaves the stream, and a receive its caller abandons, because a timer or command it selects
-   against won, leaves that decoding to the next receive, which finishes the frame before it reads
-   another. No abandoned receive loses a frame or reorders one. A stream has one codec, fixed by
+   a receiver that grants nothing holds the frame back for as long as the connection lives. A receive
+   can wait twice after it took bytes off the stream, each time under the pool's memory admission.
+   It waits for room for the chunk they came in, whose bytes go back to the stream's flow control
+   only once they are charged. And it waits for the decoding of the frame they complete, which runs
+   inline or behind the data-path semaphore. A receive its caller abandons, because a timer or
+   command it selects against won, leaves either wait to the next receive, with its bytes and its
+   place in the queue of its memory class, and the next receive finishes it before it reads on.
+   However full the class is, an abandoned receive loses no frame and no part of one, and reorders none.
+   What a kept wait is granted stays granted to it, so a caller goes back to its receive, or drops
+   its receiving half, before it waits for room in the same class itself. A stream has one codec, fixed by
    its operation's pool class: the opening message, the initiator's frames and the responder's
    answers are all encoded and decoded through it, under that class's memory admission and
    within its payload limit, so what one end encodes is exactly what the other decodes. A frame
@@ -1276,6 +1378,45 @@ lock. A request waiting for its target to leave registers for membership changes
 that set, so a change published between the read and the wait still ends the wait. Until discovery
 publishes its first set, every target counts as live so that bootstrap discovery can reach its
 peers.
+
+### Joint Streams
+
+A typed request normally has an HTTP/2 stream of its own and keeps it, with its slot, until it is
+answered. That suits a request whose answer waits for nothing that needs a slot of the same subquota.
+Where answers can wait for each other, the waiting requests could hold every slot and keep out the
+one that would free them. All of a node's requests of such a kind to one peer therefore share one
+stream, their joint stream, which holds one slot. Two kinds use it today, the two that ask a
+processor's unit to give up keys ([Traffic And Resource Isolation](#traffic-and-resource-isolation)).
+A caller sends such a request like any other, and gets the same answers and the same failures.
+
+The first request opens the stream and leaves with it. Later ones follow without waiting for its
+answer. Every request carries a number, by which its answer names it, so answers come back in the
+order they are ready. The node that answers hands each request to its handler as it arrives. No
+unanswered request holds a later one back, and there is no limit at that end that a request could
+wait for.
+
+The request type says how many of its requests may be unanswered at once:
+
+| Requests | Unanswered at once | What bounds them |
+| --- | --- | --- |
+| Releases of a processor's keys, and the forgets a claim waits for | As many as are asked | The units that take keys over. Each takes no further input while it holds a batch whose key it has yet to claim |
+| The forgets that follow a claim | 32 on one stream | The stream. A further one waits on its own node, in the order it was asked |
+
+The first kind takes no limit, because the request a limit would hold back can be the one that frees
+the others. The second needs one, since after a backup has read a domain's state every forget that
+waited for it is asked at once.
+
+A caller that stops waiting withdraws its request. The peer is told and ends the work for it, and
+every other request of the stream goes on. The stream ends once nobody waits for an answer. The next
+request then opens a new one, so a node keeps no idle stream. While the stream's connection is being
+replaced, later requests go to a new stream on the next connection, and the earlier one still brings
+the answers it owes.
+
+A stream that breaks fails each of its waiting callers with a report of its own, which names what
+broke the stream. Every caller then decides by itself whether to ask again, as [Sending A Request
+Again](#sending-a-request-again) describes. A request or an answer that cannot be encoded fails only
+its own caller. An answer to a request the stream never carried, or two unanswered requests with one
+number, are protocol errors and break the stream.
 
 ### Drain Exchange
 
@@ -1447,9 +1588,9 @@ transport dials only for a request, such as bulk, starts dialing when a waiter a
 
 The link reports the connection lifecycle that the pings, the health probes and membership above
 already govern. It is not liveness: it changes no health verdict, availability view or membership
-decision, and it arms no timer. A connection whose peer sent a GOAWAY still counts as able to take a
-request until it closes, although every new request on it fails at once; a request sent again over
-such a link waits out the retry back-off below, so it never loops on it.
+decision, and it arms no timer. A connection whose peer sent a GOAWAY counts as able to take a
+request until the first one it refuses. That request is sent again as soon as another connection to
+the peer can take it.
 
 The runs the connections bound follow the same rule. `Transport::peer_run` reads the run of a
 member its latest authenticated connection bound, and `Transport::target_is_live` whether the live
@@ -1509,7 +1650,7 @@ Transfer](#membership-consensus-and-bulk-transfer) describes.
 | Failure on the way | Sent again | What clears it |
 | --- | --- | --- |
 | The connection under the request failed, closed or was reset (`RequestError::Transport` over a transient transport error) | Yes | A connection to the member that can carry the request, which the link announces; while the connection that failed stays, the retry back-off |
-| The peer sent a GOAWAY, so its connection refuses new requests until it closes | Yes | That connection closing and a new one, which the link announces; until it closes, the retry back-off |
+| The peer sent a GOAWAY, so its connection refuses new requests | Yes | The next connection, which the slot dials at the first refused request and the link announces |
 | A full pool on this node (`ConnectionCapacityExhausted`) or a full queue the peer reports | Yes | Room in the pool or the queue, which nothing announces to the sender: the retry back-off |
 | A stream opening that a connection without a free stream place refused (`REFUSED_STREAM`) | Yes | A free place on the connection, which nothing announces to the sender: the retry back-off |
 | A peer that has not registered the request's handler yet, or that is stopping (`HandlerNotRegistered`, `MemoryBudgetClosed`, `ExecutionPoolClosed`, or a stream opening it refused with 503) | Yes | The handler's registration, which nothing announces: the retry back-off; a stopping peer's connection then closes, which the link announces |
@@ -3840,10 +3981,12 @@ already took from it would be cancelled, and its sender, told nothing, would wai
 outcome until its admission bound. Any other member discovery gives no target, a member not probed
 yet included, has one for the probe alone, so a member that answers again is found whether or not
 discovery finds it first. That target stays as it is, with its connections, through every health round, so a probe
-never waits for a connection that is being replaced under it. While it is not connected it is
+never waits for a connection that is being replaced under it. While it is not connected its name is
 dialled on the retry back-off, and as soon as the least spacing between two dials allows when the
-node's own gossip reaches this one or when it becomes live again. A probe is the one exchange besides discovery's own that does not require its
-target to be live, because its answer is what tells.
+node's own gossip reaches this one or when it becomes live again. The address it announced is
+dialled only [once it is live](#when-a-peers-name-does-not-lead-to-it). A probe is the one exchange
+besides discovery's own that does not require its target to be live, because its answer is what
+tells.
 
 Each health round probes every peer together, with one probe for each peer: a peer's management
 connection reserves liveness streams of its own, so a probe never waits behind another peer's. A
@@ -3871,7 +4014,8 @@ Health observations distinguish:
 
 - **Healthy:** the current target returned the expected application identity within the deadline.
 - **Failure:** the current target returned an error or did not answer within the deadline,
-  including a target whose advertised host does not resolve.
+  including a target whose advertised host does not resolve and that is not reached at the address it
+  announced either.
 - **Capacity exhausted:** the probe could not obtain its reserved local capacity.
 
 A missing, stale, or capacity-exhausted observation produces unknown availability. It does not mark
@@ -4110,11 +4254,13 @@ target was kept through its silence is heard from, and when such a member stops 
 [Application Health And Availability](#application-health-and-availability) describes, but never
 sooner than the first pause after the slot's previous dial. That first pause stays the least spacing
 between two dials of one slot, so a peer that flaps, refuses dials or keeps gossiping while it
-refuses them is dialled no more often. A peer removal, incarnation change,
+refuses them is dialled no more often. A slot that also dials [the address its peer
+announced](#when-a-peers-name-does-not-lead-to-it) spaces the dials to it the same way, on a retry
+back-off of their own. A peer removal, incarnation change,
 or advertised endpoint change retires the old target and cancels work tied to its slots. New
-operations use only the new target generation. A new DNS answer for the same advertised endpoint is
-not a target change: it leaves established connections in place and is used by the next connection
-attempt.
+operations use only the new target generation. A new DNS answer for the same advertised endpoint, or
+another address announced for it, is not a target change: it leaves established connections in place
+and is used by the next connection attempt.
 
 Each established HTTP/2 connection sends a protocol ping every half of the committed
 `NODE_UNAVAILABILITY_TIMEOUT`, five seconds at the default ten, and waits at most a quarter of it
@@ -4149,14 +4295,16 @@ PEM parsing failures as typed categories. Error reports and reload logs omit cre
 and malformed PEM input bytes.
 
 After a valid replacement, new outbound pools use the new credentials and existing inbound HTTP/2
-connections begin graceful shutdown. A replacement whose trust anchors differ changes the node's
-trust-root fingerprint: the node republishes its prerequisite record, logs
+connections begin graceful shutdown. Each finishes the exchanges it carries while the peer that
+opened it already sends its new requests over the next connection, as [Traffic And Resource
+Isolation](#traffic-and-resource-isolation) describes. A replacement whose trust anchors differ
+changes the node's trust-root fingerprint: the node republishes its prerequisite record, logs
 `published the trust root of the reloaded interconnect credentials` at `info`, and every later
 hello carries the new fingerprint. Until a peer holds the same anchors, the connections the
 replacement retired are refused when they dial again, as [The Join Contract](#the-join-contract)
-describes. Certificate expiration is also mapped to a process-monotonic
-deadline when a connection is authenticated, so a connection cannot remain open beyond the validity
-of either peer certificate even if the wall clock later moves.
+describes. Certificate expiration is also mapped to a process-monotonic deadline when a connection
+is authenticated, so a connection cannot remain open beyond the validity of either peer certificate
+even if the wall clock later moves.
 
 A replacement publishes the new bundle and its generation as one value, under the generation after
 the one it replaces, so two replacements that race still publish distinct generations. Each
@@ -4294,7 +4442,9 @@ and application progress reports, so their request counts, outcomes and latency 
 be evaluated independently. Operation `branch_publication` counts what partition owners tell their
 followers, `branch_table` the pages followers read, `branch_claim` the claims of one partition's
 owner on another, and `state_claim` those on a processor's or a relay's state, each apart from the
-shared placements and activity reports. Only unary requests are counted there; a streamed
+shared placements and activity reports. A request on a [joint stream](#joint-streams) counts there
+like one with a stream of its own, while the stream itself counts as one leased stream however many
+requests wait on it. Only typed requests are counted there; a streamed
 response, such as a backup section fetch, appears in the bulk-transfer byte series. A client
 producer link's opening, failure, silence, and the producers it ends or detaches are logged at
 `debug` on both ends; the owning node's client-ingestor metrics count forwarded producers apart

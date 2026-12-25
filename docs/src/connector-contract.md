@@ -2367,9 +2367,16 @@ The generated per-entity tables show the declaration.
 The registry refuses a mapping whose type exceeds the declaration at `CREATE` or `ALTER`. Decimal
 type limits apply to the declared precision, including the innermost element of a list. The host
 checks fixed value domains in its row projection, such as the whole milliseconds a BSON Date
-holds. ClickHouse checks decimal values in its encoder because the destination column declares the
-precision and scale. A value outside its destination's representation rejects its row before the
-write with a `validation` error naming the field. Other rows keep their own outcomes.
+holds. ClickHouse, PostgreSQL and MySQL check decimal values at the connector because the
+destination column declares the precision and scale. A value outside its destination's
+representation rejects its row before the write with a `validation` error naming the field.
+Other rows keep their own outcomes.
+
+PostgreSQL binds scalar and array elements through the driver's native numeric representation.
+Its insert guard compares the catalog's numeric precision and scale with the definitions used
+to check the rows. MySQL and MariaDB keep the destination definitions stable during a decimal
+insert and bind canonical text to a decimal column. Decimal lists bind as JSON numbers to text
+storage, including MariaDB's text-backed JSON alias.
 
 MongoDB encodes the declared decimal scale in BSON `Decimal128`. Iceberg checks the exact precision
 and scale against its catalog table when the emitter opens. The staged Arrow schema, table
@@ -3935,9 +3942,10 @@ emitter more time to send.
 
 Terminal teardown of a domain execution, when the domain stops, its execution is
 rebuilt or the node shuts down, ends the emitter task wherever it is, including in the middle of a
-publish, and then finishes the emitter. A domain's graceful `STOP` never reaches a publish this
-way: its drain rests only with no publish on the wire, and its teardown first lets an attempt a
-retry began since run to its outcome. A force-flush generation that a stopping domain's drain
+publish, and then finishes the emitter. A graceful `STOP` and a node's save never reach a publish
+this way: their drain rests only with no publish on the wire, and their teardown lets an attempt a
+retry began since run to its outcome, by the emitter's deadline. Only then does the emitter answer
+what it still holds, which they report. A force-flush generation that a stopping domain's drain
 requests gets one publish attempt from an emitter: a retryable failure hands the records to the
 emitter's own retry schedule, and an emitter already waiting for a retry completes the generation
 at once, so a destination that stays down never holds the stop open. Every other drain's
@@ -4160,6 +4168,13 @@ defers the owned work and decides whether to reconnect, and a terminal failure r
 delivered before it and offers every other still-owned source row to the emitter's error arms. Stop
 requests retain their separate deadline-bounded final flush and transport finish, and a stopped
 interaction performs its final drain before the loop exits.
+
+While work is deferred the loop takes no further input, except while every node stops the domain:
+then it takes everything its relays hold, so nothing upstream waits for the destination. An emitter
+with a `REQUIRED WAIT` dependency takes no input even then. A teardown that reports what it cuts
+asks the task what it still holds. The task lets the attempt it has on the wire run to its outcome,
+begins no other, and answers before it finishes its client. [A retry while its domain
+stops](./data-plane-concurrency.md#a-retry-while-its-domain-stops) owns both rules and their checks.
 
 An ownership handoff closes ingestor admission and boundary dispatch while installed routes and
 emitters finish their admitted work and requested flush. Engagement confirms the closed admission

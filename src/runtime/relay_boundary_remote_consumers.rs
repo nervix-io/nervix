@@ -246,12 +246,14 @@ impl RelayBoundaryServices {
         returns: Option<&mut Vec<RecordsReturn>>,
     ) -> RelayDispatchResult {
         // A consumer's node reports the batch's records alive to their sources once it has admitted
-        // them, and not before, so this node reports them alive while their deliveries wait.
-        let delivery = std::pin::pin!(
+        // them, and not before, so this node reports them alive while their deliveries wait. The wait
+        // takes its work by value, and an `async fn` keeps a future handed to it twice, so it borrows
+        // the deliveries where this call keeps them.
+        let deliveries = std::pin::pin!(
             self.deliver_to_remote_runtime_consumers(domain, unit, batch, channels, returns)
         );
         self.remote_ack_timing
-            .keep_alive_while_pending(batch, delivery)
+            .keep_alive_while_pending(batch, deliveries)
             .await
     }
 
