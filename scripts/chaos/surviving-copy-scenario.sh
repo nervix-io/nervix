@@ -38,6 +38,10 @@
 #
 # The verdict is strict: every row complete and at its saved version, and every record delivered
 # exactly once.
+#
+# missing-copy and equal-copies source this file for the same graph over the same input, for the
+# readers and checks of what it holds, and for the steps they share with this scenario.
+# replaced-replica takes the parts of the nodes, their runs, the cordons and the placement from here.
 
 # shellcheck source=recovery-scenario.sh
 source "${script_dir}/recovery-scenario.sh"
@@ -48,6 +52,11 @@ source "${script_dir}/burst-load.sh"
 # shellcheck source=materialized-profile.sh
 source "${script_dir}/materialized-profile.sh"
 
+# What the run calls itself in its phases. Each scenario that sources this file sets its own.
+surviving_copy_title='surviving copy'
+# The placement rules every domain of the run gets beside the preference for its owner, one statement
+# each. A scenario that sources this file can set its own.
+surviving_copy_rules=()
 surviving_copy_judged=chaos_copies
 surviving_copy_control=chaos_copies_control
 # The domains installed so far. Each reads both input topics, commits its profiles as the group
@@ -68,8 +77,8 @@ surviving_copy_loss_timeout=10s
 surviving_copy_owner=""
 surviving_copy_absent=""
 surviving_copy_steady=""
-# The moment the absent replica was killed before the loss, from which the node lifecycle events of
-# both outages are judged.
+# The moment of the first kill that belongs to the loss, from which the node lifecycle events are
+# judged.
 surviving_copy_faults_since_ns=""
 
 surviving_copy_fail() {
@@ -78,6 +87,11 @@ surviving_copy_fail() {
 
 surviving_copy_host() {
     printf 'nervix-%s\n' "${1##*-}"
+}
+
+# PATH as the messages of a run name it, from the root of its artifacts.
+surviving_copy_evidence() {
+    printf '%s\n' "${1#"${artifact_dir}/"}"
 }
 
 # Sends every statement to the steady node, the one that answers through the whole run. The shared
@@ -149,25 +163,55 @@ surviving_copy_units() {
         "${output}.txt" >"${output}.json"
 }
 
-# True while the owner runs every unit of every installed domain, both other nodes replicate the
-# profiles and the offsets, and no node is recorded lost.
+# True while the owner runs every unit of every installed domain, exactly the nodes REPLICA, or both
+# others when none is named, replicate the profiles and the offsets, and no node is recorded lost.
 surviving_copy_in_place() {
     local output="$1"
+    shift
+    (($# > 0)) || set -- "${surviving_copy_absent}" "${surviving_copy_steady}"
     surviving_copy_units "${output}" || return 1
     [[ "$(status_value "${output}.txt" raft.lost_nodes)" == '(none)' ]] || return 1
     jq -e --arg owner "${surviving_copy_owner}" \
-        --argjson replicas "$(printf '%s\n' "${surviving_copy_absent}" "${surviving_copy_steady}" | jq -R . | jq -sc sort)" \
         --argjson units "$((surviving_copy_units_per_domain * ${#surviving_copy_domains[@]}))" '
         length == $units and all(.[]; .owner == $owner)
         and all(.[] | select(.name == "copied_profiles" or .name == "record_reader");
-                (.replicas | split(",") | sort) == $replicas)' "${output}.json" >/dev/null
+                (.replicas | split(",") | sort) == ($ARGS.positional | sort))' \
+        "${output}.json" --args "$@" >/dev/null
 }
 
+# Requires what surviving_copy_in_place says of the same REPLICA nodes.
 surviving_copy_require_in_place() {
     local output="$1"
     local when="$2"
-    wait_for "the owner and both replicas in place ${when}" 30 surviving_copy_in_place "${output}" \
-        || surviving_copy_fail injection "${when}, ${surviving_copy_owner} no longer owned every unit with both replicas, or a node was recorded lost; see ${output#"${artifact_dir}/"}.txt"
+    shift 2
+    wait_for "the owner and its replicas in place ${when}" 30 surviving_copy_in_place "${output}" "$@" \
+        || surviving_copy_fail injection "${when}, ${surviving_copy_owner} did not own every unit with ${*:-both other nodes} as the replicas, or a node was recorded lost; see $(surviving_copy_evidence "${output}").txt"
+}
+
+# True once the cluster status, kept in OUTPUT.txt, lists exactly CORDONED as its cordoned nodes.
+surviving_copy_cordoned() {
+    local output="$1"
+    local cordoned="$2"
+    cli_command 'SHOW CLUSTER STATUS;' "${output}.stderr" >"${output}.txt" || return 1
+    [[ "$(status_value "${output}.txt" raft.cordoned_nodes)" == "${cordoned}" ]]
+}
+
+# Sends STATEMENT, CORDON or UNCORDON, for each NODE and waits until the cluster lists exactly
+# CORDONED as its cordoned nodes.
+surviving_copy_set_cordons() {
+    local case_dir="$1"
+    local statement="$2"
+    local cordoned="$3"
+    shift 3
+    local label="${statement,,}"
+    local evidence node
+    evidence="$(surviving_copy_evidence "${case_dir}")"
+    for node in "$@"; do
+        cli_command "${statement} NODE ${node};" >"${case_dir}/${label}-${node}.txt" 2>&1 \
+            || surviving_copy_fail product "${statement} NODE ${node} was refused; see ${evidence}/${label}-${node}.txt"
+    done
+    wait_for "${cordoned} as the cordoned nodes" 30 surviving_copy_cordoned "${case_dir}/${label}" "${cordoned}" \
+        || surviving_copy_fail product "the cluster does not list ${cordoned} as its cordoned nodes; see ${evidence}/${label}.txt"
 }
 
 # True once every unit of both domains runs on one of the two survivors.
@@ -198,20 +242,22 @@ surviving_copy_require_partitions() {
         || surviving_copy_fail injection "${surviving_copy_owner} did not own the partition of a parametrizer with both branches; see ${output#"${artifact_dir}/"}"
 }
 
-# Installs the graph in DOMAIN and starts it. The domain prefers the owner before the graph exists,
-# so the first schedule already puts every unit there, the parametrizer's partition included, and no
-# node ever holds a copy for another owner.
+# Installs the graph in DOMAIN and starts it. The domain prefers the owner, and has the scenario's own
+# rules, before the graph exists, so the first schedule already puts every unit there, the
+# parametrizer's partition included, and no node ever holds a copy for another owner.
 surviving_copy_install() {
     local case_dir="$1"
     local domain="$2"
-    local graph
+    local graph rule
     graph="$(<"${script_dir}/fixtures/surviving-copy.plexus")"
     graph="${graph//chaos_copies_rows/${domain}_rows}"
     graph="${graph//chaos_copies_output/${domain}_output}"
     printf '%s\n' "${graph}" >"${artifact_dir}/fixtures/surviving-copy-${domain}.plexus"
     cli_command "CREATE UNPACED DOMAIN ${domain};" >"${case_dir}/${domain}-create.txt" 2>&1
-    run_cli "${domain}" "CREATE PLACEMENT copies_on_owner DOMAIN WIDE
-        PREFER NODES WHERE node.name = '${surviving_copy_owner}';" >"${case_dir}/${domain}-placement.txt" 2>&1
+    for rule in "CREATE PLACEMENT copies_on_owner DOMAIN WIDE
+        PREFER NODES WHERE node.name = '${surviving_copy_owner}';" "${surviving_copy_rules[@]}"; do
+        run_cli "${domain}" "${rule}" >>"${case_dir}/${domain}-placement.txt" 2>&1
+    done
     run_cli "${domain}" "${graph}" >"${case_dir}/${domain}-configure.txt" 2>&1
     run_cli "${domain}" 'START;' >"${case_dir}/${domain}-start.txt" 2>&1
     surviving_copy_domains+=("${domain}")
@@ -311,7 +357,7 @@ surviving_copy_await_record() {
 surviving_copy_send() {
     local case_dir="$1"
     local version="$2"
-    phase "surviving copy: version ${version}"
+    phase "${surviving_copy_title}: version ${version}"
     surviving_copy_produce profiles "${version}"
     surviving_copy_await_rows "${case_dir}" "${version}"
     surviving_copy_produce record "${version}"
@@ -338,7 +384,7 @@ surviving_copy_restart() {
     local host dir="${case_dir}/${label}"
     host="$(surviving_copy_host "${node}")"
     mkdir -p "${dir}"
-    phase "surviving copy: SIGKILL and return of ${node}"
+    phase "${surviving_copy_title}: SIGKILL and return of ${node}"
     surviving_copy_runs "${dir}/runs-before" \
         || surviving_copy_fail observation "the runs of the nodes could not be read before the restart of ${node}"
     node_fault_kill "${dir}" "${host}" "${surviving_copy_outage_seconds}" '' ''
@@ -349,7 +395,7 @@ surviving_copy_restart() {
     node_fault_check_events "${dir}"
     wait_for "${node} back as a later run" 60 \
         surviving_copy_only_restarted "${dir}/runs-before" "${dir}/runs-after" "${node}" '' \
-        || surviving_copy_fail injection "${node} did not return as a later run, or another node changed too; see surviving-copy/${label}/runs-after.json"
+        || surviving_copy_fail injection "${node} did not return as a later run, or another node changed too; see $(surviving_copy_evidence "${dir}")/runs-after.json"
     surviving_copy_require_in_place "${dir}/placement" "after the restart of ${node}"
 }
 
@@ -369,6 +415,42 @@ surviving_copy_profiles_committed() {
     done
 }
 
+# Kills the owner and requires that it had committed every profile at the broker, so no source reads
+# one again after the loss.
+surviving_copy_kill_owner() {
+    local case_dir="$1"
+    phase "${surviving_copy_title}: SIGKILL of owner ${surviving_copy_owner}"
+    node_fault_kill_inject "${case_dir}/owner-loss" "${surviving_copy_outage_seconds}" '' \
+        "$(surviving_copy_host "${surviving_copy_owner}")"
+    wait_for 'every profile committed at the broker before the owner died' 60 \
+        surviving_copy_profiles_committed "${case_dir}" \
+        || surviving_copy_fail setup "the owner died before it had committed every profile, so a source reads one again; see $(surviving_copy_evidence "${case_dir}")/profiles-committed.ndjson"
+}
+
+# Waits until both survivors agree on a leader. The shared settled check leaves another node selected.
+surviving_copy_settle_survivors() {
+    local loss_dir="$1"
+    wait_for 'the survivors agreeing on a leader' "${surviving_copy_settle_bound}" \
+        survivors_settled "$(surviving_copy_host "${surviving_copy_owner}")" "${loss_dir}" \
+        || surviving_copy_fail product 'the survivors did not settle while the owner was down'
+    surviving_copy_use_steady_node
+}
+
+# Waits until both domains recovered on the two survivors, and requires that the cluster recorded
+# exactly the owner lost and that no node but RESTARTED, or none when it is empty, runs as a later run
+# than BEFORE.json recorded.
+surviving_copy_await_failover() {
+    local loss_dir="$1"
+    local before="$2"
+    local restarted="$3"
+    wait_for 'both domains recovered on the survivors' "${surviving_copy_settle_bound}" \
+        surviving_copy_moved "${loss_dir}/placement-after" \
+        || surviving_copy_fail product 'a unit of the lost owner did not move to a survivor'
+    wait_for 'only the owner recorded lost' 60 surviving_copy_only_restarted \
+        "${before}" "${loss_dir}/runs-after" "${restarted}" "${surviving_copy_owner}" \
+        || surviving_copy_fail injection "the cluster recorded another node lost, or another node restarted; see $(surviving_copy_evidence "${loss_dir}")/runs-after.json"
+}
+
 # Sends version 3 while the absent replica is down, kills the owner once the steady replica had the
 # time to save it, brings the absent replica back, and lets the cluster record the owner lost and
 # recover both domains on the survivors.
@@ -376,9 +458,8 @@ surviving_copy_lose_owner() {
     local case_dir="$1"
     local absence_dir="${case_dir}/replica-absence"
     local loss_dir="${case_dir}/owner-loss"
-    local absent_host owner_host
+    local absent_host
     absent_host="$(surviving_copy_host "${surviving_copy_absent}")"
-    owner_host="$(surviving_copy_host "${surviving_copy_owner}")"
     mkdir -p "${absence_dir}" "${loss_dir}"
 
     phase "surviving copy: SIGKILL of replica ${surviving_copy_absent}"
@@ -392,41 +473,57 @@ surviving_copy_lose_owner() {
     surviving_copy_require_in_place "${absence_dir}/placement" "with version 3 sent"
     surviving_copy_hold "${delivered_ms}"
 
-    phase "surviving copy: SIGKILL of owner ${surviving_copy_owner}"
-    node_fault_kill_inject "${loss_dir}" "${surviving_copy_outage_seconds}" '' "${owner_host}"
-    wait_for 'every profile committed at the broker before the owner died' 60 \
-        surviving_copy_profiles_committed "${case_dir}" \
-        || surviving_copy_fail setup 'the owner died before it had committed every profile, so a source reads one again; see surviving-copy/profiles-committed.ndjson'
+    surviving_copy_kill_owner "${case_dir}"
 
     phase "surviving copy: return of replica ${surviving_copy_absent}"
     node_fault_kill_restart "${absence_dir}" "${absent_host}"
     wait_for "${absent_host} listeners restored" 120 probe_node "${absent_host}"
-    wait_for 'the survivors agreeing on a leader' "${surviving_copy_settle_bound}" \
-        survivors_settled "${owner_host}" "${loss_dir}" \
-        || surviving_copy_fail product 'the survivors did not settle once the replica was back'
-    surviving_copy_use_steady_node
+    surviving_copy_settle_survivors "${loss_dir}"
     surviving_copy_require_in_place "${loss_dir}/placement-before" 'with the replica back'
 
     phase "surviving copy: failover from ${surviving_copy_owner}"
     cli_command "ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = ${surviving_copy_loss_timeout};" \
         >"${loss_dir}/loss-timeout.txt" 2>&1 \
         || surviving_copy_fail setup 'the shorter unavailability timeout was refused; see surviving-copy/owner-loss/loss-timeout.txt'
-    wait_for 'both domains recovered on the survivors' "${surviving_copy_settle_bound}" \
-        surviving_copy_moved "${loss_dir}/placement-after" \
-        || surviving_copy_fail product 'a unit of the lost owner did not move to a survivor'
-    wait_for 'only the owner recorded lost' 60 surviving_copy_only_restarted \
-        "${absence_dir}/runs-before" "${loss_dir}/runs-after" "${surviving_copy_absent}" "${surviving_copy_owner}" \
-        || surviving_copy_fail injection 'the cluster recorded another node lost, or another node restarted; see surviving-copy/owner-loss/runs-after.json'
+    surviving_copy_await_failover "${loss_dir}" "${absence_dir}/runs-before" "${surviving_copy_absent}"
 }
 
-# Starts the lost owner again and requires that the two planned kills and starts are the only node
-# lifecycle events since the replica went down.
+# Kills the owner while both other nodes are up, and waits until the cluster recorded it lost and
+# recovered both domains on them.
+surviving_copy_lose_only_owner() {
+    local case_dir="$1"
+    local loss_dir="${case_dir}/owner-loss"
+    mkdir -p "${loss_dir}"
+    surviving_copy_runs "${loss_dir}/runs-before" \
+        || surviving_copy_fail observation 'the runs of the nodes could not be read before the loss'
+    surviving_copy_kill_owner "${case_dir}"
+    surviving_copy_faults_since_ns="${node_fault_since_ns}"
+
+    phase "${surviving_copy_title}: failover from ${surviving_copy_owner}"
+    surviving_copy_await_failover "${loss_dir}" "${loss_dir}/runs-before" ''
+    surviving_copy_settle_survivors "${loss_dir}"
+}
+
+# Sends record 4, which shows that every domain runs again, and reads the rows each relay shows now.
+surviving_copy_read_recovered() {
+    local case_dir="$1"
+    phase "${surviving_copy_title}: record 4"
+    surviving_copy_produce record 4
+    surviving_copy_await_record "${case_dir}" 4
+    surviving_copy_await_readable "${case_dir}" 'after the recovery'
+    surviving_copy_read_rows "${case_dir}" recovered \
+        || surviving_copy_fail observation 'the rows of a recovered relay could not be read'
+}
+
+# Starts the lost owner again and requires that one kill and one start of each NODE are the only node
+# lifecycle events since the first kill that belongs to the loss.
 surviving_copy_return_owner() {
     local case_dir="$1"
+    shift
     local loss_dir="${case_dir}/owner-loss"
     local owner_host
     owner_host="$(surviving_copy_host "${surviving_copy_owner}")"
-    phase "surviving copy: return of ${surviving_copy_owner}"
+    phase "${surviving_copy_title}: return of ${surviving_copy_owner}"
     node_fault_kill_restart "${loss_dir}" "${owner_host}"
     wait_for "${owner_host} listeners restored" 120 probe_node "${owner_host}"
     wait_for 'the cluster settled after the owner returned' "${surviving_copy_settle_bound}" \
@@ -435,14 +532,15 @@ surviving_copy_return_owner() {
     surviving_copy_use_steady_node
     docker_event_window "${surviving_copy_faults_since_ns}" "${loss_dir}/node-events.ndjson" --role node \
         || surviving_copy_fail controller 'the live Docker event recording does not cover the loss through the recovery'
-    local host container_id
-    for host in "${node_hosts[@]}"; do
+    local node host container_id
+    for node in "${node_names[@]}"; do
+        host="$(surviving_copy_host "${node}")"
         container_id="$(owned_service_container "${host}")" \
             || surviving_copy_fail controller "the container of ${host} could not be found"
         jq -c --arg id "${container_id}" 'select(.Actor.ID == $id)' "${loss_dir}/node-events.ndjson" \
             >"${loss_dir}/node-events-${host}.ndjson"
         local planned=()
-        if [[ "${host}" != "$(surviving_copy_host "${surviving_copy_steady}")" ]]; then
+        if [[ " $* " == *" ${node} "* ]]; then
             planned=(--target "${container_id}" --expect kill:9 --expect die:137 --expect start)
         fi
         "${script_dir}/verify-docker-events.sh" lifecycle --events "${loss_dir}/node-events-${host}.ndjson" \
@@ -467,7 +565,8 @@ surviving_copy_judge() {
         --result "${case_dir}/${domain}-delivery.json" --source "records=${case_dir}/accepted.ndjson" \
         >"${case_dir}/${domain}-delivery.txt" 2>&1 || status=$?
     ((status <= 1)) || surviving_copy_fail observation "the delivery ledger of ${domain} could not be verified"
-    jq -n --arg domain "${domain}" --arg verdict_file "${result#"${artifact_dir}/"}" \
+    jq -n --arg scenario "${scenario}" --arg domain "${domain}" \
+        --arg verdict_file "$(surviving_copy_evidence "${result}")" \
         --slurpfile saved "${case_dir}/${domain}-rows-version-3.json" \
         --slurpfile shown "${case_dir}/${domain}-rows-recovered.json" \
         --slurpfile delivery "${case_dir}/${domain}-delivery.json" \
@@ -479,18 +578,20 @@ surviving_copy_judge() {
 # chaos_copies into CASE_DIR/verdict.json, recording each symptom as a finding.
 surviving_copy_verify() {
     local case_dir="$1"
-    phase 'surviving copy: verdict'
+    local evidence
+    evidence="$(surviving_copy_evidence "${case_dir}")"
+    phase "${surviving_copy_title}: verdict"
     failure_category=observation
     burst_load_accepted surviving-copy-record "${surviving_copy_records_topic}" "${case_dir}/accepted.ndjson" \
         || surviving_copy_fail observation 'the accepted-input ledger could not be read'
     surviving_copy_judge "${case_dir}" "${surviving_copy_control}" "${case_dir}/control.json"
     jq -e '.verdict == "pass"' "${case_dir}/control.json" >/dev/null \
-        || surviving_copy_fail setup 'the control domain lost or repeated something too, so the run judges nothing: the steady replica had not saved version 3, or the recovery fails in every domain; see surviving-copy/control.json'
+        || surviving_copy_fail setup "the control domain lost or repeated something too, so the run judges nothing: no survivor had saved version 3, or the recovery fails in every domain; see ${evidence}/control.json"
     surviving_copy_judge "${case_dir}" "${surviving_copy_judged}" "${case_dir}/verdict.json"
     cp "${case_dir}/verdict.json" "${artifact_dir}/results/symptoms.json"
     local symptom
     while IFS= read -r symptom; do
-        recovery_finding "${case_dir}" "${symptom}; see surviving-copy/verdict.json"
+        recovery_finding "${case_dir}" "${symptom}; see ${evidence}/verdict.json"
     done < <(jq -r '.symptoms[]
         | .name
           + (if .branch then " in branch \(.branch)" else "" end)
@@ -526,14 +627,8 @@ run_surviving_copy() {
 
     surviving_copy_lose_owner "${case_dir}"
 
-    phase 'surviving copy: record 4'
-    surviving_copy_produce record 4
-    surviving_copy_await_record "${case_dir}" 4
-    surviving_copy_await_readable "${case_dir}" 'after the recovery'
-    surviving_copy_read_rows "${case_dir}" recovered \
-        || surviving_copy_fail observation 'the rows of a recovered relay could not be read'
-
-    surviving_copy_return_owner "${case_dir}"
+    surviving_copy_read_recovered "${case_dir}"
+    surviving_copy_return_owner "${case_dir}" "${surviving_copy_owner}" "${surviving_copy_absent}"
     surviving_copy_verify "${case_dir}"
     recovery_final_boundary
     jq -n --slurpfile nodes "${case_dir}/nodes.json" --slurpfile control "${case_dir}/control.json" \

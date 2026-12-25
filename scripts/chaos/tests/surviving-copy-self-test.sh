@@ -3,7 +3,9 @@ set -euo pipefail
 
 # Self-test of the surviving-copy scenario: its option checks, its record generator, the two domains
 # its fixture installs, the predicates that decide whether its preconditions hold, and its strict
-# verdict over synthetic rows and ledgers. Every check runs without Docker or a product image.
+# verdict over synthetic rows and ledgers. Also of what only the scenarios that build on it use: the
+# cordons, and an owner with other replicas than both other nodes. Every check runs without Docker or
+# a product image.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
@@ -100,6 +102,13 @@ status_of 'node-3 since 2026-12-22T00:00:00Z' "${in_place[@]}" >"${reply_file}"
 if surviving_copy_in_place "${tmp_dir}/placement"; then fail 'a node recorded lost passes as in place'; fi
 status_of '(none)' chaos_copies node-1 node-2 chaos_copies_control node-1 node-2,node-3 >"${reply_file}"
 if surviving_copy_in_place "${tmp_dir}/placement"; then fail 'a missing replica passes as in place'; fi
+surviving_copy_domains=(chaos_copies)
+status_of '(none)' chaos_copies node-1 node-3 >"${reply_file}"
+surviving_copy_in_place "${tmp_dir}/placement" node-3 || fail 'an owner with the one replica named is not in place'
+if surviving_copy_in_place "${tmp_dir}/placement" node-2; then fail 'another replica passes as the named one'; fi
+status_of '(none)' chaos_copies node-1 node-2,node-3 >"${reply_file}"
+if surviving_copy_in_place "${tmp_dir}/placement" node-3; then fail 'a second replica passes beside the named one'; fi
+surviving_copy_domains=(chaos_copies chaos_copies_control)
 status_of '(none)' chaos_copies node-1 node-2,node-3 chaos_copies_control node-3 node-1,node-2 >"${reply_file}"
 if surviving_copy_in_place "${tmp_dir}/placement"; then fail 'units on another node pass as in place'; fi
 if surviving_copy_moved "${tmp_dir}/placement"; then fail 'one domain still on the owner counts as recovered'; fi
@@ -107,6 +116,29 @@ status_of '(none)' chaos_copies node-1 node-2,node-3 >"${reply_file}"
 if surviving_copy_in_place "${tmp_dir}/placement"; then fail 'a domain without units passes as in place'; fi
 status_of 'node-1 since 2026-12-22T00:00:00Z' chaos_copies node-2 node-3 chaos_copies_control node-3 node-2 >"${reply_file}"
 surviving_copy_moved "${tmp_dir}/placement" || fail 'units on the survivors do not count as recovered'
+
+# A cordon reaches each node it is for and holds once the cluster lists exactly those, and it is
+# lifted once the cluster lists none.
+sent_statements() {
+    cut -d' ' -f3- "${statements_file}" | sed 's/ $//' | paste -sd'|'
+}
+cordoned_nodes='node-2,node-3'
+status_of '(none)' >"${reply_file}"
+: >"${statements_file}"
+surviving_copy_set_cordons "${tmp_dir}" CORDON 'node-2,node-3' node-2 node-3
+[[ "$(sent_statements)" == 'CORDON NODE node-2;|CORDON NODE node-3;|SHOW CLUSTER STATUS;' ]] \
+    || fail "the cordons were not sent to both nodes and checked: $(cat "${statements_file}")"
+if surviving_copy_cordoned "${tmp_dir}/cordoned" '(none)'; then fail 'cordoned nodes count as none'; fi
+if surviving_copy_cordoned "${tmp_dir}/cordoned" node-2; then fail 'two cordoned nodes count as one'; fi
+cordoned_nodes=node-3
+status_of '(none)' >"${reply_file}"
+if surviving_copy_cordoned "${tmp_dir}/cordoned" 'node-2,node-3'; then fail 'one cordoned node counts as both'; fi
+cordoned_nodes='(none)'
+status_of '(none)' >"${reply_file}"
+: >"${statements_file}"
+surviving_copy_set_cordons "${tmp_dir}" UNCORDON '(none)' node-3
+[[ "$(sent_statements)" == 'UNCORDON NODE node-3;|SHOW CLUSTER STATUS;' ]] \
+    || fail "the cordon was not lifted from the one node: $(cat "${statements_file}")"
 
 # The owner counts both branches of every domain when it owns the partitions of their parametrizers.
 node_metrics() {
@@ -178,7 +210,7 @@ verdict() {
     "${chaos_dir}/verify-strict-delivery.sh" --output "${delivered}" --result "${tmp_dir}/delivery.json" \
         --source "records=${exact}" >"${tmp_dir}/delivery.txt" 2>&1 || status=$?
     ((status <= 1)) || fail "the delivery ledger ${delivered} cannot be judged: $(cat "${tmp_dir}/delivery.txt")"
-    jq -n --arg domain chaos_copies --arg verdict_file verdict.json \
+    jq -n --arg scenario "${scenario}" --arg domain chaos_copies --arg verdict_file verdict.json \
         --slurpfile saved "${tmp_dir}/saved.json" --slurpfile shown "${shown}" \
         --slurpfile delivery "${tmp_dir}/delivery.json" -f "${chaos_dir}/verify-surviving-copy.jq"
 }

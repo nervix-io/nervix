@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Self-test of the replaced-replica scenario: its option checks, its record generator, the cordon it
-# sets and lifts, the two domains its graph is installed in, the predicates that decide whether its
-# preconditions hold, and its strict verdict over synthetic ledgers. The surviving-copy self-test
-# checks how the runs of the nodes are compared. Every check runs without Docker or a product image.
+# Self-test of the replaced-replica scenario: its option checks, its record generator, the two domains
+# its graph is installed in, the predicates that decide whether its preconditions hold, and its strict
+# verdict over synthetic ledgers. The surviving-copy self-test checks the cordons and how the runs of
+# the nodes are compared. Every check runs without Docker or a product image.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
@@ -68,25 +68,6 @@ status_head '(none)' >"${reply_file}"
 replaced_replica_choose_nodes "${tmp_dir}/nodes" || fail 'a leader with two followers did not give every node its part'
 jq -e '. == {owner: "node-1", former: "node-3", spare: "node-2"}' "${tmp_dir}/nodes.json" >/dev/null \
     || fail "the parts of the nodes were not recorded: $(cat "${tmp_dir}/nodes.json")"
-
-# The cordon reaches the spare alone and holds once the cluster lists exactly it, and it is lifted
-# once the cluster lists none.
-cordoned_nodes=node-2
-status_head '(none)' >"${reply_file}"
-: >"${statements_file}"
-replaced_replica_set_cordon "${tmp_dir}" CORDON node-2
-[[ "$(cut -d' ' -f3- "${statements_file}" | sed 's/ $//' | paste -sd'|')" == 'CORDON NODE node-2;|SHOW CLUSTER STATUS;' ]] \
-    || fail "the cordon was not sent to the spare and checked: $(cat "${statements_file}")"
-if replaced_replica_cordoned "${tmp_dir}/cordoned" '(none)'; then fail 'a cordoned node counts as none'; fi
-cordoned_nodes=node-2,node-3
-status_head '(none)' >"${reply_file}"
-if replaced_replica_cordoned "${tmp_dir}/cordoned" node-2; then fail 'two cordoned nodes count as the spare'; fi
-cordoned_nodes='(none)'
-status_head '(none)' >"${reply_file}"
-: >"${statements_file}"
-replaced_replica_set_cordon "${tmp_dir}" UNCORDON '(none)'
-[[ "$(cut -d' ' -f3- "${statements_file}" | sed 's/ $//' | paste -sd'|')" == 'UNCORDON NODE node-2;|SHOW CLUSTER STATUS;' ]] \
-    || fail "the cordon was not lifted from the spare: $(cat "${statements_file}")"
 
 # Both domains read the same input. Each confirms it as its own group, produces to its own topic, and
 # prefers the owner before its graph exists.

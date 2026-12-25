@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Self-test of the missing-copy scenario: its option checks, the cordons it sets and lifts, the
-# predicates that decide whether its preconditions hold, what it records of the copies the cluster
-# owes, and its strict verdict over synthetic placements, rows and ledgers. The graph, its input, its
-# installation and the verdict on rows and records are those of surviving-copy, whose own self-test
-# checks them. Every check runs without Docker or a product image.
+# Self-test of the missing-copy scenario: its option checks, the predicates that decide whether its
+# preconditions hold, what it records of the copies the cluster owes, and its strict verdict over
+# synthetic placements, rows and ledgers. The graph, its input, its installation, the cordons and the
+# verdict on rows and records are those of surviving-copy, whose own self-test checks them. Every
+# check runs without Docker or a product image.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
@@ -56,27 +56,6 @@ mv "${tmp_dir}/other-leader.txt" "${reply_file}"
 missing_copy_choose_nodes "${tmp_dir}/nodes" || fail 'another leader did not give every node its part'
 jq -e '. == {owner: "node-1", others: ["node-2", "node-3"], leader: "node-3"}' "${tmp_dir}/nodes.json" >/dev/null \
     || fail "the others are not in name order: $(cat "${tmp_dir}/nodes.json")"
-
-# A cordon reaches each of the others and holds once the cluster lists exactly both, and it is
-# lifted once the cluster lists none.
-cordoned_nodes='node-2,node-3'
-status_of '(none)' >"${reply_file}"
-: >"${statements_file}"
-missing_copy_set_cordons "${tmp_dir}" CORDON 'node-2,node-3'
-[[ "$(cut -d' ' -f3- "${statements_file}" | sed 's/ $//' | paste -sd'|')" \
-    == 'CORDON NODE node-2;|CORDON NODE node-3;|SHOW CLUSTER STATUS;' ]] \
-    || fail "the cordons were not sent to both others and checked: $(cat "${statements_file}")"
-if missing_copy_cordoned "${tmp_dir}/cordoned" '(none)'; then fail 'cordoned nodes count as none'; fi
-cordoned_nodes=node-3
-status_of '(none)' >"${reply_file}"
-if missing_copy_cordoned "${tmp_dir}/cordoned" 'node-2,node-3'; then fail 'one cordoned node counts as both'; fi
-cordoned_nodes='(none)'
-status_of '(none)' >"${reply_file}"
-: >"${statements_file}"
-missing_copy_set_cordons "${tmp_dir}" UNCORDON '(none)'
-[[ "$(cut -d' ' -f3- "${statements_file}" | sed 's/ $//' | paste -sd'|')" \
-    == 'UNCORDON NODE node-2;|UNCORDON NODE node-3;|SHOW CLUSTER STATUS;' ]] \
-    || fail "the cordons were not lifted from both others: $(cat "${statements_file}")"
 
 # The judged domain starts without any copy. One copy of one unit leaves less to judge.
 surviving_copy_domains=(chaos_copies)

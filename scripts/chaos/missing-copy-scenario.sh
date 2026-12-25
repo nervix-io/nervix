@@ -33,17 +33,16 @@
 # The verdict is strict: both copies of every graph node whose state it judges, every row complete
 # and at its saved version, and every record delivered exactly once.
 
-# The graph, its input, its two domains, and the readers and checks of what they hold are those of
-# surviving-copy.
+# The graph, its input, its two domains, the readers and checks of what they hold, and the steps
+# around the loss are those of surviving-copy.
 # shellcheck source=surviving-copy-scenario.sh
 source "${script_dir}/surviving-copy-scenario.sh"
+surviving_copy_title='missing copy'
 
 # How long the cluster has to make the copies it owes chaos_copies. The run goes on without them.
 missing_copy_copies_bound=60
 # Both nodes beside the owner, in name order.
 missing_copy_others=()
-# The moment the owner was killed, from which the lifecycle events of every node are judged.
-missing_copy_since_ns=""
 
 # Chooses the owner and the others from the running cluster and records them in OUTPUT.json.
 missing_copy_choose_nodes() {
@@ -56,47 +55,12 @@ missing_copy_choose_nodes() {
         --args "${missing_copy_others[@]}" >"${output}.json"
 }
 
-# True once the cluster status, kept in OUTPUT.txt, lists exactly CORDONED as its cordoned nodes.
-missing_copy_cordoned() {
-    local output="$1"
-    local cordoned="$2"
-    cli_command 'SHOW CLUSTER STATUS;' "${output}.stderr" >"${output}.txt" || return 1
-    [[ "$(status_value "${output}.txt" raft.cordoned_nodes)" == "${cordoned}" ]]
-}
-
-# Sends STATEMENT, CORDON or UNCORDON, for both others and waits until the cluster lists exactly
-# CORDONED as its cordoned nodes.
-missing_copy_set_cordons() {
-    local case_dir="$1"
-    local statement="$2"
-    local cordoned="$3"
-    local label="${statement,,}"
-    local node
-    for node in "${missing_copy_others[@]}"; do
-        cli_command "${statement} NODE ${node};" >"${case_dir}/${label}-${node}.txt" 2>&1 \
-            || surviving_copy_fail product "${statement} NODE ${node} was refused; see missing-copy/${label}-${node}.txt"
-    done
-    wait_for "${cordoned} as the cordoned nodes" 30 missing_copy_cordoned "${case_dir}/${label}" "${cordoned}" \
-        || surviving_copy_fail product "the cluster does not list ${cordoned} as its cordoned nodes; see missing-copy/${label}.txt"
-}
-
 # True while the owner runs every unit of chaos_copies and no node keeps a copy of its state.
 missing_copy_without_copies() {
     local output="$1"
     surviving_copy_units "${output}" || return 1
     jq -e --arg owner "${surviving_copy_owner}" --argjson units "${surviving_copy_units_per_domain}" '
         length == $units and all(.[]; .owner == $owner and .replicas == "-")' "${output}.json" >/dev/null
-}
-
-# Sends version VERSION and waits until every installed domain shows and delivered it.
-missing_copy_send() {
-    local case_dir="$1"
-    local version="$2"
-    phase "missing copy: version ${version}"
-    surviving_copy_produce profiles "${version}"
-    surviving_copy_await_rows "${case_dir}" "${version}"
-    surviving_copy_produce record "${version}"
-    surviving_copy_await_record "${case_dir}" "${version}"
 }
 
 # Gives the cluster its time to make the copies it owes chaos_copies, and records in
@@ -128,69 +92,6 @@ missing_copy_ready_for_loss() {
         and all(.[] | select(.domain == $control and (.name == "copied_profiles" or .name == "record_reader"));
                 (.replicas | split(",") | sort) == $ARGS.positional)' \
         "${output}.json" --args "${missing_copy_others[@]}" >/dev/null
-}
-
-# Kills the owner, and waits until the cluster recorded it lost and recovered both domains on the
-# others.
-missing_copy_lose_owner() {
-    local case_dir="$1"
-    local loss_dir="${case_dir}/owner-loss"
-    local owner_host
-    owner_host="$(surviving_copy_host "${surviving_copy_owner}")"
-    mkdir -p "${loss_dir}"
-
-    phase "missing copy: SIGKILL of owner ${surviving_copy_owner}"
-    surviving_copy_runs "${loss_dir}/runs-before" \
-        || surviving_copy_fail observation 'the runs of the nodes could not be read before the loss'
-    node_fault_kill_inject "${loss_dir}" "${surviving_copy_outage_seconds}" '' "${owner_host}"
-    missing_copy_since_ns="${node_fault_since_ns}"
-    wait_for 'every profile committed at the broker before the owner died' 60 \
-        surviving_copy_profiles_committed "${case_dir}" \
-        || surviving_copy_fail setup 'the owner died before it had committed every profile, so a source reads one again; see missing-copy/profiles-committed.ndjson'
-
-    phase "missing copy: failover from ${surviving_copy_owner}"
-    wait_for 'both domains recovered on the others' "${surviving_copy_settle_bound}" \
-        surviving_copy_moved "${loss_dir}/placement-after" \
-        || surviving_copy_fail product 'a unit of the lost owner did not move to another node'
-    wait_for 'only the owner recorded lost' 60 surviving_copy_only_restarted \
-        "${loss_dir}/runs-before" "${loss_dir}/runs-after" '' "${surviving_copy_owner}" \
-        || surviving_copy_fail injection 'the cluster recorded another node lost, or a node restarted; see missing-copy/owner-loss/runs-after.json'
-    wait_for 'the others agreeing on a leader' "${surviving_copy_settle_bound}" \
-        survivors_settled "${owner_host}" "${loss_dir}" \
-        || surviving_copy_fail product 'the others did not settle after the loss'
-    surviving_copy_use_steady_node
-}
-
-# Starts the lost owner again and requires that its kill and its start are the only node lifecycle
-# events since the loss.
-missing_copy_return_owner() {
-    local case_dir="$1"
-    local loss_dir="${case_dir}/owner-loss"
-    local owner_host
-    owner_host="$(surviving_copy_host "${surviving_copy_owner}")"
-    phase "missing copy: return of ${surviving_copy_owner}"
-    node_fault_kill_restart "${loss_dir}" "${owner_host}"
-    wait_for "${owner_host} listeners restored" 120 probe_node "${owner_host}"
-    wait_for 'the cluster settled after the owner returned' "${surviving_copy_settle_bound}" \
-        cluster_settled_and_connected "${loss_dir}" \
-        || surviving_copy_fail product 'the cluster did not settle after the lost owner returned'
-    surviving_copy_use_steady_node
-    docker_event_window "${missing_copy_since_ns}" "${loss_dir}/node-events.ndjson" --role node \
-        || surviving_copy_fail controller 'the live Docker event recording does not cover the loss through the recovery'
-    local host container_id
-    for host in "${node_hosts[@]}"; do
-        container_id="$(owned_service_container "${host}")" \
-            || surviving_copy_fail controller "the container of ${host} could not be found"
-        jq -c --arg id "${container_id}" 'select(.Actor.ID == $id)' "${loss_dir}/node-events.ndjson" \
-            >"${loss_dir}/node-events-${host}.ndjson"
-        local planned=()
-        if [[ "${host}" == "${owner_host}" ]]; then
-            planned=(--target "${container_id}" --expect kill:9 --expect die:137 --expect start)
-        fi
-        "${script_dir}/verify-docker-events.sh" lifecycle --events "${loss_dir}/node-events-${host}.ndjson" \
-            ${planned[@]+"${planned[@]}"} \
-            || recovery_finding "${loss_dir}" "${host} had node lifecycle events other than the planned ones"
-    done
 }
 
 # Judges into RESULT the copies DOMAIN had before the loss, what its relay shows since then and what
@@ -240,37 +141,31 @@ run_missing_copy() {
     failure_category=product
     missing_copy_choose_nodes "${case_dir}/nodes" \
         || surviving_copy_fail observation 'the cluster reported no leader with two followers'
-    missing_copy_set_cordons "${case_dir}" CORDON "$(IFS=,; printf '%s' "${missing_copy_others[*]}")"
+    surviving_copy_set_cordons "${case_dir}" CORDON "$(IFS=,; printf '%s' "${missing_copy_others[*]}")" \
+        "${missing_copy_others[@]}"
     surviving_copy_install "${case_dir}" "${surviving_copy_judged}"
-    missing_copy_send "${case_dir}" 1
+    surviving_copy_send "${case_dir}" 1
     wait_for 'the graph on the owner without copies' 30 missing_copy_without_copies "${case_dir}/placement-cordoned" \
         || surviving_copy_fail injection "${surviving_copy_owner} did not run every unit without a copy elsewhere, so the run has nothing to judge; see missing-copy/placement-cordoned.txt"
 
     phase 'missing copy: install the control once both other nodes take copies again'
-    missing_copy_set_cordons "${case_dir}" UNCORDON '(none)'
+    surviving_copy_set_cordons "${case_dir}" UNCORDON '(none)' "${missing_copy_others[@]}"
     surviving_copy_install "${case_dir}" "${surviving_copy_control}"
     surviving_copy_await_rows "${case_dir}" 1
     surviving_copy_await_record "${case_dir}" 1
-    missing_copy_send "${case_dir}" 2
+    surviving_copy_send "${case_dir}" 2
     missing_copy_await_copies "${case_dir}"
 
-    missing_copy_send "${case_dir}" 3
+    surviving_copy_send "${case_dir}" 3
     surviving_copy_hold "$(epoch_ms)"
     wait_for 'the owner and the copies of the control in place' 30 \
         missing_copy_ready_for_loss "${case_dir}/placement-before-loss" \
         || surviving_copy_fail injection "${surviving_copy_owner} no longer ran every unit, the control lacked a copy, or a node was recorded lost; see missing-copy/placement-before-loss.txt"
     surviving_copy_require_partitions "${case_dir}/metrics-before-loss.txt"
 
-    missing_copy_lose_owner "${case_dir}"
-
-    phase 'missing copy: record 4'
-    surviving_copy_produce record 4
-    surviving_copy_await_record "${case_dir}" 4
-    surviving_copy_await_readable "${case_dir}" 'after the recovery'
-    surviving_copy_read_rows "${case_dir}" recovered \
-        || surviving_copy_fail observation 'the rows of a recovered relay could not be read'
-
-    missing_copy_return_owner "${case_dir}"
+    surviving_copy_lose_only_owner "${case_dir}"
+    surviving_copy_read_recovered "${case_dir}"
+    surviving_copy_return_owner "${case_dir}" "${surviving_copy_owner}"
     missing_copy_verify "${case_dir}"
     recovery_final_boundary
     jq -n --slurpfile nodes "${case_dir}/nodes.json" --slurpfile awaited "${case_dir}/copies-awaited.json" \

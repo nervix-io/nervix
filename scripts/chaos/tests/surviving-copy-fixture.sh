@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Sourced by the surviving-copy, missing-copy and replaced-replica self-tests, which name their
-# scenario and set chaos_dir and tmp_dir first. Supplies what the controller gives a scenario it
-# sources and, for the graph of the first two, the cluster status of both domains and the rows and
-# ledgers the verdict reads. replaced-replica brings those of its own graph.
+# Sourced by the surviving-copy, missing-copy, equal-copies and replaced-replica self-tests,
+# which name their scenario and set chaos_dir and tmp_dir first. Supplies what the controller gives a
+# scenario it sources and, for the graph of the first three, the cluster status of both domains and
+# the rows and ledgers the verdict reads. replaced-replica brings those of its own graph.
 
 # What the controller supplies to the scenario it sources.
 script_dir="${chaos_dir}"
@@ -22,11 +22,23 @@ mkdir -p "${artifact_dir}/fixtures" "${artifact_dir}/results"
 # shellcheck source=../surviving-copy-scenario.sh
 source "${chaos_dir}/${scenario}-scenario.sh"
 
+# The request REQUEST on one line. Like the server, it takes several statements only as a transaction.
+request_line() {
+    local request
+    request="$(tr -s ' \n' ' ' <<<"$1")"
+    if [[ "${request%; }" == *';'* && "${request}" != BEGIN* ]]; then
+        printf 'multiple commands require BEGIN: %s\n' "${request}" >&2
+        return 1
+    fi
+    printf '%s' "${request}"
+}
 # Every statement the scenario sends is recorded, and answered with the reply the check prepared.
 reply_file="${tmp_dir}/reply.txt"
 statements_file="${tmp_dir}/statements.txt"
 run_cli() {
-    printf '%s %s %s\n' "${cli_host}" "${1:--}" "$(tr -s ' \n' ' ' <<<"$2")" >>"${statements_file}"
+    local request
+    request="$(request_line "$2")" || return 1
+    printf '%s %s %s\n' "${cli_host}" "${1:--}" "${request}" >>"${statements_file}"
     [[ -z "${3:-}" ]] || : >"$3"
     cat "${reply_file}"
 }

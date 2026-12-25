@@ -1,4 +1,4 @@
-# The surviving-copy verdict over the domain $domain, kept in $verdict_file, from the rows its owner
+# The verdict of $scenario over the domain $domain, kept in $verdict_file, from the rows its owner
 # showed once a surviving replica had saved them ($saved), the rows the relay shows after that owner
 # was lost ($shown), both as materialized-profile.sh reads them, and the strict verdict of its
 # delivered records (verify-strict-delivery.sh, $delivery). A row that is gone, or that stands at an
@@ -21,6 +21,6 @@ def by_branch: map({key: .key.branch_name, value: .payload}) | from_entries;
           {name: "saved-rows-lost"} + .
       else {name: "saved-rows-changed", branch, saved: $saved_row, shown: $shown_row} end
   ] + $delivery[0].symptoms
-| {scenario: "surviving-copy", domain: $domain, verdict_file: $verdict_file,
+| {scenario: $scenario, domain: $domain, verdict_file: $verdict_file,
    verdict: (if length == 0 then "pass" else "fail" end),
    rows: $rows, symptoms: .}

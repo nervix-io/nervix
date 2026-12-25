@@ -40,8 +40,8 @@
 # The verdict is strict: the results of a domain are exactly what the accepted readings produce, three
 # at a time per branch. readings-lost names the readings a window passed over.
 
-# The parts of the nodes, their runs and the placement come from surviving-copy, and the readings, the
-# observations and the ledgers of a window from branch-saves.sh.
+# The parts of the nodes, their runs, the cordons and the placement come from surviving-copy, and the
+# readings, the observations and the ledgers of a window from branch-saves.sh.
 # shellcheck source=surviving-copy-scenario.sh
 source "${script_dir}/surviving-copy-scenario.sh"
 # shellcheck source=branch-saves.sh
@@ -78,27 +78,6 @@ replaced_replica_select() {
     branch_saves_domain="$1"
     branch_saves_group="$1_readings"
     branch_saves_output_topic="$1_totals"
-}
-
-# True once the cluster status, kept in OUTPUT.txt, lists exactly CORDONED as its cordoned nodes.
-replaced_replica_cordoned() {
-    local output="$1"
-    local cordoned="$2"
-    cli_command 'SHOW CLUSTER STATUS;' "${output}.stderr" >"${output}.txt" || return 1
-    [[ "$(status_value "${output}.txt" raft.cordoned_nodes)" == "${cordoned}" ]]
-}
-
-# Sends STATEMENT, CORDON or UNCORDON, for the spare and waits until the cluster lists exactly
-# CORDONED as its cordoned nodes.
-replaced_replica_set_cordon() {
-    local case_dir="$1"
-    local statement="$2"
-    local cordoned="$3"
-    local label="${statement,,}"
-    cli_command "${statement} NODE ${replaced_replica_spare};" >"${case_dir}/${label}-answer.txt" 2>&1 \
-        || recovery_fail product "${statement} NODE ${replaced_replica_spare} was refused; see replaced-replica/${label}-answer.txt"
-    wait_for "${cordoned} as the cordoned node" 30 replaced_replica_cordoned "${case_dir}/${label}" "${cordoned}" \
-        || recovery_fail product "the cluster does not list ${cordoned} as its cordoned node; see replaced-replica/${label}.txt"
 }
 
 # Installs the graph in DOMAIN and starts it. The domain prefers the owner before the graph exists, so
@@ -368,9 +347,9 @@ run_replaced_replica() {
     failure_category=product
     replaced_replica_choose_nodes "${case_dir}/nodes" \
         || recovery_fail observation 'the cluster reported no leader with two followers'
-    replaced_replica_set_cordon "${case_dir}" CORDON "${replaced_replica_spare}"
+    surviving_copy_set_cordons "${case_dir}" CORDON "${replaced_replica_spare}" "${replaced_replica_spare}"
     replaced_replica_install "${case_dir}" "${replaced_replica_judged}"
-    replaced_replica_set_cordon "${case_dir}" UNCORDON '(none)'
+    surviving_copy_set_cordons "${case_dir}" UNCORDON '(none)' "${replaced_replica_spare}"
 
     branch_saves_phase 'first readings'
     branch_saves_produce first
