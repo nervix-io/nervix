@@ -79,18 +79,18 @@ Feature: Materialized backup and archived lifecycle resumption
       class="bulk"
       """
     When runtime installation on node "node-3" is paused
-    # The relocated generator's first fetch holds a received chunk of the free room while node-3's
-    # restore maintenance asks for its whole working set, as a fetch did when maintenance began a
-    # sweep between two of its charges.
+    # The relocated generator's first fetch stops with its transfer open and its first chunk received
+    # while node-3's restore maintenance asks for its whole working set. The chunk lies in its
+    # stream's receive window, so the fetch holds nothing of the room that set needs.
     And node "node-3" holds its next materialized snapshot fetch on its first chunk until restore maintenance asks for bulk memory
     And this Plexus command request begins executing in the background on the leader node
       """
       RELOCATE GENERATOR produce_0 ONTO NODE node-3 IGNORE PREFERENCES;
       """
     Then node "node-3" reaches its runtime installation pause
-    # The fetch receives in 64 KiB chunks, which the half mebibyte left free holds, but opening the
-    # fetched snapshot takes its column section of two 512 KiB rows with its decoder's scratch as
-    # one bulk charge, which it does not.
+    # The fetch takes no bulk memory for the chunks it receives, so it completes beside the half
+    # mebibyte left free, but opening the fetched snapshot takes its column section of two 512 KiB
+    # rows with its decoder's scratch as one bulk charge, which that half does not hold.
     When bulk memory on node "node-3" keeps only "524288" bytes free
     And runtime installation on node "node-3" is released
     Then the background command request succeeds

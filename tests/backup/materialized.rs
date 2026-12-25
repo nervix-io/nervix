@@ -446,9 +446,9 @@ async fn capture_missing_materialized_state(
     }
 }
 
-/// Holds the node's next materialized snapshot fetch once its first received chunk is charged to
-/// the node's bulk memory, until the node's restore checkpoint maintenance next asks bulk memory for
-/// its working set, so the maintenance meets a fetch that holds part of the free room.
+/// Holds the node's next materialized snapshot fetch once its first chunk arrived in its stream's
+/// receive window, until the node's restore checkpoint maintenance next asks bulk memory for its
+/// working set, so the maintenance meets a transfer that is still open.
 #[when(
     expr = "node {string} holds its next materialized snapshot fetch on its first chunk until \
             restore maintenance asks for bulk memory"

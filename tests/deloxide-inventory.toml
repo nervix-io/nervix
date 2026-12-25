@@ -1002,6 +1002,7 @@ tags = [
   "@deadlock_diagnostics",
   "@endpoint_pause_websocket",
   "@restore_installation",
+  "@staging_room",
   "@password_credentials",
   "@client_ingestor_alter_drain",
   "@syslog_suspend_handoff",
@@ -2361,6 +2362,36 @@ scenario = "Restore quota failures reclaim storage across restart and preserve a
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
+coverage = "The staging area's ledger as an archive takes over the files its state was captured into, a restore that converts state in the one block beside its archive, and the store's uploads that take each piece."
+examples = 2
+feature = "tests/features/cluster/staging_room.feature"
+id = "scenario.staging-room-larger-backup"
+invariant = "A backup larger than half of a node's staging area completes, and its restore through the same area preserves every record on one and three nodes."
+invocation = "scenarios"
+scenario = "A backup larger than half of the staging area completes and is restored through the same area"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "A backup's promise and a restore's archive waiting in the staging area's queue until the download of a kept archive wakes both."
+examples = 2
+feature = "tests/features/cluster/staging_room.feature"
+id = "scenario.staging-room-wait"
+invariant = "A backup and a restore that find an area full of an undownloaded archive wait, and both complete once a client took it, on one and three nodes."
+invocation = "scenarios"
+scenario = "A backup and a restore wait while an archive nobody downloaded fills the staging area"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "A relay's last save straight into the state store while the staging area has no room, and the copy a restarted node reads back."
+examples = 2
+feature = "tests/features/cluster/staging_room.feature"
+id = "scenario.staging-room-last-save"
+invariant = "Rows a relay accepted while its node's staging area is full survive an orderly restart on one and three nodes."
+invocation = "scenarios"
+scenario = "Rows accepted while an archive fills the staging area survive an orderly restart"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
 coverage = "Buffered client admission, entity holds and drains during an alteration."
 examples = 4
 feature = "tests/features/runtime/client_ingestors.feature"
@@ -3441,6 +3472,36 @@ id = "stress.restore-staging-quota"
 invariant = "Restore quota failures reclaim storage across restart and preserve an active retry on one and three nodes."
 invocation = "stress-restore-scenarios"
 scenario = "Restore quota failures reclaim storage across restart and preserve an active retry on <cluster_size> nodes"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: the staging area's ledger as an archive takes over the files its state was captured into, a restore that converts state in the one block beside its archive, and the store's uploads that take each piece."
+examples = 2
+feature = "tests/features/cluster/staging_room.feature"
+id = "stress.staging-room-larger-backup"
+invariant = "A backup larger than half of a node's staging area completes, and its restore through the same area preserves every record on one and three nodes."
+invocation = "stress-restore-scenarios"
+scenario = "A backup larger than half of the staging area completes and is restored through the same area"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: a backup's promise and a restore's archive waiting in the staging area's queue until the download of a kept archive wakes both."
+examples = 2
+feature = "tests/features/cluster/staging_room.feature"
+id = "stress.staging-room-wait"
+invariant = "A backup and a restore that find an area full of an undownloaded archive wait, and both complete once a client took it, on one and three nodes."
+invocation = "stress-restore-scenarios"
+scenario = "A backup and a restore wait while an archive nobody downloaded fills the staging area"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: a relay's last save straight into the state store while the staging area has no room, and the copy a restarted node reads back."
+examples = 2
+feature = "tests/features/cluster/staging_room.feature"
+id = "stress.staging-room-last-save"
+invariant = "Rows a relay accepted while its node's staging area is full survive an orderly restart on one and three nodes."
+invocation = "stress-restore-scenarios"
+scenario = "Rows accepted while an archive fills the staging area survive an orderly restart"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -5060,6 +5121,10 @@ workloads = [
   "stress.restore-generation",
   "scenario.materialized-cut",
   "stress.materialized-cut",
+  "scenario.staging-room-larger-backup",
+  "stress.staging-room-larger-backup",
+  "scenario.staging-room-wait",
+  "stress.staging-room-wait",
 ]
 
 [[owner]]
@@ -5073,6 +5138,12 @@ workloads = [
   "stress.materialized-bulk-generations",
   "scenario.backup-holder-download",
   "stress.backup-holder-download",
+  "scenario.staging-room-larger-backup",
+  "stress.staging-room-larger-backup",
+  "scenario.staging-room-wait",
+  "stress.staging-room-wait",
+  "scenario.staging-room-last-save",
+  "stress.staging-room-last-save",
 ]
 
 [[owner]]

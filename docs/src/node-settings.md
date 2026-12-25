@@ -1287,7 +1287,8 @@ for what ends its failure; none of them takes a cadence from the node's settings
 
 Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive
 and fit signed 64-bit accounting. Reconnect initial delay cannot exceed its maximum. A snapshot
-larger than the whole concurrent staging quota is refused at once, since it could never be staged.
+that another node sends and that is larger than the whole staging area is refused at once, since it
+could never be staged. A node's own saves never depend on that area.
 The snapshot staging quota must fit the volume holding the temporary directory, independently of
 the restore-staging quota on the database volume.
 Group size controls decoded grouping; sequential broker intake still requests exactly one message.

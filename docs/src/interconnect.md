@@ -3195,14 +3195,17 @@ installed. A section that exceeds its bulk limit or disagrees with the container
 Sealing also refuses a container that cannot fit the available bulk memory reservation, instead
 of waiting for a reservation larger than that budget.
 
-Materialized relay snapshots seal to quota-owned files one bounded identity/Arrow group at a
-time. Descriptions retain the file's exact length, digest and revision; fetch responses open an
-independent reader and release each bounded chunk before the next. The sealed cache retains no
-whole-container byte allocation. Local periodic persistence writes the same container as 64 KiB
-segments, synchronizes data before replacing the header, and retains the namespace selected
-before executor admission. Neither path requires a reservation proportional to container length.
-The synchronous ownership-handoff metadata boundary still admits its resident checkpoint entry
-against the bulk budget; exceeding that admission is a typed checkpoint refusal.
+Materialized relay snapshots are sealed one bounded identity/Arrow group at a time. When the node's
+[staging area](./backup-and-restore-architecture.md#staging-room) has room for the whole container
+now, the container goes to a file there. Otherwise a save writes it straight into the state store,
+and the node keeps the rows it was sealed from until the relay saves newer ones. A description holds
+the container's exact length, digest and revision, never its bytes. A fetch response reads the file
+while the node keeps one and otherwise seals the kept rows again, which gives the same bytes, and it
+releases each bounded chunk before the next. Local periodic persistence writes the same container as
+64 KiB segments, synchronizes data before replacing the header, and retains the namespace selected
+before executor admission. An ownership handoff saves the relay the same way and describes the copy
+its store then holds. No path requires a reservation proportional to container length, and neither a
+save nor an answer to another node waits for staging room.
 
 Kafka offset replica catch-up first asks `describe_kafka_offsets` on the Commands pool whether
 the owner's revision advanced. Its typed answer distinguishes an unchanged revision, a newer
@@ -3212,14 +3215,18 @@ subquota, and waits for its chunks for as long as the owner and its connection l
 Its native checkpoint retains the optional applied-start generation beside every offset and topic
 schedule, so promotion does not reapply an explicit start.
 The owner retains the admitted offset topology and reads its conservative revision before the
-offset slots, encodes the current native checkpoint directly into a quota-owned staging file, and
-sends a forty-byte revision/digest header followed by chunks of at most 64 KiB. The declared
-response length bounds the complete native payload. Encoding scratch and native conversion use
-the separate `restore_metadata` admission; bounded file I/O and transport use Bulk. Neither the
-replication message limit nor the bulk memory ceiling bounds the whole checkpoint's length.
-The receiver stages bounded chunks, releases the response stream at EOF, verifies exact length
-and digest, and decodes current archived entries directly into a new table under admitted CPU
-work. Cancellation is checked between file blocks and native entries. Only complete conversion
+offset slots. It encodes the current native checkpoint directly into a staging file when its staging
+area has room for one now, and otherwise in memory under one `restore_metadata` charge for the
+checkpoint and its scratch, so an owner never waits for staging room while a peer waits for its
+answer. It sends a 48-byte header, the revision's lineage and number and the payload's digest, then
+the payload. The declared response length bounds the complete native payload. Encoding scratch and
+native conversion use the separate `restore_metadata` admission; bounded file I/O and transport use
+Bulk. Neither the replication message limit nor the bulk memory ceiling bounds the whole
+checkpoint's length. The receiver takes staging room for the declared length before it reads the
+payload. Without room now, it gives the stream back, waits for the room while it holds no stream,
+and asks again. It stages bounded chunks, releases the response stream at EOF, verifies exact length
+and digest, and decodes current archived entries directly into a new table under admitted CPU work.
+Cancellation is checked between file blocks and native entries. Only complete conversion
 reaches the replica's assignment-token installation barrier; a promoted or replaced assignment
 rejects a delayed transfer. The replica acknowledges its installed revision afterward. A Kafka
 commit or reset waits for that acknowledgement without a deadline of its own, so a replica that
@@ -3267,8 +3274,8 @@ opens the replacement, again each time the producer replaces it, and each step w
 the owner lives. This is
 neither an absent dependency nor a general execution failure: `REQUIRED WAIT`, `REQUIRED SKIP`
 and defaults still apply to the state actually read. Other refusals and transport, length, digest
-or decoding failures remain errors. An opened stream retains its exact artifact as before; the
-owner retains no history on behalf of descriptions that may never be fetched. Successful reads
+or decoding failures remain errors. An opened stream retains the exact file or rows it answers from;
+the owner retains no history on behalf of descriptions that may never be fetched. Successful reads
 add no round trip, timer, clock read or retained allocation. The current wire fingerprint fences
 this typed refusal together with the rest of the interconnect contract.
 
