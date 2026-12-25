@@ -92,7 +92,7 @@ struct MaterializedBranchRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RecordMove {
     /// The unit released the record to the unit that claims its key, whose copy is the branch's
-    /// record from then on. This copy stays until that unit has stored its own.
+    /// record from then on. This copy stays until that unit and its replicas have stored theirs.
     Released,
     /// The unit claimed the record from another one.
     Claimed {

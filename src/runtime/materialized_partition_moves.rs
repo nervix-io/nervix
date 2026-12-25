@@ -415,8 +415,8 @@ impl MaterializedPartitionMoves {
     }
 
     /// Whether the row this unit keeps for `key` in `state` is another unit's by now: this unit
-    /// released it and keeps it only until that unit stored its own. A unit that was confirmed as
-    /// the key's own since then keeps the row for itself.
+    /// released it and keeps it only until that unit and its replicas stored theirs. A unit that was
+    /// confirmed as the key's own since then keeps the row for itself.
     pub(super) fn gave_away(
         &self,
         state: &MaterializedRelayStateOriginator,
@@ -2056,7 +2056,7 @@ mod tests {
     }
 
     /// A statement drops the rows a unit still has. The one it gave away is the claimant's to
-    /// change from then on, and stays readable until the claimant stored its own.
+    /// change from then on, and stays readable until the unit is told to forget it.
     #[nervix_primitives::test]
     async fn a_row_is_dropped_where_it_is_held_and_left_alone_once_it_was_given_away() {
         let beta = string_branch_key("tenant", "beta");

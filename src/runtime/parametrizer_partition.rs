@@ -2206,8 +2206,8 @@ impl Runtime {
         service.publish_table(owner, change, self).await
     }
 
-    /// Keep a moved key durable at its old owner until the claimant has stored its own
-    /// lifecycle checkpoint. Repeated release and forget requests have the same answer.
+    /// Keep a moved key durable at its old owner until the claimant and its replicas have stored
+    /// their lifecycle checkpoints. Repeated release and forget requests have the same answer.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
