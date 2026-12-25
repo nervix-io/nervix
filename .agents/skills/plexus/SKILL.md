@@ -753,7 +753,14 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     type](../../../docs/src/filter-map-functions.md#types-of-number-literals), such as on its own in
     an emitter's `VALUES`. An integer literal is never a float (`input.ratio > 1.0`, not `1`), a
     float is one word (`2.5`, never `2 .5`), and there is no exponent, `DATETIME`, `BYTES`, or
-    `DECIMAL` literal; a decimal compares only with another decimal, of any digits;
+    `DECIMAL` literal; a decimal compares and calculates only with another decimal, of any digits,
+    so convert an integer beside one (`CAST::<DECIMAL<19, 0>>(input.quantity)`);
+  - `+`, `-`, `*`, `/` and `%` over decimals give a decimal of [other
+    digits](../../../docs/src/filter-map-functions.md#decimal-arithmetic), so write `CAST` where the
+    result fills a field, and `round` or `round_half_even` inside it where digits are lost:
+    `SET tax = CAST(round(input.price * input.tax_rate, 2))`. A `*` whose digits after the point
+    exceed 38, or 76 when an operand has more than 38 digits, is refused; aggregates and list
+    arithmetic functions take no decimal;
   - a `DURATION` literal is one or more parts, each a number with its unit `ns`, `us`, `ms`, `s`,
     `m`, `h` or `d` written right after it (`30s`, `1h 30m`); months, years, weeks and spellings
     such as `min` are refused, and a cast converts a duration to and from no other type;
@@ -767,8 +774,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     JSON document. Their `TRY_` forms yield null on failure. Leave out `::<TYPE>` on them, and on
     `SUM`, `AVG`, `sum`, and `mean`, only where the call is the full value or a conditional result
     of a declared assignment, and write it everywhere else (`SUM::<I64>(input.small) > 1000`);
-  - choose the whole number with `floor`, `ceil`, `trunc` or `round` before casting a float with a
-    fraction to an integer, and trim text before `PARSE`. Casts from floats to decimals round to
+  - choose the whole number with `floor`, `ceil`, `trunc`, `round` or `round_half_even` before casting
+    a float with a fraction to an integer, and trim text before `PARSE`. Casts from floats to decimals round to
     the field's scale, with halves away from zero. Decimal `PARSE` and decimal-to-decimal casts
     require an exact fit.
     Read [Conversions](../../../docs/src/filter-map-functions.md#conversions) for every
@@ -918,6 +925,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - A `DURATION` UDF argument or result is a `DurationColumn` (`VecDurationColumn` for a list) in the
   Roto signature. Compute with its own operations and write a constant with a unit function such as
   `seconds(30)`; see `User-Defined Functions` → `Roto column operations`.
+- A `DECIMAL<p, s>` UDF argument or result is a `DecimalColumn` in Roto. Use
+  `VecDecimalColumn` for a flat list. To return different digits, call `rescale` with the
+  declared precision, scale and rounding mode. [Decimal Columns](../../../docs/src/udfs.md#decimal-columns)
+- A WASM guest receives exact Arrow decimal columns and lists. An oversized decimal the guest
+  emits goes to the validation error arms of that output route. [WASM Processor Guests](../../../docs/src/wasm-processor-guests.md#batch-envelope)
 - Include Roto `test` blocks with every agent-generated UDF. Creation runs those tests and rejects
   the UDF without persisting it when any test rejects.
 - Select `PARAMETRIZED BY <parametrizer>` or `UNPARAMETRIZED` explicitly. Normal processors preserve
@@ -1246,9 +1258,16 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   deadline, reporting what is outstanding when it passes. Choose an `ACK` mode where a stop must not
   lose emitted records; `Emitters` → `ACK Semantics And Effective Delivery` has the rule.
 - Name the connector and entity in every emitter head, such as `CREATE KAFKA TOPIC EMITTER`,
-  `CREATE HTTP REQUEST EMITTER`, `CREATE OTEL METRICS EMITTER`, or `CREATE ICEBERG TABLE EMITTER`.
+  `CREATE HTTP REQUEST EMITTER`, `CREATE OTEL METRICS EMITTER`, `CREATE ICEBERG TABLE EMITTER`, or
+  `CREATE PROMETHEUS EXPOSITION EMITTER`.
   After `TO`, write its reference, quoted external locator and entity options, then `MODE`, then
   its codec, `VALUES` mapping or `WITHOUT BODY`. Client consumers use `TO SCHEMA <schema> MODE ACK`.
+  `PROMETHEUS EXPOSITION EMITTER` targets a domain `PROMETHEUS ENDPOINT` (`TO <endpoint>`), takes
+  no `MODE` and no `INSTANCES`, writes `METRIC '<name>' [HELP '<text>'] (COUNTER | GAUGE)`,
+  `MAX SERIES <n>`, closed `VALUES { 'value' = <expr> }`, and optional
+  `LABELS { '<name>' = <expr>, ... }` (STRING only; `__`-prefixed, `domain`, and `emitter` are
+  reserved; emitters in one domain sharing a metric family must agree on kind, `HELP`, and label
+  names).
   Iceberg resolves its storage backend from its client; put required `NAMESPACE`, then `LOCATION`,
   `CATALOG` and `COMMIT EACH` before `MODE`. Put OTEL attributes, resource and scope with `VALUES`
   after `MODE`, then the required `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`.
@@ -1282,10 +1301,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   <n> ACK TIMEOUT <d> RETRY POLICY BACKOFF <d> MAX <d> ON QUIESCE SUSPEND`, with no client, codec,
   `DECODE USING`, headers, or `NO ACK`. Producers are opened through the client library or session
   protocol, not with a statement. Read `Ingestors` → `Client Ingestors` before explaining
-  outcomes, limits, or what ends a producer, and never promise that a batch whose outcome is
-  unknown or failed had no effect. The Rust client restores a desired producer across a session gap
-  or relocation only while the domain `START` generation and endpoint contract still match; it
-  never resends a batch merely because its outcome is missing.
+  outcomes, limits, or what ends a producer. Use the row outcomes to decide what to retry.
+  A failed or unknown row may already have had effects. The Rust client restores a desired
+  producer across a session gap or relocation only while the domain `START` generation and
+  endpoint contract still match. It never resends a batch merely because its outcome is missing.
 - End every transport ingestor body with an explicit declared `ON QUIESCE` body
   immediately before `DECODE USING`. Write a positive `MAX SIZE` with `BUFFER`. An `HTTP ENDPOINT`
   in `MODE NO ACK` can use `RESPOND IMMEDIATE` or `RESPOND AFTER RESUME`. A
@@ -1431,9 +1450,9 @@ For node CPU semaphore permits, memory ceilings, native runtime threads and deri
 watermarks, read [Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)
 before suggesting local overrides or interpreting DESCRIBE CLUSTER capacity lines.
 
-For domain drain, entity gates, remote acknowledgement timing, local relay and replica cadences,
-when a stop still under way is reported, payload unfolding or local ingest and snapshot capacity,
-read
+For domain drain, entity gates, remote acknowledgement timing, local branch expiration and replica
+cadences, when a stop still under way is reported, payload unfolding or local ingest and snapshot
+capacity, read
 [Node Settings → Data-Plane Runtime Policy And Capacity](../../../docs/src/node-settings.md#data-plane-runtime-policy-and-capacity).
 Use its class and live-change rules before suggesting server options or an `ALTER CLUSTER SET`
 statement. Related remote acknowledgement timings must form one valid committed group.

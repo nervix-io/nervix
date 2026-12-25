@@ -69,7 +69,7 @@ impl Generated {
     /// A statement of `kind` in its first delivery and quiesce modes that require no choice, with
     /// every required option in its first form.
     fn of(kind: IngestorEntityKind) -> Self {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         let delivery = unconditional_delivery(&declared);
         let quiesce = unconditional_quiesce(&declared);
         Self {
@@ -309,7 +309,7 @@ fn every_delivery_spelling() -> Vec<DeclaredDelivery> {
         spellings.insert(shared.example, shared);
     }
     for kind in IngestorEntityKind::all() {
-        for delivery in kind.capabilities().delivery {
+        for delivery in IngestorEntityCapabilities::of(kind).delivery {
             spellings.insert(delivery.example, *delivery);
         }
     }
@@ -375,7 +375,7 @@ fn every_choosing_of(
 fn every_option_example() -> BTreeMap<&'static str, Vec<&'static str>> {
     let mut examples: BTreeMap<&'static str, Vec<&'static str>> = BTreeMap::new();
     for kind in IngestorEntityKind::all() {
-        for option in kind.capabilities().options {
+        for option in IngestorEntityCapabilities::of(kind).options {
             let written = examples.entry(option.keywords).or_default();
             for example in option.examples() {
                 if !written.contains(&example) {
@@ -390,7 +390,7 @@ fn every_option_example() -> BTreeMap<&'static str, Vec<&'static str>> {
 #[test]
 fn every_declared_delivery_and_quiesce_mode_parses_into_its_kind() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         for delivery in declared.delivery {
             for quiesce in declared.quiesce {
                 let generated = Generated {
@@ -429,7 +429,7 @@ fn every_declared_delivery_and_quiesce_mode_parses_into_its_kind() {
 #[test]
 fn every_declared_locator_parses_into_its_kind() {
     for kind in IngestorEntityKind::all() {
-        for locator in kind.locators() {
+        for locator in IngestorEntityCapabilities::locators_of(kind) {
             let generated = Generated {
                 locator: Some(locator.example()),
                 ..Generated::of(kind)
@@ -442,7 +442,7 @@ fn every_declared_locator_parses_into_its_kind() {
 #[test]
 fn every_declared_option_parses_in_each_of_its_forms() {
     for kind in IngestorEntityKind::all() {
-        for option in kind.capabilities().options {
+        for option in IngestorEntityCapabilities::of(kind).options {
             for example in option.examples() {
                 let generated = Generated {
                     written: Some((option.keywords, example.to_owned())),
@@ -458,7 +458,7 @@ fn every_declared_option_parses_in_each_of_its_forms() {
 fn a_delivery_mode_the_entity_does_not_declare_is_refused() {
     let spellings = every_delivery_spelling();
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         for spelling in &spellings {
             if declared.declared_delivery(spelling.kind).is_some() {
                 continue;
@@ -476,7 +476,7 @@ fn a_delivery_mode_the_entity_does_not_declare_is_refused() {
 #[test]
 fn a_quiesce_mode_the_entity_does_not_declare_is_refused() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         for quiesce in IngestQuiesceKind::iter() {
             if declared.declared_quiesce(quiesce).is_some() {
                 continue;
@@ -493,7 +493,7 @@ fn a_quiesce_mode_the_entity_does_not_declare_is_refused() {
 #[test]
 fn a_mode_whose_required_choices_are_not_written_is_refused() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         for delivery in declared.delivery {
             if delivery.requires.is_empty() {
                 continue;
@@ -529,7 +529,7 @@ fn a_mode_whose_required_choices_are_not_written_is_refused() {
 fn an_option_only_another_entity_declares_is_refused() {
     let examples = every_option_example();
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         for (keywords, written) in &examples {
             if declared.option(keywords).is_some() {
                 continue;
@@ -548,7 +548,7 @@ fn an_option_only_another_entity_declares_is_refused() {
 #[test]
 fn a_required_option_cannot_be_left_out() {
     for kind in IngestorEntityKind::all() {
-        for option in kind.capabilities().options {
+        for option in IngestorEntityCapabilities::of(kind).options {
             if !option.is_required() {
                 continue;
             }
@@ -564,8 +564,8 @@ fn a_required_option_cannot_be_left_out() {
 #[test]
 fn an_empty_external_name_is_refused_where_a_name_is_declared() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
-        for locator in kind.locators() {
+        let declared = IngestorEntityCapabilities::of(kind);
+        for locator in IngestorEntityCapabilities::locators_of(kind) {
             let LocatorName::External(_) = locator.name else {
                 continue;
             };
@@ -610,7 +610,7 @@ fn empty_names(option: &OptionDeclaration) -> Vec<String> {
 #[test]
 fn completion_offers_exactly_the_delivery_modes_the_written_choices_keep() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         for chosen in every_choosing_of_delivery_options(&declared) {
             let mut spellings = Vec::new();
             for delivery in declared.delivery {
@@ -643,7 +643,7 @@ fn completion_offers_exactly_the_delivery_modes_the_written_choices_keep() {
 #[test]
 fn completion_offers_exactly_the_quiesce_modes_a_statement_can_name() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         let mut unconditional = Vec::new();
         let mut every = Vec::new();
         let mut requirements = Vec::new();
@@ -665,14 +665,14 @@ fn completion_offers_exactly_the_quiesce_modes_a_statement_can_name() {
 #[test]
 fn completion_names_the_declared_locator_then_the_declared_options() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         let head = format!(
             "CREATE {} INGESTOR generated FROM {} ",
             kind.phrase(),
             reference(&declared)
         );
         let mut after_locator = head.clone();
-        let locators = kind.locators();
+        let locators = IngestorEntityCapabilities::locators_of(kind);
         if !locators.is_empty() {
             let written: Vec<String> = locators.iter().map(LocatorDeclaration::example).collect();
             let examples: Vec<&str> = written.iter().map(String::as_str).collect();
@@ -727,7 +727,7 @@ const RATE_LIMIT: &str = "RATE LIMIT 10 PER 1s BURST 10";
 #[test]
 fn every_declared_delivery_mode_takes_a_rate_limit_exactly_where_it_can_honor_one() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         for delivery in declared.delivery {
             let generated = Generated {
                 delivery: delivery.example,
@@ -756,7 +756,7 @@ fn every_declared_delivery_mode_takes_a_rate_limit_exactly_where_it_can_honor_on
 #[test]
 fn completion_offers_a_rate_limit_after_exactly_the_modes_that_can_honor_one() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         for delivery in declared.delivery {
             let generated = Generated {
                 delivery: delivery.example,
@@ -794,7 +794,7 @@ fn completion_offers_a_rate_limit_after_exactly_the_modes_that_can_honor_one() {
 fn instances_offer_a_partition_form_only_where_the_transport_has_partitions() {
     let competing = IngestorInstances::Count(nonzero_ext::nonzero!(2u64));
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         if declared
             .option(OptionDeclaration::INSTANCES.keywords)
             .is_none()

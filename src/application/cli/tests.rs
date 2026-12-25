@@ -62,7 +62,6 @@ const SETTING_NAMES: &[&str] = &[
     "connector-reconnect-initial-delay",
     "connector-reconnect-max-delay",
     "runtime-branch-expiration-scan",
-    "runtime-relay-memory-recheck",
     "runtime-state-publication-interval",
     "runtime-stop-report-after",
     "state-replica-catch-up-concurrency",
@@ -818,10 +817,18 @@ fn node_provisioning_options_name_the_node_its_initial_user_and_its_trace_export
 fn every_node_setting_a_connector_declaration_names_is_a_settings_option() {
     let mut named = BTreeSet::new();
     for kind in nervix_models::IngestorEntityKind::all() {
-        named.extend(kind.capabilities().bounds.node_settings());
+        named.extend(
+            nervix_models::IngestorEntityCapabilities::of(kind)
+                .bounds
+                .node_settings(),
+        );
     }
     for kind in nervix_models::EmitterEntityKind::all() {
-        named.extend(kind.capabilities().bounds.node_settings());
+        named.extend(
+            nervix_models::EmitterEntityCapabilities::of(kind)
+                .bounds
+                .node_settings(),
+        );
     }
     assert!(
         !named.is_empty(),

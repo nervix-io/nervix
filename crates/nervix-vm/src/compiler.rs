@@ -38,8 +38,8 @@ use crate::{
     semantics::{
         ArmExecution, BitwiseOperation, BuiltinLowering, CaseMapping, FloatClass, IntegerBits as _,
         NullPropagation, binary_descriptor, binary_output_type, builtin_descriptor,
-        builtin_semantics_for_lowering, builtin_signature, cast_descriptor, expr_semantics,
-        holds_decimal, is_temporal_arithmetic, unary_descriptor,
+        builtin_semantics_for_lowering, builtin_signature, cast_descriptor, decimal_operator_type,
+        expr_semantics, holds_decimal, is_temporal_arithmetic, unary_descriptor,
     },
     text_search::ContainsAnyCall,
     total::{TotalFunction, require_total_result},
@@ -1530,6 +1530,7 @@ impl Compiler {
             | FunctionName::Sign
             | FunctionName::Trunc
             | FunctionName::Round
+            | FunctionName::RoundHalfEven
             | FunctionName::ShiftLeft
             | FunctionName::ShiftRight => {
                 if let Some(first) = expected.first_mut() {
@@ -1761,20 +1762,23 @@ impl Compiler {
                 };
 
                 let Some(output_type) = binary_output_type(*op, &left_type, &right_type) else {
-                    let decimal_operand = DecimalType::of_arrow(&left_type).is_some()
-                        || DecimalType::of_arrow(&right_type).is_some();
-                    let (code, message) = if decimal_operand && !op.is_comparison() {
-                        (
-                            CompileErrorCode::UnsupportedBinary,
-                            format!(
-                                "operator {op:?} is not valid for {:?} and {:?}: a DECIMAL takes \
-                                 comparisons only",
-                                left_type, right_type
-                            ),
-                        )
-                    } else if let Some(decimal) =
+                    let decimal_constant = if op.is_comparison() {
                         decimal_comparison_literal(left, right, &left_type, &right_type)
+                    } else {
+                        None
+                    };
+                    if decimal_constant.is_none()
+                        && let Some(Err(refusal)) =
+                            decimal_operator_type(*op, &left_type, &right_type)
                     {
+                        return Err(Report::new(refusal.into_compile_error(
+                            *op,
+                            &left_type,
+                            &right_type,
+                            expr.span,
+                        )));
+                    }
+                    let (code, message) = if let Some(decimal) = decimal_constant {
                         (
                             CompileErrorCode::TypeMismatch,
                             format!(
@@ -3887,7 +3891,8 @@ fn unconstrained_numeric(expr: &SpannedExpr) -> Option<UnconstrainedNumeric> {
                 | FunctionName::Floor
                 | FunctionName::Sign
                 | FunctionName::Trunc
-                | FunctionName::Round,
+                | FunctionName::Round
+                | FunctionName::RoundHalfEven,
             args,
         } if !args.is_empty() => unconstrained_numeric(&args[0]),
         Expr::Case {
@@ -4562,6 +4567,7 @@ fn fold_builtin_call(function: &FunctionName, args: &[FoldedValue]) -> Option<Fo
         | FunctionName::Reverse
         | FunctionName::Right
         | FunctionName::Round
+        | FunctionName::RoundHalfEven
         | FunctionName::Rpad
         | FunctionName::SplitPart
         | FunctionName::Sqrt

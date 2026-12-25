@@ -687,7 +687,9 @@ fn emitter_choices_preserve_each_target_dependency_order_and_cursor_identity() {
     }
     for kind in nervix_models::EmitterEntityKind::all() {
         let target = ChoiceTarget::for_emitter_reference(kind);
-        if kind.capabilities().reference == nervix_models::EmitterReferenceKind::Schema {
+        if nervix_models::EmitterEntityCapabilities::of(kind).reference
+            == nervix_models::EmitterReferenceKind::Schema
+        {
             assert_eq!(target.emitter_reference_entity(), None);
             assert_eq!(target, ChoiceTarget::Schema);
         } else {

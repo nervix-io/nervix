@@ -242,13 +242,13 @@ Feature: Client ingestors
     When producer "orders" submits batch "doubled" that is "two record batches"
     Then batch "doubled" is not admitted because "invalid batch: not one batch"
     # The second row's amount overflows its route assignment. The route writes no error arm, so the
-    # error is uncaught exactly as it is for any ingestor: the row is negatively acknowledged, so the
-    # batch fails processing, while the other row is still published.
+    # error is uncaught. The producer is told that the second row was rejected, and the first
+    # row is still published.
     When producer "orders" submits batch "overflowing" with rows
       | region | order_id | amount              | card   |
       | eu     | o-1      | 3                   | 4111-1 |
       | eu     | o-2      | 9223372036854775807 | 4111-2 |
-    Then batch "overflowing" fails processing because "rejected"
+    Then batch "overflowing" reports only row 2 rejected
     And HTTP receiver "emitter" eventually receives at least 1 request
     And HTTP receiver "emitter" request 1 is
       """
@@ -1082,7 +1082,7 @@ Feature: Client ingestors
     Then HTTP receiver "emitter" eventually receives at least 1 request
     When node "{{owner}}" is stopped
     Then producer "orders" is interrupted because "shutting down"
-    And batch "in flight" has an unknown outcome because "interrupted"
+    And batch "in flight" reports only row 1 interrupted
     When HTTP receiver "emitter" releases its held responses with "respond 200"
     And within "60s" client "app" opens producer "failed over" on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE"
     And producer "failed over" submits batch "after failover" with rows

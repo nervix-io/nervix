@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** Checking that every value of every decimal column of a decoded batch, at any list
 //!   depth, holds no more digits than its column's type declares, and naming the first field
-//!   whose values do not.
+//!   whose values do not, or the rows with a value outside its precision in one column.
 //! - **Depends on.** Arrow's decimal arrays and their precision check.
 //! - **Must not know.** Where the batch came from or what happens to it next.
 //!
@@ -24,7 +24,7 @@
 use arrow_array::{
     Array, RecordBatch,
     cast::AsArray as _,
-    types::{Decimal128Type, Decimal256Type},
+    types::{Decimal128Type, Decimal256Type, DecimalType as _},
 };
 use arrow_schema::DataType as ArrowDataType;
 
@@ -37,6 +37,45 @@ pub(crate) fn field_beyond_decimal_digits(batch: &RecordBatch) -> Option<String>
         }
     }
     None
+}
+
+/// Rows whose visible decimal values do not fit the declared precision. A null list owns no
+/// values, and a sliced list can share child values that lie outside the slice.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "the external Arrow array supplies its immutable logical row count")
+)]
+pub(crate) fn rows_beyond_decimal_digits(array: &dyn Array) -> impl Iterator<Item = usize> + '_ {
+    let end = if values_fit(array) { 0 } else { array.len() };
+    (0..end).filter(|row| !value_fits(array, *row))
+}
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "external Arrow arrays own their generic data access effects")
+)]
+fn value_fits(array: &dyn Array, row: usize) -> bool {
+    if array.is_null(row) {
+        return true;
+    }
+    let values = match array.data_type() {
+        ArrowDataType::Decimal128(precision, _) => {
+            return Decimal128Type::is_valid_decimal_precision(
+                array.as_primitive::<Decimal128Type>().value(row),
+                *precision,
+            );
+        }
+        ArrowDataType::Decimal256(precision, _) => {
+            return Decimal256Type::is_valid_decimal_precision(
+                array.as_primitive::<Decimal256Type>().value(row),
+                *precision,
+            );
+        }
+        ArrowDataType::List(_) => array.as_list::<i32>().value(row),
+        ArrowDataType::FixedSizeList(_, _) => array.as_fixed_size_list().value(row),
+        _ => return true,
+    };
+    (0..values.len()).all(|index| value_fits(values.as_ref(), index))
 }
 
 /// Whether every decimal value `array` holds, at any list depth, fits its type's precision. An
@@ -66,7 +105,7 @@ fn values_fit(array: &dyn Array) -> bool {
 #[cfg(test)]
 mod tests {
     use arrow_array::{ArrayRef, Decimal128Array, Decimal256Array, Int64Array, ListArray};
-    use arrow_buffer::OffsetBuffer;
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_schema::{Field, Schema};
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::i256;
@@ -147,5 +186,19 @@ mod tests {
             field_beyond_decimal_digits(&batch(vec![("amounts", StdArc::new(listed))])),
             Some("amounts".to_string())
         );
+    }
+
+    #[test]
+    fn invalid_rows_follow_list_offsets_and_ignore_null_lists() {
+        let decimals = Decimal128Array::from(vec![10_000, -9_999, -10_000, 10_000, 1])
+            .with_data_type(ArrowDataType::Decimal128(4, 2));
+        let lists = ListArray::new(
+            StdArc::new(Field::new("item", decimals.data_type().clone(), false)),
+            OffsetBuffer::from_lengths([1, 1, 1, 1, 1]),
+            StdArc::new(decimals),
+            Some(NullBuffer::from(vec![true, true, true, false, true])),
+        );
+        let sliced = lists.slice(1, 4);
+        assert_eq!(rows_beyond_decimal_digits(&sliced).collect::<Vec<_>>(), [1]);
     }
 }

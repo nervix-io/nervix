@@ -10,10 +10,10 @@
 //! A read of a dependency consults the units of its relay that may hold the key's row. A unit this
 //! node keeps is read from its installed states, so the wait follows the unit's installed states
 //! and the branches each of them holds. A unit another node owns is read from that node, so the
-//! wait joins this node's question to the owner about the unit. A read that a dispatch fence held
-//! back waits for the fence to lift, and one whose branch the partition's view on this node did
-//! not show waits for the view. Every wait also follows the domain's installed revisions, which
-//! change where a key's row lies.
+//! wait joins this node's question to the owner about the unit. A read that a relay's gate held
+//! back waits until the gate lets reads of the state go on, and one whose branch the partition's
+//! view on this node did not show waits for the view. Every wait also follows the domain's
+//! installed revisions, which change where a key's row lies.
 //!
 //! The wait registers before the read it waits after: a waiter reads, finds the row absent,
 //! registers on the inputs that read consulted, and reads again. Only a read made under a
@@ -44,16 +44,16 @@ use super::{
 ///
 /// A scope describes the read of one key, so each list holds at most a few entries for every
 /// dependency the reading node declares: one unit, the key's own and the unparametrized states of
-/// that unit, the fences engaged on it, one partition view and one remote owner. The statement
-/// fixes that count, which does not grow with the domain, its graph or the cluster, so the lists
-/// are scanned rather than keyed.
+/// that unit, the gates that hold its reads back, one partition view and one remote owner. The
+/// statement fixes that count, which does not grow with the domain, its graph or the cluster, so
+/// the lists are scanned rather than keyed.
 #[derive(Default)]
 pub(in crate::runtime) struct MaterializedWaitScope {
     /// The relay units this node reads from their installed states.
     units: Vec<MaterializedRelayPublication>,
     /// The installed states of those units the reads consulted for their keys.
     states: Vec<MaterializedRelayStateRead>,
-    /// The dispatch fences that held a read back when the scope was taken.
+    /// The gates that held a read back when the scope was taken.
     gates: Vec<Arc<RelayDispatchGate>>,
     /// The partition views that decide whether a read key's branch exists on this node.
     views: Vec<Arc<ParametrizerPartitionService>>,
@@ -217,7 +217,8 @@ impl MaterializedStateWait {
     }
 
     /// Resolves once an input changed since the registration was made or last armed: an
-    /// announcement, an answer of a unit's owner, or a fence that lifted.
+    /// announcement, an answer of a unit's owner, or a gate that lets reads of its relay's state go
+    /// on.
     pub(in crate::runtime) async fn changed(&mut self) {
         let Self {
             scope,
@@ -252,7 +253,7 @@ impl MaterializedStateWait {
             waits.push(Box::pin(wait.changed()));
         }
         for gate in &scope.gates {
-            waits.push(Box::pin(gate.wait_open()));
+            waits.push(Box::pin(gate.wait_state_reads_open()));
         }
         if waits.is_empty() {
             std::future::pending::<()>().await;
@@ -261,8 +262,8 @@ impl MaterializedStateWait {
     }
 
     /// Marks every announcement and answer so far seen, before the waiter reads its inputs
-    /// again, and drops the fences that lifted: a read that meets one engaged again takes a
-    /// registration that waits for it.
+    /// again, and drops the gates that hold no reads back any more: a read that one of them holds
+    /// back again takes a registration that waits for it.
     pub(in crate::runtime) fn arm(&mut self) {
         if let Some(revisions) = self.revisions.as_mut() {
             self.stale |= revisions.has_changed().is_err();
@@ -278,14 +279,14 @@ impl MaterializedStateWait {
         for wait in &mut self.remote {
             wait.arm();
         }
-        self.scope.gates.retain(|gate| gate.is_engaged());
+        self.scope.gates.retain(|gate| gate.holds_state_reads());
     }
 }
 
 impl Runtime {
     /// The inputs a read of `dependencies` for `key` consults in `routing`, as
     /// [`Runtime::resolve_materialized_dependencies`] reads them: for each relay, the units that
-    /// may hold the key's row, the fences that hold a read of them back, and where a unit's row
+    /// may hold the key's row, the gates that hold a read of them back, and where a unit's row
     /// lies only once the partition's view shows the key's branch, that view.
     pub(in crate::runtime) fn materialized_wait_scope(
         &self,
@@ -310,7 +311,7 @@ impl Runtime {
             };
             for unit in routing.materialized_read_units(relay, &read_key) {
                 if let Some(services) = routing.relay_services.get(relay) {
-                    for gate in services.engaged_dispatch_gates(unit) {
+                    for gate in services.gates_holding_state_reads(unit) {
                         scope.add_gate(gate);
                     }
                 }

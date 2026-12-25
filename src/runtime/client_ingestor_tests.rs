@@ -17,20 +17,25 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 use nervix_execution::CpuSemaphore;
 use nervix_models::{
-    AckWindow, ClientEndpointContract, ClientProducerAdmission, ClientProducerEndReason,
-    ClientProducerLimits, ClientProducerPolicy, ClientProducerRefusal, ClientSubmissionOutcome,
-    ClientSubmissionRefusal, FieldName, ParseAsType, SchemaField,
+    AckWindow, ClientEndpointContract, ClientProcessingFailure, ClientProducerAdmission,
+    ClientProducerEndReason, ClientProducerLimits, ClientProducerPolicy, ClientProducerRefusal,
+    ClientRowResult, ClientSubmissionOutcome, ClientSubmissionRefusal, FieldName, ParseAsType,
+    SchemaField,
 };
 use nervix_primitives::{sync::mpsc, time::timeout};
 
 use super::*;
 use crate::{
     runtime::test_fixtures::{CpuPlace, FilledCpuPlace, single_worker_executor},
-    runtime_ack::{AckCompletion, AckSet},
+    runtime_ack::AckSet,
 };
 
 /// Generously longer than any step here takes, so only a hang reaches it.
 const WAIT: Duration = Duration::from_secs(30);
+
+fn row_outcome(result: ClientRowResult) -> ClientSubmissionOutcome {
+    ClientSubmissionOutcome::from_row_results(std::iter::once(Some(result)))
+}
 
 /// The admission worker of the client ingestor `ingestor` of `domain`, which `runtime` runs. Its one
 /// route copies each row's `id` into the relay `orders`, whose branch entrypoint `senders` names.
@@ -310,8 +315,8 @@ async fn a_worker_stopped_while_it_decodes_refuses_what_it_has_and_ends() {
     filled.release().await;
 }
 
-/// An enforced stop cuts an admitted batch on its way into the graph: whether any of it entered is
-/// unknown, and the batch no longer counts among its ingestor's work.
+/// An enforced stop cuts an admitted batch on its way into the graph. Its unresolved row is
+/// interrupted, and the batch no longer counts among its ingestor's work.
 #[nervix_primitives::test]
 async fn an_enforced_stop_cuts_an_admitted_batch_on_its_way_into_the_graph() {
     let runtime = Runtime::default();
@@ -340,16 +345,16 @@ async fn an_enforced_stop_cuts_an_admitted_batch_on_its_way_into_the_graph() {
         .await
         .assured("the cut ends the batch's way into the full graph")
         .assured("the worker does not panic");
-    let AdmissionResult::Interrupted = outcome else {
-        panic!("a batch an enforced stop cut was admitted, and its outcome is unknown");
+    let AdmissionResult::Decided(outcome) = outcome else {
+        panic!("an enforced cut decides the remaining rows");
     };
+    assert_eq!(outcome, row_outcome(ClientRowResult::Interrupted));
     assert_eq!(work.admitted_work(), 0, "a cut batch is no work in hand");
 }
 
-/// A batch an enforced stop cut has an unknown outcome, and the batch behind it takes the slot of
-/// the window it held.
+/// An enforced cut reports the row interruption and frees the batch's slot in the window.
 #[nervix_primitives::test]
-async fn a_batch_cut_on_its_way_into_the_graph_is_unknown_and_returns_its_slot() {
+async fn a_batch_cut_on_its_way_into_the_graph_reports_interruption_and_returns_its_slot() {
     let mut fixture = Fixture::start();
     fixture.install(1, 1, 1, WAIT);
     let mut producer = fixture
@@ -362,14 +367,11 @@ async fn a_batch_cut_on_its_way_into_the_graph_is_unknown_and_returns_its_slot()
     fixture.send(EndpointCommand::Admission(AdmissionReport {
         attachment: cut.attachment,
         submission: cut.submission,
-        result: AdmissionResult::Interrupted,
+        result: AdmissionResult::Decided(row_outcome(ClientRowResult::Interrupted)),
     }));
     assert_eq!(
         producer.outcome().await,
-        (
-            1,
-            ClientSubmissionOutcome::OutcomeUnknown(ClientOutcomeUncertainty::Interrupted)
-        )
+        (1, row_outcome(ClientRowResult::Interrupted)),
     );
 
     let next = fixture.next_job().await;
@@ -598,18 +600,23 @@ impl Fixture {
         assert!(handed.is_err(), "{because}");
     }
 
-    /// Admits `job` under a fresh root, which the returned set resolves.
+    /// Admits a one-row batch and returns the row's acknowledgement.
     fn admit(&self, job: &AdmissionJob, ack_timeout: Duration) -> AckSet {
-        let (root, completion): (AckSet, AckCompletion) = AckSet::root();
+        let (root, completion) = AckSet::root();
+        let rows = root.attach_client_batch(NonZeroU32::MIN);
+        let row = rows.row_sets().pop().assured("the fixture admits one row");
+        root.ack_success();
         self.send(EndpointCommand::Admission(AdmissionReport {
             attachment: job.attachment,
             submission: job.submission,
             result: AdmissionResult::Admitted {
                 completion,
                 ack_timeout,
+                rows: Some(rows),
+                cut: CancellationToken::new(),
             },
         }));
-        root
+        row
     }
 }
 
@@ -824,7 +831,7 @@ async fn producers_take_the_one_window_in_turn() {
     assert_eq!(id, 2);
     assert_eq!(
         outcome,
-        ClientSubmissionOutcome::ProcessingFailed(ClientProcessingFailure::Rejected)
+        row_outcome(ClientRowResult::failed(ClientProcessingFailure::Rejected))
     );
     assert_eq!(
         fixture.settled_gauges().await,
@@ -854,12 +861,14 @@ async fn a_batch_beyond_the_credit_ends_its_producer() {
             ClientSubmissionOutcome::NotAdmitted(ClientSubmissionRefusal::CreditExceeded)
         )
     );
+    fixture.send(EndpointCommand::Admission(AdmissionReport {
+        attachment: job.attachment,
+        submission: job.submission,
+        result: AdmissionResult::Decided(row_outcome(ClientRowResult::Interrupted)),
+    }));
     assert_eq!(
         producer.outcome().await,
-        (
-            1,
-            ClientSubmissionOutcome::OutcomeUnknown(ClientOutcomeUncertainty::Interrupted)
-        )
+        (1, row_outcome(ClientRowResult::Interrupted)),
     );
     assert_eq!(
         producer.next_event().await,
@@ -867,8 +876,6 @@ async fn a_batch_beyond_the_credit_ends_its_producer() {
             ClientProducerEndReason::ProtocolViolated
         ))
     );
-    // The batch the worker held still resolves; the ended producer is told nothing more.
-    fixture.admit(&job, WAIT).ack_success();
     assert_eq!(producer.next_event().await, None);
 }
 
@@ -1018,7 +1025,7 @@ async fn an_uninstalled_execution_leaves_the_batch_its_aborted_worker_took_unkno
         producer.outcome().await,
         (
             1,
-            ClientSubmissionOutcome::OutcomeUnknown(ClientOutcomeUncertainty::Interrupted)
+            ClientSubmissionOutcome::OutcomeUnknown(ClientOutcomeUncertainty::OwnerLost)
         )
     );
 }
@@ -1088,10 +1095,7 @@ async fn ending_the_endpoint_leaves_admitted_batches_unknown() {
     assert_eq!(
         outcomes,
         vec![
-            (
-                1,
-                ClientSubmissionOutcome::OutcomeUnknown(ClientOutcomeUncertainty::Interrupted)
-            ),
+            (1, row_outcome(ClientRowResult::Interrupted)),
             (
                 2,
                 ClientSubmissionOutcome::NotAdmitted(ClientSubmissionRefusal::ProducerEnded)
@@ -1121,7 +1125,9 @@ async fn an_acknowledgement_without_progress_times_out() {
     assert_eq!(id, 1);
     assert_eq!(
         outcome,
-        ClientSubmissionOutcome::ProcessingFailed(ClientProcessingFailure::AckTimedOut)
+        row_outcome(ClientRowResult::failed(
+            ClientProcessingFailure::AckTimedOut
+        ))
     );
 }
 
@@ -1357,7 +1363,7 @@ async fn ending_the_endpoint_refuses_a_cleared_batch_that_never_reached_the_work
         vec![
             (
                 1,
-                ClientSubmissionOutcome::OutcomeUnknown(ClientOutcomeUncertainty::Interrupted)
+                ClientSubmissionOutcome::OutcomeUnknown(ClientOutcomeUncertainty::OwnerLost)
             ),
             (
                 2,

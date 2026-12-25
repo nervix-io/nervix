@@ -366,10 +366,60 @@ pub(crate) struct Checked<T: ArrowPrimitiveType> {
 impl<T: ArrowPrimitiveType> Checked<T> {
     /// The result of an operation whose scalar operand is null: every lane is null, and no lane
     /// failed because no lane had a value to operate on.
-    fn all_null(lanes: usize) -> Self {
+    pub(crate) fn all_null(lanes: usize) -> Self {
         Self {
             column: PrimitiveArray::new_null(lanes),
             failed: FailedLanes(None),
+        }
+    }
+
+    /// Applies `lane` to every value of `input`. A lane without a result fails, and a null lane is
+    /// not computed.
+    pub(crate) fn of_values<I: ArrowPrimitiveType>(
+        input: &PrimitiveArray<I>,
+        mut lane: impl FnMut(I::Native) -> Option<T::Native>,
+    ) -> Self {
+        let lane = |value| checked_lane(lane(value));
+        let lanes = match input.nulls() {
+            Some(valid) => Lanes::unary_valid(input.values(), valid, lane),
+            None => Lanes::unary(input.values(), lane),
+        };
+        Self::from_lanes(lanes, input.nulls().cloned())
+    }
+
+    /// Applies `lane` to the operands of every lane of a binary operation, which may be stored in
+    /// different types. A lane without a result fails, and a lane with a null operand is not
+    /// computed. A scalar operand is read once.
+    pub(crate) fn of_pairs<L: ArrowPrimitiveType, R: ArrowPrimitiveType>(
+        left: Operand<'_, PrimitiveArray<L>>,
+        right: Operand<'_, PrimitiveArray<R>>,
+        mut lane: impl FnMut(L::Native, R::Native) -> Option<T::Native>,
+    ) -> Self {
+        match (left, right) {
+            (Operand::Scalar(scalar), Operand::Column(column)) => {
+                if scalar.is_null(0) {
+                    return Self::all_null(column.len());
+                }
+                let left = scalar.value(0);
+                Self::of_values(column, |right| lane(left, right))
+            }
+            (Operand::Column(column), Operand::Scalar(scalar)) => {
+                if scalar.is_null(0) {
+                    return Self::all_null(column.len());
+                }
+                let right = scalar.value(0);
+                Self::of_values(column, |left| lane(left, right))
+            }
+            (Operand::Column(left), Operand::Column(right))
+            | (Operand::Scalar(left), Operand::Scalar(right)) => {
+                let nulls = NullBuffer::union(left.nulls(), right.nulls());
+                let lane = |left, right| checked_lane(lane(left, right));
+                let lanes = match &nulls {
+                    Some(valid) => Lanes::binary_valid(left.values(), right.values(), valid, lane),
+                    None => Lanes::binary(left.values(), right.values(), lane),
+                };
+                Self::from_lanes(lanes, nulls)
+            }
         }
     }
 
@@ -393,6 +443,15 @@ impl<T: ArrowPrimitiveType> Checked<T> {
             column: PrimitiveArray::new(ScalarBuffer::from(values), Some(NullBuffer::new(valid))),
             failed: FailedLanes(Some(failed)),
         }
+    }
+}
+
+/// A lane whose operation has a result only where it succeeds, as the value and the failure the lane
+/// loops store.
+fn checked_lane<N: Default>(result: Option<N>) -> (N, bool) {
+    match result {
+        Some(value) => (value, false),
+        None => (N::default(), true),
     }
 }
 
@@ -778,6 +837,9 @@ pub(crate) trait CheckedFloat:
     /// Rounds to the nearest integer, with halves rounded away from zero.
     fn rounded_half_away(self) -> Self;
 
+    /// Rounds to the nearest integer, with halves rounded to the even one.
+    fn rounded_half_to_even(self) -> Self;
+
     /// Rounds toward zero, which keeps the sign of a result that is zero.
     fn rounded_toward_zero(self) -> Self;
 
@@ -808,6 +870,10 @@ macro_rules! checked_float {
 
                 fn rounded_half_away(self) -> Self {
                     self.round()
+                }
+
+                fn rounded_half_to_even(self) -> Self {
+                    self.round_ties_even()
                 }
 
                 fn rounded_toward_zero(self) -> Self {
@@ -953,12 +1019,22 @@ impl FloatClass {
     }
 }
 
+/// Where a builtin that rounds to the nearest value sends one exactly halfway between two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Halves {
+    /// Away from zero, as `round` does.
+    AwayFromZero,
+    /// To the neighbour whose last digit is even, as `round_half_even` does.
+    ToEven,
+}
+
 /// A builtin that rounds to an integral value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rounding {
     Ceil,
     Floor,
-    Round,
+    /// `round` or `round_half_even`.
+    Nearest(Halves),
     Trunc,
 }
 
@@ -975,8 +1051,11 @@ impl Rounding {
             Self::Floor => Lanes::unary(values, |value: T::Native| {
                 value.rounded_down().finite_lane()
             }),
-            Self::Round => Lanes::unary(values, |value: T::Native| {
+            Self::Nearest(Halves::AwayFromZero) => Lanes::unary(values, |value: T::Native| {
                 value.rounded_half_away().finite_lane()
+            }),
+            Self::Nearest(Halves::ToEven) => Lanes::unary(values, |value: T::Native| {
+                value.rounded_half_to_even().finite_lane()
             }),
             Self::Trunc => Lanes::unary(values, |value: T::Native| {
                 value.rounded_toward_zero().finite_lane()
@@ -991,7 +1070,8 @@ impl Rounding {
         let operation = match self {
             Self::Ceil => FloatOperation::Ceil,
             Self::Floor => FloatOperation::Floor,
-            Self::Round => FloatOperation::Round,
+            Self::Nearest(Halves::AwayFromZero) => FloatOperation::Round,
+            Self::Nearest(Halves::ToEven) => FloatOperation::RoundHalfEven,
             Self::Trunc => FloatOperation::Trunc,
         };
         SideErrorReason::NonFiniteResult(operation)

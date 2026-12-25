@@ -28,12 +28,118 @@ use super::{
     entity_swap_restore::{EmitterInputRegistration, EmitterUnitSwap, EntitySwapJournal},
     *,
 };
-use crate::emitter_execution_plan::EmitterInputUnits;
+use crate::emitter_execution_plan::{EmitterExecutionPlan, EmitterInputUnits};
+
+/// The plans of one emitter a swap replaces or moves.
+struct SwappedEmitterPlans {
+    /// What the revision the swap applies plans.
+    desired: Arc<EmitterExecutionPlan>,
+    /// What the installed execution runs.
+    installed: Arc<EmitterExecutionPlan>,
+}
 
 impl Runtime {
+    /// Stops the task of each unit of the emitter `entity` to swap where it runs on this node,
+    /// recording each stop in `journal`: the unit's replacement completes it, and a swap that fails
+    /// afterwards starts the previous task again. An emitter `revision` does not plan, or the
+    /// installed execution lacks, fails the swap before anything of it stops.
+    ///
+    /// Each task writes what it holds to its sink, and sends what its error arms send, within the
+    /// time a domain's drain has. The swap has already held the emitter's input relays, so nothing
+    /// new reaches it, and holds no relay its error arms' rows can reach. An emitter whose rows
+    /// reach one the swap is going to hold stops before that hold, and every other one where the
+    /// swap replaces it. A unit that has already stopped stays as `journal` has it. A task that
+    /// does not finish in time runs on with the records it holds, and fails the swap.
+    pub(super) async fn stop_swapped_emitter(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        revision: &ExecutionRevision,
+        replace_all: bool,
+        local_node_id: Option<&ClusterNodeName>,
+        journal: &mut EntitySwapJournal,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let build = || RuntimeError::build_domain_execution(domain);
+        self.swapped_emitter_plans(domain, entity, revision)?;
+        for unit in self.running_units_to_swap(domain, entity, revision, replace_all, local_node_id)
+        {
+            nervix_primitives::task::consume_budget().await;
+            let owner = NodeUnitRef::new(entity.clone(), unit);
+            let old_task = {
+                let Some(mut execution) = self.inner.executions.get_mut(domain) else {
+                    return Err(Report::new(ExecutionBuildError::ExecutionUnavailable {
+                        step: ExecutionStep::EmitterSwap,
+                    })
+                    .change_context(build()));
+                };
+                execution.emitter_tasks.remove(&owner)
+            };
+            let Some(old_task) = old_task else {
+                continue;
+            };
+            let step = journal.record_stopped_emitter(owner.clone());
+            if let Err(failure) = old_task
+                .stop(self.domain_drain_timeout(), self.graceful_task_stop())
+                .await
+            {
+                let drain = failure.drain_description();
+                let (error, old_task) = failure.into_parts();
+                if let Some(mut execution) = self.inner.executions.get_mut(domain) {
+                    execution.emitter_tasks.insert(owner, old_task);
+                }
+                return Err(error
+                    .change_context(ExecutionBuildError::StopEmitter {
+                        emitter: EmitterName::from(&entity.identifier),
+                        drain,
+                    })
+                    .change_context(build()));
+            }
+            journal.step(step).record_previous_stopped();
+            #[cfg(feature = "testing")]
+            self.hold_or_fail_entity_swap(domain, entity, local_node_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The plan `revision` has for the emitter `entity` and the one the installed execution has.
+    fn swapped_emitter_plans(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        revision: &ExecutionRevision,
+    ) -> error_stack::Result<SwappedEmitterPlans, RuntimeError> {
+        let build = || RuntimeError::build_domain_execution(domain);
+        let emitter = EmitterName::from(&entity.identifier);
+        let Some(desired) = revision.emitters.emitter(&emitter).cloned() else {
+            return Err(Report::new(ExecutionBuildError::MissingDesiredNode {
+                node: entity.clone(),
+            })
+            .change_context(build()));
+        };
+        let installed = {
+            let Some(execution) = self.inner.executions.get(domain) else {
+                return Err(Report::new(ExecutionBuildError::ExecutionUnavailable {
+                    step: ExecutionStep::EmitterSwap,
+                })
+                .change_context(build()));
+            };
+            execution.revision.emitters.emitter(&emitter).cloned()
+        };
+        let Some(installed) = installed else {
+            return Err(Report::new(ExecutionBuildError::MissingInstalledNode {
+                node: entity.clone(),
+            })
+            .change_context(build()));
+        };
+        Ok(SwappedEmitterPlans { desired, installed })
+    }
+
     /// Replaces the tasks of `entity`'s units in `domain` with tasks of the emitter `revision`
-    /// plans. A changed emitter (`replace_all`) replaces every unit; a reassignment only the units
-    /// whose local placement changed, so the other instances keep their tasks and connectors.
+    /// plans, once every previous task to replace here has stopped: before the swap held the relays
+    /// its error arms' rows reach, or now where they reach none of those. A changed emitter
+    /// (`replace_all`) replaces every unit; a reassignment only the units whose local placement
+    /// changed, so the other instances keep their tasks and connectors.
     pub(super) async fn swap_emitter_entity(
         &self,
         context: EntitySwapContext<'_, '_>,
@@ -48,13 +154,19 @@ impl Runtime {
             local_node_id,
         } = context;
         let build = || RuntimeError::build_domain_execution(domain);
-        let emitter_name = EmitterName::from(&entity.identifier);
-        let Some(desired_emitter) = revision.emitters.emitter(&emitter_name).cloned() else {
-            return Err(Report::new(ExecutionBuildError::MissingDesiredNode {
-                node: entity.clone(),
-            })
-            .change_context(build()));
-        };
+        self.stop_swapped_emitter(
+            domain,
+            entity,
+            revision,
+            replace_all,
+            local_node_id,
+            journal,
+        )
+        .await?;
+        let SwappedEmitterPlans {
+            desired: desired_emitter,
+            installed: old_emitter,
+        } = self.swapped_emitter_plans(domain, entity, revision)?;
         let desired_node = revision
             .nodes
             .get(entity)
@@ -65,55 +177,22 @@ impl Runtime {
             })
             .change_context(build())
         };
-        let old_emitter = {
-            let Some(execution) = self.inner.executions.get(domain) else {
-                return Err(emitter_swap_unavailable());
-            };
-            let Some(old_emitter) = execution.revision.emitters.emitter(&emitter_name).cloned()
-            else {
-                return Err(Report::new(ExecutionBuildError::MissingInstalledNode {
-                    node: entity.clone(),
-                })
-                .change_context(build()));
-            };
-            old_emitter
-        };
         let units =
             self.processor_units_to_swap(domain, entity, revision, replace_all, local_node_id);
         for unit in units {
             nervix_primitives::task::consume_budget().await;
             let owner = NodeUnitRef::new(entity.clone(), unit);
-            let step = journal.record(EmitterUnitSwap::new(owner.clone()));
-            let old_task = {
-                let Some(mut execution) = self.inner.executions.get_mut(domain) else {
-                    return Err(emitter_swap_unavailable());
-                };
-                execution.emitter_tasks.remove(&owner)
+            let stopped = journal.stopped_emitter(&owner);
+            let had_old_task = stopped.is_some();
+            let step = match stopped {
+                Some(step) => step,
+                None => journal.record(EmitterUnitSwap::new(owner.clone())),
             };
-            let had_old_task = old_task.is_some();
-            if let Some(old_task) = old_task
-                && let Err(failure) = old_task
-                    .stop(self.domain_drain_timeout(), self.graceful_task_stop())
-                    .await
-            {
-                let drain = failure.drain_description();
-                let (error, old_task) = failure.into_parts();
-                if let Some(mut execution) = self.inner.executions.get_mut(domain) {
-                    execution.emitter_tasks.insert(owner, old_task);
-                }
-                return Err(error
-                    .change_context(ExecutionBuildError::StopEmitter {
-                        emitter: emitter_name,
-                        drain,
-                    })
-                    .change_context(build()));
-            }
-            if had_old_task {
-                journal.step(step).record_previous_stopped();
-            }
             #[cfg(feature = "testing")]
-            self.hold_or_fail_entity_swap(domain, entity, local_node_id)
-                .await?;
+            if !had_old_task {
+                self.hold_or_fail_entity_swap(domain, entity, local_node_id)
+                    .await?;
+            }
 
             let executes_locally =
                 Self::scheduled_unit_executes_locally(desired_node, unit, local_node_id)
@@ -124,6 +203,7 @@ impl Runtime {
             struct EmitterSpawnInputs {
                 shutdown: watch::Sender<bool>,
                 codecs: HashMap<CodecName, Arc<CompiledCodec>>,
+                endpoint_routes: HashMap<EndpointName, EndpointRoute>,
                 deps: EmitterTaskDeps,
                 inputs: Vec<EmitterInput>,
             }
@@ -240,6 +320,7 @@ impl Runtime {
                         Some(EmitterSpawnInputs {
                             shutdown: execution.shutdown.clone(),
                             codecs: execution.codecs.clone(),
+                            endpoint_routes: execution.endpoint_routes.clone(),
                             deps,
                             inputs,
                         })
@@ -253,6 +334,7 @@ impl Runtime {
                             domain,
                             shutdown_tx: &spawn.shutdown,
                             codecs: &spawn.codecs,
+                            endpoint_routes: &spawn.endpoint_routes,
                             deps: spawn.deps,
                         },
                         desired_emitter.as_ref().clone(),
@@ -270,7 +352,10 @@ impl Runtime {
             if had_old_task && !executes_locally {
                 self.inner
                     .fault_injection
-                    .pause_emitter_swap_after_detach_if_armed(domain, &emitter_name)
+                    .pause_emitter_swap_after_detach_if_armed(
+                        domain,
+                        &EmitterName::from(&entity.identifier),
+                    )
                     .await;
             }
         }

@@ -17,7 +17,6 @@
 )]
 
 use std::{
-    collections::BTreeMap,
     fmt,
     num::{NonZeroU16, NonZeroU32},
     path::{Path, PathBuf},
@@ -25,14 +24,17 @@ use std::{
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_connector_mqtt_declarations::{
+    ADDR, CLIENT_CONFIG, CLIENT_ID, KEEP_ALIVE, MAX_PACKET_SIZE, PASSWORD, TLS_CA, TLS_CERT,
+    TLS_KEY, USERNAME,
+};
 use thiserror::Error;
 use url::{Host, Url};
 
-use super::{
-    ADDR, CLIENT_CONFIG, CLIENT_ID, KEEP_ALIVE, MAX_PACKET_SIZE, MQTT_MAXIMUM_PACKET_BYTES,
-    PASSWORD, USERNAME,
+use super::MQTT_MAXIMUM_PACKET_BYTES;
+use crate::{
+    CLIENT_CONFIG_REDACTION, ClientConfigEntry, ClientConfigKey, ClientConfigReader, ClientDeadline,
 };
-use crate::{CLIENT_CONFIG_REDACTION, ClientConfigEntry, ClientConfigKey, ClientDeadline};
 
 /// The most bytes an MQTT UTF-8 string or binary data carries: MQTT writes its length as a Two Byte
 /// Integer.
@@ -184,34 +186,25 @@ impl MqttClientConfig {
         CLIENT_CONFIG
             .validate_rendered(config)
             .change_context(MqttClientConfigError::Schema)?;
-        let effective = CLIENT_CONFIG.effective_entries(config);
-        // The schema refused repeated keys above, so each key maps to its one value.
-        let mut values = BTreeMap::new();
-        for entry in &effective {
-            values.insert(entry.key.as_str(), entry.value.as_str());
-        }
-        let address = values.get(ADDR.name).verified("the schema requires addr");
+        let reader = ClientConfigReader::new(crate::ConnectorKind::Mqtt, CLIENT_CONFIG, config);
+        let address = reader.required(&ADDR).verified("the schema requires addr");
         let address = Url::parse(address).verified("the schema parsed addr as a URL");
         let broker = Self::broker_of(&address);
-        let transport = Self::transport_of(&address, &values);
-        let client_id = match values.get(CLIENT_ID.name) {
+        let transport = Self::transport_of(&address, reader);
+        let client_id = match reader.optional(&CLIENT_ID) {
             Some(client_id) => Some(Self::identity_of(client_id)?),
             None => None,
         };
-        let username = match values.get(USERNAME.name) {
+        let username = match reader.optional(&USERNAME) {
             Some(username) => Some(Self::mqtt_string(USERNAME, username)?),
             None => None,
         };
-        let password = match values.get(PASSWORD.name) {
+        let password = match reader.optional(&PASSWORD) {
             Some(password) => Some(Self::password_of(password)?),
             None => None,
         };
-        let keep_alive = values
-            .get(KEEP_ALIVE.name)
-            .verified("effective entries fill the defaulted keep_alive_ms");
-        let max_packet_size = values
-            .get(MAX_PACKET_SIZE.name)
-            .verified("effective entries fill the defaulted max_packet_size");
+        let keep_alive = reader.defaulted(&KEEP_ALIVE);
+        let max_packet_size = reader.defaulted(&MAX_PACKET_SIZE);
         Ok(Self {
             broker,
             transport,
@@ -244,17 +237,17 @@ impl MqttClientConfig {
 
     /// The transport `address` asks for, with the files the schema requires of an `mqtts` address
     /// and refuses with an `mqtt` one.
-    fn transport_of(address: &Url, values: &BTreeMap<&str, &str>) -> MqttTransport {
+    fn transport_of(address: &Url, reader: ClientConfigReader<'_>) -> MqttTransport {
         if address.scheme() != "mqtts" {
             return MqttTransport::Tcp;
         }
-        let certificate_authority = values
-            .get(ClientConfigKey::TLS_CA.name)
+        let certificate_authority = reader
+            .optional(&TLS_CA)
             .verified("the schema requires tls_ca_file exactly while addr uses mqtts");
-        let identity = match values.get(ClientConfigKey::TLS_CERT.name) {
+        let identity = match reader.optional(&TLS_CERT) {
             Some(certificate) => {
-                let private_key = values
-                    .get(ClientConfigKey::TLS_KEY.name)
+                let private_key = reader
+                    .optional(&TLS_KEY)
                     .verified("the schema requires tls_key_file with tls_cert_file");
                 Some(MqttTlsIdentity {
                     certificate: PathBuf::from(certificate),

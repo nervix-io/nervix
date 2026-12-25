@@ -97,7 +97,7 @@ the command runs, and their refusals return as the command's outcome.
 ### Expressions, Source Text And Order
 
 Every expression field, whether a filter, a `WHERE` predicate, an assigned value, an invocation
-argument, a key or ordering expression, a correlation condition or an inferencer input mapping, is
+argument, a processor key assignment, or an inferencer input or `INITIALIZE` expression, is
 read by `parse_expression`, which lexes and parses its text exactly as a statement reads an
 expression it embeds. The draft keeps the text, the Model receives the structured expression, and
 canonical rendering writes it back. A picker that inserts a field reference appends that
@@ -109,7 +109,7 @@ protocols, Roto source with its `test` blocks, which the form accepts up to 64 K
 `CONFIG` values, which are passed through unchanged while their keys are trimmed. Ordered editors
 keep their rows in a sequence and only swap or remove rows, so the order shown is the order the
 Model holds and canonical Plexus writes: schema fields, routes and their assignments, invocations,
-inputs, materialized dependencies, key and ordering expressions, handshake steps, UDF arguments,
+inputs, materialized dependencies, processor key assignments, handshake steps, UDF arguments,
 emitter rows and placement members. Placement members keep their insertion order in an ordered map,
 so a member appears once per side.
 

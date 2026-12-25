@@ -407,8 +407,8 @@ Operationally that means:
   [Bounded Correlation And Peer Owners](interconnect.md#bounded-correlation-and-peer-owners)
 - an owner batch that starts fan-out while a schedule swap fences its consumer routes waits for the
   swap and fans out along the routes it published; fan-out already holding a dispatch permit
-  finishes before those routes change, and only an owner told to stop meanwhile fails the batch's
-  record acknowledgements, which its ingestor redelivers
+  finishes before those routes change, and an owner the swap ends hands on every batch its buffer
+  holds before any of the relay's consumers on its node stops
 - an acknowledgement a receiver returns after the sending node restarted names that node's earlier
   run, so the restarted node rejects it and its own records stay pending until their own
   acknowledgements resolve; see
@@ -445,11 +445,17 @@ partition of a partitioned relay:
 
 - `CAPACITY` batches in the owner buffer;
 - one batch from each producer cluster node to the owner; and
-- one batch from the owner to each remote consuming cluster node.
+- one batch of each branch from the owner to each remote consuming cluster node.
 
 The owner has no additional inbound queue. A producer's slot is released only after the owner has
-admitted that batch. A consumer-node slot is released only after that node has admitted its batch.
-These fixed slots do not scale with the number of runtime consumers or subscriptions on a node.
+admitted that batch. A batch of one branch to a consumer node is released only after that node has
+admitted it. The owner hands its batches on in the order its buffer holds them: while a batch
+waits for a consumer node to admit it, the owner goes on to the next batch, and a batch whose
+branch already has one waiting for that node waits behind it, so each branch's batches reach each
+node in order. Batches of different branches therefore cross to a consumer node at the same time,
+which a slow link between the owner and the consumer node needs: each batch costs that link's
+round trips, but not one after another. None of these limits scales with the number of runtime
+consumers or subscriptions on a node.
 
 The capacity can be changed after creation:
 

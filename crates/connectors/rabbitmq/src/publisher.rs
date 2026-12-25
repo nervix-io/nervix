@@ -88,13 +88,14 @@ use lapin::{
 };
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    AckConfirmation, BrokerPublishingMode, ClientConfigError, ConfiguredDeadline,
-    ConfirmationReply, ConfirmationWindow, ConfirmationWindowError, DeadlineElapsed, EmitterFinish,
-    EmitterFinishResult, EmitterLifecycleError, EmitterLifecycleResult, EmitterOpenError,
-    EmitterRecord, EmitterRecordId, EmitterResume, EmitterStartResult, EmitterWriteError,
-    EmitterWriteResult, EntityVerification, MissingExternalEntity, PerRecordOutcome,
-    RejectedEmitterMember,
+    AckConfirmation, BrokerPublishingMode, ClientConfigError, ClientConfigReader,
+    ConfiguredDeadline, ConfirmationReply, ConfirmationWindow, ConfirmationWindowError,
+    DeadlineElapsed, EmitterFinish, EmitterFinishResult, EmitterLifecycleError,
+    EmitterLifecycleResult, EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterResume,
+    EmitterStartResult, EmitterWriteError, EmitterWriteResult, EntityVerification,
+    MissingExternalEntity, PerRecordOutcome, RejectedEmitterMember,
 };
+use nervix_connector_rabbitmq_declarations::RabbitMqDeclarations;
 use nervix_dns::DnsResolver;
 use nervix_models::{
     ClientConfigEntry, ConnectorOutcome, EmitterEntityKind, ExternalErrorCode,
@@ -262,8 +263,9 @@ impl RabbitMqPublisher {
         config: RabbitMqPublisherConfig,
         dns: DnsResolver,
     ) -> EmitterStartResult<Self> {
-        let round_trip = ConfiguredDeadline::timeout(&config.config)
-            .map_err(RabbitMqChannel::configuration_error)?;
+        let reader = ClientConfigReader::for_connector::<RabbitMqDeclarations>(&config.config);
+        let round_trip =
+            ConfiguredDeadline::timeout(reader).map_err(RabbitMqChannel::configuration_error)?;
         let broker = RabbitMqBroker::from_config(&config.config, dns)
             .map_err(RabbitMqChannel::connect_error)?;
         Ok(Self {
@@ -1268,9 +1270,11 @@ mod tests {
         protocol::{AMQPError, AMQPErrorKind, AMQPHardError, AMQPSoftError},
     };
     use meticulous::ResultExt as _;
-    use nervix_connector::{AckConfirmation, EntityVerificationError, RecordEnvelope};
+    use nervix_connector::{
+        AckConfirmation, ClientConfigKey, EntityVerificationError, RecordEnvelope,
+    };
     use nervix_dns::DnsLookupFailure;
-    use nervix_models::{DeadlineKey, MessageErrorOperation, RejectedErrorClass, Timestamp};
+    use nervix_models::{MessageErrorOperation, RejectedErrorClass, Timestamp};
 
     use super::*;
     use crate::{
@@ -2146,8 +2150,10 @@ mod tests {
     /// code, because no broker answered it.
     #[test]
     fn a_lookup_no_broker_answered_leaves_its_destination_undecided() {
-        let connect_timeout =
-            ConfiguredDeadline::connect(&[]).assured("a client without the key takes the default");
+        let connect_timeout = ConfiguredDeadline::connect(ClientConfigReader::for_connector::<
+            RabbitMqDeclarations,
+        >(&[]))
+        .assured("a client without the key takes the default");
         for (_destination, entity) in destinations() {
             let expected = EntityVerificationError::Unavailable {
                 kind: entity.kind,
@@ -2365,7 +2371,10 @@ mod tests {
         );
         assert!(unresolved.downcast_ref::<RabbitMqConnectError>().is_some());
 
-        let connect_timeout = nervix_connector::ConfiguredDeadline::connect(&[])
+        let connect_timeout =
+            nervix_connector::ConfiguredDeadline::connect(ClientConfigReader::for_connector::<
+                RabbitMqDeclarations,
+            >(&[]))
             .expect("a client without the key takes the default");
         let stalled = RabbitMqChannel::connect_error(
             Report::new(connect_timeout.elapsed("the TLS handshake with the broker"))
@@ -2394,9 +2403,12 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn a_no_ack_round_trip_the_broker_does_not_answer_ends_within_timeout_ms() {
-        let deadline = ConfiguredDeadline::timeout(&timeout_ms("50"))
-            .assured("50 ms is a valid deadline")
-            .assured("the entries set timeout_ms");
+        let entries = timeout_ms("50");
+        let deadline = ConfiguredDeadline::timeout(ClientConfigReader::for_connector::<
+            RabbitMqDeclarations,
+        >(&entries))
+        .assured("50 ms is a valid deadline")
+        .assured("the entries set timeout_ms");
 
         let stalled =
             RabbitMqChannel::answered_within(Some(deadline), std::future::pending()).await;
@@ -2405,7 +2417,7 @@ mod tests {
         };
         assert_eq!(
             (elapsed.key, elapsed.bound),
-            (DeadlineKey::Timeout, Duration::from_millis(50))
+            (&ClientConfigKey::TIMEOUT, Duration::from_millis(50))
         );
         let report = RabbitMqChannel::round_trip_error(elapsed);
         assert!(matches!(
@@ -2437,7 +2449,10 @@ mod tests {
 
     #[test]
     fn a_timeout_ms_that_breaks_the_deadline_rule_is_a_configuration_failure() {
-        let Err(invalid) = ConfiguredDeadline::timeout(&timeout_ms("0")) else {
+        let entries = timeout_ms("0");
+        let Err(invalid) = ConfiguredDeadline::timeout(ClientConfigReader::for_connector::<
+            RabbitMqDeclarations,
+        >(&entries)) else {
             panic!("zero milliseconds is not a deadline");
         };
         let report = RabbitMqChannel::configuration_error(invalid);

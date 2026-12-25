@@ -54,6 +54,10 @@ pub(in crate::runtime) struct EndpointIntake {
 macro_rules! endpoint_entity {
     ($name:ident, $connector:ident, $entity:ident) => {
         pub(in crate::runtime) struct $name(EndpointIntake);
+        impl nervix_connector::ConnectorDeclarations for $name {
+            const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+                nervix_models::defined_names(nervix_models::ConnectorKind::$connector);
+        }
         #[async_trait]
         impl IngestorConnector for $name {
             const KIND: nervix_models::IngestorEntityKind =
