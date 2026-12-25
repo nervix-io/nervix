@@ -681,10 +681,19 @@ request reference with a different scope or reason is rejected.
    these relays before the owners of the relays ([Data-Plane
    Concurrency](data-plane-concurrency.md#dispatch-gate-engagement)).
 2. **Prepare.** The owner stops each selected branch at its callback boundary through the
- processor's command lane. A selected branch first runs the input that already waits for it, and completed callbacks with their buffered output are finalized once through the ordinary output, save, and acknowledgement paths. Work suspended on a materialized dependency is discarded and negatively acknowledged, and the old timeout handles are cancelled. The owner then creates a fresh instance for every selected branch, initializes it without `nervix_load_state`, and keeps its first save in memory. A failure here restores the stopped branch tasks and releases the gate; the previous lifetime goes on. The preparation waits for no disk either. The last write of a stopped branch goes on beside it, and stores nothing once the reset is published. The preparation runs on a task of its own beside the processor's unit, so the unit keeps taking the input of the branches outside the scope and answering its other commands while it runs ([Control Commands Beside Data Work](./data-plane-concurrency.md#control-commands-beside-data-work)).
+   processor's command lane. A selected branch first runs the input that already waits for it, and
+   completed callbacks with their buffered output are finalized once through the ordinary output,
+   save, and acknowledgement paths. Work suspended on a materialized dependency is discarded and
+   negatively acknowledged, and the old timeout handles are cancelled. The owner then creates a
+   fresh instance for every selected branch, initializes it without `nervix_load_state`, and keeps
+   its first save in memory. A failure here restores the stopped branch tasks and releases the gate;
+   the previous lifetime goes on. The preparation waits for no disk either. The last write of a
+   stopped branch goes on beside it, and stores nothing once the reset is published. The preparation
+   runs on a task of its own beside the processor's unit, so the unit keeps taking the input of the
+   branches outside the scope and answering its other commands while it runs ([Control Commands
+   Beside Data Work](./data-plane-concurrency.md#control-commands-beside-data-work)).
 3. **Publishing.** The leader commits the schedule that hands out the next generation and records
-   the reset with its request, scope, reason, the generation it begins and the `Publishing` phase.
-   Only the runs that hold the
+   the reset with its request, scope, reason, the generation it begins and the `Publishing` phase. Only the runs that hold the
    gate can activate it, so the commit is refused once one of them ended or the record of a unit of
    the processor changed, and the reset then fails like one that could not prepare. Once this schedule
    is applied the old checkpoints are unreachable and the reset cannot roll back. The coordinator asks
@@ -751,9 +760,9 @@ The branch then fences itself: it refuses, and negatively acknowledges, every in
 stops its task, so it can never instantiate the guest again from the lifetime being replaced. The
 owner holds at most one request per branch in memory and hands it to the leader, and drops it
 instead when the committed schedule, or for a branch its partition's record, shows the branch has
-already left the generation it was made from. The request reference is derived from the domain,
-processor, branch, and generation, so every request the guests of one lifetime make is the same
-reset, and the first request from the next lifetime is a new one.
+already left the generation it was made from. The request reference is derived from the domain, processor, branch, and generation, so every
+request the guests of one lifetime make is the same reset, and the first request from the next
+lifetime is a new one.
 
 A reset that fails is reported as a runtime error naming the processor and domain. If it failed
 before the owner stopped the branch, the branch stays fenced, and each input it refuses states the
