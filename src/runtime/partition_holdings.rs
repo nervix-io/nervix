@@ -529,6 +529,12 @@ impl Drop for UnitHoldingsPublication {
 }
 
 impl Runtime {
+    /// What `unit` holds while its parametrizer's keys move, once a task of the unit on this node
+    /// has published it.
+    pub(super) fn unit_holdings(&self, unit: &DomainNodeUnitRef) -> Option<StdArc<UnitHoldings>> {
+        self.inner.partition_holdings.get(unit)
+    }
+
     /// Moves this node's keys-pending gauge of `branch` from a unit's `before` to its `after`.
     fn observe_partition_keys_pending(
         &self,

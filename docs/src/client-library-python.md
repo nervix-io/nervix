@@ -263,7 +263,8 @@ For page results, `counts` cover the selected cut, units carry their own counts,
 replicas, captured origin, `InspectionUnitKind` and `index`, `InspectionStage` distinguishes live
 and stored state, and sections expose schemas, omitted rows and positional watermark columns.
 Resume an opaque `continuation` with `AFTER` and the same table and `WHERE` condition (or selector
-for WASM); `STALE_CONTINUATION` requires a new read.
+for WASM), and go on until it is `None`: a reply can hold few rows, or none, and still carry one. A
+change of the state does not end a read; `STALE_CONTINUATION` requires a new one.
 
 Each `InspectionFrame` retains one verified Row frame and schema. Its `frame` memoryview and `memoryview(frame)` are read-only. They and their derived slices keep the native frame alive after parent objects are collected.
 These are exact session Row/Cell bytes, including types, nulls and redaction; they are not Arrow IPC.

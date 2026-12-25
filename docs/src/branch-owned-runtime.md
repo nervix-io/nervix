@@ -41,6 +41,9 @@ branches asks the partition's owner first whether that table is current:
 
 - Until the owner has confirmed the table, no restored branch ends because the table doesn't name
   it. The branch waits with its state, as it does on a node that has no table yet.
+- Until then nobody on the node lists the partition's branches by that table either.
+  `SHOW ... STATE`, `DELETE ... STATE` and `UPDATE ... STATE` wait for the owner's answer, so none
+  of them leaves the rows of `beta` out.
 - A node that missed something gets the owner's table with the answer. `beta` goes on with its rows,
   and a branch that ended while the node was away ends there too, together with its state.
 - An owner that itself goes on from an older copy of its registry decides by that copy. A branch
@@ -115,3 +118,39 @@ The
 defines the ownership and partition contracts.
 [Architecture Rules And The Debt Ratchet](architecture-enforcement.md) describes their enforcement
 during the move to branch-owned runtime.
+
+## The Branch Table
+
+Each partition keeps its branches in one table. The partition's owner holds the table that decides,
+and every other node that runs parts of the partition holds one that follows it. The table links its
+branches in two ways. Hashing leads from a key to its branch, which is how a record finds its
+branch, and a sorted order leads from one key to the next, which is how a [state
+read](state-inspection.md#the-order-of-a-read) walks the table from any key on. Only the table's own
+operations change the two, and each of them changes both, so a branch never stands in one and is
+missing from the other. No other index and no list of keys stands beside the table.
+
+Keys sort by their real values, field by field in the order the key schema declares them. With a key
+of `(tenant STRING, user_id I64)`, all branches of tenant `acme` lie together, and among them user 9
+stands before user 10. So a read of one tenant, or of a range of its users, goes straight to the
+first of those branches and stops behind the last. Each field compares the way a
+[reorderer](processors.md#reorderer) compares it: numbers by their value, decimals included, texts
+by their UTF-8 bytes, times by their instant and lists element by element.
+
+Two different keys never share a place, even when all their values compare equal. One instant
+written with two offsets makes two keys, and so do `0.0` and `-0.0`. They stand next to each other.
+
+The order only says where a branch stands. Which branch a full partition evicts, and when an idle
+one expires, is still decided by the partition's registry, which keeps the branches in the order of
+their last use.
+
+A table is never changed in place. Each change makes a new version, which shares every other entry
+with the one before. So a page of a state read takes the version of that moment and walks it
+undisturbed while records arrive and branches come and go. The owner's own node reads the owner's
+table and keeps no second one. A node that follows the partition applies a change to the version the
+change was made from, and takes the complete table when it missed one.
+
+Finding a branch compares its key with one key of the table at most, except where the hashes of two
+keys are equal, however many branches the partition has. For the sorted order, a key's values become
+bytes that sort the same way, so putting a branch into its place compares plain bytes, about 17
+times among 100,000 branches. `just bench-branch-table` measures how long it takes to find, add and
+expire a branch, and how much memory one takes.

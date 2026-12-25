@@ -162,14 +162,14 @@ use unit_lineages::UnitHistory;
 pub(in crate::runtime) use unit_lineages::UnitLineages;
 
 impl Runtime {
-    /// One process-local lifetime per constructed state, without changing record publication.
-    fn next_materialized_inspection_instance(&self) -> u64 {
-        let instances = &self.inner.inspection_instances;
+    /// The instance of the next materialized state this run constructs.
+    fn next_materialized_state_instance(&self) -> u64 {
+        let instances = &self.inner.materialized_state_instances;
         let mut current = instances.load(Ordering::Relaxed);
         loop {
             let next = current
                 .checked_add(1)
-                .assured("one node process cannot construct 2^64 materialized state lifetimes");
+                .assured("one node process cannot construct 2^64 materialized states");
             match instances.compare_exchange_weak(
                 current,
                 next,
@@ -2556,10 +2556,7 @@ impl Runtime {
             return Ok(());
         };
         let lineage = selected.metadata.lineage;
-        let source = RelayContainerSource::Sealed(SealedSource::stored(
-            self.inner.executor.clone(),
-            selected.reader,
-        ));
+        let source = SealedSource::stored(self.inner.executor.clone(), selected.reader);
         self.install_materialized_stream_restore(placement, schema, lineage, source)
             .await
     }
@@ -2572,7 +2569,7 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
         schema: &StdArc<arrow_schema::Schema>,
         lineage: nervix_models::CheckpointLineage,
-        source: RelayContainerSource<'_>,
+        source: SealedSource<'_>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let opened =
             RestoredMaterializedSnapshot::open_relay(&self.inner.executor, schema, source).await;
@@ -2596,7 +2593,7 @@ impl Runtime {
             }
         };
         let state = ReplicatedMaterializedRelayState::restored_counted(
-            self.next_materialized_inspection_instance(),
+            self.next_materialized_state_instance(),
             placement.clone(),
             schema.clone(),
             restored,
@@ -2640,7 +2637,7 @@ impl Runtime {
             let state = match prepared {
                 Some((_, prepared)) => prepared,
                 None => Arc::new(ReplicatedMaterializedRelayState::counted(
-                    self.next_materialized_inspection_instance(),
+                    self.next_materialized_state_instance(),
                     placement.clone(),
                     schema,
                     self,

@@ -1,0 +1,603 @@
+//! What the table of a partition holds, and what a node makes of the records it gets of it.
+//!
+//! Layer: test harness.
+//! - **Owns.** The claims that a partition's table holds the branches of its registry in the order
+//!   of their keys whatever happens to them, that a node which takes every change and one which
+//!   reads the whole table hold the same, and that no view takes a key its parametrizer does not
+//!   declare.
+//! - **Depends on.** The production owner in a partition transition, the views made from its
+//!   changes and its table, and their encoded peer records.
+//! - **Must not know.** How a change reaches a follower, or what reads a view.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use meticulous::ResultExt as _;
+use nervix_arbitrary::{Arbitrary, Domain};
+use nervix_models::{
+    ExternalPartition, InheritedPartitionOrigin, ParametrizerPartitionEpoch, ParseAsType,
+    RemoteBranchKey, RemoteRuntimeField, RemoteRuntimeValue, SchemaField,
+};
+use nonzero_ext::nonzero;
+
+use super::{
+    linked_branches::LinkedBranches,
+    tests::{at, subject},
+    transition_tests::{begin_transition, changed_epoch, first_epoch, inherited},
+    *,
+};
+use crate::{
+    runtime::test_fixtures::{named, string_branch_key},
+    runtime_schema::RuntimeValue,
+};
+
+/// The tenants and areas of the test's customers, each in the order of their values. The text of
+/// the areas sorts another way, and one tenant's name begins the next one's.
+const TENANTS: [&str; 3] = ["acme", "acme\0", "beta"];
+const AREAS: [i64; 3] = [-10, 9, 10];
+const CUSTOMERS: usize = 9;
+
+/// How many branches the partition keeps, and for how many milliseconds without a record.
+const LIMIT: NonZeroUsize = nonzero!(4_usize);
+const TTL: u8 = 3;
+
+/// The partition of these tests, the one it takes branches over from, and the one that takes
+/// branches over from it.
+const PARTITION: Unit = Unit::partition(1);
+const FORMER: Unit = Unit::partition(3);
+const NEXT: Unit = Unit::partition(2);
+
+/// A customer with a branch of its own. Two of them compare as their keys do: by the tenant first,
+/// which the schema declares first, although `area` comes first by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Customer {
+    tenant: &'static str,
+    area: i64,
+}
+
+impl Customer {
+    fn numbered(number: usize) -> Self {
+        Self {
+            tenant: TENANTS[number / AREAS.len()],
+            area: AREAS[number % AREAS.len()],
+        }
+    }
+
+    fn all() -> impl Iterator<Item = Self> {
+        (0..CUSTOMERS).map(Self::numbered)
+    }
+
+    /// The customer whose key is `key`.
+    fn of(key: &BranchKey) -> Self {
+        Self::all()
+            .find(|customer| customer.key_in_partition(0, PartitionEpochNumber::FIRST) == *key)
+            .assured("the tests place no other keys")
+    }
+
+    /// This customer's key in a record of the topic's partition `partition`, which arrived in
+    /// `epoch`.
+    fn key_in_partition(self, partition: u32, epoch: PartitionEpochNumber) -> BranchKey {
+        BranchKey::from_inherited_fields(
+            [
+                (
+                    named("tenant"),
+                    RuntimeValue::String(self.tenant.to_owned()),
+                ),
+                (named("area"), RuntimeValue::I64(self.area)),
+            ],
+            InheritedPartitionOrigin {
+                partition: ExternalPartition::new(partition),
+                epoch,
+                unit: PARTITION,
+            },
+        )
+        .assured("two fields form a branch key")
+    }
+}
+
+/// The fields of a customer's key.
+fn key_fields() -> [SchemaField; 2] {
+    let field = |name: &str, ty: ParseAsType| SchemaField {
+        name: named(name),
+        ty,
+        optional: false,
+        sensitive: false,
+    };
+    [
+        field("tenant", ParseAsType::String),
+        field("area", ParseAsType::I64),
+    ]
+}
+
+fn order() -> BranchKeyOrder {
+    BranchKeyOrder::of(&key_fields())
+}
+
+fn ordered(key: BranchKey) -> OrderedBranchKey {
+    order()
+        .ordered(key)
+        .assured("a customer's key is of the declared schema")
+}
+
+/// The node that owns the partition.
+fn owning() -> ClusterNodeName {
+    named("node-1")
+}
+
+/// One branch as a table shows it.
+#[derive(Clone, Debug, PartialEq)]
+struct Shown {
+    customer: Customer,
+    /// Which partition of the topic its last record came from, and when.
+    origin: Option<InheritedPartitionOrigin>,
+    incarnation: u64,
+    draining: bool,
+}
+
+/// The branches of `table` in the order it holds them.
+fn shown(table: &LinkedBranches) -> Vec<Shown> {
+    let mut branches = Vec::new();
+    for (key, entry) in table.checked() {
+        branches.push(Shown {
+            customer: Customer::of(key),
+            origin: key.inherited_origin(),
+            incarnation: entry.incarnation,
+            draining: entry.draining,
+        });
+    }
+    branches
+}
+
+/// `change` as the node it is sent to gets it.
+fn sent_change(change: &BranchTablePublication) -> BranchTablePublication {
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(change).assured("a small change encodes");
+    rkyv::from_bytes::<BranchTablePublication, rkyv::rancor::Error>(&bytes)
+        .assured("an encoded change decodes")
+}
+
+/// `entries` as the node that asked for them gets them.
+fn sent_entries(entries: Vec<BranchTableEntryWire>) -> Vec<BranchTableEntryWire> {
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&entries).assured("a small table encodes");
+    rkyv::from_bytes::<Vec<BranchTableEntryWire>, rkyv::rancor::Error>(&bytes)
+        .assured("an encoded table decodes")
+}
+
+/// One thing that happens to a customer's branch, or to all of them.
+#[derive(Clone, Copy, Debug, bolero::TypeGenerator)]
+enum Step {
+    /// A record of the customer arrives from a partition of the topic. The entry point asks for a
+    /// place, or reports the record for the branch it already knows.
+    Record {
+        #[generator(0..CUSTOMERS)]
+        customer: usize,
+        #[generator(0..3_u32)]
+        partition: u32,
+        asks: bool,
+    },
+    /// [`NEXT`] takes the customer's branch over, if this partition held it since before the
+    /// topic got more partitions.
+    Release {
+        #[generator(0..CUSTOMERS)]
+        customer: usize,
+    },
+    /// [`NEXT`] goes on with the customer's branch, and has this partition forget it.
+    Forget {
+        #[generator(0..CUSTOMERS)]
+        customer: usize,
+    },
+    /// This partition takes the customer's branch over from [`FORMER`].
+    Claim {
+        #[generator(0..CUSTOMERS)]
+        customer: usize,
+        #[generator(1..1_000_u64)]
+        incarnation: u64,
+    },
+    /// [`FORMER`] forgot the customer's branch.
+    Forgotten {
+        #[generator(0..CUSTOMERS)]
+        customer: usize,
+    },
+    /// Time passes, and the branches without records end.
+    Expire,
+}
+
+/// The branches a partition holds when its topic gets more partitions, and what happens then.
+#[derive(Clone, Debug, bolero::TypeGenerator)]
+struct History {
+    #[generator(bolero::generator::produce_with::<Vec<u8>>().len(0_usize..=6))]
+    held: Vec<u8>,
+    #[generator(bolero::generator::produce_with::<Vec<Step>>().len(0_usize..=32))]
+    steps: Vec<Step>,
+}
+
+/// A partition whose topic got more partitions, and a node that takes each of its changes.
+struct Partition {
+    /// The owner publishes what it holds for other partitions here, for as long as the node runs.
+    _node: Runtime,
+    owner: ParametrizerPartition,
+    epoch: ParametrizerPartitionEpoch,
+    follower: BranchTableView,
+    /// The customers whose branches another partition took over, and this one has yet to forget.
+    given: BTreeSet<Customer>,
+    /// The customers whose branches this partition took over, and [`FORMER`] has yet to forget.
+    taken: BTreeSet<Customer>,
+    now: i64,
+}
+
+impl Partition {
+    fn holding(held: &[u8]) -> Self {
+        let node = Runtime::default();
+        let before = first_epoch(inherited(2));
+        let subject = BranchPartitionSubject {
+            unit: PARTITION,
+            ..subject()
+        };
+        let owner = ParametrizerPartition::new(
+            subject,
+            LIMIT,
+            std::time::Duration::from_millis(TTL.into()),
+            Vec::new(),
+            order(),
+            nervix_models::CheckpointLineage::new(1).into(),
+        );
+        let follower = BranchTableView::of_table(&owner.table, owning());
+        let mut partition = Self {
+            _node: node,
+            owner,
+            epoch: changed_epoch(inherited(2), inherited(4)),
+            follower,
+            given: BTreeSet::new(),
+            taken: BTreeSet::new(),
+            now: 0,
+        };
+        for number in held {
+            let customer = Customer::numbered(usize::from(*number) % CUSTOMERS);
+            // The topic's partition 3 lay in this partition until the topic had more than two.
+            let key = customer.key_in_partition(3, before.number);
+            partition.now += 1;
+            let placed = partition.owner.place(ordered(key), at(partition.now));
+            partition.publish(placed.publication);
+        }
+        begin_transition(
+            &partition._node,
+            &mut partition.owner,
+            inherited(2),
+            inherited(4),
+        );
+        partition
+    }
+
+    fn take(&mut self, step: Step) {
+        self.now += 1;
+        let change = match step {
+            Step::Record {
+                customer,
+                partition,
+                asks,
+            } => self.record(Customer::numbered(customer), partition, asks),
+            Step::Release { customer } => {
+                let customer = Customer::numbered(customer);
+                let (_, change) = self.owner.release(&self.key(customer), NEXT);
+                if change.is_some() {
+                    self.given.insert(customer);
+                }
+                change
+            }
+            Step::Forget { customer } => {
+                let customer = Customer::numbered(customer);
+                let change = self.owner.forget(&self.key(customer));
+                if change.is_some() {
+                    self.given.remove(&customer);
+                }
+                change
+            }
+            Step::Claim {
+                customer,
+                incarnation,
+            } => {
+                let customer = Customer::numbered(customer);
+                let key = self.key(customer);
+                if self.owner.registry.contains_key(&key) {
+                    None
+                } else {
+                    self.taken.insert(customer);
+                    let key = ordered(key);
+                    let last = at(self.now);
+                    let holders = vec![FORMER];
+                    Some(self.owner.admit_claimed(key, last, incarnation, holders))
+                }
+            }
+            Step::Forgotten { customer } => {
+                let customer = Customer::numbered(customer);
+                let key = self.key(customer);
+                if let Some(owed) = self.owner.table.owed_forget(&key).cloned() {
+                    self.owner.table.confirm_forgotten(&key, &owed);
+                }
+                self.taken.remove(&customer);
+                None
+            }
+            Step::Expire => {
+                self.now += i64::from(TTL);
+                self.owner.expire(at(self.now))
+            }
+        };
+        self.publish(change);
+    }
+
+    /// The key a record of `customer` names now.
+    fn key(&self, customer: Customer) -> BranchKey {
+        customer.key_in_partition(1, self.epoch.number)
+    }
+
+    fn record(
+        &mut self,
+        customer: Customer,
+        partition: u32,
+        asks: bool,
+    ) -> Option<BranchTablePublication> {
+        if self.given.contains(&customer) {
+            // The entry point holds the record until the branch is forgotten here.
+            return None;
+        }
+        // The topic's partitions 1, 5 and 9 lie in this partition once the topic has four.
+        let key = customer.key_in_partition(1 + 4 * partition, self.epoch.number);
+        let now = at(self.now);
+        match self.owner.registry.incarnation_of(&key) {
+            Some(incarnation) if !asks => self.owner.report(&key, incarnation, now).1,
+            _ => self.owner.place(ordered(key), now).publication,
+        }
+    }
+
+    /// Sends the owner's `change` to the node that follows it, and compares what everybody holds.
+    fn publish(&mut self, change: Option<BranchTablePublication>) {
+        if let Some(change) = change {
+            self.follower = self
+                .follower
+                .apply(&sent_change(&change))
+                .assured("the follower took every change before this one");
+        }
+        self.assert_every_table_holds_the_registry();
+    }
+
+    /// Asserts that the owner's table, the one of the node that took every change and the one of a
+    /// node that reads it as a whole hold the registry's branches in the order of their keys.
+    fn assert_every_table_holds_the_registry(&self) {
+        let table = &self.owner.table;
+        let mut registered = BTreeMap::new();
+        for branch in self.owner.registry.snapshot_entries() {
+            let customer = Customer::of(&branch.key);
+            registered.insert(
+                customer,
+                Shown {
+                    customer,
+                    origin: branch.key.inherited_origin(),
+                    incarnation: branch.incarnation,
+                    draining: self.given.contains(&customer),
+                },
+            );
+        }
+        for customer in Customer::all() {
+            let key = self.key(customer);
+            let entry = table.entry(&key).map(|entry| entry.incarnation);
+            let held = registered.get(&customer).map(|held| held.incarnation);
+            assert_eq!(entry, held, "the incarnation of {customer:?}");
+            assert_eq!(table.is_draining(&key), self.given.contains(&customer));
+            let owed = table.owed_forget(&key).is_some();
+            assert_eq!(owed, self.taken.contains(&customer));
+        }
+        assert_eq!(table.draining(), self.given.len());
+
+        let registered = registered.into_values().collect::<Vec<_>>();
+        assert_eq!(shown(&table.branches), registered, "the owner's table");
+        assert_eq!(self.follower.version, table.version);
+        assert_eq!(
+            shown(&self.follower.branches),
+            registered,
+            "the table of the node that took every change"
+        );
+        let own = BranchTableView::of_table(table, owning());
+        let mut entries = Vec::new();
+        while entries.len() < own.branches.len() {
+            let page = own.wire_entries(entries.len(), 3);
+            assert!((1..=3).contains(&page.len()), "a page brings the read on");
+            entries.extend(sent_entries(page));
+        }
+        assert!(own.wire_entries(entries.len(), 3).is_empty());
+        let read = BranchTableView::replace_from_wire(order(), owning(), table.version, entries)
+            .assured("the owner's table holds keys of its own schema");
+        assert_eq!(read.version, table.version);
+        assert_eq!(read.owner, Some(owning()));
+        assert_eq!(
+            shown(&read.branches),
+            registered,
+            "the table of a node that reads all of it"
+        );
+    }
+}
+
+/// Whatever happens to a partition's branches, its table holds exactly those of its registry, in
+/// the order of their keys. So does the table of a node that took every change of it, and the one
+/// of a node that reads it as a whole.
+#[test]
+fn bolero_every_table_holds_the_registrys_branches_in_the_order_of_their_keys() {
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(512)
+        .with_type::<History>()
+        .for_each(|history| {
+            let mut partition = Partition::holding(&history.held);
+            for step in &history.steps {
+                partition.take(*step);
+            }
+        });
+}
+
+/// The canonical texts of the keys of `table`, in the order it holds them.
+fn listed(table: &LinkedBranches) -> Vec<String> {
+    let mut keys = Vec::new();
+    for (key, _) in table.checked() {
+        keys.push(key.as_str().to_owned());
+    }
+    keys
+}
+
+/// A partition of many branches, which both maps of its table keep in more than one of their nodes,
+/// holds them in the order of their keys while others take their places and while they expire.
+#[test]
+fn a_table_of_many_branches_keeps_their_order_while_most_of_them_go() {
+    const BRANCHES: usize = 700;
+    let mut owner = ParametrizerPartition::new(
+        subject(),
+        nonzero!(BRANCHES),
+        std::time::Duration::from_millis(500),
+        Vec::new(),
+        tenant_order(),
+        nervix_models::CheckpointLineage::new(1).into(),
+    );
+    let mut follower = BranchTableView::of_table(&owner.table, owning());
+    let assert_ordered = |owner: &ParametrizerPartition, follower: &BranchTableView| {
+        let mut registered = Vec::new();
+        for branch in owner.registry.snapshot_entries() {
+            assert!(owner.table.entry(&branch.key).is_some());
+            registered.push(branch.key.as_str().to_owned());
+        }
+        registered.sort_unstable();
+        assert_eq!(listed(&owner.table.branches), registered);
+        assert_eq!(listed(&follower.branches), registered);
+        registered.len()
+    };
+    let mut now = 0;
+    // Half of the branches of each round are there already, and the others take the places of those
+    // without a record for longest.
+    for round in 0..3 {
+        for step in 0..BRANCHES {
+            // The stride and the count share no divisor, so neighbours in the order arrive apart.
+            let number = round * BRANCHES / 2 + step * 37 % BRANCHES;
+            let key = string_branch_key("tenant", &number.to_string())
+                .assured("one text forms a branch key");
+            let key = tenant_order()
+                .ordered(key)
+                .assured("a tenant is a key of the declared schema");
+            now += 1;
+            if let Some(change) = owner.place(key, at(now)).publication {
+                follower = follower
+                    .apply(&change)
+                    .assured("the follower took every change before this one");
+            }
+        }
+        assert_eq!(assert_ordered(&owner, &follower), BRANCHES);
+    }
+    let change = owner
+        .expire(at(now + 200))
+        .assured("the branches of the first records are past their time");
+    let follower = follower
+        .apply(&change)
+        .assured("the follower took every change before this one");
+    let left = assert_ordered(&owner, &follower);
+    assert!((1..BRANCHES).contains(&left), "{left} branches are left");
+}
+
+/// A customer's key as a peer may send it: often with one thing wrong about it.
+fn peer_key(arbitrary: &mut Arbitrary<'_>) -> RemoteBranchKey {
+    let customer = Customer::numbered(arbitrary.entropy().count(CUSTOMERS - 1));
+    let key = customer.key_in_partition(1, PartitionEpochNumber::FIRST);
+    let origin = key.inherited_origin();
+    let parts = BranchKey::to_remote_key(&Some(key)).into_parts();
+    let (fields, _) = parts.assured("a customer has a key");
+    let mut fields = fields.into_vec();
+    // Any value a peer could write, often of another type.
+    let any = match arbitrary.remote_branch_key().into_parts() {
+        Some((others, _)) => others[0].value.clone(),
+        None => RemoteRuntimeValue::Bool(true),
+    };
+    let changed = arbitrary.entropy().count(fields.len() - 1);
+    match arbitrary.entropy().byte() % 8 {
+        0 => return RemoteBranchKey::Unparametrized,
+        1 => {
+            fields.remove(changed);
+        }
+        2 => fields.push(RemoteRuntimeField {
+            name: "zone".to_owned(),
+            value: any,
+        }),
+        3 => {
+            let name = arbitrary.entropy().pick(["zone", "TENANT", "", "no name"]);
+            fields[changed].name = name.to_owned();
+        }
+        4 => {
+            let unreadable = [
+                RemoteRuntimeValue::Datetime("no time".to_owned()),
+                RemoteRuntimeValue::F64(f64::NAN),
+            ];
+            fields[changed].value = arbitrary.entropy().pick(unreadable);
+        }
+        5 => fields.clear(),
+        6 => fields[changed].value = any,
+        _ => {}
+    }
+    RemoteBranchKey::parametrized(fields.into_boxed_slice(), origin)
+}
+
+/// A view takes a key a peer sends exactly when the parametrizer declares such keys. One that it
+/// does not take keeps the whole change, or the whole table, out of the view.
+#[test]
+fn bolero_a_view_takes_exactly_the_keys_its_parametrizer_declares() {
+    let first = Customer::numbered(0).key_in_partition(1, PartitionEpochNumber::FIRST);
+    let last = Customer::numbered(CUSTOMERS - 1).key_in_partition(1, PartitionEpochNumber::FIRST);
+    let entry = |key: RemoteBranchKey| BranchTableEntryWire {
+        key,
+        incarnation: 7,
+        draining: false,
+    };
+    let sent = |key: &BranchKey| entry(BranchKey::to_remote_key(&Some(key.clone())));
+    let of_entries =
+        |entries| BranchTableView::replace_from_wire(order(), owning(), 1, sent_entries(entries));
+    let view = of_entries(vec![sent(&first)]).assured("the key is a customer's");
+    bolero::check!()
+        .with_iterations(512)
+        .with_max_len(512)
+        .for_each(|bytes: &[u8]| {
+            let mut arbitrary = Arbitrary::new(bytes, Domain::Vocabulary);
+            let key = peer_key(&mut arbitrary);
+            let read = BranchKey::from_remote_key(key.clone()).ok().flatten();
+            let declared = read.filter(|key| key.conform_to(&key_fields()).is_ok());
+
+            let table = of_entries(vec![sent(&first), entry(key.clone()), sent(&last)]);
+            assert_eq!(table.is_some(), declared.is_some(), "{key:?}");
+            for kind in [
+                BranchDecisionKind::Create,
+                BranchDecisionKind::Keep,
+                BranchDecisionKind::Drain,
+                BranchDecisionKind::Remove,
+            ] {
+                let change = |key: RemoteBranchKey, kind| BranchDecisionChange {
+                    key,
+                    incarnation: 7,
+                    kind,
+                };
+                let publication = BranchTablePublication {
+                    subject: subject(),
+                    follows: 1,
+                    version: 2,
+                    changes: vec![
+                        change(sent(&last).key, BranchDecisionKind::Create),
+                        change(key.clone(), kind),
+                    ],
+                };
+                let taken = view.apply(&sent_change(&publication));
+                // A decision about a branch that goes on needs that branch.
+                let holds = |key: &BranchKey| *key == first || *key == last;
+                let applies = match kind {
+                    BranchDecisionKind::Create | BranchDecisionKind::Remove => declared.is_some(),
+                    BranchDecisionKind::Keep | BranchDecisionKind::Drain => {
+                        declared.as_ref().is_some_and(holds)
+                    }
+                };
+                assert_eq!(taken.is_some(), applies, "{kind:?} of {key:?}");
+            }
+        });
+}

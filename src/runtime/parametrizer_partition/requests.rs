@@ -77,8 +77,12 @@ impl Runtime {
             .ok()
             .flatten()
             .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
+        // The source may still run the schedule of another key schema.
+        let key = service
+            .ordered(key)
+            .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
         let mut owner = self.partition_owner_for_request(&service).await?;
-        if let Some(claimant) = owner.given_to(&key) {
+        if let Some(claimant) = owner.given_to(key.key()) {
             // The other partition may be asking this one for a key at the same time, and that
             // answer takes the owner.
             drop(owner);
@@ -86,13 +90,13 @@ impl Runtime {
                 nervix::lifecycle_call,
                 "a place request asks at most once about a key this partition gave away during \
                  the current repartition epoch",
-                self.give_key_up(&service, claimant, &key),
+                self.give_key_up(&service, claimant, key.key()),
             )
             .await?;
             owner = self.partition_owner_for_request(&service).await?;
         }
-        service.admit_place(&mut owner, &key, &source)?;
-        if !owner.placing_takes_turn(&key) {
+        service.admit_place(&mut owner, key.key(), &source)?;
+        if !owner.placing_takes_turn(key.key()) {
             return self
                 .place_and_publish(&service, &mut owner, &subject, key, accepted_at)
                 .await;
@@ -114,7 +118,7 @@ impl Runtime {
         )
         .await?;
         let mut owner = self.partition_owner_for_request(&service).await?;
-        service.admit_place(&mut owner, &key, &source)?;
+        service.admit_place(&mut owner, key.key(), &source)?;
         let placed = self
             .place_and_publish(&service, &mut owner, &subject, key.clone(), accepted_at)
             .await?;
@@ -127,7 +131,7 @@ impl Runtime {
                 nervix::lifecycle_call,
                 "a claimed key is forgotten by its previous partition at most once per place \
                  request during the current repartition epoch",
-                self.forget_claimed_partition_key(&service, &turn, &key, &owed),
+                self.forget_claimed_partition_key(&service, &turn, key.key(), &owed),
             )
             .await
             .reported("have a claimed key's former partition forget it");
@@ -142,7 +146,7 @@ impl Runtime {
         service: &ParametrizerPartitionService,
         owner: &mut ParametrizerPartition,
         subject: &BranchPartitionSubject,
-        key: BranchKey,
+        key: OrderedBranchKey,
         accepted_at: Timestamp,
     ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
         let _backup_publication = self.backup_publication(&subject.domain);
@@ -377,21 +381,10 @@ impl Runtime {
             / std::mem::size_of::<BranchTableEntryWire>();
         let mut count = (view.branches.len() - start).min(max_entries.max(1));
         loop {
-            let entries = view
-                .branches
-                .iter()
-                .skip(start)
-                .take(count)
-                .map(|(key, entry)| BranchTableEntryWire {
-                    key: BranchKey::to_remote_key(&Some(key.clone())),
-                    incarnation: entry.incarnation,
-                    draining: entry.draining,
-                })
-                .collect();
             let answer = BranchOwnershipAnswer::Table {
                 version: view.version,
                 total,
-                entries,
+                entries: view.wire_entries(start, count),
             };
             let response = BranchOwnershipResponse {
                 result: Ok(answer.clone()),

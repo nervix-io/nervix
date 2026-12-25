@@ -1,0 +1,829 @@
+//! The keys of a deduplicator and the window of a window processor as state tables.
+//!
+//! Layer: data plane.
+//! - **Owns.** Finding what a unit published for one key, the order and the positions of its rows,
+//!   and the columns those rows give a page.
+//! - **Depends on.** Installed processor plans, published generations, the opening of sealed
+//!   windows, the production window charge and the page driver.
+//! - **Must not know.** How keys and windows change, conditions, or how a page travels.
+//!
+//! A page looks one branch up at a time and reads what its task published last, so a read asks
+//! neither the unit nor the branch. A window whose branch has not continued from its checkpoint yet
+//! is still sealed, and a page opens it only when the read comes to its branch.
+
+use arrow_array::{ArrayRef, UInt64Array};
+use nervix_execution::ADMISSION_TOKEN_BYTES;
+use nervix_models::{NodeRef, SeenKeyPosition};
+use nervix_vm::TypedArray;
+
+use super::{
+    key_order::{KeyExpiry, OpenKeys},
+    *,
+};
+use crate::{
+    runtime::{
+        state_table_read::{
+            AccumulatorIndex, OnlyRow, Opened, PageColumns, PageKey, ReadProgress, RestoredUnit,
+            RowCharge, RowStep, StateTablePage, StateTableRead, StateTableSource, StepLimits,
+            TableBranches, WindowSequence, read_page,
+        },
+        window_state::WindowEntrySnapshot,
+    },
+    runtime_schema::RuntimeRow,
+};
+
+impl Runtime {
+    /// Reads a page of what the branches of a deduplicator or window processor unit published.
+    pub(in crate::runtime) async fn read_published_table(
+        &self,
+        executor: &Executor,
+        read: &StateTableRead<'_>,
+        processor: &NodeRef,
+        section: ProcessorStateSection,
+        branches: &TableBranches,
+        progress: &ReadProgress,
+    ) -> ReadResult<StateTablePage> {
+        let unit = NodeUnitRef::new(processor.clone(), read.unit);
+        // A stopped domain runs neither a unit nor a branch table. That no unit runs is what its
+        // reader has to learn.
+        let published = PublishedUnit::of(self, read.domain, &unit)?;
+        let PreparedPlan { plan, memory } =
+            self.prepared_read_plan(executor, read.domain, unit).await?;
+        let branches = branches.published(self, read, processor)?;
+        let windows = match plan {
+            ReadPlan::Keys {
+                fields,
+                masked_widths,
+                max_time,
+            } => {
+                if section != ProcessorStateSection::Keys {
+                    return Err(Report::new(ProcessorStatePageError::NoSuchTable));
+                }
+                let now = self
+                    .state_inspection_domain_time(read.domain)
+                    .change_context(ProcessorStatePageError::Unavailable)?;
+                let source = KeyTable {
+                    unit: published,
+                    fields,
+                    masked_widths,
+                    expiry: KeyExpiry { max_time, now },
+                    memory,
+                    walk_bytes: 0,
+                };
+                return read_page(executor, source, branches, read, progress).await;
+            }
+            ReadPlan::Window {
+                input,
+                arguments,
+                plan,
+                width,
+            } => PublishedWindows {
+                unit: published,
+                input,
+                arguments,
+                plan: StdArc::new(plan),
+                width,
+                _plan: memory,
+            },
+        };
+        match section {
+            ProcessorStateSection::Rows => {
+                let source = RetainedRowTable { windows };
+                read_page(executor, source, branches, read, progress).await
+            }
+            ProcessorStateSection::Header => {
+                let source = WindowHeaderTable { windows };
+                read_page(executor, source, branches, read, progress).await
+            }
+            ProcessorStateSection::Accumulators => {
+                let source = AccumulatorTable { windows };
+                read_page(executor, source, branches, read, progress).await
+            }
+            _ => Err(Report::new(ProcessorStatePageError::NoSuchTable)),
+        }
+    }
+
+    /// Projects what a read needs of the plan `unit` runs by.
+    pub(super) async fn prepared_read_plan(
+        &self,
+        executor: &Executor,
+        domain: &DomainName,
+        unit: NodeUnitRef,
+    ) -> ReadResult<PreparedPlan> {
+        let routing = self
+            .domain_routing(domain)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?
+            .load_full();
+        let memory = executor
+            .reserve_admission(MemoryClass::Bulk)
+            .await
+            .change_context(ProcessorStatePageError::Admission)?;
+        executor
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                memory,
+                move |mut memory, cancellation| {
+                    let installed = routing
+                        .processor_plans
+                        .get(&unit)
+                        .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
+                    let template = installed
+                        .template
+                        .processors
+                        .get(&unit.node.identifier)
+                        .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
+                    let plan = ReadPlan::prepare(&template.operation, &mut memory, cancellation)?;
+                    Ok(PreparedPlan { plan, memory })
+                },
+            )
+            .await
+            .change_context(ProcessorStatePageError::Admission)?
+    }
+}
+
+/// What a read needs of an installed plan, and the memory it takes.
+pub(super) struct PreparedPlan {
+    pub(super) plan: ReadPlan,
+    pub(super) memory: Reservation,
+}
+
+/// One unit, and where its branches publish their state.
+pub(super) struct PublishedUnit {
+    pub(super) runtime: Runtime,
+    /// Where the unit publishes without a branch. The place of a branch differs in its key alone.
+    pub(super) placement: RuntimeStatePlacement,
+    pub(super) restored: RestoredUnit,
+}
+
+impl PublishedUnit {
+    pub(super) fn of(
+        runtime: &Runtime,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
+    ) -> ReadResult<Self> {
+        let processor = &unit.node;
+        let state = match processor.kind {
+            nervix_models::ModelKind::Deduplicator => RuntimeStateKind::Deduplicator,
+            nervix_models::ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,
+            _ => return Err(Report::new(ProcessorStatePageError::NoSuchTable)),
+        };
+        let restored = RestoredUnit::of(runtime, domain, unit)?;
+        let placement = runtime
+            .owner_state_placement_for_unit(
+                domain,
+                state,
+                processor.kind,
+                &processor.identifier,
+                unit.unit,
+                None,
+            )
+            .change_context(ProcessorStatePageError::Unavailable)?;
+        Ok(Self {
+            runtime: runtime.clone(),
+            placement,
+            restored,
+        })
+    }
+
+    fn placement(&self, key: &PageKey) -> RuntimeStatePlacement {
+        RuntimeStatePlacement {
+            branch_key: key.state_key(),
+            ..self.placement.clone()
+        }
+    }
+}
+
+/// The keys the branches of a deduplicator remember, those of a branch from the one it saw first.
+struct KeyTable {
+    unit: PublishedUnit,
+    fields: Vec<FieldRef>,
+    masked_widths: Vec<u64>,
+    expiry: KeyExpiry,
+    /// Holds the plan, and the walk over the keys of one branch at a time.
+    memory: Reservation,
+    /// How much of `memory` the longest walk so far takes.
+    walk_bytes: u64,
+}
+
+impl KeyTable {
+    /// Makes room for a walk over the keys of `branch`, or tells that the page goes without it.
+    fn admit_walk(&mut self, branch: &OpenKeys, charging: Charging) -> ReadResult<bool> {
+        let walk_bytes = branch.walk_bytes()?;
+        let Some(missing) = walk_bytes.checked_sub(self.walk_bytes) else {
+            return Ok(true);
+        };
+        if !charging.grow(&mut self.memory, missing)? {
+            return Ok(false);
+        }
+        self.walk_bytes = walk_bytes;
+        Ok(true)
+    }
+}
+
+impl StateTableSource for KeyTable {
+    type Branch = OpenKeys;
+    type Row = PublishedDeduplicatorKey;
+    type Position = SeenKeyPosition;
+
+    async fn open(
+        &mut self,
+        _executor: &Executor,
+        key: &PageKey,
+        limits: StepLimits<'_>,
+    ) -> ReadResult<Opened<Self::Branch>> {
+        let states = &self.unit.runtime.inner.replicated_deduplicator_states;
+        let published = states
+            .get(&self.unit.placement(key))
+            .map(|state| state.generations.load());
+        let Some(generation) = published else {
+            return Ok(Opened::Absent);
+        };
+        let Some(branch) = limits.work(OpenKeys::of(generation)).await else {
+            return Ok(Opened::Full);
+        };
+        if !self.admit_walk(&branch, limits.charging)? {
+            return Ok(Opened::Full);
+        }
+        Ok(Opened::Held(branch))
+    }
+
+    fn rows<'a>(
+        &'a self,
+        branch: &'a Self::Branch,
+        after: Option<SeenKeyPosition>,
+    ) -> impl Iterator<Item = ReadResult<RowStep<SeenKeyPosition, PublishedDeduplicatorKey>>> + Send + 'a
+    {
+        branch.behind(after, self.expiry).map(|step| {
+            let (position, published) = match step {
+                RowStep::Row { position, row } => (position, row),
+                RowStep::Passed { bytes } => return Ok(RowStep::Passed { bytes }),
+            };
+            if published.key.parts().len() != self.fields.len() {
+                return Err(Report::new(ProcessorStatePageError::Columns));
+            }
+            let row = PublishedDeduplicatorKey {
+                key: published.key.clone(),
+                seen_at: published.seen_at,
+            };
+            Ok(RowStep::Row { position, row })
+        })
+    }
+
+    fn bytes(&self, row: &PublishedDeduplicatorKey) -> ReadResult<u64> {
+        row.key
+            .estimated_bytes(&self.masked_widths)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))
+    }
+
+    fn charge(
+        &self,
+        row: &PublishedDeduplicatorKey,
+        _bytes: u64,
+        first: bool,
+    ) -> ReadResult<RowCharge> {
+        let mut columns = page_memory::fixed_columns(page_memory::slots::<i64>(1)?, 1, first)?;
+        for (field, part) in self.fields.iter().zip(row.key.parts()) {
+            let part = page_memory::key_part(part, field.data_type(), first)?;
+            columns = add_bytes(columns, part)?;
+        }
+        Ok(RowCharge {
+            columns,
+            body: columns,
+        })
+    }
+
+    fn state_column<'a>(
+        &'a self,
+        index: usize,
+        rows: impl ExactSizeIterator<Item = &'a PublishedDeduplicatorKey> + Clone,
+    ) -> ReadResult<TypedArray> {
+        let count = rows.len();
+        deduplicator_key_column(&self.fields, index, rows, count)
+            .map_err(map_processor_filter_error)
+    }
+
+    fn columns(
+        self,
+        rows: Vec<PublishedDeduplicatorKey>,
+        cancellation: &Cancellation,
+    ) -> ReadResult<PageColumns> {
+        let mut columns = Vec::new();
+        for (index, field) in self.fields.iter().enumerate() {
+            cancellation
+                .check()
+                .change_context(ProcessorStatePageError::Admission)?;
+            let parts = rows.iter().map(|row| &row.key.parts()[index]);
+            let column = named_key_column(field.data_type(), parts, rows.len())
+                .change_context(ProcessorStatePageError::Columns)?;
+            columns.push(column);
+        }
+        columns.push(timestamp_column(rows.iter().map(|row| row.seen_at)));
+        Ok(columns.into())
+    }
+
+    fn confirm(&self) -> ReadResult<()> {
+        self.unit.restored.confirm()
+    }
+}
+
+/// The windows the branches of a unit published, and what reading them takes.
+struct PublishedWindows {
+    unit: PublishedUnit,
+    input: StdArc<ArrowSchema>,
+    arguments: StdArc<ArrowSchema>,
+    plan: StdArc<WindowAccumulatorPlan>,
+    width: Option<std::time::Duration>,
+    _plan: Reservation,
+}
+
+/// The window one branch published last, open for reading. What an opened window takes stays
+/// charged for as long as anything reads it.
+struct OpenWindow {
+    key: Option<BranchKey>,
+    revision: u64,
+    rows: WindowRows,
+}
+
+enum WindowRows {
+    /// The publication holds the rows itself.
+    Published(StdArc<Generation<Option<WindowPublishedSnapshot>>>),
+    /// The publication holds them sealed alone, and the page opened them.
+    Opened(Box<AdmittedWindowSnapshot>),
+}
+
+impl OpenWindow {
+    fn snapshot(&self) -> &WindowProcessorStateSnapshot {
+        match &self.rows {
+            WindowRows::Opened(window) => &window.snapshot,
+            WindowRows::Published(generation) => generation
+                .value
+                .as_ref()
+                .and_then(WindowPublishedSnapshot::rows)
+                .assured("a window is read from its publication only when that holds its rows"),
+        }
+    }
+
+    /// What the metadata tables say about the window, or nothing when the page has no room to
+    /// find out.
+    fn measure(
+        &self,
+        plan: &WindowAccumulatorPlan,
+        width: Option<std::time::Duration>,
+        charging: Charging,
+        memory: &mut Reservation,
+        cancellation: &Cancellation,
+    ) -> ReadResult<Option<WindowFacts>> {
+        let window = WindowBranch {
+            key: &self.key,
+            revision: self.revision,
+            snapshot: self.snapshot(),
+            plan,
+            width,
+        };
+        let Some(bytes) = window.charge(charging, memory, cancellation)? else {
+            return Ok(None);
+        };
+        let (header, structures) = window.build_header_and_accumulators(bytes, cancellation)?;
+        Ok(Some(WindowFacts { header, structures }))
+    }
+}
+
+/// What the metadata tables say about one window.
+struct WindowFacts {
+    header: HeaderRow,
+    structures: Vec<StructureRow>,
+}
+
+impl PublishedWindows {
+    /// The window of one branch as its task published it last.
+    async fn open(
+        &self,
+        executor: &Executor,
+        key: &PageKey,
+        limits: StepLimits<'_>,
+    ) -> ReadResult<Opened<StdArc<OpenWindow>>> {
+        let states = &self.unit.runtime.inner.replicated_window_processor_states;
+        let published = states
+            .get(&self.unit.placement(key))
+            .map(|state| state.generations.load());
+        let Some(generation) = published else {
+            return Ok(Opened::Absent);
+        };
+        let revision = generation.revision;
+        let Some(window) = &generation.value else {
+            return Ok(Opened::Absent);
+        };
+        let rows = if window.rows().is_some() {
+            WindowRows::Published(generation)
+        } else {
+            let opened = limits
+                .work(self.open_sealed(executor, generation, limits.charging))
+                .await;
+            let Some(opened) = opened else {
+                return Ok(Opened::Full);
+            };
+            match opened? {
+                Some(window) => WindowRows::Opened(Box::new(window)),
+                None => return Ok(Opened::Full),
+            }
+        };
+        Ok(Opened::Held(StdArc::new(OpenWindow {
+            key: key.state_key(),
+            revision,
+            rows,
+        })))
+    }
+
+    /// Opens a sealed window, or nothing when the page goes without it.
+    ///
+    /// The page's share has room for the window it needs to answer with anything. A later window
+    /// is an extra. It takes what the node has free at that moment from the node's own classes,
+    /// because a miss there does not run the read again within a larger share.
+    async fn open_sealed(
+        &self,
+        executor: &Executor,
+        generation: StdArc<Generation<Option<WindowPublishedSnapshot>>>,
+        charging: Charging,
+    ) -> ReadResult<Option<AdmittedWindowSnapshot>> {
+        let schemas = WindowSnapshotSchemas {
+            input: &self.input,
+            arguments: &self.arguments,
+        };
+        match charging {
+            Charging::Required => {
+                let window = opening::open_sealed_window(executor, generation, schemas).await?;
+                Ok(Some(window))
+            }
+            Charging::Optional => {
+                let node = self.unit.runtime.inspection_executor();
+                opening::try_open_sealed_window(node, generation, schemas).await
+            }
+        }
+    }
+
+    /// What the metadata tables say about one branch.
+    async fn facts(
+        &self,
+        executor: &Executor,
+        key: &PageKey,
+        limits: StepLimits<'_>,
+    ) -> ReadResult<Opened<WindowFacts>> {
+        let window = match self.open(executor, key, limits).await? {
+            Opened::Held(window) => window,
+            Opened::Absent => return Ok(Opened::Absent),
+            Opened::Full => return Ok(Opened::Full),
+        };
+        let charging = limits.charging;
+        let memory = charging
+            .reserve(executor, MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
+            .await?;
+        let Some(memory) = memory else {
+            return Ok(Opened::Full);
+        };
+        let plan = self.plan.clone();
+        let width = self.width;
+        let measured = limits
+            .work(executor.run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                memory,
+                move |mut memory, cancellation| {
+                    window.measure(&plan, width, charging, &mut memory, cancellation)
+                },
+            ))
+            .await;
+        let Some(measured) = measured else {
+            return Ok(Opened::Full);
+        };
+        let facts = measured.change_context(ProcessorStatePageError::Admission)??;
+        Ok(match facts {
+            Some(facts) => Opened::Held(facts),
+            None => Opened::Full,
+        })
+    }
+}
+
+/// The rows the windows of a processor retain, in the order they were admitted.
+struct RetainedRowTable {
+    windows: PublishedWindows,
+}
+
+/// One row a window retains, which keeps its window open.
+struct RetainedRow {
+    window: StdArc<OpenWindow>,
+    index: usize,
+}
+
+impl RetainedRow {
+    fn entry(&self) -> &WindowEntrySnapshot {
+        &self.window.snapshot().entries[self.index]
+    }
+}
+
+/// The bytes of the sequence number and the time that a window keeps beside each row.
+fn stamp_bytes() -> ReadResult<u64> {
+    page_memory::slots::<u64>(2)
+}
+
+/// Projects one column of `rows` for a condition.
+fn row_column<'a>(
+    rows: impl Iterator<Item = &'a RuntimeRow>,
+    index: usize,
+) -> ReadResult<TypedArray> {
+    let rows = rows.collect::<Vec<_>>();
+    project_runtime_rows_column(&rows, index).map_err(map_processor_filter_error)
+}
+
+impl StateTableSource for RetainedRowTable {
+    type Branch = StdArc<OpenWindow>;
+    type Row = RetainedRow;
+    type Position = WindowSequence;
+
+    async fn open(
+        &mut self,
+        executor: &Executor,
+        key: &PageKey,
+        limits: StepLimits<'_>,
+    ) -> ReadResult<Opened<Self::Branch>> {
+        self.windows.open(executor, key, limits).await
+    }
+
+    fn rows<'a>(
+        &'a self,
+        branch: &'a Self::Branch,
+        after: Option<WindowSequence>,
+    ) -> impl Iterator<Item = ReadResult<RowStep<WindowSequence, RetainedRow>>> + Send + 'a {
+        let entries = &branch.snapshot().entries;
+        let first = match after {
+            Some(WindowSequence(after)) => entries.partition_point(|entry| entry.sequence <= after),
+            None => 0,
+        };
+        (first..entries.len()).map(move |index| {
+            let entry = &entries[index];
+            if entry.key != branch.key {
+                return Err(Report::new(ProcessorStatePageError::Columns));
+            }
+            let row = RetainedRow {
+                window: branch.clone(),
+                index,
+            };
+            Ok(RowStep::Row {
+                position: WindowSequence(entry.sequence),
+                row,
+            })
+        })
+    }
+
+    fn bytes(&self, row: &RetainedRow) -> ReadResult<u64> {
+        let WindowEntrySnapshot {
+            record, arguments, ..
+        } = row.entry();
+        let bytes = add_bytes(held_row_bytes(record), held_row_bytes(arguments))?;
+        add_bytes(bytes, stamp_bytes()?)
+    }
+
+    fn charge(&self, row: &RetainedRow, bytes: u64, first: bool) -> ReadResult<RowCharge> {
+        let WindowEntrySnapshot {
+            record, arguments, ..
+        } = row.entry();
+        let stamps = page_memory::fixed_columns(stamp_bytes()?, 2, first)?;
+        let columns = add_bytes(stamps, page_memory::payload_row(record, first)?)?;
+        let columns = add_bytes(columns, page_memory::payload_row(arguments, first)?)?;
+        Ok(RowCharge {
+            columns,
+            body: bytes,
+        })
+    }
+
+    fn state_column<'a>(
+        &'a self,
+        index: usize,
+        rows: impl ExactSizeIterator<Item = &'a RetainedRow> + Clone,
+    ) -> ReadResult<TypedArray> {
+        let entries = rows.map(RetainedRow::entry);
+        match index.checked_sub(self.windows.input.fields().len()) {
+            None => row_column(entries.map(|entry| &entry.record), index),
+            Some(0) => Ok(TypedArray::UInt64(UInt64Array::from_iter_values(
+                entries.map(|entry| entry.sequence),
+            ))),
+            Some(1) => {
+                let received_at = timestamp_column(entries.map(|entry| entry.timestamp));
+                typed_array_from_arrow(received_at).map_err(map_processor_filter_error)
+            }
+            Some(behind) => {
+                let argument = behind
+                    .checked_sub(2)
+                    .verified("the arms above take the two columns before the arguments");
+                row_column(entries.map(|entry| &entry.arguments), argument)
+            }
+        }
+    }
+
+    fn columns(
+        self,
+        rows: Vec<RetainedRow>,
+        cancellation: &Cancellation,
+    ) -> ReadResult<PageColumns> {
+        let entries = rows.iter().map(RetainedRow::entry);
+        let mut columns = payload_columns(entries.clone().map(|entry| &entry.record))?;
+        cancellation
+            .check()
+            .change_context(ProcessorStatePageError::Admission)?;
+        let sequences = UInt64Array::from_iter_values(entries.clone().map(|entry| entry.sequence));
+        columns.push(StdArc::new(sequences));
+        columns.push(timestamp_column(
+            entries.clone().map(|entry| entry.timestamp),
+        ));
+        columns.extend(payload_columns(entries.map(|entry| &entry.arguments))?);
+        Ok(columns.into())
+    }
+
+    fn confirm(&self) -> ReadResult<()> {
+        self.windows.unit.restored.confirm()
+    }
+}
+
+/// One row about each window: how far it has come, what it holds and when it is due.
+struct WindowHeaderTable {
+    windows: PublishedWindows,
+}
+
+/// The header table's column at `index`, in the order the table declares its columns.
+fn header_column<'a>(
+    index: usize,
+    rows: impl ExactSizeIterator<Item = &'a HeaderRow>,
+) -> Option<ArrayRef> {
+    let column = match index {
+        0 => UInt64Array::from_iter_values(rows.map(|row| row.revision)),
+        1 => UInt64Array::from_iter_values(rows.map(|row| row.rows)),
+        2 => UInt64Array::from_iter(rows.map(|row| row.first)),
+        3 => UInt64Array::from_iter_values(rows.map(|row| row.next)),
+        4 => UInt64Array::from_iter(rows.map(|row| row.incarnation)),
+        5 => {
+            let due = rows.map(|row| row.due.map(Timestamp::unix_nanos));
+            let due = TimestampNanosecondArray::from_iter(due).with_timezone("+00:00");
+            return Some(StdArc::new(due));
+        }
+        6 => UInt64Array::from_iter_values(rows.map(|row| row.bytes)),
+        _ => return None,
+    };
+    Some(StdArc::new(column))
+}
+
+impl StateTableSource for WindowHeaderTable {
+    type Branch = HeaderRow;
+    type Row = HeaderRow;
+    type Position = OnlyRow;
+
+    async fn open(
+        &mut self,
+        executor: &Executor,
+        key: &PageKey,
+        limits: StepLimits<'_>,
+    ) -> ReadResult<Opened<HeaderRow>> {
+        let facts = self.windows.facts(executor, key, limits).await?;
+        Ok(facts.map(|facts| facts.header))
+    }
+
+    fn rows<'a>(
+        &'a self,
+        header: &'a HeaderRow,
+        _after: Option<OnlyRow>,
+    ) -> impl Iterator<Item = ReadResult<RowStep<OnlyRow, HeaderRow>>> + Send + 'a {
+        std::iter::once(Ok(RowStep::Row {
+            position: OnlyRow,
+            row: *header,
+        }))
+    }
+
+    fn bytes(&self, _row: &HeaderRow) -> ReadResult<u64> {
+        Ok(window::header_row_charge(false)?.logical)
+    }
+
+    fn charge(&self, _row: &HeaderRow, _bytes: u64, first: bool) -> ReadResult<RowCharge> {
+        let MetadataRowCharge { columns, body, .. } = window::header_row_charge(first)?;
+        Ok(RowCharge { columns, body })
+    }
+
+    fn state_column<'a>(
+        &'a self,
+        index: usize,
+        rows: impl ExactSizeIterator<Item = &'a HeaderRow> + Clone,
+    ) -> ReadResult<TypedArray> {
+        let column = header_column(index, rows)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
+        typed_array_from_arrow(column).map_err(map_processor_filter_error)
+    }
+
+    fn columns(
+        self,
+        rows: Vec<HeaderRow>,
+        _cancellation: &Cancellation,
+    ) -> ReadResult<PageColumns> {
+        let columns: Vec<_> = (0..)
+            .map_while(|index| header_column(index, rows.iter()))
+            .collect();
+        Ok(columns.into())
+    }
+
+    fn confirm(&self) -> ReadResult<()> {
+        self.windows.unit.restored.confirm()
+    }
+}
+
+/// The aggregate structures of each window, in the order its plan declares them.
+struct AccumulatorTable {
+    windows: PublishedWindows,
+}
+
+/// The accumulators table's column at `index`, in the order the table declares its columns.
+fn accumulator_column<'a>(
+    index: usize,
+    rows: impl ExactSizeIterator<Item = &'a StructureRow> + Clone,
+) -> Option<ArrayRef> {
+    let column: ArrayRef = match index {
+        0 => StdArc::new(UInt32Array::from_iter_values(rows.map(|row| row.index))),
+        1 => {
+            let bytes = rows
+                .clone()
+                .map(|row| row.kind.as_ref().len())
+                .try_fold(0, usize::checked_add)
+                .assured("the kinds of a page's rows are short words");
+            let mut kinds = StringBuilder::with_capacity(rows.len(), bytes);
+            for row in rows {
+                kinds.append_value(row.kind.as_ref());
+            }
+            StdArc::new(kinds.finish())
+        }
+        2 => StdArc::new(UInt64Array::from_iter_values(rows.map(|row| row.count))),
+        _ => return None,
+    };
+    Some(column)
+}
+
+impl StateTableSource for AccumulatorTable {
+    type Branch = Vec<StructureRow>;
+    type Row = StructureRow;
+    type Position = AccumulatorIndex;
+
+    async fn open(
+        &mut self,
+        executor: &Executor,
+        key: &PageKey,
+        limits: StepLimits<'_>,
+    ) -> ReadResult<Opened<Vec<StructureRow>>> {
+        let facts = self.windows.facts(executor, key, limits).await?;
+        Ok(facts.map(|facts| facts.structures))
+    }
+
+    fn rows<'a>(
+        &'a self,
+        structures: &'a Vec<StructureRow>,
+        after: Option<AccumulatorIndex>,
+    ) -> impl Iterator<Item = ReadResult<RowStep<AccumulatorIndex, StructureRow>>> + Send + 'a {
+        let first = match after {
+            Some(AccumulatorIndex(after)) => structures.partition_point(|row| row.index <= after),
+            None => 0,
+        };
+        structures[first..].iter().map(|row| {
+            Ok(RowStep::Row {
+                position: AccumulatorIndex(row.index),
+                row: *row,
+            })
+        })
+    }
+
+    fn bytes(&self, row: &StructureRow) -> ReadResult<u64> {
+        Ok(window::structure_row_charge(row.kind, false)?.logical)
+    }
+
+    fn charge(&self, row: &StructureRow, _bytes: u64, first: bool) -> ReadResult<RowCharge> {
+        let MetadataRowCharge { columns, body, .. } =
+            window::structure_row_charge(row.kind, first)?;
+        Ok(RowCharge { columns, body })
+    }
+
+    fn state_column<'a>(
+        &'a self,
+        index: usize,
+        rows: impl ExactSizeIterator<Item = &'a StructureRow> + Clone,
+    ) -> ReadResult<TypedArray> {
+        let column = accumulator_column(index, rows)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
+        typed_array_from_arrow(column).map_err(map_processor_filter_error)
+    }
+
+    fn columns(
+        self,
+        rows: Vec<StructureRow>,
+        _cancellation: &Cancellation,
+    ) -> ReadResult<PageColumns> {
+        let columns: Vec<_> = (0..)
+            .map_while(|index| accumulator_column(index, rows.iter()))
+            .collect();
+        Ok(columns.into())
+    }
+
+    fn confirm(&self) -> ReadResult<()> {
+        self.windows.unit.restored.confirm()
+    }
+}

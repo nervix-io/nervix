@@ -553,6 +553,11 @@ test-window-collection-completion *args: build-deps build-plexus-format build-te
 test-partition-state-inspection *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/runtime/partition_state_inspection{,}.feature") }} {{ quote(args) }}
 
+# Read the state of every kind of entity through its public statements: in key order and in small
+# replies, by conditions on the branch key, and while keys move between partitions.
+test-state-reads *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/runtime/{state_reads_in_key_order,state_table_inspection,state_inspection_continuations,materialized_state_inspection,processor_state_inspection,published_processor_state_inspection,inferencer_state_inspection,wasm_state_inspection,partition_state_inspection}.feature") }} {{ quote(args) }}
+
 # Exercise domain entity metadata through the public command path.
 test-entity-labels *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
@@ -4395,6 +4400,7 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench task_handles --features benchmarks -- target/task-handles-smoke.json
     cargo bench --profile dev --package nervix-server --bench state_replication --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench processor_branches --features benchmarks -- --test
+    cargo bench --profile dev --package nervix-server --bench branch_table --features benchmarks -- target/branch-table-smoke.json --smoke
     cargo bench --profile dev --package nervix-server --bench state_units --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_sketches --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_collection --features benchmarks -- --test
@@ -4499,6 +4505,16 @@ bench-relay-interaction *args: build-web-console
 # match its left ones, at 1, 16 and 256 rows. Extra arguments are forwarded to Criterion.
 bench-processor-branches *args: build-web-console
     cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
+
+# Measure what one parametrizer partition's branch table costs: finding the branch of a record
+# among 100, 10,000 and 100,000 branches when most keys are present and when most are new, creating,
+# retiring and expiring branches, and the bytes the owner and each follower keep for a branch.
+bench-branch-table output="target/branch-table.json": build-web-console
+    cargo bench --package nervix-server --bench branch_table --features benchmarks -- {{ quote(output) }}
+
+# Measure an exact preserved build when comparing the branch table before and after a source change.
+bench-branch-table-executable executable output:
+    {{ quote(executable) }} {{ quote(output) }}
 
 # Measure what a whole unit whose state a statement can change spends on each batch while no
 # statement runs on it: a deduplicator and a materialized relay, at 1, 16 and 256 rows. Extra

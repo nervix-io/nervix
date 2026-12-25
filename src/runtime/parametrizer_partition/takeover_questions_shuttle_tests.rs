@@ -22,9 +22,10 @@ use nervix_model_harness::shuttle::check_spinning_interleavings;
 use nervix_models::{CheckpointLineage, ParametrizerPartitionEpoch};
 
 use super::super::{
-    tests::at,
-    transition_shuttle_tests::begin_transition,
-    transition_tests::{changed_epoch, first_epoch, inherited, inherited_tenant, scheduled},
+    tests::{at, ordered},
+    transition_tests::{
+        begin_transition, changed_epoch, first_epoch, inherited, inherited_tenant, scheduled,
+    },
     *,
 };
 use crate::runtime::{
@@ -50,13 +51,7 @@ const LIFETIMES_APART: u64 = 100;
 
 /// The owner of partition `partition` in `epoch`, which has no branch yet.
 fn owner_of(partition: u32, epoch: &ParametrizerPartitionEpoch) -> ParametrizerPartition {
-    let mut registry = BranchRegistry::new();
-    registry.set_version(
-        u64::from(partition)
-            .checked_mul(LIFETIMES_APART)
-            .assured("a check has a handful of partitions"),
-    );
-    ParametrizerPartition::new(
+    let mut owner = ParametrizerPartition::new(
         BranchPartitionSubject {
             domain: domain("default"),
             parametrizer: named("by_tenant"),
@@ -66,9 +61,15 @@ fn owner_of(partition: u32, epoch: &ParametrizerPartitionEpoch) -> ParametrizerP
         NonZeroUsize::new(64).assured("64 is positive"),
         Duration::from_secs(3600),
         Vec::new(),
-        registry,
+        tenant_order(),
         CheckpointLineage::new(1).into(),
-    )
+    );
+    let version = u64::from(partition)
+        .checked_mul(LIFETIMES_APART)
+        .assured("a check has a handful of partitions");
+    owner.registry.set_version(version);
+    owner.table.version = version;
+    owner
 }
 
 /// One of a grown topic's partitions that begin with it, and what a record from there names acme.
@@ -120,6 +121,7 @@ impl GrownTopic {
                 Some(owner),
                 named(NODE),
                 RelayPartitioning::of_partitions(to),
+                tenant_order(),
                 runtime.next_branch_place_request(),
                 freeze,
             );
@@ -129,7 +131,8 @@ impl GrownTopic {
         // Whoever looks for an inherited key asks every partition, so the first one runs too.
         install(owner_of(0, &epoch));
         let mut holder = owner_of(1, &epoch);
-        let before = holder.place(inherited_tenant("acme", 1, &first_epoch(from)), at(1));
+        let acme = inherited_tenant("acme", 1, &first_epoch(from));
+        let before = holder.place(ordered(&acme), at(1));
         let former = install(holder);
         let current = (2..u32::from(partitions))
             .map(|partition| NewPartition {

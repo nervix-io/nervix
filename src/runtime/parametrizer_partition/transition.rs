@@ -256,12 +256,12 @@ impl ParametrizerPartition {
             if given.is_none() && entry.pending_forget.is_none() {
                 continue;
             }
-            let Some(continued) = self.table.branches.get_mut(key) else {
+            if self.table.entry(key).is_none() {
                 continue;
-            };
-            continued.pending_forget = entry.pending_forget.clone();
+            }
+            self.table.owe_forget(key, entry.pending_forget.clone());
             if let Some(given) = given {
-                continued.draining = true;
+                self.table.drain(key);
                 gave |= transition.holdings.gave(key, given);
             }
         }

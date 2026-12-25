@@ -43,7 +43,7 @@ use arrow_buffer::{
     ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, NullBuffer, ScalarBuffer,
 };
 use chrono::{
-    DateTime,
+    DateTime, Utc,
     format::{Item, StrftimeItems},
 };
 use error_stack::Report;
@@ -95,10 +95,9 @@ fn has_digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-pub(crate) fn read_decimal(
-    text: &str,
-    digits: DecimalDigits,
-) -> Result<DecimalValue, DecimalTextRefusal> {
+/// The number `PARSE` reads from `text` as a `DECIMAL` of `digits`. Whoever takes a constant's value
+/// from an expression it does not evaluate reads it here too.
+pub fn read_decimal(text: &str, digits: DecimalDigits) -> Result<DecimalValue, DecimalTextRefusal> {
     let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
     let valid = match unsigned.split_once('.') {
         Some((whole, fraction)) => has_digits(whole) && has_digits(fraction),
@@ -303,6 +302,13 @@ impl ReadText for Instant {
             None => Err(TextDefect::DoesNotFit),
         }
     }
+}
+
+/// The instant `PARSE` reads from `text` as a `DATETIME`, or `None` when it reads none. Whoever takes
+/// a constant's value from an expression it does not evaluate reads it here too.
+pub fn read_datetime(text: &str) -> Option<DateTime<Utc>> {
+    let Instant(nanoseconds) = Instant::read_text(text).ok()?;
+    Some(DateTime::from_timestamp_nanos(nanoseconds))
 }
 
 /// Reads every text of `values` as `target`.

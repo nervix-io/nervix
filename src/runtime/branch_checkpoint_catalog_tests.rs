@@ -64,20 +64,6 @@ fn page(listing: CheckpointListing) -> (bool, CheckpointPage) {
 }
 
 #[test]
-fn state_inspection_identity_is_stable_for_updates_and_distinct_for_replacements() {
-    let catalog = BranchCheckpointCatalog::with_epoch(EPOCH);
-    let first = catalog.register(None, state(), 7);
-    let identity = first.inspection_identity();
-    first.record(8);
-    assert_eq!(first.inspection_identity(), identity);
-    let replacement = catalog.register(None, state(), 7);
-    assert_ne!(replacement.inspection_identity(), identity);
-    let other = BranchCheckpointCatalog::with_epoch(EPOCH + 1);
-    let other = other.register(None, state(), 7);
-    assert_ne!(other.inspection_identity(), identity);
-}
-
-#[test]
 fn changing_owner_history_reannounces_idle_branches_at_their_existing_numbers() {
     let catalog = BranchCheckpointCatalog::with_epoch(EPOCH);
     let _acme = catalog.register_in_line(

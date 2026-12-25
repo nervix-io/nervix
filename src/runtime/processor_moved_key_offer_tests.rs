@@ -288,10 +288,7 @@ async fn a_restarted_partition_tells_its_replicas_of_its_list_with_its_first_reg
     let running = timeout(WAIT, async {
         loop {
             // The unit names no branch before it restored them.
-            if let Ok(branches) = processor
-                .inspected_branches(StateInspectionBranchSelection::All)
-                .await
-            {
+            if let Ok(branches) = processor.inspected_branches().await {
                 return branches;
             }
             sleep(Duration::from_millis(5)).await;

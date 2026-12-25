@@ -640,6 +640,24 @@ impl Runtime {
             .as_ref()
             .and_then(|parametrizer| self.branch_partition_changes(&domain, parametrizer, unit));
         let followed_parametrizer = parametrizer.clone();
+        // The unit compares the rows it starts with once with a table that is still its owner's,
+        // since this node can have missed the end of a branch as well as a beginning. It asks
+        // before its task runs, so whoever finds the unit here and lists its branches finds the
+        // question too.
+        let starts_with_branches = state.read().with_held_keys(|held| {
+            for key in held {
+                if key.is_some() {
+                    return true;
+                }
+            }
+            false
+        });
+        let mut confirmation = match &parametrizer {
+            Some(parametrizer) if starts_with_branches => {
+                ListConfirmation::ask(self, &domain, parametrizer, unit, transition.as_ref())
+            }
+            Some(_) | None => ListConfirmation::without_restored_branches(),
+        };
         // While its parametrizer's keys move between units, another unit's partition removes the
         // branch of a row this unit holds for it without waking this unit, so the unit looks again
         // on the branch expiry scan's cadence.
@@ -714,23 +732,6 @@ impl Runtime {
                 freeze: freeze_watch.clone(),
                 counters: quiesce_counters,
                 sought: None,
-            };
-            // The unit compares the rows it starts with once with a table that is still its
-            // owner's, since this node can have missed the end of a branch as well as a beginning.
-            let starts_with_branches = run.state.read().with_held_keys(|held| {
-                for key in held {
-                    if key.is_some() {
-                        return true;
-                    }
-                }
-                false
-            });
-            let mut confirmation = match &followed_parametrizer {
-                Some(parametrizer) if starts_with_branches => {
-                    let transition = run.moves.as_ref().map(|moves| moves.transition());
-                    ListConfirmation::ask(&runtime, &domain, parametrizer, unit, transition)
-                }
-                Some(_) | None => ListConfirmation::without_restored_branches(),
             };
             let mut next_holdings_recheck = Instant::now() + holdings_recheck_interval;
             'state_task: loop {

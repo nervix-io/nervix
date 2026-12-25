@@ -18,7 +18,7 @@ use crate::{
         RemoteFootprint, RuntimeValueTypeError, alignment_padding, grown_text_capacity,
         inline_conversion_bound, json_string_length,
     },
-    std_collection_memory::{btree_entry_share, btree_map_bytes, shared_allocation_bytes},
+    std_collection_memory::shared_allocation_bytes,
 };
 
 /// A branch key: its typed fields, the canonical text they render to, and the fingerprint
@@ -26,9 +26,67 @@ use crate::{
 /// computed once, when the key is constructed, so every later reader takes them as they are.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct BranchKeyInner {
-    fields: BTreeMap<FieldName, RuntimeValue>,
+    fields: KeyFields,
     json: String,
     fingerprint: BranchKeyFingerprint,
+}
+
+/// The fields of one key in the order of their names, in which its canonical text lists them. No
+/// name repeats.
+#[derive(PartialEq, Eq, Hash)]
+struct KeyFields(Box<[KeyField]>);
+
+#[derive(PartialEq, Eq, Hash)]
+struct KeyField {
+    name: FieldName,
+    value: RuntimeValue,
+}
+
+impl KeyFields {
+    /// Puts `fields` in the order of their names. The last value of a repeated name is the
+    /// field's.
+    fn of(mut fields: Vec<KeyField>) -> Self {
+        fields.sort_by(|left, right| left.name.cmp(&right.name));
+        fields.dedup_by(|later, kept| {
+            let repeated = later.name == kept.name;
+            if repeated {
+                std::mem::swap(later, kept);
+            }
+            repeated
+        });
+        Self(fields.into_boxed_slice())
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, KeyField> {
+        self.0.iter()
+    }
+
+    fn value(&self, name: &str) -> Option<&RuntimeValue> {
+        let position = self
+            .0
+            .binary_search_by(|field| field.name.as_str().cmp(name))
+            .ok()?;
+        self.0.get(position).map(|field| &field.value)
+    }
+
+    /// What the list of `len` fields allocates, without what their names and values hold. Nothing
+    /// when that does not fit a `u64`.
+    fn bytes(len: usize) -> Option<u64> {
+        u64::try_from(len.checked_mul(std::mem::size_of::<KeyField>())?).ok()
+    }
+}
+
+impl std::fmt::Debug for KeyFields {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_map()
+            .entries(self.iter().map(|field| (&field.name, &field.value)))
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -86,13 +144,13 @@ impl std::io::Write for JsonLength {
 
 /// Streams the same sorted JSON object that `serde_json::Map` builds from the key's ordered fields,
 /// without allocating a map or copies of all its field names and values.
-struct CanonicalKeyJson<'a>(&'a BTreeMap<FieldName, RuntimeValue>);
+struct CanonicalKeyJson<'a>(&'a KeyFields);
 
 impl Serialize for CanonicalKeyJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut object = serializer.serialize_map(Some(self.0.len()))?;
-        for (name, value) in self.0 {
-            object.serialize_entry(name.as_str(), &CanonicalValueJson(value))?;
+        for field in self.0.iter() {
+            object.serialize_entry(field.name.as_str(), &CanonicalValueJson(&field.value))?;
         }
         object.end()
     }
@@ -148,9 +206,7 @@ fn serialize_canonical_float<S: Serializer>(value: f64, serializer: S) -> Result
     }
 }
 
-fn canonical_key_json(
-    fields: &BTreeMap<FieldName, RuntimeValue>,
-) -> error_stack::Result<String, BranchKeyError> {
+fn canonical_key_json(fields: &KeyFields) -> error_stack::Result<String, BranchKeyError> {
     let json = CanonicalKeyJson(fields);
     let mut length = JsonLength::default();
     serde_json::to_writer(&mut length, &json)
@@ -168,12 +224,12 @@ fn canonical_key_json(
 /// to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DecodedKeyParts {
-    /// A key beyond its fields: its shared allocation, inherited or not; the first leaf of its
-    /// fields' B-tree; and its canonical text's braces within the least capacity a text grows to.
+    /// A key beyond its fields: its shared allocation, inherited or not, and its canonical text's
+    /// braces within the least capacity a text grows to.
     pub(crate) key: u64,
-    /// One field whose name and value text sit inline in the archive: its name's shared string and
-    /// its value's text on the heap; its share of the B-tree beyond the first leaf; and its quoted
-    /// name, colon, value text and comma.
+    /// One field whose name and value text sit inline in the archive: its place in the list of
+    /// fields; its name's shared string and its value's text on the heap; and its quoted name,
+    /// colon, value text and comma.
     pub(crate) field: u64,
     /// One list element whose text sits inline: its runtime value and its text on the heap, and
     /// its text and comma.
@@ -338,6 +394,14 @@ impl RelayPartitioning {
         }
     }
 
+    /// Whether a key this partitioning places in `unit` can be one that `next` places in `target`.
+    pub(super) fn may_move(self, unit: Unit, next: Self, target: Unit) -> bool {
+        match (self.layout(), next.layout()) {
+            (Some(layout), Some(next)) => layout.may_move(unit, next, target),
+            _ => false,
+        }
+    }
+
     /// Whether this partitioning gives `key` to another unit than `unit`. A key it gives to no unit
     /// is no other unit's either.
     pub(super) fn places_outside(self, unit: Unit, key: &Option<BranchKey>) -> bool {
@@ -381,7 +445,14 @@ impl RelayPartitioning {
 
 impl BranchKey {
     pub(crate) fn field_value(&self, name: &str) -> Option<&RuntimeValue> {
-        self.inner().fields.get(name)
+        self.inner().fields.value(name)
+    }
+
+    /// The value of field `name` where it is the key's field number `position` in the order of
+    /// their names, for a caller that worked the position out once for every key of one schema.
+    pub(super) fn field_at(&self, position: usize, name: &FieldName) -> Option<&RuntimeValue> {
+        let field = self.inner().fields.0.get(position)?;
+        (field.name == *name).then_some(&field.value)
     }
 
     pub(crate) fn field_count(&self) -> usize {
@@ -420,10 +491,10 @@ impl BranchKey {
             .iter()
             .map(|field| &field.name)
             .collect::<BTreeSet<_>>();
-        for name in self.inner().fields.keys() {
-            if !declared.contains(name) {
+        for field in self.inner().fields.iter() {
+            if !declared.contains(&field.name) {
                 return Err(Report::new(BranchKeyShapeError::UndeclaredField {
-                    field: name.clone(),
+                    field: field.name.clone(),
                 }));
             }
         }
@@ -439,7 +510,7 @@ impl BranchKey {
     pub(crate) fn from_fields(
         fields: impl IntoIterator<Item = (FieldName, RuntimeValue)>,
     ) -> error_stack::Result<Self, BranchKeyError> {
-        Self::from_values(fields.into_iter().collect(), None)
+        Self::from_values(Self::listed(fields), None)
     }
 
     #[cfg_attr(
@@ -450,23 +521,35 @@ impl BranchKey {
         fields: impl IntoIterator<Item = (FieldName, RuntimeValue)>,
         partition: InheritedPartitionOrigin,
     ) -> error_stack::Result<Self, BranchKeyError> {
-        Self::from_values(fields.into_iter().collect(), Some(partition))
+        Self::from_values(Self::listed(fields), Some(partition))
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies an iterator of typed branch fields")
+    )]
+    fn listed(fields: impl IntoIterator<Item = (FieldName, RuntimeValue)>) -> Vec<KeyField> {
+        fields
+            .into_iter()
+            .map(|(name, value)| KeyField { name, value })
+            .collect()
     }
 
     fn from_values(
-        fields: BTreeMap<FieldName, RuntimeValue>,
+        fields: Vec<KeyField>,
         partition: Option<InheritedPartitionOrigin>,
     ) -> error_stack::Result<Self, BranchKeyError> {
         if fields.is_empty() {
             return Err(Report::new(BranchKeyError::NoFields));
         }
+        let fields = KeyFields::of(fields);
         // The VM turns a non-finite float result into a row error, so a branch is keyed only by
         // finite values; a non-finite float also has no canonical text to key a branch by. Only a
         // damaged checkpoint or a malformed peer frame names one, and it is refused here.
-        for (field, value) in &fields {
-            if !value.holds_only_finite_floats() {
+        for field in fields.iter() {
+            if !field.value.holds_only_finite_floats() {
                 return Err(Report::new(BranchKeyError::NonFiniteFloat {
-                    field: field.clone(),
+                    field: field.name.clone(),
                 }));
             }
         }
@@ -492,7 +575,7 @@ impl BranchKey {
         let Some((fields, partition)) = remote.into_parts() else {
             return Ok(None);
         };
-        let mut values = BTreeMap::new();
+        let mut values = Vec::with_capacity(fields.len());
         for field in fields {
             let name = FieldName::parse(&field.name).change_context_lazy(|| {
                 BranchKeyError::RemoteFieldName {
@@ -504,7 +587,7 @@ impl BranchKey {
                     field: name.clone(),
                 }
             })?;
-            values.insert(name, value);
+            values.push(KeyField { name, value });
         }
         Self::from_values(values, partition).map(Some)
     }
@@ -526,9 +609,9 @@ impl BranchKey {
             .inner()
             .fields
             .iter()
-            .map(|(name, value)| RemoteRuntimeField {
-                name: name.as_str().to_string(),
-                value: value.to_remote(),
+            .map(|field| RemoteRuntimeField {
+                name: field.name.as_str().to_string(),
+                value: field.value.to_remote(),
             })
             .collect::<Box<[_]>>();
         RemoteBranchKey::parametrized(fields, origin)
@@ -541,11 +624,9 @@ impl BranchKey {
         let inline: u64 = rkyv::string::repr::INLINE_CAPACITY.arch_into();
         let shared = shared_allocation_bytes::<BranchKeyInner>()?
             .max(shared_allocation_bytes::<InheritedBranchKeyInner>()?);
-        let leaf = btree_map_bytes::<FieldName, RuntimeValue>(1)?;
         // The braces, twice, within the least capacity a text grows to.
         let key = u64::try_from(shared)
             .ok()?
-            .checked_add(leaf)?
             .checked_add(grown_text_capacity(0)?)?
             .checked_add(4)?;
         let value = inline_conversion_bound(inline)?;
@@ -557,7 +638,7 @@ impl BranchKey {
             .checked_add(1)?;
         let field = field_name_bytes(usize::try_from(inline).ok()?)?
             .checked_add(value.decoded_heap)?
-            .checked_add(btree_entry_share::<FieldName, RuntimeValue>()?)?
+            .checked_add(KeyFields::bytes(1)?)?
             .checked_add(field_text.checked_mul(2)?)?;
         let element_size: u64 = std::mem::size_of::<RuntimeValue>().arch_into();
         let element = element_size
@@ -605,11 +686,11 @@ impl BranchKey {
             growing: 0,
         };
         let mut nested = 0_u64;
-        for (name, value) in &key.inner().fields {
+        for field in key.inner().fields.iter() {
             // A field's name is copied into a string exactly as long as it, which its archive
             // writes at most once beyond the archived field.
-            let name: u64 = name.as_str().len().arch_into();
-            let value = value.remote_footprint()?;
+            let name: u64 = field.name.as_str().len().arch_into();
+            let value = field.value.remote_footprint()?;
             footprint.heap = footprint.heap.checked_add(name)?.checked_add(value.heap)?;
             footprint.archived = footprint
                 .archived
@@ -622,9 +703,8 @@ impl BranchKey {
         Some(footprint)
     }
 
-    /// What this key holds, by its representation: its shared allocation, the B-tree of its fields,
+    /// What this key holds, by its representation: its shared allocation, the list of its fields,
     /// every field name's shared string and every value's heap, and its canonical text's capacity.
-    /// Exact for a key of up to eleven fields, whose B-tree is one leaf, and an upper bound beyond.
     /// Nothing when that does not fit a `u64`.
     pub(crate) fn retained_bytes(&self) -> Option<u64> {
         let (shared, key) = match self.0.borrow() {
@@ -636,14 +716,12 @@ impl BranchKey {
         };
         let mut bytes = u64::try_from(shared)
             .ok()?
-            .checked_add(btree_map_bytes::<FieldName, RuntimeValue>(
-                key.fields.len(),
-            )?)?
+            .checked_add(KeyFields::bytes(key.fields.len())?)?
             .checked_add(key.json.capacity().arch_into())?;
-        for (name, value) in &key.fields {
+        for field in key.fields.iter() {
             bytes = bytes
-                .checked_add(field_name_bytes(name.as_str().len())?)?
-                .checked_add(value.heap_bytes()?)?;
+                .checked_add(field_name_bytes(field.name.as_str().len())?)?
+                .checked_add(field.value.heap_bytes()?)?;
         }
         Some(bytes)
     }
@@ -666,7 +744,7 @@ impl BranchKey {
         };
         let mut kept = u64::try_from(shared)
             .ok()?
-            .checked_add(btree_map_bytes::<FieldName, RuntimeValue>(fields.len())?)?;
+            .checked_add(KeyFields::bytes(fields.len())?)?;
         // The braces, and a comma between each two fields.
         let separators = nervix_primitives::expect_lint!(
             nervix::clamped_arithmetic,
@@ -755,12 +833,12 @@ impl BranchKey {
     pub(in crate::runtime) fn generated(arbitrary: &mut nervix_arbitrary::Arbitrary<'_>) -> Self {
         use meticulous::ResultExt as _;
 
-        let mut fields = BTreeMap::new();
+        let mut fields = Vec::new();
         let count = arbitrary.entropy().between(1..=3);
         for _ in 0..count {
             let name = arbitrary.rule_name::<FieldName>();
             let value = Self::generated_value(arbitrary, 2);
-            fields.insert(name, value);
+            fields.push((name, value));
         }
         Self::from_fields(fields).assured("at least one field was drawn above")
     }
@@ -1213,8 +1291,8 @@ mod tests {
         .assured("the test fields make a key");
 
         let mut legacy = serde_json::Map::new();
-        for (name, value) in &key.inner().fields {
-            legacy.insert(name.as_str().to_string(), value.to_json_value());
+        for field in key.inner().fields.iter() {
+            legacy.insert(field.name.as_str().to_string(), field.value.to_json_value());
         }
         assert_eq!(key.as_str(), serde_json::Value::Object(legacy).to_string());
     }

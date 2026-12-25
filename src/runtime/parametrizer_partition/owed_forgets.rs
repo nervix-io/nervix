@@ -106,11 +106,7 @@ impl ParametrizerPartition {
             }
         };
         let owed = Arc::new(owed);
-        self.table
-            .branches
-            .get_mut(key)
-            .verified("every branch of the registry has its table entry")
-            .pending_forget = Some(owed.clone());
+        self.table.owe_forget(key, Some(owed.clone()));
         CatalogedStep::Forget(owed)
     }
 
@@ -132,11 +128,7 @@ impl ParametrizerPartition {
         } else {
             Some(Arc::new(OwedForget { holders, since }))
         };
-        self.table
-            .branches
-            .get_mut(key)
-            .verified("the forget read above is owed by this entry")
-            .pending_forget = still_owed;
+        self.table.owe_forget(key, still_owed);
     }
 }
 
@@ -190,11 +182,8 @@ impl Runtime {
             self.request_partition_forget(&claim, &page, ForgetAwaitedBy::Transition)
                 .await?;
         }
-        if let Some(owner) = service.owner.lock().await.as_mut()
-            && let Some(entry) = owner.table.branches.get_mut(key)
-            && entry.pending_forget.as_ref() == Some(owed)
-        {
-            entry.pending_forget = None;
+        if let Some(owner) = service.owner.lock().await.as_mut() {
+            owner.table.confirm_forgotten(key, owed);
         }
         Ok(FormerPartitionForget::Confirmed)
     }
@@ -230,10 +219,19 @@ impl Runtime {
         let (owed, outcome) = match step {
             CatalogedStep::AwaitForget => return Ok(CatalogedOutcome::HeldBefore),
             CatalogedStep::Forget(owed) => (Some(owed), CatalogedOutcome::HeldBefore),
-            CatalogedStep::TakeOver => (
-                self.claim_partition_key(service, turn, key, None).await?,
-                CatalogedOutcome::TakenOver,
-            ),
+            CatalogedStep::TakeOver => {
+                let Some(ordered) = service.ordered(key.clone()) else {
+                    // The other partition still runs the schedule of another key schema, and
+                    // lists only keys of this one once it does not.
+                    return Err(RemoteOperationFailure::not_ready(subject_failure(
+                        &service.subject,
+                    )));
+                };
+                let owed = self
+                    .claim_partition_key(service, turn, &ordered, None)
+                    .await?;
+                (owed, CatalogedOutcome::TakenOver)
+            }
         };
         if let Some(owed) = owed {
             // The owner keeps its mark until every copy is gone, so the maintenance asks again.

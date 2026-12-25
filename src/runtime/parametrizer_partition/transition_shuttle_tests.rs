@@ -30,9 +30,12 @@ use nervix_model_harness::shuttle::{check_interleavings, check_pct, check_random
 use nervix_models::{DomainStatus, ResolvedParametrizerPartitions};
 
 use super::{
+    linked_branches::LinkedBranches,
     paused_takeover_tests::copied_branches,
-    tests::{at, tenant},
-    transition_tests::{changed_epoch, first_epoch, inherited, inherited_tenant, scheduled},
+    tests::{at, ordered, tenant},
+    transition_tests::{
+        begin_transition, changed_epoch, first_epoch, inherited, inherited_tenant, scheduled,
+    },
     *,
 };
 use crate::{
@@ -53,28 +56,6 @@ fn partitions(count: u16) -> ResolvedParametrizerPartitions {
     ResolvedParametrizerPartitions::Direct(
         NonZeroU16::new(count).assured("the model counts are positive"),
     )
-}
-
-/// Takes `owner` into the change of its parametrizer's partitions from `from` to `to`.
-pub(super) fn begin_transition(
-    runtime: &Runtime,
-    owner: &mut ParametrizerPartition,
-    from: ResolvedParametrizerPartitions,
-    to: ResolvedParametrizerPartitions,
-) {
-    let subject = owner.subject.clone();
-    owner.transition = Some(OwnerTransition::begin(
-        runtime,
-        &subject,
-        UnitPartitionTransition {
-            parametrizer: subject.parametrizer.clone(),
-            epoch: subject.epoch,
-            current: RelayPartitioning::of_partitions(to),
-            previous: RelayPartitioning::of_partitions(from),
-            unit: subject.unit,
-        },
-        &owner.registry,
-    ));
 }
 
 /// Partition `holder` of a parametrizer whose count changes from `from` to `to` keeps `kept` and
@@ -178,8 +159,7 @@ fn a_leaving_partition_answers_its_claimant(
             assert!(
                 owner
                     .table
-                    .branches
-                    .get(&tenant(kept))
+                    .entry(&tenant(kept))
                     .is_some_and(|entry| !entry.draining),
                 "a late claim drained a branch the partition keeps"
             );
@@ -241,10 +221,8 @@ fn shuttle_a_claim_never_takes_the_branch_an_older_record_got() {
             {
                 let mut guard = service.owner.lock().await;
                 let owner = guard.as_mut().assured(OWNED);
-                owner.place(
-                    inherited_tenant("acme", 1, &first_epoch(inherited(4))),
-                    at(1),
-                );
+                let acme = inherited_tenant("acme", 1, &first_epoch(inherited(4)));
+                owner.place(ordered(&acme), at(1));
                 begin_transition(&runtime, owner, inherited(4), inherited(8));
             }
 
@@ -277,7 +255,7 @@ fn shuttle_a_claim_never_takes_the_branch_an_older_record_got() {
                 if owner.table.is_draining(&named_by_an_older_record) {
                     None
                 } else {
-                    let placed = owner.place(named_by_an_older_record.clone(), at(2));
+                    let placed = owner.place(ordered(&named_by_an_older_record), at(2));
                     Some(placed.incarnation)
                 }
             };
@@ -349,8 +327,8 @@ fn keys_moving_around_a_pause_are_in_a_copy(takeover: Takeover) {
                 let owner = guard.as_mut().assured(OWNED);
                 // The owner walks its table in the order of the table's hash seed. A random seed
                 // would have two runs of one schedule come to gamma and beta in different orders.
-                owner.table.branches =
-                    BranchMap::with_hasher(ahash::RandomState::with_seeds(0, 0, 0, 0));
+                let order = owner.table.branches.order().clone();
+                owner.table.branches = LinkedBranches::empty_with_fixed_seed(order);
             }
             if unit == Unit::SINGLE {
                 partition.place(&gamma, at(1)).await;
@@ -368,16 +346,13 @@ fn keys_moving_around_a_pause_are_in_a_copy(takeover: Takeover) {
         {
             let turn = current.claims.lock().await;
             runtime
-                .claim_partition_key(&current, &turn, &beta, None)
+                .claim_partition_key(&current, &turn, &ordered(&beta), None)
                 .await
                 .assured(RELEASED)
                 .assured(RELEASED);
             let mut guard = current.owner.lock().await;
             let owner = guard.as_mut().assured(OWNED);
-            let entry = owner.table.branches.get_mut(&beta);
-            entry
-                .assured("the second partition took the key over")
-                .pending_forget = None;
+            owner.table.owe_forget(&beta, None);
         }
         let clock = runtime
             .domain_clock_lifecycle(&domain)
@@ -395,7 +370,7 @@ fn keys_moving_around_a_pause_are_in_a_copy(takeover: Takeover) {
                     Takeover::Demand => {
                         let turn = current.claims.lock().await;
                         let owed = runtime
-                            .claim_partition_key(&current, &turn, &gamma, Some(at(2)))
+                            .claim_partition_key(&current, &turn, &ordered(&gamma), Some(at(2)))
                             .await
                             .assured(RELEASED)
                             .assured(RELEASED);

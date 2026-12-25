@@ -246,10 +246,11 @@ async fn a_key_that_only_a_catalog_names_stays_until_the_replica_has_it() {
     moving.keep_copies_on(&node, &[REPLICA]).await;
     moving.is_taken_over_but_not_forgotten(&node).await;
     node.owner(moving.claimant, |owner| {
-        let taken_over = owner.table.branches.get_mut(&moving.key);
-        taken_over
-            .assured("the new partition took the key over")
-            .pending_forget = None;
+        assert!(
+            owner.table.owed_forget(&moving.key).is_some(),
+            "the new partition took the key over"
+        );
+        owner.table.owe_forget(&moving.key, None);
     })
     .await;
 
