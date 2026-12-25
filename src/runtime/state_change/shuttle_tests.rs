@@ -153,7 +153,7 @@ fn rows_where(name: &str, value: i64) -> UnitStateChange {
             parametrized: true,
             branch: &[field("tenant", ParseAsType::String)],
             state: &[field(name, ParseAsType::I64)],
-            ordering_key: &[],
+            key: None,
         },
         None,
     )

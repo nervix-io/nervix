@@ -592,7 +592,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-graceful-stop` | The option rules of [graceful-stop](#graceful-stop), its fixture generator, and the verdict of its `STOP` answer on a plain answer, one saying nothing was cut, a silent cut, a reported cut, an enforced stop and a refused one |
 | `just test-chaos-stopped-intake` | The option rules of [stopped-intake](#stopped-intake), its payload generator, and its verdict on an exact delivery and on one that lost every record the ingestor held when the stop arrived |
 | `just test-chaos-stopped-poll` | The option rules of [stopped-poll](#stopped-poll), its answer generator, its Prometheus server, which gives each answer to one query and records a reader that left early, the samples it counts as accepted, and its verdict on an exact delivery and on one that lost the answer the stop met |
-| `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported comparison failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
+| `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported key failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
 | `just test-chaos-window-terminal` | The option rules of [window-terminal](#window-terminal), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on an exact ledger, a result produced twice, a result whose total differs from its readings and negative outcomes before the restart |
 | `just test-chaos-returning-branch` | The option rules of [returning-branch](#returning-branch), its record generator, the results it expects from accepted records, three readings at a time per lifetime of each branch with the touch and the windows of an ended lifetime left out, and its verdict on an exact ledger, a lost returning reading, a result produced twice and a result whose total differs from its readings |
 | `just test-chaos-moved-branch` | The option rules of [moved-branch](#moved-branch), its record generator, the moves it waits for before the crash and at the end, the node it puts the former partitions on and the placement it requires, when a crash still comes before the former partitions save again, the losses it reads from the nodes' counters, the results it expects from accepted readings, three at a time per branch, the readings it names as lost, and its verdict on an exact ledger, readings lost because a window was taken over again or started from nothing, a result produced twice, a result whose total differs from its readings, branches that came back to a former partition, a run whose partitions did not say what they hold, a partition change that never finished and a node that was recorded lost |
@@ -1216,7 +1216,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `alteration-handover` | 1 or 3 | None; while a burst is in motion, an alteration replaces a deduplicator holding 6,000 branches, after `DOMAIN_DRAIN_TIMEOUT` is lowered to 1.5 s, or with `--replaces error-arm` a junction together with the reader of the relay its own error arm sends to | 1 s, and two burst loads per source | 1,000, 1,800 s |
 | `acknowledgements` | 3 | Separate Kafka sources feed a small row and an oversized row into one junction collector; node 1 refuses the oversized row, which exceeds the receive bound node 2 announced, after the junction has handed the small row to its relay | 1 s, plus two scenario records | 24 baseline records, 900 s |
 | `key-failures` | 3 | None; a deduplicator and a reorderer whose keys cannot be computed for every third record of the source without acknowledgements | 1 s, and one burst load per source | 1,000, 1,800 s |
-| `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of which cannot be compared with any order | 1 s, and one burst load per source | 1,000, 1,800 s |
+| `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of whose keys cannot be computed | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `window-terminal` | 3 | `RELOCATE`, `DRAIN NODE`, a graceful restart and a quiesced backup and restore of an attached window, and results that fail downstream | 1 s, and five burst loads per source | 180, 1,800 s |
 | `returning-branch` | 1 or 3 | SIGKILL of every node after a branch returned and its window saved a reading, while each processor's list of branches still names the key's former branch | 1 s, raised to 1 h and lowered again, and five burst steps of one source | 180, 1,200 s |
 | `moved-branch` | 1 or 3 | SIGKILL of every node after new partitions took three window branches and four materialized rows over, while the next regular save of the window's lists of branches is an hour away and a fourth window branch still has to move; on three nodes the last one starts late, once the others were told that its name does not exist | 1 s, raised to 1 h and lowered again, and three burst steps of one source | 180, 1,200 s |
@@ -4020,10 +4020,11 @@ just chaos run correlator-comparison --image <image of the base revision> --node
 ```
 
 This scenario is the chaos reproduction of [Error Handling
-06](https://app.clickup.com/t/86bd54e26): when a correlator's `CORRELATE WHERE` cannot be computed
-for an incoming record, that record alone fails, and every record waiting on the other side stays
-for the records that come after it. Orders wait in a correlator for their payments while payments
-arrive, some of which cannot be compared with any order, and a [strict verdict](#the-strict-verdict)
+06](https://app.clickup.com/t/86bd54e26) and of [Processor Keys
+03](https://app.clickup.com/t/1k5v1m77hx5): when a correlator's key cannot be computed for an
+incoming record, that record alone fails, and every record waiting on the other side stays for the
+records that come after it. Orders wait in a correlator for their payments while payments arrive,
+some of whose keys cannot be computed, and a [strict verdict](#the-strict-verdict)
 judges every pair the correlator writes against the [expected pairs](#expected-pairs) of the records
 its sources accepted. The baseline path keeps its own traffic in its own domain, and its ledger
 stays strict.
@@ -4031,24 +4032,24 @@ stays strict.
 **The graph.** `fixtures/correlator-comparison.plexus` runs in its own domain, `chaos_correlate`.
 Two Kafka ingestors of orders, one that acknowledges, in `MODE ACK PARALLEL MAX 64`, and one in
 `MODE NO ACK`, and a Kafka ingestor of payments in `MODE NO ACK` each read their own topic.
-The fixture uses the record's `branch_name` field as its branch key. The
-correlator `chaos_correlate_settle` pairs an order with a payment of its branch when
-`left.order_id = right.order_id AND right.amount / right.units > 0`, `MATCH EARLIEST`, with a `MAX
-TIME` of 30 minutes that no record reaches. It writes each pair as one record whose `event_id` names
-both of its records, and a Kafka emitter with an idempotent producer writes the pairs to
-`chaos_correlate_output`.
+The fixture uses the record's `branch_name` field as its branch key. The correlator
+`chaos_correlate_settle` pairs an order with a payment of its branch by the key
+`chaos_correlate_key`: the order inherits its `order_id` and sets `payable = true`, and the payment
+inherits its `order_id` and sets `payable = right.amount / right.units > 0`. It matches `EARLIEST`,
+with a `MAX TIME` of 30 minutes that no record reaches. It writes each pair as one record whose
+`event_id` names both of its records, and a Kafka emitter with an idempotent producer writes the
+pairs to `chaos_correlate_output`.
 
 **The trigger.** `fixtures/generate-correlator-comparison.jq` writes 30 orders on each of the
 branches `alpha` and `beta`, alternating, under one numbering: the orders of even order numbers go
 to the source that acknowledges and the others to the source without acknowledgements. It writes
 one payment for every order, in the orders' order. Ahead of the payment of every fifth order of a
-branch comes a payment of zero units: dividing its amount by its units fails, so its comparison
-cannot be computed against any waiting order of its branch. Each of the twelve such payments
-arrives while the orders it is compared with wait, and every order still has a later payment of its
-own. An image whose correlator takes a failed comparison for a match pairs the first such payment of
-a branch with the branch's earliest order, and acknowledges every other waiting order of the branch
-as an extra match. The orders without acknowledgements are lost with that, so their own payments
-find no order. That image also refuses the acknowledgement of every record it pairs, so the source
+branch comes a payment of zero units: dividing its amount by its units fails, so its key cannot be
+computed. Each of the twelve such payments arrives while the orders of its branch wait, and every
+order still has a later payment of its own. An image whose correlator takes a failed key or
+comparison for a match pairs the first such payment of a branch with the branch's earliest order,
+and acknowledges every other waiting order of the branch as an extra match. The orders without
+acknowledgements are lost with that, so their own payments find no order. That image also refuses the acknowledgement of every record it pairs, so the source
 that acknowledges reads its orders again, which hides its own losses as Kafka always does, and its
 orders read again wait without a partner, so it never confirms its positions. The red run therefore
 expects `missing-records`, the pairs the lost orders never make, `unexpected-records`, the pair of
@@ -4069,15 +4070,15 @@ from a source without acknowledgements, so a payment the correlator refuses is n
    stand still for three observations five seconds apart.
 5. The counters and every node's metrics are read again, and the observers' transcripts are kept.
 
-**The verdict.** `expected-pairs.sh` derives the expected pairs, and the payments whose comparison
-fails, from the accepted ledgers: both order sources' on the left, the payments' on the right.
+**The verdict.** `expected-pairs.sh` derives the expected pairs, and the payments whose key fails,
+from the accepted ledgers: both order sources' on the left, the payments' on the right.
 `verify-correlator-comparison.sh` keeps every symptom of the strict verdict over the pairs, with the
-counters and the observers as inputs. The correlator's report of each comparison failure is an
-expected error event, so any other error event is a symptom. Two more symptoms join:
+counters and the observers as inputs. The correlator's report of each key failure is an expected
+error event, so any other error event is a symptom. Two more symptoms join:
 
 | Symptom | When |
 | --- | --- |
-| `unreported-failures` | `nervix_message_errors_total` counted fewer `evaluation` errors of the operation `correlate` on the correlator than there are payments whose comparison fails |
+| `unreported-failures` | `nervix_message_errors_total` counted fewer `evaluation` errors of the operation `correlate` on the correlator than there are payments whose key fails |
 | `unexpected-message-errors` | It counted more of them than that |
 
 **Evidence.** `correlator-comparison/` holds the observations of the waiting orders, the settle
