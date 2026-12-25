@@ -146,6 +146,13 @@ where
     /// behind every other branch that was not active later. Whoever starts from it lets the same
     /// branches leave first.
     pub fn snapshot_entries(&self) -> Vec<BranchSnapshotEntry<K>> {
+        if self.pinned.is_empty() {
+            return self
+                .entries
+                .iter()
+                .map(|(key, entry)| entry.recorded(key))
+                .collect();
+        }
         let mut pinned = self.pinned.iter().collect::<Vec<_>>();
         pinned.sort_by_key(|(_, entry)| entry.last_ingestion);
         let mut listed = Vec::with_capacity(self.len());
