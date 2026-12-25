@@ -13236,6 +13236,71 @@ async fn given_node_has_unreadable_generated_column_wasm_processor_fixture_resou
 }
 
 #[given(
+    expr = "node {string} has a WASM fixture emitting prices for two outputs in resource \
+            directory {string}"
+)]
+async fn given_node_has_decimal_output_wasm_processor_fixture(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    placeholder: String,
+) {
+    use arrow_array::Decimal128Array;
+
+    let price_type = ArrowDataType::Decimal128(5, 2);
+    let audit_type = ArrowDataType::Decimal128(6, 2);
+    let schema = StdArc::new(ArrowSchema::new(vec![
+        ArrowField::new("", price_type.clone(), false),
+        ArrowField::new("", audit_type.clone(), false),
+    ]));
+    let prices = Decimal128Array::from(vec![1_999, 100_000]).with_data_type(price_type);
+    let audit = Decimal128Array::from(vec![2_599, 100_000]).with_data_type(audit_type);
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![StdArc::new(prices), StdArc::new(audit)],
+    )
+    .expect("Arrow accepts the overflowing coefficient in the first generated column");
+    let mut writer =
+        StreamWriter::try_new(Vec::new(), &schema).expect("the generated column stream must open");
+    writer.write(&batch).expect("the guest must emit its batch");
+    let stream = writer.into_inner().expect("the stream must close");
+    // One input produces both rows at both destinations. Each output holds its share until that
+    // row arrives or its destination handles the validation error.
+    let source = WasmAckToken(1);
+    let sidecar = WasmAckSidecar {
+        rows: vec![
+            WasmOutputRow {
+                tokens: vec![source],
+                source_token: Some(source),
+            };
+            2
+        ],
+        ..WasmAckSidecar::default()
+    };
+    let output = WasmEnvelope::output(
+        stream,
+        vec![
+            WasmRoutedOutput::new(
+                "prices",
+                vec![WasmOutputColumnRef::generated(0)],
+                sidecar.clone(),
+            ),
+            WasmRoutedOutput::new(
+                "audited_prices",
+                vec![WasmOutputColumnRef::generated(1)],
+                sidecar,
+            ),
+        ],
+    );
+    place_generated_wasm_processor_fixture(
+        world,
+        &node_id,
+        &placeholder,
+        static_wasm_output_fixture(&output),
+    )
+    .await;
+}
+
+#[given(
     expr = "node {string} has a WASM fixture returning an uninitialized column to relay {string} \
             in resource directory {string}"
 )]
@@ -13785,7 +13850,7 @@ fn unreadable_generated_column_wasm_fixture(
     defect: GeneratedColumnDefect,
 ) -> Vec<u8> {
     let generated_arrow_ipc_batch = defect.stream();
-    let encoded = WasmEnvelope::output(
+    let envelope = WasmEnvelope::output(
         generated_arrow_ipc_batch,
         vec![WasmRoutedOutput::new(
             output_relay,
@@ -13795,9 +13860,15 @@ fn unreadable_generated_column_wasm_fixture(
                 ..WasmAckSidecar::default()
             },
         )],
-    )
-    .encode()
-    .expect("the WASM output fixture must encode");
+    );
+    static_wasm_output_fixture(&envelope)
+}
+
+/// Emits a prepared output once per guest callback.
+fn static_wasm_output_fixture(envelope: &WasmEnvelope) -> Vec<u8> {
+    let encoded = envelope
+        .encode()
+        .expect("the WASM output fixture must encode");
     let encoded_wat = encoded
         .iter()
         .map(|byte| format!("\\{byte:02x}"))

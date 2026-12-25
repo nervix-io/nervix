@@ -99,9 +99,10 @@ pub use client_producer_rows::{ForwardedProducerRows, ForwardedProducerRowsPart}
 #[cfg(feature = "shuttle")]
 pub use connection::IncomingQueue;
 pub use connection::{
-    ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
-    DuplexSender, EncodedMessage, IncomingByteStream, IncomingEnvelopes, MemberLink,
-    RelayAdmission, RelayCancellationGuard, RelaySendProgress, RelayUndecidedRun,
+    AcknowledgementUnderWay, ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver,
+    DuplexResponses, DuplexSendProgress, DuplexSender, EncodedMessage, IncomingByteStream,
+    IncomingEnvelopes, MemberLink, RelayAdmission, RelayCancellationGuard, RelayQuestion,
+    RelayQuestionWrite, RelaySendProgress, RelayUndecidedRun,
 };
 pub use entropy::TransportEntropy;
 pub use handoff_releases::{
@@ -1522,9 +1523,9 @@ impl Transport {
             .break_link_on_next_request_for_test(node, M::NAME, broken);
     }
 
-    /// Arm one test transport to close the connection the next record acknowledgement to `node`
-    /// leases, before it is sent, as a link that breaks while the acknowledgement is on its way.
-    /// `broken` is cancelled once that connection has closed.
+    /// Arm one test transport to close the connection under its acknowledgement stream to `node`
+    /// before the next acknowledgement is written to it, as a link that breaks while the
+    /// acknowledgement is on its way. `broken` is cancelled once that connection has closed.
     #[cfg(feature = "testing")]
     pub fn break_link_on_next_acknowledgement_for_test(
         &self,
@@ -1629,17 +1630,70 @@ impl Transport {
         self.inner.send(peer_node_id, envelope).await
     }
 
-    /// Send one relay payload, as [`Self::send`] does, and record in `progress` whether the send
-    /// started an exchange with `peer_node_id`. A sender that must learn whether a failed or
-    /// abandoned delivery can have reached its receiver keeps one `progress` across every send of
-    /// that delivery and reads it afterwards.
+    /// Hands `acknowledgement` to the stream that returns this node's acknowledgements to
+    /// `peer_node_id`, without waiting until that node has applied it: what is returned tells when
+    /// it has. The stream takes one acknowledgement after the other, so this waits while it has no
+    /// room for the next one, while the peer cannot be reached included. It arms no timer and
+    /// follows no membership, so its caller ends a wait for a peer that left.
+    pub async fn hand_over_acknowledgement(
+        &self,
+        peer_node_id: &ClusterNodeName,
+        acknowledgement: RemoteAckResolution,
+    ) -> Result<AcknowledgementUnderWay, Report<TransportError>> {
+        self.inner
+            .hand_over_acknowledgement(peer_node_id, acknowledgement)
+            .await
+    }
+
+    /// The question `payload` asks its receiver, written into `room`, relay memory its delivery
+    /// took for it together with its body and its records. A question longer than this node writes
+    /// in one message, or one that needs more than `room` and what the relay class can add at once,
+    /// is not kept, and `room` comes back untouched rather than the writing waiting while the
+    /// delivery holds memory.
+    pub async fn relay_question(
+        &self,
+        payload: &RelayPayload,
+        room: Reservation,
+    ) -> Result<RelayQuestionWrite, Report<TransportError>> {
+        self.inner.relay_question(payload, room).await
+    }
+
+    /// The bytes the question `payload` asks its receiver takes, counted without keeping them, so
+    /// that its delivery takes room for it in its one charge before it writes it. The length
+    /// depends only on the payload's shape: its position, registrations and body length are
+    /// integers of a fixed width.
+    pub async fn relay_question_len(
+        &self,
+        payload: &RelayPayload,
+    ) -> Result<u64, Report<TransportError>> {
+        self.inner.relay_question_len(payload).await
+    }
+
+    /// The question `payload` asks its receiver, written into relay memory of its own, which the
+    /// writing waits for as every message does. Only a caller that holds no other relay memory may
+    /// wait so; the node's deliveries write their questions with [`Self::relay_question`].
+    pub async fn relay_question_charged(
+        &self,
+        payload: &RelayPayload,
+    ) -> Result<RelayQuestion, Report<TransportError>> {
+        self.inner.relay_question_charged(payload).await
+    }
+
+    /// Send one relay payload, asking its receiver with `question`, the question the payload asks,
+    /// and record in `progress` whether the send started an exchange with `peer_node_id`. A sender
+    /// that must learn whether a failed or abandoned delivery can have reached its receiver keeps
+    /// one `progress` across every send of that delivery and reads it afterwards. The question's
+    /// bytes go as they are, so asking again writes nothing and takes no memory.
     pub async fn send_relay(
         &self,
         peer_node_id: &ClusterNodeName,
         payload: RelayPayload,
+        question: &RelayQuestion,
         progress: &RelaySendProgress,
     ) -> Result<(), Report<TransportError>> {
-        self.inner.send_relay(peer_node_id, payload, progress).await
+        self.inner
+            .send_relay(peer_node_id, payload, question, progress)
+            .await
     }
 
     /// Ask `peer_node_id` to cancel `delivery`, whose sender captured `timing`. A cancellation
@@ -1908,6 +1962,13 @@ pub enum TransportError {
     BulkReceiveWindowRefused { peer: ClusterNodeName },
     #[error("transport is shutting down")]
     ShuttingDown,
+    /// What this node sent was never taken: `end` ended its delivery first, as the member leaving
+    /// ends the delivery of an acknowledgement still owed to it.
+    #[error("what was sent to node '{peer}' was not delivered: {end}")]
+    Undeliverable {
+        peer: ClusterNodeName,
+        end: retry::RetryEnd,
+    },
     #[error("connection to {0} is closed")]
     Closed(NodeEndpoint),
     /// The report beneath names what ended the stream for every request on it.
@@ -2074,6 +2135,7 @@ impl TransportError {
             | Self::InvalidConnectionSlot { .. }
             | Self::InvalidHandshake(_)
             | Self::ShuttingDown
+            | Self::Undeliverable { .. }
             | Self::RefusedByPeer { .. }
             | Self::IncompatiblePeer { .. } => false,
         }

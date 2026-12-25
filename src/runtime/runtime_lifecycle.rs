@@ -319,9 +319,7 @@ impl Runtime {
                 wasm_guests: shared_loads::SharedLoads::default(),
                 remote_dispatcher: ArcSwapOption::empty(),
                 remote_dispatch: Arc::new(RemoteDispatchRegistry::new(
-                    executor.clone(),
                     settings.data_plane.delivery_capacity().arch_into(),
-                    settings.data_plane.relay_memory_recheck,
                 )),
                 stop_step: watch::channel(RuntimeStopStep::NotStopping).0,
                 remote_ack_watcher_shutdown: CancellationToken::new(),

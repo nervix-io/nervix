@@ -239,45 +239,58 @@ fn DecimalDigitsEditor(
     index: usize,
     wire_format: Option<WireFormat>,
 ) -> impl IntoView {
-    let digits = move || {
+    let digits = Signal::derive(move || {
         signals.structured.with(|drafts| {
             drafts
                 .decimal_digits(index, wire_format)
                 .cloned()
                 .unwrap_or_default()
         })
-    };
+    });
+    view! {
+        <DecimalDigitsFields digits=digits
+            pending=Signal::derive(move || signals.progress.get().is_pending())
+            set_precision=Callback::new(move |value| {
+                signals.structured.update(|drafts| {
+                    if let Some(digits) = drafts.decimal_digits_mut(index, wire_format) {
+                        digits.precision = value;
+                    }
+                });
+                signals.edit();
+            })
+            set_scale=Callback::new(move |value| {
+                signals.structured.update(|drafts| {
+                    if let Some(digits) = drafts.decimal_digits_mut(index, wire_format) {
+                        digits.scale = value;
+                    }
+                });
+                signals.edit();
+            }) />
+    }
+}
+
+#[component]
+pub(super) fn DecimalDigitsFields(
+    digits: Signal<DecimalDigitsDraft>,
+    pending: Signal<bool>,
+    set_precision: Callback<String>,
+    set_scale: Callback<String>,
+) -> impl IntoView {
     view! {
         <div class="create-field-row create-decimal-digits">
             <label class="create-field">
                 <span>"Precision"</span>
                 <input class="create-decimal-precision" type="number" min="1" max="76"
-                    prop:value=move || digits().precision
-                    disabled=move || signals.progress.get().is_pending()
-                    on:input=move |event| {
-                        let value = event_target_value(&event);
-                        signals.structured.update(|drafts| {
-                            if let Some(digits) = drafts.decimal_digits_mut(index, wire_format) {
-                                digits.precision = value;
-                            }
-                        });
-                        signals.edit();
-                    } />
+                    prop:value=move || digits.get().precision
+                    disabled=move || pending.get()
+                    on:input=move |event| set_precision.run(event_target_value(&event)) />
             </label>
             <label class="create-field">
                 <span>"Scale"</span>
                 <input class="create-decimal-scale" type="number" min="0" max="76"
-                    prop:value=move || digits().scale
-                    disabled=move || signals.progress.get().is_pending()
-                    on:input=move |event| {
-                        let value = event_target_value(&event);
-                        signals.structured.update(|drafts| {
-                            if let Some(digits) = drafts.decimal_digits_mut(index, wire_format) {
-                                digits.scale = value;
-                            }
-                        });
-                        signals.edit();
-                    } />
+                    prop:value=move || digits.get().scale
+                    disabled=move || pending.get()
+                    on:input=move |event| set_scale.run(event_target_value(&event)) />
             </label>
         </div>
     }

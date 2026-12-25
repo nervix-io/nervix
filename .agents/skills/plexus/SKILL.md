@@ -919,6 +919,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - A `DURATION` UDF argument or result is a `DurationColumn` (`VecDurationColumn` for a list) in the
   Roto signature. Compute with its own operations and write a constant with a unit function such as
   `seconds(30)`; see `User-Defined Functions` → `Roto column operations`.
+- A `DECIMAL<p, s>` UDF argument or result is a `DecimalColumn` in Roto. Use
+  `VecDecimalColumn` for a flat list. To return different digits, call `rescale` with the
+  declared precision, scale and rounding mode. [Decimal Columns](../../../docs/src/udfs.md#decimal-columns)
+- A WASM guest receives exact Arrow decimal columns and lists. An oversized decimal the guest
+  emits goes to the validation error arms of that output route. [WASM Processor Guests](../../../docs/src/wasm-processor-guests.md#batch-envelope)
 - Include Roto `test` blocks with every agent-generated UDF. Creation runs those tests and rejects
   the UDF without persisting it when any test rejects.
 - Select `PARAMETRIZED BY <parametrizer>` or `UNPARAMETRIZED` explicitly. Normal processors preserve
@@ -1439,9 +1444,9 @@ For node CPU semaphore permits, memory ceilings, native runtime threads and deri
 watermarks, read [Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)
 before suggesting local overrides or interpreting DESCRIBE CLUSTER capacity lines.
 
-For domain drain, entity gates, remote acknowledgement timing, local relay and replica cadences,
-when a stop still under way is reported, payload unfolding or local ingest and snapshot capacity,
-read
+For domain drain, entity gates, remote acknowledgement timing, local branch expiration and replica
+cadences, when a stop still under way is reported, payload unfolding or local ingest and snapshot
+capacity, read
 [Node Settings → Data-Plane Runtime Policy And Capacity](../../../docs/src/node-settings.md#data-plane-runtime-policy-and-capacity).
 Use its class and live-change rules before suggesting server options or an `ALTER CLUSTER SET`
 statement. Related remote acknowledgement timings must form one valid committed group.
