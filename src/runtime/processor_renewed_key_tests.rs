@@ -20,7 +20,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_interconnect::{ReleasedBranch, ReleasedKey};
+use nervix_interconnect::{BranchDecisionKind, ReleasedBranch, ReleasedKey};
 
 use super::*;
 use crate::runtime::{
