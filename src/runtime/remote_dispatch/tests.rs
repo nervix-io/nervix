@@ -124,7 +124,7 @@ async fn runtime_shutdown_cancels_remote_ack_watcher_tasks() {
     let runtime = Runtime::default();
     let (started_tx, started_rx) = oneshot::channel();
     let (dropped_tx, dropped_rx) = oneshot::channel();
-    runtime.spawn_remote_ack_watcher_task(async move {
+    runtime.spawn_remote_ack_watcher_task(move || async move {
         let _notice = DropNotice(Some(dropped_tx));
         started_tx
             .send(())
@@ -1395,7 +1395,7 @@ async fn teardown_ends_the_acknowledgement_sweeps_after_the_overrunning_sweep_it
     let teardown = runtime.inner.remote_ack_watcher_shutdown.clone();
     let swept = sweeps.clone();
     let cancelling = teardown.clone();
-    runtime.spawn_remote_ack_watcher_task(async move {
+    runtime.spawn_remote_ack_watcher_task(move || async move {
         let changed = Notify::new();
         let next_sweep = nervix_primitives::sync::blocking::Mutex::new(None);
         PendingAckSweeps::watching(&changed, &next_sweep)
