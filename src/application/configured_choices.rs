@@ -160,6 +160,7 @@ impl<'a> ConfiguredQuery<'a> {
             | ChoiceTarget::EmitterMySqlTableReference
             | ChoiceTarget::EmitterMongoDbCollectionReference
             | ChoiceTarget::EmitterIcebergTableReference
+            | ChoiceTarget::EmitterPrometheusExpositionReference
             | ChoiceTarget::EmitterIcebergCatalog
             | ChoiceTarget::EmitterCodec
             | ChoiceTarget::EmitterCompatibleInputRelay

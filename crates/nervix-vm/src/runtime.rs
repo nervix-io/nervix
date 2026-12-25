@@ -82,8 +82,8 @@ use crate::{
     json::{self, JsonScanOutput},
     numeric::{
         self, Arithmetic, BinaryMathFunction, Checked, CheckedFloat, CheckedInteger, Comparison,
-        DecimalRounding, F64Operand, IntegerRounding, MathFunction, Rounding, RoundingDigits,
-        Shift, ShiftCounts, ShiftedInteger, SignedInteger,
+        DecimalRounding, F64Operand, Halves, IntegerRounding, MathFunction, Rounding,
+        RoundingDigits, Shift, ShiftCounts, ShiftedInteger, SignedInteger,
     },
     operand::{Broadcast, Operand},
     program::{
@@ -1943,7 +1943,8 @@ impl Instruction {
                 | RegisterType::UInt64
                 | RegisterType::Int64
                 | RegisterType::Float32
-                | RegisterType::Float64,
+                | RegisterType::Float64
+                | RegisterType::Decimal(_),
                 None,
             ) => Err(Report::new(RuntimeError::InvalidRegisterType {
                 reg: left,
@@ -1974,55 +1975,14 @@ impl Instruction {
                 op,
                 "duration comparison",
             )?)),
-            // Only a comparison takes a decimal; the compiler refuses arithmetic before a program
-            // runs, and the comparison kernel refuses any other operator.
-            (RegisterType::Decimal(_), _) => {
-                let output = decimal::compare(
-                    registers.decimal_operand(left)?,
-                    registers.decimal_operand(right)?,
-                    op,
-                    registers.rows,
-                )
-                .ok_or_else(|| {
-                    Report::new(RuntimeError::InvalidBatch {
-                        message: format!("decimal comparison received operator {op:?}"),
-                    })
-                })?;
-                Ok(TypedArray::Boolean(output))
-            }
+            (RegisterType::Decimal(_), Some(operator)) => decimal_arithmetic::execute_binary(
+                registers, left, right, operator, row_errors, self.span,
+            ),
             (RegisterType::Generic, _) => Err(Report::new(RuntimeError::InvalidRegisterType {
                 reg: left,
                 expected: "scalar array",
             })),
         }
-    }
-}
-
-impl RegisterBank {
-    /// The register as a decimal comparison operand: a column or a scalar of its width, with the
-    /// scale of its digits.
-    fn decimal_operand(
-        &self,
-        reg: RegisterRef,
-    ) -> error_stack::Result<decimal::DecimalOperand<'_>, RuntimeError> {
-        let RegisterType::Decimal(digits) = reg.ty else {
-            return Err(Report::new(RuntimeError::InvalidRegisterType {
-                reg,
-                expected: "decimal array",
-            }));
-        };
-        let scale = digits.scale();
-        let operand = match digits.width() {
-            DecimalWidth::Bits128 => decimal::DecimalOperand::Narrow {
-                values: self.operand::<Decimal128Array>(reg)?,
-                scale,
-            },
-            DecimalWidth::Bits256 => decimal::DecimalOperand::Wide {
-                values: self.operand::<Decimal256Array>(reg)?,
-                scale,
-            },
-        };
-        Ok(operand)
     }
 }
 
@@ -2109,12 +2069,10 @@ enum NumericBinary {
 impl NumericBinary {
     /// The numeric form of `op`, or `None` for a logical operator, which applies to booleans only.
     fn of(op: BinaryOp) -> Option<Self> {
+        if let Some(arithmetic) = op.arithmetic() {
+            return Some(Self::Arithmetic(arithmetic));
+        }
         match op {
-            BinaryOp::Add => Some(Self::Arithmetic(Arithmetic::Add)),
-            BinaryOp::Sub => Some(Self::Arithmetic(Arithmetic::Sub)),
-            BinaryOp::Mul => Some(Self::Arithmetic(Arithmetic::Mul)),
-            BinaryOp::Div => Some(Self::Arithmetic(Arithmetic::Div)),
-            BinaryOp::Rem => Some(Self::Arithmetic(Arithmetic::Rem)),
             BinaryOp::Lt => Some(Self::Comparison(Comparison::Lt)),
             BinaryOp::LtEq => Some(Self::Comparison(Comparison::LtEq)),
             BinaryOp::Gt => Some(Self::Comparison(Comparison::Gt)),
@@ -2195,7 +2153,8 @@ where
 }
 
 /// Computes a unary operator over every row of `input`, or `None` when the operator has no kernel
-/// for the input's type. Negation is defined for signed integers and floats, and `NOT` for `BOOL`.
+/// for the input's type. Negation is defined for signed integers, floats, decimals and durations,
+/// and `NOT` for `BOOL`.
 fn unary_kernel(
     op: UnaryOp,
     input: &TypedArray,
@@ -2220,6 +2179,12 @@ fn unary_kernel(
         }
         (UnaryOp::Neg, TypedArray::Float64(values)) => {
             Some(TypedArray::Float64(numeric::float_negation(values)))
+        }
+        (UnaryOp::Neg, TypedArray::Decimal128(values)) => {
+            Some(TypedArray::Decimal128(decimal::negation(values)))
+        }
+        (UnaryOp::Neg, TypedArray::Decimal256(values)) => {
+            Some(TypedArray::Decimal256(decimal::negation(values)))
         }
         (UnaryOp::Neg, TypedArray::Duration(values)) => Some(record_duration_failures(
             datetime::negations(values),
@@ -2591,6 +2556,7 @@ fn execute_nullif(
     array_ref_to_typed_array(output)
 }
 
+mod decimal_arithmetic;
 mod list_arithmetic;
 
 fn execute_builtin(
@@ -3002,12 +2968,10 @@ fn execute_builtin(
             count(1)?,
         ))),
         BuiltinLowering::Round => {
-            let values = columns()?;
-            match values.as_slice() {
-                [value, digits] => execute_round_to_digits(value, digits, row_errors, span)
-                    .ok_or_else(|| unsupported_builtin_inputs(lowering, &values)),
-                _ => execute_rounding(&values[0], Rounding::Round, row_errors, span),
-            }
+            execute_round(registers, inputs, Halves::AwayFromZero, row_errors, span)
+        }
+        BuiltinLowering::RoundHalfEven => {
+            execute_round(registers, inputs, Halves::ToEven, row_errors, span)
         }
         BuiltinLowering::Rpad => Ok(TypedArray::Utf8(PadSide::Right.execute(
             as_utf8(&column(0)?)?,
@@ -5138,13 +5102,13 @@ fn execute_abs_typed(
         TypedArray::Float64(array) => Ok(TypedArray::Float64(execute_float_absolute_value(
             array, row_errors, span,
         ))),
+        TypedArray::Decimal128(array) => Ok(TypedArray::Decimal128(decimal::absolute_value(array))),
+        TypedArray::Decimal256(array) => Ok(TypedArray::Decimal256(decimal::absolute_value(array))),
         TypedArray::Boolean(_)
         | TypedArray::Utf8(_)
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
-        | TypedArray::Decimal128(_)
-        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => Err(Report::new(RuntimeError::InvalidBatch {
             message: format!("abs requires numeric input, found {:?}", input.data_type()),
@@ -5184,13 +5148,23 @@ where
     checked.column
 }
 
+/// One argument of a function computed in floating point, or `None` when it is not numeric.
+fn floating_point_operand(
+    input: &TypedArray,
+) -> error_stack::Result<Option<F64Operand>, RuntimeError> {
+    if let Some(operand) = decimal_arithmetic::floating_point_operand(input)? {
+        return Ok(Some(operand));
+    }
+    Ok(F64Operand::from_typed(input))
+}
+
 fn execute_math(
     input: &TypedArray,
     function: MathFunction,
     row_errors: &mut RowErrors,
     span: Span,
 ) -> error_stack::Result<TypedArray, RuntimeError> {
-    let Some(operand) = F64Operand::from_typed(input) else {
+    let Some(operand) = floating_point_operand(input)? else {
         return Err(Report::new(RuntimeError::InvalidBatch {
             message: format!(
                 "numeric builtin requires numeric input, found {:?}",
@@ -5210,9 +5184,10 @@ fn execute_binary_math(
     row_errors: &mut RowErrors,
     span: Span,
 ) -> error_stack::Result<TypedArray, RuntimeError> {
-    let (Some(left_operand), Some(right_operand)) =
-        (F64Operand::from_typed(left), F64Operand::from_typed(right))
-    else {
+    let (Some(left_operand), Some(right_operand)) = (
+        floating_point_operand(left)?,
+        floating_point_operand(right)?,
+    ) else {
         return Err(Report::new(RuntimeError::InvalidBatch {
             message: format!(
                 "numeric builtin requires numeric inputs, found {:?} and {:?}",
@@ -5224,6 +5199,33 @@ fn execute_binary_math(
     let checked = function.evaluate(&left_operand, &right_operand);
     row_errors.push_failures(checked.failed.lanes(), span, |_| function.failure());
     Ok(TypedArray::Float64(checked.column))
+}
+
+/// `round` or `round_half_even`, to a whole number or, with a second argument, to a number of
+/// digits. A count of digits every row shares stays one value.
+fn execute_round(
+    registers: &RegisterBank,
+    inputs: &[RegisterRef],
+    halves: Halves,
+    row_errors: &mut RowErrors,
+    span: Span,
+) -> error_stack::Result<TypedArray, RuntimeError> {
+    let value = registers.read_array(inputs[0])?;
+    let Some(digits) = inputs.get(1) else {
+        return execute_rounding(&value, Rounding::Nearest(halves), row_errors, span);
+    };
+    let digits = registers.any_operand(*digits)?;
+    let Some(rounded) = execute_round_to_digits(&value, digits, halves, row_errors, span) else {
+        return Err(Report::new(RuntimeError::InvalidBatch {
+            message: format!(
+                "rounding builtin requires numeric input and an integer count of digits, found \
+                 {:?} and {:?}",
+                value.data_type(),
+                digits.array().data_type()
+            ),
+        }));
+    };
+    Ok(rounded)
 }
 
 fn execute_rounding(
@@ -5248,13 +5250,17 @@ fn execute_rounding(
         TypedArray::Float64(array) => Ok(TypedArray::Float64(execute_float_rounding(
             array, rounding, row_errors, span,
         ))),
+        TypedArray::Decimal128(array) => Ok(TypedArray::Decimal128(
+            decimal_arithmetic::execute_rounding(array, rounding, row_errors, span),
+        )),
+        TypedArray::Decimal256(array) => Ok(TypedArray::Decimal256(
+            decimal_arithmetic::execute_rounding(array, rounding, row_errors, span),
+        )),
         TypedArray::Boolean(_)
         | TypedArray::Utf8(_)
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
-        | TypedArray::Decimal128(_)
-        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => Err(Report::new(RuntimeError::InvalidBatch {
             message: format!(
@@ -5280,52 +5286,58 @@ where
     checked.column
 }
 
-/// `round(value, digits)`, or `None` when the value is not numeric or the digits not integral.
+/// A value rounded to a number of digits, or `None` when the value is not numeric or the digits not
+/// integral.
 fn execute_round_to_digits(
     value: &TypedArray,
-    digits: &TypedArray,
+    digits: Operand<'_, dyn Array>,
+    halves: Halves,
     row_errors: &mut RowErrors,
     span: Span,
 ) -> Option<TypedArray> {
-    let digits = RoundingDigits::from_typed(digits)?;
+    let digits = RoundingDigits::of(digits)?;
     let rounded = match value {
         TypedArray::UInt8(array) => TypedArray::UInt8(execute_integer_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::Int8(array) => TypedArray::Int8(execute_integer_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::UInt16(array) => TypedArray::UInt16(execute_integer_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::Int16(array) => TypedArray::Int16(execute_integer_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::UInt32(array) => TypedArray::UInt32(execute_integer_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::Int32(array) => TypedArray::Int32(execute_integer_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::UInt64(array) => TypedArray::UInt64(execute_integer_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::Int64(array) => TypedArray::Int64(execute_integer_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::Float32(array) => TypedArray::Float32(execute_float_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::Float64(array) => TypedArray::Float64(execute_float_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
+        TypedArray::Decimal128(array) => TypedArray::Decimal128(
+            decimal_arithmetic::execute_round_to_digits(array, &digits, halves, row_errors, span),
+        ),
+        TypedArray::Decimal256(array) => TypedArray::Decimal256(
+            decimal_arithmetic::execute_round_to_digits(array, &digits, halves, row_errors, span),
+        ),
         TypedArray::Boolean(_)
         | TypedArray::Utf8(_)
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
-        | TypedArray::Decimal128(_)
-        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => return None,
     };
@@ -5335,6 +5347,7 @@ fn execute_round_to_digits(
 fn execute_integer_round_to_digits<T>(
     values: &PrimitiveArray<T>,
     digits: &RoundingDigits,
+    halves: Halves,
     row_errors: &mut RowErrors,
     span: Span,
 ) -> PrimitiveArray<T>
@@ -5342,7 +5355,7 @@ where
     T: ArrowPrimitiveType,
     T::Native: IntegerRounding,
 {
-    let checked = digits.round_integers(values);
+    let checked = digits.round_integers(values, halves);
     row_errors.push_failures(checked.failed.lanes(), span, |_| {
         SideErrorReason::IntegerOverflow(IntegerOperation::Rounding)
     });
@@ -5352,6 +5365,7 @@ where
 fn execute_float_round_to_digits<T>(
     values: &PrimitiveArray<T>,
     digits: &RoundingDigits,
+    halves: Halves,
     row_errors: &mut RowErrors,
     span: Span,
 ) -> PrimitiveArray<T>
@@ -5359,9 +5373,9 @@ where
     T: ArrowPrimitiveType,
     T::Native: DecimalRounding,
 {
-    let checked = digits.round_floats(values);
+    let checked = digits.round_floats(values, halves);
     row_errors.push_failures(checked.failed.lanes(), span, |_| {
-        Rounding::Round.float_failure()
+        Rounding::Nearest(halves).float_failure()
     });
     checked.column
 }
@@ -5383,13 +5397,17 @@ fn execute_sign(input: &TypedArray, row_errors: &mut RowErrors, span: Span) -> O
         TypedArray::Float64(array) => {
             TypedArray::Float64(execute_float_sign(array, row_errors, span))
         }
+        TypedArray::Decimal128(array) => {
+            TypedArray::Decimal128(decimal_arithmetic::execute_sign(array, row_errors, span))
+        }
+        TypedArray::Decimal256(array) => {
+            TypedArray::Decimal256(decimal_arithmetic::execute_sign(array, row_errors, span))
+        }
         TypedArray::Boolean(_)
         | TypedArray::Utf8(_)
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
-        | TypedArray::Decimal128(_)
-        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => return None,
     };
