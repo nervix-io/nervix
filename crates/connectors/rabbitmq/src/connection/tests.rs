@@ -350,7 +350,7 @@ async fn no_answer_that_accepts_ends_within_the_budget() {
     let elapsed = report.downcast_ref::<DeadlineElapsed>().copied();
     assert_eq!(
         elapsed.map(|elapsed| (elapsed.key, elapsed.bound)),
-        Some((ClientConfigKey::CONNECT_TIMEOUT, budget)),
+        Some((&ClientConfigKey::CONNECT_TIMEOUT, budget)),
         "the silent answer ran the connection out of its deadline: {report:?}"
     );
     // Every answer is reported with why it took no connection, typed.
@@ -436,7 +436,7 @@ async fn an_amqp_handshake_the_broker_never_answers_ends_within_the_budget_and_c
     let elapsed = report.downcast_ref::<DeadlineElapsed>().copied();
     assert_eq!(
         elapsed.map(|elapsed| (elapsed.key, elapsed.bound)),
-        Some((ClientConfigKey::CONNECT_TIMEOUT, budget)),
+        Some((&ClientConfigKey::CONNECT_TIMEOUT, budget)),
         "the handshake ran the connection out of its deadline: {report:?}"
     );
     let header = broker_side
@@ -508,7 +508,7 @@ async fn opening_steps_end_within_what_remains_of_the_budget() {
         (elapsed.operation, elapsed.key, elapsed.bound),
         (
             "opening the test channel",
-            ClientConfigKey::CONNECT_TIMEOUT,
+            &ClientConfigKey::CONNECT_TIMEOUT,
             budget
         )
     );
@@ -800,7 +800,7 @@ async fn amqps_handshakes_that_fail_or_stall_are_tls_failures() {
         } else {
             assert_eq!(
                 elapsed.map(|elapsed| (elapsed.key, elapsed.bound)),
-                Some((ClientConfigKey::CONNECT_TIMEOUT, budget)),
+                Some((&ClientConfigKey::CONNECT_TIMEOUT, budget)),
                 "{name}: {report:?}"
             );
         }

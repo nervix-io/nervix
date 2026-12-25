@@ -142,7 +142,7 @@ mod tests {
             PoolOpts::default().with_constraints(constraints)
         );
         assert_eq!(policy.acquire.bound(), Duration::from_secs(30));
-        assert_eq!(policy.acquire.key(), ClientConfigKey::POOL_ACQUIRE_TIMEOUT);
+        assert_eq!(policy.acquire.key(), &ClientConfigKey::POOL_ACQUIRE_TIMEOUT);
         assert_eq!(policy.maintenance, Duration::from_secs(1));
     }
 
@@ -171,18 +171,18 @@ mod tests {
         let policy = MySqlPoolPolicy::read(reader(&config)).expect("the pool bound is valid");
         struct Case {
             milliseconds: &'static str,
-            key: ClientConfigKey,
+            key: &'static ClientConfigKey,
             bound: Duration,
         }
         for case in [
             Case {
                 milliseconds: "100",
-                key: ClientConfigKey::TIMEOUT,
+                key: &ClientConfigKey::TIMEOUT,
                 bound: Duration::from_millis(100),
             },
             Case {
                 milliseconds: "500",
-                key: ClientConfigKey::POOL_ACQUIRE_TIMEOUT,
+                key: &ClientConfigKey::POOL_ACQUIRE_TIMEOUT,
                 bound: Duration::from_millis(250),
             },
         ] {

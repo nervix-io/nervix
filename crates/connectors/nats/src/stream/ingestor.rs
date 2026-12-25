@@ -2026,7 +2026,7 @@ mod tests {
         let elapsed = report
             .downcast_ref::<nervix_connector::DeadlineElapsed>()
             .assured("release preserves the typed client deadline");
-        assert_eq!(elapsed.key, nervix_connector::ClientConfigKey::TIMEOUT);
+        assert_eq!(elapsed.key, &nervix_connector::ClientConfigKey::TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(250));
         assert!(ingestor.needs_resume());
         ingestor

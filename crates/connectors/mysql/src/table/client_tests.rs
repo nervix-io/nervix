@@ -150,7 +150,7 @@ async fn silent_mysql_handshakes_keep_their_effective_deadline_key_and_bound() {
         let elapsed = report
             .downcast_ref::<nervix_connector::DeadlineElapsed>()
             .expect("the typed deadline remains inspectable");
-        assert_eq!(elapsed.key, expected_key);
+        assert_eq!(elapsed.key, &expected_key);
         assert_eq!(elapsed.bound, Duration::from_millis(100));
         assert!(started.elapsed() >= elapsed.bound);
         eprintln!(

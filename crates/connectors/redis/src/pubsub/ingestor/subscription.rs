@@ -861,7 +861,7 @@ mod tests {
         let cause = error
             .downcast_ref::<DeadlineElapsed>()
             .assured("the elapsed whole idle budget retains its typed cause");
-        assert_eq!(cause.key, ClientConfigKey::IDLE_TIMEOUT);
+        assert_eq!(cause.key, &ClientConfigKey::IDLE_TIMEOUT);
         assert_eq!(cause.bound, Duration::from_secs(1));
         assert_eq!(
             Instant::now().duration_since(started),
@@ -928,7 +928,7 @@ mod tests {
         let deadline = error
             .downcast_ref::<DeadlineElapsed>()
             .assured("the idle failure retains its typed configured deadline");
-        assert_eq!(deadline.key, ClientConfigKey::IDLE_TIMEOUT);
+        assert_eq!(deadline.key, &ClientConfigKey::IDLE_TIMEOUT);
         assert_eq!(deadline.bound, idle().bound());
         drop(subscription);
         peer.await

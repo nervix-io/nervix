@@ -1283,7 +1283,7 @@ mod tests {
             .frames()
             .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
             .assured("the elapsed deadline stays beneath the start failure");
-        assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
+        assert_eq!(elapsed.key, &ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(200));
         assert!(format!("{failure:#}").contains("within connect_timeout_ms 200ms"));
         // The emitter shows the last message an emitter attached, and the deadline leads.
@@ -1454,7 +1454,7 @@ mod tests {
             .frames()
             .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
             .assured("the elapsed deadline stays beneath the publish failure");
-        assert_eq!(elapsed.key, ClientConfigKey::TIMEOUT);
+        assert_eq!(elapsed.key, &ClientConfigKey::TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_secs(2));
         // The emitter shows the last message an emitter attached, and the deadline leads.
         let leading = failure

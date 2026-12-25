@@ -175,7 +175,7 @@ mod tests {
             .await
             .expect_err("an unanswered operation runs out of its deadline");
         assert_eq!(report.current_context().operation, "the catalog query");
-        assert_eq!(report.current_context().key, ClientConfigKey::TIMEOUT);
+        assert_eq!(report.current_context().key, &ClientConfigKey::TIMEOUT);
         assert_eq!(report.current_context().bound, Duration::from_millis(1));
     }
 

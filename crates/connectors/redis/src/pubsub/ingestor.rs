@@ -841,7 +841,7 @@ mod tests {
             .frames()
             .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
             .expect("the elapsed deadline is the innermost cause");
-        assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
+        assert_eq!(elapsed.key, &ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(200));
         assert!(
             format!("{error:#}").contains("within connect_timeout_ms 200ms"),

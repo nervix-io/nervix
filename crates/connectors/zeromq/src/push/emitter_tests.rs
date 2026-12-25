@@ -310,7 +310,7 @@ fn assert_elapsed<C>(failure: &Report<C>, key: ClientConfigKey, bound: Duration,
         .frames()
         .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
         .assured("the elapsed deadline stays beneath the failure");
-    assert_eq!(elapsed.key, key);
+    assert_eq!(elapsed.key, &key);
     assert_eq!(elapsed.bound, bound);
     assert_eq!(description(failure), message);
 }

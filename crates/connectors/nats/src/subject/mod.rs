@@ -1112,7 +1112,7 @@ mod tests {
         let elapsed = failure
             .downcast_ref::<DeadlineElapsed>()
             .expect("the failure names the deadline the write ran out of");
-        assert_eq!(elapsed.key, ClientConfigKey::TIMEOUT);
+        assert_eq!(elapsed.key, &ClientConfigKey::TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(200));
         assert_eq!(printable_description(&failure), Some(elapsed.to_string()));
     }
@@ -1586,7 +1586,7 @@ mod tests {
         }])
         .expect("1500 ms is a valid deadline")
         .expect("the client sets timeout_ms");
-        assert_eq!(configured.key(), ClientConfigKey::TIMEOUT);
+        assert_eq!(configured.key(), &ClientConfigKey::TIMEOUT);
         assert_eq!(configured.bound(), Duration::from_millis(1500));
 
         let omitted =

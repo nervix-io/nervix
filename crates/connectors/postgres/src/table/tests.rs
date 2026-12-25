@@ -80,7 +80,10 @@ fn the_pool_takes_every_key_the_client_declares() {
     ]);
     let policy = PostgresPoolPolicy::read(config_reader(&config))
         .assured("each declared value keeps its rule");
-    assert_eq!(policy.checkout.key(), ClientConfigKey::POOL_ACQUIRE_TIMEOUT);
+    assert_eq!(
+        policy.checkout.key(),
+        &ClientConfigKey::POOL_ACQUIRE_TIMEOUT
+    );
     let options = policy.pool_options(pool_bounds());
     assert_eq!(options.get_acquire_timeout(), Duration::from_millis(1500));
     assert_eq!(options.get_idle_timeout(), Some(Duration::from_secs(45)));
@@ -129,7 +132,7 @@ fn a_checkout_that_runs_out_of_its_deadline_reports_the_key_and_its_bound() {
     let elapsed = failure
         .downcast_ref::<DeadlineElapsed>()
         .assured("the deadline stays beneath the failure's context");
-    assert_eq!(elapsed.key, ClientConfigKey::POOL_ACQUIRE_TIMEOUT);
+    assert_eq!(elapsed.key, &ClientConfigKey::POOL_ACQUIRE_TIMEOUT);
     assert_eq!(elapsed.bound, Duration::from_secs(1));
     assert_eq!(
         first_description(&failure).as_deref(),
@@ -1152,7 +1155,7 @@ async fn an_emitter_checks_out_of_the_pool_its_host_leased_and_publishes_the_wai
     let elapsed = error
         .downcast_ref::<DeadlineElapsed>()
         .expect("the deadline the checkout ran out of stays beneath the pool's failure");
-    assert_eq!(elapsed.key, ClientConfigKey::POOL_ACQUIRE_TIMEOUT);
+    assert_eq!(elapsed.key, &ClientConfigKey::POOL_ACQUIRE_TIMEOUT);
     assert_eq!(elapsed.bound, Duration::from_millis(200));
     let published = waits.observations();
     assert_eq!(

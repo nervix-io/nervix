@@ -392,7 +392,7 @@ async fn a_receive_the_service_never_answers_ends_within_timeout_ms_after_its_lo
             .map(|elapsed| (elapsed.operation, elapsed.key, elapsed.bound)),
         Some((
             "an SQS receive after its long poll",
-            nervix_connector::ClientConfigKey::TIMEOUT,
+            &nervix_connector::ClientConfigKey::TIMEOUT,
             budget
         )),
         "{report:?}"
@@ -489,7 +489,7 @@ async fn a_delete_the_service_never_answers_ends_within_timeout_ms() {
             .map(|elapsed| (elapsed.operation, elapsed.key, elapsed.bound)),
         Some((
             "an SQS delete",
-            nervix_connector::ClientConfigKey::TIMEOUT,
+            &nervix_connector::ClientConfigKey::TIMEOUT,
             unanswered.budget
         )),
         "{report:?}"
@@ -524,7 +524,7 @@ async fn a_batch_delete_the_service_never_answers_ends_within_timeout_ms() {
             .map(|elapsed| (elapsed.operation, elapsed.key, elapsed.bound)),
         Some((
             "an SQS batch delete",
-            nervix_connector::ClientConfigKey::TIMEOUT,
+            &nervix_connector::ClientConfigKey::TIMEOUT,
             unanswered.budget
         )),
         "{report:?}"
@@ -560,7 +560,7 @@ async fn a_visibility_change_the_service_never_answers_ends_within_timeout_ms() 
             .map(|elapsed| (elapsed.operation, elapsed.key, elapsed.bound)),
         Some((
             "an SQS visibility change",
-            nervix_connector::ClientConfigKey::TIMEOUT,
+            &nervix_connector::ClientConfigKey::TIMEOUT,
             unanswered.budget
         )),
         "{report:?}"

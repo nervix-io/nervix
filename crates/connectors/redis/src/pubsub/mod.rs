@@ -1127,7 +1127,7 @@ mod tests {
         let elapsed = error
             .downcast_ref::<DeadlineElapsed>()
             .assured("the elapsed deadline stays beneath the connection failure");
-        assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
+        assert_eq!(elapsed.key, &ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(200));
         assert_eq!(
             shown(&RedisCommandPoolError::described(error)),
@@ -1202,7 +1202,7 @@ mod tests {
             .frames()
             .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
             .expect("the elapsed deadline stays beneath the publish failure");
-        assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
+        assert_eq!(elapsed.key, &ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_secs(1));
         assert!(format!("{error:#}").contains("within connect_timeout_ms 1s"));
         let leading = error
@@ -1513,7 +1513,7 @@ mod tests {
             .await
             .expect("a pool with no minimum opens without a connection");
         let answers = pool.shared.commands.command_timeout;
-        assert_eq!(answers.key(), ClientConfigKey::TIMEOUT);
+        assert_eq!(answers.key(), &ClientConfigKey::TIMEOUT);
         assert_eq!(answers.bound(), Duration::from_secs(60));
         let pool = open_unconnected_pool(&fixture, &[])
             .await
@@ -1857,7 +1857,7 @@ mod tests {
             let elapsed = waited
                 .downcast_ref::<DeadlineElapsed>()
                 .assured("the elapsed deadline stays beneath the connection failure");
-            assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
+            assert_eq!(elapsed.key, &ClientConfigKey::CONNECT_TIMEOUT);
             assert_eq!(elapsed.bound, Duration::from_millis(300));
             assert_eq!(elapsed.operation, "preparing TLS for the Redis server");
         });
@@ -1980,7 +1980,7 @@ mod tests {
             .frames()
             .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
             .expect("the checkout's elapsed deadline stays beneath the restoration");
-        assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
+        assert_eq!(elapsed.key, &ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(200));
 
         let refused = Report::new(RedisCommandPoolError::CommandCheck);
@@ -2179,7 +2179,7 @@ mod tests {
             }
         );
         let elapsed = unanswered_within(&failure);
-        assert_eq!(elapsed.key, ClientConfigKey::TIMEOUT);
+        assert_eq!(elapsed.key, &ClientConfigKey::TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(300));
         // The driver's own report of the late answer stays beneath the deadline.
         assert!(failure.frames().any(|frame| {
@@ -2205,7 +2205,7 @@ mod tests {
             .infrastructure_error
             .expect("an answer later than the default fails the publish");
         let elapsed = unanswered_within(&failure);
-        assert_eq!(elapsed.key, ClientConfigKey::TIMEOUT);
+        assert_eq!(elapsed.key, &ClientConfigKey::TIMEOUT);
         assert_eq!(elapsed.bound, nervix_models::DEFAULT_REDIS_COMMAND_TIMEOUT);
     }
 
@@ -2254,7 +2254,7 @@ mod tests {
             .frames()
             .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
             .expect("the deadline the checkout ran out of stays beneath the publish failure");
-        assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
+        assert_eq!(elapsed.key, &ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(200));
         let published = waits.observations();
         assert_eq!(

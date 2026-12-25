@@ -1499,7 +1499,7 @@ async fn a_queue_lookup_the_service_never_answers_ends_within_timeout_ms_after_o
     let elapsed = report.downcast_ref::<DeadlineElapsed>().copied();
     assert_eq!(
         elapsed.map(|elapsed| (elapsed.operation, elapsed.key, elapsed.bound)),
-        Some(("the SQS queue lookup", ClientConfigKey::TIMEOUT, budget)),
+        Some(("the SQS queue lookup", &ClientConfigKey::TIMEOUT, budget)),
         "the lookup ran out of the client's timeout_ms: {report:?}"
     );
     assert_eq!(
@@ -1809,7 +1809,7 @@ async fn a_send_the_service_never_answers_ends_within_timeout_ms_in_both_modes()
                 elapsed.key,
                 elapsed.bound
             )),
-            Some((request, ClientConfigKey::TIMEOUT, budget)),
+            Some((request, &ClientConfigKey::TIMEOUT, budget)),
             "{send:?}: {failure:?}"
         );
         assert_eq!(message_of(&failure), Some(message), "{send:?}");

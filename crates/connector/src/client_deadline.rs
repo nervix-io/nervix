@@ -31,7 +31,7 @@ use crate::client_config::{ClientConfigError, ClientConfigResult};
 /// One deadline a client's key sets on the waits it bounds, with the key it came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConfiguredDeadline {
-    key: ClientConfigKey,
+    key: &'static ClientConfigKey,
     bound: Duration,
 }
 
@@ -39,7 +39,7 @@ impl ConfiguredDeadline {
     /// The client's `timeout_ms`, where it sets one: the whole of one request or operation, name
     /// resolution, connection setup, TLS and the answer included.
     pub fn timeout(reader: ClientConfigReader<'_>) -> ClientConfigResult<Option<Self>> {
-        Self::read(reader, ClientConfigKey::TIMEOUT)
+        Self::read(reader, &ClientConfigKey::TIMEOUT)
     }
 
     /// The client's `timeout_ms`, or `default` where it leaves the key out: the deadline a
@@ -48,9 +48,9 @@ impl ConfiguredDeadline {
         reader: ClientConfigReader<'_>,
         default: Duration,
     ) -> ClientConfigResult<Self> {
-        let configured = Self::read(reader, ClientConfigKey::TIMEOUT)?;
+        let configured = Self::read(reader, &ClientConfigKey::TIMEOUT)?;
         Ok(configured.unwrap_or(Self {
-            key: ClientConfigKey::TIMEOUT,
+            key: &ClientConfigKey::TIMEOUT,
             bound: default,
         }))
     }
@@ -59,11 +59,11 @@ impl ConfiguredDeadline {
     /// out: establishing a connection, name resolution, the address attempts, TLS and the
     /// protocol's own handshake included.
     pub fn connect(reader: ClientConfigReader<'_>) -> ClientConfigResult<Self> {
-        let configured = Self::read(reader, ClientConfigKey::CONNECT_TIMEOUT)?;
+        let configured = Self::read(reader, &ClientConfigKey::CONNECT_TIMEOUT)?;
         match configured {
             Some(deadline) => Ok(deadline),
             None => Ok(Self {
-                key: ClientConfigKey::CONNECT_TIMEOUT,
+                key: &ClientConfigKey::CONNECT_TIMEOUT,
                 bound: DEFAULT_CONNECT_TIMEOUT,
             }),
         }
@@ -73,26 +73,26 @@ impl ConfiguredDeadline {
     /// accepting a connection and that connection being ready, TLS and the protocol's own opening
     /// handshake included, after which the listener closes that connection.
     pub fn handshake(reader: ClientConfigReader<'_>) -> ClientConfigResult<Option<Self>> {
-        Self::read(reader, ClientConfigKey::HANDSHAKE_TIMEOUT)
+        Self::read(reader, &ClientConfigKey::HANDSHAKE_TIMEOUT)
     }
 
     /// The client's `idle_timeout_ms`, where it sets one: how long a connection may carry nothing
     /// while its connector waits to read from it, after which the connector closes it.
     pub fn idle(reader: ClientConfigReader<'_>) -> ClientConfigResult<Option<Self>> {
-        Self::read(reader, ClientConfigKey::IDLE_TIMEOUT)
+        Self::read(reader, &ClientConfigKey::IDLE_TIMEOUT)
     }
 
     /// The client's `pool_acquire_timeout_ms`, where it sets one: one checkout from a connection
     /// pool, the wait for the pool and opening or testing the connection it hands over included.
     pub fn pool_acquire(reader: ClientConfigReader<'_>) -> ClientConfigResult<Option<Self>> {
-        Self::read(reader, ClientConfigKey::POOL_ACQUIRE_TIMEOUT)
+        Self::read(reader, &ClientConfigKey::POOL_ACQUIRE_TIMEOUT)
     }
 
     fn read(
         reader: ClientConfigReader<'_>,
-        canonical: ClientConfigKey,
+        canonical: &'static ClientConfigKey,
     ) -> ClientConfigResult<Option<Self>> {
-        let declared = reader.declared_shared_key(&canonical).verified(
+        let declared = reader.declared_shared_key(canonical).verified(
             "a connector may read a deadline only when its client schema declares that deadline \
              key",
         );
@@ -110,7 +110,7 @@ impl ConfiguredDeadline {
     }
 
     /// The key that set this deadline.
-    pub fn key(self) -> ClientConfigKey {
+    pub fn key(self) -> &'static ClientConfigKey {
         self.key
     }
 
@@ -139,7 +139,7 @@ impl ConfiguredDeadline {
 pub struct DeadlineElapsed {
     /// What did not finish, as a report names it: "the TLS handshake with 'broker.internal'".
     pub operation: &'static str,
-    pub key: ClientConfigKey,
+    pub key: &'static ClientConfigKey,
     pub bound: Duration,
 }
 
@@ -202,26 +202,26 @@ mod tests {
         let timeout = ConfiguredDeadline::timeout(reader(&settings))
             .assured("1500 ms is a valid deadline")
             .assured("the client sets timeout_ms");
-        assert_eq!(timeout.key(), ClientConfigKey::TIMEOUT);
+        assert_eq!(timeout.key(), &ClientConfigKey::TIMEOUT);
         assert_eq!(timeout.bound(), Duration::from_millis(1500));
         let connect =
             ConfiguredDeadline::connect(reader(&settings)).assured("250 ms is a valid deadline");
-        assert_eq!(connect.key(), ClientConfigKey::CONNECT_TIMEOUT);
+        assert_eq!(connect.key(), &ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(connect.bound(), Duration::from_millis(250));
         let handshake = ConfiguredDeadline::handshake(reader(&settings))
             .assured("4000 ms is a valid deadline")
             .assured("the client sets handshake_timeout_ms");
-        assert_eq!(handshake.key(), ClientConfigKey::HANDSHAKE_TIMEOUT);
+        assert_eq!(handshake.key(), &ClientConfigKey::HANDSHAKE_TIMEOUT);
         assert_eq!(handshake.bound(), Duration::from_millis(4000));
         let idle = ConfiguredDeadline::idle(reader(&settings))
             .assured("60000 ms is a valid deadline")
             .assured("the client sets idle_timeout_ms");
-        assert_eq!(idle.key(), ClientConfigKey::IDLE_TIMEOUT);
+        assert_eq!(idle.key(), &ClientConfigKey::IDLE_TIMEOUT);
         assert_eq!(idle.bound(), Duration::from_secs(60));
         let checkout = ConfiguredDeadline::pool_acquire(reader(&settings))
             .assured("750 ms is a valid deadline")
             .assured("the client sets pool_acquire_timeout_ms");
-        assert_eq!(checkout.key(), ClientConfigKey::POOL_ACQUIRE_TIMEOUT);
+        assert_eq!(checkout.key(), &ClientConfigKey::POOL_ACQUIRE_TIMEOUT);
         assert_eq!(checkout.bound(), Duration::from_millis(750));
     }
 
@@ -238,7 +238,7 @@ mod tests {
         let settings = entries(&[("timeout_ms", "1500")]);
         let connect = ConfiguredDeadline::connect(reader(&settings))
             .assured("a client without the key takes the default");
-        assert_eq!(connect.key(), ClientConfigKey::CONNECT_TIMEOUT);
+        assert_eq!(connect.key(), &ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(connect.bound(), DEFAULT_CONNECT_TIMEOUT);
     }
 
@@ -248,12 +248,12 @@ mod tests {
         let omitted_entries = entries(&[("connect_timeout_ms", "250")]);
         let omitted = ConfiguredDeadline::timeout_or(reader(&omitted_entries), declared)
             .assured("a client without the key takes the declared default");
-        assert_eq!(omitted.key(), ClientConfigKey::TIMEOUT);
+        assert_eq!(omitted.key(), &ClientConfigKey::TIMEOUT);
         assert_eq!(omitted.bound(), declared);
         let written_entries = entries(&[("timeout_ms", "60000")]);
         let written = ConfiguredDeadline::timeout_or(reader(&written_entries), declared)
             .assured("60000 ms is a valid deadline");
-        assert_eq!(written.key(), ClientConfigKey::TIMEOUT);
+        assert_eq!(written.key(), &ClientConfigKey::TIMEOUT);
         assert_eq!(written.bound(), Duration::from_secs(60));
         let refused_entries = entries(&[("timeout_ms", "0")]);
         let refused = ConfiguredDeadline::timeout_or(reader(&refused_entries), declared)
@@ -330,7 +330,7 @@ mod tests {
         let connect = ConfiguredDeadline::connect(reader(&settings))
             .assured("one second is a valid deadline");
         let elapsed = connect.elapsed("connecting to the broker");
-        assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
+        assert_eq!(elapsed.key, &ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_secs(1));
         assert_eq!(
             elapsed.to_string(),

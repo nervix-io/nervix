@@ -2417,7 +2417,7 @@ mod tests {
         };
         assert_eq!(
             (elapsed.key, elapsed.bound),
-            (ClientConfigKey::TIMEOUT, Duration::from_millis(50))
+            (&ClientConfigKey::TIMEOUT, Duration::from_millis(50))
         );
         let report = RabbitMqChannel::round_trip_error(elapsed);
         assert!(matches!(

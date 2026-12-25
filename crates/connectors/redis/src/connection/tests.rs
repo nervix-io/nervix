@@ -641,7 +641,7 @@ async fn a_handshake_no_server_answers_ends_at_connect_timeout() {
         let elapsed = refused
             .downcast_ref::<DeadlineElapsed>()
             .unwrap_or_else(|| panic!("the elapsed deadline is the cause: {refused:?}"));
-        assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
+        assert_eq!(elapsed.key, &ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(300));
         assert_eq!(elapsed.operation, "connecting to the Redis server");
     }

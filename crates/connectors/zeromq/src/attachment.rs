@@ -208,7 +208,7 @@ mod tests {
                 panic!("a client that binds listens: {attachment:?}");
             };
             assert_eq!(max_connections.get(), 16);
-            assert_eq!(handshake_timeout.key(), ClientConfigKey::HANDSHAKE_TIMEOUT);
+            assert_eq!(handshake_timeout.key(), &ClientConfigKey::HANDSHAKE_TIMEOUT);
             assert_eq!(handshake_timeout.bound(), Duration::from_millis(2500));
         }
     }

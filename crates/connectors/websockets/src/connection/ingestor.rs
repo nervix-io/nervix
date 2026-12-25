@@ -973,7 +973,7 @@ mod tests {
             .assured("the elapsed deadline is the innermost cause");
         assert_eq!(
             elapsed.key,
-            nervix_connector::ClientConfigKey::CONNECT_TIMEOUT
+            &nervix_connector::ClientConfigKey::CONNECT_TIMEOUT
         );
         assert_eq!(elapsed.bound, Duration::from_millis(200));
         assert!(format!("{failure:#}").contains("within connect_timeout_ms 200ms"));

@@ -945,7 +945,7 @@ fn listener_connection_and_frame_failures_name_their_cause_once() {
             "{:#}",
             Report::new(DeadlineElapsed {
                 operation: "the TLS handshake",
-                key: ClientConfigKey::CONNECT_TIMEOUT,
+                key: &ClientConfigKey::CONNECT_TIMEOUT,
                 bound: Duration::from_secs(1),
             })
             .change_context(SyslogConnectionError::Deadline)
@@ -1131,7 +1131,7 @@ async fn a_connection_that_sends_nothing_is_closed_at_its_idle_deadline() {
 
     assert_eq!(started.elapsed(), IDLE);
     let elapsed = elapsed_deadline(&outcome);
-    assert_eq!(elapsed.key, ClientConfigKey::IDLE_TIMEOUT);
+    assert_eq!(elapsed.key, &ClientConfigKey::IDLE_TIMEOUT);
     assert_eq!(elapsed.bound, IDLE);
     assert_eq!(
         elapsed.to_string(),
@@ -1164,7 +1164,7 @@ async fn each_read_restarts_the_idle_deadline() {
     assert_eq!(last_frame.elapsed(), IDLE);
     assert_eq!(
         elapsed_deadline(&outcome).key,
-        ClientConfigKey::IDLE_TIMEOUT
+        &ClientConfigKey::IDLE_TIMEOUT
     );
 }
 
@@ -1185,7 +1185,7 @@ async fn a_suspended_connection_is_not_closed_for_idleness() {
     assert_eq!(resumed.elapsed(), IDLE);
     assert_eq!(
         elapsed_deadline(&outcome).key,
-        ClientConfigKey::IDLE_TIMEOUT
+        &ClientConfigKey::IDLE_TIMEOUT
     );
 }
 
@@ -1271,7 +1271,7 @@ async fn a_tls_handshake_that_never_completes_is_closed_at_connect_timeout() {
         .frames()
         .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
         .assured("the elapsed deadline stays beneath the connection's failure");
-    assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
+    assert_eq!(elapsed.key, &ClientConfigKey::CONNECT_TIMEOUT);
     assert_eq!(elapsed.bound, Duration::from_secs(2));
     drop(client);
 }
