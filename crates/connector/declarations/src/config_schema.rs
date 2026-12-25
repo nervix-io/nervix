@@ -37,6 +37,14 @@ use crate::{
 };
 
 /// One key-value entry in a configured client's configuration block.
+#[cfg_attr(
+    nervix_lint,
+    nervix::value(
+        client_config_entry,
+        reason = "connector implementations read client settings through ClientConfigReader and \
+                  declared keys"
+    )
+)]
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -775,6 +783,14 @@ impl ClientConfigValue {
 }
 
 /// One key's current contract. Driver properties still have their offline driver check.
+#[cfg_attr(
+    nervix_lint,
+    nervix::value(
+        client_config_key,
+        reason = "connector implementations use keys declared in their declaration crate rather \
+                  than minting new ones"
+    )
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClientConfigKey {
     pub name: &'static str,

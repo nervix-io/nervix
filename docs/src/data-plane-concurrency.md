@@ -4967,19 +4967,30 @@ or effect proof.
 ### Resolved architecture boundaries
 
 `nervix::layer(kind, reason = "...")` states the exact documented crate/module, type, trait, impl
-or callable owner: primitives, vocabulary, language, engine, decisions, data_plane, control_plane,
-edge or harness. The narrowest contract wins; associated implementations inherit explicit trait metadata
-and impl-self contracts. Contracts survive compiler metadata and move with their source owner.
+or callable owner: primitives, connector_declarations, vocabulary, language, engine, decisions,
+data_plane, control_plane, edge or harness. The narrowest contract wins; associated implementations
+inherit explicit trait metadata and impl-self contracts. Contracts survive compiler metadata and
+move with their source owner.
 An unrelated trait module default cannot replace an implementation body's lexical owner.
 An engine that receives validated plans also declares `nervix::input(plans, ...)`; general
-infrastructure is not presumed to execute graph plans.
+infrastructure is not presumed to execute graph plans. A driver-free connector declaration crate
+declares `nervix::layer(connector_declarations, ...)` and `nervix::connector(declaration, ...)`;
+`nervix::connector_dependency` admits connector declarations in inner layers and decisions while
+refusing `nervix::connector(implementation, ...)` in primitives, connector declarations,
+vocabulary, language and decisions, and refusing engine crates in connector declarations.
 
-`nervix::value(model|name|cluster_access|host_handle, ...)` classifies exact semantic ADTs or traits.
-The current configuration Model union, shared name vocabulary, cluster observation capability and
-the two connector host handles carry those roles. `nervix::model_in_data_plane` rejects the configuration union in data-plane and plan-consuming
+`nervix::value(model|name|cluster_access|host_handle|client_config_entry|client_config_key, ...)`
+classifies exact semantic ADTs or traits.
+The current configuration Model union, shared name vocabulary, cluster observation capability,
+connector host handles, and client-configuration entry and declared-key types carry those roles.
+`nervix::model_in_data_plane` rejects the configuration union in data-plane and plan-consuming
 interfaces or bodies, including normalized generic containers, aliases, constructors and patterns.
-An ordinary user type called Model has its own meaning. These checks do not treat every vocabulary
-field or schema descriptor as a configuration Model.
+`nervix::undeclared_client_config_read` refuses direct `ClientConfigEntry::key` inspection or
+destructuring and ad-hoc `ClientConfigKey` construction inside non-harness
+`nervix::connector(implementation)` code so every connector reads settings through
+`ClientConfigReader` and its declared key constants.
+An ordinary user type called Model or a struct with its own `key` field has its own meaning. These
+checks do not treat every vocabulary field or schema descriptor as a configuration Model.
 
 `nervix::parser_dependency` diagnoses resolved language definitions outside the language, edges and
 harnesses, including imports, type/trait references, qualified calls and methods. A separate

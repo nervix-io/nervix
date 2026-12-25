@@ -121,10 +121,12 @@ connector crate.
 
 | Layer | Responsibility |
 | --- | --- |
-| Vocabulary and registry | Define and validate ingestor capabilities, schemas, delivery modes, header availability, parametrizations, and references before activation. The vocabulary nests every ingestor and emitter Model by connector and entity, and each pair declares its capabilities once there. The registry names no connector crate. |
-| Decision and composition | Convert a validated Model into a typed ingestor or emitter start plan once. The registry decides every ingestor's connector plan together with its codec and lowered routes, validating the ingestor name, kind, client and route identities as one decision. The server is the composition root and the only crate that names every integration. One composition path on each side resolves client resource mounts, opens the connector and pairs it with the host. |
-| `nervix-connector` | Define ingestor and emitter operations, typed boundary values, the host handle of each side with the services it hands over, and the pooled client a host opens and leases. It knows neither a driver nor graph execution state. |
-| `nervix-connector-*` | Own one integration's driver, connection and configuration interpretation, transport headers, protocol acknowledgements, and per-record results. A crate implements the ingestor contract, the emitter contract, or both. |
+| `nervix-connector-declarations` | Define the driver-free declaration contract (`ConnectorDeclarations`, `ConnectorDefinedNames`), connector and entity kinds, `ClientConfigSchema`, `ClientConfigKey`, `ClientConfigReader`, `PropertyDeclaration` and closed `EmitterValuesDeclaration`. Free of drivers, async runtimes and network code, and buildable for the browser (`wasm32`). |
+| `nervix-connector-*-declarations` | Own one integration's driver-free `ConnectorDefinedNames`: client `CONFIG` keys, driver pass-through, emitter `PROPERTIES` names and closed `VALUES` names. Marked `nervix::layer(connector_declarations)` and `nervix::connector(declaration)` so vocabulary, Plexus, registry, console, CLI and docs read them without pulling driver crates. |
+| Vocabulary and registry | Define and validate ingestor and emitter capabilities, schemas, delivery modes, header availability, parametrizations, and references before activation, reusing each connector's `ConnectorDefinedNames` through `ConnectorKind::defined_names`. The vocabulary nests every ingestor and emitter Model by connector and entity, and each pair declares its capabilities once there. The registry names no connector driver crate. |
+| Decision and composition | Convert a validated Model into a typed ingestor or emitter start plan once. The registry decides every ingestor's connector plan together with its codec and lowered routes, validating the ingestor name, kind, client and route identities as one decision. The server is the composition root and the only crate that names every integration driver crate. One composition path on each side resolves client resource mounts, asserts plan-to-implementation kinds and `DEFINED_NAMES` identity at compile time, opens the connector and pairs it with the host. |
+| `nervix-connector` | Define ingestor and emitter operations, typed boundary values, the host handle of each side with the services it hands over, the pooled client a host opens and leases, and `ClientConfigReaderExt` over `nervix-connector-declarations`. It knows neither a driver nor graph execution state. |
+| `nervix-connector-*` | Own one integration's driver, connection and configuration interpretation (reading client settings exclusively through `ClientConfigReader` and declared `ClientConfigKey` constants), transport headers, protocol acknowledgements, and per-record results. A crate implements `ConnectorDeclarations` alongside the ingestor contract, the emitter contract, `PooledClient` or `PartitionInspector`. |
 | Host data plane | Own tasks, intake and Arrow decoding, branch routing and retention of held emitter work, ACK trees, quiesce, buffering, retry and flush scheduling, metrics, events, and drain. It executes typed plans; it does not parse Plexus or read a Model during data-plane execution. |
 
 The contract may name shared vocabulary types, Arrow, the async and error facilities needed by its
@@ -536,16 +538,20 @@ root names the pool type of the emitter it opens and leases the pool before `ope
 ## Plans and the composition root
 
 Planning decides everything a statement says and hands the host a typed plan made of vocabulary
-types. A plan names no connector crate's type: the registry and the planners depend on the
-vocabulary and the shared contract only, and the compiler refuses a decision that references a
-crate declaring `nervix::connector(implementation)`, through a renamed import or a type included.
+types. A plan names no connector implementation crate's type: connector declarations, vocabulary,
+language and decisions depend only on driver-free declarations (`nervix::connector(declaration)`),
+the vocabulary and the shared contract, and the compiler refuses any reference from those layers to
+a crate declaring `nervix::connector(implementation)`, through a renamed import or a type included.
 Validation and the planners read acknowledgement, gathering and retry durations with the same
 checks, and a plan carries the values those checks produced. The capabilities planning checks are
-the entity declarations of the vocabulary, the same family the host reads.
+the entity declarations of the vocabulary, while client keys, emitter `PROPERTIES` names and closed
+`VALUES` names come from each connector's `ConnectorDefinedNames`.
 
-The server is the composition root and the only crate that names every connector. As it opens a
-unit, it converts the unit's leaf plan into the connector's own plan, once, and a constant
-assertion beside each conversion matches the connector's `KIND` to the entity the plan constructs.
+The server is the composition root and the only crate that names every connector driver crate. As
+it opens a unit, it converts the unit's leaf plan into the connector's own plan, once, and constant
+assertions beside each conversion match the connector's `KIND` to the entity the plan constructs
+and assert that the implementation's `ConnectorDeclarations::DEFINED_NAMES` equals its connector's
+declaration (`const_eq`).
 Registered Bolero properties hold the conversions to the values the operator declared: the plan a
 Kafka, Pulsar, RabbitMQ, MQTT, NATS stream, SQS, ZeroMQ, Iceberg, Postgres, MySQL, MongoDB,
 ClickHouse, OTEL, HTTP or Sentry connector opens with reads back as its declaration, with its
@@ -563,16 +569,22 @@ signal-dependent encoding and transport.
 
 `IngestorConnector::KIND` is the concrete ingestor's compile-time vocabulary declaration.
 `EmitterLifecycle::kind()` returns the emitter's declaration through the object-safe lifecycle
-contract; concrete emitters expose the same declaration as `KIND`. The server's conversion of each
-leaf plan contains a constant assertion matching the concrete `KIND` to the entity the plan
-constructs.
-A mismatched declaration fails compilation. One exhaustive match on each side selects the leaf plan
-a variant carries; the assertion checks its declared identity, while owner tests and public scenarios
-verify its behavior.
+contract; concrete emitters expose the same declaration as `KIND`. Every ingestor, emitter,
+`PooledClient` and `PartitionInspector` also implements `ConnectorDeclarations`, exposing its
+connector's `DEFINED_NAMES`. The server's conversion of each leaf plan, pooled-client lease and
+partition inspector contains constant assertions matching the concrete `KIND` to the entity the
+plan constructs and matching `DEFINED_NAMES` to the connector's driver-free declaration.
+A mismatched kind or declaration fails compilation. One exhaustive match on each side selects the
+leaf plan a variant carries; the assertions check its declared identity, while owner tests and
+public scenarios verify its behavior.
 
 Each implementation declares `nervix::connector(implementation)` and `nervix::input(plans)` at
-its crate root, which keeps it out of every decision, as [Plans and the composition
-root](#plans-and-the-composition-root) describes. Composition converts the vocabulary and parsed settings of each leaf into the
+its crate root, which keeps it out of connector declarations, vocabulary, language and every
+decision, as [Plans and the composition root](#plans-and-the-composition-root) describes.
+Implementation code reads client settings exclusively through `ClientConfigReader` and declared
+`ClientConfigKey` constants from its declaration crate (`nervix::undeclared_client_config_read`
+refuses direct `ClientConfigEntry::key` inspection or destructuring and ad-hoc `ClientConfigKey`
+construction). Composition converts the vocabulary and parsed settings of each leaf into the
 connector's own configuration.
 
 Every unit then takes the same steps, in the same order. An ingestor unit's path takes the typed
@@ -1622,12 +1634,19 @@ A change that adds or alters a connector's buffers or network waits checks that:
 
 ## Entity declarations
 
-Every connector entity declares, once in the vocabulary, everything a statement can say about it
-and what the entity does with what a statement says. The declaration is the oracle the other layers
-read: the grammar takes each external name's completion label from it, the vocabulary's own checks
-read it, generated conformance tests hold the grammar and completion to it, and an inventory holds
-the scenario suite to its runtime capabilities. Each example a declaration carries is a complete
-clause the grammar accepts, so documentation can show it and generated statements write it.
+Every connector declares the names it defines — its client `CONFIG` keys and driver pass-through,
+its emitter `PROPERTIES` names and its closed emitter `VALUES` names — once in its driver-free
+declaration crate (`crates/connectors/<name>/declarations`) through `ConnectorDeclarations`
+(`ConnectorDefinedNames`). A kind of name a connector does not define is stated explicitly as empty
+(`&[]`), so no consumer writes a per-connector case. Every remaining connector entity fact — modes,
+quiesce modes, locators, options, headers, metadata, bounds, waits and host policy — lives once in
+its vocabulary declaration. Together, these declarations are the oracle the other layers read: the
+grammar takes client keys, property names, closed value fields and external-name completion labels
+from them, the Models and registry checks read them, the console and CLI read them without building
+any driver crate, generated conformance tests hold the grammar and completion to them, and an
+inventory holds the scenario suite to the runtime capabilities. Each example a declaration carries
+is a complete clause the grammar accepts, so documentation can show it and generated statements
+write it.
 
 A capability joins its entity's declaration in the same change as its grammar and executable
 behavior. That change also supplies its generated conformance and runtime scenario registration.
@@ -6290,41 +6309,48 @@ drain boundary. This chapter does not redefine those output formats.
 
 ## Adding an integration
 
-1. Declare each entity it serves in the vocabulary: one Model per entity with its
-   [declaration](#entity-declarations), which states its modes, quiesce modes, locator, options,
-   body, batching, connector events, [bounds](#bounds-and-deadlines), its
-   [host policy](#declared-host-policy), its position class and acknowledgement
-   confirmation as its transport gives them, and every other fact a statement can say about it,
-   and a typed name, checked by the entity's own rule, for each external name its statement
-   writes. The connector and entity together name the statement's head, such as
+1. Declare the connector's defined names once in a driver-free declaration crate under
+   `crates/connectors/<name>/declarations`, marked `nervix::layer(connector_declarations)` and
+   `nervix::connector(declaration)`, implementing `ConnectorDeclarations` (`ConnectorDefinedNames`)
+   with its client `CONFIG` keys and driver pass-through, emitter `PROPERTIES` names and closed
+   `VALUES` names (stating empty kinds explicitly as `&[]`), and wire it into
+   `ConnectorKind::defined_names` in `nervix-models`. Declare each entity it serves in the
+   vocabulary: one Model per entity with its [declaration](#entity-declarations), which states its
+   modes, quiesce modes, locator, options, body, batching, connector events,
+   [bounds](#bounds-and-deadlines), its [host policy](#declared-host-policy), its position class
+   and acknowledgement confirmation as its transport gives them, and every other fact a statement
+   can say about it, and a typed name, checked by the entity's own rule, for each external name its
+   statement writes. The connector and entity together name the statement's head, such as
    `KAFKA TOPIC INGESTOR`, including when it is the connector's only entity. Add its typed entity
    variant inside that connector's union; add a `ConnectorKind` and outer union arm only for a new
-   connector. Declare a client's connector and CONFIG schema in the same vocabulary. Then add the
-   entity's grammar body in its connector module and compose its CREATE and ALTER heads from the
-   shared tokens and declared kind. The generated conformance tests hold parsing and completion
-   to the declaration. Keep external driver configuration raw only where pass-through is its
-   intentional contract.
+   connector. Then add the entity's grammar body in its connector module and compose its CREATE and
+   ALTER heads from the shared tokens and declared kind. The generated conformance tests hold
+   parsing and completion to the declaration. Keep external driver configuration raw only where
+   pass-through is its intentional contract.
 2. Validate schema, reference, branch, header, quiesce, delivery, and external contract rules in
    the registry. Convert the validated Model into one typed start-plan variant before execution;
    an ingestor's variant belongs to the registry's ingestor planner and nests connector then entity.
-   The plan is made of vocabulary types and names no connector crate, as
+   The plan is made of vocabulary types and names no connector driver crate, as
    [Plans and the composition root](#plans-and-the-composition-root) requires.
-3. For a new integration, add one crate under `crates/connectors/` with its ownership header,
-   driver dependencies, and ingestor or emitter contract implementation, with one entity module,
-   concrete type and named
-   configuration per entity. Mark the crate with `nervix::input(plans)` and
-   `nervix::connector(implementation)`. An additional entity extends that crate. Host-owned endpoint and
-   native-client entities retain their declared host boundary. Declare `IngestorConnector::KIND`
-   or the emitter's `KIND` and `EmitterLifecycle::kind()`, and add the plan-to-implementation
-   compile-time assertion beside its plan conversion in the server. Implement the
-   [one lifecycle](#one-lifecycle-on-both-sides): `open(plan, host)` is the instance's only
-   constructor, `resume` acquires or repairs its transport, and every node service comes through
-   the [host handle](#host-handles-and-declared-services), listed in the crate's
-   `nervix::host_services` contracts. Derive labels from the vocabulary
-   declaration. A brokered emitter that awaits its broker's answers in
-   `MODE ACK` does so through the contract's
-   [`ConfirmationWindow`](#the-confirmation-window), never a window of its own. An
-   emitter answers `finish` for what its client can still hold once a publish returns, as
+3. For a new integration, add one implementation crate under `crates/connectors/` with its
+   ownership header, driver dependencies, and ingestor or emitter contract implementation, with one
+   entity module, concrete type and named configuration per entity. Mark the crate with
+   `nervix::input(plans)` and `nervix::connector(implementation)`. An additional entity extends
+   that crate (and its sibling declaration crate). Host-owned endpoint and native-client entities
+   retain their declared host boundary. Implement `ConnectorDeclarations` on every ingestor,
+   emitter, `PooledClient` and `PartitionInspector`, declare `IngestorConnector::KIND` or the
+   emitter's `KIND` and `EmitterLifecycle::kind()`, and add the compile-time kind and
+   `DEFINED_NAMES` identity assertions beside its plan conversion in the server. Read client
+   settings exclusively through `ClientConfigReader` and declared `ClientConfigKey` constants from
+   the declaration crate (applying declared defaults in one place), and map declared emitter
+   `PROPERTIES` and closed `VALUES` directly from the declaration with no second local name table.
+   Implement the [one lifecycle](#one-lifecycle-on-both-sides): `open(plan, host)` is the
+   instance's only constructor, `resume` acquires or repairs its transport, and every node service
+   comes through the [host handle](#host-handles-and-declared-services), listed in the crate's
+   `nervix::host_services` contracts. Derive labels from the vocabulary declaration. A brokered
+   emitter that awaits its broker's answers in `MODE ACK` does so through the contract's
+   [`ConfirmationWindow`](#the-confirmation-window), never a window of its own. An emitter answers
+   `finish` for what its client can still hold once a publish returns, as
    [Finishing an emitter](#finishing-an-emitter) describes, and adds its row to that table. A broker
    ingestor ends a read the host cancels with every message it already took, as
    [Interrupted reads](#interrupted-reads) describes, and adds its row to that table. Its
