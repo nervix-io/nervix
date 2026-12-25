@@ -109,9 +109,13 @@ async fn a_grant_whose_sender_stays_unlisted_through_its_wait_is_granted_when_as
     let payload = unlisted_sender_payload(42, 0, Duration::from_millis(8), &node_a);
 
     let progress = RelaySendProgress::default();
+    let question = transport_a
+        .relay_question_charged(&payload)
+        .await
+        .expect("the delivery's question fits the relay budget");
     let asked_at = Instant::now();
     let error = transport_a
-        .send_relay(&node_b, payload.clone(), &progress)
+        .send_relay(&node_b, payload.clone(), &question, &progress)
         .await
         .expect_err("a grant whose sender stays unlisted is not issued");
     assert!(

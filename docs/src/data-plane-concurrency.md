@@ -249,9 +249,16 @@ process-wide detector on each tracked acquisition and release, and the nodes of 
 one process share that detector, which is why a recurring pass takes guards in proportion to its
 live work and never to a fixed capacity.
 Record allocation reserves relay memory before creating its retained rows, and a receiver batch
-watcher task takes the part of its delivery's grant that was charged for its rows. A batch task multiplexes row progress and keepalive polls on its captured alive interval (100 milliseconds by default);
-each row and the single task have fixed charges. The cadence remains shorter than a one-second
-ingestor ACK timeout while task cardinality stays bounded by admitted batches. Before admission, the
+watcher task takes the part of its delivery's grant that was charged for its rows. A batch task
+multiplexes row progress and keepalive polls on its captured alive interval (100 milliseconds by
+default); each row and the single task have fixed charges, and hold no more than those. The cadence
+remains shorter than a one-second ingestor ACK timeout while task cardinality stays bounded by
+admitted batches. The task hands the rows' reports to the registering node's [acknowledgement
+stream](interconnect.md#the-acknowledgement-stream) one after the other. The stream takes them no
+faster than it writes them, so a row never prepares a send of its own: it either waits for its next
+report, or keeps the report's place in line until the stream confirms it. The task polls its rows
+only [within its cooperative budget](execution-primitives.md#executor-and-clock-permissions), so a
+turn costs what the rows due in it cost, however many rows the batch carries. Before admission, the
 delivering side reports the batch's records alive from inside the delivery itself: the task that
 runs the delivery races it against a timer of the committed alive interval and, each time the timer
 wins, publishes progress on each record's own acknowledgement root. That adds no task, no
@@ -280,14 +287,24 @@ grant waits for the class, so a granted delivery never waits for memory that ano
 delivery holds, and the handover adds no lock, no notification and no shared state beyond the
 budget's own atomic permit count.
 
-A sender storing a delivery's record acknowledgements waits for room inside the delivery's channel
-slot. It checks the budget again after the node's `--runtime-relay-memory-recheck` (10 milliseconds
-by default), or when the delivery's admission deadline arrives if that comes sooner. It polls the
-budget directly so each release into the class stays independent of the hold. It stays outside
-the budget's semaphore queue, whose released permits would otherwise go to the held charge
-ahead of the relay work that frees it. A sender whose grant the
-receiver refused for capacity, or whose send failed in transport, waits on its own retry timer
-before it asks again. Neither registers for a notification, so neither adds a wait-and-notify
+A sender takes everything a delivery holds of its relay memory as one charge in the same way, while
+the delivery holds nothing of that class: the encoded body, the records of the rows'
+acknowledgements and the question the delivery asks its receiver. The charge waits in the budget's
+queue inside the delivery's channel slot, and ends with the channel, its producer or the delivery's
+admission bound. No step after it waits for the class: the records are stored in their part, the body
+is encoded within its part, and every ask sends the same question bytes. A body that outgrows its part
+gives the whole charge back before anything is stored, and a body kept from the batch's previous
+destination is kept only while the rest of the next charge finds room at once. A new question, or a
+part of a batch asked for in parts, is written into the room its predecessor held, which comes back to
+the delivery through a one-shot hand-off when the transport drops the last handle of the bytes it
+sent, so no other waiter in the budget's queue takes it in between. The allocation's drop sends the
+room on that hand-off, or leaves it to the class when the delivery no longer waits; the
+production-owner Shuttle checks
+`shuttle_a_room_comes_back_to_its_owner_and_never_to_another_waiter_of_its_class` and
+`shuttle_an_owner_that_gives_up_its_wait_leaves_the_room_to_its_class_once` race the last handle's
+drop with the delivery's wait, its giving up and another waiter of the class. A sender whose grant the
+receiver refused for capacity, or whose send failed in transport, waits on its own retry timer before
+it asks again. Neither of those waits registers for a notification, so neither adds a wait-and-notify
 protocol: each ends on its own timer, the delivery's admission bound, its receiver leaving
 membership, or the cancellation of its channel.
 The registered wire number selects the position, exact generation and row without a concurrent
@@ -1285,15 +1302,21 @@ nothing in the loop and run there.
 
 A batch can also wait for a planned move. Before a branch takes a batch, the unit reports the
 batch's activity to the owner of its parametrizer partition, and an owner that [rests for a
-move](#moving-a-parametrizer-partition) answers only once the move ended. The loop parks that batch
-the way it parks one whose branch a step is changing. Until the move ends, or the unit is told to
-end, it answers the unit's reads, applies the steps that end, follows the partition's branch table
-and does its maintenance, and it takes nothing further from its relays or its commands.
+move](#moving-a-parametrizer-partition) answers only once the move ended. A batch whose report the
+unit makes itself, as [Activity reports of processor input](#activity-reports-of-processor-input)
+describes, is parked the way the loop parks one whose branch a step is changing. Until the move
+ends, or the unit is told to end, the loop answers the unit's reads, applies the steps that end,
+follows the partition's branch table and does its maintenance, and it takes nothing further from
+its relays or its commands. A report that travels on a task of its own waits for the move there,
+while its branch holds the batch and the loop goes on.
 
-Data work still waits in the loop in one place: a batch handed to a branch whose input is full waits
-for room as backpressure, and the loop answers nothing meanwhile. [Primitives: Keep a processor unit
-answering its commands while a batch waits for room in a full branch](https://app.clickup.com/t/86bd8azzr)
-removes it once every branch reads its own relay channel.
+Data work still waits in the loop in two places, and the loop answers nothing meanwhile. A batch
+handed to a branch whose input is full waits for room as backpressure: [Primitives: Keep a processor
+unit answering its commands while a batch waits for room in a full branch](https://app.clickup.com/t/86bd8azzr)
+removes that wait once every branch reads its own relay channel. A batch of a parametrized
+processor waits for its branch's activity report when the loop builds or replaces the branch, or
+when the parametrizer partition's owner runs on this node, as [Activity reports of processor
+input](#activity-reports-of-processor-input) describes.
 
 A processor branch's task answers its commands beside the event it runs: a batch, a tick, a retry of
 messages parked on materialized state, a force flush, or a checkpoint's own work. It takes its
@@ -1417,6 +1440,39 @@ The supervisor holds one checkpoint request at a time. It marks the request's pl
 of admissions, counts the hand-overs admitted before it, and answers once each of them has left:
 its dispatch completed, or the branch it was queued for expired or was evicted. The count is the
 supervisor's own; no other task reads it.
+
+### Activity reports of processor input
+
+A batch of a parametrized processor runs only once the parametrizer partition's owner has recorded
+the batch's activity against its branch's incarnation, which keeps the branch from expiring or being
+evicted while its input runs. An owner that removed or replaced the branch refuses the report, and
+the batch is refused rather than run, so its source sends it again.
+
+When the owner runs on another node, the unit's loop sends the report of a batch for a branch it
+already runs as it hands the batch over, on a task of its own, and waits for nothing. The branch's
+task holds the batch until the owner answers and takes no further input meanwhile, so its batches
+run in the order the loop handed them over. Its ticks, flushes, retries and commands go on as they
+did while the loop held the batch for its report. The batches of several branches thus wait for
+their owner at once, and a slow link to the owner costs each branch one round trip per batch, rather
+than costing the whole unit one round trip for every batch of any branch. A report that meets an
+owner [resting for a planned move](#moving-a-parametrizer-partition) waits for the move on its own
+task, and asks again once something it watches of the move changed, while the branch holds the
+batch.
+
+A batch whose branch the loop builds or replaces waits for the owner's answer in the loop, so the
+loop builds a branch only for an incarnation the owner still holds. So does every batch whose owner
+runs on this node, whose report is answered without the interconnect. A unit that was told to hand over, or to end with its processor, asks once more after a
+refusal, waits for no move, and when the owner then rests for a move, was replaced or has left, the
+batch runs in its branch all the same: this node may install the partition's next owner only once
+the unit has ended, or not at all. The branch's idle time then runs from the activity its owner
+recorded last. A report the loop makes and one on a task of its own end alike. A branch that stops
+for a handoff or an eviction runs the batch it holds once the owner recorded its report, or once the
+unit's end settled it. A branch that ends with
+its unit runs it at once: a unit's end asks the owner nothing, since a domain's teardown takes the
+owner's execution off the node first. A drop releases that batch as done and ends its report. The
+owner tests in `processor_branch_task_tests::owed_activity_reports` hold a report while the branch
+answers its commands and keeps its next batch waiting, refuse a batch whose branch the owner
+replaced, evict a branch that holds a batch, end one with its unit and drop one.
 
 ## Mutable Execution State
 
@@ -4917,6 +4973,19 @@ An owner buffer admits a batch before its fan-out begins. Fan-out therefore take
 before it reads any local or remote runtime-consumer route and holds the permit until fan-out has
 attached the consumer ACK shares and resolved the owner's share. A schedule swap cannot replace the
 routes while that permit is live.
+
+An owner's delivery to remote consumers does not hold up its next batch. Once a batch reached this
+node's subscriptions and runtime consumers, the owner takes the delivery channel of each remote
+consumer destination of the batch's branch, in the order the destinations are listed, and hands the
+delivery to a task of its own. That task keeps the batch's dispatch permits, its owner-batch
+completion and those channels until the consumers admitted the batch, and then resolves the owner's
+share, so a fence or a drain sees the batch until then. The owner goes on to its next batch. One of
+the same branch waits for the channel, so each branch's batches reach each node in the order the
+buffer held them, while batches of different branches cross at the same time. The owner task keeps
+no collection of branches for this: its deliveries are a set of tasks its end waits for before it
+releases its buffer, and that ends with it when it is aborted. An owner told to hand on what it
+holds counts a batch as gone once its delivery reached the consumers, and answers that it holds
+nothing only once its buffer is empty and none of its deliveries is on its way.
 
 Three things pass a dispatch gate: a batch a producer hands in, the hand-on of what the relay
 already accepted, and a read of the state a materialized relay keeps. The gate keeps a flag for each

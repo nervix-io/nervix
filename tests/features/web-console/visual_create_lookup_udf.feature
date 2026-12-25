@@ -269,6 +269,46 @@ Feature: Web console visual hash map and Roto UDF creation
     And selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
 
+  Scenario: A Roto function keeps separate decimal digits for its argument and return type
+    Given a 1 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the web console is opened on the leader node
+    Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
+    And selector ".topbar-status .pill.ok" contains "CONNECTED"
+    When selector ".create-menu-button" is clicked
+    And selector ".create-menu [data-create-kind='udf']" is clicked
+    And selector ".create-name" is filled with "decimal_price"
+    And selector ".create-udf-add-argument" is clicked
+    And selector ".create-udf-argument-name" is filled with "price"
+    And selector ".create-udf-argument-type [data-type='DECIMAL']" is clicked
+    And selector ".create-udf-argument-type .create-decimal-precision" is filled with "40"
+    And selector ".create-udf-argument-type .create-decimal-scale" is filled with "41"
+    And selector ".create-udf-return-type [data-type='DECIMAL']" is clicked
+    And selector ".create-udf-return-type .create-decimal-precision" is filled with "5"
+    And selector ".create-udf-return-type .create-decimal-scale" is filled with "2"
+    And selector ".create-udf-code" is filled with text
+      """
+      fn decimal_price(price: DecimalColumn) -> DecimalColumn {
+          price.rescale(5, 2, "exact")
+      }
+      """
+    And selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "Argument 1 needs a valid type"
+    When selector ".create-udf-argument-type .create-decimal-scale" is filled with "4"
+    Then selector ".create-preview" contains "price DECIMAL<40, 4>"
+    And selector ".create-preview" contains "RETURNS DECIMAL<5, 2>"
+    When selector ".create-submit" is clicked
+    Then selector ".create-status" contains "Completed"
+    When selector ".create-close" is clicked
+    And selector ".prompt-row input" is filled with "SHOW CREATE UDF decimal_price;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    Then selector ".terminal" contains "price DECIMAL<40, 4>"
+    And selector ".terminal" contains "RETURNS DECIMAL<5, 2>"
+
   @visual_lookup_domain_scope
   Scenario: Changing a hash map draft's domain invalidates selected resource and codec references
     Given a 1 node nervix cluster is started

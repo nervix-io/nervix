@@ -720,10 +720,15 @@ impl RelayRecordBatch {
             keys: self.keys.clone(),
             batch: self.batch.clone(),
             metadata: self.metadata.clone(),
-            acks: self.acks.iter().map(AckSet::attached).collect::<Vec<_>>(),
+            acks: self.attached_acks(),
             relay_hold: None,
             claimed: self.claimed,
         }
+    }
+
+    /// A share of each row's acknowledgement for one more holder, without a copy of the rows.
+    pub(super) fn attached_acks(&self) -> Vec<AckSet> {
+        self.acks.iter().map(AckSet::attached).collect::<Vec<_>>()
     }
 
     pub(super) fn attached_for_receivers(&self, receivers: usize) -> Self {
