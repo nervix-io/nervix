@@ -815,7 +815,9 @@ typedef enum nx_inspection_column_scope {
     /* A column of the inspected state table (`state.<column>`). */
     NX_INSPECTION_COLUMN_STATE = 3,
     /* A field of the key a reorderer's held row is ordered by (`ordering_key.<field>`). */
-    NX_INSPECTION_COLUMN_ORDERING_KEY = 4
+    NX_INSPECTION_COLUMN_ORDERING_KEY = 4,
+    /* A field of the key a correlator's waiting record waits under (`correlation_key.<field>`). */
+    NX_INSPECTION_COLUMN_CORRELATION_KEY = 5
 } nx_inspection_column_scope;
 
 /* Retain the typed state envelope independently of outcome. Free with nx_inspection_free. */
