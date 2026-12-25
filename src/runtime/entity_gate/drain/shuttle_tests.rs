@@ -12,7 +12,7 @@ use std::time::Duration;
 use nervix_interconnect::{EntityDrainStep, EntityGatePurpose};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{
-    ClusterNodeName, CoordinationIdentity, DomainName, ModelKind, ModelName, NodeRef,
+    ClusterNodeName, CoordinationIdentity, DomainName, GateOperation, ModelKind, ModelName, NodeRef,
 };
 use nervix_primitives::{
     sync::{Arc, mpsc},
@@ -86,8 +86,9 @@ fn a_drain_releases_a_row_its_branch_takes_in_late(purpose: EntityGatePurpose, d
             EntityGateScope::new(&domain, &[], &targets, purpose),
             deadline,
         ));
+        let held_for = GateOperation::Coordination(coordination.clone());
         operation.complete(EntityAlterHold {
-            coordination: coordination.clone(),
+            held_for: held_for.clone(),
             gates: EntityGateHold {
                 gates: Vec::new(),
                 branch_gates: Vec::new(),
@@ -99,12 +100,12 @@ fn a_drain_releases_a_row_its_branch_takes_in_late(purpose: EntityGatePurpose, d
         runtime
             .inner
             .entity_gate_holds
-            .insert(coordination.clone(), operation);
+            .insert(held_for.clone(), operation);
         runtime.force_flush_domain(&domain);
         let held = runtime
             .entity_drain(&EntityDrainRequest {
-                coordination: coordination.clone(),
-                gate: coordination,
+                coordination,
+                operation: held_for,
                 domain: domain.clone(),
                 step: EntityDrainStep::Settle,
             })

@@ -366,30 +366,26 @@ impl<'a> RunningStatement<'a> {
             nervix_primitives::task::consume_budget().await;
             let goes_on = !self.cancellation.is_cancelled();
             let revision = self.committed.borrow().state.revision;
-            let event = nervix_primitives::select! {
+            let service = self.service;
+            nervix_primitives::select! {
                 biased;
-                cause = &mut ended_early, if goes_on => Event::Cancelled(cause),
-                state = self.service.committed_state_from(revision_after(revision)), if goes_on => {
-                    Event::Committed(state)
-                }
-                part = parts.next() => match part {
-                    Some(part) => Event::Settled(part),
-                    None => return settled,
-                },
-            };
-            match event {
-                Event::Cancelled(cause) => {
+                cause = &mut ended_early, if goes_on => {
                     self.cancellation.cancel(cause);
                 }
-                Event::Committed(state) => self.observe(state),
-                Event::Settled(part) => {
-                    // A part reads a changed target from the schedule too, and may be first.
-                    if let PartEnding::CutShort = part.ending {
-                        self.cancellation
-                            .cancel(StateChangeCancellation::TargetChanged);
-                    }
-                    settled.push(part);
+                state = service.committed_state_from(revision_after(revision)), if goes_on => {
+                    self.observe(Arc::new(state));
                 }
+                part = parts.next() => match part {
+                    Some(part) => {
+                        // A part reads a changed target from the schedule too, and may be first.
+                        if let PartEnding::CutShort = part.ending {
+                            self.cancellation
+                                .cancel(StateChangeCancellation::TargetChanged);
+                        }
+                        settled.push(part);
+                    }
+                    None => return settled,
+                },
             }
         }
     }
@@ -410,24 +406,16 @@ impl<'a> RunningStatement<'a> {
     }
 
     /// Publishes `state` to the parts, and ends the statement when it changes the target.
-    fn observe(&mut self, state: ConsensusRuntimeState) {
+    fn observe(&mut self, state: Arc<ConsensusRuntimeState>) {
         // A part that reads a schedule it cannot take its target from refuses the change itself, so
         // only a target that reads otherwise counts here.
         if let Ok(false) = TargetIdentity::stands_in(&state.schedule, &self.change) {
             self.cancellation
                 .cancel(StateChangeCancellation::TargetChanged);
         }
-        let state = Arc::new(state);
         self.committed
             .send_modify(|seen| seen.go_on_to(state, &self.change));
     }
-}
-
-/// What a statement in progress goes on with.
-enum Event {
-    Cancelled(StateChangeCancellation),
-    Committed(ConsensusRuntimeState),
-    Settled(SettledPart),
 }
 
 /// Whether a statement ends early and why. The first cause stands.

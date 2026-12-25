@@ -5064,8 +5064,7 @@ async fn abandon<E>(moving: AbortOnDropHandle<Result<CommandOutcome, E>>) -> io:
         Ok(Ok(outcome)) if outcome.succeeded() => Err(io::Error::other(
             "the move completed before the step it was held at",
         )),
-        Err(error) if !error.is_cancelled() => Err(io::Error::other(error)),
-        Ok(_) | Err(_) => Ok(()),
+        Ok(_) | Err(nervix_primitives::task::Cancelled) => Ok(()),
     }
 }
 

@@ -34,7 +34,7 @@ use nervix_connector_fake::{
 use nervix_interconnect::{EntityDrainRequest, EntityDrainStep, EntityGatePurpose};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{
-    CoordinationIdentity, DomainClockPeriod, EntityGateTargets, IngestQuiesceMode,
+    CoordinationIdentity, DomainClockPeriod, EntityGateTargets, GateOperation, IngestQuiesceMode,
     IngestQuiesceOverflow, NodeUnitRef,
 };
 use nervix_primitives::sync::blocking::{self, Mutex};
@@ -120,15 +120,18 @@ struct PlannedOperation {
     runtime: Runtime,
     unit: DomainNodeUnitRef,
     coordination: CoordinationIdentity,
+    held_for: GateOperation,
 }
 
 impl PlannedOperation {
     fn on(node: &ComposingNode, operation: Operation) -> Self {
+        let coordination = CoordinationIdentity::new(named("coordinator"), 7, 11);
         Self {
             operation,
             runtime: node.runtime.clone(),
             unit: node.ingestor().runtime_key(),
-            coordination: CoordinationIdentity::new(named("coordinator"), 7, 11),
+            held_for: GateOperation::Coordination(coordination.clone()),
+            coordination,
         }
     }
 
@@ -173,7 +176,7 @@ impl PlannedOperation {
         let held = self
             .runtime
             .engage_entity_gate_operation(
-                &self.coordination,
+                &self.held_for,
                 self.domain(),
                 &[],
                 &self.held_unit(),
@@ -230,7 +233,7 @@ impl PlannedOperation {
                     .runtime
                     .entity_drain(&EntityDrainRequest {
                         coordination: self.coordination.clone(),
-                        gate: self.coordination.clone(),
+                        operation: self.held_for.clone(),
                         domain: domain.clone(),
                         step: EntityDrainStep::Settle,
                     })
@@ -279,7 +282,7 @@ impl PlannedOperation {
             Operation::Alteration | Operation::Move => {
                 let released = self
                     .runtime
-                    .release_entity_gate_operation(&self.coordination, self.domain())
+                    .release_entity_gate_operation(&self.held_for, self.domain())
                     .await;
                 if let Err(report) = released {
                     panic!("the node releases the gate: {report:#}");

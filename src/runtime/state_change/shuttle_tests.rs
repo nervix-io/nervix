@@ -707,7 +707,7 @@ impl DeduplicatorNode {
 
     async fn release(&self, hold: &EntityDrainRequest) {
         self.runtime
-            .release_entity_gate_operation(&hold.coordination, &self.domain)
+            .release_entity_gate_operation(&hold.operation, &self.domain)
             .await
             .assured("the holder releases its own hold");
     }
