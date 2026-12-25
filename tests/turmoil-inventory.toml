@@ -92,6 +92,7 @@ tests = [
   "transport::prerequisites::a_recorded_endpoint_another_cluster_now_serves_is_a_stale_route",
   "transport::prerequisites::a_rolling_heartbeat_change_joins_within_the_bound_and_is_refused_beyond_it",
   "transport::partition_claims::a_partition_claim_keeps_the_released_row_until_its_forget_arrives_through_loss_and_repair",
+  "transport::processor_claims::claims_that_wait_on_one_stream_are_asked_again_when_the_link_returns",
   "transport::progress::application_progress_reaches_the_leader_through_a_partition_a_held_reply_and_repair",
   "transport::stop::a_stop_waits_for_a_node_that_answers_late_and_collects_its_report_after_repair",
   "transport::stop::a_waiting_stop_whose_owner_is_lost_goes_on_with_the_next_owner",

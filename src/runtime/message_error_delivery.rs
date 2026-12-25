@@ -17,7 +17,7 @@
     )
 )]
 
-use nervix_models::DomainName;
+use nervix_models::{DomainName, StopCutKind, StopCuts};
 
 use super::{message_error::MessageErrorHandlingError, *};
 
@@ -77,6 +77,8 @@ pub(super) struct MessageErrorRouteRuntime {
     shutdown: watch::Sender<bool>,
     /// The work counters of the graph node whose messages failed, from the route's activation on.
     quiesce: nervix_primitives::sync::blocking::OnceLock<Arc<NodeQuiesceCounters>>,
+    /// The records the teardown of the domain kept the worker from handing to its relay.
+    cut_records: Arc<AtomicU64>,
     task: nervix_primitives::sync::blocking::Mutex<MessageErrorRouteState>,
 }
 
@@ -95,6 +97,10 @@ struct MessageErrorRouteTask {
     target: MessageErrorRouteTarget,
     flush_policy: RuntimeFlushPolicy,
     quiesce: Arc<NodeQuiesceCounters>,
+    cut_records: Arc<AtomicU64>,
+    /// Whether the worker ends, or its domain has stopped, so a record it cannot hand on is cut
+    /// with the domain's graph.
+    ending: bool,
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -124,6 +130,7 @@ impl MessageErrorRouteRuntime {
             sender,
             shutdown,
             quiesce: nervix_primitives::sync::blocking::OnceLock::new(),
+            cut_records: Arc::default(),
             task: nervix_primitives::sync::blocking::Mutex::new(MessageErrorRouteState::Prepared {
                 input,
                 shutdown: shutdown_rx,
@@ -170,6 +177,8 @@ impl MessageErrorRouteRuntime {
                 target: plan.target.clone(),
                 flush_policy,
                 quiesce,
+                cut_records: self.cut_records.clone(),
+                ending: false,
                 pending: HashMap::default(),
             }
             .run(input, shutdown_rx, force_flush),
@@ -195,7 +204,12 @@ impl MessageErrorRouteRuntime {
 }
 
 impl MessageErrorRouteTask {
+    /// Reports that the records of `acks`, one for each, did not reach the error relay.
     fn report_failure(&self, acks: &[AckSet], reason: String) {
+        if self.ending {
+            self.cut_records
+                .fetch_add(acks.len().arch_into(), Ordering::AcqRel);
+        }
         self.runtime.events().report_error(reason.clone());
         warn!(
             domain = self.route.domain.as_str(),
@@ -304,6 +318,7 @@ impl MessageErrorRouteTask {
             let snapshot = match domain_clock.snapshot() {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
+                    self.ending |= domain_clock.is_stopping();
                     self.report_failure(
                         &delivery.source_acks,
                         format!(
@@ -433,6 +448,7 @@ impl MessageErrorRouteTask {
         input: &mut mpsc::Receiver<MessageErrorDelivery>,
         domain_clock: &DomainClock,
     ) {
+        self.ending = true;
         input.close();
         while let Some(delivery) = input.recv().await {
             nervix_primitives::task::consume_budget().await;
@@ -721,7 +737,14 @@ impl Runtime {
         }
     }
 
-    pub(super) async fn stop_message_error_routes_for_domain(&self, domain: &DomainName) {
+    /// Ends every error route of `domain`, and answers the records of its emitters that a route had
+    /// taken and could no longer hand to its relay. The teardown's view of the graph leaves the
+    /// emitters out, and with them what their routes hold; every other node's entry counts it.
+    pub(super) async fn stop_message_error_routes_for_domain(
+        &self,
+        domain: &DomainName,
+    ) -> StopCuts {
+        let mut cuts = StopCuts::default();
         let keys = self
             .inner
             .message_error_routes
@@ -732,8 +755,16 @@ impl Runtime {
             nervix_primitives::task::consume_budget().await;
             if let Some((_, route)) = self.inner.message_error_routes.remove(&key) {
                 route.shutdown().await;
+                if key.node.kind == ModelKind::Emitter {
+                    cuts.add(
+                        key.node,
+                        StopCutKind::EmitterUndelivered,
+                        route.cut_records.load(Ordering::Acquire),
+                    );
+                }
             }
         }
+        cuts
     }
 }
 
@@ -852,6 +883,8 @@ mod tests {
                 )),
             },
             flush_policy,
+            cut_records: Arc::default(),
+            ending: false,
             pending: HashMap::default(),
         };
         let owner_task = task
@@ -1223,6 +1256,46 @@ mod tests {
             })
             .await
             .expect("relay owner should stop");
+    }
+
+    /// A teardown's view of the graph leaves the emitters out, and with them the records their error
+    /// routes hold. A route whose relay ended before it could hand such a record on therefore
+    /// answers it, and refuses it to its source.
+    #[nervix_primitives::test]
+    async fn an_ending_route_answers_the_emitter_records_its_relay_no_longer_takes() {
+        let cadence = RuntimeFlushPolicy::Each {
+            interval: Duration::from_secs(3600),
+            max_batch_size: u64::MAX,
+        };
+        let (task, owner_task) = test_task(
+            cadence,
+            RelayBoundaryFanout::direct_with_capacity(
+                NonZeroUsize::new(1).expect("non-zero test capacity"),
+            ),
+        );
+        let runtime = task.runtime.clone();
+        let plan = test_plan(task.route.clone(), task.target.clone(), cadence);
+        let worker = runtime.install_message_error_route(&plan);
+        let (delivery, completion) = test_delivery();
+        runtime
+            .buffer_message_error_delivery(&plan, &worker, delivery)
+            .await
+            .expect("the route buffers the record");
+        owner_task
+            .stop(crate::runtime::TaskStopWait::Finish {
+                report_after: Duration::from_secs(1),
+            })
+            .await
+            .expect("relay owner should stop");
+
+        let cuts = runtime
+            .stop_message_error_routes_for_domain(&task.route.domain)
+            .await;
+
+        let mut expected = StopCuts::default();
+        expected.add(task.route.node.clone(), StopCutKind::EmitterUndelivered, 1);
+        assert_eq!(cuts, expected);
+        assert!(matches!(completion.wait().await, AckOutcome::NoAck(_)));
     }
 
     #[nervix_primitives::test]
