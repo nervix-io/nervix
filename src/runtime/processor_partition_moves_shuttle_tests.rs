@@ -53,6 +53,7 @@ use crate::{
         DomainRoutingSnapshot, ExecutionRevision, NodeQuiesceWorkGuard, RelayPartitioning,
         RelayRecordBatch, ScheduledStateAssignment, ScheduledStateIdentity,
         parametrizer_partition::TestBranchPartition,
+        processor_branch_task::shutdown_all_processor_branches,
         test_fixtures::{
             domain, holder_start, inherited_tenant_key, install_test_domain_revision,
             install_unpaced_test_domain, junction_branch_template, named, place_test_units,
@@ -389,6 +390,31 @@ impl ClaimantUnit {
             }
         }
     }
+
+    /// Ends the save that runs, and then the unit's branches.
+    async fn stop(mut self) {
+        if self.save.runs() {
+            let saved = self.save.until_ended().await;
+            self.saved(saved);
+        }
+        join_branches(&self.context, &self.template, &mut self.instances).await;
+    }
+}
+
+/// Joins the branches of a unit while Shuttle can still schedule the tasks that share their locks.
+async fn join_branches(
+    context: &ProcessorRuntimeContext,
+    template: &BranchTemplate,
+    instances: &mut ProcessorBranches,
+) {
+    shutdown_all_processor_branches(
+        &context.runtime_handle,
+        &context.domain,
+        &template.owner.node.identifier,
+        template.parametrizer.as_ref(),
+        instances,
+    )
+    .await;
 }
 
 /// Two keys' claims bring their state at any moment relative to each other and to the saves of the
@@ -475,6 +501,7 @@ fn claims_racing_the_saves_of_their_lifecycle() {
                 "a claimed key's input did not run once and in arrival order"
             );
         }
+        unit.stop().await;
     });
 }
 
@@ -607,6 +634,7 @@ fn an_offered_key_racing_its_record_and_the_save_of_its_lifecycle() {
                 _ => panic!("the model sends the unit only offers and reports"),
             }
         }
+        unit.stop().await;
     });
 }
 
@@ -1071,6 +1099,7 @@ impl ClaimantUnit {
             }
             runs = runs || !self.ran.is_empty();
         }
+        self.stop().await;
     }
 }
 
@@ -1172,6 +1201,11 @@ fn an_older_record_racing_the_end_of_the_branch_that_moved() {
             }
         });
         holder.until_older_record_runs(asked, &older, &spared).await;
+        // The former unit has begun the branch again from the copy that nobody else needs.
+        let MovingUnit {
+            context, template, ..
+        } = &holder.moving;
+        join_branches(context, template, &mut holder.instances).await;
     });
 }
 

@@ -48,6 +48,8 @@ name = "nervix-execution"
 [[package]]
 checks = [
   "capability_publication::tests::shuttle_publication_racing_re_slicing_preserves_every_admitted_row_once",
+  "connection::announced::shuttle_checks::shuttle_a_moved_peers_announcement_ends_the_dials_to_its_earlier_address",
+  "connection::announced::shuttle_checks::shuttle_an_announcement_racing_the_failure_of_the_name_is_dialled",
   "connection::retained_slots_tests::shuttle_a_retained_pool_slot_claims_one_worker_and_retirement_is_final",
   "connection::relay_owner::tests::shuttle_peer_retirement_racing_runtime_admission_releases_the_exact_intake",
   "connection::relay_owner::tests::shuttle_a_wait_for_a_runs_end_is_never_missed_when_its_next_run_binds",
