@@ -336,7 +336,7 @@ impl FrameReader {
 
 /// Writes whole frames into one direction of a duplex stream.
 pub(super) struct FrameWriter {
-    stream: SendStream<Bytes>,
+    pub(super) stream: SendStream<Bytes>,
     send_progress: DuplexSendProgress,
 }
 
@@ -348,9 +348,9 @@ pub(super) struct OpeningFrameStream {
 }
 
 /// The two directions of a duplex stream the peer has accepted.
-struct OpenedDuplexStream {
-    writer: FrameWriter,
-    body: RecvStream,
+pub(super) struct OpenedDuplexStream {
+    pub(super) writer: FrameWriter,
+    pub(super) body: RecvStream,
 }
 
 impl FrameWriter {
@@ -856,7 +856,7 @@ impl ClientConnection {
 
     /// Open one ordered bidirectional frame stream. Both directions stay open until their owner
     /// half-closes them, so an idle stream is a live stream, not a stalled request.
-    async fn open_duplex_raw(
+    pub(super) async fn open_duplex_raw(
         &self,
         state: &TransportState,
         path: &str,

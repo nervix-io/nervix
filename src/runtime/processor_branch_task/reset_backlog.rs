@@ -313,7 +313,7 @@ impl ResetBacklog {
 
 /// Refuses input of a scope whose reset stopped before it was ready: its source sends it again.
 pub(super) fn refuse_stopped(input: ProcessorBranchInput) {
-    input.refuse(RESET_STOPPED);
+    input.return_to_source(RESET_STOPPED);
 }
 
 #[cfg(test)]

@@ -2544,6 +2544,10 @@ test-turmoil-sweep first="1000" count="64" budget_seconds="1500" filter="":
 test-vm *args:
     cargo test --package nervix-vm --lib -- {{ args }}
 
+# Run Roto column and function tests through the same host used by expression calls.
+test-roto *args:
+    cargo test --package nervix-roto --lib -- {{ args }}
+
 # Verify list shape semantics through the public graph and session subscription, including the
 # multidimensional ONNX mapping, without preparing unrelated host simulation packages.
 test-list-shapes *args: build-deps build-plexus-format build-test-cli build-deadlock-report
@@ -6357,6 +6361,11 @@ test-chaos-many-rows:
 test-chaos-crowded-links:
     PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts.chaos.tests.test_crowded_links
     bash scripts/chaos/tests/crowded-links-self-test.sh
+
+# Run the crowded-sender option checks, its record generator, its graph and placement, its readings of
+# the two small servers and its verdict without the other external harness checks.
+test-chaos-crowded-sender:
+    exec bash scripts/chaos/tests/crowded-sender-self-test.sh
 
 # Run the hostname-handover option checks, its record generator, its client's routes mode and its
 # verdict without the other external harness checks.

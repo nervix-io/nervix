@@ -73,7 +73,7 @@ impl FinalLifecycle {
 
 /// Refuses input whose key's claim did not settle before its unit ended: its source sends it again.
 fn refuse_unsettled_input(input: ProcessorBranchInput) {
-    input.refuse("the processor unit stopped before its key's claim settled");
+    input.return_to_source("the processor unit stopped before its key's claim settled");
 }
 
 #[cfg_attr(
@@ -1709,7 +1709,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     // So is input that waits for a reset the unit does not see end: the guest that would take it
     // starts in another unit, or once this one starts again.
     for input in reset_backlog.into_input() {
-        input.refuse("the processor unit stopped before its WASM state reset was ready");
+        input.return_to_source("the processor unit stopped before its WASM state reset was ready");
     }
     let final_lifecycle = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,

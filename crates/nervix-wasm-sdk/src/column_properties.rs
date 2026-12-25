@@ -13,9 +13,10 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    ArrayRef, BinaryArray, BooleanArray, DurationNanosecondArray, FixedSizeListArray, Float32Array,
-    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray, RecordBatch,
-    StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Decimal256Array, DurationNanosecondArray,
+    FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    ListArray, RecordBatch, StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array,
+    UInt32Array, UInt64Array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
@@ -23,7 +24,8 @@ use arrow_schema::{Field, Schema};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::WasmValues;
 use nervix_wasm_protocol::{
-    AckSidecar, AckToken, Envelope, OutputColumnRef, OutputRow, ProcessorType, RoutedOutput,
+    AckSidecar, AckToken, DecimalDigits, DecimalWidth, Envelope, OutputColumnRef, OutputRow,
+    ProcessorType, RoutedOutput,
 };
 
 use crate::{BranchContext, GuestContext, InputBatch, OutputEnvelope, ProcessorTypeArrow};
@@ -142,6 +144,41 @@ impl Columns<'_> {
                     ]))
                 )
             }
+            ProcessorType::Decimal(digits) => {
+                let values = validity
+                    .iter()
+                    .map(|valid| valid.then(|| self.0.decimal_value(*digits)));
+                let precision = digits.precision();
+                let scale = i8::try_from(digits.scale()).assured("decimal scale is at most 76");
+                match digits.width() {
+                    DecimalWidth::Bits128 => {
+                        let values = values
+                            .map(|value| {
+                                value.map(|value| {
+                                    value
+                                        .unscaled_i128()
+                                        .assured("this decimal width fits i128")
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        Arc::new(
+                            Decimal128Array::from(values)
+                                .with_precision_and_scale(precision, scale)
+                                .assured("the digits describe Decimal128"),
+                        )
+                    }
+                    DecimalWidth::Bits256 => {
+                        let values = values
+                            .map(|value| value.map(|value| value.unscaled()))
+                            .collect::<Vec<_>>();
+                        Arc::new(
+                            Decimal256Array::from(values)
+                                .with_precision_and_scale(precision, scale)
+                                .assured("the digits describe Decimal256"),
+                        )
+                    }
+                }
+            }
             ProcessorType::Array { element, len } => {
                 let width = usize::try_from(*len).assured("test widths are at most three");
                 let values = self.array(
@@ -191,8 +228,8 @@ impl Columns<'_> {
     fn batch(&mut self, rows: usize) -> RecordBatch {
         let mut fields = Vec::new();
         let mut columns = Vec::new();
-        for kind in 0..=WasmValues::VEC_KIND {
-            let ty = match kind {
+        let types = (0..=WasmValues::VEC_KIND)
+            .map(|kind| match kind {
                 WasmValues::ARRAY_KIND => ProcessorType::Array {
                     element: Box::new(ProcessorType::Vec {
                         element: Box::new(WasmValues::scalar(
@@ -210,7 +247,11 @@ impl Columns<'_> {
                     }),
                 },
                 _ => WasmValues::scalar(kind),
-            };
+            })
+            .collect::<Vec<_>>();
+        let narrow =
+            ProcessorType::Decimal(DecimalDigits::new(38, 2).assured("38 digits fit Decimal128"));
+        for (kind, ty) in types.into_iter().chain([narrow]).enumerate() {
             let optional = self.0.entropy().flag();
             let column = self.array(&ty, rows, optional);
             assert_eq!(

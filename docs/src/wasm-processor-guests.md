@@ -149,7 +149,7 @@ writes before its first `TO`, with operation `wasm`:
 | --- | --- |
 | A trap, including a Wasmtime call failure, or a callback that leaves the guest in its error state through the [global-error channel](#batch-envelope) | `INTERNAL` |
 | `MAX FUEL`, `MAX MEMORY` or `MAX TABLE ELEMENTS` exhausted | `LIMIT` |
-| Output the host refuses when it [validates a callback's output](#saves-and-acknowledgements) | `INTERNAL` |
+| An invalid output envelope, schema or acknowledgement sidecar | `INTERNAL` |
 | A guest instance that cannot be created, such as an initialization or restore the guest refuses | `INTERNAL` |
 
 The failure is offered once for each input the guest held, with that input readable as `input`;
@@ -341,15 +341,16 @@ never represented by an empty key.
 
 ```text
 "U8" | "I8" | "U16" | "I16" | "U32" | "I32" | "U64" | "I64"
-| "Bool" | "String" | "Bytes" | "Datetime" | "F32" | "F64" | "Duration"
+| "Bool" | "String" | "Bytes" | "Datetime" | "F32" | "F64" | "Duration" | "Decimal"
 ```
 
-Container variants use the nested `ProcessorType.element` table; arrays also
-set `array_len`:
+Container variants use the nested `ProcessorType.element` table. Arrays also set `array_len`.
+The decimal type carries its precision and scale in the same table.
 
 ```text
 ProcessorType { kind: Array, element: ProcessorType, array_len: u32 }
 ProcessorType { kind: Vec, element: ProcessorType }
+ProcessorType { kind: Decimal, decimal_precision: u8, decimal_scale: u8 }
 ```
 
 `Datetime` values are Arrow `Timestamp(Nanosecond)` values at the wire boundary.
@@ -359,21 +360,27 @@ ProcessorType { kind: Vec, element: ProcessorType }
 Treat nanosecond integers as a boundary format and convert them to your guest's
 typed timestamp or duration representation immediately after decoding. A guest returns a
 `DURATION` the same way, as a `Duration(Nanosecond)` column, and may declare one in a section of its
-[state description](#state-description). The protocol has no `DECIMAL` type yet, so a WASM processor
-whose input or output schema holds one, alone or as a list element, is refused when it is created,
-naming the field: `WASM processor 'scorer' in domain 'trading' cannot pass DECIMAL field 'price'
-to its guest: a WASM guest does not read or write a DECIMAL`.
+[state description](#state-description).
 
-Treat this as configuration for the branch. Store what you need in guest state; reject it only when the processor cannot run correctly.
+For `DECIMAL<p, s>`, precision `p` is the total number of digits and scale `s` is how many
+follow the point. Precision ranges from 1 to 76 and scale from 0 through precision. Arrow carries
+the exact signed integer coefficient in a `Decimal128(p, s)` array through 38 digits and a
+`Decimal256(p, s)` array above 38. The coefficient for `19.99` at scale 2 is `1999`. A guest
+receives the same type in a list element and returns both widths with their declared scale and
+precision, including nulls where the field is optional.
+
+Treat these schema declarations as configuration for the branch. Store the configuration you need
+in guest state. Reject a declaration if the processor cannot run correctly with it.
 
 ## Batch Envelope
 
 Every input, output, init, or bundled guest-state payload is one size-prefixed
-FlatBuffer. Its root is the `Message` union and its file identifier is `NVWZ`.
-The identifier names the protocol's version: a change to the guest ABI, such as a new
-`ProcessorTypeKind`, moves it. A guest built against an earlier identifier rejects the host's first
-message, and the host rejects every message such a guest sends, each with the identifier error;
-neither side reads the earlier form. Rebuild the guest against the current SDK or schema.
+FlatBuffer. Its root is the `Message` union and its file identifier is `NVXA`.
+The identifier names the protocol's version. A change to the guest ABI, such as a new
+`ProcessorTypeKind`, moves it. The SDK refuses initialization if the host's first message has
+an identifier different from the one the guest was built with. The host rejects any emitted
+message whose identifier differs from the current one. Rebuild the guest against the current SDK
+or schema.
 The ABI size and internal size prefix must agree exactly. Arrow IPC payloads
 are FlatBuffers byte vectors. Generated Rust and Go accessors return slices
 into the FlatBuffer, avoiding a deserialization copy. Crossing WebAssembly
@@ -548,8 +555,15 @@ The sidecars must be internally consistent:
 It is valid to carry the same input token into more than one emitted row,
 routed output, or output group. The host keeps attached child guards and
 resolves the original guard only after all derived deliveries complete. All
-output groups from one callback are validated together; no output is dispatched
-and no terminal decision is applied if any routed output is invalid.
+output groups from one callback are checked together for structural, schema and token errors
+before the host dispatches a row or applies a terminal decision.
+
+A generated decimal value can have more digits than its Arrow type declares. For example,
+`1000.00` cannot fit a field declared as `DECIMAL<5, 2>`. The host offers that row to the
+destination's `ON VALIDATION ERROR` arms with operation `wasm` and the field name. This applies
+even when the guest publishes a single output. Other rows and destinations continue. If the row
+names a source token, the arms can read its original input. Without a source token, the arms have
+the row's branch, timestamps and error details.
 
 For input references, Nervix retains the original input Arrow batch while its
 tokens are live. Identity selections reuse the source `ArrayRef`, contiguous
@@ -782,12 +796,12 @@ handles one callback at a time, in this order:
 
 1. Nervix runs the callback with its execution snapshot and reads every output group the guest
    emits.
-2. It validates the callback's output as a whole. Output that fails validation dispatches nothing,
-   and every input the branch holds is offered to the processor's own error arms instead.
-3. It dispatches the output rows to their relays, negatively acknowledges the `nacked` inputs, and
-   offers `message_errors` to the route's error arms. It holds back the success
-   of every other input the callback decided: inputs carried into output rows, `acked` inputs,
-   and handled message errors.
+2. It checks the structure, schemas and tokens of the callback's output as a whole. A failure
+   at this step sends every input the branch holds to the processor's own error arms.
+3. It dispatches valid output rows to their relays, negatively acknowledges the `nacked` inputs,
+   and offers `message_errors` and rows with oversized decimals to their route's arms.
+   It holds back the success of inputs carried into output rows, `acked` inputs, and inputs
+   whose message errors were handled.
 4. It saves the guest with `nervix_dump_state`. The bytes the guest returned become the branch's
    **newest save** under the branch's next revision, which is what a recreated instance restores.
    While the guest saves, Nervix reports the inputs it holds back alive to their ingestor, so an
@@ -1129,6 +1143,29 @@ tags. In particular, an input reference to column zero must set the generated
 column index to `0`. The same filter contract applies in Go: preserve the
 complete row sidecar for rows you emit, add dropped rows to `Acked`, and add
 rejected rows to `Nacked` with a reason.
+
+Use the declared digits to choose an exact Go Arrow decimal type when reading or building a
+decimal column. Given a generated `ProcessorType` whose kind is `Decimal`, the mapping is:
+
+```go
+func decimalArrowType(field *nervixwasm.ProcessorType) (arrow.DataType, bool) {
+    precision := int32(field.DecimalPrecision())
+    scale := int32(field.DecimalScale())
+    if precision < 1 || precision > 76 || scale > precision {
+        return nil, false
+    }
+    if precision <= 38 {
+        return &arrow.Decimal128Type{Precision: precision, Scale: scale}, true
+    }
+    return &arrow.Decimal256Type{Precision: precision, Scale: scale}, true
+}
+```
+
+Keep the values in Arrow's integer decimal types when computing with them. When forwarding an
+unchanged field, the Go reference guest matches its name, exact type and nullability in branch
+metadata and emits an input reference. A one-column destination of the first input's type and
+nullability receives that first input column under its destination name. Input references also
+preserve lists of decimals.
 
 Build with TinyGo's non-WASI `wasm-unknown` target; standard Go only produces
 `js/wasm` and `wasip1/wasm` modules. TinyGo compiles against the standard library
