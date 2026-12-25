@@ -215,7 +215,7 @@ Feature: Relay capacity
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE;
+        FLUSH EACH 1m MAX BATCH SIZE 1B;
 
       CREATE ZEROMQ PUSH EMITTER zeromq_capacity_shrink_out FROM notifications TO zeromq_capacity_shrink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
@@ -251,7 +251,20 @@ Feature: Relay capacity
       """
       {"seq":4}
       """
-    Then node "{{relay_capacity_owner}}" observability metric "nervix_messages_total" with labels eventually equals 3
+    And http payload is posted to node "node-1" with host "http-{{test_id}}-shrink.example.com" path "/relay-capacity-shrink"
+      """
+      {"seq":5}
+      """
+    # The emitter holds the first record and the relay's three places hold the next three. The fifth
+    # waits for a place with its sender.
+    Then node "{{relay_capacity_owner}}" observability metric "nervix_messages_total" with labels eventually equals 4
+      """
+      target_kind="RELAY"
+      target="notifications"
+      direction="received"
+      relay="notifications"
+      """
+    And cluster observability metric "nervix_messages_total" with labels stays at most 4 for "1s"
       """
       target_kind="RELAY"
       target="notifications"
@@ -269,6 +282,7 @@ Feature: Relay capacity
       "seq":2
       "seq":3
       "seq":4
+      "seq":5
       """
 
     Examples:
