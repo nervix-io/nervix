@@ -361,51 +361,7 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
         .validate_batch()
         .map_err(|error| invalid(error.current_context().to_string()))?;
     validate_emitter_envelope_declaration(domain, identifier, emitter)?;
-
-    if let Some(retry) = emitter.connector.publishing().retry_policy() {
-        let pacing = &retry.pacing;
-        let backoff = parse_duration_text(&pacing.backoff).map_err(|error| {
-            invalid(format!(
-                "invalid MODE RETRY POLICY BACKOFF '{}': {error}",
-                pacing.backoff
-            ))
-        })?;
-        let max_backoff = parse_duration_text(&pacing.max_backoff).map_err(|error| {
-            invalid(format!(
-                "invalid MODE RETRY POLICY MAX '{}': {error}",
-                pacing.max_backoff
-            ))
-        })?;
-        if backoff.is_zero() {
-            return Err(invalid(
-                "MODE RETRY POLICY BACKOFF must be greater than zero".to_string(),
-            ));
-        }
-        if max_backoff < backoff {
-            return Err(invalid(format!(
-                "MODE RETRY POLICY MAX '{}' must be at least BACKOFF '{}'",
-                pacing.max_backoff, pacing.backoff
-            )));
-        }
-        // `GIVE UP AFTER 0s` is a limit too: the emitter never retries.
-        if let Some(give_up_after) = &retry.give_up_after {
-            parse_duration_text(give_up_after).map_err(|error| {
-                invalid(format!(
-                    "invalid MODE RETRY POLICY GIVE UP AFTER '{give_up_after}': {error}"
-                ))
-            })?;
-        }
-    }
-
-    if let Some(timeout) = emitter.connector.publishing().ack_timeout() {
-        let timeout = parse_duration_text(timeout)
-            .map_err(|error| invalid(format!("invalid MODE ACK TIMEOUT '{timeout}': {error}")))?;
-        if timeout.is_zero() {
-            return Err(invalid(
-                "MODE ACK TIMEOUT must be greater than zero".to_string(),
-            ));
-        }
-    }
+    validate_emitter_publishing_durations(domain, identifier, emitter)?;
 
     match emitter.connector.as_ref() {
         EmitterEntity::Sqs(SqsEmitter::Queue(SqsQueueEmitter {
@@ -454,6 +410,69 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
     }
 
     validate_emitter_value_keys(domain, identifier, emitter)?;
+    Ok(())
+}
+
+/// Validates the durations declared in an emitter's `MODE` retry policy and acknowledgement
+/// timeout, when the entity carries them.
+fn validate_emitter_publishing_durations(
+    domain: &DomainName,
+    identifier: &ModelName,
+    emitter: &CreateEmitter,
+) -> Result<(), Report<RegistryError>> {
+    let invalid = |reason: String| {
+        Report::new(RegistryError::InvalidModel {
+            domain: domain.as_str().to_string(),
+            identifier: identifier.as_str().to_string(),
+            reason,
+        })
+    };
+
+    if let Some(retry) = emitter.connector.publishing().retry_policy() {
+        let pacing = &retry.pacing;
+        let backoff = parse_duration_text(&pacing.backoff).map_err(|error| {
+            invalid(format!(
+                "invalid MODE RETRY POLICY BACKOFF '{}': {error}",
+                pacing.backoff
+            ))
+        })?;
+        let max_backoff = parse_duration_text(&pacing.max_backoff).map_err(|error| {
+            invalid(format!(
+                "invalid MODE RETRY POLICY MAX '{}': {error}",
+                pacing.max_backoff
+            ))
+        })?;
+        if backoff.is_zero() {
+            return Err(invalid(
+                "MODE RETRY POLICY BACKOFF must be greater than zero".to_string(),
+            ));
+        }
+        if max_backoff < backoff {
+            return Err(invalid(format!(
+                "MODE RETRY POLICY MAX '{}' must be at least BACKOFF '{}'",
+                pacing.max_backoff, pacing.backoff
+            )));
+        }
+        // `GIVE UP AFTER 0s` is a limit too: the emitter never retries.
+        if let Some(give_up_after) = &retry.give_up_after {
+            parse_duration_text(give_up_after).map_err(|error| {
+                invalid(format!(
+                    "invalid MODE RETRY POLICY GIVE UP AFTER '{give_up_after}': {error}"
+                ))
+            })?;
+        }
+    }
+
+    if let Some(timeout) = emitter.connector.publishing().ack_timeout() {
+        let timeout = parse_duration_text(timeout)
+            .map_err(|error| invalid(format!("invalid MODE ACK TIMEOUT '{timeout}': {error}")))?;
+        if timeout.is_zero() {
+            return Err(invalid(
+                "MODE ACK TIMEOUT must be greater than zero".to_string(),
+            ));
+        }
+    }
+
     Ok(())
 }
 
@@ -2462,3 +2481,7 @@ mod syslog_tests;
 #[cfg(test)]
 #[path = "connector_http_tests.rs"]
 mod http_tests;
+
+#[cfg(test)]
+#[path = "connector_prometheus_tests.rs"]
+mod prometheus_tests;

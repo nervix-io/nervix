@@ -134,11 +134,7 @@ fn destination(entity: &EmitterEntity) -> EmitterDestinationDraft {
         EmitterEntity::MySql(MySqlEmitter::Table(value)) => {
             draft.locator = value.table.to_string();
             draft.values = mappings(&value.values);
-            draft.conflict = match value.conflict_action {
-                MySqlConflictAction::None => ConflictDraft::None,
-                MySqlConflictAction::DoNothing => ConflictDraft::DoNothing,
-                MySqlConflictAction::DoUpdate => ConflictDraft::DoUpdate,
-            };
+            mysql_conflict(&mut draft, &value.conflict_action);
         }
         EmitterEntity::MongoDb(MongoDbEmitter::Collection(value)) => {
             draft.locator = value.collection.to_string();
@@ -156,18 +152,30 @@ fn destination(entity: &EmitterEntity) -> EmitterDestinationDraft {
             draft.max_commit_size = value.max_commit_size.to_string();
         }
         EmitterEntity::Prometheus(PrometheusEmitter::Exposition(value)) => {
-            draft.metric_name = value.metric.name.to_string();
-            draft.metric_help = value.metric.help.clone();
-            draft.metric_kind = Some(match value.metric.kind {
-                PrometheusMetricKind::Counter => MetricChoice::Counter,
-                PrometheusMetricKind::Gauge => MetricChoice::Gauge,
-            });
-            draft.max_series = value.max_series.to_string();
-            draft.values = mappings(&value.values);
-            draft.labels = mappings(&value.labels);
+            prometheus_exposition(&mut draft, value);
         }
     }
     draft
+}
+
+fn mysql_conflict(draft: &mut EmitterDestinationDraft, value: &MySqlConflictAction) {
+    draft.conflict = match value {
+        MySqlConflictAction::None => ConflictDraft::None,
+        MySqlConflictAction::DoNothing => ConflictDraft::DoNothing,
+        MySqlConflictAction::DoUpdate => ConflictDraft::DoUpdate,
+    };
+}
+
+fn prometheus_exposition(draft: &mut EmitterDestinationDraft, value: &PrometheusExpositionEmitter) {
+    draft.metric_name = value.metric.name.to_string();
+    draft.metric_help = value.metric.help.clone();
+    draft.metric_kind = Some(match value.metric.kind {
+        PrometheusMetricKind::Counter => MetricChoice::Counter,
+        PrometheusMetricKind::Gauge => MetricChoice::Gauge,
+    });
+    draft.max_series = value.max_series.to_string();
+    draft.values = mappings(&value.values);
+    draft.labels = mappings(&value.labels);
 }
 
 fn postgres_conflict(draft: &mut EmitterDestinationDraft, value: &PostgresConflictAction) {

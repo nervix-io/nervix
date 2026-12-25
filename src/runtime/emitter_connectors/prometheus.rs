@@ -49,7 +49,10 @@ impl EmitterComposition for PrometheusExpositionStartPlan {
                 )),
             );
         };
-        Ok(unit.context.emitter_host_with_exposition_registry(registry))
+        Ok(EmitterHost::with_exposition_registry(
+            unit.context.clone(),
+            registry,
+        ))
     }
 
     fn connector_plan(
@@ -84,5 +87,21 @@ impl PrometheusExpositionStartPlan {
             value_column: 0,
             label_columns,
         }
+    }
+}
+
+/// Resolves the endpoint's Prometheus exposition registry when `connector` is a Prometheus
+/// exposition emitter.
+pub(in crate::runtime) fn resolve_exposition_registry(
+    connector: &EmitterConnectorPlan,
+    endpoint_routes: &HashMap<EndpointName, EndpointRoute>,
+) -> Option<StdArc<prometheus::Registry>> {
+    let EmitterConnectorPlan::Prometheus(PrometheusEmitterPlan::Exposition(exposition)) = connector
+    else {
+        return None;
+    };
+    match endpoint_routes.get(&exposition.endpoint) {
+        Some(route) => route.kind.prometheus_registry().cloned(),
+        None => None,
     }
 }
