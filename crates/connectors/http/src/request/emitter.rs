@@ -42,6 +42,11 @@
     )
 )]
 
+impl nervix_connector::ConnectorDeclarations for HttpRequestEmitter {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        http_decl::HttpDeclarations::DEFINED_NAMES;
+}
+
 impl nervix_connector::EmitterConnector for HttpRequestEmitter {
     const KIND: nervix_models::EmitterEntityKind = Self::KIND;
     type Plan = HttpRequestEmitterConfig;
@@ -73,12 +78,13 @@ use meticulous::OptionExt as _;
 #[cfg(test)]
 use nervix_connector::HttpRequestEmitter as _;
 use nervix_connector::{
-    BodyChunk, BoundedBody, ClientPlaces, ConfiguredDeadline, DeclaredProxy, EmitterFinish,
-    EmitterFinishResult, EmitterHost, EmitterHttpRequest, EmitterLifecycle, EmitterOpenError,
-    EmitterRecordId, EmitterStartResult, EmitterWriteError, EmitterWriteResult, HeldLine,
-    Http2Windows, HttpClientConfig, OutwardTlsPolicy, PerRecordOutcome, PooledClientLease,
-    RustlsClientConfigProvider, physical_time::actual_utc_now,
+    BodyChunk, BoundedBody, ClientConfigReader, ClientPlaces, ConfiguredDeadline, DeclaredProxy,
+    EmitterFinish, EmitterFinishResult, EmitterHost, EmitterHttpRequest, EmitterLifecycle,
+    EmitterOpenError, EmitterRecordId, EmitterStartResult, EmitterWriteError, EmitterWriteResult,
+    HeldLine, Http2Windows, HttpClientConfig, OutwardTlsPolicy, PerRecordOutcome,
+    PooledClientLease, RustlsClientConfigProvider, physical_time::actual_utc_now,
 };
+use nervix_connector_http_declarations as http_decl;
 use nervix_dns::{AddressAttempt, DnsResolver, LookupShare, OperationBudget};
 use nervix_execution::Executor;
 use nervix_models::{
@@ -165,13 +171,13 @@ struct SentHead {
 }
 
 impl SentHead {
-    /// `head` with its declared fields rendered from `config` and held to `limits`.
+    /// `head` with its declared fields rendered from `reader` and held to `limits`.
     fn open(
         head: HttpRequestHead,
-        config: &[ClientConfigEntry],
+        reader: ClientConfigReader<'_>,
         limits: HttpHeaderLimits,
     ) -> EmitterStartResult<Self> {
-        let headers = declared_headers(&head.headers, config, limits).change_context(
+        let headers = declared_headers(&head.headers, reader, limits).change_context(
             EmitterOpenError::InvalidConfiguration {
                 connector: HTTP.keyword(),
             },
@@ -458,33 +464,36 @@ impl HttpRequestEmitter {
         tls_policy: &OutwardTlsPolicy,
         executor: Executor,
     ) -> EmitterStartResult<Self> {
-        let head = SentHead::open(config.head, &config.config, config.header_limits)?;
+        let reader =
+            ClientConfigReader::for_connector::<http_decl::HttpDeclarations>(&config.config);
+        let head = SentHead::open(config.head, reader, config.header_limits)?;
         let arms = ResponseArms::open(config.responses, None, executor).change_context(
             EmitterOpenError::InvalidConfiguration {
                 connector: HTTP.keyword(),
             },
         )?;
-        let transport = ClientTransport::declared(&config.config).change_context(
+        let transport = ClientTransport::declared(reader).change_context(
             EmitterOpenError::InvalidConfiguration {
                 connector: HTTP.keyword(),
             },
         )?;
-        let idle = ConfiguredDeadline::idle(&config.config).change_context(
+        let idle = ConfiguredDeadline::idle(reader).change_context(
             EmitterOpenError::InvalidConfiguration {
                 connector: HTTP.keyword(),
             },
         )?;
-        let proxy = HttpClientConfig::new(&config.config, HTTP.keyword(), &dns, tls_policy)
+        let proxy = HttpClientConfig::new(reader, HTTP.keyword(), &dns, tls_policy)
+            .with_proxy(&http_decl::PROXY)
             .proxy()
             .change_context(EmitterOpenError::InvalidConfiguration {
                 connector: HTTP.keyword(),
             })?;
-        let http2_windows = Http2Windows::read(&config.config, HTTP.keyword()).change_context(
+        let http2_windows = Http2Windows::read(reader, HTTP.keyword()).change_context(
             EmitterOpenError::InvalidConfiguration {
                 connector: HTTP.keyword(),
             },
         )?;
-        let tls = RustlsClientConfigProvider::new(&config.config, tls_policy)
+        let tls = RustlsClientConfigProvider::new(reader, tls_policy)
             .build_with_default_roots()
             .change_context(EmitterOpenError::InvalidConfiguration {
                 connector: HTTP.keyword(),
