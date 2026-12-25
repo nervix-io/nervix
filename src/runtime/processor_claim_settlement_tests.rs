@@ -39,7 +39,6 @@ use crate::runtime::{
     branch_lru_state::BranchLruSnapshotError,
     branch_runtime::persist_branch_lru_snapshot,
     claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
-    entity_drop::DiscardedWorkCounts,
     partition_claims::{CatalogedKey, ForgetPage, ReadCatalog, UnitPartitionTransition},
     partition_holdings::HolderReply,
     processor_branch_task::ProcessorBranchInput,
@@ -687,24 +686,6 @@ async fn report(processor: &RunningProcessor, progress: ClaimProgress) {
         .send(ProcessorNodeCommand::PartitionClaim(progress))
         .await
         .expect("the unit takes the report");
-}
-
-/// Drops the unit, which ends at once and releases every input it holds as done.
-async fn drop_unit(processor: RunningProcessor) {
-    let (response, released) = oneshot::channel::<DiscardedWorkCounts>();
-    processor
-        .commands
-        .send(ProcessorNodeCommand::Discard { response })
-        .await
-        .expect("the processor takes its drop");
-    timeout(WAIT, released)
-        .await
-        .expect("a drop waits for nothing its claims wait for")
-        .expect("the processor keeps its response");
-    timeout(WAIT, processor.task)
-        .await
-        .expect("the processor task stops")
-        .expect("the processor task joins");
 }
 
 /// The claims of a unit whose loop the test runs itself, one step at a time.
@@ -2213,7 +2194,7 @@ async fn a_dropped_unit_releases_the_input_of_a_claim_that_waits_for_its_lifecyc
     .await;
     let held = unit.install_while_its_save_waits(&processor, &beta).await;
 
-    drop_unit(processor).await;
+    processor.discard().await;
     assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
     // A save that still waited would take its place as soon as there is room.
     held.release();

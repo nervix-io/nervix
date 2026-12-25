@@ -1229,14 +1229,14 @@ fn a_unit_handed_over_during_a_reset_hands_over_the_branches_it_covers() {
     });
 }
 
-/// A drop destroys what its unit holds. A row that waits for a reset is released as done, like every
-/// other row of the unit.
+/// A drop also tells its unit that it ends, but destroys what the unit holds. So a row that waits for
+/// a reset is not refused: it is released as done, like every other row of the unit.
 #[test]
 fn a_unit_dropped_during_a_reset_releases_the_rows_that_wait_for_it() {
     on_a_node_worker_stack(async {
         let (unit, waiting) = unit_with_a_prepared_reset().await;
 
-        drop_unit(unit.processor).await;
+        unit.processor.discard().await;
 
         assert_eq!(ack_outcome(waiting).await, AckOutcome::Ack);
     });

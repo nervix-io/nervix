@@ -752,7 +752,8 @@ gate behind it. An ingestor with acknowledgements sends the refused input again.
 
 An owner that ends during a reset refuses the input that waits in the same way, for example when its
 node stops or a forced recovery has given the unit to another node. It does so as soon as it learns
-that it ends, because its node goes on with the reset only after the change that ends it.
+that it ends, because its node goes on with the reset only after the change that ends it. Dropping
+the processor releases that input as done, like everything else the processor holds.
 
 What waits is bounded by what the relays keep. Once as many batches wait as the processor's input
 relays may buffer for the unit (their `CAPACITY`), the owner leaves all further input in the relays

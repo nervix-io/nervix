@@ -536,7 +536,7 @@ async fn a_unit_frozen_by_a_planned_move_takes_no_offered_key() {
         PartitionKeyOfferEnd::Keep,
         "the unit took the key up, and its claim failed without a holder"
     );
-    drop_unit(processor).await;
+    processor.discard().await;
 }
 
 /// The unit's task takes no key while its domain is paused, and takes it once the domain runs.
@@ -572,5 +572,5 @@ async fn a_unit_of_a_paused_domain_takes_no_offered_key() {
         PartitionKeyOfferEnd::Keep,
         "the unit took the key up, and its claim failed without a holder"
     );
-    drop_unit(processor).await;
+    processor.discard().await;
 }

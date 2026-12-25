@@ -1457,8 +1457,8 @@ Reset](./wasm-state.md#input-during-a-reset) says what a user sees of this.
   waits then is refused, since the guest that would take it starts elsewhere. A drop releases both as
   done. A schedule swap that ends the unit [first waits until it holds
   nothing](#the-holds-of-a-schedule-swap), and its node applies the reset's next phase only after the
-  swap. So once the unit learns that it ends, the loop treats the reset like one that has stopped, and
-  refuses that input at once.
+  swap. So once a swap has told the unit that it ends, the loop treats the reset like one that has
+  stopped, and refuses that input at once.
 
 ## Mutable Execution State
 

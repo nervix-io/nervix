@@ -74,6 +74,7 @@ struct OpenWindowFixture {
 struct RunningProcessor {
     commands: mpsc::Sender<ProcessorNodeCommand>,
     reads: mpsc::Sender<ProcessorUnitRead>,
+    course: watch::Sender<UnitCourse>,
     tenure: watch::Sender<UnitTenure>,
     restore: watch::Receiver<UnitRestore>,
     shutdown: watch::Sender<bool>,
@@ -516,8 +517,10 @@ impl OpenWindowFixture {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (commands, command_rx) = mpsc::channel(1);
         let (reads, read_rx) = mpsc::channel(1);
+        let (course, course_rx) = watch::channel(UnitCourse::RunsOn);
         let (tenure, tenure_rx) = watch::channel(UnitTenure::Stays);
         let mut context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+        context.course = course_rx;
         context.tenure = tenure_rx;
         let (restore_tx, restore) = watch::channel(UnitRestore::Pending);
         let claim_reports = if in_transition {
@@ -545,6 +548,7 @@ impl OpenWindowFixture {
         RunningProcessor {
             commands,
             reads,
+            course,
             tenure,
             restore,
             shutdown,
@@ -631,22 +635,41 @@ impl RunningProcessor {
 
     /// Has the processor hand its branches over through the handle a swap does it by.
     async fn handoff(self) -> Vec<ProcessorBranchHandoff> {
+        self.end_by(ScheduledNodeTask::handoff).await
+    }
+
+    /// Drops the processor through the handle a drop does it by. It ends at once and releases every
+    /// input it holds as done.
+    async fn discard(self) {
+        self.end_by(ScheduledNodeTask::discard).await;
+    }
+
+    /// Has `end` end the processor through its handle, and returns what the processor leaves.
+    async fn end_by<T>(
+        self,
+        end: impl AsyncFnOnce(
+            ScheduledNodeTask,
+        ) -> error_stack::Result<
+            T,
+            crate::runtime::scheduled_node::ScheduledNodeHandoffError,
+        >,
+    ) -> T {
         let unit = ScheduledNodeTask {
             commands: self.commands,
             reads: self.reads,
             restore: self.restore,
             change_turn: crate::runtime::state_change::ChangeTurn::default(),
             claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
-            course: watch::channel(UnitCourse::RunsOn).0,
+            course: self.course,
             tenure: self.tenure,
             task: self.task,
         };
-        let handoffs = timeout(WAIT, unit.handoff())
+        let left = timeout(WAIT, end(unit))
             .await
-            .expect("the processor hands its branches over and stops")
-            .expect("the processor answers its handoff and joins");
+            .expect("the processor ends, whatever its input waits for")
+            .expect("the processor answers what ends it and joins");
         drop(self.shutdown);
-        handoffs
+        left
     }
 
     async fn stop(self) {

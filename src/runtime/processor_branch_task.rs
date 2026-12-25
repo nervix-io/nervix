@@ -383,8 +383,9 @@ pub(in crate::runtime) struct ProcessorRuntimeContext {
     /// they stop.
     pub(super) course: watch::Receiver<UnitCourse>,
     /// What the unit's handle told it of its end and of its state. The unit reads it where it
-    /// cannot take a command, while a batch in its hands waits for the owner of its partition, and
-    /// before each batch. A branch reads it before each save of its WASM guest.
+    /// cannot take a command, while a batch in its hands waits for the owner of its partition, while
+    /// input waits for a WASM state reset, and before each batch. A branch reads it before each save
+    /// of its WASM guest.
     pub(super) tenure: watch::Receiver<UnitTenure>,
 }
 
@@ -410,6 +411,21 @@ impl ProcessorRuntimeContext {
             domain,
             course,
             tenure,
+        }
+    }
+
+    /// Whether the unit ends, and has to hold nothing by then. A drop asks that of no unit: it
+    /// destroys the unit with all it holds.
+    fn has_to_empty(&self) -> bool {
+        UnitTenure::ends(&self.tenure) && UnitCourse::current(&self.course) != UnitCourse::Dropped
+    }
+
+    /// Returns once the unit [has to empty](Self::has_to_empty). A dropped unit never has to, and
+    /// takes the command that destroys it instead.
+    async fn until_it_has_to_empty(&self) {
+        UnitTenure::until_it_ends(&self.tenure).await;
+        if UnitCourse::current(&self.course) == UnitCourse::Dropped {
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -570,7 +586,7 @@ enum UnitEvent {
     /// ended its task as it shut down.
     LifecycleSaved(Option<LifecycleSaveEnd>),
     /// The unit has to look for the gate of the WASM state reset that reached it: it has not yet, or
-    /// the gate it found opened. Or it learned that it ends, and waits for no reset any more.
+    /// the gate it found opened. Or it has to empty, and waits for no reset any more.
     ResetGate,
     /// A claim report that waited for a WASM state reset can go on.
     DueClaim,

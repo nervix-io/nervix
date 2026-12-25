@@ -777,7 +777,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     }
                     () = until_input_asks_again(&mut resting, &restore_context.tenure, &stop),
                         if resting.is_some() => UnitEvent::AskAgain,
-                    () = UnitTenure::until_it_ends(&restore_context.tenure),
+                    () = restore_context.until_it_has_to_empty(),
                         if reset_backlog.watches_gate(reset_cover) => UnitEvent::ResetGate,
                     () = reset_backlog.until_gate_opens(),
                         if reset_backlog.watches_gate(reset_cover) => UnitEvent::ResetGate,
@@ -890,9 +890,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 let Some(scope) = reset_cover.fenced() else {
                     continue;
                 };
-                // The change that ends a unit waits until the unit holds nothing, and its node goes
-                // on with the reset only after that change. So a unit that ends waits for no reset.
-                let gate = if UnitTenure::ends(&restore_context.tenure) {
+                // The change that ends the unit waits until the unit holds nothing, and its node
+                // goes on with the reset only after that change. So the unit waits for no reset.
+                let gate = if restore_context.has_to_empty() {
                     None
                 } else {
                     nervix_primitives::expect_lint!(
