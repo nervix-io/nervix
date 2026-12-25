@@ -69,15 +69,16 @@ impl ThreadCount {
     }
 
     fn of(counter: ThreadLocal<u64>) -> Self {
-        Self {
-            counter,
-            before: counter.get(),
-        }
+        // SAFETY: The calling thread just acquired its own counter for this measurement.
+        let before = unsafe { counter.get() };
+        Self { counter, before }
     }
 
     fn bytes(&self) -> u64 {
-        self.counter
-            .get()
+        // SAFETY: ThreadLocal cannot leave its owning thread. The load or inference job reads
+        // the counter before its synchronous work returns and before thread-local cleanup.
+        let after = unsafe { self.counter.get() };
+        after
             .checked_sub(self.before)
             .assured("jemalloc only raises a thread's counters")
     }

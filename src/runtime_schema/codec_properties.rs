@@ -20,6 +20,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use apache_avro::reader::datum::GenericDatumReader;
 use arrow_array::{ArrayRef, Decimal128Array, Decimal256Array, RecordBatch};
 use bigdecimal::{
     BigDecimal,
@@ -605,7 +606,10 @@ fn assert_native_decimal(
             }))
             .assured("the independent Avro schema is valid");
             let mut input = payload;
-            let value = apache_avro::from_avro_datum(&schema, &mut input, None)
+            let value = GenericDatumReader::builder(&schema)
+                .build()
+                .assured("the independent Avro schema resolves")
+                .read_value(&mut input)
                 .assured("Avro reads its native decimal record");
             let apache_avro::types::Value::Record(fields) = value else {
                 panic!("expected an Avro record");
@@ -1159,7 +1163,10 @@ fn foreign_payload(case: &CodecCase, value: &JsonValue) -> Vec<u8> {
                     .assured("every field of the wire schema is in the value");
                 ordered.push(fields.swap_remove(position));
             }
-            apache_avro::to_avro_datum(&wire.schema, apache_avro::types::Value::Record(ordered))
+            apache_avro::writer::datum::GenericDatumWriter::builder(&wire.schema)
+                .build()
+                .assured("the generated wire schema resolves")
+                .write_value_to_vec(apache_avro::types::Value::Record(ordered))
                 .assured("the value matches the codec's Avro schema")
         }
     }

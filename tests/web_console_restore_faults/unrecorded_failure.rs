@@ -93,9 +93,9 @@ async fn then_later_failure_is_substituted(world: &mut ScenarioWorld, placeholde
                 if let RestoreDisposition::Outcome(outcome) = &reply.disposition {
                     assert_eq!(outcome.execution_reference, start.execution_reference);
                     if matches!(outcome.disposition, CommandDisposition::OutcomeUnknown(_)) {
-                        page.evaluate::<_, ()>(
+                        page.evaluate::<()>(
                             "(count) => window.__nervixRestoreFault.loseNextReply(count)",
-                            Some(&inspected_lost_replies),
+                            inspected_lost_replies,
                         )
                         .await
                         .assured("the bounded peer advances past an uncertain lost reply");
@@ -134,9 +134,9 @@ async fn then_later_failure_is_substituted(world: &mut ScenarioWorld, placeholde
     .assured("the typed failure fits the normal frame limit");
     let codec = ServerRestoreWebSocketCodec::new(SessionLimits::DEFAULT);
     let bytes = Vec::from(codec.encode(replacement));
-    page.evaluate::<_, ()>(
+    page.evaluate::<()>(
         "(bytes) => window.__nervixRestoreFault.refuseNext(bytes)",
-        Some(&bytes),
+        bytes,
     )
     .await
     .assured("the bounded peer substitutes the later failure once");

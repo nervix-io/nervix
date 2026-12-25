@@ -22,7 +22,7 @@ use nervix_connector::{
     HeldBytes, HeldLine,
 };
 use nervix_models::OTEL_EXPORT_RESPONSE_BYTES;
-use otel_prost::bytes::{BufMut as _, Bytes};
+use prost::bytes::{BufMut as _, Bytes};
 use reqwest::{
     Client as HttpClient, Response as HttpResponse,
     header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap},

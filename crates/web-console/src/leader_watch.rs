@@ -250,7 +250,7 @@ mod tests {
             let watch = LeaderWatch::new(None);
             let mut follower = watch.follow();
             let pauses = Pauses::default();
-            let mut waiting = Box::pin(follower.leader(|| pauses.arm()));
+            let mut waiting = std::pin::pin!(follower.leader(|| pauses.arm()));
             assert!(waiting.as_mut().now_or_never().is_none());
             assert_eq!(
                 pauses.armed.get(),
@@ -283,7 +283,7 @@ mod tests {
             watch.no_leader_known();
             let mut follower = watch.follow();
             let pauses = Pauses::default();
-            let mut waiting = Box::pin(follower.leader(|| pauses.arm()));
+            let mut waiting = std::pin::pin!(follower.leader(|| pauses.arm()));
             assert!(waiting.as_mut().now_or_never().is_none());
             watch.no_leader_known();
             assert!(waiting.as_mut().now_or_never().is_none());
@@ -300,7 +300,7 @@ mod tests {
             let watch = LeaderWatch::new(None);
             let mut follower = watch.follow();
             let pauses = Pauses::default();
-            let mut waiting = Box::pin(follower.leader(|| pauses.arm()));
+            let mut waiting = std::pin::pin!(follower.leader(|| pauses.arm()));
             assert!(waiting.as_mut().now_or_never().is_none());
             watch.no_leader_known();
             assert!(waiting.as_mut().now_or_never().is_none());
@@ -319,7 +319,7 @@ mod tests {
             watch.no_leader_known();
             let mut follower = watch.follow();
             let pauses = Pauses::default();
-            let mut waiting = Box::pin(follower.leader(|| pauses.arm()));
+            let mut waiting = std::pin::pin!(follower.leader(|| pauses.arm()));
             assert!(waiting.as_mut().now_or_never().is_none());
             watch.connection_ended();
             assert!(waiting.as_mut().now_or_never().is_none());
@@ -386,7 +386,7 @@ mod tests {
             let watch = LeaderWatch::new(None);
             let mut follower = watch.follow();
             let pauses = Pauses::default();
-            let mut waiting = Box::pin(follower.leader_or(pauses.arm()));
+            let mut waiting = std::pin::pin!(follower.leader_or(pauses.arm()));
             assert!(waiting.as_mut().now_or_never().is_none());
             watch.no_leader_known();
             assert!(waiting.as_mut().now_or_never().is_none());

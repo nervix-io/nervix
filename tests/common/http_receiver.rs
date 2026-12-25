@@ -1297,48 +1297,6 @@ fn publish_observed_total(counter: &watch::Sender<usize>, observed: usize) {
     });
 }
 
-#[cfg(test)]
-mod count_publication_tests {
-    //! Layer: test harness.
-    //! Owns: delayed capture and fault count publication regressions.
-    //! Depends on: the real receiver state and its count publication boundary.
-    //! Must not know: Nervix graphs, emitter scheduling or connection parsing.
-
-    #[test]
-    fn a_delayed_capture_observation_cannot_rewind_the_published_total() {
-        use super::*;
-
-        let state = ReceiverState::new(LengthPolicy::Lenient);
-        for index in 0..4 {
-            let request = CapturedRequest {
-                method: "POST".to_string(),
-                target: format!("/events/{index}"),
-                version: http::Version::HTTP_11,
-                headers: Vec::new(),
-                body: Vec::new(),
-                received_at: Instant::now(),
-            };
-            assert!(matches!(state.capture(request), Capture::Kept));
-        }
-        // The third capture released its collection lock before the fourth capture published.
-        // Its delayed notification must leave the four real captures visible to count waiters.
-        publish_observed_total(&state.captured_count, 3);
-        assert_eq!(*state.captured_count.borrow(), state.captured.lock().len());
-    }
-
-    #[test]
-    fn a_delayed_fault_observation_cannot_rewind_the_published_total() {
-        use super::*;
-
-        let state = ReceiverState::new(LengthPolicy::Lenient);
-        for connection in 0..4 {
-            state.record(ReceiverFault::IncompleteRequest { connection });
-        }
-        publish_observed_total(&state.fault_count, 3);
-        assert_eq!(*state.fault_count.borrow(), state.fault_total());
-    }
-}
-
 /// A running receiver. Dropping it aborts every task it started; [`HttpReceiver::stop`] ends them
 /// within [`RECEIVER_STOP_BUDGET`] and reports how.
 pub(crate) struct HttpReceiver {
@@ -2601,4 +2559,46 @@ struct ReadRequest {
     captured: CapturedRequest,
     /// The client asked for the connection to close after this request.
     closes: bool,
+}
+
+#[cfg(test)]
+mod count_publication_tests {
+    //! Layer: test harness.
+    //! Owns: delayed capture and fault count publication regressions.
+    //! Depends on: the real receiver state and its count publication boundary.
+    //! Must not know: Nervix graphs, emitter scheduling or connection parsing.
+
+    #[test]
+    fn a_delayed_capture_observation_cannot_rewind_the_published_total() {
+        use super::*;
+
+        let state = ReceiverState::new(LengthPolicy::Lenient);
+        for index in 0..4 {
+            let request = CapturedRequest {
+                method: "POST".to_string(),
+                target: format!("/events/{index}"),
+                version: http::Version::HTTP_11,
+                headers: Vec::new(),
+                body: Vec::new(),
+                received_at: Instant::now(),
+            };
+            assert!(matches!(state.capture(request), Capture::Kept));
+        }
+        // The third capture released its collection lock before the fourth capture published.
+        // Its delayed notification must leave the four real captures visible to count waiters.
+        publish_observed_total(&state.captured_count, 3);
+        assert_eq!(*state.captured_count.borrow(), state.captured.lock().len());
+    }
+
+    #[test]
+    fn a_delayed_fault_observation_cannot_rewind_the_published_total() {
+        use super::*;
+
+        let state = ReceiverState::new(LengthPolicy::Lenient);
+        for connection in 0..4 {
+            state.record(ReceiverFault::IncompleteRequest { connection });
+        }
+        publish_observed_total(&state.fault_count, 3);
+        assert_eq!(*state.fault_count.borrow(), state.fault_total());
+    }
 }

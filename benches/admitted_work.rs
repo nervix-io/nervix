@@ -4,8 +4,10 @@
 //! JAQ codec's `ON INGESTION` program into ingest groups. It also compares JSON decoding of a
 //! number field declared as `F64` or `DECIMAL`.
 
+use std::hint::black_box;
+
 use arch_into::ArchInto as _;
-use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use nervix_server::runtime::admitted_work_benchmark::{
     JaqDecodingBenchmark, JaqPayloadShape, JsonNumberDecodingBenchmark, ParametrizedInputBenchmark,
     TransformedEncodingBenchmark,

@@ -15,7 +15,7 @@ use std::{borrow::Cow, collections::BTreeMap, io};
 
 use testcontainers::{
     Image, ImageExt, TestcontainersError,
-    core::{ContainerPort, ContainerState, ExecCommand, WaitFor},
+    core::{ContainerPort, ContainerState, ExecCommand, ImageSelection, WaitFor},
 };
 
 use crate::{
@@ -275,8 +275,8 @@ impl Image for KafkaImage {
         "apache/kafka"
     }
 
-    fn tag(&self) -> &str {
-        "3.9.1"
+    fn image_selection(&self) -> ImageSelection {
+        ImageSelection::Tag("3.9.1".to_owned())
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {

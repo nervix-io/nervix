@@ -421,44 +421,6 @@ fn restore_failed_hint(
     *notification_due = binding.map(RefreshHint::invalidation);
 }
 
-#[cfg(test)]
-mod hint_tests {
-    use super::*;
-
-    #[test]
-    fn a_failed_request_keeps_its_activation_without_replacing_a_newer_hint() {
-        let previous = Uuid::from_u128(1);
-        let current = Uuid::from_u128(2);
-        let completed = Some(Ok(RequestAttempt {
-            activation_id: Some(previous),
-            result: Err(Report::new(LicensingOperationError::Request)),
-        }));
-        let mut hint = Some(RefreshHint::invalidation(current));
-        restore_failed_hint(&completed, &mut hint, || {
-            panic!("the request retained its binding")
-        });
-        assert_eq!(hint, Some(RefreshHint::invalidation(current)));
-        hint = None;
-        restore_failed_hint(&completed, &mut hint, || {
-            panic!("the request retained its binding")
-        });
-        assert_eq!(hint, Some(RefreshHint::invalidation(previous)));
-    }
-
-    #[test]
-    fn success_never_restores_a_completed_notification() {
-        let completed = Some(Ok(RequestAttempt {
-            activation_id: Some(Uuid::from_u128(1)),
-            result: Ok(()),
-        }));
-        let mut hint = None;
-        restore_failed_hint(&completed, &mut hint, || {
-            panic!("a completed request needs no snapshot")
-        });
-        assert_eq!(hint, None);
-    }
-}
-
 #[derive(Debug)]
 enum WarningCode {
     RefreshOverdue,
@@ -514,4 +476,42 @@ fn publish_warning(service: &SessionServiceImpl, state: PolicyState, licensing_t
         nervix_client_wire::NoticeKind::Licensing,
         notice.to_string(),
     );
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_request_keeps_its_activation_without_replacing_a_newer_hint() {
+        let previous = Uuid::from_u128(1);
+        let current = Uuid::from_u128(2);
+        let completed = Some(Ok(RequestAttempt {
+            activation_id: Some(previous),
+            result: Err(Report::new(LicensingOperationError::Request)),
+        }));
+        let mut hint = Some(RefreshHint::invalidation(current));
+        restore_failed_hint(&completed, &mut hint, || {
+            panic!("the request retained its binding")
+        });
+        assert_eq!(hint, Some(RefreshHint::invalidation(current)));
+        hint = None;
+        restore_failed_hint(&completed, &mut hint, || {
+            panic!("the request retained its binding")
+        });
+        assert_eq!(hint, Some(RefreshHint::invalidation(previous)));
+    }
+
+    #[test]
+    fn success_never_restores_a_completed_notification() {
+        let completed = Some(Ok(RequestAttempt {
+            activation_id: Some(Uuid::from_u128(1)),
+            result: Ok(()),
+        }));
+        let mut hint = None;
+        restore_failed_hint(&completed, &mut hint, || {
+            panic!("a completed request needs no snapshot")
+        });
+        assert_eq!(hint, None);
+    }
 }

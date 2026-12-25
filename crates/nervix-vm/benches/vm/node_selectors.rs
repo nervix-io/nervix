@@ -10,9 +10,9 @@
     nervix::layer(harness, reason = "measures node tag selection over fixed fixtures")
 )]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, hint::black_box};
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box};
+use criterion::{BenchmarkId, Criterion, Throughput};
 use meticulous::ResultExt as _;
 use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_models::{ClusterNodeIdentity, ClusterNodeName, CommittedNodeRecord, NodeTags};

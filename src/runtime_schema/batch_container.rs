@@ -28,6 +28,7 @@
 )]
 
 use std::{
+    collections::HashMap,
     io::{self, Write as _},
     num::NonZeroUsize,
 };
@@ -299,12 +300,18 @@ impl CompiledCodec {
                 };
                 let count = i64::try_from(members.len())
                     .assured("a batch holds at most 65,536 members, which fits an Avro long");
-                write_avro_datum_ref(&AvroSchema::Long, &count, output)
+                #[expect(
+                    clippy::disallowed_types,
+                    reason = "apache-avro requires a standard schema-name map. The map stays \
+                              empty because Long names no types."
+                )]
+                let names = HashMap::new();
+                write_avro_datum_ref(&AvroSchema::Long, &names, &count, output)
                     .map_err(unwritable_count)?;
                 for member in encoded_members(members, encoding)? {
                     output.write_all(member).map_err(unwritable)?;
                 }
-                write_avro_datum_ref(&AvroSchema::Long, &0_i64, output)
+                write_avro_datum_ref(&AvroSchema::Long, &names, &0_i64, output)
                     .map_err(unwritable_count)?;
                 Ok(())
             }
@@ -530,7 +537,9 @@ fn run_batch_transformation(
 
 #[cfg(test)]
 mod tests {
-    use apache_avro::{Schema as AvroSchema, from_avro_datum, types::Value as AvroValue};
+    use apache_avro::{
+        Schema as AvroSchema, reader::datum::GenericDatumReader, types::Value as AvroValue,
+    };
     use nervix_models::{
         AvroType, ByteSizeUnit, CborType, CodecJaqFormat, CodecJaqTransformations,
         CodecProtobufConfig, CodecWireFormat, CreateCodec, CreateSchema, CreateWireSchema,
@@ -795,8 +804,10 @@ mod tests {
                 {"name": "seq", "type": "long"}, {"name": "note", "type": "string"}]}}"#,
         )
         .expect("the array schema parses");
-        let decoded = from_avro_datum(&schema, &mut payload.as_slice(), None)
-            .expect("the container is one array datum");
+        let decoded = GenericDatumReader::builder(&schema)
+            .build()
+            .and_then(|reader| reader.read_value(&mut payload.as_slice()))
+            .assured("the encoded container matches the array schema");
         let AvroValue::Array(items) = decoded else {
             panic!("an array datum decodes to an array");
         };

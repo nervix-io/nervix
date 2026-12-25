@@ -1,0 +1,23 @@
+# The answers of a run's own name server, which compose.name-server.yaml deploys. It knows the
+# addresses of the first two nodes whether or not they run. CoreDNS asks its template before its
+# hosts, so the names that exist have a block of their own.
+nervix-1:53 nervix-2:53 {
+    hosts {
+        {$CHAOS_NODE_1_ADDRESS} nervix-1
+        {$CHAOS_NODE_2_ADDRESS} nervix-2
+        ttl 600
+    }
+    log
+    errors
+}
+
+# Every other name does not exist. The answer carries the record of the public DNS root, whose
+# negative answers may be kept for a day.
+.:53 {
+    template ANY ANY {
+        rcode NXDOMAIN
+        authority ". 86400 IN SOA a.root-servers.net. nstld.verisign-grs.com. 2026122300 1800 900 604800 86400"
+    }
+    log
+    errors
+}

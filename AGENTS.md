@@ -2270,6 +2270,11 @@ text calls CRAP a gate; report integrity is mandatory, and the only complexity v
 
 ### Commands and documentation
 
+- Use semver-compatible Rust dependency requirements in `Cargo.toml` and record the exact
+  resolved versions in `Cargo.lock`. An exact `=` requirement is an exception. Document the
+  contract or incompatibility and the condition for removing the pin beside its declaration.
+  For dependency upgrades, review `cargo outdated` for new major and minor releases and update
+  manifest requirements where the new release meets the repository's contracts.
 - Prefer `just` to invoking Cargo or scenario binaries directly. Recipes set dependencies,
   environment and order. Add and use a focused recipe when needed. Run `just validate` for
   formatting and validation after each development cycle, plus changed or added focused tests.

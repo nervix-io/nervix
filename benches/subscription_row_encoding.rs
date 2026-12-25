@@ -1,6 +1,6 @@
-use std::num::NonZeroUsize;
+use std::{hint::black_box, num::NonZeroUsize};
 
-use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{EncodedFrame, ServerFrame};
 use nervix_server::subscription_row::benchmark::SubscriptionRowBenchmark;

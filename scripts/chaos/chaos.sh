@@ -279,9 +279,10 @@ returning-branch  A window branch that returns after its key's former branch end
                   every node that leaves a list of branches older than the returning branch's saved
                   window, judged by an exact result ledger (one-node, three-node by default)
 moved-branch  Branches that a partition count change moves to new partitions, and a crash of every
-              node, or of the former partitions' node alone, before the partitions' next regular
-              save, judged by an exact result ledger and by the branches every partition says it
-              holds (one-node, three-node by default)
+              node, after which the last of three starts late, or of the former partitions' node
+              alone, before the partitions' next regular save, judged by an exact result ledger, by
+              the branches every partition says it holds and by the nodes a leader gave up
+              (one-node, three-node by default)
 full-staging  A materialized relay whose saved copies need more room than its node's snapshot staging
               area has, lookups that read its rows, and a restart of that node in order, judged
               strictly: the newest row of every branch still held, and every lookup answered once

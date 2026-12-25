@@ -27,15 +27,10 @@ macro_rules! native {
     ($name:ident($($arg:ident: $jty:tt),* $(,)?) -> $jret:tt) => {
         mod $name {
             use crate::error::JavaPolicy;
-            #[expect(deprecated, reason = "jni 0.22.4 emits AtomicBool::fetch_update, renamed by Rust 1.99; the checked JNI export owns that external expansion")]
-            pub(crate) const METHOD: jni::NativeMethod = {
-                #[cfg_attr(nervix_lint, expect(nervix::discarded_outcome, reason = "jni 0.22.4's ABI guard ignores fetch_update contention: Ok and Err both establish that the ABI check passed; an ABI failure panics before either result"))]
-                let method = jni::native_method! {
-                    java_type = "io.nervix.client.Native",
-                    error_policy = JavaPolicy,
-                    static extern fn super::$name($($arg: $jty),*) -> $jret,
-                };
-                method
+            pub(crate) const METHOD: jni::NativeMethod = jni::native_method! {
+                java_type = "io.nervix.client.Native",
+                error_policy = JavaPolicy,
+                static extern fn super::$name($($arg: $jty),*) -> $jret,
             };
         }
         const _: jni::NativeMethod = $name::METHOD;

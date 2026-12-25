@@ -352,7 +352,7 @@ mod tests {
                 |_| {},
             )
             .await;
-        let mut first = Box::pin(slots.admit_with(
+        let mut first = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -361,7 +361,7 @@ mod tests {
             |_| {},
         ));
         assert!(futures_util::poll!(first.as_mut()).is_pending());
-        let mut retry = Box::pin(slots.admit_with(
+        let mut retry = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -399,7 +399,7 @@ mod tests {
                     |_| {},
                 )
                 .await;
-            let mut first = Box::pin(slots.admit_with(
+            let mut first = std::pin::pin!(slots.admit_with(
                 limit,
                 ScenarioLength::Ordinary,
                 ScenarioWeight::ONE,
@@ -408,7 +408,7 @@ mod tests {
                 |_| {},
             ));
             assert!(futures_util::poll!(first.as_mut()).is_pending());
-            let mut retry = Box::pin(slots.admit_with(
+            let mut retry = std::pin::pin!(slots.admit_with(
                 FeatureLimit::Unlimited,
                 ScenarioLength::Ordinary,
                 ScenarioWeight::ONE,
@@ -454,7 +454,7 @@ mod tests {
                 |_| {},
             )
             .await;
-        let mut retry = Box::pin(slots.admit_with(
+        let mut retry = std::pin::pin!(slots.admit_with(
             FeatureLimit::WebConsole,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -463,7 +463,7 @@ mod tests {
             |_| {},
         ));
         assert!(futures_util::poll!(retry.as_mut()).is_pending());
-        let mut ordinary = Box::pin(slots.admit_with(
+        let mut ordinary = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -513,7 +513,7 @@ mod tests {
             ));
             assert!(futures_util::poll!(retry.as_mut()).is_pending());
             drop(retry);
-            let mut successor = Box::pin(slots.admit_with(
+            let mut successor = std::pin::pin!(slots.admit_with(
                 limit,
                 ScenarioLength::Ordinary,
                 ScenarioWeight::ONE,
@@ -661,7 +661,7 @@ mod tests {
         // Run three of a 16-slot pool holds two slots.
         let second_retry =
             ScenarioRun::new(std::num::NonZeroU32::new(3).verified("three is not zero"));
-        let mut retry = Box::pin(slots.admit_with(
+        let mut retry = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -670,7 +670,7 @@ mod tests {
             |_| {},
         ));
         assert!(futures_util::poll!(retry.as_mut()).is_pending());
-        let mut behind = Box::pin(slots.admit_with(
+        let mut behind = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -806,7 +806,7 @@ mod tests {
         // Run three holds an eighth of the pool: one slot of four, two of sixteen.
         let second_retry =
             ScenarioRun::new(std::num::NonZeroU32::new(3).verified("three is not zero"));
-        let mut retry = Box::pin(slots.admit_with(
+        let mut retry = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -845,7 +845,7 @@ mod tests {
                 |_| {},
             )
             .await;
-        let mut waiting = Box::pin(slots.admit_with(
+        let mut waiting = std::pin::pin!(slots.admit_with(
             FeatureLimit::WasmStateReset,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -1303,7 +1303,7 @@ mod tests {
                 |_| {},
             )
             .await;
-        let mut ordinary = Box::pin(slots.admit_with(
+        let mut ordinary = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -1312,7 +1312,7 @@ mod tests {
             |_| {},
         ));
         assert!(futures_util::poll!(ordinary.as_mut()).is_pending());
-        let mut long = Box::pin(slots.admit_with(
+        let mut long = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::LongRunning,
             ScenarioWeight::ONE,
@@ -1348,7 +1348,7 @@ mod tests {
                 |_| {},
             )
             .await;
-        let mut long = Box::pin(slots.admit_with(
+        let mut long = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::LongRunning,
             ScenarioWeight::ONE,
@@ -1357,7 +1357,7 @@ mod tests {
             |_| {},
         ));
         assert!(futures_util::poll!(long.as_mut()).is_pending());
-        let mut retry = Box::pin(slots.admit_with(
+        let mut retry = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,

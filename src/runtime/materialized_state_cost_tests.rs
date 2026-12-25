@@ -24,6 +24,11 @@ fn materialized_owner_cost() {
         tikv_jemalloc_ctl::thread::allocatedp::read().assured("the server uses jemalloc");
     let deallocated =
         tikv_jemalloc_ctl::thread::deallocatedp::read().assured("the server uses jemalloc");
+    let read_counter = |counter: tikv_jemalloc_ctl::thread::ThreadLocal<u64>| {
+        // SAFETY: Only the two counters acquired by this synchronous test are read on its own
+        // thread, before that thread starts cleanup.
+        unsafe { counter.get() }
+    };
     let record = test_runtime_row([(
         "payload".to_string(),
         RuntimeValue::String("p".repeat(65_536)),
@@ -69,12 +74,12 @@ fn materialized_owner_cost() {
                 .assured("current assignment");
         }
         let capture = originator.read().capture();
-        let retained_before = allocated.get() - deallocated.get();
+        let retained_before = read_counter(allocated) - read_counter(deallocated);
         let mut sequence = 1_i64;
         for batch_size in [1, 128] {
             for sample in 0..5 {
                 let mut timings = Vec::with_capacity(10_000);
-                let before = allocated.get();
+                let before = read_counter(allocated);
                 let start = Instant::now();
                 for batch in 0_usize..10_000 / batch_size {
                     let batch_start = Instant::now();
@@ -93,7 +98,7 @@ fn materialized_owner_cost() {
                     timings.push(batch_start.elapsed().as_nanos());
                 }
                 let elapsed = start.elapsed();
-                let bytes = allocated.get() - before;
+                let bytes = read_counter(allocated) - before;
                 timings.sort_unstable();
                 let operations = timings.len() * batch_size;
                 println!(
@@ -157,7 +162,7 @@ fn materialized_owner_cost() {
         println!(
             "materialized-owner branches={branches} retained_delta_bytes={} captured_rows={} \
              carrier_references={}",
-            (allocated.get() - deallocated.get()).abs_diff(retained_before),
+            (read_counter(allocated) - read_counter(deallocated)).abs_diff(retained_before),
             capture.records().len(),
             Arc::strong_count(record.batch())
         );

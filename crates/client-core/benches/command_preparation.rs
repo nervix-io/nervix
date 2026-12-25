@@ -169,11 +169,15 @@ impl ThreadAllocation {
     }
 
     fn allocated(&self) -> u64 {
-        self.allocated.get()
+        // SAFETY: The synchronous benchmark reads the counter on the thread that acquired it,
+        // before that thread starts cleanup.
+        unsafe { self.allocated.get() }
     }
 
     fn deallocated(&self) -> u64 {
-        self.deallocated.get()
+        // SAFETY: The synchronous benchmark reads the counter on the thread that acquired it,
+        // before that thread starts cleanup.
+        unsafe { self.deallocated.get() }
     }
 }
 

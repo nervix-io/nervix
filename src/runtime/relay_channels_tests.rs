@@ -258,6 +258,11 @@ fn relay_channel_cost() {
     let allocated = tikv_jemalloc_ctl::thread::allocatedp::read().expect("server uses jemalloc");
     let deallocated =
         tikv_jemalloc_ctl::thread::deallocatedp::read().expect("server uses jemalloc");
+    let read_counter = |counter: tikv_jemalloc_ctl::thread::ThreadLocal<u64>| {
+        // SAFETY: Only the two counters acquired by this synchronous test are read on its own
+        // thread, before that thread starts cleanup.
+        unsafe { counter.get() }
+    };
     let retained = branch.ingress();
     let references = StdArc::strong_count(&retained);
     let selected = branch.ingress();
@@ -266,7 +271,7 @@ fn relay_channel_cost() {
     for retained_branch in [false, true] {
         for sample in 0..5 {
             let mut timings = Vec::with_capacity(10_000);
-            let before = allocated.get();
+            let before = read_counter(allocated);
             let whole = Instant::now();
             for _ in 0..10_000 {
                 let start = Instant::now();
@@ -279,7 +284,7 @@ fn relay_channel_cost() {
                 timings.push(start.elapsed().as_nanos());
             }
             let elapsed = whole.elapsed();
-            let bytes = allocated.get() - before;
+            let bytes = read_counter(allocated) - before;
             timings.sort_unstable();
             println!(
                 "relay-channel retained_branch={retained_branch} sample={sample} operations=10000 \
@@ -292,8 +297,8 @@ fn relay_channel_cost() {
             assert_eq!(bytes, 0, "an established selection allocates no bytes");
         }
     }
-    let allocated_before = allocated.get();
-    let freed_before = deallocated.get();
+    let allocated_before = read_counter(allocated);
+    let freed_before = read_counter(deallocated);
     let start = Instant::now();
     for _ in 0..10_000 {
         channels.retire_branch(&key);
@@ -302,8 +307,8 @@ fn relay_channel_cost() {
         assert_eq!(channels.branches.load().len(), 1);
     }
     channels.retire_branch(&key);
-    let allocated_churn = allocated.get() - allocated_before;
-    let freed_churn = deallocated.get() - freed_before;
+    let allocated_churn = read_counter(allocated) - allocated_before;
+    let freed_churn = read_counter(deallocated) - freed_before;
     println!(
         "relay-channel-churn cycles=10000 ns_per_cycle={} allocated_bytes={allocated_churn} \
          deallocated_bytes={freed_churn} live_branches={}",

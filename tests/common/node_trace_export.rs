@@ -14,7 +14,7 @@ use nix::sys::signal::Signal;
 use opentelemetry_proto::tonic::{
     collector::trace::v1::ExportTraceServiceRequest, common::v1::any_value::Value,
 };
-use otel_prost::Message as _;
+use prost::Message as _;
 use tempfile::TempDir;
 
 use super::{

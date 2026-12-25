@@ -17,7 +17,8 @@
 use std::str::FromStr as _;
 
 use arrow_array::{Array, StringArray, TimestampNanosecondArray};
-use jiff::{Timestamp, tz::TimeZone};
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
+use meticulous::ResultExt as _;
 use nervix_models::Timestamp as NervixTimestamp;
 
 use super::{ColumnLayout, FormattedColumn, LayoutPiece, format_datetimes, text_capacity};
@@ -371,9 +372,9 @@ fn directives_write_what_jiff_writes() {
         for (text, instant) in texts.iter().zip(&instants) {
             let instant = instant.expect("every lane is valid");
             // Whole seconds, which jiff's zoned offsets read exactly.
-            let zoned = Timestamp::from_nanosecond(i128::from(instant))
-                .expect("in jiff's range")
-                .to_zoned(rules.clone());
+            let timestamp = Timestamp::from_nanosecond(i128::from(instant))
+                .assured("jiff timestamps cover the full i64 nanosecond range");
+            let zoned = ZonedDateTime::new(timestamp, rules.clone());
             let expected = zoned.strftime(directives).to_string();
             assert_eq!(
                 text.as_deref(),

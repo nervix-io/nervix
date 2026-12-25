@@ -2,7 +2,7 @@
 //! typed cause beneath the connector's context, and the description the host shows for it.
 
 use nervix_connector_fake::DamagedKeyFile;
-use otel_prost::bytes::Bytes;
+use prost::bytes::Bytes;
 
 use super::{tests::config, *};
 
