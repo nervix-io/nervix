@@ -3056,6 +3056,13 @@ failed preparation: the coordinator publishes nothing, every replica keeps its c
 next scheduling pass prepares the recovery again. The process-incarnation fence and response
 envelope retain their existing ownership.
 
+A live source's failed checkpoint description or bulk transfer also leaves the attempt unpublished:
+it may still hold the only current copy. A failed request to the destination or an unknown
+destination incarnation has the same retry outcome. Only a source whose membership has dropped is
+skipped without an answer. A rejected earlier preparation round retries rather than reporting a
+missing checkpoint. A local copy replaced after its description also makes the destination select
+again, rather than treating that stale description as an invalid checkpoint.
+
 WASM handoff and forced-recovery preparation on a passive revision validate and retain the complete
 checkpoint inventory without running guest callbacks or reading the stopped domain clock. The
 guest validates its saved bytes when `START` installs the active revision, so stopped time is not
@@ -3090,6 +3097,17 @@ replicas as soon as it appears, and, at most once every `--runtime-state-publica
 new branches of every other processor whose branches publish state and the branches a parametrizer
 partition creates, storing each lifecycle before it offers it ([Naming a new branch to its
 replicas](./data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)).
+
+While a replica prepares a forced takeover, it stores newly received copies but holds their
+acknowledgements to the former owner across the entire unit. It first lets acknowledgements already
+being sent finish, before reading the first copy for its recovery selection. A discarded
+preparation releases the hold and sends the newest durable revision. An error during preparation
+keeps the hold until the leader discards the attempt or a committed schedule installs.
+Installation ends the hold by
+refusing late acknowledgements to the former owner for that checkpoint history; a later assignment
+to the same node in a new history is unaffected. The hold keeps the branch list and the state it
+names consistent with what the former owner believes its replica has saved.
+
 Every catch-up round of a replica synchronizes the
 owner's branch lifecycle before it installs any branch checkpoint, and the replica refuses a
 checkpoint of a branch that lifecycle does not name, as for a branch the owner has evicted.

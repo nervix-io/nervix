@@ -689,9 +689,8 @@ impl Drop for ForcedRecoveryPreparations<'_> {
 pub(in crate::application) enum ForcedRecoveryReadiness {
     /// Every move prepared, or recreates what its destination could not recover.
     Ready,
-    /// A move's budget passed while the nodes its preparation waited for still lived. Publishing
-    /// would reset state a live replica holds, so the schedule waits for the next scheduling pass,
-    /// which prepares the recovery again.
+    /// The preparation could not verify every live copy or its destination within this attempt.
+    /// Publishing could reset saved state, so the next scheduling pass prepares the move again.
     BudgetPassed,
 }
 
@@ -787,16 +786,13 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                                 .await;
                             let response = match response {
                                 Ok(response) => response,
+                                // A destination that has not answered cannot attest to any
+                                // checkpoint selection. Even if the transport fails before the
+                                // deadline, the next scheduling pass must retry, not reset.
                                 Err(error) => {
-                                    let failure = match error.current_context() {
-                                        nervix_interconnect::RequestError::DeadlinePassed {
-                                            ..
-                                        } => OwnershipHandoffError::BudgetPassed,
-                                        _ => OwnershipHandoffError::Transport(
-                                            "forced-recovery preparation".to_owned(),
-                                        ),
-                                    };
-                                    return Err(error.change_context(failure));
+                                    return Err(
+                                        error.change_context(OwnershipHandoffError::BudgetPassed)
+                                    );
                                 }
                             };
                             response.map_err(OwnershipHandoffError::of_remote_rejection)
@@ -812,10 +808,14 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                             Err(_) => Err(Report::new(OwnershipHandoffError::BudgetPassed)),
                         }
                     }
-                    None => Err(OwnershipHandoffError::participant(format!(
-                        "destination node '{}' has no live process incarnation",
-                        moved.destination
-                    ))),
+                    None => {
+                        let reason = format!(
+                            "destination node '{}' has no live process incarnation",
+                            moved.destination
+                        );
+                        Err(Report::new(OwnershipHandoffError::BudgetPassed)
+                            .attach_printable(reason))
+                    }
                 };
                 PreparedForcedMove {
                     moved,
@@ -866,8 +866,8 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                         source = %moved.former_owner,
                         destination = %moved.destination,
                         error = %format_args!("{reason:#}"),
-                        "forced ownership recovery reached its budget before its destination \
-                         prepared; the next scheduling pass prepares it again"
+                        "forced ownership recovery could not safely prepare its destination; \
+                         the next scheduling pass prepares it again"
                     );
                 }
                 Err(reason) => {

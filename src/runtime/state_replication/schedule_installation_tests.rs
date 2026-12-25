@@ -184,6 +184,28 @@ async fn installed_recovery_schedule_retains_fingerprint_and_node_validation() {
     }
 }
 
+/// A stale preparation request after a placement change says nothing about whether the currently
+/// installed replica still has a copy. The coordinator must replan, rather than publish a reset.
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn a_stale_recovery_schedule_retries_without_classifying_its_copies_as_missing() {
+    let fixture = InstallationFixture::new();
+    let runtime = Runtime::new();
+    fixture.install(&runtime).await;
+    let request = nervix_interconnect::PrepareForcedOwnershipRecoveryRequest {
+        base_schedule_fingerprint: [9; 32],
+        ..fixture.request()
+    };
+    let failure = runtime
+        .prepare_forced_ownership_recovery(request, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect_err("the destination cannot use a request for another schedule");
+    assert!(
+        failure.current_context().is_budget_expiry(),
+        "a changed schedule retries, rather than resetting saved state: {failure:#}"
+    );
+}
+
 #[cfg(feature = "shuttle")]
 #[test]
 fn shuttle_recovery_never_misses_initial_schedule_installation() {
@@ -245,10 +267,12 @@ fn shuttle_rejected_recovery_cannot_leave_or_replace_a_preparation() {
                 .stage_forced_recovery_preparation(&newer.round, &transition, Vec::new())
                 .expect("the newer round can prepare the same unit");
             let delayed = ForcedRuntimeStateRecoveryTransition::from_request(&rejected, &entity);
+            let failure = runtime
+                .stage_forced_recovery_preparation(&rejected.round, &delayed, Vec::new())
+                .expect_err("a rejected round cannot stage after a newer placement");
             assert!(
-                runtime
-                    .stage_forced_recovery_preparation(&rejected.round, &delayed, Vec::new())
-                    .is_err()
+                failure.current_context().is_budget_expiry(),
+                "a rejected round retries without resetting saved state: {failure:#}"
             );
             runtime
                 .discard_forced_recovery_unit(&rejected)

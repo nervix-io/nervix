@@ -327,6 +327,7 @@ impl Runtime {
                 prepared_runtime_state_handoffs,
                 activated_runtime_state_handoffs: DashMap::default(),
                 prepared_forced_runtime_state_recoveries: DashMap::default(),
+                replica_acknowledgement_gates: ReplicaAcknowledgementGates::default(),
                 rejected_forced_recovery_round: watch::channel((0, 0)).0,
                 prepared_runtime_state_snapshots: DashMap::default(),
                 projected_ingestor_unit_copies: DashMap::default(),

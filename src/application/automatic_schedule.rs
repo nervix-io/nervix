@@ -76,7 +76,7 @@ impl SessionServiceImpl {
         );
         let change = planning.placement_change(Some(&schedule));
         let unpublished_reason = if readiness == ForcedRecoveryReadiness::BudgetPassed {
-            Some("a forced recovery reached its budget while the replicas it waited for lived")
+            Some("a forced recovery could not safely verify the copies held by live nodes")
         } else if self.inner.consensus.current_leader_tenure().as_ref()
             != Some(fence.leader_tenure())
         {

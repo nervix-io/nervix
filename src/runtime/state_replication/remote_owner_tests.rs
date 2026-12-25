@@ -13,9 +13,10 @@ use std::collections::BTreeSet;
 
 use futures_util::FutureExt as _;
 use nervix_interconnect::{
-    BranchCheckpointListing, BranchCheckpointListingResponse, FetchStateCheckpoint, RequestError,
-    StateCheckpointRead, StateSnapshotEnvelope, StateSyncRequest, StateSyncResponse,
-    StreamHandlerError, StreamingResponse, Transport,
+    BranchCheckpointListing, BranchCheckpointListingResponse, FetchStateCheckpoint,
+    RemoteOperationFailure, RemoteOperationSubject, RequestError, StateCheckpointRead,
+    StateSnapshotEnvelope, StateSyncRequest, StateSyncResponse, StreamHandlerError,
+    StreamingResponse, Transport,
 };
 use nervix_models::NodeEndpoint;
 use nervix_primitives::{
@@ -38,6 +39,7 @@ fn rev(lsm: u64) -> nervix_models::CheckpointRevision {
 #[derive(Clone, Copy)]
 enum CheckpointStreamCase {
     Complete,
+    DescriptionNotReady,
     WrongDigest,
     WrongOpenedLength,
     Truncated,
@@ -76,23 +78,29 @@ async fn observed_remote_owner(
     let transport = &dispatcher.interconnect;
     transport.register_outbound_target(node.clone(), NodeEndpoint::from(transport.local_addr()));
     transport
-        .register_handler::<StateSyncRequest, _, _>(move |_context, _request| async move {
+        .register_handler::<StateSyncRequest, _, _>(move |_context, request| async move {
             sleep(answer_delay).await;
             StateSyncResponse {
-                result: Ok(Some(StateSnapshotEnvelope {
-                    lineage: nervix_models::CheckpointLineage::new(0),
-                    lsm: 7,
-                    length: if matches!(stream_case, CheckpointStreamCase::UnboundedLength) {
-                        u64::MAX
-                    } else {
-                        3
-                    },
-                    digest: if matches!(stream_case, CheckpointStreamCase::WrongDigest) {
-                        [0; 32]
-                    } else {
-                        *blake3::hash(&[1, 2, 3]).as_bytes()
-                    },
-                })),
+                result: if matches!(stream_case, CheckpointStreamCase::DescriptionNotReady) {
+                    Err(RemoteOperationFailure::not_ready(
+                        RemoteOperationSubject::state(&request.placement),
+                    ))
+                } else {
+                    Ok(Some(StateSnapshotEnvelope {
+                        lineage: nervix_models::CheckpointLineage::new(0),
+                        lsm: 7,
+                        length: if matches!(stream_case, CheckpointStreamCase::UnboundedLength) {
+                            u64::MAX
+                        } else {
+                            3
+                        },
+                        digest: if matches!(stream_case, CheckpointStreamCase::WrongDigest) {
+                            [0; 32]
+                        } else {
+                            *blake3::hash(&[1, 2, 3]).as_bytes()
+                        },
+                    }))
+                },
             }
         })
         .expect("the checkpoint handler registers once");
@@ -576,6 +584,44 @@ async fn a_live_source_that_misses_the_recovery_budget_fails_the_attempt() {
         .interconnect
         .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
         .await;
+}
+
+/// A live source that is not ready to describe its copy, or whose described copy cannot be read,
+/// may still hold the only current state. Neither failure permits a missing-checkpoint reset.
+#[nervix_primitives::test]
+async fn a_live_source_that_cannot_supply_its_copy_retries_forced_recovery() {
+    for stream_case in [
+        CheckpointStreamCase::DescriptionNotReady,
+        CheckpointStreamCase::Truncated,
+    ] {
+        let (owner, placement, _directory) = remote_owner(Duration::ZERO, stream_case).await;
+        let failure = owner
+            .runtime
+            .forced_recovery_checkpoint(
+                &placement,
+                std::slice::from_ref(&owner.node),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .err()
+            .expect("a live source can still hold the only recoverable copy");
+        assert!(
+            matches!(
+                failure.current_context(),
+                OwnershipHandoffError::BudgetPassed
+            ),
+            "the recovery must retry while a live source has not supplied its copy: {failure:#}"
+        );
+        owner
+            .runtime
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .expect("attached dispatcher")
+            .interconnect
+            .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+            .await;
+    }
 }
 
 #[nervix_primitives::test]

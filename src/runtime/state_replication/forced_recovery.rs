@@ -40,7 +40,31 @@ impl Runtime {
         let ForcedRecoveryTarget {
             scheduled,
             recovery_sources,
-        } = self.forced_recovery_target(&request, deadline).await?;
+        } = match self.forced_recovery_target(&request, deadline).await {
+            Ok(target) => target,
+            Err(error) if error.current_context().is_budget_expiry() => return Err(error),
+            // A changed local schedule or target identity proves only that this request is
+            // obsolete, not that the unit's saved state is missing. Replan before publishing.
+            Err(error) => return Err(error.change_context(OwnershipHandoffError::BudgetPassed)),
+        };
+        let unit_ref = DomainNodeUnitRef::new(request.entity.in_domain(domain), unit);
+        let source_lineage = self
+            .inner
+            .checkpoint_lineages
+            .get(&unit_ref)
+            .map(|lineages| lineages.of(UnitHistory::CommittedOwner).current())
+            .unwrap_or_else(|| nervix_models::CheckpointLineage::new(0));
+        // Close the unit's confirmation path before reading even its first lifecycle copy. The
+        // selection may then safely span branch lists, branch state and a guest's own state.
+        self.inner
+            .replica_acknowledgement_gates
+            .begin(
+                &request,
+                &self.inner.rejected_forced_recovery_round,
+                source_lineage,
+                deadline,
+            )
+            .await?;
         let mut checkpoints = Vec::new();
         let mut resets = BTreeMap::new();
 
@@ -376,7 +400,17 @@ impl Runtime {
                 descriptor: source.describe().await,
             }),
             Ok(None) => {}
-            Err(_) => reset_cause = OwnershipStateResetCause::InvalidCheckpoint,
+            Err(error) => {
+                warn!(
+                    domain = placement.domain.as_str(),
+                    kind = placement.kind.as_str(),
+                    name = placement.identifier.as_str(),
+                    state = ?placement.state,
+                    error = %format_args!("{error:#}"),
+                    "a local checkpoint could not be captured for forced ownership recovery"
+                );
+                reset_cause = OwnershipStateResetCause::InvalidCheckpoint;
+            }
         }
         let mut requests = FuturesUnordered::new();
         for source in recovery_sources {
@@ -404,12 +438,15 @@ impl Runtime {
                 Ok(Some(descriptor)) => descriptor,
                 Ok(None) => continue,
                 Err(error) => {
-                    if let Some(nervix_interconnect::RequestError::DeadlinePassed { .. }) =
-                        error.downcast_ref::<nervix_interconnect::RequestError>()
-                    {
-                        return Err(error.change_context(OwnershipHandoffError::BudgetPassed));
+                    if matches!(
+                        error.downcast_ref::<nervix_interconnect::RequestError>(),
+                        Some(nervix_interconnect::RequestError::TargetLeft { .. })
+                    ) {
+                        continue;
                     }
-                    continue;
+                    // A live source may be starting up or lose a transfer temporarily. It may
+                    // still have the newest copy, so an unanswered description cannot be reset.
+                    return Err(error.change_context(OwnershipHandoffError::BudgetPassed));
                 }
             };
             candidates.push(RecoveryCandidate {
@@ -445,14 +482,25 @@ impl Runtime {
                     reset_cause: OwnershipStateResetCause::ConflictingCheckpoint,
                 });
             }
-            // A copy that cannot be received is passed over, as a source that never answered is.
+            // A departed source may be skipped. A changed local selection or a live source whose
+            // described copy cannot be received may have a newer current copy. Try another
+            // source of the same revision before retrying, but never select an older state in its
+            // place.
+            let mut live_failure = None;
             for candidate in same_revision {
                 nervix_primitives::task::consume_budget().await;
-                let Some(copy) = self.forced_recovery_copy(placement, candidate).await else {
-                    if candidate.source.is_none() {
-                        reset_cause = OwnershipStateResetCause::InvalidCheckpoint;
+                let copy = match self.forced_recovery_copy(placement, candidate).await {
+                    Ok(Some(copy)) => copy,
+                    Ok(None) => {
+                        if candidate.source.is_none() {
+                            reset_cause = OwnershipStateResetCause::InvalidCheckpoint;
+                        }
+                        continue;
                     }
-                    continue;
+                    Err(error) => {
+                        live_failure = Some(error);
+                        continue;
+                    }
                 };
                 debug!(
                     domain = placement.domain.as_str(),
@@ -468,6 +516,9 @@ impl Runtime {
                     reset_cause,
                 });
             }
+            if let Some(error) = live_failure {
+                return Err(error);
+            }
         }
         Ok(ForcedRecoveryCheckpoint {
             copy: None,
@@ -478,7 +529,7 @@ impl Runtime {
     /// A restarted replica publishes its lifecycle handle before its task loads the durable
     /// lifecycle. Forced recovery has validated the installed schedule and may use the store's
     /// selected copy of this exact placement while that handle is still empty.
-    async fn capture_local_recovery_checkpoint(
+    pub(super) async fn capture_local_recovery_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
     ) -> error_stack::Result<Option<CheckpointSource>, StateReplicationError> {
@@ -518,17 +569,29 @@ impl Runtime {
     }
 
     /// Hold `candidate` for a forced recovery of `placement`: this node's own copy where its store
-    /// keeps it, and another node's copy once it is received into this node's store. `None` when
-    /// the copy is gone or its transfer failed.
-    async fn forced_recovery_copy(
+    /// keeps it, and another node's copy once it is received into this node's store. A departed
+    /// source or an invalid local copy may be skipped. A local copy replaced after its description,
+    /// or a live source's failed transfer, retries the recovery instead of authorizing a reset
+    /// from an older selection.
+    pub(super) async fn forced_recovery_copy(
         &self,
         placement: &RuntimeStatePlacement,
         candidate: &RecoveryCandidate,
-    ) -> Option<HeldCopy> {
+    ) -> OwnershipHandoffResult<Option<HeldCopy>> {
         let descriptor = &candidate.descriptor;
         let held =
             match &candidate.source {
-                None => self.hold_selected_copy(placement, descriptor).await,
+                None => match self.hold_selected_copy(placement, descriptor).await {
+                    Ok(Some(copy)) => Ok(copy),
+                    // A concurrent save or installation changed the selected copy after it was
+                    // described. Its newer revision must be considered in a new selection; the
+                    // old description is not evidence that the saved state is invalid.
+                    Ok(None) => {
+                        return Err(Report::new(OwnershipHandoffError::BudgetPassed)
+                            .attach_printable("the local checkpoint changed during selection"));
+                    }
+                    Err(error) => Err(error),
+                },
                 Some(source) => {
                     let received = self
                         .receive_state_checkpoint(
@@ -550,17 +613,27 @@ impl Runtime {
                 }
             };
         match held {
-            Ok(copy) => Some(copy),
+            Ok(copy) => Ok(Some(copy)),
             Err(error) => {
-                debug!(
+                warn!(
                     domain = placement.domain.as_str(),
                     kind = placement.kind.as_str(),
                     name = placement.identifier.as_str(),
+                    state = ?placement.state,
                     lsm = descriptor.lsm,
                     error = %format_args!("{error:#}"),
                     "a surviving checkpoint could not be held for forced ownership recovery"
                 );
-                None
+                if candidate.source.is_some()
+                    && !matches!(
+                        error.downcast_ref::<nervix_interconnect::RequestError>(),
+                        Some(nervix_interconnect::RequestError::TargetLeft { .. })
+                    )
+                {
+                    Err(error.change_context(OwnershipHandoffError::BudgetPassed))
+                } else {
+                    Ok(None)
+                }
             }
         }
     }
@@ -572,7 +645,7 @@ impl Runtime {
         &self,
         placement: &RuntimeStatePlacement,
         descriptor: &StateSnapshotEnvelope,
-    ) -> error_stack::Result<HeldCopy, StateReplicationError> {
+    ) -> error_stack::Result<Option<HeldCopy>, StateReplicationError> {
         let failure = || StateReplicationError::Capture {
             placement: placement.clone(),
         };
@@ -591,20 +664,20 @@ impl Runtime {
             .hold_selected(placement, metadata)
             .change_context_lazy(failure)?
         {
-            return Ok(held);
+            return Ok(Some(held));
         }
         // A copy stored whole is copied into a held copy of its own, one chunk.
         let selected = store
             .selected_copy(placement)
             .change_context_lazy(failure)?;
         let Some(source) = selected else {
-            return Err(Report::new(failure()));
+            return Ok(None);
         };
         if source.metadata.revision() != descriptor.revision()
             || source.metadata.digest != descriptor.digest
             || source.metadata.length != descriptor.length
         {
-            return Err(Report::new(failure()));
+            return Ok(None);
         }
         let receiver = self
             .copy_held_source(store, CheckpointSource::stored(source), placement, metadata)
@@ -617,6 +690,7 @@ impl Runtime {
             .into_held()
             .await
             .change_context_lazy(failure)
+            .map(Some)
     }
 
     /// `snapshot`, a checkpoint this node builds for a preparation, written to its store as a
