@@ -13,54 +13,32 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
+use meticulous::OptionExt as _;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use strum::AsRefStr;
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeadlineKey, DeclaredBounds, DeclaredBuffer,
-        DeclaredWait, OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
+        OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::connector_emitters,
 };
 use crate::{
-    ClientName, ConnectorKind, ConnectorOutcome, EmitterBatchLegality, EmitterBodyForm,
-    EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
-    EmitterReference, EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings,
-    ExternalCodeDeclaration, ExternalOutcomeDeclaration, ExternalResponseCode, MappedValueTypes,
-    OptionChoice, OptionDeclaration, OptionForm, OptionPresence, OptionValue,
+    ClientConfigKey, ClientName, ClosedValueField, ConnectorKind, ConnectorOutcome,
+    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
+    EmitterEntityBody, EmitterEntityCapabilities, EmitterEntityKind, EmitterReference,
+    EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings, ExternalCodeDeclaration,
+    ExternalOutcomeDeclaration, ExternalResponseCode, MappedValueTypes, OptionChoice,
+    OptionDeclaration, OptionForm, OptionPresence, OptionValue, OtelEmitterEntity,
 };
 
 #[cfg(test)]
 mod tests;
 
-mod value_contract;
-pub use value_contract::*;
-
-configured_client!(Otel: unpooled, config CLIENT_CONFIG, CreateClientOtel => OtelConfigEntry);
-
-/// The current keys this connector reads, shared by validation, completion and inspection.
-const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
-    ClientConfigSchema::new(
-        &[
-            K::optional("compression", V::Choice(&["gzip"])),
-            K::required("endpoint", V::Url(&["http", "https"])),
-            K::optional("headers", V::PercentEncodedHeaders).secret(),
-            K::HTTP2_CONNECTION_WINDOW,
-            K::HTTP2_STREAM_WINDOW,
-            K::required("protocol", V::Choice(&["grpc", "http/protobuf"])),
-            K::required("timeout_ms", V::Milliseconds),
-            K::TLS_CA.only_for_scheme("endpoint", "https"),
-            K::TLS_CERT.only_for_scheme("endpoint", "https"),
-            K::TLS_KEY.only_for_scheme("endpoint", "https"),
-        ],
-        &[],
-        &[],
-    )
-};
+configured_client!(Otel: unpooled, CreateClientOtel => OtelConfigEntry);
 
 pub type OtelValueMapping = EmitterValueMapping;
 
@@ -125,23 +103,38 @@ pub struct OtelMetricsEmitter {
     pub mappings: OtelMappings,
 }
 
+const fn otel_values(entity: OtelEmitterEntity) -> &'static crate::EmitterValuesDeclaration {
+    match crate::defined_names(ConnectorKind::Otel).values_for(EmitterEntityKind::Otel(entity)) {
+        Some(declaration) => declaration,
+        None => panic!("every OTEL emitter entity must declare its closed VALUES"),
+    }
+}
+
 impl OtelLogsEmitter {
     fn declared_value_types(&self) -> MappedValueTypes {
-        OTEL_LOG_VALUE_TYPES
+        const TYPES: MappedValueTypes =
+            MappedValueTypes::of_values(otel_values(OtelEmitterEntity::Logs), 0);
+        TYPES
     }
 }
 
 impl OtelTracesEmitter {
     fn declared_value_types(&self) -> MappedValueTypes {
-        OTEL_TRACE_VALUE_TYPES
+        const TYPES: MappedValueTypes =
+            MappedValueTypes::of_values(otel_values(OtelEmitterEntity::Traces), 0);
+        TYPES
     }
 }
 
 impl OtelMetricsEmitter {
     fn declared_value_types(&self) -> MappedValueTypes {
+        const NUMBER: MappedValueTypes =
+            MappedValueTypes::of_values(otel_values(OtelEmitterEntity::Metrics), 0);
+        const HISTOGRAM: MappedValueTypes =
+            MappedValueTypes::of_values(otel_values(OtelEmitterEntity::Metrics), 1);
         match self.metric.kind {
-            OtelMetricKind::Gauge | OtelMetricKind::Sum { .. } => OTEL_NUMBER_VALUE_TYPES,
-            OtelMetricKind::Histogram { .. } => OTEL_HISTOGRAM_VALUE_TYPES,
+            OtelMetricKind::Gauge | OtelMetricKind::Sum { .. } => NUMBER,
+            OtelMetricKind::Histogram { .. } => HISTOGRAM,
         }
     }
 }
@@ -289,7 +282,7 @@ const OTEL_BOUNDS: DeclaredBounds = DeclaredBounds {
     waits: &[DeclaredWait {
         wait: "an export: name resolution, connection, TLS and the response",
         bound: WaitBound::Key {
-            key: DeadlineKey::Timeout,
+            key: ClientConfigKey::TIMEOUT,
             omitted: OmittedDeadline::Required,
         },
     }],
@@ -375,7 +368,6 @@ const fn otel_capabilities(
         locator: None,
         options,
         envelope: &[],
-        properties: &[],
         external_code: Some(OTEL_EXPORT_STATUS_CODES),
         bounds: OTEL_BOUNDS,
     }
@@ -626,15 +618,18 @@ connector_emitters! {
 
 impl OtelEmitter {
     /// The complete current VALUES table of the selected signal and metric shape.
-    pub fn value_fields(&self) -> &'static [OtelValueField] {
-        match self {
-            Self::Logs(_) => OTEL_LOG_VALUE_FIELDS,
-            Self::Traces(_) => OTEL_TRACE_VALUE_FIELDS,
+    pub fn value_fields(&self) -> &'static [ClosedValueField] {
+        let declaration = crate::defined_names(ConnectorKind::Otel)
+            .values_for(EmitterEntityKind::Otel(self.entity()))
+            .verified("every OTEL emitter declares its closed VALUES");
+        let shape_index = match self {
+            Self::Logs(_) | Self::Traces(_) => 0,
             Self::Metrics(connector) => match connector.metric.kind {
-                OtelMetricKind::Gauge | OtelMetricKind::Sum { .. } => OTEL_NUMBER_VALUE_FIELDS,
-                OtelMetricKind::Histogram { .. } => OTEL_HISTOGRAM_VALUE_FIELDS,
+                OtelMetricKind::Gauge | OtelMetricKind::Sum { .. } => 0,
+                OtelMetricKind::Histogram { .. } => 1,
             },
-        }
+        };
+        declaration.shapes[shape_index].fields
     }
 
     pub fn is_delta(&self) -> bool {

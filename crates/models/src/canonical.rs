@@ -1405,9 +1405,7 @@ impl<Version: Display + Clone> Model<Version> {
     pub fn to_public_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
         let mut presented = self.clone();
         if let Some(client) = self.configured_client() {
-            let declaration = client
-                .connector
-                .client()
+            let declaration = crate::ClientDeclaration::of(client.connector)
                 .assured("a configured client has a declaration on its connector");
             let redacted = presented
                 .client_config_mut()
@@ -2201,10 +2199,7 @@ impl<Version: Display> CreateCodec<Version> {
 fn config_entry_items(
     entries: &[ClientConfigEntry],
 ) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
-    entries
-        .iter()
-        .map(ClientConfigEntry::to_canonical_plexus)
-        .collect()
+    entries.iter().map(client_config_entry_to_plexus).collect()
 }
 
 fn client_config_clauses(
@@ -3638,12 +3633,12 @@ fn optional_suffix(optional: bool) -> &'static str {
     if optional { " OPTIONAL" } else { "" }
 }
 
-impl ClientConfigEntry {
-    fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-        let key = string_literal(&self.key);
-        let value = string_literal(&self.value);
-        Ok(format!("{key} = {value}"))
-    }
+fn client_config_entry_to_plexus(
+    entry: &ClientConfigEntry,
+) -> error_stack::Result<String, CanonicalPlexusError> {
+    let key = string_literal(&entry.key);
+    let value = string_literal(&entry.value);
+    Ok(format!("{key} = {value}"))
 }
 
 pub fn ingest_quiesce_to_plexus(quiesce: &crate::IngestQuiesceMode) -> String {

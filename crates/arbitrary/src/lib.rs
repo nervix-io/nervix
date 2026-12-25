@@ -157,7 +157,7 @@ mod tests {
                     let emitter = arbitrary.create_emitter_to(kind);
                     assert_eq!(emitter.connector.kind(), kind, "{domain:?}");
                     assert!(
-                        kind.capabilities()
+                        nervix_models::EmitterEntityCapabilities::of(kind)
                             .accepts_publishing_mode_kind(emitter.connector.publishing().kind()),
                         "{domain:?} {kind:?}"
                     );

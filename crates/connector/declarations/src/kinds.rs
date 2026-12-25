@@ -470,6 +470,11 @@ impl IngestorEntityKind {
         }
     }
 
+    /// The key a form identifies this pair by: its phrase in lower case, joined by a hyphen.
+    pub fn form_key(self) -> String {
+        self.phrase().to_ascii_lowercase().replace(' ', "-")
+    }
+
     /// The label the console form displays for this ingestor entity.
     pub const fn form_label(self) -> &'static str {
         match self {

@@ -55,23 +55,26 @@ impl EntityBoundary {
 
     fn locator(self) -> Option<LocatorDeclaration> {
         match self {
-            Self::Ingestor(kind) => kind.capabilities().locator,
-            Self::Emitter(kind) => kind.capabilities().locator,
+            Self::Ingestor(kind) => crate::IngestorEntityCapabilities::of(kind).locator,
+            Self::Emitter(kind) => crate::EmitterEntityCapabilities::of(kind).locator,
         }
     }
 
     /// Every locator the entity declares, its alternatives included.
     fn locators(self) -> Vec<LocatorDeclaration> {
         match self {
-            Self::Ingestor(kind) => kind.locators(),
-            Self::Emitter(kind) => kind.capabilities().locator.into_iter().collect(),
+            Self::Ingestor(kind) => crate::IngestorEntityCapabilities::locators_of(kind),
+            Self::Emitter(kind) => crate::EmitterEntityCapabilities::of(kind)
+                .locator
+                .into_iter()
+                .collect(),
         }
     }
 
     fn options(self) -> &'static [OptionDeclaration] {
         match self {
-            Self::Ingestor(kind) => kind.capabilities().options,
-            Self::Emitter(kind) => kind.capabilities().options,
+            Self::Ingestor(kind) => crate::IngestorEntityCapabilities::of(kind).options,
+            Self::Emitter(kind) => crate::EmitterEntityCapabilities::of(kind).options,
         }
     }
 
@@ -169,8 +172,7 @@ impl EntityPresentation {
             options: BTreeMap::new(),
             mode: entity.acknowledgement().to_canonical_plexus(),
             rate_limits: entity.rate_limits().clone(),
-            rate_limit_handling: T::KIND
-                .capabilities()
+            rate_limit_handling: crate::IngestorEntityCapabilities::of(T::KIND)
                 .rate_limit
                 .handling(entity.acknowledgement().kind()),
             quiesce: Some(ingest_quiesce_to_plexus(entity.quiesce())),
@@ -425,8 +427,7 @@ impl IngestorPresentationModel for ClientProducerIngestor {
             options: BTreeMap::new(),
             mode: self.mode.to_canonical_plexus(),
             rate_limits: self.rate_limits.clone(),
-            rate_limit_handling: Self::KIND
-                .capabilities()
+            rate_limit_handling: crate::IngestorEntityCapabilities::of(Self::KIND)
                 .rate_limit
                 .handling(self.mode.kind()),
             quiesce: Some(ingest_quiesce_to_plexus(&IngestQuiesceMode::Suspend)),

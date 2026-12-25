@@ -147,6 +147,13 @@ impl<'a> ClientConfigReader<'a> {
         self.entries
     }
 
+    /// Whether an entry for `key` was explicitly written in the client configuration.
+    ///
+    /// Asserts that `key` is declared by this reader's schema.
+    pub fn has(self, key: &ClientConfigKey) -> bool {
+        self.explicit(key).is_some()
+    }
+
     /// Reads the value explicitly written for `key`, without substituting a default.
     ///
     /// Asserts that `key` is declared by this reader's schema.
@@ -170,6 +177,15 @@ impl<'a> ClientConfigReader<'a> {
             ClientConfigPresence::Defaulted(default) => Some(default),
             _ => None,
         }
+    }
+
+    /// Reads the effective value for a key declared with [`ClientConfigPresence::Defaulted`],
+    /// returning the written value if present or its declared default otherwise.
+    ///
+    /// Asserts that `key` is declared by this reader's schema with a default.
+    pub fn defaulted(self, key: &ClientConfigKey) -> &'a str {
+        self.optional(key)
+            .verified("defaulted requires a declared key with ClientConfigPresence::Defaulted")
     }
 
     /// Reads the effective value for `key`, or reports it missing for this connector.

@@ -113,7 +113,7 @@ impl Arbitrary<'_> {
     /// one for every entity.
     pub fn emitter_instances_of(&mut self, kind: EmitterEntityKind) -> EmitterInstances {
         let single = matches!(
-            kind.capabilities().instancing,
+            EmitterEntityCapabilities::of(kind).instancing,
             EmitterInstancingCapability::Single { .. }
         );
         if single && self.domain == Domain::Plexus {
@@ -137,9 +137,10 @@ impl Arbitrary<'_> {
     /// envelope, which a stored form must carry back, so its domain draws every clause kind and
     /// properties of any name.
     pub fn emitter_envelope_of(&mut self, kind: EmitterEntityKind) -> EmitterEnvelope {
-        let declared = kind.capabilities();
+        let declared = EmitterEntityCapabilities::of(kind);
+        let properties = defined_names(kind.connector()).properties_for(kind);
         if self.domain == Domain::Plexus {
-            return self.emitter_envelope(declared.envelope, declared.properties);
+            return self.emitter_envelope(declared.envelope, properties);
         }
         let clauses = EnvelopeClauseKind::iter().collect::<Vec<_>>();
         let mut envelope = self.emitter_envelope(&clauses, &[]);
@@ -366,24 +367,38 @@ impl Arbitrary<'_> {
                 }))
             }
             EmitterEntityKind::Otel(OtelEmitterEntity::Logs) => {
+                let fields = defined_names(ConnectorKind::Otel)
+                    .values_for(kind)
+                    .assured("OTEL LOGS declares its closed VALUES")
+                    .shapes[0]
+                    .fields;
                 EmitterEntity::from(OtelLogsEmitter {
                     mode: self.otel_logs_publication(),
                     client: self.name(),
-                    mappings: self.otel_mappings(OTEL_LOG_VALUE_FIELDS, false),
+                    mappings: self.otel_mappings(fields, false),
                 })
             }
             EmitterEntityKind::Otel(OtelEmitterEntity::Traces) => {
+                let fields = defined_names(ConnectorKind::Otel)
+                    .values_for(kind)
+                    .assured("OTEL TRACES declares its closed VALUES")
+                    .shapes[0]
+                    .fields;
                 EmitterEntity::from(OtelTracesEmitter {
                     mode: self.otel_traces_publication(),
                     client: self.name(),
-                    mappings: self.otel_mappings(OTEL_TRACE_VALUE_FIELDS, false),
+                    mappings: self.otel_mappings(fields, false),
                 })
             }
             EmitterEntityKind::Otel(OtelEmitterEntity::Metrics) => {
                 let metric = self.otel_metric();
+                let shapes = defined_names(ConnectorKind::Otel)
+                    .values_for(kind)
+                    .assured("OTEL METRICS declares its closed VALUES")
+                    .shapes;
                 let fields = match metric.kind {
-                    OtelMetricKind::Gauge | OtelMetricKind::Sum { .. } => OTEL_NUMBER_VALUE_FIELDS,
-                    OtelMetricKind::Histogram { .. } => OTEL_HISTOGRAM_VALUE_FIELDS,
+                    OtelMetricKind::Gauge | OtelMetricKind::Sum { .. } => shapes[0].fields,
+                    OtelMetricKind::Histogram { .. } => shapes[1].fields,
                 };
                 let mappings = self.otel_mappings(fields, metric.kind.is_delta());
                 EmitterEntity::from(OtelMetricsEmitter {
@@ -463,7 +478,7 @@ impl Arbitrary<'_> {
     }
 
     /// The mappings every OTEL signal shares, with an optional instrumentation scope.
-    fn otel_mappings(&mut self, fields: &[OtelValueField], delta: bool) -> OtelMappings {
+    fn otel_mappings(&mut self, fields: &[ClosedValueField], delta: bool) -> OtelMappings {
         let mut values = Vec::new();
         for field in fields {
             if field.presence.is_required(delta) || self.entropy.flag() {

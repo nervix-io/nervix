@@ -755,9 +755,9 @@ nervix-client-host = { package = "nervix-client-host", path = "crates/client-hos
 nervix-client-wire = { package = "nervix-client-wire", path = "crates/client-wire" }
 nervix-columnar-json = { package = "nervix-columnar-json", path = "crates/columnar-json" }
 nervix-connector = { package = "nervix-connector", path = "crates/connector" }
-nervix-connector-declarations = { package = "nervix-connector-declarations", path = "crates/connector/declarations" }
 nervix-connector-clickhouse = { package = "nervix-connector-clickhouse", path = "crates/connectors/clickhouse" }
 nervix-connector-clickhouse-declarations = { package = "nervix-connector-clickhouse-declarations", path = "crates/connectors/clickhouse/declarations" }
+nervix-connector-declarations = { package = "nervix-connector-declarations", path = "crates/connector/declarations" }
 nervix-connector-fake = { package = "nervix-connector-fake", path = "crates/connector-fake" }
 nervix-connector-http = { package = "nervix-connector-http", path = "crates/connectors/http" }
 nervix-connector-http-declarations = { package = "nervix-connector-http-declarations", path = "crates/connectors/http/declarations" }

@@ -227,7 +227,10 @@ impl CreateEmitter {
         action: crate::LostInFlightAction,
     ) -> error_stack::Result<(), AlterEmitterError> {
         let kind = self.connector.kind();
-        if let Some(refusal) = kind.capabilities().lost_in_flight.alteration_refusal(kind) {
+        if let Some(refusal) = crate::EmitterEntityCapabilities::of(kind)
+            .lost_in_flight
+            .alteration_refusal(kind)
+        {
             return Err(Report::new(AlterEmitterError::LostInFlight(refusal)));
         }
         self.connector.set_lost_in_flight(action);
@@ -241,7 +244,10 @@ impl CreateEmitter {
         instances: crate::EmitterInstances,
     ) -> error_stack::Result<(), AlterEmitterError> {
         let kind = self.connector.kind();
-        if let Some(refusal) = kind.capabilities().instancing.refusal(kind) {
+        if let Some(refusal) = crate::EmitterEntityCapabilities::of(kind)
+            .instancing
+            .refusal(kind)
+        {
             return Err(Report::new(AlterEmitterError::SingleInstance(refusal)));
         }
         self.instances = instances;

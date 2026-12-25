@@ -17,93 +17,37 @@
 )]
 
 use error_stack::Report;
+pub use nervix_connector_syslog_declarations::SyslogFraming;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
-use self::client::{
-    PROTOCOL_KEY, STREAM_PROTOCOLS, SYSLOG_FRAMINGS, SYSLOG_PROTOCOLS, TLS_PROTOCOL,
-    validate_listener_client_config,
-};
+use self::client::validate_listener_client_config;
 pub use self::client::{
-    SyslogCollectorClient, SyslogCollectorTransport, SyslogFraming, SyslogListenerClient,
-    SyslogListenerTls, SyslogListenerTransport, validate_syslog_client_config,
+    SyslogCollectorClient, SyslogCollectorTransport, SyslogListenerClient, SyslogListenerTls,
+    SyslogListenerTransport, validate_syslog_client_config,
 };
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DEFAULT_CONNECT_TIMEOUT, DeadlineKey,
-        DeclaredBounds, DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
+        OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
 };
 use crate::{
-    AcknowledgementConfirmation, ClientConfigEntry, ClientConfigSchemaError, ClientName,
-    ConnectorKind, DeclaredDelivery, DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm,
-    EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
-    EmitterReference, EmitterReferenceKind, ExternalAnswers, IngestAcknowledgement,
-    IngestQuiesceMode, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
-    IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration,
-    IngestorMetadataField, IngestorMetadataType, IngestorReference, IngestorReferenceKind,
-    IntakeFlush, NodeResolverUse, PositionClass,
+    AcknowledgementConfirmation, ClientConfigEntry, ClientConfigKey, ClientConfigSchemaError,
+    ClientName, ConnectorKind, DEFAULT_CONNECT_TIMEOUT, DeclaredDelivery, DeclaredQuiesce,
+    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
+    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
+    ExternalAnswers, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
+    IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
+    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
+    IngestorReferenceKind, IntakeFlush, NodeResolverUse, PositionClass,
 };
 
 mod client;
 
-configured_client!(Syslog: unpooled, config CLIENT_CONFIG, CreateClientSyslog => SyslogConfigEntry);
-
-/// The current keys this connector reads, shared by validation, completion and inspection.
-///
-/// A listener binds `addr` and a collector sends to it. Only a listener bounds what it admits with
-/// `max_message_size`, the TCP and TLS connections it holds with the `max_connections` its stream
-/// protocols require, and its idle connections with `idle_timeout_ms`, and verifies client
-/// certificates against `tls_client_ca_file`; only a collector bounds its writes with `timeout_ms`
-/// and trusts a server through `tls_ca_file`. Both sides hold a stream to the `framing` it names and
-/// present the TLS identity in `tls_cert_file` and `tls_key_file`. A key the protocol has no use for
-/// is refused with the client; the `client` module holds what one side demands of the rest.
-const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{
-        ClientConfigBlock::{Emitter, Ingestor},
-        ClientConfigFile as F, ClientConfigKey as K, ClientConfigReaders, ClientConfigSchema,
-        ClientConfigValue as V,
-    };
-    const LISTENER: ClientConfigReaders = ClientConfigReaders::Only(&[LISTENER_CONFIG_ENTITY]);
-    const COLLECTOR: ClientConfigReaders = ClientConfigReaders::Only(&[COLLECTOR_CONFIG_ENTITY]);
-    ClientConfigSchema::new(
-        &[
-            K::required("addr", V::HostPort),
-            K::CONNECT_TIMEOUT,
-            K::optional("framing", V::Choice(SYSLOG_FRAMINGS))
-                .only_for_choice("protocol", STREAM_PROTOCOLS),
-            K::IDLE_TIMEOUT
-                .only_for_choice("protocol", STREAM_PROTOCOLS)
-                .in_block(Ingestor, LISTENER),
-            K::required("max_connections", V::PositiveInteger)
-                .only_for_choice("protocol", STREAM_PROTOCOLS)
-                .in_block(Ingestor, LISTENER),
-            K::defaulted("max_message_size", V::PositiveInteger, "131072")
-                .in_block(Ingestor, LISTENER),
-            K::required("protocol", V::Choice(SYSLOG_PROTOCOLS)),
-            K::TIMEOUT.in_block(Emitter, COLLECTOR),
-            K::TLS_CA
-                .only_for_choice("protocol", TLS_PROTOCOL)
-                .in_block(Emitter, COLLECTOR),
-            K::TLS_CERT.only_for_choice("protocol", TLS_PROTOCOL),
-            K::optional("tls_client_ca_file", V::File(F::CertificateAuthority))
-                .only_for_choice("protocol", TLS_PROTOCOL)
-                .in_block(Ingestor, LISTENER),
-            K::TLS_KEY.only_for_choice("protocol", TLS_PROTOCOL),
-        ],
-        &[],
-        &[],
-    )
-};
-
-const LISTENER_CONFIG_ENTITY: crate::ClientConfigEntity = crate::ClientConfigEntity::Ingestor(
-    crate::IngestorEntityKind::Syslog(SyslogIngestorEntity::Listener),
-);
-const COLLECTOR_CONFIG_ENTITY: crate::ClientConfigEntity = crate::ClientConfigEntity::Emitter(
-    crate::EmitterEntityKind::Syslog(SyslogEmitterEntity::Collector),
-);
+configured_client!(Syslog: unpooled, CreateClientSyslog => SyslogConfigEntry);
 
 #[cfg_attr(
     nervix_lint,
@@ -282,14 +226,14 @@ const SYSLOG_LISTENER_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredWait {
             wait: "the TLS handshake of an accepted connection",
             bound: WaitBound::Key {
-                key: DeadlineKey::ConnectTimeout,
+                key: ClientConfigKey::CONNECT_TIMEOUT,
                 omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
             },
         },
         DeclaredWait {
             wait: "reading a connection",
             bound: WaitBound::Key {
-                key: DeadlineKey::IdleTimeout,
+                key: ClientConfigKey::IDLE_TIMEOUT,
                 omitted: OmittedDeadline::Unbounded,
             },
         },
@@ -306,14 +250,14 @@ const SYSLOG_COLLECTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredWait {
             wait: "connection: name resolution, address attempts and TLS",
             bound: WaitBound::Key {
-                key: DeadlineKey::ConnectTimeout,
+                key: ClientConfigKey::CONNECT_TIMEOUT,
                 omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
             },
         },
         DeclaredWait {
             wait: "writing and flushing a frame",
             bound: WaitBound::Key {
-                key: DeadlineKey::Timeout,
+                key: ClientConfigKey::TIMEOUT,
                 omitted: OmittedDeadline::Unbounded,
             },
         },
@@ -331,8 +275,8 @@ const SYSLOG_COLLECTOR_LOST_IN_FLIGHT: crate::LostInFlightDeclaration =
         unit: crate::TransferUnit::StreamedFrames,
         modes: &[crate::EmitterPublishingModeKind::NoAck],
         transports: crate::LostInFlightTransports::Choice {
-            key: PROTOCOL_KEY,
-            choices: STREAM_PROTOCOLS,
+            key: nervix_connector_syslog_declarations::PROTOCOL.name,
+            choices: nervix_connector_syslog_declarations::STREAM_PROTOCOLS,
         },
     });
 
@@ -505,7 +449,6 @@ impl EmitterDeclaration for SyslogCollectorEmitter {
         locator: None,
         options: &[],
         envelope: &[],
-        properties: &[],
         external_code: None,
         bounds: SYSLOG_COLLECTOR_BOUNDS,
     };

@@ -82,8 +82,7 @@ pub use bounded_body::{BodyChunk, BoundedBody, ReadBody};
 pub use client_config::{
     ClientConfigError, ClientConfigResult, ClientResourceMounts, ClientTlsPaths,
     OfflineClientConfigError, ParsedRetryPolicy, ResolvedClientConfig, TlsFile, UnreadHostTrust,
-    client_config_value, client_tls_paths, next_retry_delay, optional_bool_client_config_value,
-    optional_client_config_value, read_tls_file, render_client_config_template,
+    client_tls_paths, next_retry_delay, read_tls_file, render_client_config_template,
 };
 pub use client_deadline::{ConfiguredDeadline, DeadlineElapsed};
 pub use client_places::{
@@ -143,9 +142,13 @@ pub use ingestor::{
     IngestorSettlement, IngestorSettlementOperation, IngestorSettlementOutcome,
     IngestorSuspendCause, PacedIngestorConnector, RefusedPollAnswer,
 };
+pub use nervix_connector_declarations::{
+    ClientConfigKey, ClientConfigReader, ClientConfigSchema, ConnectorDeclarations,
+    ConnectorDefinedNames, InvalidDeclaredBool, MissingDeclaredKey, MissingSecretKey,
+};
 pub use nervix_execution::{HeldBytes, HeldLine};
 pub use nervix_tls::{OutwardTlsPolicy, PemDamage};
-pub use partition_inspector::PartitionInspectorHost;
+pub use partition_inspector::{PartitionInspector, PartitionInspectorHost};
 pub use pool_minimum::{KeptPool, PoolMinimum};
 pub use pooled_client::{
     PooledClient, PooledClientHost, PooledClientLease, PooledClientWait, PooledClientWaits,
