@@ -253,6 +253,7 @@ impl Runtime {
             let step = journal.record(IngestorSwap::new(ingestor.name.clone()));
             for unit in ingestor.units {
                 nervix_primitives::task::consume_budget().await;
+                self.keep_ingestor_listener(revision, &ingestor.name, unit, stops.local_node_id);
                 self.stop_ingestor_unit(domain, &ingestor.name, unit, RouteStop::Finish)
                     .await
                     .change_context_lazy(|| RuntimeError::build_domain_execution(domain))?;

@@ -508,6 +508,7 @@ checks = [
   "runtime::ingestors::intake_drain_shuttle_tests::shuttle_an_operation_finds_a_row_on_its_way_out_of_a_read",
   "runtime::ingestors::intake_drain_shuttle_tests::shuttle_planned_operations_settle_an_excess_payload_once",
   "runtime::ingestors::kept_payload_shuttle_tests::shuttle_a_batch_that_meets_the_end_of_its_pause_keeps_its_order",
+  "runtime::ingestors::kept_payload_shuttle_tests::shuttle_a_listener_keeps_reading_between_copies_and_hands_on_in_order",
   "runtime::ingestors::kept_payload_shuttle_tests::shuttle_what_a_pause_kept_for_a_unit_reaches_its_next_copy",
   "runtime::ingestors::kept_payload_shuttle_tests::shuttle_what_a_pause_kept_for_a_unit_that_acknowledges_reaches_its_next_copy",
   "runtime::ingestors::kept_payload_shuttle_tests::shuttle_what_a_pause_kept_goes_ahead_of_what_its_unit_reads_as_the_pause_ends",

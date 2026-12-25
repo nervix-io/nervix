@@ -47,7 +47,7 @@ use nervix_connector::{
 use nervix_models::{
     ConnectorOutcome, IngestorEntityCapabilities, MessageErrorClass, PositionClass, QuiescedIntake,
 };
-use nervix_primitives::sync::CancellationToken;
+use nervix_primitives::sync::{CancellationToken, StdWeak};
 
 use super::{
     super::{
@@ -87,6 +87,10 @@ use read::{
     AllowanceHoldEnd, ReadOutcome, hold_for_allowance, maintain_held_transport, read_batch,
     reborrow_maintenance, wait_for_flush,
 };
+
+#[path = "connector_replacement.rs"]
+mod replacement;
+pub(in crate::runtime) use replacement::BrokerListenerReplacement;
 
 #[path = "connector_rate_limit.rs"]
 mod rate_limit;
@@ -303,11 +307,24 @@ where
 {
     fn start(
         self: Box<Self>,
-        host: RuntimeIngestorHost,
+        mut host: RuntimeIngestorHost,
         shutdown: watch::Receiver<bool>,
     ) -> StartedIngestor {
         let Self { connector, policy } = *self;
         let retry_settings = host.runtime.inner.connector_host.retry;
+        if let Some(source) = host.listener_source.take() {
+            return StartedIngestor {
+                run: Box::pin(replacement::run_broker_with_replacement(
+                    connector,
+                    host,
+                    source,
+                    policy,
+                    shutdown,
+                    retry_settings,
+                )),
+                endpoint_intake: None,
+            };
+        }
         StartedIngestor {
             run: Box::pin(run_ingestor_instance_with_retry(
                 connector,
@@ -404,6 +421,7 @@ impl Runtime {
         let shutdown_tx = StdArc::new(shutdown_tx);
         let cut = CancellationToken::new();
         let mut tasks = Vec::new();
+        let connector_host = connector_host.with_mounts(client_mounts);
         let connector_handle = connector_host.handle().clone();
         let host = build_host(RuntimeIngestorHostSpec {
             kind,
@@ -420,6 +438,7 @@ impl Runtime {
             parametrized_senders: parametrized_runtime.senders,
             quiesce,
             shutdown: shutdown_tx.subscribe(),
+            shutdown_sender: StdArc::downgrade(&shutdown_tx),
             cut: cut.clone(),
             readiness,
             intake,
@@ -437,7 +456,6 @@ impl Runtime {
         let task_ingestor = ingestor.name.clone();
         let connector = kind.connector();
         tasks.push(nervix_primitives::task::spawn(async move {
-            let _client_mounts = client_mounts;
             info!(
                 domain = task_domain.as_str(),
                 ingestor = task_ingestor.as_str(),
@@ -535,6 +553,7 @@ pub(in crate::runtime) struct RuntimeIngestorHostSpec {
     pub(in crate::runtime) parametrized_senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
     pub(in crate::runtime) quiesce: Arc<IngestorQuiesceControl>,
     pub(super) shutdown: watch::Receiver<bool>,
+    pub(super) shutdown_sender: StdWeak<watch::Sender<bool>>,
     /// The unit's [`IngestorRuntime::cut`].
     pub(in crate::runtime) cut: CancellationToken,
     pub(in crate::runtime) unit: Unit,
@@ -635,7 +654,11 @@ pub(in crate::runtime) struct RuntimeIngestorHost {
     /// The handle the unit's connector was opened with, which the loop hands to every resume and
     /// read. The loop owns this host, so the instance ends for its connector when the loop ends or
     /// its task is aborted.
-    connector_host: IngestorConnectorHost,
+    connector_owner: Option<IngestorConnectorHost>,
+    connector_handle: IngestorHost,
+    shutdown_sender: StdWeak<watch::Sender<bool>>,
+    /// A source whose transport can stay with the installed ingestor across graph copies.
+    listener_source: Option<IngestorConnectorPlan>,
 }
 
 impl RuntimeIngestorHost {
@@ -738,8 +761,22 @@ impl RuntimeIngestorHost {
             allowance,
             confirmation_delay,
             _failure_observation: failure_observation,
-            connector_host: spec.connector_host,
+            connector_handle: spec.connector_host.handle().clone(),
+            connector_owner: Some(spec.connector_host),
+            shutdown_sender: spec.shutdown_sender,
+            listener_source: None,
         }
+    }
+
+    pub(super) fn with_listener_source(mut self, source: Option<IngestorConnectorPlan>) -> Self {
+        self.listener_source = source;
+        self
+    }
+
+    fn take_connector_owner(&mut self) -> IngestorConnectorHost {
+        self.connector_owner
+            .take()
+            .assured("the broker copy transfers its connector lifetime once")
     }
 
     /// The intake a request-scoped ingestor binds its routes to.
@@ -996,6 +1033,12 @@ impl RuntimeIngestorHost {
         BufferedIngestPayload::batch(entries, actual_utc_now())
     }
 
+    /// One transport message with the metadata and time its replay uses.
+    fn owned_message(message: &IngestorIntakeMessage<'_>) -> BufferedIngestPayload {
+        let metadata = BufferedIngestMetadata::retain(&message.metadata);
+        BufferedIngestPayload::new(message.payload, metadata, actual_utc_now())
+    }
+
     /// The messages of an acknowledged run that `decided`, which quiesces the ingestor, lets
     /// dispatch. The quiesce control takes over each of the others on its own.
     ///
@@ -1021,8 +1064,7 @@ impl RuntimeIngestorHost {
         let mut admitted = Vec::with_capacity(messages.len());
         for message in messages {
             nervix_primitives::task::consume_budget().await;
-            let metadata = BufferedIngestMetadata::retain(&message.metadata);
-            let retained = BufferedIngestPayload::new(message.payload, metadata, actual_utc_now());
+            let retained = Self::owned_message(&message);
             match self.quiesce.intake_under(decided, retained, false) {
                 IngestorQuiesceIntake::Dispatch(_) => admitted.push(message),
                 IngestorQuiesceIntake::Buffered
@@ -1756,7 +1798,7 @@ impl RuntimeIngestorHost {
 #[async_trait]
 impl IngestorLoopServices for RuntimeIngestorHost {
     fn connector_host(&self) -> IngestorHost {
-        self.connector_host.handle().clone()
+        self.connector_handle.clone()
     }
 
     fn record_read(&self, outcome: IngestorReadOutcome) {
@@ -2409,13 +2451,6 @@ async fn resume_ingestor<C: IngestorConnector>(
     Ok(resumed)
 }
 
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        recurring,
-        reason = "the retained ingestor handles every poll, retry and acknowledgement"
-    )
-)]
 pub(super) async fn run_ingestor_instance_with_retry<C>(
     mut connector: C,
     mut host: IngestorLoopHost,
@@ -2423,6 +2458,40 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
     mut shutdown: watch::Receiver<bool>,
     retry_settings: nervix_connector::RetryBackoffSettings,
 ) where
+    C: BrokerIngestorConnector,
+{
+    run_broker_copy(
+        &mut connector,
+        &mut host,
+        policy,
+        &mut shutdown,
+        retry_settings,
+        false,
+    )
+    .await;
+    if let Err(error) = connector.close().await {
+        host.report_error(format!("{error:#}"));
+    }
+    host.mark_unready();
+}
+
+/// Drives a graph copy until its execution ends, leaving its transport to the caller.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "the retained ingestor handles every poll, retry and acknowledgement"
+    )
+)]
+async fn run_broker_copy<C>(
+    connector: &mut C,
+    host: &mut IngestorLoopHost,
+    policy: BrokerIngestorPolicy,
+    shutdown: &mut watch::Receiver<bool>,
+    retry_settings: nervix_connector::RetryBackoffSettings,
+    mut ready: bool,
+) -> bool
+where
     C: BrokerIngestorConnector,
 {
     let BrokerIngestorPolicy {
@@ -2438,7 +2507,6 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
         host.connector_host()
     );
     let mut cadence = IngestorRetryCadence::new(retry, retry_settings);
-    let mut ready = false;
     // Whether the latest read failed, which suspends a connector that then needs a resume.
     let mut read_failed = false;
     let mut clear_resume_error = false;
@@ -2458,7 +2526,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
             Err(error) => host.report_error(format!("{error:#}")),
         }
         if host.should_suspend_intake() {
-            flush_for_lifecycle(&mut host).await;
+            flush_for_lifecycle(host).await;
             if ready {
                 host.record_suspend(IngestorSuspendCause::Quiesce);
                 if let Err(error) = connector.suspend().await {
@@ -2484,7 +2552,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                 host.record_suspend(IngestorSuspendCause::ReadFailure);
             }
             read_failed = false;
-            flush_for_lifecycle(&mut host).await;
+            flush_for_lifecycle(host).await;
             let resumed = nervix_primitives::select! {
                 biased;
                 changed = shutdown.changed() => {
@@ -2494,7 +2562,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                     continue;
                 }
                 _ = host.wait_for_quiesce_change() => continue,
-                resumed = resume_ingestor(&mut connector, &connector_host) => resumed,
+                resumed = resume_ingestor(connector, &connector_host) => resumed,
             };
             host.record_resume(IngestorResumeOutcome::from(&resumed));
             match resumed {
@@ -2523,7 +2591,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                 Ok(IngestorResume::Waiting { until }) => {
                     ready = false;
                     host.mark_unready();
-                    if !wait_for_announcement(&mut host, &mut shutdown, until).await {
+                    if !wait_for_announcement(host, shutdown, until).await {
                         break;
                     }
                     continue;
@@ -2540,7 +2608,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                     if !nervix_primitives::declare_timer!(
                         retry,
                         "Spaces resume attempts after a broker ingestor failure",
-                        setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_retry(&mut host, &mut shutdown, delay)
+                        setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_retry(host, shutdown, delay)
                     )
                     .await
                     {
@@ -2580,7 +2648,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                 if !nervix_primitives::declare_timer!(
                     retry,
                     "Spaces retries after failing to rewind the broker cursor",
-                    setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_retry(&mut host, &mut shutdown, delay)
+                    setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_retry(host, shutdown, delay)
                 )
                 .await
                 {
@@ -2601,7 +2669,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
             },
             IngestorReadBudget::WaitUntil(until) => {
                 let maintenance = connector.hold_maintenance();
-                match hold_for_allowance(&mut host, &mut shutdown, until, maintenance).await {
+                match hold_for_allowance(host, shutdown, until, maintenance).await {
                     AllowanceHoldEnd::Returned | AllowanceHoldEnd::Restarting => continue,
                     AllowanceHoldEnd::Stopping => break,
                     AllowanceHoldEnd::Failed(error) => {
@@ -2611,7 +2679,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                         if !nervix_primitives::declare_timer!(
                             retry,
                             "Spaces retries after the held broker transport fails",
-                            setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_retry(&mut host, &mut shutdown, delay)
+                            setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_retry(host, shutdown, delay)
                         )
                         .await
                         {
@@ -2626,16 +2694,9 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
             // Suspended since the loop last looked, which its next turn acts on.
             continue;
         }
-        let read = read_batch(
-            &mut connector,
-            &mut host,
-            &connector_host,
-            &mut shutdown,
-            request,
-        )
-        .await;
+        let read = read_batch(connector, host, &connector_host, shutdown, request).await;
         let end = read.end;
-        let messages = match read.into_outcome(&mut host) {
+        let messages = match read.into_outcome(host) {
             ReadOutcome::TakeIn(messages) => {
                 read_failed = false;
                 messages
@@ -2648,7 +2709,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                 });
                 let delay = cadence.take_wait().after(&error);
                 host.record_transport_failure(&error, delay);
-                if !end.wait_for_retry(&mut host, &mut shutdown, delay).await {
+                if !end.wait_for_retry(host, shutdown, delay).await {
                     break;
                 }
                 continue;
@@ -2659,7 +2720,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                 let delay = cadence.take_wait().after(&error);
                 host.record_transport_failure(&error, delay);
                 host.report_error(format!("{error:#}"));
-                if !end.wait_for_retry(&mut host, &mut shutdown, delay).await {
+                if !end.wait_for_retry(host, shutdown, delay).await {
                     break;
                 }
                 continue;
@@ -2669,7 +2730,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
         // What a cancelled read returns is taken in before the loop acts on the quiesce change or
         // the stop that cancelled it.
         if !messages.is_empty() {
-            match handle_batch(&mut connector, &mut host, policy, cadence.wait(), messages).await {
+            match handle_batch(connector, host, policy, cadence.wait(), messages).await {
                 BatchDisposition::Accepted => cadence.reset(),
                 BatchDisposition::Retry(retry) => {
                     if let Some(positions) = retry.pending_rejection {
@@ -2694,7 +2755,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                         }
                         None => wait.after_failed_batch(),
                     };
-                    if !end.wait_for_retry(&mut host, &mut shutdown, delay).await {
+                    if !end.wait_for_retry(host, shutdown, delay).await {
                         break;
                     }
                 }
@@ -2706,18 +2767,8 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
         }
     }
 
-    flush_for_lifecycle(&mut host).await;
-    if let Err(error) = nervix_primitives::expect_lint!(
-        nervix::lifecycle_call,
-        "terminal ingestor teardown closes its exact connector instance after the polling loop \
-         ends",
-        connector.close()
-    )
-    .await
-    {
-        host.report_error(format!("{error:#}"));
-    }
-    host.mark_unready();
+    flush_for_lifecycle(host).await;
+    ready
 }
 
 fn batch_request(
