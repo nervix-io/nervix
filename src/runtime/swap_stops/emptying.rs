@@ -1,11 +1,12 @@
 //! Having the processors one stage of a swap ends hand on what they hold while they still serve.
 //!
 //! Layer: data plane.
-//! - **Owns.** Telling those processors that they are about to end, waiting until none of them
-//!   holds anything any more, deciding when the swap gives up instead, and telling the ones that
-//!   run on that they stay.
+//! - **Owns.** Telling those processors that they are about to end, and what becomes of them where
+//!   they have to know it before they flush, waiting until none of them holds anything any more,
+//!   deciding when the swap gives up instead, and telling the ones that run on that they stay.
 //! - **Depends on.** The held question about a domain's work and the flushes it asks for, the work
-//!   and queue counts of a unit, and how far the relays of the later stages are.
+//!   and queue counts of a unit, what a change makes of a unit, and how far the relays of the later
+//!   stages are.
 //! - **Must not know.** How a processor finishes the work it holds, or what the swap does once
 //!   nothing is left of it.
 //!
@@ -62,8 +63,8 @@ struct LeavingUnit {
     owner: NodeUnitRef,
     counters: Arc<NodeQuiesceCounters>,
     tenure: watch::Sender<UnitTenure>,
-    /// Where this swap ended the key the unit's held rows were admitted under.
-    ended_ordering: Option<watch::Sender<HeldRowOrdering>>,
+    /// What becomes of the unit, where it had to know that before it flushes.
+    _told: Option<ProvisionalCourse>,
 }
 
 impl LeavingUnits {
@@ -88,9 +89,6 @@ impl Drop for LeavingUnits {
     fn drop(&mut self) {
         for leaving in &self.units {
             UnitTenure::stay(&leaving.tenure);
-            if let Some(held_rows) = &leaving.ended_ordering {
-                HeldRowOrdering::resume(held_rows);
-            }
         }
     }
 }
@@ -100,7 +98,7 @@ impl Drop for LeavingUnits {
 struct UnitBacklog {
     /// The batches its input relays queued for it and it has yet to take.
     queued: usize,
-    /// The work it took in, and the flushes it owes.
+    /// The work it took in, what its WASM guests kept of it included, and the flushes it owes.
     work: usize,
 }
 
@@ -285,23 +283,31 @@ impl Runtime {
         if leaving.units.is_empty() {
             return Ok(leaving);
         }
-        let held_something = leaving.first_that_holds().is_some();
         let emptying = self
             .flush_until_empty(domain, &leaving, further_down)
             .await
             .change_context_lazy(|| RuntimeError::build_domain_execution(domain))?;
-        if held_something && emptying == Emptying::Emptied {
-            // A guest can have kept a row of a batch it took after its flush, which no count shows.
-            self.flush_until_empty(domain, &leaving, further_down)
-                .await
-                .change_context_lazy(|| RuntimeError::build_domain_execution(domain))?;
+        if emptying == Emptying::Unfinished
+            && let Some(unit) = leaving.first_that_holds()
+        {
+            info!(
+                domain = domain.as_str(),
+                processor = unit.node.identifier.as_str(),
+                unit = ?unit.unit,
+                "a processor this change ends still holds work and has made no progress; the \
+                 change ends it now and waits until it has handed that work on"
+            );
         }
         Ok(leaving)
     }
 
     /// Tells each processor unit of `stage` that ends here that it does, so it waits for nothing
-    /// that comes only once it has ended, and lets go of the rows it holds under a key the change
-    /// ends.
+    /// that comes only once it has ended.
+    ///
+    /// A unit from whose state nobody here goes on learns that as well, before it flushes. Where
+    /// another node goes on from a copy, that node sends what falls due in it. And a unit whose
+    /// state ends lets go of what it holds, as a reorderer does under a key the change ends. A unit
+    /// that is replaced here is not told yet: what falls due in it leaves in time until it stops.
     fn tell_processors_they_leave(
         &self,
         domain: &DomainName,
@@ -322,7 +328,7 @@ impl Runtime {
                 stops.explicitly_replaced.contains(part),
                 stops.local_node_id,
             );
-            let ends_ordering = stops.processor_change(part).ends_held_row_ordering();
+            let change = stops.processor_change(part);
             for unit in running {
                 let owner = NodeUnitRef::new(part.clone(), unit);
                 if moves
@@ -339,15 +345,18 @@ impl Runtime {
                     continue;
                 };
                 UnitTenure::leave(&task.tenure);
-                let mut ended_ordering = None;
-                if ends_ordering && HeldRowOrdering::end(&task.held_rows) {
-                    ended_ordering = Some(task.held_rows.clone());
-                }
+                let course =
+                    change.course_of(&owner, &execution.revision, revision, stops.local_node_id);
+                let told = if course == UnitCourse::Replaced {
+                    None
+                } else {
+                    Some(ProvisionalCourse::tell(&task.course, course))
+                };
                 leaving.units.push(LeavingUnit {
                     owner,
                     counters,
                     tenure: task.tenure.clone(),
-                    ended_ordering,
+                    _told: told,
                 });
             }
         }
@@ -379,16 +388,9 @@ impl Runtime {
                 }
             }
         }
-        let flushes = self
-            .inner
-            .force_flush_by_domain
-            .get(domain)
-            .map(|flushes| flushes.value().clone());
-        if let Some(flushes) = flushes {
-            // The question below asks for no flush where the counts show nothing. A unit owes this
-            // one until it has flushed what they do not show either.
-            flushes.request_for_units(&counters);
-        }
+        // The question below asks for no flush where the counts show nothing. A unit owes this one
+        // until it has flushed what they do not show either, as what a guest made of a timeout.
+        self.domain_flushes(domain).request_for_units(&counters);
         let (moved, mut movement) = watch::channel(());
         let emptied = self.hold_domain_question(
             DomainQuestion {
@@ -673,10 +675,10 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_unit_that_a_swap_leaves_running_learns_that_it_stays() {
         let (tenure, unit) = watch::channel(UnitTenure::Stays);
-        let (held_rows, ordering) = watch::channel(HeldRowOrdering::Continues);
+        let (handle, course) = watch::channel(UnitCourse::Rests);
         UnitTenure::leave(&tenure);
-        assert!(HeldRowOrdering::end(&held_rows));
-        assert!(!HeldRowOrdering::end(&held_rows), "it has ended already");
+        let told = ProvisionalCourse::tell(&handle, UnitCourse::Ends);
+        assert_eq!(UnitCourse::current(&course), UnitCourse::Ends);
         let leaving = LeavingUnits {
             units: vec![LeavingUnit {
                 owner: NodeUnitRef::new(
@@ -685,13 +687,13 @@ mod tests {
                 ),
                 counters: Arc::new(NodeQuiesceCounters::default()),
                 tenure,
-                ended_ordering: Some(held_rows),
+                _told: Some(told),
             }],
         };
         assert!(leaving.first_that_holds().is_none());
         drop(leaving);
         assert!(!UnitTenure::ends(&unit));
-        assert_eq!(*ordering.borrow(), HeldRowOrdering::Continues);
+        assert_eq!(UnitCourse::current(&course), UnitCourse::Rests);
     }
 }
 

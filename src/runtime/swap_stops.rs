@@ -970,3 +970,7 @@ mod tests;
 #[cfg(all(test, feature = "testing"))]
 #[path = "swap_stops_recount_tests.rs"]
 mod recount_tests;
+
+#[cfg(all(test, feature = "testing"))]
+#[path = "swap_stops_due_result_tests.rs"]
+mod due_result_tests;

@@ -194,7 +194,7 @@ use crate::{
     },
     resource::ResourceStore,
     runtime_ack::{
-        AckCompletion, AckConfirmationReading, AckOutcome, AckParkGuard, AckProgress,
+        AckCompletion, AckConfirmationReading, AckOutcome, AckProgress, AckRequiredWait,
         AckRootTracker, AckSet, AckWaitOutcome, RootCounts,
     },
     runtime_schema::{
@@ -233,6 +233,7 @@ mod domain_clock;
 mod domain_drain;
 mod domain_execution;
 mod domain_rebuild;
+mod domain_rest;
 mod domain_stop;
 mod emitter_buffer;
 mod emitter_client;
@@ -508,7 +509,7 @@ pub(crate) use deduplicator_archive::{
     restored_keyspace_bytes,
 };
 use domain_clock::{
-    DomainCadenceOccurrence, DomainCadenceStart, DomainStopping, LogicalDeadline,
+    DomainCadenceOccurrence, DomainCadenceStart, DomainStopping, LogicalDeadline, PausedUnits,
     checked_add_duration_to_timestamp, wait_for_branch_deadline,
 };
 #[cfg(test)]
@@ -671,15 +672,15 @@ use planning::{
 use processor_branch_restore::{
     PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt, report_lost_copies,
 };
-pub(in crate::runtime) use processor_branch_task::{
-    HeldRowOrdering, ProcessorRuntimeContext, spawn_processor_node_runtime,
-    spawn_processor_node_runtime_with_handoffs,
-};
 use processor_branch_task::{
     PreparedProcessorBranch, ProcessorBranchCommand, ProcessorBranchHandoff,
     ProcessorBranchLifetime, ProcessorBranchTask, ProcessorBranchTaskError,
     ProcessorCheckpointPurpose, ProcessorNodeCommand, ProcessorSnapshotRequest, ProcessorUnitRead,
     SpawnedSnapshotTask,
+};
+pub(in crate::runtime) use processor_branch_task::{
+    ProcessorRuntimeContext, spawn_processor_node_runtime,
+    spawn_processor_node_runtime_with_handoffs,
 };
 use processor_output::{
     PendingProcessorOutputBatch, PendingProcessorOutputMessageError, ProcessorMaterializedState,
@@ -780,7 +781,7 @@ use test_fixtures::{
     TWO_ITEM_TEST_CHANNEL_CAPACITY, TestIngestHeaders, TestWindow, accepted_large_value_batch,
     accepted_work_after_cpu_room, accepted_zero_charge_work_after_cpu_room,
     assert_no_runtime_events, attach_loopback_cluster, batch_value, bind_ingestor_route_for_test,
-    branch_key, branch_lifecycle_snapshot, construction, continuing_held_rows, domain,
+    branch_key, branch_lifecycle_snapshot, construction, course_that_runs_on, domain,
     end_test_domain_stop, execute_filter_map_for_test, expression, forwarded_row, holder_start,
     ingest_metadata_for_test, install_test_domain_execution, install_test_domain_revision,
     install_test_domain_status, install_unpaced_test_domain, junction_branch_template, key_label,
@@ -806,6 +807,9 @@ use test_fixtures::{
 pub(crate) use test_fixtures::{FilledCpuPlace, RecordInMotion, single_worker_executor};
 #[cfg(all(test, feature = "shuttle"))]
 pub(crate) use test_fixtures::{RowHolder, let_the_raced_work_go_on, picked};
+pub(in crate::runtime) use unit_course::{
+    BranchCourse, OwedResults, ProvisionalCourse, UnitCourse,
+};
 use unit_tenure::UnitTenure;
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
@@ -888,6 +892,7 @@ use crate::registry::{PlannedModel, parametrized_node_specs_from_models};
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 pub(crate) mod report_observer;
+mod unit_course;
 mod unit_tenure;
 mod vm_compile;
 mod vm_input;
@@ -933,6 +938,7 @@ pub(crate) use domain_clock::{
     DomainExecutionSnapshot,
 };
 pub(crate) use domain_execution::LookupRuntime;
+pub(crate) use domain_rest::DomainRestStatus;
 /// Opaque runtime state capabilities used by paired API examples.
 /// Read and installation capabilities can be retained independently. Materialized origination
 /// transfers exclusive ownership to the executing task.

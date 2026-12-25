@@ -55,8 +55,9 @@ pub(super) struct ProcessorChange {
     replaces: bool,
     /// Whether the change deletes the keys the deduplicator stored.
     purges_deduplicator: bool,
-    /// Whether the key a reorderer's held rows were admitted under outlives its previous task.
-    held_row_ordering: HeldRowOrdering,
+    /// Whether the change ends the state the processor's units keep, so that nothing goes on from it:
+    /// a new key ends the order in which a reorderer admitted the rows it holds.
+    ends_state: bool,
     /// Whether the change also resets the state of the WASM processor.
     resets_state: bool,
 }
@@ -69,16 +70,14 @@ impl ProcessorChange {
     /// contract rather than re-deriving it per processor kind.
     pub(super) fn of(change: &EntitySwapExecution, processor: &NodeRef, replaces: bool) -> Self {
         let mut purges_deduplicator = false;
-        let mut held_row_ordering = HeldRowOrdering::Continues;
+        let mut ends_state = false;
         for purge in change.state_purges.get(processor).into_iter().flatten() {
             match purge {
                 nervix_models::StatePurge::DeduplicatorKeyspace => purges_deduplicator = true,
                 // The rows a reorderer holds were admitted under the key this swap replaces, so
                 // each branch of the previous task releases them in that key's order as it hands
                 // over, before the replacement takes any input.
-                nervix_models::StatePurge::ReordererBuffer => {
-                    held_row_ordering = HeldRowOrdering::Ends;
-                }
+                nervix_models::StatePurge::ReordererBuffer => ends_state = true,
                 // Window, correlator, inferencer and WASM state is carried through the branch
                 // handoff rather than persisted per keyspace, so their replacements start from the
                 // flushed snapshot instead of a purge.
@@ -99,14 +98,31 @@ impl ProcessorChange {
         Self {
             replaces,
             purges_deduplicator,
-            held_row_ordering,
+            ends_state,
             resets_state,
         }
     }
 
-    /// Whether the change replaces the key the processor's held rows were admitted under.
-    pub(super) fn ends_held_row_ordering(self) -> bool {
-        self.held_row_ordering == HeldRowOrdering::Ends
+    /// What becomes of `unit` of the processor, which this node runs as `installed` plans it and the
+    /// swap to `revision` ends: who goes on from its state, if anybody does.
+    pub(super) fn course_of(
+        self,
+        unit: &NodeUnitRef,
+        installed: &ExecutionRevision,
+        revision: &ExecutionRevision,
+        local_node_id: Option<&ClusterNodeName>,
+    ) -> UnitCourse {
+        if self.ends_state || !revision.continues_unit_state(installed, unit) {
+            return UnitCourse::Ends;
+        }
+        let goes_on_here = revision.nodes.get(&unit.node).is_some_and(|node| {
+            Runtime::scheduled_unit_executes_locally(node, unit.unit, local_node_id)
+        });
+        if goes_on_here {
+            UnitCourse::Replaced
+        } else {
+            UnitCourse::HandedOver
+        }
     }
 }
 
@@ -960,6 +976,10 @@ impl Runtime {
     /// reaches it, and holds no relay its rows can reach. A processor whose rows reach one the swap
     /// is going to hold stops before that hold, once the swap has had it empty, and every other one
     /// where the swap replaces it. A unit that has already stopped stays as `journal` has it.
+    ///
+    /// The unit learns what becomes of it right before that, since its last flush sends only what
+    /// nobody after it sends. A unit that is replaced here hears it for the first time then, so it
+    /// sends what falls due for as long as it serves.
     pub(super) async fn stop_swapped_processor(
         &self,
         domain: &DomainName,
@@ -976,25 +996,25 @@ impl Runtime {
         {
             nervix_primitives::task::consume_budget().await;
             let owner = NodeUnitRef::new(entity.clone(), unit);
-            let (old_task, previous_plan) = {
+            let course;
+            let previous_plan;
+            let old_task = {
                 let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                     return Err(Report::new(ExecutionBuildError::ExecutionUnavailable {
                         step: ExecutionStep::ProcessorSwap,
                     })
                     .change_context(build()));
                 };
-                let old_task = execution.node_tasks.remove(&owner);
-                let previous_plan = execution.routing.processor_plans.get(&owner).cloned();
-                (old_task, previous_plan)
+                course = change.course_of(&owner, &execution.revision, revision, local_node_id);
+                previous_plan = execution.routing.processor_plans.get(&owner).cloned();
+                execution.node_tasks.remove(&owner)
             };
             let Some(old_task) = old_task else {
                 continue;
             };
             let step = journal.record_stopped_processor(owner);
             journal.step(step).record_previous(previous_plan);
-            if change.ends_held_row_ordering() {
-                old_task.end_held_row_ordering();
-            }
+            old_task.put_on_course(course);
             let handoffs = old_task
                 .handoff()
                 .await
@@ -1206,6 +1226,7 @@ impl Runtime {
             replacement,
             old_spec,
         } = attach;
+        let course = self.starting_unit_course(domain, owner.node.kind);
         let Some(mut execution) = self.inner.executions.get_mut(domain) else {
             return Err(Report::new(ExecutionBuildError::ExecutionUnavailable {
                 step: ExecutionStep::ProcessorSwap,
@@ -1256,7 +1277,7 @@ impl Runtime {
             inputs.push((relay, input));
         }
         let task = spawn_processor_node_runtime_with_handoffs(
-            ProcessorRuntimeContext::new(self.clone(), domain.clone()),
+            ProcessorRuntimeContext::on_course(self.clone(), domain.clone(), course),
             &execution.shutdown,
             plan.template,
             inputs,

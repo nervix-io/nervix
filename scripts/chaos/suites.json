@@ -349,6 +349,13 @@
           "run": ["iceberg-commit-drop", "--nodes", "3"]
         },
         {
+          "id": "moved-timers",
+          "shard": 5,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of results that both servers of a moved window sent",
+          "run": ["moved-timers", "--nodes", "3"]
+        },
+        {
           "id": "paused-subscriber",
           "shard": 6,
           "budget_minutes": 12,
@@ -1072,7 +1079,7 @@
         },
         {
           "id": "resumed-owner",
-          "shard": 5,
+          "shard": 12,
           "budget_minutes": 12,
           "note": "the chaos reproduction of a server that comes back after it was replaced and gave a relay up before the records an error arm had collected for it could leave",
           "run": ["resumed-owner"]

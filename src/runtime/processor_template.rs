@@ -1441,6 +1441,42 @@ mod tests {
         other_holder.ack_success();
     }
 
+    /// A guest can keep an input until another one arrives, and a resting unit can have left that other
+    /// one. So a paused domain's drain learns of an input that its source waits for, on the two
+    /// courses the unit can be on meanwhile. On every other course nobody asks, and the answer costs a
+    /// look at each input the guest holds.
+    #[nervix_primitives::test]
+    async fn a_wasm_branch_shows_the_undecided_input_of_a_source_only_while_its_domain_drains() {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        let template = wasm_test_template(&runtime, &domain);
+        let mut node = instantiate_wasm_test_node(&runtime, &domain, &template).await;
+        let draining = [UnitCourse::Rests, UnitCourse::Ends];
+        let otherwise = [
+            UnitCourse::RunsOn,
+            UnitCourse::Replaced,
+            UnitCourse::HandedOver,
+            UnitCourse::Dropped,
+        ];
+
+        hold_wasm_inputs(&mut node, [AckSet::empty(), AckSet::empty()]).await;
+        for course in draining {
+            assert!(
+                !node.operation.holds_waiting_record(course),
+                "nobody waits for the inputs of a DETACHED consumer: {course:?}"
+            );
+        }
+
+        let (acks, _source) = AckSet::root();
+        hold_wasm_inputs(&mut node, [AckSet::empty(), acks]).await;
+        for course in draining {
+            assert!(node.operation.holds_waiting_record(course), "{course:?}");
+        }
+        for course in otherwise {
+            assert!(!node.operation.holds_waiting_record(course), "{course:?}");
+        }
+    }
+
     /// A branch that keeps running keeps the inputs its guest holds undecided, here across a
     /// revision that keeps its guest: only the end of the branch answers them.
     #[nervix_primitives::test]

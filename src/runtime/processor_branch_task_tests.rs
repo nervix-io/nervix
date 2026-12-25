@@ -601,10 +601,10 @@ fn dedup_users_fixture() -> (Arc<CompiledSchema>, Arc<BranchTemplate>) {
     (schema, template)
 }
 
-/// A branch the unit builds for a key's first batch follows the unit's held-row ordering, as a
-/// restored branch does, so a change that ends the key its rows were admitted under reaches it.
+/// A branch the unit builds for a key's first batch follows the unit's course, as a restored branch
+/// does, so a change that ends what the branch keeps reaches it.
 #[nervix_primitives::test]
-async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() {
+async fn a_branch_built_for_a_first_batch_follows_its_units_course() {
     let runtime = Runtime::default();
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
@@ -619,7 +619,7 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() 
     let domain_clock = runtime
         .bind_domain_clock(&domain)
         .expect("the fixture installs a running unpaced clock");
-    let (unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
+    let (unit, course) = watch::channel(UnitCourse::RunsOn);
     let (_domain, stop) = watch::channel(false);
     let batch = RelayRecordBatch::from_messages(
         schema,
@@ -637,7 +637,7 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() 
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
-            held_rows: &held_rows,
+            course: &course,
             stop: &stop,
             tenure: &staying_unit(),
         },
@@ -658,7 +658,7 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() 
     );
     assert!(
         unit.receiver_count() > 1,
-        "the new branch watches the unit's own publication of its held-row ordering"
+        "the new branch watches the unit's own publication of its course"
     );
 }
 
@@ -703,7 +703,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
-            held_rows: &continuing_held_rows(),
+            course: &course_that_runs_on(),
             stop: &stop,
             tenure: &staying_unit(),
         },
@@ -723,7 +723,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
-            held_rows: &continuing_held_rows(),
+            course: &course_that_runs_on(),
             stop: &stop,
             tenure: &staying_unit(),
         },
@@ -746,7 +746,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
-            held_rows: &continuing_held_rows(),
+            course: &course_that_runs_on(),
             stop: &stop,
             tenure: &staying_unit(),
         },
@@ -817,7 +817,7 @@ async fn an_unparametrized_processor_offers_its_lifecycle_as_its_branch_appears(
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
-            held_rows: &continuing_held_rows(),
+            course: &course_that_runs_on(),
             stop: &stop,
             tenure: &staying_unit(),
         },
@@ -906,7 +906,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
             domain_clock: &runtime
                 .bind_domain_clock(&domain)
                 .expect("the fixture installs a running unpaced clock"),
-            held_rows: &continuing_held_rows(),
+            course: &course_that_runs_on(),
             stop: &stop,
             tenure: &staying_unit(),
         },
@@ -989,7 +989,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
-            held_rows: &continuing_held_rows(),
+            course: &course_that_runs_on(),
             stop: &stop,
             tenure: &staying_unit(),
         },
@@ -1122,25 +1122,9 @@ async fn detached_branch_publishes_buffered_route_output_before_it_stops() {
         ))
         .await
         .expect("the stop command queues before the branch task runs");
-    let (snapshot_shutdown, _) = watch::channel(false);
     timeout(
         Duration::from_secs(2),
-        run_processor_branch_task(
-            ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
-            ProcessorBranchRunIdentity {
-                processor: processor.clone(),
-                incarnation: 1,
-            },
-            branch,
-            input,
-            command_rx,
-            runtime.node_quiesce_counters(&domain, NodeRef::new(ModelKind::Junction, &processor)),
-            ProcessorSnapshotTask {
-                shutdown_tx: snapshot_shutdown,
-                task: None,
-                requests: None,
-            },
-        ),
+        run_junction_branch(runtime.clone(), domain.clone(), branch, input, command_rx),
     )
     .await
     .expect("a detached branch task stops");
@@ -1276,22 +1260,12 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
     freeze.insert(gate.clone());
     let (_input_sender, input) = mpsc::channel(1);
     let (commands, command_rx) = mpsc::channel(1);
-    let (snapshot_shutdown, _) = watch::channel(false);
-    let task = nervix_primitives::task::spawn(run_processor_branch_task(
-        ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
-        ProcessorBranchRunIdentity {
-            processor: processor.clone(),
-            incarnation: 1,
-        },
+    let task = nervix_primitives::task::spawn(run_junction_branch(
+        runtime.clone(),
+        domain.clone(),
         branch,
         input,
         command_rx,
-        counters.clone(),
-        ProcessorSnapshotTask {
-            shutdown_tx: snapshot_shutdown,
-            task: None,
-            requests: None,
-        },
     ));
     // An inspection is answered from the branch's loop, which has taken part in force flushes and
     // seen its freeze by then.
@@ -1367,9 +1341,44 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
         .expect("the fixture relay owner stops");
 }
 
+/// Runs the loop of `branch`, a branch of the junction `route_orders`, as the branch's own task
+/// does, but saves no state beside it.
+async fn run_junction_branch(
+    runtime: Runtime,
+    domain: DomainName,
+    branch: BranchRuntime,
+    input: mpsc::Receiver<ProcessorBranchInput>,
+    commands: mpsc::Receiver<ProcessorBranchCommand>,
+) {
+    let processor = named::<ModelName>("route_orders");
+    let counters =
+        runtime.node_quiesce_counters(&domain, NodeRef::new(ModelKind::Junction, &processor));
+    let context = ProcessorRuntimeContext::new(runtime, domain);
+    let identity = ProcessorBranchRunIdentity {
+        processor,
+        incarnation: 1,
+    };
+    let commands = BranchCommands::new(
+        &context,
+        &identity,
+        &branch,
+        commands,
+        CancellationToken::new(),
+    );
+    let (shutdown_tx, _) = watch::channel(false);
+    let snapshot = ProcessorSnapshotTask {
+        shutdown_tx,
+        task: None,
+        requests: None,
+    };
+    run_processor_branch_task(
+        context, identity, branch, input, commands, counters, snapshot,
+    )
+    .await;
+}
+
 /// Runs `branch` until a detach stop ends it, as a domain's teardown ends each branch.
 async fn detach_branch(runtime: &Runtime, domain: &DomainName, branch: BranchRuntime) {
-    let processor = named::<ModelName>("route_orders");
     let (_input_sender, input) = mpsc::channel(1);
     let (commands, command_rx) = mpsc::channel(1);
     commands
@@ -1378,25 +1387,9 @@ async fn detach_branch(runtime: &Runtime, domain: &DomainName, branch: BranchRun
         ))
         .await
         .expect("the stop command queues before the branch task runs");
-    let (snapshot_shutdown, _) = watch::channel(false);
     timeout(
         Duration::from_secs(2),
-        run_processor_branch_task(
-            ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
-            ProcessorBranchRunIdentity {
-                processor: processor.clone(),
-                incarnation: 1,
-            },
-            branch,
-            input,
-            command_rx,
-            runtime.node_quiesce_counters(domain, NodeRef::new(ModelKind::Junction, &processor)),
-            ProcessorSnapshotTask {
-                shutdown_tx: snapshot_shutdown,
-                task: None,
-                requests: None,
-            },
-        ),
+        run_junction_branch(runtime.clone(), domain.clone(), branch, input, command_rx),
     )
     .await
     .expect("a detached branch task stops");

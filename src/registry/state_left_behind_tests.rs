@@ -96,6 +96,19 @@ fn confirming(
         .collect()
 }
 
+/// Those of `units` whose due results `change` leaves to their next owner.
+fn continued_elsewhere(
+    installed: &ScheduledDomain,
+    units: &[NodeUnitRef],
+    change: Change,
+) -> Vec<NodeUnitRef> {
+    let desired = moved(installed, units, change);
+    StateLeftBehind::between(installed, &desired, units)
+        .units_continued_elsewhere()
+        .cloned()
+        .collect()
+}
+
 const LOST: Change = Change::Forced("node-3", OwnershipStateRecoveryOutcome::Unverified);
 
 fn window(mode: &str) -> String {
@@ -313,6 +326,61 @@ fn only_the_partitions_that_change_their_owner_leave_state_behind() {
         ),
         [unit(ModelKind::Relay, "incoming", partitions[1])]
     );
+}
+
+/// Whoever goes on from a copy of a window or a guest sends what falls due in it, however the rows
+/// in it were confirmed. Where no copy was left, nobody but the former owner has that.
+#[test]
+fn what_falls_due_in_a_copy_is_the_next_owners_to_send() {
+    let cases = [
+        (window("ATTACHED"), ModelKind::WindowProcessor),
+        (window("DETACHED"), ModelKind::WindowProcessor),
+        (guest("ATTACHED"), ModelKind::WasmProcessor),
+        (guest("DETACHED"), ModelKind::WasmProcessor),
+    ];
+    let without_a_copy = Change::Forced("node-3", OwnershipStateRecoveryOutcome::Reset);
+    for (shape, kind) in cases {
+        let installed = installed(&shape);
+        let units = [single(kind, "reader")];
+        // Node-2 moved the unit on before node-3 had learned that it was taken away.
+        let moved_on = Change::Planned("node-2");
+        for change in [LOST, moved_on] {
+            assert_eq!(
+                continued_elsewhere(&installed, &units, change),
+                units,
+                "{shape}"
+            );
+        }
+        // A planned move freezes the unit before it copies it, so nothing leaves the unit anyway.
+        let planned = Change::Planned("node-3");
+        for change in [without_a_copy, planned] {
+            assert_eq!(
+                continued_elsewhere(&installed, &units, change),
+                Vec::<NodeUnitRef>::new(),
+                "{shape}"
+            );
+        }
+    }
+}
+
+/// The rows these hold leave at some time as well, but each is still owed to its source, which
+/// sends it again to the next owner.
+#[test]
+fn a_reader_that_owes_its_rows_to_their_sources_goes_on_sending_them() {
+    let cases = [
+        (reorderer("ATTACHED"), ModelKind::Reorderer),
+        (reorderer("DETACHED"), ModelKind::Reorderer),
+        (junction("ATTACHED", ""), ModelKind::Junction),
+    ];
+    for (shape, kind) in cases {
+        let installed = installed(&shape);
+        let units = [single(ModelKind::Relay, "incoming"), single(kind, "reader")];
+        assert_eq!(
+            continued_elsewhere(&installed, &units, LOST),
+            Vec::<NodeUnitRef>::new(),
+            "{shape}"
+        );
+    }
 }
 
 /// A new replica changes a unit's assignment, not its owner.

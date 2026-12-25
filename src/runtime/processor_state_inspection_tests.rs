@@ -504,14 +504,14 @@ fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> Schedul
             SelectedStateBranches::answer(response, &instances, selection, restore_pending);
         }
     });
-    let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
+    let (course, _unit) = watch::channel(UnitCourse::RunsOn);
     let (tenure, _unit) = watch::channel(UnitTenure::Stays);
     ScheduledNodeTask {
         commands,
         reads,
         change_turn: crate::runtime::state_change::ChangeTurn::default(),
         claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
-        held_rows,
+        course,
         tenure,
         task,
     }

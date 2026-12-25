@@ -100,7 +100,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     let ProcessorRuntimeContext {
         runtime_handle,
         domain,
-        held_rows,
+        course,
         tenure,
     } = context;
     // Builds that wait for capacity go on on tasks of their own, which share the template rather
@@ -154,13 +154,13 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     // the restore would resume. An attempt that makes progress keeps every command waiting behind
     // it; one that waits for a CPU permit, or for room in a memory class, keeps
     // its place in line while the task answers its commands as unrestored.
-    // Every branch this unit starts, one that a reset starts again included, reads the unit's own
-    // publications: whether the key its held rows were admitted under ends with the unit, and
+    // Every branch this unit starts reads the unit's own publications, whether a restore, a first
+    // batch, a claimed key or a reset of its guest's state starts it: what becomes of the unit, and
     // whether anybody goes on from its state.
     let restore_context = ProcessorRuntimeContext {
         runtime_handle: runtime_handle.clone(),
         domain: domain.clone(),
-        held_rows,
+        course,
         tenure,
     };
     let mut pending_restore = Some(PendingProcessorBranchRestore::new(restored_handoffs));
@@ -879,7 +879,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     domain: &domain,
                     template: &template,
                     domain_clock: &domain_clock,
-                    held_rows: &restore_context.held_rows,
+                    course: &restore_context.course,
                     stop: &stop,
                     tenure: &restore_context.tenure,
                 };
@@ -1020,7 +1020,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         domain: &domain,
                         template: &template,
                         domain_clock: &domain_clock,
-                        held_rows: &restore_context.held_rows,
+                        course: &restore_context.course,
                         stop: &stop,
                         tenure: &restore_context.tenure,
                     },
@@ -1037,21 +1037,14 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 match dispatched {
                     DispatchedInput::Done => {}
                     DispatchedInput::Building(pending) => pending_build = Some(pending),
-                    DispatchedInput::Changing(input) => {
+                    DispatchedInput::Held(held) => {
+                        let parked =
+                            held.park(&restore_context, &template, &mut instances, &mut steps);
                         waiting = Some(ParkedEvent {
                             at: progress,
-                            event: WaitingEvent::Input(input),
+                            event: WaitingEvent::Input(parked.input),
                         });
-                    }
-                    DispatchedInput::Resting {
-                        input,
-                        partition_move,
-                    } => {
-                        waiting = Some(ParkedEvent {
-                            at: progress,
-                            event: WaitingEvent::Input(input),
-                        });
-                        resting = Some(partition_move);
+                        resting = parked.partition_move;
                     }
                 }
                 continue;
@@ -1472,7 +1465,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     domain: &domain,
                     template: &template,
                     domain_clock: &domain_clock,
-                    held_rows: &restore_context.held_rows,
+                    course: &restore_context.course,
                     stop: &stop,
                     tenure: &restore_context.tenure,
                 },
@@ -1487,12 +1480,13 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 eviction_due = true;
             }
             if let Some(held) = held {
-                released.push_front(held.input);
+                let parked = held.park(&restore_context, &template, &mut instances, &mut steps);
+                released.push_front(parked.input);
                 waiting = Some(ParkedEvent {
                     at: progress,
                     event: WaitingEvent::Inputs(released),
                 });
-                resting = held.partition_move;
+                resting = parked.partition_move;
                 break;
             }
         }
@@ -1562,7 +1556,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
-            held_rows: &restore_context.held_rows,
+            course: &restore_context.course,
             stop: &stop,
             tenure: &restore_context.tenure,
         };
@@ -1603,7 +1597,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 domain: &domain,
                                 template: &template,
                                 domain_clock: &domain_clock,
-                                held_rows: &restore_context.held_rows,
+                                course: &restore_context.course,
                                 stop: &stop,
                                 tenure: &restore_context.tenure,
                             },

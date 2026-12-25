@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //! - **Owns.** Tests that a window, the relay in front of a `DETACHED` one, or a WASM processor
 //!   sends such a row back to its source from the start of the swap on, and takes rows again once a
-//!   swap has failed.
+//!   swap has failed. Tests that the window or the guest hears for as long that another node sends
+//!   what falls due in that state.
 //! - **Depends on.** The production swap and guest-state reset, the registry's rule for the units
 //!   that confirm such rows, the guest protocol, the swap fault injection and the runtime's test
 //!   fixtures.
@@ -19,8 +20,8 @@ use std::{path::Path, time::Duration};
 use arrow_array::Int64Array;
 use arrow_schema::Field as ArrowField;
 use nervix_models::{
-    OwnershipStateRecoveryOutcome, OwnershipTransition, ScheduledDomain, WasmStateReset,
-    WasmStateResetReason, WasmStateResetScope,
+    OwnershipStateRecoveryOutcome, OwnershipTransition, ScheduledDomain, SchemaFingerprint,
+    WasmStateReset, WasmStateResetReason, WasmStateResetScope,
 };
 use nervix_primitives::time::timeout;
 use nervix_wasm::WasmAckTokenSet;
@@ -337,12 +338,42 @@ impl RunningReader {
 
     /// Tells the parts here that node-2 has gone on from an earlier copy of the reader's state.
     fn tell_of_the_state_left_behind(&self) -> ToldOfStateLeftBehind {
+        self.tell_of_the_change_to(schedule(
+            &self.domain,
+            self.reader,
+            TakenOver::TheReader.names(),
+        ))
+    }
+
+    /// Tells the parts here what the change to `desired`, which gives the reader to node-2, leaves
+    /// behind.
+    fn tell_of_the_change_to(&self, desired: ScheduledDomain) -> ToldOfStateLeftBehind {
         let state = StateLeftBehind::between(
             &schedule(&self.domain, self.reader, &[]),
-            &schedule(&self.domain, self.reader, TakenOver::TheReader.names()),
-            &[NodeUnitRef::new(self.reader.node(), Unit::SINGLE)],
+            &desired,
+            &[self.unit()],
         );
-        self.runtime.tell_of_state_left_behind(&self.domain, &state)
+        let revision = ExecutionRevision::from_scheduled(&desired)
+            .assured("the fixture schedules a complete revision");
+        self.runtime
+            .tell_of_state_left_behind(&self.domain, &revision, &state)
+    }
+
+    fn unit(&self) -> NodeUnitRef {
+        NodeUnitRef::new(self.reader.node(), Unit::SINGLE)
+    }
+
+    /// What the reader knows of who goes on from its state.
+    fn course(&self) -> UnitCourse {
+        self.runtime
+            .inner
+            .executions
+            .get(&self.domain)
+            .assured("the test domain keeps its execution installed")
+            .node_tasks
+            .get(&self.unit())
+            .assured("node-1 runs the reader until a swap ends it")
+            .current_course()
     }
 
     /// Applies the change with which the cluster has taken `taken_over` from this node.
@@ -402,6 +433,40 @@ fn rows_are_sent_back_while_the_state_they_end_in_is_left_behind(
         assert!(!counts.confirms(2).await);
         drop(told);
         assert!(counts.confirms(3).await);
+    });
+}
+
+/// Node-2 sends what falls due in the copy it went on from. The swap ends the reader here only once
+/// it has come to it, so the reader hears of that before, and it hears as well that a swap has
+/// failed.
+#[rstest::rstest]
+fn a_reader_hears_who_sends_what_falls_due_in_its_state(
+    #[values(Reader::Window, Reader::DetachedWindow, Reader::Guest)] reader: Reader,
+) {
+    on_a_node_worker_stack(async move {
+        let counts = RunningReader::start(reader).await;
+        assert_eq!(counts.course(), UnitCourse::RunsOn);
+        let told = counts.tell_of_the_state_left_behind();
+        assert_eq!(counts.course(), UnitCourse::HandedOver);
+        drop(told);
+        assert_eq!(counts.course(), UnitCourse::RunsOn);
+    });
+}
+
+/// The same change gives the reader's state another identity, so node-2 has no copy it could use.
+#[test]
+fn a_reader_whose_state_ends_with_the_change_sends_what_falls_due_itself() {
+    on_a_node_worker_stack(async {
+        let counts = RunningReader::start(Reader::Window).await;
+        let mut desired = schedule(&counts.domain, counts.reader, TakenOver::TheReader.names());
+        desired
+            .schedule
+            .nodes
+            .get_mut(&counts.reader.node())
+            .assured("the schedule has the reader")
+            .schema_fingerprint = SchemaFingerprint::from_digest([8; 32]);
+        let _told = counts.tell_of_the_change_to(desired);
+        assert_eq!(counts.course(), UnitCourse::RunsOn);
     });
 }
 

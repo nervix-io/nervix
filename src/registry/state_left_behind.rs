@@ -1,13 +1,17 @@
-//! Which units would confirm a row into state that a change leaves behind.
+//! Which units would confirm a row into state that a change leaves behind, and in which of them
+//! nothing may fall due any more.
 //!
 //! Layer: decisions.
 //!
-//! - **Owns.** Whether a unit's next owner goes on from the state its installed owner keeps, and
-//!   which units answer for the rows that end or wait in state it does not go on from, decided from
-//!   the installed schedule and the desired one.
+//! - **Owns.** Whether a unit's next owner goes on from the state its installed owner keeps, which
+//!   units answer for the rows that end or wait in state it does not go on from, and which units'
+//!   due results are the next owner's to send, decided from the installed schedule and the desired
+//!   one.
 //! - **Depends on.** The vocabulary's schedules, its one answer to what a Model does with the
-//!   acknowledgement of the rows it reads, and to which states a graph node keeps.
-//! - **Must not know.** How a unit is told, how it refuses a row, or which cluster node asks.
+//!   acknowledgement of the rows it reads, to which states a graph node keeps, and to which kinds
+//!   start results as time passes.
+//! - **Must not know.** How a unit is told, how it refuses a row or leaves a result, or which
+//!   cluster node asks.
 //!
 //! A forced recovery takes a unit from a node that is thought to be gone, and its new owner goes on
 //! from the newest copy that is left. The former owner may still run. Whatever it adds to the
@@ -24,6 +28,11 @@
 //!
 //! Every other processor passes the acknowledgement on with what it writes, or keeps it with the
 //! row it holds and refuses it when the unit ends. No row it confirmed is lost with its state.
+//!
+//! The next owner also sends what falls due in the copy it went on from: the result of a window
+//! whose time runs out, and what a guest does at a timeout. So the former owner leaves such results
+//! alone from the moment it hears of the change. Without a copy nobody else has them, and it goes on
+//! sending them for as long as it serves.
 
 #![cfg_attr(
     nervix_lint,
@@ -38,10 +47,13 @@ use nervix_models::{
 };
 
 /// The units that, on the node that runs them now, would confirm rows into state one change leaves
-/// behind there.
+/// behind there, and those whose results another node sends as they fall due.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct StateLeftBehind {
     confirming: BTreeSet<NodeUnitRef>,
+    /// The processor units that start results as time passes, and whose next owner went on from
+    /// another copy of the state those results come from.
+    continued_elsewhere: BTreeSet<NodeUnitRef>,
 }
 
 impl StateLeftBehind {
@@ -53,6 +65,7 @@ impl StateLeftBehind {
         reassigned: &[NodeUnitRef],
     ) -> Self {
         let mut confirming = BTreeSet::new();
+        let mut continued_elsewhere = BTreeSet::new();
         for unit in reassigned {
             let (Some(former), Some(present)) =
                 (previous.placement.unit(unit), desired.placement.unit(unit))
@@ -65,6 +78,9 @@ impl StateLeftBehind {
             let Some(node) = previous.schedule.nodes.get(&unit.node) else {
                 continue;
             };
+            if unit.node.kind.starts_results_in_time() && Self::goes_on_from_a_copy(present) {
+                continued_elsewhere.insert(unit.clone());
+            }
             if let Model::Relay(relay) = node.config.as_ref() {
                 if relay.materialized_state.is_some() {
                     confirming.insert(unit.clone());
@@ -110,11 +126,18 @@ impl StateLeftBehind {
                 RowAcknowledgement::NoRows | RowAcknowledgement::PassedOn => {}
             }
         }
-        Self { confirming }
+        Self {
+            confirming,
+            continued_elsewhere,
+        }
     }
 
     pub(crate) fn confirming_units(&self) -> impl Iterator<Item = &NodeUnitRef> {
         self.confirming.iter()
+    }
+
+    pub(crate) fn units_continued_elsewhere(&self) -> impl Iterator<Item = &NodeUnitRef> {
+        self.continued_elsewhere.iter()
     }
 
     /// The node that ran the unit as `former`, when the owner it has as `present` goes on without
@@ -136,6 +159,19 @@ impl StateLeftBehind {
             OwnershipStateRecoveryOutcome::Complete
             | OwnershipStateRecoveryOutcome::Unverified
             | OwnershipStateRecoveryOutcome::Reset => Some(owner),
+        }
+    }
+
+    /// Whether the owner a unit has as `present` had a copy of the unit's state to go on from.
+    fn goes_on_from_a_copy(present: &ScheduledUnit) -> bool {
+        let Some(transition) = present.ownership_transition.as_ref() else {
+            return false;
+        };
+        match transition.state_recovery {
+            OwnershipStateRecoveryOutcome::Complete | OwnershipStateRecoveryOutcome::Unverified => {
+                true
+            }
+            OwnershipStateRecoveryOutcome::Reset => false,
         }
     }
 

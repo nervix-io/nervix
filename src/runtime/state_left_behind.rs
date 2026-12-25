@@ -1,11 +1,14 @@
-//! Keeping this node from confirming rows into state that a swap leaves behind.
+//! Keeping this node from confirming rows into state that a swap leaves behind, and from sending
+//! the results that another node sends from its copy of that state.
 //!
 //! Layer: data plane.
-//! - **Owns.** Telling the units and relay owners here that answer for such rows, for as long as
-//!   the swap lasts, and taking that back from those that run on.
-//! - **Depends on.** The units the change names and the handles of the tasks that run here.
-//! - **Must not know.** Which rows end in which state, how a task refuses a row, or why another
-//!   node went on from an earlier copy.
+//! - **Owns.** Telling the units and relay owners here that answer for such rows, and the units in
+//!   which such results fall due, for as long as the swap lasts, and taking that back from those
+//!   that run on.
+//! - **Depends on.** The units the change names, which of them keep their state's identity, and the
+//!   handles of the tasks that run here.
+//! - **Must not know.** Which rows end in which state, how a task refuses a row or leaves a result,
+//!   or why another node went on from an earlier copy.
 
 #![cfg_attr(
     nervix_lint,
@@ -32,15 +35,23 @@ use crate::registry::StateLeftBehind;
 #[derive(Default)]
 pub(super) struct ToldOfStateLeftBehind {
     tenures: Vec<watch::Sender<UnitTenure>>,
+    courses: Vec<ProvisionalCourse>,
 }
 
 impl Runtime {
     /// Tells every unit and relay owner here that would confirm a row into `state` that nobody goes
     /// on from it. From then on each of them refuses what it takes in, and the row's source sends
     /// it again, to the node that has the state now.
+    ///
+    /// Every unit that another node went on from a copy of hears that as well, so what falls due in
+    /// it from then on is left to that node. The swap ends such a unit only once the parts before it
+    /// have handed on what they hold, and a result can fall due in the meantime. Where `revision`
+    /// gives the state another identity, the next owner has no copy it can use. Such a unit goes on
+    /// sending its results until the swap ends it.
     pub(super) fn tell_of_state_left_behind(
         &self,
         domain: &DomainName,
+        revision: &ExecutionRevision,
         state: &StateLeftBehind,
     ) -> ToldOfStateLeftBehind {
         let mut told = ToldOfStateLeftBehind::default();
@@ -63,6 +74,15 @@ impl Runtime {
             };
             UnitTenure::leave_state_behind(tenure);
             told.tenures.push(tenure.clone());
+        }
+        for unit in state.units_continued_elsewhere() {
+            let Some(task) = execution.node_tasks.get(unit) else {
+                continue;
+            };
+            if revision.continues_unit_state(&execution.revision, unit) {
+                let course = ProvisionalCourse::tell(&task.course, UnitCourse::HandedOver);
+                told.courses.push(course);
+            }
         }
         drop(execution);
         if !told.tenures.is_empty() {

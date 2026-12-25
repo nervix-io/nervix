@@ -1111,6 +1111,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/held-rows-self-test.sh"
 "${script_dir}/resumed-owner-self-test.sh"
 "${script_dir}/relocated-chain-self-test.sh"
+"${script_dir}/moved-timers-self-test.sh"
 "${script_dir}/observed-handoff-self-test.sh"
 "${script_dir}/moved-partition-self-test.sh"
 "${script_dir}/moved-rows-self-test.sh"

@@ -107,14 +107,16 @@ node's definition exactly as the move committed them. Planning does not substitu
 for either.
 
 Entity labels remain in the authoritative Model index and committed schedule. Execution planning
-projects configuration without labels before constructing typed plans or computing source,
-ownership and schema/state fingerprints. The window model digest uses the same distinction.
-Changing only metadata therefore preserves every execution and state identity. No record path
-reads labels or reconstructs them from a Model. [Entity Labels](entity-labels.md) owns their
-validation, transaction and inspection contract.
-Resolved parametrization owns a metadata-free key schema definition. Client endpoint contracts render
-only the ingestor's execution configuration, input schema definition and resolved branch-key
-schema, so metadata never changes producer attachment identity on a later configuration update.
+projects configuration without labels before constructing typed plans or computing source, ownership
+and schema/state fingerprints. The window model digest uses the same distinction. Changing only
+metadata therefore preserves every execution and state identity. The state fingerprint of a window
+leaves out its error arms as well, the processor's own and each route's: they decide what becomes of
+an error and give no retained row its meaning, so changing them preserves the window's state too. No
+record path reads labels or reconstructs them from a Model. [Entity Labels](entity-labels.md) owns
+their validation, transaction and inspection contract. Resolved parametrization owns a metadata-free
+key schema definition. Client endpoint contracts render only the ingestor's execution configuration,
+input schema definition and resolved branch-key schema, so metadata never changes producer
+attachment identity on a later configuration update.
 
 Registry validation rejects invalid candidate Models before they become an active graph.
 Execution-revision construction resolves references and lowers the remaining schedule-specific

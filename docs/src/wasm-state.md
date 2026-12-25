@@ -516,11 +516,15 @@ A planned ownership handoff keeps the generation. Intake and boundary admission 
 Affected branches remain runnable until their admitted work and requested force flush complete;
 only then does the participant freeze their state for capture. Each guest that runs saves once more
 as it freezes, without another flush, and the source stores the newest save of every branch, one
-branch at a time. A guest that has saved nothing moves with an empty copy. The source sends the
-destination a small revision, length and digest description for each branch. The destination fetches
-each exact checkpoint that capture retained in the source's stable storage through the bulk stream
-and verifies it before restoring the guest. A fetch or restore failure ends the handoff before the
-schedule changes. The replacement instances then restore the transferred checkpoints. See
+branch at a time. A guest that has saved nothing moves with an empty copy. From then on the source
+runs no timeout of these guests, also when one falls due before its branch ends. It asks a guest
+for a last flush only if a callback ran since the one before, because the guest can then keep rows
+that are in no save ([Data-Plane
+Concurrency](./data-plane-concurrency.md#ownership-handoff-drain-before-freeze)). The source sends
+the destination a small revision, length and digest description for each branch. The destination
+fetches each exact checkpoint that capture retained in the source's stable storage through the bulk
+stream and verifies it before restoring the guest. A fetch or restore failure ends the handoff
+before the schedule changes. The replacement instances then restore the transferred checkpoints. See
 [Planned Ownership Handoffs And
 Failover](./control-plane.md#planned-ownership-handoffs-and-failover).
 
@@ -561,8 +565,10 @@ Gone](./shutdown.md#when-the-former-owner-is-gone).
 A former owner that was only out of reach still runs the guest when it learns of the recovery. From
 then on it saves the guest no more. What the guest makes of the input that is still on its way goes
 out, and the input itself is negatively acknowledged, so its ingestor sends it to the new owner.
-Should that node fail to apply the schedule, it saves the guest again until its next try. See [The
-holds of a schedule swap](./data-plane-concurrency.md#the-holds-of-a-schedule-swap).
+Where the new owner went on from a copy of the guest's state, the former one runs no timeout of the
+guest any more either. Should that node fail to apply the schedule, it saves the guest and runs its
+timeouts again until its next try. See [The holds of a schedule
+swap](./data-plane-concurrency.md#the-holds-of-a-schedule-swap).
 
 A leader that has just started reconciling, as the first leader after a whole-cluster restart is,
 makes no automatic scheduling decision for ten seconds while any voter is neither reported live nor
