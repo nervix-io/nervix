@@ -1445,7 +1445,8 @@ Reset](./wasm-state.md#input-during-a-reset) says what a user sees of this.
 - **The gate.** Only the reset's gate tells the unit whether anybody goes on with the reset. The loop
   looks for that gate on its node when the fence goes up, keeps it, and waits for its end beside its
   other events. When the gate opens, the loop looks once more, since the same request may have closed
-  another one. If there is none, the reset has stopped on the way. The loop then refuses the scope's
+  another one. If there is none, the reset has stopped on the way: the leader of a reset that becomes
+  ready opens the gate only after the unit has ended the reset. The loop then refuses the scope's
   input: what waits here, what is parked for a claim, and what still arrives, until the same request
   reaches the unit again. Kept here, that input would hold up the relays whose gate the request has to
   close first.

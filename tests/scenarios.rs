@@ -17958,6 +17958,8 @@ fn held_command_write(name: &str) -> nervix_consensus::CommandWrite {
     match name {
         "admission" => nervix_consensus::CommandWrite::Admission,
         "outcome" => nervix_consensus::CommandWrite::Finalization,
+        "WASM reset publication" => nervix_consensus::CommandWrite::WasmResetPublication,
+        "WASM reset readiness" => nervix_consensus::CommandWrite::WasmResetReadiness,
         _ => panic!("undeclared command write {name}"),
     }
 }

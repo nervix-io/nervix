@@ -691,7 +691,9 @@ request reference with a different scope or reason is rejected.
    gate can activate it, so the commit is refused once one of them ended or the record of a unit of
    the processor changed, and the reset then fails like one that could not prepare. Once this schedule
    is applied the old checkpoints are unreachable and the reset cannot roll back. The coordinator asks
-   every live replica to install the new placement before it asks the owner. It orders this activation
+   every live replica to install the new placement before it asks the owner. A node learns of a commit
+   a moment after the leader, and an owner that is asked before that has nothing new to install, so the
+   coordinator asks it only once its node has applied the commit. It orders this activation
    itself rather than waiting for the ordinary cluster runtime-revision barrier, because an owner
    that cannot start its fresh guests is the node that would keep that barrier incomplete. Each node
    also installs the committed schedule on its own as soon as it can, so an owner may begin the new
@@ -703,8 +705,14 @@ request reference with a different scope or reason is rejected.
    the new lifetime empty, which is the same state: the next owner initializes a fresh guest in it.
    Only the guest is new: the branch keeps its place in its partition, with its idle time and its
    share of the branch limit.
-5. **Ready.** The leader commits the same reset as `Ready`, every live node applies it while the
-   scope is still gated, and the gate is released.
+5. **Ready.** The leader commits the same reset as `Ready` and activates it in the same order while
+   the scope is still gated. It releases the gate only after the owner has carried the phase out, so an
+   owner that learns of the commit late still finds its gate closed and keeps [the input that waits
+   there](#input-during-a-reset).
+
+The coordinator waits for an owner that is behind until the gate opens at `ENTITY_GATE_DEADLINE`. The
+reset ends all the same: the leader commits `Ready` without that owner, and the owner carries both
+phases out once it has caught up.
 
 Sibling branches run throughout. A restart, a leader change, or an owner recovery reads the
 published phase and keeps the scope fenced. A reset does not touch the domain clock: it changes no
@@ -727,7 +735,8 @@ depends on how the reset goes on:
 A reset has stopped once its gate is open although the owner has yet to complete it or give it up.
 That takes a genuine failure after `Publishing`, a leader that is lost before it finished, or a reset
 that takes longer than `ENTITY_GATE_DEADLINE`. After a lost leader, the next one goes on with the same
-request. A reset that was reported as failed [is not taken up again](#failure-and-retry). Input kept
+request, and an owner that had only learned of the reset too late goes on by itself. A reset that was
+reported as failed [is not taken up again](#failure-and-retry). Input kept
 while a reset is stopped would fill the relays, and the request that goes on could not close their
 gate behind it. An ingestor with acknowledgements sends the refused input again.
 
@@ -1153,7 +1162,7 @@ every write back and a replica that declines every offer are harness-only faults
 | An evicted branch's save outlives it on its owner | `wasm_state_qualification.feature`: two branches are evicted at the branch limit, and each key that returns continues from the last save of its branch |
 | Saves, copies and answers in any order | The Shuttle checks of `ReplicatedWasmProcessorState`, `WasmCallbackHolds` and `PublishedGenerations`: writes reach the disk whole and in order, a replica fetches the save it was described, a branch holds at most two saves, a reset never shows an ended lifetime's save, and a held input is answered once |
 | No resurrection, no double reset | `wasm_state_reset.feature`: failover, retry, a lost reply across a leader change, an expired identity, rebinding, a reset that becomes ready while no copy can be made, an owner lost right after `READY`, and a reset branch that keeps running when another branch leaves its partition; the external chaos scenario [`wasm-reset-owner-loss`](./cluster-chaos.md): no count of the ended lifetime comes back |
-| A reset covers moving branches and keeps accepted input | `wasm_state_reset.feature`: a branch whose move ends while the reset is prepared, a branch that is still moving when the reset ends, and a record its relay accepted before the reset, each beside a sibling branch; the external chaos scenario [`reset-moving-keys`](./cluster-chaos.md#reset-moving-keys): resets of every branch while a partition count goes up and down under load, with a strict verdict; the Shuttle checks of `ProcessorPartitionMoves` and of a claim step: a branch's build gives way to a reset, a release refused during a reset is answered after it, and a step waits for its own node to apply a reset; the Bolero target `wasm-reset-backlog`: whatever sequence of resets, claims and input reaches a unit, each row ends once and in order |
+| A reset covers moving branches and keeps accepted input | `wasm_state_reset.feature`: a branch whose move ends while the reset is prepared, a branch that is still moving when the reset ends, a record its relay accepted before the reset, and such a record on a node that learns of the reset late, each beside a sibling branch, and a reset whose gate opens before the owner's node knows of it; the external chaos scenario [`reset-moving-keys`](./cluster-chaos.md#reset-moving-keys): resets of every branch while a partition count goes up and down under load, with a strict verdict; the Shuttle checks of `ProcessorPartitionMoves` and of a claim step: a branch's build gives way to a reset, a release refused during a reset is answered after it, and a step waits for its own node to apply a reset; the Bolero target `wasm-reset-backlog`: whatever sequence of resets, claims and input reaches a unit, each row ends once and in order |
 | Recovery budget | `wasm_state_recovery.feature`: preserve, recover once, and a failed fresh initialization that spends the attempt across a restart |
 | Restart | `wasm_processor.feature`: guest state restored after a cluster restart and not resurrected by a returning former owner; `wasm_state_qualification.feature`: a reset committed but not usable across a cluster restart |
 | Large backup and restore | `backup_guest_saves.feature`: two 40 MiB branch saves on one and three nodes, bounded bulk capture, interrupted capture cleanup, exact restored bytes and the next guest callback |

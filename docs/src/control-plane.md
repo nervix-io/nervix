@@ -809,16 +809,19 @@ execution reference:
 
 1. `Publishing` advances the selected branch generation in the Raft-backed schedule. The coordinator
    asks every live replica to install the new state identity before it asks the owner, while the
-   selected relay scope remains gated. This ordered local activation does not wait on the ordinary
+   selected relay scope remains gated, and it asks the owner only once the owner's node has applied
+   the commit. This ordered local activation does not wait on the ordinary
    cluster runtime-revision barrier, because an owner that cannot start its fresh guests leaves that
    same barrier incomplete. Every node also installs the committed schedule on its own, so an owner
    can be ahead of a slower replica, which copies the new generation once it has installed it too.
    This is the point of no return: checkpoints and replica state of the replaced generation can no
    longer address current state.
 2. The owner makes each fresh guest's first save the newest save of the new generation, in memory,
-   and installs the selected fresh branch tasks. The coordinator then publishes `Ready` and releases
-   the gates. No replica and no disk is waited for: the lifecycle and the saves of the new lifetime
-   are copied afterwards, as those of any branch.
+   and installs the selected fresh branch tasks. The coordinator then publishes `Ready`, activates it
+   in the same way, and releases the gates once the owner has carried it out. An owner whose node is
+   still behind when the gates open by themselves at `ENTITY_GATE_DEADLINE` ends the reset on its own.
+   No replica and no disk is waited for: the lifecycle and the saves of the new lifetime are copied
+   afterwards, as those of any branch.
 
 A failure before `Publishing` preserves the previous lifetime. A failure after it reports that the
 reset is committed but not usable and leaves the scope fenced: once the gate has opened, the owner
