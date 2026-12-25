@@ -647,7 +647,7 @@ the numbers a JAQ program and its native formats carry, and `just test-bolero cl
 and `just test-bolero client-consumer-stream` the frames a forwarded client producer and consumer
 travel in between nodes.
 
-| `inferencer-state-snapshots` | `nervix-server` The current frame preserves every shape, F32 bit (including signed zeros, infinities and NaN payloads), branch presence, incarnation and revision, fits its derived footprint and refuses an insufficient section. | bounded current tensor frames and F32 bit patterns, v14 | 128 | 512 bytes |
+| `inferencer-state-snapshots` | `nervix-server` The current frame preserves every shape, F32 bit (including signed zeros, infinities and NaN payloads), branch presence, incarnation and revision, is read under its own revision and later ones and refused under an earlier one, fits its derived footprint and refuses an insufficient section. | bounded current tensor frames and F32 bit patterns, v14 | 128 | 512 bytes |
 | `inferencer-state-snapshots-malformed` | `nervix-server` Bounded arbitrary and damaged current frames fail with a typed error or preserve complete values through canonical reencoding; footprint overflow refuses. | bounded current tensor frames and F32 bit patterns, v15 | 128 | 512 bytes |
 | `inferencer-native-snapshot-projection` | `nervix-server` The native tensor restore and snapshot projection preserve exact shapes and every F32 bit, including signed zeros, infinities and NaN payloads, through the production owner. | bounded current tensor frames and F32 bit patterns, v2 | 128 | 512 bytes |
 

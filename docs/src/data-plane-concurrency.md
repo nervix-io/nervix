@@ -2487,6 +2487,14 @@ in this history, because it stores each revision before it offers it. The regist
 proof](./kani-proofs.md), `just test-kani taken-over-revision`, checks this rule for every history
 and number.
 
+Taking a copy over changes the revision it is stored under and leaves its bytes as they are. An
+inferencer's snapshot names the number its branch published it at. After such a move that number can
+be smaller than the one the snapshot is stored under, and it is never greater. So a restore and a
+backup refuse only a snapshot that names a greater number, and the branch goes on from the one it is
+stored under. The same holds for every other kind of state that moves with its key and names its
+number in its own bytes. A window names its number only to tie the parts of one copy together, and
+the other kinds that move name none.
+
 A node keeps two owner histories of each unit. One is the committed owner's, which assignments,
 replicas and reads name. The other is the history in which the node's own run of the unit forms its
 state, and everything the run saves is placed in it, a branch's state as well as the unit's

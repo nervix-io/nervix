@@ -1924,6 +1924,119 @@ Feature: Changing a running parametrizer's partition count
       | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
       | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
 
+  # Beta and gamma lie in partition 1 under four partitions, and each partition may hold one branch at
+  # first, so gamma ends beta. Under eight partitions beta begins anew in partition 5. It comes back
+  # with a state that was saved fewer times than the one partition 1 still keeps of it. Its sum goes on
+  # from what it began anew with.
+  Scenario Outline: A branch that began anew in another partition keeps its inference state when it comes back
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has ONNX fixture resource directory "onnx_model"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE inference;
+      UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
+      CREATE SCHEMA features ( tenant STRING, vector <vector_type> );
+      CREATE SCHEMA scored ( score <score_type> );
+      CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, vector array );
+      CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h PARTITIONS 4 MAX BRANCHES 4 EVICT LRU;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge repartition-infer-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
+      CREATE HTTP ENDPOINT INGESTOR feature_ingestor
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
+        TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <vector_type> );
+      CREATE INFERENCER running FROM features
+        USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
+        OUTPUT SCHEMA { 'score' <tensor_type>[1] }
+        PARAMETRIZED BY by_tenant
+        TO scored SET score = score FLUSH IMMEDIATE;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION scores TO scored;
+      START;
+      """
+    And http payload is posted to node "node-1" with host "repartition-infer-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"beta","vector":[1.0,10.0]}
+      """
+    And http payload is posted to node "node-1" with host "repartition-infer-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"beta","vector":[2.0,20.0]}
+      """
+    And http payload is posted to node "node-1" with host "repartition-infer-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"beta","vector":[3.0,30.0]}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "score":[11.0]
+      key={"tenant":"beta"} | "score":[33.0]
+      key={"tenant":"beta"} | "score":[66.0]
+      """
+    When http payload is posted to node "node-1" with host "repartition-infer-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"gamma","vector":[100.0,1000.0]}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"gamma"} | "score":[1100.0]
+      """
+    And within "30s" node "node-1" eventually reports describe relay as "not exists"
+      """
+      DESCRIBE RELAY features WHERE (tenant = 'beta');
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET MAX BRANCHES 1024;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    And http payload is posted to node "node-1" with host "repartition-infer-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"beta","vector":[4.0,40.0]}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "score":[44.0]
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 4;
+      """
+    And http payload is posted to node "node-1" with host "repartition-infer-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"beta","vector":[5.0,50.0]}
+      """
+    And http payload is posted to node "node-1" with host "repartition-infer-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"gamma","vector":[200.0,2000.0]}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "score":[99.0]
+      key={"tenant":"gamma"} | "score":[3300.0]
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+
+    Examples:
+      | cluster_size | replica_count | vector_type   | score_type    | tensor_type       |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+
   # beta lies in partition 1 of four and 5 of eight, and eta in partition 0 of both. No record of
   # beta reaches its new partition before the cut, so the archive holds beta's inference state in
   # the partition the previous count gave it: under four for a grow, in a holding partition the new
