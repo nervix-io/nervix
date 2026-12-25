@@ -1624,7 +1624,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         )
                         .await;
                         if let Some(input) = undelivered {
-                            input.refuse(UNSETTLED_INPUT_REFUSAL);
+                            input.refuse_for(UNSETTLED_INPUT_REFUSAL);
                         }
                     }
                 }
@@ -1640,7 +1640,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         // Input still waiting for its key's claim cannot be handed over with the key's state,
         // which stays in its holder: it is refused, and its source sends it again.
         for input in moves.drain_parked() {
-            input.refuse(UNSETTLED_INPUT_REFUSAL);
+            input.refuse_for(UNSETTLED_INPUT_REFUSAL);
         }
     }
     let final_lifecycle = nervix_primitives::expect_lint!(

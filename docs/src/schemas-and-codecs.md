@@ -222,8 +222,8 @@ created, with the field named:
 | `WIRE JSON` | An exact `number`, including inside a JSON `array` |
 | `JAQ` and `PROTOBUF` codecs | A number in the program's view. The [format's representation](#value-fidelity) determines which numbers survive |
 | `SYSLOG` codec | Refused when the codec is declared, with the decimal field named |
-| WASM processors | Refused, in an input or output schema: `cannot pass DECIMAL field 'price' to its guest` |
-| Roto UDFs | Refused, as an argument or a result, alone and as a list element |
+| WASM processors | An Arrow column with the field's exact precision and scale, including list elements. An oversized value a guest generates fails its row on that output ([WASM Processor Guests](wasm-processor-guests.md#batch-envelope)) |
+| Roto UDFs | A `DecimalColumn` argument or result. A flat list uses `VecDecimalColumn` ([User-Defined Functions](udfs.md#decimal-columns)) |
 | `VALUES` of ClickHouse, MongoDB and Iceberg emitters | Native decimal values and lists, subject to [each store's precision and scale rules](emitters.md#decimal-columns) |
 | `VALUES` of PostgreSQL and MySQL emitters | Refused, alone and as a list element |
 | OTEL fields and attributes, header writes, and the envelope expressions and properties of an emitter | Refused: each takes its own exact type, and none takes a `DECIMAL` |

@@ -743,6 +743,14 @@ receiver's retention contract in [Ordering, Retry, And
 Reconciliation](./interconnect.md#ordering-retry-and-reconciliation). They say nothing about a
 receiver restart, which the next group covers.
 
+`unconfirmed_acknowledgements_go_again_in_order_on_the_next_stream` (seed 117) sends six
+acknowledgements on the [acknowledgement stream](./interconnect.md#the-acknowledgement-stream) and
+drops every packet the receiver sends back once it took two, so no receipt arrives, then repairs
+the link. The sender opens its next stream and sends every unconfirmed acknowledgement again, in
+order: the receiver takes each at least once and the first arrival of each in the order it was
+sent, and every send completes once its acknowledgement is confirmed. The case claims nothing about
+how long the broken connection takes to retire, which the pings decide.
+
 ### Receiver Restart
 
 The restart cases lose the reply at one of two milestones, after the Arrow body entered the
@@ -786,7 +794,7 @@ host checks its pool connections per peer, leased streams per connection, admiss
 and subquota, and memory budgets against their configured bounds, and the jobs each CPU semaphore
 runs against its permits.
 
-Key transitions assert exact values. The stalled peer holds all 32 shared management streams of its
+Key transitions assert exact values. The stalled peer holds all 34 shared management streams of its
 connection while liveness, cancellation, and discovery still use the reserved streams, and one more
 shared operation waits for a stream until its caller's own deadline. A burst of eleven shared bulk
 requests encodes one at a time, because each leases the peer's one shared bulk stream before it
@@ -803,7 +811,9 @@ metadata, until cancellation and release of the borrowed intake.
 The fixture then holds the stalled link. The probe's protocol deadline ends the hub's probe to the
 stalled peer while the healthy peer keeps exchanging every traffic class. Removing the stalled peer
 from membership ends the hub's operations to it and closes the hub's pools to it at once, without
-that peer's cooperation. Tearing the stalled host down while the link is still held closes the
+that peer's cooperation. The one management stream the hub still leases then is its acknowledgement
+stream to the healthy peer, which it opened to answer that peer's relay batches and keeps open in a
+slot of the stream's own subquota. Tearing the stalled host down while the link is still held closes the
 connections the hub opened to it at once, together with the handlers still waiting to answer, and
 releasing the link closes the hub's inbound connections from the torn-down peer. The [Traffic And
 Resource Isolation](./interconnect.md#traffic-and-resource-isolation) contract is what these values

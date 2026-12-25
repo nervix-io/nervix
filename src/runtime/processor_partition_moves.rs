@@ -1142,7 +1142,7 @@ impl ProcessorPartitionMoves {
             "a processor unit refuses the input that waited in it for another unit"
         );
         for input in inputs {
-            input.refuse(reason);
+            input.refuse_for(reason);
         }
         self.publish();
     }
