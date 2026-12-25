@@ -107,9 +107,8 @@ async fn publish_all(
 #[nervix_primitives::test]
 async fn counter_and_gauge_reject_invalid_rows_and_expose_valid_series() {
     let registry = StdArc::new(Registry::new());
-    let host = FakeEmitterHost::default()
-        .host()
-        .with_exposition_registry(StdArc::clone(&registry));
+    let host =
+        EmitterHost::with_exposition_registry(FakeEmitterHost::default(), StdArc::clone(&registry));
     let mut counter = PrometheusExpositionEmitter::open(
         test_plan(
             "orders_total",

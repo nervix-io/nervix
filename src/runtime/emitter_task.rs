@@ -503,6 +503,16 @@ impl EmitterConnectorContext {
         EmitterHost::leasing(self.clone(), lease)
     }
 
+    /// The handle of an exposition emitter, which also carries the target endpoint's registry.
+    pub(super) fn emitter_host_with_exposition_registry<
+        R: std::any::Any + Send + Sync + 'static,
+    >(
+        &self,
+        registry: StdArc<R>,
+    ) -> EmitterHost {
+        EmitterHost::with_exposition_registry(self.clone(), registry)
+    }
+
     pub(super) fn report_init_error(&self, connector: &str, error: &str) {
         self.runtime.events().report_error(format!(
             "failed to initialize {connector} emitter '{}' in domain '{}': {error}",

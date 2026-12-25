@@ -1822,11 +1822,13 @@ impl EmitterHost {
         )
     )]
     pub fn with_exposition_registry<R: Any + Send + Sync + 'static>(
-        mut self,
+        services: impl EmitterHostServices,
         registry: StdArc<R>,
     ) -> Self {
-        self.exposition_registry = Some(registry);
-        self
+        Self {
+            exposition_registry: Some(StdArc::new(registry)),
+            ..Self::new(services)
+        }
     }
 
     #[cfg_attr(
@@ -2076,9 +2078,10 @@ impl EmitterHost {
                 HostServiceError::ExpositionRegistryNotInstalled,
             ));
         };
-        StdArc::clone(registry)
-            .downcast::<R>()
-            .map_err(|_| Report::new(HostServiceError::ExpositionRegistryOfOtherConnector))
+        registry
+            .downcast_ref::<StdArc<R>>()
+            .cloned()
+            .ok_or_else(|| Report::new(HostServiceError::ExpositionRegistryOfOtherConnector))
     }
 
     /// Reports a failure of `class` that this connector describes in `reason`, which no row is at

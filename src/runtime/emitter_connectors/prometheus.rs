@@ -49,10 +49,7 @@ impl EmitterComposition for PrometheusExpositionStartPlan {
                 )),
             );
         };
-        Ok(unit
-            .context
-            .emitter_host()
-            .with_exposition_registry(registry))
+        Ok(unit.context.emitter_host_with_exposition_registry(registry))
     }
 
     fn connector_plan(
