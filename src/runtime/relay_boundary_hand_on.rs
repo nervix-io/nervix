@@ -44,7 +44,7 @@ pub(super) struct RemoteHandOn {
 }
 
 /// What handing a batch of the owner buffer on left to do.
-pub(super) enum RelayOwnerHandOn {
+pub(super) enum RelayOwnerBatchHandOn {
     /// Nothing of the batch is on its way any more.
     Done(RelayDispatchResult),
     /// The batch still goes to remote consumers.
@@ -55,6 +55,9 @@ pub(super) enum RelayOwnerHandOn {
 /// way to remote consumers.
 pub(super) struct RelayOwnerRemoteHandOn {
     remote: RemoteHandOn,
+    /// The shares of the batch's rows that a unit whose state was left behind refuses once every
+    /// reader has the batch.
+    refused: Option<RelayRecordBatch>,
 }
 
 impl RelayOwnerRemoteHandOn {
@@ -65,9 +68,10 @@ impl RelayOwnerRemoteHandOn {
         services: &RelayBoundaryServices,
         batch: &RelayRecordBatch,
     ) -> RelayDispatchResult {
-        let domain = self.remote.domain.clone();
-        let result = self.remote.deliver(services, batch).await;
-        runtime.finish_owner_batch(&domain, services, batch, false);
+        let Self { remote, refused } = self;
+        let domain = remote.domain.clone();
+        let result = remote.deliver(services, batch).await;
+        runtime.finish_owner_batch(&domain, services, batch, false, refused);
         result
     }
 }
@@ -127,7 +131,7 @@ impl RelayBoundaryServices {
         unit: Unit,
         batch: &RelayRecordBatch,
         fault_injection: &ConfiguredFaultInjection,
-        owner_stop: &watch::Receiver<bool>,
+        orders: &watch::Receiver<RelayOwnerOrder>,
     ) -> OwnerHandOn {
         fault_injection
             .pause_owner_relay_fanout_if_armed(domain)
@@ -135,21 +139,15 @@ impl RelayBoundaryServices {
         fault_injection
             .pause_owner_relay_partition_fanout_if_armed(domain, relay, unit)
             .await;
-        let permits = match self.acquire_owner_hand_on(unit, Some(owner_stop)).await {
-            Ok(permits) => permits,
-            Err(refusal) => {
-                let refused = RelayRejection::refuse(batch, refusal.refusal());
-                batch.ack_success();
-                return OwnerHandOn::Done(refused);
-            }
+        let permits = nervix_primitives::select! {
+            biased;
+            permits = self.acquire_owner_hand_on(unit) => permits,
+            permits = self.acquire_ordered_hand_on(unit, orders) => permits,
         };
         self.fanout_local_subscriptions(batch).await;
         self.fanout_remote_subscriptions(domain, relay, unit, batch)
             .await;
-        if let Err(failed) = self
-            .dispatch_local_runtime_consumers(RuntimeConsumerDispatch::Owner, unit, batch)
-            .await
-        {
+        if let Err(failed) = self.dispatch_local_runtime_consumers(unit, batch).await {
             batch.ack_success();
             return OwnerHandOn::Done(Err(failed));
         }
@@ -177,12 +175,12 @@ impl Runtime {
         services: &RelayBoundaryServices,
         branches: &mut RelayOwnerBranchState,
         batch: &RelayRecordBatch,
-    ) -> RelayOwnerHandOn {
+    ) -> RelayOwnerBatchHandOn {
         // A drop removed the relay with every consumer of it, so what its owner still holds is
         // released as done rather than handed on.
         if services.is_dropped() {
             batch.ack_success();
-            return RelayOwnerHandOn::Done(Ok(()));
+            return RelayOwnerBatchHandOn::Done(Ok(()));
         }
         let branch = match batch.key.as_ref() {
             Some(key) => self.follow_relay_owner_branch(domain, relay, unit, branches, key),
@@ -202,6 +200,10 @@ impl Runtime {
             batch.domain_timestamp(),
         );
         services.observe_owner_buffer_length(unit, &metrics);
+        // Another node has gone on without the state these rows end in here. They still reach every
+        // reader, and beside the answers of those this owner gives one of its own, a refusal: each
+        // row's source sends it again, and it reaches the state that goes on.
+        let refused = UnitTenure::loses_state(&branches.tenure).then(|| batch.attached());
         let removed = matches!(branch, RelayOwnerBatchBranch::Removed);
         let hand_on = services
             .hand_owner_batch_on(
@@ -210,38 +212,46 @@ impl Runtime {
                 unit,
                 batch,
                 &self.inner.fault_injection,
-                &branches.owner_stop,
+                &branches.orders,
             )
             .await;
         match hand_on {
             OwnerHandOn::Done(result) => {
-                self.finish_owner_batch(domain, services, batch, removed);
-                RelayOwnerHandOn::Done(result)
+                self.finish_owner_batch(domain, services, batch, removed, refused);
+                RelayOwnerBatchHandOn::Done(result)
             }
             // A batch of a branch the partition has removed goes alone, as every batch once did:
             // its end retires the branch's channels here, which a later batch of the branch
             // waiting on them would otherwise find ended.
             OwnerHandOn::Remote(remote) if removed => {
                 let result = remote.deliver(services, batch).await;
-                self.finish_owner_batch(domain, services, batch, removed);
-                RelayOwnerHandOn::Done(result)
+                self.finish_owner_batch(domain, services, batch, removed, refused);
+                RelayOwnerBatchHandOn::Done(result)
             }
             OwnerHandOn::Remote(remote) => {
-                RelayOwnerHandOn::Remote(RelayOwnerRemoteHandOn { remote })
+                RelayOwnerBatchHandOn::Remote(RelayOwnerRemoteHandOn { remote, refused })
             }
         }
     }
 
-    /// What follows a batch's whole fan-out: the test hook that observes its end and, for a batch
-    /// of a branch the partition removed, the end of the channels its delivery bound here, which
-    /// wait for no removal this owner has already seen.
+    /// What follows a batch's whole fan-out: the refusal of `refused`, the shares of a unit whose
+    /// state was left behind, the test hook that observes its end and, for a batch of a branch the
+    /// partition removed, the end of the channels its delivery bound here, which wait for no
+    /// removal this owner has already seen.
     fn finish_owner_batch(
         &self,
         domain: &DomainName,
         services: &RelayBoundaryServices,
         batch: &RelayRecordBatch,
         removed: bool,
+        refused: Option<RelayRecordBatch>,
     ) {
+        if let Some(refused) = refused {
+            let reason = RelayRefusal::StateLeftBehind.to_string();
+            for ack in &refused.acks {
+                ack.no_ack(reason.clone());
+            }
+        }
         self.inner
             .fault_injection
             .mark_owner_relay_fanout_complete(domain);

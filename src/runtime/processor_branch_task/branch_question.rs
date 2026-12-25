@@ -107,7 +107,7 @@ impl ProcessorNodeDispatchContext<'_> {
             incarnation: followed.incarnation,
             accepted_at,
         };
-        let ending = UnitEndSignals::new(self.told_to_end, self.stop);
+        let ending = UnitEndSignals::new(self.tenure, self.stop);
         if followed.owner_elsewhere && held == Some(followed.incarnation) {
             return BatchBranch::Owed {
                 incarnation: followed.incarnation,
