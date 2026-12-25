@@ -974,7 +974,7 @@ fn correlator_change_aspects(
     if base.materialized_state != candidate.materialized_state {
         changes.push(ModelChangeAspect::ProcessorMaterializedState);
     }
-    if base.correlate_where != candidate.correlate_where {
+    if base.correlate_by != candidate.correlate_by {
         changes.push(ModelChangeAspect::CorrelatorCorrelation);
     }
     if base.match_policy != candidate.match_policy {
@@ -2458,6 +2458,22 @@ mod catch_all_kind_tests {
         assert_eq!(changes.quiesce_level(), level);
     }
 
+    /// A correlation key of schema `order_key` whose left side assigns `value`.
+    fn correlation_key(value: i64) -> crate::CorrelationKey {
+        let side = |value| crate::KeyConstruction {
+            inherit: None,
+            assignments: vec![crate::Assignment {
+                target: crate::AssignmentTarget::bare(named("order_id")),
+                value,
+            }],
+        };
+        crate::CorrelationKey {
+            schema: named("order_key"),
+            left: side(expression(value)),
+            right: side(expression(1)),
+        }
+    }
+
     fn correlator() -> CreateCorrelator {
         CreateCorrelator {
             labels: Default::default(),
@@ -2466,7 +2482,7 @@ mod catch_all_kind_tests {
             right: ProcessorInputs::single(named("right_input")),
             output_routes: outputs(),
             parametrized_by: NodeParametrization::unparametrized(),
-            correlate_where: expression(1),
+            correlate_by: correlation_key(1),
             match_policy: CorrelatorMatchPolicy::Earliest,
             max_time: "1m".to_string(),
             timeout_policy: CorrelationTimeoutPolicy {
@@ -2497,7 +2513,7 @@ mod catch_all_kind_tests {
         let base = correlator();
 
         let mut correlation = base.clone();
-        correlation.correlate_where = expression(2);
+        correlation.correlate_by = correlation_key(2);
         assert_single_aspect(
             Model::Correlator(base.clone()),
             Model::Correlator(correlation),
@@ -2823,7 +2839,7 @@ mod catch_all_kind_tests {
 
         let base = correlator();
         let mut recorrelated = base.clone();
-        recorrelated.correlate_where = expression(2);
+        recorrelated.correlate_by = correlation_key(2);
         assert_eq!(
             Model::Correlator(base)
                 .change_aspects_against(&Model::Correlator(recorrelated))

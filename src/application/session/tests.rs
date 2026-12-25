@@ -9,7 +9,7 @@
 //!   stage and the diagnostic located in that statement, and that a domain clock attachment
 //!   delivers its changes between its replies and ends when its domain leaves the node. An attach
 //!   is answered only once its node has installed the committed domains, and the wait for them
-//!   ends with the session.
+//!   ends with the session. Nothing of a command's records follows the reply that cancels it.
 //! - **Depends on.** The session engine and the session test fixtures.
 //! - **Must not know.** Production ownership beyond the parent module under test.
 
@@ -23,14 +23,14 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_client_wire::{
     AttachDomainClockRequest, CancelRequest, ClientFrame, ClientMessage, ClientRequest,
-    CommandDisposition as WireCommandDisposition, CommandRequest, DetachDomainClockRequest,
-    DomainClockAttachDisposition, DomainClockAttachRefusal, DomainClockAttachmentEndReason,
-    DomainClockDetachDisposition, EmitterOpenRefusal, LeaderRedirect as WireLeaderRedirect,
-    OpenEmitterDisposition, OpenEmitterRequest, OpenIngestorDisposition, OpenIngestorRequest,
-    RefusalRecovery, RefusedOpenAvailable, RefusedOpenKind, ReplyBody, RequestId, RequestRejection,
-    RowSchema, ServerEvent, ServerFrame, ServerMessage, SessionLimitSettings, SessionLimits,
-    SubscribeDisposition, SubscribeOutcome, SubscribeRequest, SubscriptionRefusal,
-    SubscriptionType, TransferAssembly, VerifiedFrame,
+    CommandDisposition as WireCommandDisposition, CommandRequest, DescribeRecord,
+    DetachDomainClockRequest, DomainClockAttachDisposition, DomainClockAttachRefusal,
+    DomainClockAttachmentEndReason, DomainClockDetachDisposition, EmitterOpenRefusal, EncodedFrame,
+    LeaderRedirect as WireLeaderRedirect, OpenEmitterDisposition, OpenEmitterRequest,
+    OpenIngestorDisposition, OpenIngestorRequest, RefusalRecovery, RefusedOpenAvailable,
+    RefusedOpenKind, ReplyBody, RequestId, RequestRejection, RowSchema, ServerEvent, ServerFrame,
+    ServerMessage, SessionLimitSettings, SessionLimits, SubscribeDisposition, SubscribeOutcome,
+    SubscribeRequest, SubscriptionRefusal, SubscriptionType, TransferAssembly, VerifiedFrame,
 };
 use nervix_models::{
     ClientConsumerLimits, ClientProducerLimits, ClientProducerRefusal, DomainClockObservation,
@@ -49,7 +49,7 @@ use super::{
     SessionTransport, outbound, producers::SessionProducers,
 };
 use crate::application::{
-    command_result::{CommandDisposition, LeaderRedirect},
+    command_result::{CommandDisposition, CommandRecord, LeaderRedirect},
     session_service::SessionServiceImpl,
     subscription::{SessionDelivery, SessionSubscriptions},
     test_fixtures::{TestService, build_test_service, named, test_command_request},
@@ -1366,6 +1366,133 @@ fn bounded_state_inspection_reply_preserves_its_typed_refusal_and_requested_form
                 outcome.message,
                 state.display_text().assured("refusal text")
             ),
+        }
+    }
+}
+
+/// A client that reads slowly cancels a command while a large record of it still waits for room,
+/// part by part. The parts queued by then arrive, and the reply that ends the command is the last
+/// the client hears of it.
+#[nervix_primitives::test]
+async fn no_part_of_a_record_follows_the_reply_that_cancels_its_command() {
+    let TestService {
+        service,
+        registry: _registry,
+        path,
+    } = build_test_service(true).await;
+    let capabilities =
+        nervix_models::SessionCapabilities::resolve(nervix_models::SessionCapabilityValues {
+            queue_memory_bytes: NonZeroU64::new(64 << 20),
+            ..Default::default()
+        })
+        .assured("the fixture configures eight frames for each lane");
+    let (outbound, mut frames) = outbound::channel(CancellationToken::new(), &capabilities);
+    let limits = small_limits(1 << 20);
+    let subscriptions = SessionSubscriptions::for_user(named::<UserName>("default"));
+    let (selection, _) = nervix_primitives::sync::watch::channel(None);
+    let shared = SessionShared {
+        service: service.clone(),
+        transport: SessionTransport::Grpc,
+        delivery: SessionDelivery {
+            outbound,
+            limits,
+            rows_per_frame: capabilities
+                .subscription_rows_per_frame()
+                .try_into()
+                .assured("default rows fit usize"),
+        },
+        in_flight: nervix_primitives::sync::blocking::Mutex::new(InFlightRequests::default()),
+        progress_changed: nervix_primitives::sync::Notify::new(),
+        view: nervix_primitives::sync::blocking::RwLock::new(subscriptions.view()),
+        selection,
+        producers: SessionProducers::default(),
+        consumers: super::consumers::SessionConsumers::default(),
+        refused_opens: super::refused_opens::RefusedOpens::default(),
+    };
+    let command = request_id(1);
+    shared
+        .register(command, InFlightKind::Request, None, None)
+        .assured("the command registers");
+    // Far more parts than the lane holds, so the record is still being written when it is cancelled.
+    let line = "a line of a description ".repeat(64);
+    let record = CommandRecord::Describe(DescribeRecord::Details {
+        lines: vec![line; 64],
+    });
+
+    let served = async {
+        let written = shared.send_command_record(command, record, None);
+        let cancelled = shared.cancel(request_id(2), CancelRequest { target: command });
+        let (written, ()) = futures_util::join!(written, cancelled);
+        shared.delivery.outbound.end(None);
+        written
+    };
+    let read = async {
+        let mut heard = Vec::new();
+        while let Some(frame) = frames.next().await {
+            nervix_primitives::task::consume_budget().await;
+            heard.extend(Heard::of(frame, command, &limits));
+        }
+        heard
+    };
+    let (written, heard) = nervix_primitives::time::timeout(REPLY_TIMEOUT, async {
+        futures_util::join!(served, read)
+    })
+    .await
+    .assured("the record and its cancellation both end while the client reads");
+
+    let parts = heard
+        .iter()
+        .filter(|heard| **heard == Heard::RecordPart)
+        .count();
+    assert!(
+        parts >= 8,
+        "the record filled the lane first: {parts} parts"
+    );
+    assert_eq!(
+        heard.last(),
+        Some(&Heard::Cancelled),
+        "the reply that ends the command is the last of it"
+    );
+    assert_eq!(
+        written,
+        Err(nervix_models::StateInspectionRejection::OwnerUnavailable),
+        "the rest of the record is not written"
+    );
+    std::fs::remove_dir_all(&path).assured("the test database directory is removable");
+}
+
+/// What a client hears of one command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Heard {
+    RecordPart,
+    Cancelled,
+}
+
+impl Heard {
+    /// What `frame` says of `command`, if anything.
+    fn of(
+        frame: EncodedFrame<ServerFrame>,
+        command: RequestId,
+        limits: &SessionLimits,
+    ) -> Option<Self> {
+        let frame = VerifiedFrame::<ServerFrame>::verify(frame.into_bytes(), limits)
+            .assured("the session sends verified frames");
+        match ServerMessage::decode(&frame).assured("a server frame decodes") {
+            ServerMessage::TransferPart(part) if part.request_id() == command => {
+                Some(Self::RecordPart)
+            }
+            ServerMessage::Reply(reply) if reply.request_id == command => {
+                assert!(
+                    matches!(reply.body, ReplyBody::Cancelled(_)),
+                    "the command is cancelled, not answered with {:?}",
+                    reply.body
+                );
+                Some(Self::Cancelled)
+            }
+            ServerMessage::Reply(_)
+            | ServerMessage::TransferPart(_)
+            | ServerMessage::Progress(_)
+            | ServerMessage::Event(_) => None,
         }
     }
 }

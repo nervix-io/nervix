@@ -11,20 +11,21 @@ use std::collections::BTreeSet;
 use meticulous::ResultExt as _;
 use nervix_models::{
     AckMode, AlterEmitter, AlterJunction, AlterProcessorOperation, AlterRelay, AlterRelayOperation,
-    AlterSchema, AlterSchemaError, AlterSchemaOperation, AlterWireSchema, AlterWireSchemaOperation,
-    ClientName, CodecWireFormat, CreateIngestor, CreateJunction, CreateRelay, CreateSchema,
-    CreateWireSchema, DropModel, EmitterName, FlushPolicy, IngestorName, JsonType,
-    NodeParametrization, ParseAsType, ProcessorInputs, ProcessorOutputs, QuiesceLevel, RelayName,
-    SchemaField, SchemaName, WireSchemaField,
+    AlterReorderer, AlterReordererOperation, AlterSchema, AlterSchemaError, AlterSchemaOperation,
+    AlterWireSchema, AlterWireSchemaOperation, ClientName, CodecWireFormat, CreateIngestor,
+    CreateJunction, CreateRelay, CreateSchema, CreateWireSchema, DropModel, EmitterName,
+    FlushPolicy, IngestorName, JsonType, ModelName, NodeParametrization, ParseAsType,
+    ProcessorInputs, ProcessorOutputs, QuiesceLevel, RelayName, SchemaField, SchemaName,
+    WireSchemaField,
 };
 use nonzero_ext::nonzero;
 
 use super::*;
 use crate::registry::test_fixtures::{
-    assert_example_graph_validates, branch_schema, client_model, codec, emitter, full_graph_batch,
-    ingestor, ingestor_with_params, named, parametrizer_for_relay, processor, relay,
-    relay_parametrized_by_relay_parametrizer, relay_parametrized_like, sample_transport_model,
-    schema, wire_schema, with_inherit_all,
+    assert_example_graph_validates, branch_schema, client_model, codec, emitter, error_arms,
+    full_graph_batch, ingestor, ingestor_with_params, named, parametrizer_for_relay, processor,
+    relay, relay_parametrized_by_relay_parametrizer, relay_parametrized_like,
+    sample_transport_model, schema, window_processor, wire_schema, with_inherit_all,
 };
 
 #[test]
@@ -653,6 +654,105 @@ fn emitter_alter_is_applied_before_diff_based_quiesce_classification() {
             kind: ModelKind::Emitter,
             identifier: named("event_emitter"),
         }]
+    );
+}
+
+/// A change names the processors that still have something to send although their state ends with
+/// it. A window goes on from its state when only its error arms change or another entity joins the
+/// graph; dropped, or created again with another width, it doesn't. A reorderer's rows were admitted
+/// under its ordering key, so only another key ends them.
+#[test]
+fn a_change_names_the_processors_whose_state_it_ends() {
+    let registry = Registry::new();
+    let domain = DomainName::parse("default").expect("valid domain");
+    let totals = || {
+        window_processor(
+            "totals",
+            "notifications",
+            "summaries",
+            "SET value = FIRST(input.value)",
+        )
+    };
+    let sorting_by = |order: &str| {
+        nervix_plexus::reorderer::parse_create_reorderer(&format!(
+            "CREATE REORDERER sorted FROM summaries BY SCHEMA value_branch SET value = {order} \
+             MAX TIME 1h PARAMETRIZED BY by_notifications TO released INHERIT ALL FLUSH IMMEDIATE;"
+        ))
+        .expect("the fixture reorderer parses")
+        .body
+    };
+    registry
+        .apply_batch(
+            &domain,
+            vec![
+                schema("event_schema"),
+                relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
+                relay_parametrized_like("summaries", "event_schema", "notifications"),
+                relay_parametrized_like("released", "event_schema", "notifications"),
+                branch_schema("value_branch", &["value"]),
+                parametrizer_for_relay("notifications", "value_branch"),
+                totals(),
+                Model::Reorderer(sorting_by("input.value")),
+            ],
+        )
+        .expect("initial graph should succeed");
+    let ending = |mutations: &[RegistryMutation]| {
+        registry
+            .plan_mutations(&domain, mutations)
+            .expect("the change should plan")
+            .ending_processors()
+    };
+    let window = NodeRef::new(ModelKind::WindowProcessor, named::<ModelName>("totals"));
+    let sorted = NodeRef::new(ModelKind::Reorderer, named::<ModelName>("sorted"));
+    let drop_window = || {
+        RegistryMutation::Drop(DropModel {
+            kind: ModelKind::WindowProcessor,
+            name: named("totals"),
+        })
+    };
+
+    let mut logging = totals();
+    let Model::WindowProcessor(processor) = &mut logging else {
+        unreachable!("the fixture constructs a window processor");
+    };
+    processor.error_arms = error_arms("ON ANY ERROR LOG");
+    assert_eq!(
+        ending(&[
+            drop_window(),
+            RegistryMutation::Create(Box::new(logging)),
+            RegistryMutation::Create(Box::new(relay("joined", "event_schema"))),
+        ]),
+        Vec::new()
+    );
+
+    assert_eq!(ending(&[drop_window()]), vec![window.clone()]);
+    let mut wider = totals();
+    let Model::WindowProcessor(processor) = &mut wider else {
+        unreachable!("the fixture constructs a window processor");
+    };
+    processor.width.messages = Some(12);
+    assert_eq!(
+        ending(&[drop_window(), RegistryMutation::Create(Box::new(wider)),]),
+        vec![window]
+    );
+
+    let alter_reorderer = |operation| {
+        RegistryMutation::AlterReorderer(AlterReorderer {
+            reorderer: named("sorted"),
+            operations: vec![operation],
+        })
+    };
+    assert_eq!(
+        ending(&[alter_reorderer(AlterReordererOperation::SetMaxTime {
+            max_time: "2h".to_string(),
+        })]),
+        Vec::new()
+    );
+    assert_eq!(
+        ending(&[alter_reorderer(AlterReordererOperation::SetOrderBy {
+            key: sorting_by("upper(input.value)").order_by,
+        })]),
+        vec![sorted]
     );
 }
 

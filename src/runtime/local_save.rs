@@ -21,6 +21,13 @@
 //! counted since it was requested. The save puts no limit on that wait. A save that never ends is
 //! ended by the platform supervising the node.
 //!
+//! What the emitter does with the records that wait behind such a retry depends on whether another
+//! node goes on running its domain, which the caller of the save follows. When none does, the
+//! domain ends with this node: the emitter takes those records in, as it does for a stop of its
+//! domain, and the save cuts them with what the retry holds. While another node goes on with the
+//! domain, the emitter leaves its input where it is. The other nodes keep what they hold for it
+//! until its next owner runs, and taking it in would only have this save cut it.
+//!
 //! The save looks at its domains again only when an owner of their work announces that work left,
 //! as a held domain question does, and never on a timer. While a domain holds work in motion it
 //! releases it with a force-flush generation, and with another only once work moved since it
@@ -46,9 +53,12 @@
 //! about a branch and goes by this node's own table.
 //!
 //! What the second look shows is held work alone. The part whose kind has no saved form yet is cut,
-//! as a completed stop's teardown cuts it, and reported. Every execution then ends: each emitter
-//! finishes what its client holds, and every placement writes its final checkpoint, so what the
-//! node holds is on its storage once the save ends.
+//! as a completed stop's teardown cuts it, and reported. The save lists what a domain's graph holds
+//! in the same step that tells it to stop. Every execution then ends: each emitter lets its last
+//! attempt run to its outcome, answers what it still holds, which the save reports with the rest,
+//! and finishes what its client holds, and every placement writes its final checkpoint, so what the
+//! node holds is on its storage once the save ends. A destination that comes back during the save
+//! therefore takes no record the save then lists as cut.
 
 #![cfg_attr(
     nervix_lint,
@@ -62,7 +72,7 @@
     )
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nervix_interconnect::domain_stop::StopDrainStatus;
 use nervix_models::StopCuts;
@@ -75,12 +85,52 @@ use super::{
 };
 
 /// Whether this node still serves, or saves what it holds to stop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::runtime) enum NodeSave {
     Serving,
     /// The node saves what it holds to stop, and never serves again. Every domain reads as
-    /// stopping on it.
-    Saving,
+    /// stopping on it, also one that goes on elsewhere.
+    Saving(DomainsElsewhere),
+}
+
+impl NodeSave {
+    pub(in crate::runtime) fn is_saving(&self) -> bool {
+        match self {
+            Self::Serving => false,
+            Self::Saving(_) => true,
+        }
+    }
+
+    /// Where `domain` stops on account of this node's save, whatever its committed status.
+    pub(in crate::runtime) fn stopping_of(&self, domain: &DomainName) -> DomainStopping {
+        match self {
+            Self::Serving => DomainStopping::Nowhere,
+            Self::Saving(DomainsElsewhere::Every) => DomainStopping::ThisNode,
+            Self::Saving(DomainsElsewhere::Only(domains)) => {
+                if domains.contains(domain) {
+                    DomainStopping::ThisNode
+                } else {
+                    DomainStopping::EveryNode
+                }
+            }
+        }
+    }
+}
+
+/// The domains that other nodes go on running while this one saves what it holds to stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DomainsElsewhere {
+    /// Another node can take this node's work, so every domain goes on.
+    Every,
+    /// No other node can take this node's work. A node that goes on serving still runs a part of
+    /// each of these domains, and every other domain ends with this node.
+    Only(BTreeSet<DomainName>),
+}
+
+#[cfg(test)]
+impl DomainsElsewhere {
+    /// Every domain ends with this node.
+    pub(in crate::runtime) const NONE: Self = Self::Only(BTreeSet::new());
 }
 
 /// What a node's save cut: for each domain, the held work whose kind has no saved form yet.
@@ -143,17 +193,23 @@ enum SaveDrainStep {
 }
 
 impl SaveDrain {
-    /// The step `view` calls for. Work in motion always sends the domain back to releasing, even
-    /// one that rested, so the save ends only on a pass in which every domain rests.
+    /// The step `view` calls for. Work in motion sends the domain back to releasing, even one that
+    /// rested, so the save ends only on a pass in which every domain rests.
+    ///
+    /// A participant counts as at work while it handles the confirming generation, so what is in
+    /// motion says nothing until the generation completed. No other generation can start before
+    /// that, so waiting for it holds nothing up.
     fn step(self, view: &StopDrainStatus) -> SaveDrainStep {
+        if let Self::Confirming { .. } = self
+            && view.flush_obligations != 0
+        {
+            return SaveDrainStep::AwaitConfirmation;
+        }
         if view.moving() {
             return SaveDrainStep::Release;
         }
         match self {
             Self::Releasing => SaveDrainStep::Confirm,
-            Self::Confirming { .. } if view.flush_obligations != 0 => {
-                SaveDrainStep::AwaitConfirmation
-            }
             Self::Confirming { motion } if view.motion == motion => SaveDrainStep::Rested,
             // Work moved while the confirming generation ran and is out of sight again, so the
             // generation proves nothing: the save confirms the domain once more.
@@ -179,13 +235,6 @@ pub(crate) struct LocalSave {
     retained: BTreeMap<DomainName, RetainedPayloads>,
 }
 
-/// A node whose domains all rest behind closed sources, with installations held back.
-struct RestingNode<Hold> {
-    /// What each domain still holds.
-    views: BTreeMap<DomainName, StopDrainStatus>,
-    hold: Option<Hold>,
-}
-
 impl LocalSave {
     /// Saves everything the node holds: drains every domain it runs until the work in motion of
     /// all of them rests, cuts the held work that has no saved form yet, and stops every domain's
@@ -201,32 +250,32 @@ impl LocalSave {
     where
         Holding: Future<Output = Option<Hold>>,
     {
-        let RestingNode { views, hold } = loop {
+        let hold = loop {
             nervix_primitives::task::consume_budget().await;
             self.rest().await;
             // A pass that finds anything in motion ends with this hold, so installations go on
             // while the next one drains.
             let hold = hold_installations().await;
-            if let Some(views) = self.close_sources_at_rest().await {
-                break RestingNode { views, hold };
+            if self.close_sources_at_rest().await {
+                break hold;
             }
             debug!("work moved or a revision was installed since the node rested; draining on");
         };
-        // Nothing waits between the look that gave `views` and the last signal below.
-        let ending = self
+        // Nothing waits between the last look and the last signal below.
+        let endings = self
             .runtime
             .tell_executions_to_stop(self.runtime.emitter_finish_deadline(), ExecutionsStop::Save);
         info!(
             elapsed = ?self.started.elapsed(),
             "the work in motion on this node rests"
         );
-        let report = self.report(&views);
         debug!("the save stops every domain execution, which writes its final checkpoints");
-        Box::pin(
+        let ended = Box::pin(
             self.runtime
-                .finish_stopping_executions(ending, ExecutionsStop::Save),
+                .finish_stopping_executions(endings, ExecutionsStop::Save),
         )
         .await;
+        let report = self.report(ended);
         info!(
             elapsed = ?self.started.elapsed(),
             "this node saved what it holds"
@@ -269,13 +318,15 @@ impl LocalSave {
         }
     }
 
-    /// Closes the node's sources while everything rests, and returns what each domain holds once
-    /// they closed, or nothing as soon as a look finds that work moved or an application ended. A
-    /// source that closed in an earlier pass costs this one nothing.
-    async fn close_sources_at_rest(&mut self) -> Option<BTreeMap<DomainName, StopDrainStatus>> {
+    /// Closes the node's sources while everything rests, and reports whether everything still rests
+    /// once they closed. It gives up as soon as a look finds that work moved or an application
+    /// ended. A source that closed in an earlier pass costs this one nothing.
+    async fn close_sources_at_rest(&mut self) -> bool {
         // An acknowledgement on its way to a source is work in motion, so an ingestor this look lets
         // close has nothing left to confirm on its transport.
-        self.resting_views()?;
+        if !self.rests() {
+            return false;
+        }
         for domain in self.drains.keys() {
             // A hold that ends once its ingestor stopped ends the ingestor's pause buffer with it,
             // so the buffers are read before that. No pause retains a payload any more by then: a
@@ -286,12 +337,12 @@ impl LocalSave {
                 .read(&self.runtime, domain);
         }
         Box::pin(self.runtime.close_execution_sources(ExecutionsStop::Save)).await;
-        self.resting_views()
+        self.rests()
     }
 
-    /// What each domain holds, if every one of them still rests: no application ended since the
-    /// domains came to rest, and no work in motion shows. It looks once and waits for nothing.
-    fn resting_views(&self) -> Option<BTreeMap<DomainName, StopDrainStatus>> {
+    /// Whether every domain still rests: no application ended since the domains came to rest, and
+    /// no work in motion shows. It looks once and waits for nothing.
+    fn rests(&self) -> bool {
         let ended = self
             .runtime
             .inner
@@ -299,38 +350,29 @@ impl LocalSave {
             .borrow()
             .applications();
         if self.applications != Some(ended) {
-            return None;
+            return false;
         }
-        let mut views = BTreeMap::new();
         for (domain, drain) in &self.drains {
             let view = self.runtime.observe_stopping_domain(domain);
             if drain.step(&view) != SaveDrainStep::Rested {
-                return None;
+                return false;
             }
-            views.insert(domain.clone(), view);
         }
-        Some(views)
+        true
     }
 
-    /// What the save cuts of the held work that `views` shows and of the payloads its ingestors
-    /// retained, whose kinds have no saved form yet.
-    fn report(&self, views: &BTreeMap<DomainName, StopDrainStatus>) -> LocalSaveReport {
-        let mut report = LocalSaveReport::default();
-        for (domain, view) in views {
-            let Some(start_version) = self.runtime.domain_start_version(domain) else {
-                continue;
-            };
-            let retained = self
-                .retained
-                .get(domain)
-                .verified("the pass that gave these views read the buffers of each of its domains");
-            let teardown = StopTeardown {
-                start_version,
-                enforced: false,
-            };
-            let cuts = teardown.cuts_of(view, retained);
-            if !cuts.is_empty() {
-                report.cuts.insert(domain.clone(), cuts);
+    /// What the save cut whose kind has no saved form yet: what `ended` lists for each domain, and
+    /// the payloads its ingestors retained.
+    fn report(&self, ended: BTreeMap<DomainName, StopCuts>) -> LocalSaveReport {
+        let mut report = LocalSaveReport { cuts: ended };
+        for (domain, retained) in &self.retained {
+            let payloads = retained.cuts();
+            if !payloads.is_empty() {
+                report
+                    .cuts
+                    .entry(domain.clone())
+                    .or_default()
+                    .extend(payloads.list());
             }
         }
         report
@@ -339,11 +381,13 @@ impl LocalSave {
 
 impl Runtime {
     /// Begins the save of everything this node holds, so that it can stop: closes the node's
-    /// intake, and marks every domain clock as running on a saving node.
-    pub(crate) fn begin_local_save(&self) -> LocalSave {
+    /// intake, and marks every domain clock as running on a node that saves while the domains in
+    /// `elsewhere` go on. The caller marks the node again with [`Self::mark_node_saving`] whenever
+    /// those domains change while the save runs.
+    pub(crate) fn begin_local_save(&self, elsewhere: DomainsElsewhere) -> LocalSave {
         let started = Instant::now();
         self.close_local_intake();
-        self.mark_node_saving();
+        self.mark_node_saving(elsewhere);
         info!(
             domains = self.saved_domains().len(),
             "closed local intake; saving what this node holds"
@@ -370,12 +414,16 @@ impl Runtime {
         domains
     }
 
-    /// Marks this node as saving what it holds, and every domain clock it holds with it. A clock
-    /// created afterwards reads the node's mark as it is created.
-    fn mark_node_saving(&self) {
-        self.inner.node_save.send_replace(NodeSave::Saving);
+    /// Marks this node as saving what it holds while the domains in `elsewhere` go on, and every
+    /// domain clock it holds with it. A clock created afterwards reads the node's mark as it is
+    /// created. One caller marks the node at a time, so its last mark stands.
+    pub(crate) fn mark_node_saving(&self, elsewhere: DomainsElsewhere) {
+        let save = NodeSave::Saving(elsewhere);
+        self.inner.node_save.send_replace(save.clone());
         for domain in self.inner.domains.iter() {
-            domain.clock.mark_node_saving();
+            domain
+                .clock
+                .mark_node_saving(save.stopping_of(domain.key()));
         }
         // A client emitter's delivery owner reads its clock only when something wakes it, so each
         // looks again now, and returns what no consumer can take.
@@ -412,22 +460,30 @@ impl Runtime {
                 false
             }
             SaveDrainStep::Confirm => {
-                self.force_flush_domain(domain);
-                let confirming = self.observe_stopping_domain(domain);
-                if confirming.moving() {
-                    *drain = SaveDrain::Releasing;
-                    return false;
+                // The motion is the one of a view that showed nothing moving, so whatever arrives
+                // before the generation starts still counts as movement.
+                let mut motion = view.motion;
+                loop {
+                    *drain = SaveDrain::Confirming { motion };
+                    self.force_flush_domain(domain);
+                    // A generation that no participant owes completes as it starts, and nothing
+                    // announces that, so a view of it decides at once whether the domain rests.
+                    let confirming = self.observe_stopping_domain(domain);
+                    match drain.step(&confirming) {
+                        SaveDrainStep::Rested => {
+                            *drain = SaveDrain::Rested;
+                            return true;
+                        }
+                        SaveDrainStep::AwaitConfirmation => return false,
+                        SaveDrainStep::Release => {
+                            *drain = SaveDrain::Releasing;
+                            return false;
+                        }
+                        // Work came and went before the generation completed. Nothing is left to
+                        // announce that, so the save confirms again at once.
+                        SaveDrainStep::Confirm => motion = confirming.motion,
+                    }
                 }
-                *drain = SaveDrain::Confirming {
-                    motion: confirming.motion,
-                };
-                // A generation that no participant owes completes as it starts, and nothing
-                // announces that, so the confirming view decides at once whether the domain rests.
-                if drain.step(&confirming) == SaveDrainStep::Rested {
-                    *drain = SaveDrain::Rested;
-                    return true;
-                }
-                false
             }
             SaveDrainStep::AwaitConfirmation => false,
             SaveDrainStep::Rested => {
@@ -452,10 +508,18 @@ impl Runtime {
         }
     }
 
-    /// The generation of `domain` this node installed, which its save tears down.
-    fn domain_start_version(&self, domain: &DomainName) -> Option<u64> {
-        let entry = self.inner.domains.get(domain)?;
-        Some(entry.start_version)
+    /// What a save cuts of the held work in the graph of `domain`. The save tears the domain down as
+    /// the stop that ended it asks, and as a completed stop otherwise, whose emitters answer for
+    /// themselves. A domain this node does not hold has nothing to cut.
+    pub(in crate::runtime) fn cut_by_save(&self, domain: &DomainName) -> StopCuts {
+        let teardown = match self.inner.domains.get(domain) {
+            Some(entry) => entry.stop_teardown.unwrap_or(StopTeardown {
+                start_version: entry.start_version,
+                enforced: false,
+            }),
+            None => return StopCuts::default(),
+        };
+        teardown.cuts_of(&self.observe_stopping_domain(domain))
     }
 }
 
@@ -505,6 +569,19 @@ mod tests {
         );
         assert_eq!(confirming.step(&quiet), SaveDrainStep::Rested);
         assert_eq!(SaveDrain::Rested.step(&quiet), SaveDrainStep::Rested);
+    }
+
+    #[test]
+    fn a_participant_at_work_on_the_confirming_generation_is_no_work_that_moved() {
+        let handling = view(&[StopWaitKind::NodeWork], 1, 7);
+
+        assert_eq!(
+            SaveDrain::Confirming { motion: 7 }.step(&handling),
+            SaveDrainStep::AwaitConfirmation,
+            "the generation decides once every participant completed it"
+        );
+        assert_eq!(SaveDrain::Releasing.step(&handling), SaveDrainStep::Release);
+        assert_eq!(SaveDrain::Rested.step(&handling), SaveDrainStep::Release);
     }
 
     #[test]
@@ -644,7 +721,7 @@ mod tests {
         let control = quiesce_source_in(&runtime, &domain, IngestQuiesceMode::Suspend);
 
         let ended = runtime
-            .begin_local_save()
+            .begin_local_save(DomainsElsewhere::Every)
             .run(|| std::future::ready(Some("the turn")))
             .await;
 
@@ -657,7 +734,10 @@ mod tests {
         );
         assert!(runtime.local_intake_is_closed());
         assert_eq!(control.cause(), Some(IngestorQuiesceCause::Shutdown));
-        assert_eq!(*runtime.inner.node_save.borrow(), NodeSave::Saving);
+        assert_eq!(
+            *runtime.inner.node_save.borrow(),
+            NodeSave::Saving(DomainsElsewhere::Every)
+        );
     }
 
     /// A save that runs in a task of its own.
@@ -675,7 +755,7 @@ mod tests {
             mut at_hold: impl FnMut() -> Reported + Send + 'static,
         ) -> Self {
             let (reports, holds) = mpsc::unbounded_channel();
-            let save = runtime.begin_local_save();
+            let save = runtime.begin_local_save(DomainsElsewhere::Every);
             let save = nervix_primitives::task::spawn(save.run(move || {
                 reports
                     .send(at_hold())
@@ -857,7 +937,7 @@ mod tests {
         });
 
         let ended = runtime
-            .begin_local_save()
+            .begin_local_save(DomainsElsewhere::Every)
             .run(|| std::future::ready(Some(())))
             .await;
 
@@ -895,7 +975,7 @@ mod tests {
                 let record = RecordInMotion::run(&installing, &installed);
                 match ended {
                     ApplicationEnd::Applied => installing.record_applied_runtime_revision(1, []),
-                    ApplicationEnd::Failed => installing.record_failed_runtime_application(),
+                    ApplicationEnd::Failed => installing.record_failed_runtime_application(1),
                 }
                 Some(record)
             });
@@ -926,7 +1006,7 @@ mod tests {
         RecordInMotion::run(&runtime, &domain("default")).apply(1);
 
         let ended = runtime
-            .begin_local_save()
+            .begin_local_save(DomainsElsewhere::Every)
             .run(|| std::future::ready(None::<()>))
             .await;
 
@@ -1022,13 +1102,18 @@ mod tests {
             .assured("a running unpaced domain installs its clock");
         assert!(!clock.is_stopping());
 
-        runtime.mark_node_saving();
+        runtime.mark_node_saving(DomainsElsewhere::Only(BTreeSet::from([held.clone()])));
 
         assert!(clock.is_stopping());
         runtime.sync_domains(&BTreeMap::from([(held.clone(), state.clone())]));
         assert!(
             clock.is_stopping(),
             "a later installation of the committed record keeps the saving mark"
+        );
+        assert_eq!(
+            *clock.follow_stopping().borrow(),
+            DomainStopping::ThisNode,
+            "the domain goes on elsewhere"
         );
         let created = domain("created");
         let mut created_state = crate::runtime::unpaced_domain_state(created.as_str());
@@ -1043,6 +1128,23 @@ mod tests {
             .assured("the synchronized domain owns its clock")
             .bind()
             .assured("a running unpaced domain installs its clock");
-        assert!(created_clock.is_stopping());
+        assert_eq!(
+            *created_clock.follow_stopping().borrow(),
+            DomainStopping::EveryNode,
+            "a clock created during the save reads the node's mark for its own domain"
+        );
+
+        runtime.mark_node_saving(DomainsElsewhere::Every);
+        assert_eq!(*clock.follow_stopping().borrow(), DomainStopping::ThisNode);
+        assert_eq!(
+            *created_clock.follow_stopping().borrow(),
+            DomainStopping::ThisNode
+        );
+        runtime.mark_node_saving(DomainsElsewhere::NONE);
+        assert_eq!(*clock.follow_stopping().borrow(), DomainStopping::EveryNode);
+        assert_eq!(
+            *created_clock.follow_stopping().borrow(),
+            DomainStopping::EveryNode
+        );
     }
 }

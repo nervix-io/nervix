@@ -126,6 +126,7 @@ lowering fixes the scopes a bare field name reads and writes:
 | `lower_set_only_route` | Set-only constructions, such as a set-only processor route or a materialized-state `DEFAULT` | write `output` only |
 | `lower_generated_route` | Generator routes | read `generated`, write `output` |
 | `lower_parametrization` | `PARAMETRIZED BY ... SET` | read and write `branch` |
+| `lower_state_row_update` | The `SET` list of `UPDATE ... STATE` | write the row's `state` columns; reads name `state` or `branch` |
 | `lower_finalized_output_filter` | A route `WHERE` over finalized output | read `output` only |
 | `lower_route_construction` | A construction under a scope policy its caller chooses, such as a correlator route, an emitter `VALUES` mapping, or an error record | set by the caller |
 | `lower_expression` | One standalone expression, such as a subscription `WHERE` | set by the caller |
@@ -390,7 +391,7 @@ revision and its publication.
 | Program | Compiled for execution |
 | --- | --- |
 | Routes of junctions, deduplicators, reorderers, inferencers, correlators, window processors and WASM processors, and processor `FROM ... WHERE` and `FILTER WHERE` | Once when the installed typed processor revision is bound, before its domain routing snapshot is published. Every branch shares the plan's programs and prepared artifacts. A valid route that needs no VM program records that prepared absence and uses direct Arrow projection. |
-| `DEDUPLICATE ON`, reorderer `BY`, and `CORRELATE WHERE` | Once when the installed typed processor revision is bound, then shared by every branch |
+| `DEDUPLICATE ON`, reorderer `BY`, and both sides of `CORRELATE BY` | Once when the installed typed processor revision is bound, then shared by every branch |
 | Ingestor `FILTER WHERE`, routes, and `PARAMETRIZED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound when the ingestor starts, before its connector opens. Each ingestor unit binds its programs once; that unit's ingest groups share the bound programs. |
 | Reingestor `FROM ... WHERE`, `FILTER WHERE`, routes, and `PARAMETRIZED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound for each input relay before that input's task starts |
 | Emitter `FROM ... WHERE`, routes, computed envelope values, SQS `FIFO GROUP`, `VALUES`, and OpenTelemetry mappings | Lowered once into the domain's typed emitter execution plans, then bound against installed schemas and UDFs when the task starts or swaps. Reconnects reuse the bound programs. |
@@ -1077,7 +1078,10 @@ who decides it, and what a new type, function or connector has to follow.
 `conversion.rs` owns every rule: the values each type converts to every other type, the text each
 type reads and writes, the range each type holds, and the reason a value does not convert. A
 column, a list element, a constant element of an `IN` set, and a float literal that takes `F32`
-from its place all follow it, so one value gets one answer anywhere in an expression.
+from its place all follow it, so one value gets one answer anywhere in an expression. A decision
+that reads a constant without running its expression asks the module too, through `read_decimal`,
+`read_datetime` and `closest_f32`. A state read does so when it goes straight to the branches its
+condition names.
 
 Conversions preserve values exactly except for conversions into floats and casts from floats to
 decimals. A conversion into a float gives the closest value the type holds. It fails for a finite
@@ -1668,7 +1672,7 @@ How each ending treats the window:
 
 | Ending | Effect on the window |
 | --- | --- |
-| Handoff or detach | Flushes a window whose width is met, then publishes what remains. |
+| Handoff or detach | Leaves a window whose width is met to [whoever goes on from its state](./data-plane-concurrency.md#ownership-handoff-drain-before-freeze), and sends its result only when nobody does. Then publishes what remains. |
 | Eviction | Resets the window first, so its final publication is empty and a later branch with the same key starts fresh. |
 | Stop | Publishes a final copy, even when nothing changed since the window's last publication. |
 | Quiesced backup cut | Publishes any change since the window's last publication when the cut's lifecycle checkpoint asks. The retained rows hold no acknowledgement, so they do not hold the cut open; the archive records the cut's window as a final copy. |

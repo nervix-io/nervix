@@ -95,7 +95,7 @@ CREATE SCHEMA attempt (
   [duration literal](filter-map-functions.md#duration-literals), such as `30s`, `250ms` or `1h 30m`,
   and unary minus makes it negative, `-30s`. The same literal binds a `DURATION` branch key field in
   a subscription or a `DESCRIBE RELAY`, `WHERE (window = 5m)`, and names one in a
-  [state read](state-inspection.md#filtering-with-where-and-direct-lookups), `WHERE branch.window = 5m`. Every unit
+  [state read](state-inspection.md#filtering-with-where-and-seeks), `WHERE branch.window = 5m`. Every unit
   has a fixed length and a day is 24 hours, so no literal, duration function or codec counts months
   or years.
 - **Reading one.** Text, the CLI, the web console and the JSON text of a row show a duration as its
@@ -732,7 +732,8 @@ that promise:
 
 - JSON has no number for a NaN or an infinity. `WIRE JSON` writes a non-finite float as `null`,
   which reads back as a null of an optional field and refuses a required field or a list element.
-  `WIRE CBOR` reads and writes native CBOR floats, including non-finite values.
+  `WIRE CBOR` reads and writes native CBOR floats, including non-finite values. Records with a
+  decimal field also carry scalar and list floats as native CBOR numbers.
 - A JSON number read into an `F32` field becomes the nearest `F32`, and the shortest
   decimal a writer prints for an `F32` reads back as that same `F32`, also where the number lies
   exactly halfway between two of them once read as a 64-bit float. A number beyond the type's range

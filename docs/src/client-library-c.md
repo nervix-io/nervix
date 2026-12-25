@@ -86,9 +86,10 @@ C++ transfers the returned handle into its typed owner; the aliases are shown in
 
 Prepare a durable logical command once. If a wait ends as cancelled, expired or uncertain, retain
 that `nx_execution` and execute it again to learn the command's outcome (B-1). A new execution is a
-new logical command. A `DELETE ... STATE` keeps no outcome, and executing it again deletes again:
-see [Read What A State Change Did](#read-what-a-state-change-did). Inspect `nx_outcome_disposition`
-as well as the call's error: a successful call can return a failed command with diagnostics.
+new logical command. A `DELETE ... STATE` or `UPDATE ... STATE` keeps no outcome, and executing it
+again changes rows again: see [Read What A State Change Did](#read-what-a-state-change-did). Inspect
+`nx_outcome_disposition` as well as the call's error: a successful call can return a failed command
+with diagnostics.
 Execution references are borrowed UTF-8 bytes.
 
 ```c
@@ -178,11 +179,12 @@ C++ can own both handles with a typed deleter.
 
 ### Read What A State Change Did
 
-`nx_outcome_state_change` retains an `nx_state_change_report` after a `DELETE ... STATE <table>` that
-began, also when it was cancelled or failed on part of the table; every other outcome fails with
-`NX_ERROR_INVALID_ARGUMENT`. The disposition is `NX_DISPOSITION_COMPLETED` only when every partition
-was changed as asked; otherwise it is `NX_DISPOSITION_FAILED`, and what the report counts as changed
-stays changed. `nx_state_change_report_partition` reads one partition's number, which is absent for a
+`nx_outcome_state_change` retains an `nx_state_change_report` after a `DELETE ... STATE <table>` or
+`UPDATE ... STATE <table>` that began, also when it was cancelled or failed on part of the table; every
+other outcome fails with `NX_ERROR_INVALID_ARGUMENT`. The disposition is `NX_DISPOSITION_COMPLETED`
+only when every partition was changed as asked; otherwise it is `NX_DISPOSITION_FAILED`, and what the
+report counts as changed stays changed. `nx_state_change_report_operation` says which of the two
+statements it was. `nx_state_change_report_partition` reads one partition's number, which is absent for a
 graph node that runs as one unit, how many branches the statement examined and changed, how many rows
 it changed, and how many it left alone because a message that brought them is still in flight.
 `nx_state_change_report_partition_outcome` reads how that partition ended, with the
@@ -194,10 +196,16 @@ and an index outside its list returns false. Texts and fingerprints borrow the r
 the outcome and is released with `nx_state_change_report_free`. C++ can own it with a typed deleter.
 
 An `nx_cancel` ends only your wait. The statement goes on, and the session's next command waits
-behind it, until it is done, its `CANCEL AFTER` passes or the session is released. The cluster keeps
-no outcome of it: executing the same `nx_execution` again deletes the rows that match then, and a
-`SHOW` with the same condition lists what is left. A statement that meets a stopped domain or a
-partition whose node is gone waits for it, so write a `CANCEL AFTER <duration>` where that must end.
+behind it, until it is done, its `CANCEL AFTER` passes or the session is released. A statement that
+meets a stopped domain or a partition whose node is gone waits for it, so write a `CANCEL AFTER
+<duration>` where that must end.
+
+The cluster keeps no outcome of it, so executing the same `nx_execution` again runs the statement
+again on the rows that match then. After a `DELETE`, a `SHOW` with the same condition lists what is
+left. After an `UPDATE`, a `SHOW` of the table lists the values its rows have. Look there before you
+execute an `UPDATE` again: a second `SET quota = state.quota + 1` raises a quota twice. For the same
+reason the library never sends one again by itself, and an `UPDATE` whose session was lost fails with
+`NX_ERROR_UNCERTAIN`.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:state_change}}
@@ -209,13 +217,15 @@ partition whose node is gone waits for it, so write a `CANCEL AFTER <duration>` 
 `SHOW ... STATE <table> [WHERE <condition>]` statements return a flat `StateTablePage` inside the
 command outcome's `nx_inspection` handle. `nx_inspection_table` reports the table name, returned
 row count, column count, frame count, and optional continuation; `nx_inspection_table_column`
-reports each column's scope (`NX_INSPECTION_COLUMN_PARTITION`, `BRANCH`, `STATE`, or
-`ORDERING_KEY`), field name, and display name (`partition`, `branch.<field>`, `state.<column>`,
-`ordering_key.<field>`, the fields of the key a reorderer's held row is ordered by);
+reports each column's scope (`NX_INSPECTION_COLUMN_PARTITION`, `BRANCH`, `STATE`, `ORDERING_KEY`
+or `CORRELATION_KEY`), field name, and display name (`partition`, `branch.<field>`,
+`state.<column>`, `ordering_key.<field>`, the fields of the key a reorderer's held row is ordered
+by, or `correlation_key.<field>`, the fields of the key a correlator's waiting record waits under);
 `nx_inspection_table_schema` returns an owned flat schema; and `nx_inspection_table_row_frame`
 borrows each verified `NXRB` Row batch frame. `nx_inspection_rejection_detail` reads any refusal
 detail string (such as offered table names for `UNKNOWN_TABLE` or column names for
-`UNKNOWN_COLUMN`).
+`UNKNOWN_COLUMN`). Go on with `AFTER` until a reply has no continuation: one can hold few rows, or
+none, and still carry it.
 
 `DESCRIBE LICENSE;`, `SHOW OPERATIONS;` and `SHOW WASM PROCESSOR <processor> STATE` continue to use
 the unit/section `StateInspectionPage` form on the same `nx_inspection` handle. `DESCRIBE LICENSE;`
@@ -505,7 +515,7 @@ exactly as described; the binding keeps no acknowledgement or reconnect state of
   it returns, and nothing is converted. `nx_producer_submit` waits for credit, checks the batch
   against the producer's schema and row limit, and returns the submission's identity;
   `nx_producer_rejoin` waits for its outcome and takes it, and `nx_submission_outcome_*` read its
-  class, typed cause and message. `nx_producer_pending` lists what the producer holds and
+  class, typed row results, and any batch-wide cause and message. `nx_producer_pending` lists what the producer holds and
   `nx_producer_release` lets a submission go. A host that writes canonical Arrow IPC itself submits
   it with `nx_producer_submit_ipc`, which copies it and leaves its checking to the server.
 - **Consuming.** `nx_consumer_next` returns a reference-counted `nx_delivery`: its identity,
@@ -556,8 +566,12 @@ takes unscaled words in native byte order, which `nx_decimal_words` writes from 
 
 A submission owns credit until its outcome is taken with `nx_producer_rejoin` or released with
 `nx_producer_release`. Cancelling a rejoin leaves that submission pending; use its original
-identity to wait again. Inspect Completed, NotAdmitted, ProcessingFailed and OutcomeUnknown as
-different classes, with their typed causes (B-14). A submission that was not sent when its session
+identity to wait again. Read the class with `nx_submission_outcome_result`. For
+`NX_SUBMISSION_ROW_OUTCOMES`, `nx_submission_outcome_row_count` gives the submitted count and
+`nx_submission_outcome_incomplete_count` gives the number of recorded entries. Read each entry with
+`nx_submission_outcome_row` to get its original zero-based index, cause and borrowed message. An
+index absent from the entries completed. The same functions and ownership rules apply in C++.
+See B-14 for the typed batch-wide refusal and uncertainty. A submission that was not sent when its session
 ended stays with its producer, which reopens the session for it without another call and sends it
 there.
 

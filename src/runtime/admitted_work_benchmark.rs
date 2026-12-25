@@ -30,12 +30,12 @@ use nervix_models::{
 
 use super::{
     BranchAckBoundary, BranchKey, CompiledCodec, DomainClockLifecycle, DomainRoutingSnapshot,
-    EmitterConnectorContext, EmitterPublishBatch, Executor, RelayMessage, RelayRecordBatch,
-    Runtime, SharedRemoteAckTiming, emitter_encoding::encode_pending_broker_payloads,
-    prepare_parametrized_entrypoint_input,
+    EmitterConnectorContext, EmitterPublishBatch, Executor, IngestorAckRootTrackers, RelayMessage,
+    RelayRecordBatch, Runtime, SharedRemoteAckTiming,
+    emitter_encoding::encode_pending_broker_payloads, prepare_parametrized_entrypoint_input,
 };
 use crate::{
-    runtime_ack::AckSet,
+    runtime_ack::{AckOutcome, AckSet},
     runtime_schema::{
         CompiledSchema, JsonDecoder, RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow,
         RuntimeValue, compile_codec, compile_schema, decode_with_codec,
@@ -48,6 +48,41 @@ fn benchmark_runtime() -> nervix_primitives::runtime::Runtime {
         .worker_threads(2)
         .build()
         .assured("a two-worker runtime builds on every supported host")
+}
+
+/// The acknowledgement work for a producer batch whose rows all resolve successfully.
+pub struct ClientProducerAcknowledgementBenchmark {
+    runtime: nervix_primitives::runtime::Runtime,
+    trackers: IngestorAckRootTrackers,
+}
+
+impl Default for ClientProducerAcknowledgementBenchmark {
+    fn default() -> Self {
+        Self {
+            runtime: benchmark_runtime(),
+            trackers: IngestorAckRootTrackers::detached(),
+        }
+    }
+}
+
+impl ClientProducerAcknowledgementBenchmark {
+    /// Admit an acknowledgement, give each row its share and observe the batch's success.
+    pub fn complete(&self, rows: usize) {
+        let (root, completion) = self.trackers.tracked_root();
+        let count = u32::try_from(rows).assured("the benchmark submits a bounded batch");
+        let count = std::num::NonZeroU32::new(count).assured("the benchmark submits rows");
+        let batch = root.attach_client_batch(count);
+        let row_acks = batch.row_sets();
+        root.ack_success();
+        for row in row_acks {
+            row.ack_success();
+        }
+        assert_eq!(self.runtime.block_on(completion.wait()), AckOutcome::Ack);
+        assert_eq!(
+            batch.completed(),
+            nervix_models::ClientSubmissionOutcome::Completed
+        );
+    }
 }
 
 fn identifier<T>(raw: &str) -> T
@@ -351,6 +386,7 @@ impl TransformedEncodingBenchmark {
                 remote_ack_timing: node_runtime.remote_ack_timing().clone(),
                 task_end: nervix_primitives::sync::CancellationToken::new(),
                 client_stop: nervix_connector::ClientReceiveStop::default(),
+                cut_report: nervix_primitives::sync::Arc::default(),
                 lost_in_flight: None,
                 runtime: node_runtime,
                 domain,

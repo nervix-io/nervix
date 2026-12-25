@@ -2,13 +2,13 @@
 //! each answers with.
 //!
 //! Layer: vocabulary.
-//! - **Owns.** The statement that deletes rows of a state table; how the visit of a key that lay
-//!   outside its partition ended; and what a change reports: one entry for each partition with its
-//!   counts and how its part ended, and a bounded list of the branches on which something went
-//!   wrong.
-//! - **Depends on.** The state declaration, unit, branch and node identities, expressions and
-//!   serialization.
-//! - **Must not know.** How a node finds or removes the rows, how its report travels, or how an
+//! - **Owns.** The statement that deletes or updates rows of a state table, with what it does to
+//!   each of them; how the visit of a key that lay outside its partition ended; and what a change
+//!   reports: one entry for each partition with its counts and how its part ended, and a bounded
+//!   list of the branches on which something went wrong.
+//! - **Depends on.** The state declaration, unit, branch and node identities, expressions,
+//!   assignments and serialization.
+//! - **Must not know.** How a node finds or changes the rows, how its report travels, or how an
 //!   answer is rendered.
 
 #![cfg_attr(
@@ -23,24 +23,70 @@ use serde::{Deserialize, Serialize};
 use strum::{EnumIter, IntoStaticStr};
 
 use crate::{
-    BranchKeyFingerprint, Expression, FieldName, NodeRef, StateChangeOperation, StateTable,
-    StateTableTarget, Unit,
+    Assignment, BranchKeyFingerprint, Expression, FieldName, NodeRef, StateChangeOperation,
+    StateTable, StateTableTarget, Unit,
 };
 
-/// `DELETE <kind> <name> [MATERIALIZED] STATE <table> [WHERE <condition>]
-/// [CANCEL AFTER <duration>]`: removes rows of one state table while the graph keeps running.
+/// Changes rows of one state table while the graph keeps running: `DELETE <kind> <name>
+/// [MATERIALIZED] STATE <table>` or `UPDATE <kind> <name> [MATERIALIZED] STATE <table> SET <field>
+/// = <expression>, …`, followed by `[WHERE <condition>] [CANCEL AFTER <duration>]`.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
-pub struct DeleteState {
+pub struct ChangeState {
     pub target: StateTableTarget,
     pub table: FieldName,
-    /// Which rows go. A statement without a condition removes every row of the table in every
+    pub change: StateRowChange,
+    /// Which rows change. A statement without a condition changes every row of the table in every
     /// branch.
     pub where_clause: Option<Expression>,
     /// How long after its request the statement calls off what it has not changed yet. What it
     /// changed by then stays changed.
     pub cancel_after: Option<Duration>,
+}
+
+/// What a statement does to each row it selects.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub enum StateRowChange {
+    /// The row leaves the state.
+    Delete,
+    /// The fields the assignments name take new values. The row keeps its other fields and its
+    /// place in the state.
+    ///
+    /// The list has a box of its own, so a statement without one does not take the room for it.
+    Update(Box<StateAssignments>),
+}
+
+impl StateRowChange {
+    pub const fn operation(&self) -> StateChangeOperation {
+        match self {
+            Self::Delete => StateChangeOperation::Delete,
+            Self::Update(_) => StateChangeOperation::Update,
+        }
+    }
+}
+
+/// The `SET` list of a statement that updates rows: at least one assignment, in the order they are
+/// written, in which a later one reads the values earlier ones assigned.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct StateAssignments {
+    first: Assignment,
+    rest: Vec<Assignment>,
+}
+
+impl StateAssignments {
+    pub const fn new(first: Assignment, rest: Vec<Assignment>) -> Self {
+        Self { first, rest }
+    }
+
+    /// The assignments in the order they apply.
+    pub fn iter(&self) -> impl Iterator<Item = &Assignment> {
+        std::iter::once(&self.first).chain(&self.rest)
+    }
 }
 
 /// Why a statement did not finish its change of a partition.
@@ -126,6 +172,9 @@ pub enum StateChangeFailure {
     Interrupted,
     /// The node that runs the partition refused the change.
     Refused,
+    /// A value of an update's `SET` list could not be computed for the branch's row, which stays
+    /// as it was.
+    AssignmentFailed,
 }
 
 impl StateChangeFailure {
@@ -140,6 +189,7 @@ impl StateChangeFailure {
             Self::RowsTooLarge => "a row is too large to evaluate the condition on",
             Self::Interrupted => "the branch's task ended before the change was done",
             Self::Refused => "the partition's node refused the change",
+            Self::AssignmentFailed => "a value of the SET list could not be computed",
         }
     }
 }

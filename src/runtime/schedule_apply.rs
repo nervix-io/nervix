@@ -239,7 +239,7 @@ impl Runtime {
         if let Err(error) = applied {
             // The pass ends unfinished here, so the revision is applied again rather than being
             // suppressed as one this node already holds.
-            self.record_failed_runtime_application();
+            self.record_failed_runtime_application(revision);
             return Err(error);
         }
         if revision_plan.transfers.hostnames.is_empty() {
@@ -280,6 +280,32 @@ impl Runtime {
         Ok(())
     }
 
+    /// Lets the units run on of every domain that `revision_plan` changes nothing about but its
+    /// pause. They rested for a change of their own domain, and nothing of another domain's change
+    /// concerns them, which can take long or fail at every attempt. A domain that the pass still
+    /// changes waits for its turn: the units that run on are the ones its change leaves.
+    fn let_resumed_units_run_on(
+        &self,
+        pass: SchedulePass<'_>,
+        revision_plan: &PlannedClusterRevision,
+    ) {
+        for (domain, change) in &revision_plan.domains {
+            if !self.runs_domain_change(domain, change) {
+                continue;
+            }
+            let Some(state) = self.inner.domains.get(domain) else {
+                continue;
+            };
+            let status = state.status.clone();
+            drop(state);
+            if let nervix_models::DomainStatus::Running | nervix_models::DomainStatus::Stopping =
+                status
+            {
+                self.let_units_run_on(domain, pass.revision);
+            }
+        }
+    }
+
     /// Installs the next service of every partition that `revision_plan` moves, and then brings one
     /// domain after another to the plan, up to the first that fails.
     async fn apply_domain_changes(
@@ -287,6 +313,7 @@ impl Runtime {
         pass: SchedulePass<'_>,
         revision_plan: &PlannedClusterRevision,
     ) -> error_stack::Result<(), RuntimeError> {
+        self.let_resumed_units_run_on(pass, revision_plan);
         // Input waits for the partitions the plan moves, and whatever else the plan changes, in
         // whichever domain, can wait for that input or fail. So their next services come first.
         let mut partition_failures =
@@ -422,7 +449,13 @@ impl Runtime {
             if let ScheduleDeltaApplication::RebuildRequired = delta_application {
                 Box::pin(self.rebuild_domain_in_pass(pass, domain, Some(revision.clone()))).await?;
             }
-            self.retire_unassigned_ingestors(domain, pass.local_node_id);
+            self.retire_unassigned_ingestors(domain, pass.local_node_id)
+                .await;
+        }
+        if let nervix_models::DomainStatus::Running | nervix_models::DomainStatus::Stopping =
+            domain_status
+        {
+            self.let_units_run_on(domain, pass.revision);
         }
 
         if !desired.passive_only && !matches!(delta, ExecutionDelta::Unchanged) {
@@ -449,8 +482,6 @@ impl Runtime {
             }
             self.release_domain_ingestor_quiesce(domain);
             self.release_domain_stop_intake(domain);
-            // A pause whose drain ended a key and then ran out resumes the units it left.
-            self.continue_held_row_orderings(domain);
         }
         Ok(())
     }

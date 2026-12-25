@@ -56,8 +56,9 @@ impl WeakRuntime {
 /// their own have a second owner that outlives the handle's borrow, and each names that owner.
 pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) data_plane: nervix_models::DataPlaneSettings,
-    /// Process-local lifetimes of materialized state, allocated once at construction.
-    pub(in crate::runtime) inspection_instances: AtomicU64,
+    /// How many materialized states this run constructed. Each takes the next number as its
+    /// instance.
+    pub(in crate::runtime) materialized_state_instances: AtomicU64,
     pub(in crate::runtime) inspection_settings: StateInspectionSettings,
     pub(in crate::runtime) state_memory: state_memory::StateMemoryObservations,
     /// Installed at node startup and shared by each connector that opens an HTTP connection.
@@ -142,8 +143,9 @@ pub(in crate::runtime) struct RuntimeInner {
     /// Whether this node still admits new work. A terminating node closes it once, and ingestors
     /// and generators observe the change.
     pub(in crate::runtime) local_intake: watch::Sender<LocalIntake>,
-    /// Whether this node still serves, or saves what it holds to stop. A stopping node marks it
-    /// once, and every domain clock the node holds, or creates afterwards, reads as stopping.
+    /// Whether this node still serves, or saves what it holds to stop, and then which domains go on
+    /// elsewhere. Once a stopping node marks it, every domain clock the node holds, or creates
+    /// afterwards, reads as stopping.
     pub(in crate::runtime) node_save: watch::Sender<NodeSave>,
     pub(in crate::runtime) in_flight_by_domain:
         DashMap<DomainName, Arc<AckRootTracker>, RandomState>,

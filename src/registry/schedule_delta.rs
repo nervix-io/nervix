@@ -835,6 +835,63 @@ mod tests {
         );
     }
 
+    /// The owner of a partition keeps its branches in the order of their keys for as long as it runs,
+    /// so an owner may never go on under another key.
+    #[test]
+    fn a_change_of_a_branch_key_rebuilds_the_domain() {
+        let text = |name: &str| nervix_models::SchemaField {
+            name: named(name),
+            ty: nervix_models::ParseAsType::String,
+            optional: false,
+            sensitive: false,
+        };
+        let keyed_by = |fields: Vec<nervix_models::SchemaField>| {
+            let key = nervix_models::CreateSchema {
+                labels: Default::default(),
+                name: named("customer_key"),
+                fields,
+            };
+            let parametrizer = nervix_models::CreateParametrizer {
+                labels: Default::default(),
+                name: named("by_customer"),
+                schema: key.name.clone(),
+                ttl: "1h".to_string(),
+                partitions: nervix_models::ParametrizerPartitions::ONE,
+                max_branches: nonzero!(64u64),
+            };
+            let node = ClusterNodeName::parse("node-1").expect("valid name");
+            ScheduledDomain::new(
+                DomainName::parse("testing").expect("valid domain"),
+                vec![
+                    NodeSchedule::new(
+                        Model::Parametrizer(parametrizer),
+                        SchemaFingerprint::from_digest([1; 32]),
+                    )
+                    .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
+                        named("by_customer"),
+                        key,
+                        nervix_models::ResolvedParametrizerPartitions::ONE,
+                    )))
+                    .placed_on(Some(node.clone()), vec![node]),
+                ],
+                Vec::new(),
+            )
+        };
+
+        let declared = keyed_by(vec![text("tenant"), text("area")]);
+        assert_eq!(
+            ScheduleDelta::classify(&declared, &keyed_by(vec![text("tenant"), text("area")])),
+            ScheduleDelta::Unchanged
+        );
+        // The same fields in another order sort the branches another way.
+        for changed in [vec![text("area"), text("tenant")], vec![text("tenant")]] {
+            assert_eq!(
+                ScheduleDelta::classify(&declared, &keyed_by(changed)),
+                ScheduleDelta::Rebuild
+            );
+        }
+    }
+
     #[test]
     fn junction_filter_is_dynamic_and_attachment_changes_swap_the_entity() {
         let junction = CreateJunction {
@@ -1527,7 +1584,8 @@ mod tests {
               INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
               ON REJECTED ERROR SEND TO divided SET k = input.k, v = input.v;
             CREATE CORRELATOR timeout LEFT FROM plain RIGHT FROM second_plain
-              CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+              CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k MATCH EARLIEST MAX TIME \
+             30s
               ON CORRELATION TIMEOUT SEND TO divided, DROP UNPARAMETRIZED
               TO other SET k = left.k, v = right.v FLUSH IMMEDIATE;
             CREATE JUNCTION reads_rows FROM divided PARAMETRIZED BY by_k

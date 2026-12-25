@@ -440,12 +440,12 @@ pub(super) struct IngestGroupContribution<'a> {
 
 /// One validated client batch entering its ingestor's filter and routes as one ingest group.
 ///
-/// Every row shares the batch's ACK set, so the batch resolves once each of its rows has.
+/// Each ACK set names its original submitted row, before filtering and routing reorder it.
 pub(super) struct ClientBatchDispatch<'a> {
     pub(super) user: &'a UserName,
     pub(super) batch: RuntimeRecordBatch,
     pub(super) payload_bytes: usize,
-    pub(super) acks: AckSet,
+    pub(super) acks: Vec<AckSet>,
     pub(super) ingested_at: Timestamp,
 }
 
@@ -2514,8 +2514,6 @@ impl RequestIntake {
         } = dispatch;
         let row_count = batch.batch().num_rows();
         if row_count == 0 {
-            // An empty batch carries nothing to route, so it is complete once it is admitted.
-            acks.ack_success();
             return Ok(());
         }
         #[cfg(feature = "testing")]
@@ -2536,8 +2534,7 @@ impl RequestIntake {
         .change_context(IngestGroupError::Metadata {
             operation: IngestMetadataOperation::Finish,
         })?;
-        let mut row_acks = Vec::with_capacity(row_count);
-        acks.split_into(row_count, &mut row_acks);
+        debug_assert_eq!(acks.len(), row_count);
         // Every row of the batch was received at the one instant the batch was admitted.
         let record_metadata =
             RecordMetadataColumns::from_ingestion_nanos(vec![ingested_at.unix_nanos(); row_count]);
@@ -2545,7 +2542,7 @@ impl RequestIntake {
             batch: Arc::new(batch),
             record_metadata,
             ingest_metadata,
-            acks: row_acks,
+            acks,
         };
         let mut collector = self.collector(runtime, IngestMetadataProjection::none(), row_count);
         let domain = &self.context.domain;

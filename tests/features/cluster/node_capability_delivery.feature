@@ -93,7 +93,7 @@ Feature: Relay delivery across a node capability roll
     Then ingestor "input" reaches its buffer pause for branch '{"tenant":"globex"}'
     And batch "too large" remains pending for "<stagger>"
     When ingestor "input" releases its buffer pause for branch '{"tenant":"globex"}'
-    Then batch "too large" fails processing because "rejected"
+    Then batch "too large" reports only rows "1, 2" rejected
     And node "node-2" has refused 2 oversized branch rows in domain "{{domain}}"
     When producer "input" submits 2 interleaved rows with 32-byte ids as batch "fits"
     Then consumer "output" receives 2 interleaved rows with 32-byte ids exactly once and acknowledges them
