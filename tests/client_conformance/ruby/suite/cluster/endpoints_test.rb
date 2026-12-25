@@ -166,7 +166,8 @@ module RubySuite
       assert_equal NX::BatchDefect::SCHEMA_MISMATCH, refused.defect
       refute_empty refused.message
       # ANCHOR_END: refused_batch
-      assert_raises(NX::TypeMismatchError) { refused.failure }
+      assert_nil refused.row_count
+      assert_empty refused.incomplete
       assert_raises(NX::TypeMismatchError) { refused.uncertainty }
     end
 
