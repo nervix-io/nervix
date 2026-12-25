@@ -61,7 +61,7 @@ struct TimerCounts {
 impl TimerCounts {
     async fn read(world: &ScenarioWorld) -> Self {
         let counts = browser_page(world)
-            .evaluate::<(), Vec<u64>>(READ_TIMERS, None::<&()>)
+            .evaluate::<Vec<u64>>(READ_TIMERS, ())
             .await
             .assured("the scenario opened the console with its timers counted");
         let [fired, armed_once] = counts.as_slice() else {
@@ -95,7 +95,7 @@ async fn uploads_are_answered_without_a_leader(
     loop {
         nervix_primitives::task::consume_budget().await;
         let undecided = page
-            .evaluate::<(), usize>(READ_UNDECIDED_UPLOADS, None::<&()>)
+            .evaluate::<usize>(READ_UNDECIDED_UPLOADS, ())
             .await
             .assured("the browser lists the page's requests");
         if undecided >= count {
@@ -146,7 +146,7 @@ async fn held_restoration_is_refused(world: &mut ScenarioWorld) {
     let limits = SessionLimits::DEFAULT;
     let codec = ServerWebSocketCodec::new(limits);
     let requests = page
-        .evaluate::<(), Vec<Vec<u8>>>(READ_HELD_REQUESTS, None::<&()>)
+        .evaluate::<Vec<Vec<u8>>>(READ_HELD_REQUESTS, ())
         .await
         .assured("the gate holds the replacement session's requests");
     let (place, request_id) = held_restoration(&requests, &codec);
@@ -179,7 +179,7 @@ async fn held_restoration_is_refused(world: &mut ScenarioWorld) {
         "available": Vec::from(codec.encode(available)),
     });
     let answered = page
-        .evaluate::<_, bool>(REFUSE_HELD_REQUEST, Some(&refused))
+        .evaluate::<bool>(REFUSE_HELD_REQUEST, refused)
         .await
         .assured("the gate answers the restoration it holds");
     assert!(answered, "the gate reports the refusal it delivered");
@@ -188,7 +188,7 @@ async fn held_restoration_is_refused(world: &mut ScenarioWorld) {
 #[when("the server announces to the web console that the refused restoration can be opened")]
 async fn refused_restoration_is_announced(world: &mut ScenarioWorld) {
     let announced = browser_page(world)
-        .evaluate::<(), bool>(ANNOUNCE_REFUSED_REQUEST, None::<&()>)
+        .evaluate::<bool>(ANNOUNCE_REFUSED_REQUEST, ())
         .await
         .assured("the session whose restoration was refused is still open");
     assert!(announced, "the gate reports the announcement it delivered");
@@ -224,7 +224,7 @@ async fn console_arms_no_timer_of_its_own(world: &mut ScenarioWorld, watched: St
 #[when("the credentials the web console was opened with stop being accepted")]
 async fn opened_credentials_stop_being_accepted(world: &mut ScenarioWorld) {
     browser_page(world)
-        .evaluate::<(), ()>(REFUSE_OPENED_CREDENTIALS, None::<&()>)
+        .evaluate::<()>(REFUSE_OPENED_CREDENTIALS, ())
         .await
         .assured("the page replaces the credentials of its later requests");
 }

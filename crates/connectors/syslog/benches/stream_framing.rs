@@ -4,9 +4,9 @@
 //! the connection's 8 KiB reads, so frames of every size end, and are split, at read boundaries.
 //! Payload sizes range from typical log lines to frames several reads long.
 
-use std::num::NonZeroUsize;
+use std::{hint::black_box, num::NonZeroUsize};
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector_syslog::frame_stream;
 

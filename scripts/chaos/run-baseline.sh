@@ -163,7 +163,7 @@ declare -A scenario_verdict_symptoms=(
         negative-acknowledgements emitter-failures source-replay source-unread'
     [window-terminal]='window-results negative-acknowledgements emitter-failures'
     [returning-branch]='window-results returning-row-lost'
-    [moved-branch]='window-results readings-lost branches-returned change-unfinished'
+    [moved-branch]='window-results readings-lost branches-returned change-unfinished node-recorded-lost'
     [replaced-owner]='window-results readings-lost'
     [replaced-state]='window-results readings-lost deduplicator-results inferencer-results guest-results'
     [wasm-replica-loss]='guest-total-went-back records-missing-from-total records-counted-twice
@@ -928,6 +928,13 @@ if [[ "${scenario}" == database-failure ]]; then
 elif [[ "${scenario}" == node-file-failure ]]; then
     run_volume_count=$((node_count * 3))
 fi
+# A moved-branch run that crashes all three nodes starts the last one late, once the others were told
+# that its name does not exist. Its nodes ask a name server of the run's own, so what they are told
+# never depends on the host's.
+own_name_server=false
+if [[ "${scenario}" == moved-branch && "${fault}" == cluster-restart && "${node_count}" == 3 ]]; then
+    own_name_server=true
+fi
 # Without state replicas a repartition run loses the state of the units its fault kills, which only
 # the holders of a declared change are judged for.
 if [[ "${repartition_state_replicas}" == 0 ]]; then
@@ -1157,6 +1164,7 @@ export CHAOS_AWS_CLI_IMAGE="${chaos_aws_cli_image}"
 export CHAOS_ICEBERG_CATALOG_IMAGE="${chaos_iceberg_catalog_image}"
 export CHAOS_STORAGE_IMAGE="${chaos_storage_image}"
 export CHAOS_MOSQUITTO_IMAGE="${chaos_mosquitto_image}"
+export CHAOS_NAME_SERVER_IMAGE="${chaos_name_server_image}"
 # The filesystems storage-faults.sh prepares, one directory for each node: the nodes' temporary files,
 # which the iceberg-commit-drop overlay binds, or their databases, which the slow-replica overlay
 # binds.
@@ -1645,6 +1653,9 @@ fi
 if [[ "${scenario}" == leader-crash && "${node_count}" == "3" ]]; then
     compose_args+=(--file "${script_dir}/compose.outward-tls.yaml" --profile outward-tls)
 fi
+if [[ "${own_name_server}" == true ]]; then
+    compose_args+=(--file "${script_dir}/compose.name-server.yaml")
+fi
 
 compose() {
     run_bounded "${compose_call_timeout:-120}" docker compose "${compose_args[@]}" "$@"
@@ -1711,6 +1722,8 @@ cli_command() {
 
 # shellcheck source=cluster-parameters.sh
 source "${script_dir}/cluster-parameters.sh"
+# shellcheck source=name-server.sh
+source "${script_dir}/name-server.sh"
 
 # Runs COMMAND_TEXT in the baseline domain, as run_cli does, keeping the CLI's stderr in the
 # optional STDERR file.
@@ -2750,12 +2763,18 @@ select_run_network() {
     export CHAOS_NODE_1_ADDRESS="${prefix}.11"
     export CHAOS_NODE_2_ADDRESS="${prefix}.12"
     export CHAOS_NODE_3_ADDRESS="${prefix}.13"
+    export CHAOS_NAME_SERVER_ADDRESS="${prefix}.10"
     # The dollars in this jq filter are jq variables, not shell expansion.
     # shellcheck disable=SC2016
     update_manifest '.network = {subnet: $subnet, dynamic_range: $range, node_addresses: {"nervix-1": $one, "nervix-2": $two, "nervix-3": $three}}' \
         --arg subnet "${CHAOS_SUBNET}" --arg range "${CHAOS_DYNAMIC_RANGE}" \
         --arg one "${CHAOS_NODE_1_ADDRESS}" --arg two "${CHAOS_NODE_2_ADDRESS}" \
         --arg three "${CHAOS_NODE_3_ADDRESS}"
+    if [[ "${own_name_server}" == true ]]; then
+        # shellcheck disable=SC2016
+        update_manifest '.network.name_server_address = $address' \
+            --arg address "${CHAOS_NAME_SERVER_ADDRESS}"
+    fi
 }
 
 # Issues NODE_ID a key and a certificate from the run's authority that name HOSTNAME and the node's
@@ -3051,6 +3070,9 @@ fi
 if [[ "${scenario}" == lifetimes ]]; then
     resolve_tool_image postgres "${CHAOS_POSTGRES_IMAGE}"
 fi
+if [[ "${own_name_server}" == true ]]; then
+    resolve_tool_image name_server "${CHAOS_NAME_SERVER_IMAGE}"
+fi
 if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == relocated-chain || "${scenario}" == stopped-confirmations || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records ]]; then
     resolve_tool_image nettools "${CHAOS_NETTOOLS_IMAGE}"
 fi
@@ -3341,6 +3363,10 @@ phase "broker startup and provisioning"
 # The helpers live only for this run. Every exec still starts a fresh CLI or probe process with
 # its own public request, while repeated observations avoid creating and attaching containers.
 compose up --detach --no-deps broker admin probe
+if [[ "${own_name_server}" == true ]]; then
+    compose up --detach --no-deps name-server
+    wait_for "the run's name server" 30 name_server_answers
+fi
 wait_for "Kafka broker" 90 probe_broker
 broker_admin /opt/kafka/bin/kafka-topics.sh \
     --bootstrap-server broker:9092 \

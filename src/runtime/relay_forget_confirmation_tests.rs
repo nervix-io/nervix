@@ -21,7 +21,8 @@ use std::collections::BTreeSet;
 
 use nervix_execution::Executor;
 use nervix_interconnect::{
-    PartitionCatalogKey, PartitionTransitionAnswer, PartitionTransitionRequest,
+    PartitionCatalogKey, PartitionReleaseTime, PartitionTransitionAnswer,
+    PartitionTransitionRequest,
 };
 
 use super::*;
@@ -339,6 +340,7 @@ async fn a_materialized_holder_confirms_its_forgets_once_a_save_they_share_left_
     let absent = PartitionTransitionRequest::Release {
         subject: holder.subject.clone(),
         key: BranchKey::to_remote_key(&tenant("lambda")),
+        time: PartitionReleaseTime::WorkFinished,
     };
     let answer = timeout(AT_ONCE, holder.runtime.answer_partition_transition(absent))
         .await

@@ -5,9 +5,12 @@
 //! - **Depends on.** The production collection fixture, Criterion and the primitive runtime.
 //! - **Must not know.** Model lowering, placement, transport or acknowledgement lifecycles.
 
-use std::num::{NonZeroU16, NonZeroUsize};
+use std::{
+    hint::black_box,
+    num::{NonZeroU16, NonZeroUsize},
+};
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_server::runtime::window_collection_benchmark::WindowCollectionBenchmark;
 
