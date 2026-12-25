@@ -357,6 +357,8 @@ impl Runtime {
     }
 }
 
+// Only the tests of resets that meet a claim use it, and a Shuttle build has none of them.
+#[cfg(not(feature = "shuttle"))]
 impl TestBranchPartition {
     /// Has the owner on this node go on with `branches`, each in the lifetime it is given with, as
     /// an owner does with what it stored, and gives this node's view the whole table.
