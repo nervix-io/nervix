@@ -1296,7 +1296,10 @@ mod tests {
 
     use nervix_primitives::{sync::Arc, time::timeout};
 
-    use super::{AckOutcome, AckProgress, AckRootTracker, AckSet, AckWaitOutcome, RootCounts};
+    use super::{
+        AckOutcome, AckProgress, AckRequiredWait, AckRootTracker, AckSet, AckWaitOutcome,
+        RootCounts,
+    };
 
     const STOPPED_WAITING: &str = "node stopped while waiting for required materialized state";
 
