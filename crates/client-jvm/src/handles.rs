@@ -80,6 +80,32 @@ impl Value {
         .into()
     }
 
+    /// The session a call on this value is made on, when it is a session or something opened on
+    /// one.
+    fn boundary(&self) -> Option<host::SessionBoundary> {
+        match self {
+            Self::Session(session) => Some(session.boundary()),
+            Self::Producer(producer) => Some(producer.boundary()),
+            Self::Consumer(consumer) => Some(consumer.boundary()),
+            Self::Delivery(delivery) => Some(delivery.boundary()),
+            _ => None,
+        }
+    }
+
+    /// The session a native call on `handle` is made on. A closed handle belongs to none; the call
+    /// itself reports it.
+    ///
+    /// # Safety
+    /// The caller holds this allocation's Java State monitor or its independent native lease, and
+    /// takes no mutable borrow of it until this returns.
+    pub(crate) unsafe fn boundary_of(handle: jlong) -> Option<host::SessionBoundary> {
+        // SAFETY: the caller keeps the allocation alive, and the borrow ends before this returns.
+        match unsafe { Self::borrow(handle) } {
+            Ok(value) => value.boundary(),
+            Err(_closed) => None,
+        }
+    }
+
     pub(crate) fn session(&self) -> Result<&host::Session, Error> {
         match self {
             Self::Session(value) => Ok(value),
@@ -141,16 +167,26 @@ impl Value {
                     _ => 0,
                 };
                 let kind = host::FieldType::from(ty);
-                if index == 0 {
-                    snapshot.add(
+                // A decimal level names its digits, which only the decimal forms take.
+                match (index, ty) {
+                    (0, nervix_models::ParseAsType::Decimal(decimal)) => snapshot.add_decimal(
+                        field.name.as_str(),
+                        decimal.precision(),
+                        decimal.scale(),
+                        field.optional,
+                        field.sensitive,
+                    )?,
+                    (0, _) => snapshot.add(
                         field.name.as_str(),
                         kind,
                         length,
                         field.optional,
                         field.sensitive,
-                    )?;
-                } else {
-                    snapshot.element(kind, length)?;
+                    )?,
+                    (_, nervix_models::ParseAsType::Decimal(decimal)) => {
+                        snapshot.element_decimal(decimal.precision(), decimal.scale())?
+                    }
+                    (_, _) => snapshot.element(kind, length)?,
                 }
             }
         }

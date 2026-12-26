@@ -102,13 +102,25 @@ impl IngestorDrive {
             Self::Requests => true,
         }
     }
+
+    /// Whether the host flushes its ingest group after every payload a quiesce retained, once it is
+    /// replayed, of an ingestor whose delivery mode is `acknowledged`: as after every intake, and
+    /// for polls too, whose every intake batch is a group of its own.
+    pub const fn flushes_each_replay(self, acknowledged: bool) -> bool {
+        match self {
+            Self::Reads { flush } => flush.flushes_each_intake(acknowledged),
+            Self::Polls(_) | Self::Requests => true,
+            Self::Sessions => false,
+        }
+    }
 }
 
 /// When the host flushes the ingest group of an intake the graph acknowledges nothing for: input an
 /// unacknowledged mode reads, and whatever a quiesce retained, once it is replayed.
 ///
 /// An acknowledged batch that is dispatched as it is read is an ingest group of its own, which the
-/// host flushes with it under every one of these.
+/// host flushes with it under every one of these. What was replayed before it and is still in the
+/// open group leaves first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum IntakeFlush {
@@ -336,7 +348,7 @@ mod tests {
     #[test]
     fn what_a_paused_broker_loop_reads_bypasses_the_control_exactly_where_it_only_suspends() {
         for kind in IngestorEntityKind::all() {
-            let declared = kind.capabilities();
+            let declared = crate::IngestorEntityCapabilities::of(kind);
             let expected = match declared.host.drive {
                 IngestorDrive::Reads { .. } => {
                     let keeps_arriving = declared.quiesce.iter().any(|mode| {
@@ -393,6 +405,32 @@ mod tests {
             assert!(IngestorDrive::Requests.flushes_each_intake(acknowledged));
             assert!(!polls.flushes_each_intake(acknowledged));
             assert!(!IngestorDrive::Sessions.flushes_each_intake(acknowledged));
+        }
+    }
+
+    /// What a quiesce retained is replayed in the groups it would have arrived in: one for every
+    /// intake batch of a poll, although the host's loop flushes after a whole poll.
+    #[test]
+    fn a_replay_flushes_as_an_intake_does_and_each_retained_batch_of_a_poll_alone() {
+        let polls = IngestorDrive::Polls(DeclaredPolls {
+            first: FirstPoll::Immediate,
+            batch: PollIntakeBatch::OneMessage,
+        });
+        for acknowledged in [false, true] {
+            for flush in [
+                IntakeFlush::WithIngestGroup,
+                IntakeFlush::EachIntake,
+                IntakeFlush::EachIntakeOfAcknowledgedMode,
+            ] {
+                let reads = IngestorDrive::Reads { flush };
+                assert_eq!(
+                    reads.flushes_each_replay(acknowledged),
+                    reads.flushes_each_intake(acknowledged)
+                );
+            }
+            assert!(IngestorDrive::Requests.flushes_each_replay(acknowledged));
+            assert!(polls.flushes_each_replay(acknowledged));
+            assert!(!IngestorDrive::Sessions.flushes_each_replay(acknowledged));
         }
     }
 

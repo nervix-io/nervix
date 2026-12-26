@@ -15,17 +15,15 @@
     nervix::layer(language, reason = "owns the language boundary declared above")
 )]
 
-use std::num::NonZeroU32;
-
 use ahash_compile_time::{HashSet, HashSetExt};
 use chumsky::{Boxed, prelude::*};
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, BinaryOperator, BuiltinFunctionName,
-    CaseBranch, Expression, FieldName, FieldReference, FieldScope, Float64Literal, Inheritance,
-    InheritedField, Invocation, JsonPath, Literal, MembershipOperator, NameError, ParseAsType,
-    RangeOperator, RelayName, RouteConstruction, UdfName, UnaryOperator,
+    CaseBranch, ConversionFunction, Expression, FieldName, FieldReference, FieldScope,
+    Float64Literal, Inheritance, InheritedField, Invocation, JsonPath, Literal, MembershipOperator,
+    NameError, ParseAsType, RangeOperator, RelayName, RouteConstruction, UdfName, UnaryOperator,
 };
 
 use crate::{
@@ -38,6 +36,10 @@ use crate::{
 };
 
 type Span = SimpleSpan<usize>;
+
+/// The head of a call that takes a written type, a conversion, a JSON value read or a total, whose
+/// punctuation and declared-type expectations stay visible in a statement.
+pub(crate) const TYPED_CALL_HEAD: &str = "typed_call_head";
 
 /// A plain word an expression reads where a keyword may also stand: any word but a keyword the
 /// expression grammar reserves. It names a scope, a type, a call or a bare field.
@@ -89,6 +91,21 @@ fn name<'src, N: Clone + 'static>(
     })
 }
 
+/// The name of a total whose call chooses its result type, `SUM`, `AVG` or `mean` in any case, as
+/// the author wrote it. None of the three is reserved, so each is also a name of its own.
+fn total_name<'src>()
+-> impl Parser<'src, &'src [Token], BuiltinFunctionName, extra::Err<ParseError<'src>>> + Clone {
+    select! {
+        Token::Word(Word::KnownWord {
+            iden: Identifier::Sum | Identifier::Avg | Identifier::Mean,
+            raw,
+        }) => raw,
+    }
+    .try_map(|raw: String, span| {
+        BuiltinFunctionName::parse(&raw).map_err(|error| Rich::custom(span, error.to_string()))
+    })
+}
+
 /// Parse a name written after a scope's `.` or after `udf::` as the named concept `N`, validated
 /// by the name type's own constructor.
 fn qualified_name<'src, N: Clone + 'static>(
@@ -99,24 +116,52 @@ fn qualified_name<'src, N: Clone + 'static>(
     })
 }
 
-fn parse_scope<'src>(name: &str, span: Span) -> Result<FieldScope, ParseError<'src>> {
+/// A field written bare where a keyword may also stand, as a `SET` or `DEFAULT` assignment writes
+/// its target: a word the expression grammar does not reserve, or any name between backticks.
+/// `label` names the reference for completion.
+pub(crate) fn bare_field_name<'src>(
+    label: &'static str,
+) -> impl Parser<'src, &'src [Token], FieldName, extra::Err<ParseError<'src>>> + Clone {
+    name(FieldName::parse).labelled(label)
+}
+
+/// A field written after a scope's `.`, where no keyword can stand: any word, or any name between
+/// backticks. `label` names the reference for completion.
+pub(crate) fn qualified_field_name<'src>(
+    label: &'static str,
+) -> impl Parser<'src, &'src [Token], FieldName, extra::Err<ParseError<'src>>> + Clone {
+    qualified_name(FieldName::parse).labelled(label)
+}
+
+/// The scope a word written before a field's `.` names, in any case, if it names one. A
+/// `relay_state` reference names its relay too, so its scope is read with the relay.
+pub(crate) fn named_scope(name: &str) -> Option<FieldScope> {
     match name.to_ascii_lowercase().as_str() {
-        "message" => Ok(FieldScope::Message),
-        "input" => Ok(FieldScope::Input),
-        "output" => Ok(FieldScope::Output),
-        "branch" => Ok(FieldScope::Branch),
-        "left" => Ok(FieldScope::Left),
-        "right" => Ok(FieldScope::Right),
-        "metadata" => Ok(FieldScope::Metadata),
-        "payload" => Ok(FieldScope::Payload),
-        nervix_models::NODE_SCOPE => Ok(FieldScope::Node),
-        "partial_output" => Ok(FieldScope::PartialOutput),
-        "error" => Ok(FieldScope::Error),
-        _ => Err(Rich::custom(
+        "message" => Some(FieldScope::Message),
+        "input" => Some(FieldScope::Input),
+        "output" => Some(FieldScope::Output),
+        "branch" => Some(FieldScope::Branch),
+        "left" => Some(FieldScope::Left),
+        "right" => Some(FieldScope::Right),
+        "metadata" => Some(FieldScope::Metadata),
+        "payload" => Some(FieldScope::Payload),
+        nervix_models::NODE_SCOPE => Some(FieldScope::Node),
+        "partial_output" => Some(FieldScope::PartialOutput),
+        "error" => Some(FieldScope::Error),
+        "state" => Some(FieldScope::State),
+        nervix_models::ORDERING_KEY_SCOPE => Some(FieldScope::OrderingKey),
+        nervix_models::CORRELATION_KEY_SCOPE => Some(FieldScope::CorrelationKey),
+        _ => None,
+    }
+}
+
+fn parse_scope<'src>(name: &str, span: Span) -> Result<FieldScope, ParseError<'src>> {
+    named_scope(name).ok_or_else(|| {
+        Rich::custom(
             span,
             format!("'{name}' is not an expression scope; relay names cannot qualify fields"),
-        )),
-    }
+        )
+    })
 }
 
 fn field_reference<'src>()
@@ -162,103 +207,36 @@ fn field_reference<'src>()
     choice((scoped, bare)).boxed()
 }
 
-/// A scalar type name, in any letter case.
-fn scalar_type<'src>()
+/// Types in expressions share the declared grammar. A type can also use a long scalar name.
+fn declared_type<'src>()
 -> impl Parser<'src, &'src [Token], ParseAsType, extra::Err<ParseError<'src>>> + Clone {
-    raw_identifier().try_map(|name, span| {
+    let long_scalar_type = select! {
+        Token::Word(Word::UnknownWord(raw)) => raw,
+        Token::Word(Word::KnownWord { iden, raw }) if !iden.is_expression_keyword() => raw,
+    }
+    .try_map(|name, span| {
         let ty = match name.to_ascii_uppercase().as_str() {
-            "UINT8" | "U8" => ParseAsType::U8,
-            "INT8" | "I8" => ParseAsType::I8,
-            "UINT16" | "U16" => ParseAsType::U16,
-            "INT16" | "I16" => ParseAsType::I16,
-            "UINT32" | "U32" => ParseAsType::U32,
-            "INT32" | "I32" => ParseAsType::I32,
-            "UINT64" | "U64" => ParseAsType::U64,
-            "INT64" | "I64" => ParseAsType::I64,
-            "BOOLEAN" | "BOOL" => ParseAsType::Bool,
-            "UTF8" | "STRING" => ParseAsType::String,
-            "BYTES" => ParseAsType::Bytes,
-            "DATETIME" => ParseAsType::Datetime,
-            "DURATION" => ParseAsType::Duration,
-            "FLOAT32" | "F32" => ParseAsType::F32,
-            "FLOAT64" | "F64" => ParseAsType::F64,
+            "UINT8" => ParseAsType::U8,
+            "INT8" => ParseAsType::I8,
+            "UINT16" => ParseAsType::U16,
+            "INT16" => ParseAsType::I16,
+            "UINT32" => ParseAsType::U32,
+            "INT32" => ParseAsType::I32,
+            "UINT64" => ParseAsType::U64,
+            "INT64" => ParseAsType::I64,
+            "UTF8" => ParseAsType::String,
+            "FLOAT32" => ParseAsType::F32,
+            "FLOAT64" => ParseAsType::F64,
             _ => return Err(Rich::custom(span, format!("unsupported type '{name}'"))),
         };
         Ok(ty)
-    })
-}
-
-/// A declared type, which a conversion converts to and a JSON read reads as: a scalar type as
-/// `scalar_type` reads it, or a `VEC<...>` or `ARRAY<..., n>` of declared types written as a schema
-/// field declares them.
-fn declared_type<'src>()
--> impl Parser<'src, &'src [Token], ParseAsType, extra::Err<ParseError<'src>>> + Clone {
-    recursive(|declared| {
-        let collection = |spelling: &'static str| {
-            raw_identifier()
-                .try_map(move |name, span| {
-                    if name.eq_ignore_ascii_case(spelling) {
-                        Ok(())
-                    } else {
-                        Err(Rich::custom(span, format!("expected {spelling}")))
-                    }
-                })
-                .labelled(spelling)
-        };
-        // The label goes on the number itself, as the schema grammar does, so the checks below
-        // keep their own explanation.
-        let array_len = select! { Token::NumberLiteral(raw) => raw }
-            .labelled("array_length")
-            .try_map(|raw: String, span| {
-                let not_positive =
-                    || Rich::custom(span, "array length must be a positive unsigned integer");
-                let Ok(len) = crate::parser_support::integer_literal::<u32>(&raw) else {
-                    return Err(not_positive());
-                };
-                let Some(len) = NonZeroU32::new(len) else {
-                    return Err(not_positive());
-                };
-                // An array becomes an Arrow fixed-size list, whose length is an i32.
-                if i32::try_from(len.get()).is_err() {
-                    return Err(Rich::custom(
-                        span,
-                        "array length must not exceed 2147483647",
-                    ));
-                }
-                Ok(len)
-            });
-        let array = collection("ARRAY").ignore_then(
-            declared
-                .clone()
-                .then_ignore(tok(Token::Comma))
-                .then(
-                    array_len
-                        .separated_by(tok(Token::Comma))
-                        .at_least(1)
-                        .collect::<Vec<_>>(),
-                )
-                .delimited_by(tok(Token::Lt), tok(Token::Gt))
-                .map(|(element, lengths)| {
-                    // `ARRAY<F32, 2, 3>` is two arrays of three, so the last length is innermost.
-                    let mut declared = element;
-                    for len in lengths.into_iter().rev() {
-                        declared = ParseAsType::Array {
-                            element: Box::new(declared),
-                            len,
-                        };
-                    }
-                    declared
-                }),
-        );
-        let vector = collection("VEC").ignore_then(
-            declared
-                .delimited_by(tok(Token::Lt), tok(Token::Gt))
-                .map(|element| ParseAsType::Vec {
-                    element: Box::new(element),
-                }),
-        );
-        choice((array, vector, scalar_type())).boxed()
-    })
+    });
+    let scalar = choice((
+        crate::schema::nervix_scalar_type(),
+        kw(Identifier::Boolean).to(ParseAsType::Bool),
+        long_scalar_type,
+    ));
+    crate::schema::declared_type(scalar)
 }
 
 /// The string literal naming a JSON path, parsed into the steps it takes.
@@ -298,7 +276,7 @@ fn number_literal<'src>()
                     extra.span(),
                     format!(
                         "number literal '{raw}' has an exponent, which an expression does not \
-                         read; write '{raw}' AS F64"
+                         read. Write PARSE::<F64>('{raw}')"
                     ),
                 ));
                 return Literal::I64(0);
@@ -370,36 +348,33 @@ impl ComparisonSuffix {
     }
 }
 
-/// A postfix `AS <type>`, which converts the operand before it to a declared type.
-fn cast_suffix<'src>()
+/// An optional written type starts with the single completion phrase `::<`.
+pub(crate) fn type_argument<'src>()
 -> impl Parser<'src, &'src [Token], ParseAsType, extra::Err<ParseError<'src>>> + Clone {
-    kw(Identifier::As).ignore_then(declared_type())
+    tok(Token::DoubleColon)
+        .then_ignore(tok(Token::Lt))
+        .labelled("::<")
+        .ignore_then(declared_type())
+        .then_ignore(tok(Token::Gt))
 }
 
-/// An operand followed by the postfix casts `suffix` reads, each converting everything before it.
-fn cast_chain<'src>(
-    operand: impl Parser<'src, &'src [Token], Expression, extra::Err<ParseError<'src>>> + Clone + 'src,
-    suffix: impl Parser<'src, &'src [Token], ParseAsType, extra::Err<ParseError<'src>>> + Clone + 'src,
-) -> impl Parser<'src, &'src [Token], Expression, extra::Err<ParseError<'src>>> + Clone {
-    operand
-        .then(suffix.repeated().collect::<Vec<_>>())
-        .map(|(value, casts)| {
-            casts
-                .into_iter()
-                .fold(value, |expression, target| Expression::Cast {
-                    expression: Box::new(expression),
-                    target,
-                })
-        })
-        .boxed()
+/// The head of a call that may write its result type: `name`, an optional `::<type>`, then the `(`
+/// that opens its arguments. Conversions and JSON value reads share it, so completion offers `(` and
+/// `::<` after each of their names and the declared types after `::<`.
+fn typed_call_head<'src, T>(
+    name: impl Parser<'src, &'src [Token], T, extra::Err<ParseError<'src>>> + Clone,
+) -> impl Parser<'src, &'src [Token], (T, Option<ParseAsType>), extra::Err<ParseError<'src>>> + Clone
+{
+    name.then(type_argument().or_not())
+        .then_ignore(tok(Token::LParen))
+        .labelled(TYPED_CALL_HEAD)
+        .as_context()
 }
 
 /// The prefix, arithmetic, comparison and logical operators, from the tightest binding to the
-/// loosest, over the cast chains `cast_chain` reads. `set` reads the set of an `IN` test.
+/// loosest. `set` reads the set of an `IN` test.
 fn operator_ladder<'src>(
-    cast_chain: impl Parser<'src, &'src [Token], Expression, extra::Err<ParseError<'src>>>
-    + Clone
-    + 'src,
+    atom: impl Parser<'src, &'src [Token], Expression, extra::Err<ParseError<'src>>> + Clone + 'src,
     set: impl Parser<'src, &'src [Token], Vec<Expression>, extra::Err<ParseError<'src>>> + Clone + 'src,
 ) -> impl Parser<'src, &'src [Token], Expression, extra::Err<ParseError<'src>>> + Clone {
     let unary = choice((
@@ -408,7 +383,7 @@ fn operator_ladder<'src>(
     ))
     .repeated()
     .collect::<Vec<_>>()
-    .then(cast_chain)
+    .then(atom)
     .map(|(operators, value)| {
         operators
             .into_iter()
@@ -544,142 +519,150 @@ fn expression<'src>()
             .delimited_by(tok(Token::LParen), tok(Token::RParen))
             .boxed();
         let set = arguments.clone();
-        // A tolerant conversion is an atom whose operand is itself built from atoms, so atoms are
-        // recursive in their own right.
-        let atom = recursive(|atom| {
-            // A duration literal starts with a number too, so it is tried first: a number that no
-            // unit follows falls through to the number literal.
-            let literal = choice((
-                duration_value_literal().map(|value| Expression::Literal(Literal::Duration(value))),
-                number_literal().map(Expression::Literal),
-                kw(Identifier::True).to(Expression::Literal(Literal::Bool(true))),
-                kw(Identifier::False).to(Expression::Literal(Literal::Bool(false))),
-                kw(Identifier::Null).to(Expression::Literal(Literal::Null)),
-                select! { Token::StringLiteral(value) => Expression::Literal(Literal::String(value)) }
-                    .labelled("string_literal"),
-            ));
-            let udf_call = kw(Identifier::Udf)
-                .then_ignore(tok(Token::DoubleColon))
-                .then(qualified_name(UdfName::parse).labelled("ref:expression_udf"))
-                .then(arguments.clone())
-                .map(|(((), function), arguments)| Expression::UdfCall {
-                    function,
-                    arguments,
-                });
-            let function_call = name(BuiltinFunctionName::parse)
-                .labelled("ref:expression_function")
-                .then(arguments.clone())
-                .map(|(function, arguments)| Expression::Call {
-                    function,
-                    arguments,
-                });
-            let array = expression
-                .clone()
-                .separated_by(tok(Token::Comma))
-                .at_least(1)
-                .allow_trailing()
-                .collect::<Vec<_>>()
-                .delimited_by(tok(Token::LBracket), tok(Token::RBracket))
-                .map(Expression::Array);
-            let when_clause = kw(Identifier::When)
-                .ignore_then(expression.clone())
-                .then_ignore(kw(Identifier::Then))
-                .then(expression.clone())
-                .map(|(when, result)| CaseBranch { when, result });
-            let case_expression = kw(Identifier::Case)
-                .ignore_then(expression.clone().or_not())
-                .then(when_clause.repeated().at_least(1).collect::<Vec<_>>())
-                .then(
-                    kw(Identifier::Else)
-                        .ignore_then(expression.clone())
-                        .or_not(),
-                )
-                .then_ignore(kw(Identifier::End))
-                .map(|((operand, branches), else_result)| Expression::Case {
-                    operand: operand.map(Box::new),
-                    branches,
-                    else_result: else_result.map(Box::new),
-                });
-            let if_expression = kw(Identifier::If)
-                .ignore_then(expression.clone())
-                .then_ignore(kw(Identifier::Then))
-                .then(expression.clone())
-                .then_ignore(kw(Identifier::Else))
-                .then(expression.clone())
-                .then_ignore(kw(Identifier::End))
-                .map(|((condition, then_result), else_result)| Expression::If {
-                    condition: Box::new(condition),
-                    then_result: Box::new(then_result),
-                    else_result: Box::new(else_result),
-                });
-            // `TRY_CAST(<operand> AS <type>)` converts the whole expression before its final
-            // `AS`. The operand reads every other postfix cast as its own and leaves the one the
-            // closing parenthesis follows to the conversion.
-            let conversion = kw(Identifier::As)
-                .ignore_then(declared_type())
-                .then_ignore(tok(Token::RParen));
-            let operand_cast_suffix = cast_suffix().and_is(conversion.clone().not());
-            let try_cast = kw(Identifier::TryCast)
-                .ignore_then(tok(Token::LParen))
-                .ignore_then(operator_ladder(
-                    cast_chain(atom, operand_cast_suffix),
-                    arguments.clone(),
-                ))
-                .then(conversion)
-                .map(|(expression, target)| Expression::TryCast {
-                    expression: Box::new(expression),
-                    target,
-                });
-            // `JSON_VALUE(<document>, '<path>' AS <type>)` and its tolerant form read one value
-            // of a declared type, and `JSON_EXISTS(<document>, '<path>')` tests for one.
-            let json_source = tok(Token::LParen)
-                .ignore_then(expression.clone())
-                .then_ignore(tok(Token::Comma))
-                .then(json_path());
-            let json_read = json_source
-                .clone()
-                .then_ignore(kw(Identifier::As))
-                .then(declared_type())
-                .then_ignore(tok(Token::RParen));
-            let json_value = kw(Identifier::JsonValue)
-                .ignore_then(json_read.clone())
-                .map(|((document, path), target)| Expression::JsonValue {
-                    document: Box::new(document),
-                    path,
-                    target,
-                });
-            let try_json_value = kw(Identifier::TryJsonValue).ignore_then(json_read).map(
-                |((document, path), target)| Expression::TryJsonValue {
+        // A duration literal starts with a number too, so it is tried first: a number that no
+        // unit follows falls through to the number literal.
+        let literal = choice((
+            duration_value_literal().map(|value| Expression::Literal(Literal::Duration(value))),
+            number_literal().map(Expression::Literal),
+            kw(Identifier::True).to(Expression::Literal(Literal::Bool(true))),
+            kw(Identifier::False).to(Expression::Literal(Literal::Bool(false))),
+            kw(Identifier::Null).to(Expression::Literal(Literal::Null)),
+            select! { Token::StringLiteral(value) => Expression::Literal(Literal::String(value)) }
+                .labelled("string_literal"),
+        ));
+        let udf_call = kw(Identifier::Udf)
+            .then_ignore(tok(Token::DoubleColon))
+            .then(qualified_name(UdfName::parse).labelled("ref:expression_udf"))
+            .then(arguments.clone())
+            .map(|(((), function), arguments)| Expression::UdfCall {
+                function,
+                arguments,
+            });
+        // `SUM`, `AVG` and `mean` choose their result type: the type written after the name as
+        // `::<TYPE>`, or the type of the declared field the whole call fills.
+        let total_call = typed_call_head(total_name().labelled("ref:expression_function"))
+            .then(
+                expression
+                    .clone()
+                    .separated_by(tok(Token::Comma))
+                    .allow_trailing()
+                    .collect::<Vec<_>>()
+                    .then_ignore(tok(Token::RParen)),
+            )
+            .map(|((function, result_type), arguments)| Expression::Call {
+                function,
+                arguments,
+                result_type,
+            });
+        let function_call = name(BuiltinFunctionName::parse)
+            .labelled("ref:expression_function")
+            .then(arguments.clone())
+            .map(|(function, arguments)| Expression::Call {
+                function,
+                arguments,
+                result_type: None,
+            });
+        let array = expression
+            .clone()
+            .separated_by(tok(Token::Comma))
+            .at_least(1)
+            .allow_trailing()
+            .collect::<Vec<_>>()
+            .delimited_by(tok(Token::LBracket), tok(Token::RBracket))
+            .map(Expression::Array);
+        let when_clause = kw(Identifier::When)
+            .ignore_then(expression.clone())
+            .then_ignore(kw(Identifier::Then))
+            .then(expression.clone())
+            .map(|(when, result)| CaseBranch { when, result });
+        let case_expression = kw(Identifier::Case)
+            .ignore_then(expression.clone().or_not())
+            .then(when_clause.repeated().at_least(1).collect::<Vec<_>>())
+            .then(
+                kw(Identifier::Else)
+                    .ignore_then(expression.clone())
+                    .or_not(),
+            )
+            .then_ignore(kw(Identifier::End))
+            .map(|((operand, branches), else_result)| Expression::Case {
+                operand: operand.map(Box::new),
+                branches,
+                else_result: else_result.map(Box::new),
+            });
+        let if_expression = kw(Identifier::If)
+            .ignore_then(expression.clone())
+            .then_ignore(kw(Identifier::Then))
+            .then(expression.clone())
+            .then_ignore(kw(Identifier::Else))
+            .then(expression.clone())
+            .then_ignore(kw(Identifier::End))
+            .map(|((condition, then_result), else_result)| Expression::If {
+                condition: Box::new(condition),
+                then_result: Box::new(then_result),
+                else_result: Box::new(else_result),
+            });
+        let conversion = typed_call_head(choice((
+            kw(Identifier::Cast).to(ConversionFunction::Cast),
+            kw(Identifier::TryCast).to(ConversionFunction::TryCast),
+            kw(Identifier::Parse).to(ConversionFunction::Parse),
+            kw(Identifier::TryParse).to(ConversionFunction::TryParse),
+        )))
+        .then(expression.clone().then_ignore(tok(Token::RParen)))
+        .map(|((function, target), expression)| Expression::Conversion {
+            expression: Box::new(expression),
+            function,
+            target,
+        });
+        // `JSON_VALUE[::<type>](<document>, '<path>')` and its tolerant form read one value, of the
+        // type written or of the field the read fills, and `JSON_EXISTS(<document>, '<path>')` tests
+        // for one.
+        let json_arguments = expression
+            .clone()
+            .then_ignore(tok(Token::Comma))
+            .then(json_path())
+            .then_ignore(tok(Token::RParen));
+        let json_value = typed_call_head(kw(Identifier::JsonValue))
+            .then(json_arguments.clone())
+            .map(|(((), target), (document, path))| Expression::JsonValue {
+                document: Box::new(document),
+                path,
+                target,
+            });
+        let try_json_value = typed_call_head(kw(Identifier::TryJsonValue))
+            .then(json_arguments.clone())
+            .map(
+                |(((), target), (document, path))| Expression::TryJsonValue {
                     document: Box::new(document),
                     path,
                     target,
                 },
             );
-            let json_exists = kw(Identifier::JsonExists)
-                .ignore_then(json_source)
-                .then_ignore(tok(Token::RParen))
-                .map(|(document, path)| Expression::JsonExists {
-                    document: Box::new(document),
-                    path,
-                });
-            choice((
-                literal,
-                udf_call,
-                function_call,
-                array,
-                if_expression,
-                case_expression,
-                try_cast,
-                json_value,
-                try_json_value,
-                json_exists,
-                field_reference().map(Expression::Field),
-                expression
-                    .clone()
-                    .delimited_by(tok(Token::LParen), tok(Token::RParen)),
-            ))
-        });
-        operator_ladder(cast_chain(atom, cast_suffix()), set)
+        let json_exists = kw(Identifier::JsonExists)
+            .ignore_then(tok(Token::LParen))
+            .ignore_then(json_arguments)
+            .map(|(document, path)| Expression::JsonExists {
+                document: Box::new(document),
+                path,
+            });
+        let atom = choice((
+            literal,
+            udf_call,
+            total_call,
+            function_call,
+            array,
+            if_expression,
+            case_expression,
+            conversion,
+            json_value,
+            try_json_value,
+            json_exists,
+            field_reference().map(Expression::Field),
+            expression
+                .clone()
+                .delimited_by(tok(Token::LParen), tok(Token::RParen)),
+        ))
+        .boxed();
+        operator_ladder(atom, set)
     })
 }
 
@@ -765,6 +748,7 @@ where
             kw(Identifier::Except)
                 .ignore_then(
                     name(FieldName::parse)
+                        .labelled("ref:inherit_field")
                         .separated_by(separator.clone())
                         .at_least(1)
                         .collect::<Vec<_>>(),
@@ -780,6 +764,7 @@ where
             }
         });
     let explicit = name(FieldName::parse)
+        .labelled("ref:inherit_field")
         .then(
             kw(Identifier::Leak)
                 .ignore_then(kw(Identifier::Sensitive))
@@ -938,13 +923,14 @@ where
 /// its body, then each clause the route may write after it, in order.
 fn route_construction_after<'src, S>(
     first: RouteClause,
+    later_clauses: &'static [RouteClause],
     separator: S,
 ) -> impl Parser<'src, &'src [Token], RouteConstruction, extra::Err<ParseError<'src>>> + Clone
 where
     S: Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone + 'src,
 {
     let mut parts = first.body(separator.clone()).map(|part| vec![part]).boxed();
-    for later in first.later() {
+    for later in later_clauses {
         let clause = kw(later.keyword())
             .ignore_then(later.body(separator.clone()))
             .or_not();
@@ -973,7 +959,11 @@ fn route_construction<'src>()
 -> impl Parser<'src, &'src [Token], RouteConstruction, extra::Err<ParseError<'src>>> + Clone {
     let starts = RouteClause::ALL.map(|first| {
         kw(first.keyword())
-            .ignore_then(route_construction_after(first, tok(Token::Comma)))
+            .ignore_then(route_construction_after(
+                first,
+                first.later(),
+                tok(Token::Comma),
+            ))
             .boxed()
     });
     choice(starts).boxed()
@@ -1061,24 +1051,6 @@ pub(crate) fn read_expression_prefix(
     read_prefix(expression(), tokens)
 }
 
-/// Reads the comma-separated expressions at the front of `tokens`, going on past a comma only where
-/// `separator` accepts it.
-pub(crate) fn read_expression_list_prefix<'src, S>(
-    tokens: &'src [Token],
-    separator: S,
-) -> Result<Prefix<Vec<Expression>>, Vec<ParseError<'src>>>
-where
-    S: Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone + 'src,
-{
-    read_prefix(
-        expression()
-            .separated_by(separator)
-            .at_least(1)
-            .collect::<Vec<_>>(),
-        tokens,
-    )
-}
-
 /// Reads the route construction at the front of `tokens`, which begin just after the keyword of its
 /// first clause, `first`. A list it holds goes on past a comma only where `separator` accepts it.
 pub(crate) fn read_route_construction_prefix<'src, S>(
@@ -1089,7 +1061,26 @@ pub(crate) fn read_route_construction_prefix<'src, S>(
 where
     S: Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone + 'src,
 {
-    read_prefix(route_construction_after(first, separator), tokens)
+    read_prefix(
+        route_construction_after(first, first.later(), separator),
+        tokens,
+    )
+}
+
+/// Reads the shared INHERIT and SET clauses that follow a processor key's schema reference.
+pub(crate) fn read_processor_key_prefix<'src, S>(
+    tokens: &'src [Token],
+    first: RouteClause,
+    separator: S,
+) -> Result<Prefix<RouteConstruction>, Vec<ParseError<'src>>>
+where
+    S: Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone + 'src,
+{
+    let later = match first {
+        RouteClause::Inherit => &[RouteClause::Set][..],
+        _ => &[],
+    };
+    read_prefix(route_construction_after(first, later, separator), tokens)
 }
 
 /// Reads what an inheritance inherits at the front of `tokens`, which begin just after its
@@ -1160,9 +1151,12 @@ pub(crate) fn open_builtin_calls(tokens: &[Token]) -> Vec<BuiltinFunctionName> {
 
 /// The builtin a call whose arguments open at `open` in `tokens` names, when the grammar reads a
 /// builtin call there: a name [`name`] accepts as a builtin's, which neither a scope's `.` nor
-/// `udf::` qualifies.
+/// `udf::` qualifies, or a total's name with the type written after it.
 fn builtin_called_before(tokens: &[Token], open: usize) -> Option<BuiltinFunctionName> {
     let name_at = open.checked_sub(1)?;
+    if let Some(Token::Gt) = tokens.get(name_at) {
+        return total_called_before(tokens, name_at);
+    }
     if let Some(qualifier_at) = name_at.checked_sub(1)
         && let Some(Token::Dot | Token::DoubleColon) = tokens.get(qualifier_at)
     {
@@ -1171,6 +1165,37 @@ fn builtin_called_before(tokens: &[Token], open: usize) -> Option<BuiltinFunctio
     let called = tokens.get(name_at)?;
     name(BuiltinFunctionName::parse)
         .parse(std::slice::from_ref(called))
+        .into_output()
+}
+
+/// The total a call names whose written type, `::<TYPE>`, ends with the `>` at `close` in `tokens`.
+fn total_called_before(tokens: &[Token], close: usize) -> Option<BuiltinFunctionName> {
+    let mut nesting = 0_usize;
+    let mut at = close;
+    loop {
+        match tokens.get(at)? {
+            Token::Gt => {
+                nesting = nesting
+                    .checked_add(1)
+                    .assured("a written type nests fewer angle brackets than it has tokens");
+            }
+            Token::Lt => {
+                nesting = nesting.checked_sub(1)?;
+                if nesting == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        at = at.checked_sub(1)?;
+    }
+    let colons_at = at.checked_sub(1)?;
+    let Some(Token::DoubleColon) = tokens.get(colons_at) else {
+        return None;
+    };
+    let name_at = colons_at.checked_sub(1)?;
+    total_name()
+        .parse(std::slice::from_ref(tokens.get(name_at)?))
         .into_output()
 }
 
@@ -1287,14 +1312,21 @@ mod tests {
         );
         assert_eq!(open("`count`("), ["count"]);
         assert_eq!(open("abs(("), ["abs"]);
+        assert_eq!(open("coalesce(SUM::<I64>("), ["coalesce", "sum"]);
+        assert_eq!(open("mean::<VEC<ARRAY<F64, 2>>>("), ["mean"]);
+        assert_eq!(open("AVG::<F64>(input.x) + avg("), ["avg"]);
         for closed_or_not_a_call in [
             "COUNT(input.x) + ",
             "(",
             "udf::scale(",
             "input.x IN (",
             "TRY_CAST(",
+            "TRY_CAST::<I64>(",
             "JSON_VALUE(",
             "relay_state.limits.ceiling(",
+            "abs::<I64>(",
+            "input.x > 1 AND input.y < (",
+            "SUM::<I64>(input.x) > CAST::<I64>(",
         ] {
             assert!(
                 open(closed_or_not_a_call).is_empty(),
@@ -1332,7 +1364,7 @@ mod tests {
             "array(input.first, input.second)",
             "vec(input.first, input.second)",
             "vec()",
-            "slice(input.items, 0, 2)",
+            "list_range(input.items, 0, 2)",
         ] {
             assert!(matches!(
                 parse_expression(source).expect("collection call parses"),
@@ -1399,7 +1431,8 @@ mod tests {
             }
         );
         let Expression::Membership { set, .. } =
-            parse_expression("input.code IN (-1 AS I32, (2) AS I32)").expect("casts must parse")
+            parse_expression("input.code IN (-CAST::<I32>(1), CAST::<I32>((2)))")
+                .expect("casts must parse")
         else {
             panic!("IN must parse as a membership test");
         };
@@ -1407,10 +1440,7 @@ mod tests {
             set[0],
             Expression::Unary {
                 operator: UnaryOperator::Negate,
-                expression: Box::new(Expression::Cast {
-                    expression: Box::new(integer(1)),
-                    target: ParseAsType::I32,
-                }),
+                expression: Box::new(cast(integer(1), ParseAsType::I32)),
             }
         );
     }
@@ -1570,18 +1600,24 @@ mod tests {
         }
     }
 
-    fn cast(expression: Expression, target: ParseAsType) -> Expression {
-        Expression::Cast {
+    fn conversion(
+        function: ConversionFunction,
+        expression: Expression,
+        target: Option<ParseAsType>,
+    ) -> Expression {
+        Expression::Conversion {
             expression: Box::new(expression),
+            function,
             target,
         }
     }
 
+    fn cast(expression: Expression, target: ParseAsType) -> Expression {
+        conversion(ConversionFunction::Cast, expression, Some(target))
+    }
+
     fn try_cast(expression: Expression, target: ParseAsType) -> Expression {
-        Expression::TryCast {
-            expression: Box::new(expression),
-            target,
-        }
+        conversion(ConversionFunction::TryCast, expression, Some(target))
     }
 
     fn parsed(source: &str) -> Expression {
@@ -1589,94 +1625,130 @@ mod tests {
     }
 
     #[test]
-    fn parses_a_tolerant_conversion_in_any_letter_case() {
-        let expected = try_cast(field("raw"), ParseAsType::I64);
-        assert_eq!(parsed("TRY_CAST(input.raw AS I64)"), expected);
-        assert_eq!(parsed("try_cast(input.raw as int64)"), expected);
+    fn parses_each_conversion_with_a_written_or_omitted_type() {
+        for (spelling, function) in [
+            ("cAsT", ConversionFunction::Cast),
+            ("TRY_cast", ConversionFunction::TryCast),
+            ("Parse", ConversionFunction::Parse),
+            ("tRy_pArSe", ConversionFunction::TryParse),
+        ] {
+            assert_eq!(
+                parsed(&format!("{spelling}(input.raw)")),
+                conversion(function, field("raw"), None)
+            );
+            assert_eq!(
+                parsed(&format!("{spelling}::<int64>(input.raw)")),
+                conversion(function, field("raw"), Some(ParseAsType::I64))
+            );
+        }
+    }
+
+    fn total(
+        function: &str,
+        arguments: Vec<Expression>,
+        result_type: Option<ParseAsType>,
+    ) -> Expression {
+        Expression::Call {
+            function: BuiltinFunctionName::parse(function)
+                .assured("each total spells a valid name"),
+            arguments,
+            result_type,
+        }
+    }
+
+    #[test]
+    fn parses_each_total_with_a_written_or_omitted_result_type() {
+        for spelling in ["SUM", "sum", "Avg", "AVG", "mean", "MeAn"] {
+            let function = spelling.to_ascii_lowercase();
+            assert_eq!(
+                parsed(&format!("{spelling}(input.small)")),
+                total(&function, vec![field("small")], None)
+            );
+            assert_eq!(
+                parsed(&format!("{spelling}::<int64>(input.small)")),
+                total(&function, vec![field("small")], Some(ParseAsType::I64))
+            );
+            assert_eq!(
+                parsed(&format!("{spelling}::<F32>(input.small) > CAST::<F32>(1)")),
+                binary(
+                    BinaryOperator::GreaterThan,
+                    total(&function, vec![field("small")], Some(ParseAsType::F32)),
+                    cast(Expression::Literal(Literal::I64(1)), ParseAsType::F32),
+                )
+            );
+        }
         assert_eq!(
-            parsed("TRY_CAST(input.raw AS DATETIME)"),
-            try_cast(field("raw"), ParseAsType::Datetime)
+            parsed("sum::<U16>(CAST::<VEC<U16>>(input.counts))"),
+            total(
+                "sum",
+                vec![cast(field("counts"), vec_of(ParseAsType::U16))],
+                Some(ParseAsType::U16)
+            )
         );
     }
 
     #[test]
-    fn a_tolerant_conversion_converts_the_whole_expression_before_its_final_as() {
-        let sum = Expression::Binary {
-            operator: BinaryOperator::Add,
-            left: Box::new(field("low")),
-            right: Box::new(field("high")),
-        };
+    fn a_total_is_also_a_name_and_only_a_total_takes_a_written_result_type() {
         assert_eq!(
-            parsed("TRY_CAST(input.low + input.high AS STRING)"),
+            parsed("sum + mean"),
+            binary(
+                BinaryOperator::Add,
+                Expression::Field(FieldReference::bare(
+                    FieldName::parse("sum").assured("sum is a valid field name")
+                )),
+                Expression::Field(FieldReference::bare(
+                    FieldName::parse("mean").assured("mean is a valid field name")
+                )),
+            )
+        );
+        assert_eq!(
+            parsed("input.avg"),
+            Expression::Field(FieldReference::scoped(
+                FieldScope::Input,
+                FieldName::parse("avg").assured("avg is a valid field name")
+            ))
+        );
+        for source in [
+            "abs::<I64>(input.small)",
+            "count::<I64>(input.small)",
+            "SUM::<I64> input.small",
+            "SUM::<I64(input.small)",
+            "SUM::<>(input.small)",
+            "SUM::<NUMBER>(input.small)",
+            "AVG::<F64>(input.small",
+            "`sum`::<I64>(input.small)",
+            "udf::sum::<I64>(input.small)",
+        ] {
+            assert!(parse_expression(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_conversion_takes_the_whole_expression_inside_its_parentheses() {
+        let sum = binary(BinaryOperator::Add, field("low"), field("high"));
+        assert_eq!(
+            parsed("TRY_CAST::<STRING>(input.low + input.high)"),
             try_cast(sum, ParseAsType::String)
         );
-        assert_eq!(
-            parsed("TRY_CAST(-input.value AS I32)"),
-            try_cast(
-                Expression::Unary {
-                    operator: UnaryOperator::Negate,
-                    expression: Box::new(field("value")),
-                },
-                ParseAsType::I32,
-            )
-        );
-        // Every postfix cast but the last belongs to the operand.
-        assert_eq!(
-            parsed("TRY_CAST(input.raw AS I64 AS STRING)"),
-            try_cast(cast(field("raw"), ParseAsType::I64), ParseAsType::String)
-        );
-        // A cast the operand closes in its own parentheses or call stays with it.
-        assert_eq!(
-            parsed("TRY_CAST((input.raw AS I64) AS STRING)"),
-            try_cast(cast(field("raw"), ParseAsType::I64), ParseAsType::String)
+        let parse = conversion(
+            ConversionFunction::Parse,
+            field("raw"),
+            Some(ParseAsType::I64),
         );
         assert_eq!(
-            parsed("TRY_CAST(abs(input.raw AS I64) AS U8)"),
-            try_cast(
-                Expression::Call {
-                    function: BuiltinFunctionName::parse("abs").expect("valid function name"),
-                    arguments: vec![cast(field("raw"), ParseAsType::I64)],
-                },
-                ParseAsType::U8,
-            )
+            parsed("TRY_CAST::<STRING>(PARSE::<I64>(input.raw))"),
+            try_cast(parse, ParseAsType::String)
         );
     }
 
     #[test]
-    fn a_tolerant_conversion_composes_as_an_operand() {
-        assert_eq!(
-            parsed("TRY_CAST(input.raw AS I64) AS U8"),
-            cast(try_cast(field("raw"), ParseAsType::I64), ParseAsType::U8)
-        );
-        assert_eq!(
-            parsed("TRY_CAST(TRY_CAST(input.raw AS F64) AS I64)"),
-            try_cast(try_cast(field("raw"), ParseAsType::F64), ParseAsType::I64)
-        );
-        assert_eq!(
-            parsed("coalesce(TRY_CAST(input.raw AS I64), 0) + 1"),
-            Expression::Binary {
-                operator: BinaryOperator::Add,
-                left: Box::new(Expression::Call {
-                    function: BuiltinFunctionName::parse("coalesce").expect("valid function name"),
-                    arguments: vec![
-                        try_cast(field("raw"), ParseAsType::I64),
-                        Expression::Literal(Literal::I64(0)),
-                    ],
-                }),
-                right: Box::new(Expression::Literal(Literal::I64(1))),
-            }
-        );
-    }
-
-    #[test]
-    fn rejects_a_tolerant_conversion_without_its_target_type() {
+    fn rejects_a_malformed_conversion() {
         for source in [
-            "TRY_CAST(input.raw)",
             "TRY_CAST(input.raw, I64)",
-            "TRY_CAST input.raw AS I64",
-            "TRY_CAST(input.raw AS I64",
-            "TRY_CAST((input.raw AS I64))",
-            "TRY_CAST(AS I64)",
+            "CAST::<I64> input.raw",
+            "PARSE::<I64(input.raw)",
+            "TRY_PARSE::<I64>(input.raw",
+            "TRY_PARSE::<>()",
             "TRY_CAST()",
         ] {
             assert!(
@@ -1684,7 +1756,7 @@ mod tests {
                 "`{source}` must be rejected"
             );
         }
-        let error = parse_expression("TRY_CAST(input.raw AS NUMBER)")
+        let error = parse_expression("TRY_CAST::<NUMBER>(input.raw)")
             .expect_err("an unknown target type must be rejected");
         assert!(
             error.to_string().contains("unsupported type 'NUMBER'"),
@@ -1692,26 +1764,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_tolerant_conversion_keyword_names_a_field_or_a_call_only_after_a_scope_or_quoted() {
-        assert_eq!(parsed("input.try_cast"), field("try_cast"));
-        assert!(parse_expression("try_cast").is_err());
-        assert!(parse_expression("try_cast(input.raw)").is_err());
-        assert_eq!(parsed("`try_cast`"), bare_field("try_cast"));
-        assert_eq!(
-            parsed("`try_cast`(input.raw)"),
-            Expression::Call {
-                function: BuiltinFunctionName::parse("try_cast").expect("valid function name"),
-                arguments: vec![field("raw")],
-            }
-        );
-    }
-
     fn json_path(text: &str) -> JsonPath {
         JsonPath::parse(text).expect("test paths are valid")
     }
 
-    fn json_value(document: Expression, path: &str, target: ParseAsType) -> Expression {
+    fn json_value(document: Expression, path: &str, target: Option<ParseAsType>) -> Expression {
         Expression::JsonValue {
             document: Box::new(document),
             path: json_path(path),
@@ -1720,45 +1777,59 @@ mod tests {
     }
 
     #[test]
-    fn parses_json_extractions_of_declared_scalar_and_collection_types() {
+    fn parses_json_extractions_with_and_without_a_written_type() {
         assert_eq!(
-            parsed("JSON_VALUE(input.doc, '$.count' AS I64)"),
-            json_value(field("doc"), "$.count", ParseAsType::I64)
+            parsed("JSON_VALUE(input.doc, '$.count')"),
+            json_value(field("doc"), "$.count", None)
         );
         assert_eq!(
-            parsed("json_value(input.doc, '$.tags' as vec<string>)"),
+            parsed("JSON_VALUE::<I64>(input.doc, '$.count')"),
+            json_value(field("doc"), "$.count", Some(ParseAsType::I64))
+        );
+        assert_eq!(
+            parsed("json_value :: < vec<string> > (input.doc, '$.tags')"),
             json_value(
                 field("doc"),
                 "$.tags",
-                ParseAsType::Vec {
+                Some(ParseAsType::Vec {
                     element: Box::new(ParseAsType::String),
-                },
+                }),
             )
         );
         assert_eq!(
-            parsed(r#"TRY_JSON_VALUE(input.doc AS STRING, '$["odd key"][0]' AS VEC<VEC<INT32>>)"#),
+            parsed(
+                r#"TRY_JSON_VALUE::<VEC<VEC<INT32>>>(CAST::<STRING>(input.doc), '$["odd key"][0]')"#
+            ),
             Expression::TryJsonValue {
                 document: Box::new(cast(field("doc"), ParseAsType::String)),
                 path: json_path(r#"$["odd key"][0]"#),
-                target: ParseAsType::Vec {
+                target: Some(ParseAsType::Vec {
                     element: Box::new(ParseAsType::Vec {
                         element: Box::new(ParseAsType::I32),
                     }),
-                },
+                }),
             }
         );
         assert_eq!(
-            parsed("JSON_VALUE(input.doc, '$.m' AS ARRAY<F32, 2, 3>)"),
+            parsed(r#"try_json_value(input.doc, '$["odd key"][0]')"#),
+            Expression::TryJsonValue {
+                document: Box::new(field("doc")),
+                path: json_path(r#"$["odd key"][0]"#),
+                target: None,
+            }
+        );
+        assert_eq!(
+            parsed("JSON_VALUE::<ARRAY<F32, 2, 3>>(input.doc, '$.m')"),
             json_value(
                 field("doc"),
                 "$.m",
-                ParseAsType::Array {
+                Some(ParseAsType::Array {
                     element: Box::new(ParseAsType::Array {
                         element: Box::new(ParseAsType::F32),
-                        len: NonZeroU32::new(3).expect("three is positive"),
+                        len: std::num::NonZeroU32::new(3).expect("three is positive"),
                     }),
-                    len: NonZeroU32::new(2).expect("two is positive"),
-                },
+                    len: std::num::NonZeroU32::new(2).expect("two is positive"),
+                }),
             )
         );
         assert_eq!(
@@ -1779,30 +1850,32 @@ mod tests {
             }
         );
         assert_eq!(
-            parsed("JSON_VALUE(input.doc, '$.n' AS I64) AS STRING"),
+            parsed("CAST::<STRING>(JSON_VALUE::<I64>(input.doc, '$.n'))"),
             cast(
-                json_value(field("doc"), "$.n", ParseAsType::I64),
+                json_value(field("doc"), "$.n", Some(ParseAsType::I64)),
                 ParseAsType::String
             )
         );
     }
 
     #[test]
-    fn rejects_json_extractions_without_their_path_or_declared_type() {
+    fn rejects_json_extractions_without_their_path_or_with_a_malformed_type() {
         for source in [
             "JSON_VALUE(input.doc)",
-            "JSON_VALUE(input.doc, '$.a')",
-            "JSON_VALUE(input.doc, input.path AS I64)",
-            "JSON_VALUE(input.doc '$.a' AS I64)",
-            "JSON_VALUE(input.doc, '$.a' AS VEC<I64)",
-            "JSON_VALUE(input.doc, '$.a' AS VEC)",
-            "JSON_VALUE(input.doc, '$.a' AS ARRAY<I64>)",
-            "JSON_VALUE(input.doc, '$.a' AS ARRAY<I64, 0>)",
-            "JSON_VALUE(input.doc, '$.a' AS ARRAY<I64, 2147483648>)",
-            "JSON_VALUE(input.doc, '$.a' AS I64",
-            "TRY_JSON_VALUE(input.doc, '$.a')",
+            "JSON_VALUE::<I64>(input.doc)",
+            "JSON_VALUE(input.doc, input.path)",
+            "JSON_VALUE(input.doc '$.a')",
+            "JSON_VALUE::<VEC<I64>(input.doc, '$.a')",
+            "JSON_VALUE::<VEC>(input.doc, '$.a')",
+            "JSON_VALUE::<ARRAY<I64>>(input.doc, '$.a')",
+            "JSON_VALUE::<ARRAY<I64, 0>>(input.doc, '$.a')",
+            "JSON_VALUE::<ARRAY<I64, 2147483648>>(input.doc, '$.a')",
+            "JSON_VALUE::<>(input.doc, '$.a')",
+            "JSON_VALUE::<I64>",
+            "JSON_VALUE(input.doc, '$.a'",
+            "TRY_JSON_VALUE::<I64>(input.doc)",
             "JSON_EXISTS(input.doc)",
-            "JSON_EXISTS(input.doc, '$.a' AS BOOL)",
+            "JSON_EXISTS::<BOOL>(input.doc, '$.a')",
             "JSON_EXISTS input.doc, '$.a'",
         ] {
             assert!(
@@ -1810,7 +1883,7 @@ mod tests {
                 "`{source}` must be rejected"
             );
         }
-        let error = parse_expression("JSON_VALUE(input.doc, '$.a[-1]' AS I64)")
+        let error = parse_expression("JSON_VALUE(input.doc, '$.a[-1]')")
             .expect_err("a malformed path must be rejected");
         assert!(
             error
@@ -1818,7 +1891,7 @@ mod tests {
                 .contains("invalid JSON path '$.a[-1]': expected an array index"),
             "{error}"
         );
-        let error = parse_expression("JSON_VALUE(input.doc, '$.a' AS ARRAY<I64, 0>)")
+        let error = parse_expression("JSON_VALUE::<ARRAY<I64, 0>>(input.doc, '$.a')")
             .expect_err("a zero-length array must be rejected");
         assert!(
             error
@@ -1844,9 +1917,11 @@ mod tests {
     #[test]
     fn a_rendered_json_extraction_reparses_to_the_same_expression() {
         for source in [
-            "JSON_VALUE(input.doc, '$.count' AS I64)",
-            r#"TRY_JSON_VALUE(input.doc, $path$$["it's"]$path$ AS VEC<ARRAY<F64, 2>>)"#,
-            r#"JSON_VALUE(input.doc, '$["odd key"].y[3]' AS ARRAY<U8, 2, 2>) AS STRING"#,
+            "JSON_VALUE(input.doc, '$.count')",
+            "JSON_VALUE::<I64>(input.doc, '$.count')",
+            r#"TRY_JSON_VALUE::<VEC<ARRAY<F64, 2>>>(input.doc, $path$$["it's"]$path$)"#,
+            r#"TRY_JSON_VALUE(input.doc, $path$$["it's"]$path$)"#,
+            r#"CAST::<STRING>(JSON_VALUE::<ARRAY<U8, 2, 2>>(input.doc, '$["odd key"].y[3]'))"#,
             "JSON_EXISTS(coalesce(input.doc, '{}'), '$.a.b')",
             "NOT JSON_EXISTS(input.doc, '$')",
         ] {
@@ -1866,31 +1941,31 @@ mod tests {
     fn array_of(element: ParseAsType, len: u32) -> ParseAsType {
         ParseAsType::Array {
             element: Box::new(element),
-            len: NonZeroU32::new(len).expect("test array lengths are positive"),
+            len: std::num::NonZeroU32::new(len).expect("test array lengths are positive"),
         }
     }
 
     #[test]
     fn parses_a_conversion_to_a_declared_list_type_in_any_letter_case() {
         assert_eq!(
-            parsed("input.readings AS VEC<F32>"),
+            parsed("CAST::<VEC<F32>>(input.readings)"),
             cast(field("readings"), vec_of(ParseAsType::F32))
         );
         assert_eq!(
-            parsed("input.readings as array<float32, 64>"),
+            parsed("cast::<array<float32, 64>>(input.readings)"),
             cast(field("readings"), array_of(ParseAsType::F32, 64))
         );
         // `ARRAY<F64, 64, 2>` is 64 arrays of two, and `>>` closes two lists.
         assert_eq!(
-            parsed("TRY_CAST(input.matrix AS ARRAY<F64, 64, 2>)"),
+            parsed("TRY_CAST::<ARRAY<F64, 64, 2>>(input.matrix)"),
             try_cast(field("matrix"), array_of(array_of(ParseAsType::F64, 2), 64))
         );
         assert_eq!(
-            parsed("Try_Cast(input.matrix as Vec<Vec<I32>>)"),
+            parsed("Try_Cast::<Vec<Vec<I32>>>(input.matrix)"),
             try_cast(field("matrix"), vec_of(vec_of(ParseAsType::I32)))
         );
         assert_eq!(
-            parsed("input.matrix AS VEC<ARRAY<BOOL, 2>>"),
+            parsed("CAST::<VEC<ARRAY<BOOL, 2>>>(input.matrix)"),
             cast(field("matrix"), vec_of(array_of(ParseAsType::Bool, 2)))
         );
     }
@@ -1899,7 +1974,7 @@ mod tests {
     fn a_list_conversion_binds_as_tightly_as_a_scalar_conversion() {
         // An operator after a list type applies to the converted value.
         assert_eq!(
-            parsed("input.left AS VEC<I64> = input.right"),
+            parsed("CAST::<VEC<I64>>(input.left) = input.right"),
             Expression::Binary {
                 operator: BinaryOperator::Equal,
                 left: Box::new(cast(field("left"), vec_of(ParseAsType::I64))),
@@ -1908,7 +1983,7 @@ mod tests {
         );
         // A comparison after a scalar type is still a comparison, not the start of a list type.
         assert_eq!(
-            parsed("input.low AS I64 < input.high"),
+            parsed("CAST::<I64>(input.low) < input.high"),
             Expression::Binary {
                 operator: BinaryOperator::LessThan,
                 left: Box::new(cast(field("low"), ParseAsType::I64)),
@@ -1917,25 +1992,26 @@ mod tests {
         );
         // The lengths of an argument's type end where the next argument begins.
         assert_eq!(
-            parsed("nth(input.pair AS ARRAY<F32, 2>, 0)"),
+            parsed("nth(CAST::<ARRAY<F32, 2>>(input.pair), 0)"),
             Expression::Call {
                 function: BuiltinFunctionName::parse("nth").expect("valid function name"),
                 arguments: vec![
                     cast(field("pair"), array_of(ParseAsType::F32, 2)),
                     Expression::Literal(Literal::I64(0)),
                 ],
+                result_type: None,
             }
         );
-        // Every postfix conversion but the last belongs to a tolerant conversion's operand.
+        // The inner conversion supplies the operand of the outer conversion.
         assert_eq!(
-            parsed("TRY_CAST(input.raw AS VEC<I64> AS ARRAY<STRING, 3>)"),
+            parsed("TRY_CAST::<ARRAY<STRING, 3>>(CAST::<VEC<I64>>(input.raw))"),
             try_cast(
                 cast(field("raw"), vec_of(ParseAsType::I64)),
                 array_of(ParseAsType::String, 3)
             )
         );
         assert_eq!(
-            parsed("input.raw AS VEC<I64> AS VEC<F64>"),
+            parsed("CAST::<VEC<F64>>(CAST::<VEC<I64>>(input.raw))"),
             cast(
                 cast(field("raw"), vec_of(ParseAsType::I64)),
                 vec_of(ParseAsType::F64)
@@ -1946,26 +2022,26 @@ mod tests {
     #[test]
     fn rejects_a_list_conversion_target_a_schema_field_could_not_declare() {
         for source in [
-            "input.raw AS VEC<I64",
-            "input.raw AS VEC",
-            "input.raw AS VEC<>",
-            "input.raw AS ARRAY<I64>",
-            "input.raw AS ARRAY<, 2>",
-            "input.raw AS ARRAY<I64, 0>",
-            "input.raw AS ARRAY<I64, -1>",
-            "input.raw AS ARRAY<I64, 2147483648>",
-            "input.raw AS ARRAY<I64, 2,>",
-            "input.raw AS LIST<I64>",
-            "TRY_CAST(input.raw AS VEC<I64>",
-            "TRY_CAST(input.raw AS ARRAY<I64, 2)",
-            "TRY_CAST(input.raw AS VEC<UNKNOWN>)",
+            "CAST::<VEC<I64>(input.raw)",
+            "CAST::<VEC>(input.raw)",
+            "CAST::<VEC<>>(input.raw)",
+            "CAST::<ARRAY<I64>>(input.raw)",
+            "CAST::<ARRAY<, 2>>(input.raw)",
+            "CAST::<ARRAY<I64, 0>>(input.raw)",
+            "CAST::<ARRAY<I64, -1>>(input.raw)",
+            "CAST::<ARRAY<I64, 2147483648>>(input.raw)",
+            "CAST::<ARRAY<I64, 2,>>(input.raw)",
+            "CAST::<LIST<I64>>(input.raw)",
+            "TRY_CAST::<VEC<I64>(input.raw)",
+            "TRY_CAST::<ARRAY<I64, 2)(input.raw)",
+            "TRY_CAST::<VEC<UNKNOWN>>(input.raw)",
         ] {
             assert!(
                 parse_expression(source).is_err(),
                 "`{source}` must be rejected"
             );
         }
-        let error = parse_expression("input.raw AS ARRAY<I64, 0>")
+        let error = parse_expression("CAST::<ARRAY<I64, 0>>(input.raw)")
             .expect_err("a zero-length array must be rejected");
         assert!(
             error
@@ -1978,12 +2054,12 @@ mod tests {
     #[test]
     fn a_rendered_list_conversion_reparses_to_the_same_expression() {
         for source in [
-            "input.readings AS VEC<F32>",
-            "TRY_CAST(input.matrix AS ARRAY<F64, 64, 2>)",
-            "TRY_CAST(input.matrix AS VEC<VEC<I32>>) AS VEC<ARRAY<U8, 2>>",
-            "nth(input.pair AS ARRAY<DATETIME, 2>, 0) AS STRING",
-            "input.left AS VEC<I64> IS NOT DISTINCT FROM input.right AS VEC<I64>",
-            "CASE WHEN input.flag THEN input.raw AS ARRAY<BYTES, 1> END",
+            "CAST::<VEC<F32>>(input.readings)",
+            "TRY_CAST::<ARRAY<F64, 64, 2>>(input.matrix)",
+            "CAST::<VEC<ARRAY<U8, 2>>>(TRY_CAST::<VEC<VEC<I32>>>(input.matrix))",
+            "CAST::<STRING>(nth(CAST::<ARRAY<DATETIME, 2>>(input.pair), 0))",
+            "CAST::<VEC<I64>>(input.left) IS NOT DISTINCT FROM CAST::<VEC<I64>>(input.right)",
+            "CASE WHEN input.flag THEN CAST::<ARRAY<BYTES, 1>>(input.raw) END",
         ] {
             let expression = parsed(source);
             let rendered = nervix_models::expression_to_plexus(&expression)
@@ -1995,12 +2071,12 @@ mod tests {
     #[test]
     fn a_rendered_tolerant_conversion_reparses_to_the_same_expression() {
         for source in [
-            "TRY_CAST(input.low + input.high AS STRING)",
-            "TRY_CAST(input.raw AS I64 AS STRING)",
-            "TRY_CAST(input.raw AS I64) AS U8",
-            "TRY_CAST(NOT input.flag AS BOOL AS I64)",
-            "-TRY_CAST(input.raw AS I64) * 2",
-            "TRY_CAST(CASE WHEN input.flag THEN input.raw AS I64 END AS STRING)",
+            "TRY_CAST(input.low + input.high)",
+            "TRY_CAST::<STRING>(PARSE::<I64>(input.raw))",
+            "CAST::<U8>(TRY_PARSE::<I64>(input.raw))",
+            "TRY_CAST::<I64>(NOT CAST::<BOOL>(input.flag))",
+            "-TRY_PARSE::<I64>(input.raw) * 2",
+            "TRY_CAST::<STRING>(CASE WHEN input.flag THEN PARSE::<I64>(input.raw) END)",
         ] {
             let expression = parsed(source);
             let rendered = nervix_models::expression_to_plexus(&expression)
@@ -2123,9 +2199,9 @@ mod tests {
             "CASE input.a WHEN 1 THEN 'one' ELSE 'other' END = 'one'",
             "case when input.a then 1 end > 0",
             "if input.flag then 1 else 2 end > 0",
-            "TRY_CAST(input.raw AS I64) IN (1, 2) AND input.c NOT IN ()",
-            "JSON_EXISTS(input.doc, '$.a') AND json_value(input.doc, '$.n' AS I64) > \
-             Try_Json_Value(input.doc, '$.m' AS VEC<I64>) IS NOT DISTINCT FROM NULL",
+            "TRY_PARSE::<I64>(input.raw) IN (1, 2) AND input.c NOT IN ()",
+            "JSON_EXISTS(input.doc, '$.a') AND json_value::<i64>(input.doc, '$.n') > \
+             Try_Json_Value::<VEC<I64>>(input.doc, '$.m') IS NOT DISTINCT FROM NULL",
             "udf::mask(input.a) = input.b",
         ] {
             assert!(
@@ -2140,6 +2216,7 @@ mod tests {
         let call = |function: &str, arguments: Vec<Expression>| Expression::Call {
             function: BuiltinFunctionName::parse(function).expect("test functions are valid names"),
             arguments,
+            result_type: None,
         };
         assert_eq!(
             read_at_every_entry_point("first(input.sum) > min(input.last, input.max)"),
@@ -2174,8 +2251,10 @@ mod tests {
             "leak",
             "sensitive",
             "invoke",
-            "as",
+            "cast",
             "try_cast",
+            "parse",
+            "try_parse",
             "json_value",
             "try_json_value",
             "json_exists",
@@ -2225,6 +2304,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn as_names_a_field_wherever_an_expression_writes_a_name() {
+        assert_eq!(
+            read_at_every_entry_point("as = 1"),
+            Some(binary(BinaryOperator::Equal, bare_field("as"), integer(1)))
+        );
+        assert_eq!(
+            read_at_every_entry_point("input.as = 1"),
+            Some(binary(BinaryOperator::Equal, field("as"), integer(1)))
+        );
     }
 
     fn duration(nanoseconds: i64) -> Expression {

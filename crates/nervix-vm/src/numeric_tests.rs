@@ -221,10 +221,11 @@ fn float_absolute_value_clears_the_sign_of_zero_and_fails_non_finite_operands() 
 }
 
 #[test]
-fn rounding_rounds_halves_away_from_zero_and_fails_only_non_finite_operands() {
-    let input = Float64Array::from(vec![2.5, -2.5, -0.4, f64::INFINITY, 1.5]);
+fn rounding_sends_halves_by_its_rule_and_fails_only_non_finite_operands() {
+    let input = Float64Array::from(vec![2.5, -2.5, -0.4, f64::INFINITY, 1.5, -0.5]);
 
-    let rounded = Rounding::Round.evaluate_floats(&input);
+    let rounded = Rounding::Nearest(Halves::AwayFromZero).evaluate_floats(&input);
+    let half_even = Rounding::Nearest(Halves::ToEven).evaluate_floats(&input);
     let ceiling = Rounding::Ceil.evaluate_floats(&input);
     let floor = Rounding::Floor.evaluate_floats(&input);
 
@@ -232,14 +233,24 @@ fn rounding_rounds_halves_away_from_zero_and_fails_only_non_finite_operands() {
     assert_eq!(rounded.column.value(1), -3.0);
     assert_eq!(rounded.column.value(2).to_bits(), (-0.0_f64).to_bits());
     assert_eq!(rounded.column.value(4), 2.0);
+    assert_eq!(rounded.column.value(5), -1.0);
+    assert_eq!(half_even.column.value(0), 2.0);
+    assert_eq!(half_even.column.value(1), -2.0);
+    assert_eq!(half_even.column.value(2).to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(half_even.column.value(4), 2.0);
+    assert_eq!(half_even.column.value(5).to_bits(), (-0.0_f64).to_bits());
     assert_eq!(ceiling.column.value(2).to_bits(), (-0.0_f64).to_bits());
     assert_eq!(floor.column.value(2), -1.0);
-    for checked in [&rounded, &ceiling, &floor] {
+    for checked in [&rounded, &half_even, &ceiling, &floor] {
         assert_eq!(failed_lanes(checked), [3]);
     }
     assert_eq!(
         Rounding::Floor.float_failure(),
         SideErrorReason::NonFiniteResult(FloatOperation::Floor)
+    );
+    assert_eq!(
+        Rounding::Nearest(Halves::ToEven).float_failure(),
+        SideErrorReason::NonFiniteResult(FloatOperation::RoundHalfEven)
     );
 }
 
@@ -253,14 +264,8 @@ fn float_comparison_follows_ieee_754_rather_than_the_total_order() {
     let at_least = Comparison::GtEq.evaluate(Operand::Column(&left), Operand::Column(&right));
     let less = Comparison::Lt.evaluate(Operand::Column(&left), Operand::Column(&right));
 
-    assert_eq!(
-        equal,
-        BooleanArray::from(vec![Some(false), Some(true), Some(false), None])
-    );
-    assert_eq!(
-        not_equal,
-        BooleanArray::from(vec![Some(true), Some(false), Some(true), None])
-    );
+    assert_eq!(equal, BooleanArray::from(vec![false, true, false, false]));
+    assert_eq!(not_equal, BooleanArray::from(vec![true, false, true, true]));
     assert_eq!(
         at_least,
         BooleanArray::from(vec![Some(false), Some(true), Some(false), None])
@@ -456,7 +461,7 @@ fn float_scalar_operands_keep_ieee_comparison_and_finite_checks() {
     let equal = Comparison::Eq.evaluate(Operand::Column(&column), Operand::Scalar(&scalar));
     assert_eq!(
         equal.iter().collect::<Vec<_>>(),
-        [Some(false), Some(false), None, Some(true)]
+        [Some(false), Some(false), Some(false), Some(true)]
     );
 
     let quotient =

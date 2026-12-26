@@ -23,18 +23,21 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Cancellation, ChargedBytes, Executor, MemoryClass, Reservation};
 use nervix_expiry_map::ExpiryMap;
-use nervix_models::Timestamp;
+use nervix_models::{DecimalType, Timestamp, i256};
 use nervix_primitives::sync::StdArc;
 
 use super::{
     DeduplicatorKey, PublishedDeduplicatorKey, ReorderKeyPart, ReplicatedDeduplicatorState,
     VmTypedArray,
     deduplicator::{
+        PublishedKeys,
         stored_view::{StoredKeyGroup, StoredKeyspaceView},
         write_deduplicator_snapshot,
     },
+    processor_key_columns::{
+        column_depth, count_key_part, masked_key_bytes, named_key_column, named_key_part,
+    },
     published_generation::Generation,
-    reorder_key_part,
     snapshot_staging::MappedArtifact,
 };
 use crate::runtime_schema::{RowsLayout, RuntimeRecordBatch, SectionEncoding};
@@ -44,7 +47,7 @@ use crate::runtime_schema::{RowsLayout, RuntimeRecordBatch, SectionEncoding};
 pub(crate) enum DeduplicatorArchiveError {
     #[error("the archived key schema does not end in a nanosecond seen_at column")]
     SeenAtColumn,
-    #[error("key {column} of a key does not have the type its DEDUPLICATE ON expression produces")]
+    #[error("key field at column {column} does not have its declared type")]
     KeyPart { column: usize },
     #[error("a key has {found} parts where its keyspace has {expected} key columns")]
     KeyArity { expected: usize, found: usize },
@@ -86,7 +89,7 @@ enum KeyspaceSource {
 
 #[derive(Debug, Clone)]
 struct PublishedKeyspace {
-    generation: StdArc<Generation<Vec<PublishedDeduplicatorKey>>>,
+    generation: StdArc<Generation<PublishedKeys>>,
 }
 
 impl CapturedDeduplicatorKeyspace {
@@ -95,7 +98,7 @@ impl CapturedDeduplicatorKeyspace {
         Self::from_generation(state.generations.load())
     }
 
-    fn from_generation(generation: StdArc<Generation<Vec<PublishedDeduplicatorKey>>>) -> Self {
+    fn from_generation(generation: StdArc<Generation<PublishedKeys>>) -> Self {
         Self {
             source: KeyspaceSource::Published(PublishedKeyspace { generation }),
         }
@@ -106,8 +109,10 @@ impl CapturedDeduplicatorKeyspace {
         executor: &Executor,
         revision: u64,
         payload: MappedArtifact,
+        schema: &ArrowSchema,
     ) -> error_stack::Result<Self, DeduplicatorArchiveError> {
-        let view = StoredKeyspaceView::open(executor, payload).await?;
+        let masked_widths = masked_key_widths(schema)?;
+        let view = StoredKeyspaceView::open(executor, payload, masked_widths).await?;
         Ok(Self {
             source: KeyspaceSource::Stored { revision, view },
         })
@@ -120,17 +125,30 @@ impl CapturedDeduplicatorKeyspace {
         }
     }
 
+    /// The branch lifetime the keys belong to. Absent for unparametrized work, and for a branch
+    /// that published no key.
+    pub(crate) fn incarnation(&self) -> Option<u64> {
+        match &self.source {
+            KeyspaceSource::Published(keys) => keys.generation.value.incarnation,
+            KeyspaceSource::Stored { view, .. } => view.incarnation(),
+        }
+    }
+
     pub(crate) fn key_count(&self) -> usize {
         match &self.source {
-            KeyspaceSource::Published(keys) => keys.generation.value.len(),
+            KeyspaceSource::Published(keys) => keys.generation.value.keys.len(),
             KeyspaceSource::Stored { view, .. } => view.count(),
         }
     }
 
-    pub(crate) fn groups(&self, limit: u64) -> Vec<Range<usize>> {
+    pub(crate) fn groups(
+        &self,
+        schema: &ArrowSchema,
+        limit: u64,
+    ) -> error_stack::Result<Vec<Range<usize>>, DeduplicatorArchiveError> {
         match &self.source {
-            KeyspaceSource::Published(keys) => keys.groups(limit),
-            KeyspaceSource::Stored { view, .. } => view.groups(limit),
+            KeyspaceSource::Published(keys) => keys.groups(limit, &masked_key_widths(schema)?),
+            KeyspaceSource::Stored { view, .. } => Ok(view.groups(limit)),
         }
     }
 
@@ -153,7 +171,10 @@ impl CapturedDeduplicatorKeyspace {
                         owner_bytes: 0,
                         _private: None,
                         revision: *revision,
-                        value: keys,
+                        value: PublishedKeys {
+                            incarnation: view.incarnation(),
+                            keys,
+                        },
                     }),
                 };
                 let encoded = keys.encode_group(executor, schema, 0..count).await;
@@ -164,15 +185,37 @@ impl CapturedDeduplicatorKeyspace {
     }
 }
 
+fn masked_key_widths(
+    schema: &ArrowSchema,
+) -> error_stack::Result<Vec<u64>, DeduplicatorArchiveError> {
+    let Some((_, fields)) = schema.fields().split_last() else {
+        return Err(Report::new(DeduplicatorArchiveError::SeenAtColumn));
+    };
+    fields
+        .iter()
+        .map(|field| {
+            masked_key_bytes(field.data_type())
+                .ok_or_else(|| Report::new(DeduplicatorArchiveError::Admission))
+        })
+        .collect()
+}
+
 impl PublishedKeyspace {
     /// Consecutive keys whose estimated Arrow payload stays within `limit`, oldest first. A key
     /// larger than the limit occupies a group of its own.
-    pub(crate) fn groups(&self, limit: u64) -> Vec<Range<usize>> {
+    fn groups(
+        &self,
+        limit: u64,
+        masked_widths: &[u64],
+    ) -> error_stack::Result<Vec<Range<usize>>, DeduplicatorArchiveError> {
         let mut groups = Vec::new();
         let mut start = 0;
         let mut bytes = 0_u64;
-        for (index, published) in self.generation.value.iter().enumerate() {
-            let key_bytes = published.key.estimated_bytes();
+        for (index, published) in self.generation.value.keys.iter().enumerate() {
+            let key_bytes = published
+                .key
+                .estimated_bytes(masked_widths)
+                .ok_or_else(|| Report::new(DeduplicatorArchiveError::Columns))?;
             let next = bytes.checked_add(key_bytes);
             let overruns = match next {
                 Some(next) => next > limit,
@@ -186,10 +229,10 @@ impl PublishedKeyspace {
             }
             bytes = next.unwrap_or(limit);
         }
-        if start < self.generation.value.len() {
-            groups.push(start..self.generation.value.len());
+        if start < self.generation.value.keys.len() {
+            groups.push(start..self.generation.value.keys.len());
         }
-        groups
+        Ok(groups)
     }
 
     /// The keys in `group` as one Arrow IPC stream of `schema`. Building the columns and writing
@@ -200,7 +243,7 @@ impl PublishedKeyspace {
         schema: &StdArc<ArrowSchema>,
         group: Range<usize>,
     ) -> error_stack::Result<ChargedBytes, DeduplicatorArchiveError> {
-        let Some(keys) = self.generation.value.get(group.clone()) else {
+        let Some(keys) = self.generation.value.keys.get(group.clone()) else {
             return Err(Report::new(DeduplicatorArchiveError::Columns));
         };
         let charge = Self::section_encoding(schema, keys)?;
@@ -220,18 +263,40 @@ impl PublishedKeyspace {
         keys: &[PublishedDeduplicatorKey],
     ) -> error_stack::Result<SectionEncoding, DeduplicatorArchiveError> {
         let too_large = || Report::new(DeduplicatorArchiveError::Admission);
-        let mut value_bytes = vec![0_u64; schema.fields().len()];
-        for published in keys {
-            for (column_bytes, part) in value_bytes.iter_mut().zip(published.key.parts()) {
-                *column_bytes = column_bytes
-                    .checked_add(part.value_bytes())
-                    .ok_or_else(too_large)?;
+        let mut counts = Vec::new();
+        let mut child_slots = 0_u64;
+        let Some((_seen_at, key_fields)) = schema.fields().split_last() else {
+            return Err(Report::new(DeduplicatorArchiveError::SeenAtColumn));
+        };
+        Self::check_key_arity(keys, key_fields.len())?;
+        for (column, field) in key_fields.iter().enumerate() {
+            let first = counts.len();
+            let end = first
+                .checked_add(column_depth(field.data_type()))
+                .ok_or_else(too_large)?;
+            counts.resize(end, (0_u64, 0_u64));
+            let field_counts = &mut counts[first..];
+            for published in keys {
+                count_key_part(
+                    field_counts,
+                    field.data_type(),
+                    &published.key.parts()[column],
+                )
+                .ok_or_else(too_large)?;
+            }
+            for &(elements, _) in &field_counts[1..] {
+                child_slots = child_slots.checked_add(elements).ok_or_else(too_large)?;
             }
         }
         let rows = u64::try_from(keys.len()).map_err(|_| too_large())?;
-        let layout = RowsLayout::for_scalar_columns(schema, rows, &value_bytes)
+        counts.push((rows, 0));
+        let layout = RowsLayout::for_counted_columns(schema, rows, &counts)
             .change_context(DeduplicatorArchiveError::Admission)?;
+        let child_ref = u64::try_from(std::mem::size_of::<&ReorderKeyPart>())
+            .assured("a pointer's size fits 64 bits");
+        let flattening = child_slots.checked_mul(child_ref).ok_or_else(too_large)?;
         let projection = layout.direct_projection_bytes().ok_or_else(too_large)?;
+        let projection = projection.checked_add(flattening).ok_or_else(too_large)?;
         let body = layout.body_bytes().ok_or_else(too_large)?;
         let framing = RuntimeRecordBatch::empty_snapshot_section_length(schema)
             .change_context(DeduplicatorArchiveError::Columns)?;
@@ -249,24 +314,17 @@ impl PublishedKeyspace {
         let keys = self
             .generation
             .value
+            .keys
             .get(range)
             .ok_or_else(|| Report::new(DeduplicatorArchiveError::Columns))?;
         let Some((_seen_at, key_fields)) = schema.fields().split_last() else {
             return Err(Report::new(DeduplicatorArchiveError::SeenAtColumn));
         };
-        for published in keys {
-            let found = published.key.parts().len();
-            if found != key_fields.len() {
-                return Err(Report::new(DeduplicatorArchiveError::KeyArity {
-                    expected: key_fields.len(),
-                    found,
-                }));
-            }
-        }
+        Self::check_key_arity(keys, key_fields.len())?;
         let mut columns = Vec::with_capacity(schema.fields().len());
         for (column, field) in key_fields.iter().enumerate() {
             let parts = keys.iter().map(|published| &published.key.parts()[column]);
-            let typed = ReorderKeyPart::typed_column(field.data_type(), parts, keys.len())
+            let typed = named_key_column(field.data_type(), parts, keys.len())
                 .change_context(DeduplicatorArchiveError::KeyPart { column })?;
             columns.push(typed);
         }
@@ -280,6 +338,22 @@ impl PublishedKeyspace {
             .change_context(DeduplicatorArchiveError::Columns)?;
         RuntimeRecordBatch::from_record_batch(StdArc::clone(schema), batch)
             .change_context(DeduplicatorArchiveError::Columns)
+    }
+
+    fn check_key_arity(
+        keys: &[PublishedDeduplicatorKey],
+        expected: usize,
+    ) -> error_stack::Result<(), DeduplicatorArchiveError> {
+        for published in keys {
+            let found = published.key.parts().len();
+            if found != expected {
+                return Err(Report::new(DeduplicatorArchiveError::KeyArity {
+                    expected,
+                    found,
+                }));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -295,26 +369,53 @@ fn restored_key_fixed_bytes() -> u64 {
 /// The most restore metadata converting an archived keyspace takes: `keys` keys of `parts` parts
 /// each, whose Arrow groups hold the bytes `groups` yields. Absent when it exceeds 64 bits.
 ///
-/// A key's entry and parts have one size whatever its values. Its text and byte values are copied
-/// out of the Arrow groups that hold them, so all of them together never exceed the groups, and one
-/// key's never exceed the largest of them.
+/// A key's entry and parts have one size whatever its values, the box a decimal field's value is
+/// held in included: it is wider than the 16 bytes a narrow decimal column gives the value, so the
+/// groups do not cover it. Its text and byte values are copied out of the Arrow groups that hold
+/// them, so all of them together never exceed the groups, and one key's never exceed the largest of
+/// them.
 pub(crate) fn restored_keyspace_bytes(
     keys: u64,
-    parts: usize,
+    schema: &ArrowSchema,
     groups: impl IntoIterator<Item = u64>,
 ) -> Option<u64> {
-    let part_bytes = parts.checked_mul(std::mem::size_of::<ReorderKeyPart>())?;
+    let (_, fields) = schema.fields().split_last()?;
+    let parts = fields.len();
+    let depth = fields
+        .iter()
+        .map(|field| column_depth(field.data_type()))
+        .max()
+        .unwrap_or(1);
+    let mut part_bytes = parts.checked_mul(std::mem::size_of::<ReorderKeyPart>())?;
+    for field in fields {
+        if DecimalType::of_arrow(field.data_type()).is_some() {
+            part_bytes = part_bytes.checked_add(std::mem::size_of::<i256>())?;
+        }
+    }
     let part_bytes = u64::try_from(part_bytes).ok()?;
     let key_bytes = restored_key_fixed_bytes().checked_add(part_bytes)?;
     let mut bytes = keys.checked_mul(key_bytes)?;
     let mut largest = 0_u64;
+    // A nested child with its own buffer costs at least one Arrow bit. A fixed-size list may
+    // have no buffer of its own, so cover a full chain of children for each such bit. Keep the
+    // original scalar bound when there are no nested fields.
+    let nested_parts_per_byte = if depth > 1 { depth.checked_mul(8)? } else { 0 };
+    let nested_parts_per_byte = u64::try_from(nested_parts_per_byte).ok()?;
+    let one_part = u64::try_from(std::mem::size_of::<ReorderKeyPart>()).ok()?;
+    let nested_bytes_per_byte = nested_parts_per_byte.checked_mul(one_part)?;
     for group in groups {
-        bytes = bytes.checked_add(group)?;
+        let resident = group.checked_mul(1_u64.checked_add(nested_bytes_per_byte)?)?;
+        bytes = bytes.checked_add(resident)?;
         largest = largest.max(group);
     }
-    let resolvers = super::deduplicator::streamed_snapshot_scratch_bytes(0, parts)?;
+    let nested_parts = usize::try_from(largest.checked_mul(nested_parts_per_byte)?).ok()?;
+    let resolvers =
+        super::deduplicator::streamed_snapshot_scratch_bytes(0, parts.checked_add(nested_parts)?)?;
     let resolvers = u64::try_from(resolvers).ok()?;
-    let encoded_entry = part_bytes.checked_add(largest)?.checked_add(resolvers)?;
+    let largest_entry = largest.checked_mul(1_u64.checked_add(nested_bytes_per_byte)?)?;
+    let encoded_entry = part_bytes
+        .checked_add(largest_entry)?
+        .checked_add(resolvers)?;
     bytes.checked_add(encoded_entry)
 }
 
@@ -397,7 +498,7 @@ impl ArchivedDeduplicatorKeys {
     }
 
     /// Admits one group's keys in row order, normalizing each column exactly as a branch task
-    /// normalizes the values its `DEDUPLICATE ON` expressions produce.
+    /// normalizes the fields its key program constructs.
     pub(crate) fn admit_group(
         &mut self,
         batch: &RecordBatch,
@@ -425,7 +526,7 @@ impl ArchivedDeduplicatorKeys {
             }
             let mut parts = Vec::with_capacity(typed.len());
             for array in &typed {
-                parts.push(reorder_key_part(array, row));
+                parts.push(named_key_part(array, row));
             }
             let key = DeduplicatorKey::new(parts);
             let key_bytes = key.resident_bytes();
@@ -433,7 +534,7 @@ impl ArchivedDeduplicatorKeys {
                 .checked_add(fixed_bytes)
                 .ok_or_else(|| Report::new(DeduplicatorArchiveError::Admission))?;
             self.charge_more(entry_bytes)?;
-            self.largest_parts = self.largest_parts.max(key.parts().len());
+            self.largest_parts = self.largest_parts.max(key.part_count());
             self.largest_key_bytes = self.largest_key_bytes.max(key_bytes);
             self.encoded_bound = self
                 .encoded_bound
@@ -461,14 +562,16 @@ impl ArchivedDeduplicatorKeys {
         self.charge_more(conversion)
     }
 
-    /// Stream the native keyspace checkpoint a deduplicator branch restores from into `output`,
-    /// converting one entry at a time.
+    /// Stream the native keyspace checkpoint a deduplicator branch of the lifetime `incarnation`
+    /// restores from into `output`, converting one entry at a time.
     pub(crate) fn write_checkpoint(
         &self,
+        incarnation: Option<u64>,
         output: &mut dyn Write,
         cancellation: &Cancellation,
     ) -> error_stack::Result<(), DeduplicatorArchiveError> {
         write_deduplicator_snapshot(
+            incarnation,
             self.recent_keys.iter(),
             self.largest_parts,
             output,
@@ -485,9 +588,9 @@ impl ArchivedDeduplicatorKeys {
 )]
 mod tests {
     use arrow_array::{
-        BinaryArray, BooleanArray, DurationNanosecondArray, Float32Array, Float64Array, Int8Array,
-        Int16Array, Int32Array, Int64Array, ListArray, StringArray, UInt8Array, UInt16Array,
-        UInt32Array, UInt64Array, types::Int64Type,
+        BinaryArray, BooleanArray, DurationNanosecondArray, FixedSizeListArray, Float32Array,
+        Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray, StringArray,
+        UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     };
     use arrow_schema::{DataType, Field, TimeUnit};
     use nervix_arbitrary::Entropy;
@@ -497,9 +600,14 @@ mod tests {
 
     use super::{super::deduplicator::decode_deduplicator_snapshot, *};
 
-    /// One of the key column types a `DEDUPLICATE ON` expression can produce.
-    fn generated_key_type(entropy: &mut Entropy<'_>) -> DataType {
-        match entropy.index(nonzero!(16_usize)) {
+    /// A key field type, bounded to two collection levels over any supported scalar.
+    fn generated_key_type(entropy: &mut Entropy<'_>, depth: usize) -> DataType {
+        let bound = if depth == 0 {
+            nonzero!(17_usize)
+        } else {
+            nonzero!(19_usize)
+        };
+        match entropy.index(bound) {
             0 => DataType::Int8,
             1 => DataType::Int16,
             2 => DataType::Int32,
@@ -515,7 +623,19 @@ mod tests {
             12 => DataType::Binary,
             13 => DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
             14 => DataType::Duration(TimeUnit::Nanosecond),
-            _ => DataType::List(StdArc::new(Field::new_list_field(DataType::Int64, true))),
+            15 => DataType::Decimal128(10, 2),
+            16 => DataType::Decimal256(40, 4),
+            index => {
+                let element = StdArc::new(Field::new_list_field(
+                    generated_key_type(entropy, depth - 1),
+                    true,
+                ));
+                if index == 17 {
+                    DataType::List(element)
+                } else {
+                    DataType::FixedSizeList(element, 2)
+                }
+            }
         }
     }
 
@@ -526,11 +646,14 @@ mod tests {
         Boolean(bool),
         Int64(i64),
         UInt64(u64),
+        Float32(u32),
         Float64(u64),
         Utf8(String),
         Bytes(Vec<u8>),
         Datetime(i64),
         Duration(i64),
+        List(Vec<ExactPart>),
+        Decimal(nervix_models::i256),
     }
 
     impl From<&ReorderKeyPart> for ExactPart {
@@ -540,11 +663,14 @@ mod tests {
                 ReorderKeyPart::Boolean(value) => Self::Boolean(*value),
                 ReorderKeyPart::Int64(value) => Self::Int64(*value),
                 ReorderKeyPart::UInt64(value) => Self::UInt64(*value),
+                ReorderKeyPart::Float32(OrderedFloat(value)) => Self::Float32(value.to_bits()),
                 ReorderKeyPart::Float64(OrderedFloat(value)) => Self::Float64(value.to_bits()),
                 ReorderKeyPart::Utf8(value) => Self::Utf8(value.clone()),
                 ReorderKeyPart::Bytes(value) => Self::Bytes(value.clone()),
                 ReorderKeyPart::Datetime(value) => Self::Datetime(*value),
                 ReorderKeyPart::Duration(value) => Self::Duration(*value),
+                ReorderKeyPart::List(values) => Self::List(values.iter().map(Self::from).collect()),
+                ReorderKeyPart::Decimal(value) => Self::Decimal(**value),
             }
         }
     }
@@ -579,7 +705,7 @@ mod tests {
         let mut fields = Vec::with_capacity(key_types.len() + 1);
         for (index, data_type) in key_types.iter().enumerate() {
             fields.push(Field::new(
-                nervix_backup::deduplicator_key_column(index),
+                format!("event_field_{index}"),
                 data_type.clone(),
                 true,
             ));
@@ -685,48 +811,109 @@ mod tests {
             DataType::Duration(TimeUnit::Nanosecond) => {
                 values!(DurationNanosecondArray, entropy.any_i64())
             }
-            DataType::List(_) => {
-                let mut lists = Vec::with_capacity(rows);
+            // Values well within their digits: below ten to the tenth for ten digits, and any 64-bit
+            // integer for forty.
+            DataType::Decimal128(_, _) => {
+                let mut values = Vec::with_capacity(rows);
                 for _ in 0..rows {
                     if entropy.flag() {
-                        lists.push(None);
+                        values.push(None);
                     } else {
-                        lists.push(Some(vec![Some(entropy.any_i64())]));
+                        values.push(Some(i128::from(entropy.any_i64() % 10_000_000_000)));
                     }
                 }
-                let array: ArrayRef =
-                    StdArc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(lists));
+                let array =
+                    arrow_array::Decimal128Array::from(values).with_data_type(data_type.clone());
+                let array: ArrayRef = StdArc::new(array);
                 array
+            }
+            DataType::Decimal256(_, _) => {
+                let mut values = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    if entropy.flag() {
+                        values.push(None);
+                    } else {
+                        values.push(Some(nervix_models::i256::from_i128(i128::from(
+                            entropy.any_i64(),
+                        ))));
+                    }
+                }
+                let array =
+                    arrow_array::Decimal256Array::from(values).with_data_type(data_type.clone());
+                let array: ArrayRef = StdArc::new(array);
+                array
+            }
+            DataType::List(field) => {
+                let mut offsets = vec![0_i32];
+                let mut nulls = arrow_buffer::NullBufferBuilder::new(rows);
+                let mut count = 0;
+                for _ in 0..rows {
+                    let valid = entropy.flag();
+                    nulls.append(valid);
+                    if valid {
+                        count += entropy.count(3);
+                    }
+                    offsets
+                        .push(i32::try_from(count).assured("bounded generated list offsets fit"));
+                }
+                let child = generated_column(entropy, field.data_type(), count);
+                StdArc::new(
+                    ListArray::try_new(
+                        field.clone(),
+                        arrow_buffer::OffsetBuffer::new(arrow_buffer::ScalarBuffer::from(offsets)),
+                        child,
+                        nulls.finish(),
+                    )
+                    .assured("generated lists match the field"),
+                )
+            }
+            DataType::FixedSizeList(field, width) => {
+                let mut nulls = arrow_buffer::NullBufferBuilder::new(rows);
+                for _ in 0..rows {
+                    nulls.append(entropy.flag());
+                }
+                let count = rows * usize::try_from(*width).assured("the fixture width is positive");
+                let child = generated_column(entropy, field.data_type(), count);
+                StdArc::new(
+                    FixedSizeListArray::try_new(field.clone(), *width, child, nulls.finish())
+                        .assured("generated fixed lists match the field"),
+                )
             }
             other => unreachable!("the generator only picks key types, not {other}"),
         }
     }
 
-    /// A keyspace as a branch task builds it: every row of the generated key columns normalized
-    /// by the task's own key normalization, a repeated key keeping its first sighting.
+    /// Build the keys through the production normalizer, keeping the original Arrow columns
+    /// independently to check normalization and reconstruction together.
     fn generated_keyspace(
         entropy: &mut Entropy<'_>,
         key_types: &[DataType],
-    ) -> ExpiryMap<DeduplicatorKey, Timestamp> {
+    ) -> (ExpiryMap<DeduplicatorKey, Timestamp>, Vec<ArrayRef>) {
         let rows = entropy.count(8);
-        let mut columns = Vec::with_capacity(key_types.len());
-        for data_type in key_types {
-            let column = generated_column(entropy, data_type, rows);
-            columns.push(
-                VmTypedArray::try_from_array_ref(column)
-                    .assured("every generated key type is a VM typed array"),
-            );
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(key_types.len());
+        columns.push(StdArc::new(UInt64Array::from(
+            (0..u64::try_from(rows).assured("the generated row count fits")).collect::<Vec<_>>(),
+        )));
+        for data_type in &key_types[1..] {
+            columns.push(generated_column(entropy, data_type, rows));
         }
+        let typed = columns
+            .iter()
+            .map(|column| {
+                VmTypedArray::try_from_array_ref(column.clone())
+                    .assured("every generated key type is a VM typed array")
+            })
+            .collect::<Vec<_>>();
         let mut keys = ExpiryMap::new();
         for row in 0..rows {
-            let mut parts = Vec::with_capacity(columns.len());
-            for column in &columns {
-                parts.push(reorder_key_part(column, row));
-            }
+            let parts = typed
+                .iter()
+                .map(|column| named_key_part(column, row))
+                .collect();
             let seen_at = Timestamp::from_unix_nanos(entropy.any_i64());
-            keys.insert(DeduplicatorKey::new(parts), seen_at);
+            assert!(keys.insert(DeduplicatorKey::new(parts), seen_at));
         }
-        keys
+        (keys, columns)
     }
 
     /// `keys` with `batch` admitted in one bulk job, as restore conversion admits a key group,
@@ -763,8 +950,12 @@ mod tests {
         charged_bytes: u64,
     }
 
-    /// `keys` converted into their checkpoint in one bulk job.
-    async fn converted(executor: &Executor, mut keys: ArchivedDeduplicatorKeys) -> Converted {
+    /// `keys` converted into the checkpoint of the branch lifetime `incarnation` in one bulk job.
+    async fn converted(
+        executor: &Executor,
+        mut keys: ArchivedDeduplicatorKeys,
+        incarnation: Option<u64>,
+    ) -> Converted {
         keys.admit_encoding()
             .assured("a bounded keyspace's conversion is admitted");
         let charge = executor
@@ -777,7 +968,7 @@ mod tests {
                 charge,
                 move |_charge, cancellation| {
                     let mut checkpoint = Vec::new();
-                    keys.write_checkpoint(&mut checkpoint, cancellation)
+                    keys.write_checkpoint(incarnation, &mut checkpoint, cancellation)
                         .assured("a restored keyspace streams");
                     assert!(
                         u64::try_from(checkpoint.len()).assured("a test checkpoint fits 64 bits")
@@ -803,7 +994,10 @@ mod tests {
     ) -> (ArchivedDeduplicatorKeys, Vec<u64>) {
         let mut restored = ArchivedDeduplicatorKeys::new(executor);
         let mut lengths = Vec::new();
-        for group in keyspace.groups(limit) {
+        for group in keyspace
+            .groups(schema, limit)
+            .assured("the keyspace groups")
+        {
             let bytes = keyspace
                 .encode_group(executor, schema, group)
                 .await
@@ -828,7 +1022,8 @@ mod tests {
     async fn mapped_keyspace(
         executor: &Executor,
         revision: u64,
-        keys: &[PublishedDeduplicatorKey],
+        keys: &PublishedKeys,
+        schema: &ArrowSchema,
     ) -> CapturedDeduplicatorKeyspace {
         let directory = tempfile::tempdir().assured("property staging directory opens");
         let staging = super::super::snapshot_staging::SnapshotStaging::new(
@@ -857,9 +1052,190 @@ mod tests {
             .into_mapped()
             .await
             .assured("the native view is admitted");
-        CapturedDeduplicatorKeyspace::stored(executor, revision, mapped)
+        CapturedDeduplicatorKeyspace::stored(executor, revision, mapped, schema)
             .await
             .assured("the current native keyspace opens")
+    }
+
+    #[nervix_primitives::test]
+    async fn missing_fixed_arrays_use_their_masked_width_in_each_archive_group() {
+        let items = StdArc::new(Field::new_list_field(DataType::Int64, false));
+        let schema = key_schema(&[DataType::UInt64, DataType::FixedSizeList(items, 4)]);
+        let mut keys = ExpiryMap::new();
+        for id in [1, 2] {
+            assert!(keys.insert(
+                DeduplicatorKey::new(vec![ReorderKeyPart::UInt64(id), ReorderKeyPart::Null]),
+                Timestamp::from_unix_nanos(123),
+            ));
+        }
+        let generation = StdArc::new(Generation {
+            owner_bytes: 0,
+            _private: None,
+            revision: 1,
+            value: PublishedKeys {
+                incarnation: None,
+                keys: ReplicatedDeduplicatorState::published_keys(&keys),
+            },
+        });
+        let executor = Executor::default();
+        let stored = mapped_keyspace(&executor, 1, &generation.value, &schema).await;
+        let published = CapturedDeduplicatorKeyspace::from_generation(generation);
+        for keyspace in [published, stored] {
+            assert_eq!(
+                keyspace.groups(&schema, 64).assured("groups fit"),
+                [0..1, 1..2]
+            );
+        }
+    }
+
+    /// A decimal column stores 16 or 32 bytes for each row, a missing value's included. A present
+    /// decimal counts the wider column's bytes, since a key part does not know its column's digits.
+    /// Each key here also counts 8 bytes for its first-seen time and 8 for its `U64`, so under 64
+    /// bytes two keys missing a narrow decimal (32 each) share a group and two missing a wide one
+    /// (48 each) do not.
+    #[nervix_primitives::test]
+    async fn decimal_keys_count_their_column_width_in_each_archive_group() {
+        for (decimal, expected) in [
+            (DataType::Decimal128(10, 2), vec![0..1, 1..2, 2..4]),
+            (DataType::Decimal256(40, 4), vec![0..1, 1..2, 2..3, 3..4]),
+        ] {
+            let schema = key_schema(&[DataType::UInt64, decimal]);
+            let price = |unscaled| {
+                ReorderKeyPart::Decimal(Box::new(nervix_models::i256::from_i128(unscaled)))
+            };
+            let mut keys = ExpiryMap::new();
+            for (id, part) in [
+                (1, price(1990)),
+                (2, price(-5)),
+                (3, ReorderKeyPart::Null),
+                (4, ReorderKeyPart::Null),
+            ] {
+                assert!(keys.insert(
+                    DeduplicatorKey::new(vec![ReorderKeyPart::UInt64(id), part]),
+                    Timestamp::from_unix_nanos(123),
+                ));
+            }
+            let generation = StdArc::new(Generation {
+                owner_bytes: 0,
+                _private: None,
+                revision: 1,
+                value: PublishedKeys {
+                    incarnation: None,
+                    keys: ReplicatedDeduplicatorState::published_keys(&keys),
+                },
+            });
+            let executor = Executor::default();
+            let stored = mapped_keyspace(&executor, 1, &generation.value, &schema).await;
+            let published = CapturedDeduplicatorKeyspace::from_generation(generation);
+            for keyspace in [published, stored] {
+                assert_eq!(keyspace.groups(&schema, 64).assured("groups fit"), expected);
+            }
+        }
+    }
+
+    /// A narrow decimal takes 16 bytes of its Arrow column and a 32-byte box of the restored key, so
+    /// the archive's groups alone do not cover a keyspace keyed by one.
+    #[nervix_primitives::test]
+    async fn keys_of_one_narrow_decimal_stay_within_their_conversion_bound() {
+        const KEYS: u64 = 2_000;
+        let schema = key_schema(&[DataType::Decimal128(10, 2)]);
+        let mut keys = ExpiryMap::new();
+        for unscaled in 0..KEYS {
+            let price = ReorderKeyPart::Decimal(Box::new(i256::from_i128(unscaled.into())));
+            let seen_at = i64::try_from(unscaled).assured("two thousand keys fit 64 bits");
+            assert!(keys.insert(
+                DeduplicatorKey::new(vec![price]),
+                Timestamp::from_unix_nanos(seen_at),
+            ));
+        }
+        let keyspace = CapturedDeduplicatorKeyspace::from_generation(StdArc::new(Generation {
+            owner_bytes: 0,
+            _private: None,
+            revision: 1,
+            value: PublishedKeys {
+                incarnation: None,
+                keys: ReplicatedDeduplicatorState::published_keys(&keys),
+            },
+        }));
+        let executor = executor();
+        let (restored, groups) =
+            archived_and_restored(&executor, &keyspace, &schema, 16 * 1024).await;
+        let charged = converted(&executor, restored, None).await.charged_bytes;
+        let most =
+            restored_keyspace_bytes(KEYS, &schema, groups).assured("a small keyspace has a bound");
+        assert!(
+            charged <= most,
+            "the conversion takes {charged} of {most} bytes"
+        );
+        let box_bytes =
+            u64::try_from(std::mem::size_of::<i256>()).assured("an integer's size fits 64 bits");
+        assert!(
+            charged > most - KEYS * box_bytes,
+            "the groups alone do not cover the keys' boxes"
+        );
+    }
+
+    #[test]
+    fn bolero_named_key_groups_reject_foreign_schema_fields() {
+        bolero::check!()
+            .with_iterations(64)
+            .with_max_len(16)
+            .for_each(|input| {
+                let mut entropy = Entropy::new(input);
+                let child = StdArc::new(Field::new_list_field(DataType::Int16, true));
+                let trail = DataType::List(StdArc::new(Field::new_list_field(
+                    DataType::FixedSizeList(child.clone(), 2),
+                    true,
+                )));
+                let schema = key_schema(&[DataType::Int16, trail]);
+                let mut fields = schema
+                    .fields()
+                    .iter()
+                    .map(|field| field.as_ref().clone())
+                    .collect::<Vec<_>>();
+                match entropy.index(nonzero!(4_usize)) {
+                    0 => fields[0] = fields[0].clone().with_name("unrelated_field"),
+                    1 => fields.swap(0, 1),
+                    2 => {
+                        fields[1] = fields[1].clone().with_data_type(DataType::List(StdArc::new(
+                            Field::new_list_field(DataType::FixedSizeList(child, 3), true),
+                        )))
+                    }
+                    _ => fields[2] = fields[2].clone().with_nullable(true),
+                }
+                let foreign = StdArc::new(ArrowSchema::new(fields));
+                let keyspace = one_key_keyspace(vec![
+                    ReorderKeyPart::Int64(i64::from(i8::from_le_bytes([entropy.byte()]))),
+                    ReorderKeyPart::List(vec![ReorderKeyPart::List(vec![
+                        ReorderKeyPart::Int64(1),
+                        ReorderKeyPart::Int64(2),
+                    ])]),
+                ]);
+                let executor = executor();
+                let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .assured("property runtime opens");
+                runtime.block_on(async {
+                    let before = executor.memory(MemoryClass::Bulk).reserved_bytes;
+                    let payload = keyspace
+                        .encode_group(&executor, &schema, 0..1)
+                        .await
+                        .assured("a valid group encodes under its named schema");
+                    let error = RuntimeRecordBatch::decode_arrow_snapshot_section(
+                        &executor, foreign, payload,
+                    )
+                    .await
+                    .expect_err("the foreign schema must be refused");
+                    assert!(
+                        error
+                            .current_context()
+                            .to_string()
+                            .contains("schema does not match")
+                    );
+                    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, before);
+                });
+            });
     }
 
     #[test]
@@ -875,34 +1251,49 @@ mod tests {
                 let executor = executor();
                 let mut entropy = Entropy::new(input);
                 let column_count = entropy.positive_count(nonzero!(4_usize));
-                let mut key_types = Vec::with_capacity(column_count);
+                let mut key_types = Vec::with_capacity(column_count + 1);
+                key_types.push(DataType::UInt64);
                 for _ in 0..column_count {
-                    key_types.push(generated_key_type(&mut entropy));
+                    key_types.push(generated_key_type(&mut entropy, 2));
                 }
-                let keys = generated_keyspace(&mut entropy, &key_types);
+                let (keys, source) = generated_keyspace(&mut entropy, &key_types);
                 let revision = entropy.any_u64();
+                let incarnation = entropy.flag().then(|| entropy.any_u64());
                 let limit = entropy.between(1..=96);
                 let generation = StdArc::new(Generation {
                     owner_bytes: 0,
                     _private: None,
                     revision,
-                    value: ReplicatedDeduplicatorState::published_keys(&keys),
+                    value: PublishedKeys {
+                        incarnation,
+                        keys: ReplicatedDeduplicatorState::published_keys(&keys),
+                    },
                 });
                 let keyspace =
                     CapturedDeduplicatorKeyspace::from_generation(StdArc::clone(&generation));
                 assert_eq!(keyspace.revision(), revision);
+                assert_eq!(keyspace.incarnation(), incarnation);
                 assert_eq!(keyspace.key_count(), keys.len());
 
-                let groups = keyspace.groups(limit);
+                let schema = key_schema(&key_types);
+                let widths = masked_key_widths(&schema).assured("bounded masks fit");
+                let groups = keyspace
+                    .groups(&schema, limit)
+                    .assured("the keyspace groups");
                 let mut next = 0;
                 for group in &groups {
                     assert_eq!(group.start, next, "groups cover the keys in order");
                     assert!(group.end > group.start, "no group is empty");
                     if group.len() > 1 {
                         let mut bytes = 0_u64;
-                        for published in &generation.value[group.clone()] {
+                        for published in &generation.value.keys[group.clone()] {
                             bytes = bytes
-                                .checked_add(published.key.estimated_bytes())
+                                .checked_add(
+                                    published
+                                        .key
+                                        .estimated_bytes(&widths)
+                                        .assured("a bounded generated key has the declared fields"),
+                                )
                                 .assured("a few bounded keys stay far below u64::MAX bytes");
                         }
                         assert!(
@@ -914,13 +1305,30 @@ mod tests {
                 }
                 assert_eq!(next, keys.len(), "groups cover every key");
 
-                let schema = key_schema(&key_types);
                 let (conversion, group_lengths) = runtime.block_on(async {
-                    let stored = mapped_keyspace(&executor, revision, &generation.value).await;
+                    let stored =
+                        mapped_keyspace(&executor, revision, &generation.value, &schema).await;
                     assert_eq!(stored.revision(), keyspace.revision());
+                    assert_eq!(stored.incarnation(), incarnation);
                     assert_eq!(stored.key_count(), keyspace.key_count());
-                    assert_eq!(stored.groups(limit), groups);
+                    assert_eq!(
+                        stored
+                            .groups(&schema, limit)
+                            .assured("the stored keyspace groups"),
+                        groups
+                    );
                     for group in &groups {
+                        let projection = match &keyspace.source {
+                            KeyspaceSource::Published(published) => published,
+                            _ => unreachable!("the fixture captured a publication"),
+                        };
+                        let columns = projection
+                            .key_batch(&schema, group.clone())
+                            .assured("a generated key group has every declared column");
+                        for (index, column) in source.iter().enumerate() {
+                            let expected = column.slice(group.start, group.len());
+                            assert_eq!(columns.batch().column(index).to_data(), expected.to_data());
+                        }
                         let resident = keyspace
                             .encode_group(&executor, &schema, group.clone())
                             .await
@@ -939,7 +1347,7 @@ mod tests {
                     let (restored, lengths) =
                         archived_and_restored(&executor, &keyspace, &schema, limit).await;
                     assert_eq!(restored.len(), keys.len());
-                    (converted(&executor, restored).await, lengths)
+                    (converted(&executor, restored, incarnation).await, lengths)
                 });
                 let Converted {
                     checkpoint,
@@ -947,7 +1355,7 @@ mod tests {
                 } = conversion;
                 let most = restored_keyspace_bytes(
                     u64::try_from(keys.len()).assured("a few keys fit 64 bits"),
-                    key_types.len(),
+                    &schema,
                     group_lengths,
                 )
                 .assured("a bounded keyspace's conversion fits 64 bits");
@@ -964,8 +1372,14 @@ mod tests {
                 let decoded = decode_deduplicator_snapshot(&checkpoint)
                     .assured("a restored checkpoint decodes as a keyspace");
                 assert_eq!(
-                    exact_keys(&ReplicatedDeduplicatorState::published_keys(&decoded)),
-                    exact_keys(&generation.value),
+                    decoded.incarnation, incarnation,
+                    "the restored keys belong to the archived branch lifetime"
+                );
+                assert_eq!(
+                    exact_keys(&ReplicatedDeduplicatorState::published_keys(
+                        &decoded.recent_keys
+                    )),
+                    exact_keys(&generation.value.keys),
                     "every key, its order, its exact parts and its seen_at survive the archive"
                 );
                 assert_eq!(
@@ -985,7 +1399,10 @@ mod tests {
                 owner_bytes: 0,
                 _private: None,
                 revision: 1,
-                value: ReplicatedDeduplicatorState::published_keys(&keys),
+                value: PublishedKeys {
+                    incarnation: None,
+                    keys: ReplicatedDeduplicatorState::published_keys(&keys),
+                },
             }),
         }
     }
@@ -1008,6 +1425,8 @@ mod tests {
             DataType::Binary,
             DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
             DataType::Duration(TimeUnit::Nanosecond),
+            DataType::Decimal128(10, 2),
+            DataType::Decimal256(40, 4),
             DataType::List(StdArc::new(Field::new_list_field(DataType::Int64, true))),
         ];
         let schema = key_schema(&key_types);
@@ -1027,6 +1446,8 @@ mod tests {
             ReorderKeyPart::Bytes(vec![255; 32 * 1024 + 3]),
             ReorderKeyPart::Datetime(7),
             ReorderKeyPart::Duration(9),
+            ReorderKeyPart::Decimal(Box::new(i256::from_i128(-1_999))),
+            ReorderKeyPart::Decimal(Box::new(i256::from_i128(199_999))),
             ReorderKeyPart::Null,
         ]);
         assert_key_section_charge(&keyspace, &schema, 0..1);
@@ -1055,9 +1476,11 @@ mod tests {
 
         use crate::{runtime_schema::write_ipc_stream, test_allocator::peak_of};
 
-        let charge =
-            PublishedKeyspace::section_encoding(schema, &keyspace.generation.value[group.clone()])
-                .assured("the key section has an addressable charge");
+        let charge = PublishedKeyspace::section_encoding(
+            schema,
+            &keyspace.generation.value.keys[group.clone()],
+        )
+        .assured("the key section has an addressable charge");
         let executor = executor();
         let section = executor
             .try_reserve(MemoryClass::Bulk, charge.encoded)
@@ -1137,7 +1560,7 @@ mod tests {
                 )))]
             ),
             DeduplicatorArchiveError::KeyPart { column: 0 },
-            "a list column only ever holds null parts"
+            "a scalar is refused in a list column"
         );
         assert_eq!(
             key_batch_error(
@@ -1162,7 +1585,7 @@ mod tests {
 
     fn archived_batch(keys: ArrayRef, seen_at: ArrayRef) -> RecordBatch {
         let schema = StdArc::new(ArrowSchema::new(vec![
-            Field::new("key_0", keys.data_type().clone(), true),
+            Field::new("event_field", keys.data_type().clone(), true),
             Field::new("seen_at", seen_at.data_type().clone(), true),
         ]));
         RecordBatch::try_new(schema, vec![keys, seen_at]).assured("the test columns align")
@@ -1216,10 +1639,10 @@ mod tests {
         let (restored, admitted) =
             admit_into(&executor, fresh(), archived_batch(keys, seen_at)).await;
         admitted.assured("distinct keys with their times are admitted");
-        let converted = converted(&executor, restored).await;
+        let converted = converted(&executor, restored, None).await;
         let decoded = decode_deduplicator_snapshot(&converted.checkpoint)
             .assured("a restored checkpoint decodes");
-        let published = ReplicatedDeduplicatorState::published_keys(&decoded);
+        let published = ReplicatedDeduplicatorState::published_keys(&decoded.recent_keys);
         assert_eq!(
             exact_keys(&published),
             vec![

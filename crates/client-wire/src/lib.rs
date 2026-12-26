@@ -33,8 +33,11 @@ use generated::nervix::session as wire;
 
 mod backup;
 mod choice;
+mod cluster_status;
+pub use cluster_status::cluster_status_json;
 mod codec;
 mod command;
+mod command_reads;
 mod command_reports;
 mod common;
 mod consumer;
@@ -53,6 +56,7 @@ mod limits;
 mod operation;
 mod producer;
 mod progress;
+mod refused_open;
 mod reply;
 mod request;
 mod resource;
@@ -62,8 +66,10 @@ mod row_batch;
 mod row_text;
 mod server;
 mod session_opened;
+mod state_change;
 mod state_inspection;
 mod state_rows;
+mod submission_rows;
 mod subscription;
 mod transaction;
 mod transfer;
@@ -103,8 +109,8 @@ pub use domain_clock::{
     DomainClockDetachOutcome, DomainClockObserved, DomainClockTicked,
 };
 pub use event::{
-    Leadership, LeadershipObserved, NoticeKind, NoticeLevel, ServerNotice, SessionEndReason,
-    SessionEnding,
+    LeaderWriteReady, Leadership, LeadershipObserved, NoticeKind, NoticeLevel, ServerNotice,
+    SessionEndReason, SessionEnding,
 };
 pub use frame::{
     BackupDownloadFrame, BackupDownloadRequestFrame, ClientFrame, EncodedFrame, FrameError,
@@ -120,6 +126,7 @@ pub use producer::{
     ProducerEnded, ProducerId, ProducerOpened, SubmissionOutcome, SubmitBatchRequest,
 };
 pub use progress::{ProgressInterval, RequestProgress};
+pub use refused_open::{RefusalRecovery, RefusedOpenAvailable, RefusedOpenKind};
 pub use reply::{
     CancelOutcome, CancelState, CancellationStage, InspectionOutcome, RequestCancelled,
     RequestRejected, RequestRejection, SubscribeDisposition, SubscribeOutcome, SubscriptionOpened,
@@ -137,11 +144,12 @@ pub use restore::{
     RestoreUploadFailure,
 };
 pub use row::{
-    CellView, CellWriter, CellsView, EmptyBranchKey, RowBatchView, RowConformanceError,
-    RowLocation, RowParametrization, RowSchema,
+    CellView, CellWriter, CellsView, DecimalCellView, EmptyBranchKey, RowBatchView,
+    RowConformanceError, RowLocation, RowParametrization, RowSchema,
 };
 pub use server::{Reply, ReplyBody, ReplyBodyKind, ReplyDelivery, ServerEvent, ServerMessage};
 pub use session_opened::{SessionOpened, SessionOpeningError, SessionPacing};
+pub use submission_rows::{SubmissionRowsAssembly, SubmissionRowsPart, SubmissionRowsParts};
 pub use subscription::{
     RowsSkippedCause, SubscriptionDeliveryLost, SubscriptionEndReason, SubscriptionEnded,
     SubscriptionHandle, SubscriptionRows, SubscriptionRowsEncoder, SubscriptionRowsSkipped,

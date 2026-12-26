@@ -46,6 +46,26 @@ pub(super) struct EmitterUnit<'a> {
     pub(super) codec: Option<&'a Arc<CompiledCodec>>,
 }
 
+/// Proves at compile time that a composed emitter connector exposes the exact same declaration
+/// that the vocabulary reaches through its `ConnectorKind`.
+const fn assert_emitter_declarations<C: nervix_connector::EmitterConnector>() {
+    assert!(
+        C::DEFINED_NAMES.const_eq(&nervix_models::defined_names(C::KIND.connector())),
+        "composed emitter connector declarations must match the vocabulary declaration for its \
+         connector"
+    );
+}
+
+/// Proves at compile time that a composed pooled client exposes the exact same declaration that
+/// the vocabulary reaches through its `ConnectorKind`.
+const fn assert_pooled_client_declarations<K: PooledClient>() {
+    assert!(
+        K::DEFINED_NAMES.const_eq(&nervix_models::defined_names(K::CONNECTOR)),
+        "composed pooled client declarations must match the vocabulary declaration for its \
+         connector"
+    );
+}
+
 impl EmitterUnit<'_> {
     /// The handle of a connector whose entity shares `client`, with the lease this host takes for
     /// it within the bounds of `pool`.
@@ -54,6 +74,9 @@ impl EmitterUnit<'_> {
         client: &EmitterClientSpec,
         pool: nervix_models::ClientPoolBounds,
     ) -> EmitterRuntimeResult<EmitterHost> {
+        const {
+            assert_pooled_client_declarations::<K>();
+        }
         let lease = self.context.lease_pooled_client::<K>(client, pool).await?;
         Ok(self.context.emitter_host_leasing(lease))
     }
@@ -182,9 +205,10 @@ where
 
 /// How the entity of `P` declares the body of its emitters.
 const fn declared_body<P: EmitterComposition>() -> EmitterBodyForm {
-    <P::Connector as nervix_connector::EmitterConnector>::KIND
-        .capabilities()
-        .body
+    nervix_models::EmitterEntityCapabilities::of(
+        <P::Connector as nervix_connector::EmitterConnector>::KIND,
+    )
+    .body
 }
 
 /// A start plan whose statement maps its columns in `VALUES`.
@@ -211,6 +235,7 @@ where
         emitter: &unit.context.emitter,
         mapping: plan.mapping(),
         input_schema: unit.input_schema.arrow_schema(),
+        input_sensitivity: unit.input_schema.vm_sensitivity(),
         udfs: unit.context.udfs.as_ref(),
     })
     .change_context(EmitterRuntimeError::InitializeConnector)
@@ -291,6 +316,9 @@ where
     ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>> {
         use nervix_connector::EmitterConnector as _;
 
+        const {
+            assert_emitter_declarations::<P::Connector>();
+        }
         let input = P::Input::prepare(self, unit)?;
         let host = self.host(unit).await?;
         let plan = self

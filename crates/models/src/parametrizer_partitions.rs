@@ -1,8 +1,9 @@
 //! Parametrizer partition declarations and the concrete layouts resolved before execution.
 //!
 //! Layer: vocabulary.
-//! - **Owns.** Direct and inherited declarations, resolved nonzero layouts, and the division of
-//!   a parametrizer's `MAX BRANCHES` into the shares of a layout's partitions.
+//! - **Owns.** Direct and inherited declarations, their kinds and what each kind writes, resolved
+//!   nonzero layouts, and the division of a parametrizer's `MAX BRANCHES` into the shares of a
+//!   layout's partitions.
 //! - **Depends on.** Execution unit identities, scalar counts and archive/serialization traits.
 //! - **Must not know.** Grammar, external brokers, registry decisions or runtime records.
 
@@ -20,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use crate::{PartitionSeed, Unit, UnitKind};
 
 /// The partitioning a parametrizer declaration requests. Inherited counts and their external
-/// grouping are resolved from a committed topology before execution units are started.
+/// grouping are resolved from a committed topology before execution units are started. Its
+/// [`ParametrizerPartitionsKind`] names the declaration without the count it writes.
 #[derive(
     Debug,
     Clone,
@@ -32,7 +34,9 @@ use crate::{PartitionSeed, Unit, UnitKind};
     Archive,
     RkyvSerialize,
     RkyvDeserialize,
+    strum::EnumDiscriminants,
 )]
+#[strum_discriminants(name(ParametrizerPartitionsKind), derive(strum::EnumIter))]
 pub enum ParametrizerPartitions {
     Direct(NonZeroU16),
     Inherited,
@@ -68,6 +72,40 @@ impl std::fmt::Display for ParametrizerPartitions {
             Self::Direct(count) => write!(formatter, "{count}"),
             Self::Inherited => formatter.write_str("INHERITED"),
             Self::InheritedGrouped(count) => write!(formatter, "{count} INHERITED"),
+        }
+    }
+}
+
+/// What a declaration of each kind writes, so that a reader offering the kinds before a count is
+/// chosen, such as the web console's parametrizer form, keeps no table of its own.
+impl ParametrizerPartitionsKind {
+    /// Whether a declaration of this kind writes its partition count: `PARTITIONS <count>` and
+    /// `PARTITIONS <count> INHERITED` do, while `PARTITIONS INHERITED` counts the transport
+    /// partitions observed after the commit.
+    pub const fn writes_count(self) -> bool {
+        matches!(self, Self::Direct | Self::InheritedGrouped)
+    }
+
+    /// The declaration of this kind as a statement writes it after `PARTITIONS`, with `<count>`
+    /// standing for the count it writes.
+    pub const fn choice(self) -> &'static str {
+        match self {
+            Self::Direct => "<count>",
+            Self::Inherited => "INHERITED",
+            Self::InheritedGrouped => "<count> INHERITED",
+        }
+    }
+
+    /// The declaration of this kind. A kind that writes a count takes it from `count`, which the
+    /// inherited kind never calls, so a count it would refuse cannot refuse that declaration.
+    pub fn declare<C>(
+        self,
+        count: impl FnOnce() -> error_stack::Result<NonZeroU16, C>,
+    ) -> error_stack::Result<ParametrizerPartitions, C> {
+        match self {
+            Self::Direct => Ok(ParametrizerPartitions::Direct(count()?)),
+            Self::Inherited => Ok(ParametrizerPartitions::Inherited),
+            Self::InheritedGrouped => Ok(ParametrizerPartitions::InheritedGrouped(count()?)),
         }
     }
 }
@@ -164,6 +202,29 @@ impl ResolvedParametrizerPartitions {
                 .assured("a remainder modulo a 16-bit count is below that count"),
         )
     }
+
+    /// Whether a key this layout gives to `unit` can be one that `next` gives to `target`.
+    ///
+    /// Each layout places a key by the remainder its seed leaves when it is divided by the number
+    /// of partitions. Two remainders belong to one seed exactly when they agree in the greatest
+    /// common divisor of the two numbers.
+    pub fn may_move(self, unit: Unit, next: Self, target: Unit) -> bool {
+        let mut shared = u32::from(self.count().get());
+        let mut divisor = u32::from(next.count().get());
+        while divisor != 0 {
+            (shared, divisor) = (divisor, shared % divisor);
+        }
+        Self::remainder(unit) % shared == Self::remainder(target) % shared
+    }
+
+    /// The remainder the seeds of the keys of `unit` leave: its partition number, and none for the
+    /// one unit of a parametrizer that divides nothing.
+    fn remainder(unit: Unit) -> u32 {
+        match unit.kind() {
+            crate::UnitKind::Partition(index) => index,
+            crate::UnitKind::Single | crate::UnitKind::Instance(_) => 0,
+        }
+    }
 }
 
 /// A parametrizer's `MAX BRANCHES` divided among the partitions of a resolved layout.
@@ -214,11 +275,21 @@ impl BranchShares {
     /// The share of the partition numbered `index` from zero, or none for an index the layout has
     /// no partition for.
     pub fn of_partition(self, index: u32) -> Option<NonZeroU64> {
+        let count = self.partitions.count();
+        Self::partition_share(index, count, || Self::division(self.total, count))
+    }
+
+    /// Resolve the share for an index, dividing the total only for indices the layout holds.
+    fn partition_share(
+        index: u32,
+        count: NonZeroU16,
+        divide: impl FnOnce() -> BranchDivision,
+    ) -> Option<NonZeroU64> {
         let index = u64::from(index);
-        if index >= u64::from(self.partitions.count().get()) {
+        if index >= u64::from(count.get()) {
             return None;
         }
-        let division = self.division();
+        let division = divide();
         let share = if index < division.remainder {
             division.quotient.checked_add(1).assured(
                 "a partition holds one branch above the quotient only while the division leaves a \
@@ -234,12 +305,20 @@ impl BranchShares {
     /// partition holds the whole total, and `Partition(i)` holds partition `i`'s share. A unit the
     /// layout does not schedule holds no share of it.
     pub fn of_unit(self, unit: Unit) -> Option<NonZeroU64> {
+        self.unit_share(unit, |index| self.of_partition(index))
+    }
+
+    fn unit_share(
+        self,
+        unit: Unit,
+        partition_share: impl FnOnce(u32) -> Option<NonZeroU64>,
+    ) -> Option<NonZeroU64> {
         if !self.partitions.schedules(unit) {
             return None;
         }
         match unit.kind() {
             UnitKind::Single => Some(self.total),
-            UnitKind::Partition(index) => self.of_partition(index),
+            UnitKind::Partition(index) => partition_share(index),
             UnitKind::Instance(_) => None,
         }
     }
@@ -266,11 +345,15 @@ impl BranchShares {
     /// hold one branch more than the rest, so there are at most two groups, and one when every
     /// partition holds the same share.
     pub fn groups(self) -> Vec<BranchShareGroup> {
-        let count = u32::from(self.partitions.count().get());
+        let count = self.partitions.count();
+        Self::grouped_shares(count, Self::division(self.total, count))
+    }
+
+    fn grouped_shares(count: NonZeroU16, division: BranchDivision) -> Vec<BranchShareGroup> {
+        let count = u32::from(count.get());
         let last = count
             .checked_sub(1)
             .assured("a resolved layout has at least one partition");
-        let division = self.division();
         if division.quotient == 0 || division.remainder == 0 {
             return vec![BranchShareGroup {
                 share: Self::at_least_one(division.quotient),
@@ -299,11 +382,13 @@ impl BranchShares {
         ]
     }
 
-    fn division(self) -> BranchDivision {
-        let partitions = u64::from(self.partitions.count().get());
+    /// Euclidean division uses the declared total and the positive count without adjustment.
+    fn division(total: NonZeroU64, count: NonZeroU16) -> BranchDivision {
+        let total = total.get();
+        let partitions = u64::from(count.get());
         BranchDivision {
-            quotient: self.total.get() / partitions,
-            remainder: self.total.get() % partitions,
+            quotient: total / partitions,
+            remainder: total % partitions,
         }
     }
 
@@ -343,3 +428,6 @@ impl std::fmt::Display for BranchShares {
 #[cfg(test)]
 #[path = "parametrizer_partitions_tests.rs"]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs;

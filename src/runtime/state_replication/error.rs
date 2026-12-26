@@ -13,6 +13,7 @@
 use nervix_models::ConnectorKind;
 
 use super::*;
+use crate::runtime::state_checkpoint_transfer::CheckpointTransferError;
 
 #[derive(Debug, Error)]
 pub(crate) enum StateReplicationError {
@@ -77,16 +78,6 @@ pub(crate) enum StateReplicationError {
     ReplaceKafkaOffsets { placement: RuntimeStatePlacement },
     #[error("this node no longer holds the lifetime or ownership of {placement}")]
     Superseded { placement: RuntimeStatePlacement },
-    #[error(
-        "the schedule assigns {assigned} replicas to {placement}, but lsm {lsm} was captured for \
-         {required}"
-    )]
-    ReplicaPlanShrunk {
-        placement: RuntimeStatePlacement,
-        lsm: u64,
-        required: usize,
-        assigned: usize,
-    },
 }
 
 impl StateReplicationError {
@@ -95,15 +86,24 @@ impl StateReplicationError {
         matches!(self, Self::Persist { .. })
     }
 
-    /// Whether the state's authority refused the operation, rather than failing it: a peer that is
-    /// not the state's authority, or this node after the state's lifetime or ownership moved on.
-    pub(crate) const fn is_authority_rejection(&self) -> bool {
+    /// Whether a replica's synchronization that failed with `report` ends its part in the
+    /// placement's offers: a copy that arrived damaged, whose length or digest differs from what
+    /// the owner described, or one this node's store failed to take, which refuses every later
+    /// write. Neither is fetched again, so the replica tells the owner it is not ready.
+    pub(crate) fn declines_later_offers(report: &Report<Self>) -> bool {
+        if report.current_context().is_local_persistence()
+            || report.downcast_ref::<RuntimePersistenceError>().is_some()
+        {
+            return true;
+        }
         matches!(
-            self,
-            Self::RemoteFailure {
-                failure: nervix_interconnect::RemoteOperationFailure::Rejected { .. },
-                ..
-            } | Self::Superseded { .. }
+            report.downcast_ref::<CheckpointTransferError>(),
+            Some(
+                CheckpointTransferError::StreamLength { .. }
+                    | CheckpointTransferError::ExcessBytes { .. }
+                    | CheckpointTransferError::Truncated { .. }
+                    | CheckpointTransferError::DigestMismatch { .. }
+            )
         )
     }
 
@@ -130,6 +130,7 @@ mod tests {
     fn connector_diagnostics_name_the_replicated_kafka_start_and_offset() {
         let unit = Unit::try_from(UnitKind::Instance(2)).expect("instance 2 is representable");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain("shop"),
             state: RuntimeState::KafkaOffset,
             kind: ModelKind::Ingestor,
@@ -166,5 +167,64 @@ mod tests {
             .to_string(),
             expected
         );
+    }
+
+    /// A replica declines later offers only for a failure that fetching again cannot clear: its
+    /// own store refusing the write, or a copy that arrived damaged. A copy that is not where it
+    /// was described, or a refusal by the owner, is answered by the owner's next offer instead.
+    #[test]
+    fn only_a_store_failure_or_a_damaged_copy_declines_later_offers() {
+        let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+            domain: domain("shop"),
+            state: RuntimeState::KafkaOffset,
+            kind: ModelKind::Ingestor,
+            identifier: named("source"),
+            unit: Unit::try_from(UnitKind::Instance(0)).expect("instance 0 is representable"),
+            branch_key: None,
+        };
+        let request = || StateReplicationError::Request {
+            target: named("owner"),
+            placement: placement.clone(),
+        };
+        let transfer = |error: CheckpointTransferError| {
+            StateReplicationError::declines_later_offers(
+                &Report::new(error).change_context(request()),
+            )
+        };
+
+        assert!(StateReplicationError::declines_later_offers(&Report::new(
+            StateReplicationError::Persist {
+                placement: placement.clone(),
+                lsm: 3,
+            }
+        )));
+        assert!(StateReplicationError::declines_later_offers(
+            &Report::new(RuntimePersistenceError::ReadValue).change_context(request())
+        ));
+        assert!(transfer(CheckpointTransferError::StreamLength {
+            lsm: 3,
+            described: 10,
+            opened: 9,
+        }));
+        assert!(transfer(CheckpointTransferError::ExcessBytes {
+            lsm: 3,
+            described: 10,
+        }));
+        assert!(transfer(CheckpointTransferError::Truncated {
+            lsm: 3,
+            described: 10,
+            received: 9,
+        }));
+        assert!(transfer(CheckpointTransferError::DigestMismatch { lsm: 3 }));
+
+        assert!(!transfer(CheckpointTransferError::Read { lsm: 3 }));
+        assert!(!transfer(CheckpointTransferError::NoStore { lsm: 3 }));
+        assert!(!StateReplicationError::declines_later_offers(&Report::new(
+            request()
+        )));
+        assert!(!StateReplicationError::declines_later_offers(&Report::new(
+            StateReplicationError::Superseded { placement }
+        )));
     }
 }

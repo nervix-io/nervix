@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 # The Arrow data type each schema type is represented as.
-arrow = ["dep:arrow-schema"]
+arrow = ["dep:arrow-schema", "nervix-connector-declarations/arrow"]
 default = []
 
 [dependencies]
@@ -24,7 +24,28 @@ humantime = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
 meticulous = { workspace = true }
 nervix-approx-into = { workspace = true }
+nervix-connector-clickhouse-declarations = { workspace = true }
+nervix-connector-declarations = { workspace = true }
+nervix-connector-http-declarations = { workspace = true }
+nervix-connector-iceberg-declarations = { workspace = true }
+nervix-connector-kafka-declarations = { workspace = true }
+nervix-connector-mongodb-declarations = { workspace = true }
+nervix-connector-mqtt-declarations = { workspace = true }
+nervix-connector-mysql-declarations = { workspace = true }
+nervix-connector-nats-declarations = { workspace = true }
+nervix-connector-otel-declarations = { workspace = true }
+nervix-connector-postgres-declarations = { workspace = true }
+nervix-connector-prometheus-declarations = { workspace = true }
+nervix-connector-pulsar-declarations = { workspace = true }
+nervix-connector-rabbitmq-declarations = { workspace = true }
+nervix-connector-redis-declarations = { workspace = true }
+nervix-connector-sentry-declarations = { workspace = true }
+nervix-connector-sqs-declarations = { workspace = true }
+nervix-connector-syslog-declarations = { workspace = true }
+nervix-connector-websockets-declarations = { workspace = true }
+nervix-connector-zeromq-declarations = { workspace = true }
 nervix-crypto-policy = { workspace = true }
+nervix-decimal = { workspace = true }
 nervix-licensing-vocabulary = { workspace = true }
 nervix-primitives = { workspace = true }
 nonzero_ext = { workspace = true }

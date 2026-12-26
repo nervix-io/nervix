@@ -29,6 +29,9 @@ pub(super) fn diagnostic_active_chunk_reclamation() {
     writers::replica_and_ownership_replacement_release_their_restored_chunks();
     writers::queued_writers_and_publication_retries_keep_only_current_references();
     writers::retiring_a_scheduled_identity_reclaims_only_its_checkpoint_chunks();
+    writers::a_purge_announces_exactly_the_chunk_sets_it_left();
+    writers::an_entity_purge_announces_its_chunk_sets();
+    writers::a_purge_removes_a_header_that_does_not_decode();
     liveness::selected_segmented_revisions_are_retained_while_other_chunk_sets_are_reclaimed();
     liveness::segmented_replacement_reclaims_incomplete_revisions_in_every_active_namespace();
     liveness::large_replacement_is_stored_in_chunks_beside_a_small_header();
@@ -89,9 +92,15 @@ pub(super) fn ordinary_replacement_removes_restored_chunks_and_keeps_complete_sn
         0
     );
     assert_eq!(
-        read_checkpoint(&reader, &store.checkpoint_chunks, &key, &header)
-            .assured("the retained snapshot reads deleted chunks")
-            .payload,
+        read_checkpoint(
+            &store.failures,
+            &reader,
+            &store.checkpoint_chunks,
+            &key,
+            &header,
+        )
+        .assured("the retained snapshot reads deleted chunks")
+        .payload,
         payload
     );
     assert_eq!(
@@ -100,6 +109,7 @@ pub(super) fn ordinary_replacement_removes_restored_chunks_and_keeps_complete_sn
             .assured("current checkpoint reads")
             .assured("current checkpoint exists"),
         PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 4,
             payload: b"resumed".to_vec()
         }
@@ -173,12 +183,9 @@ pub(super) fn entity_purge_reclaims_chunks_after_reopen() {
             .is_none()
     );
     assert_eq!(
-        backup::active_namespace(
-            &reopened.db.snapshot(),
-            &reopened.restore_publications,
-            &checkpoint.domain
-        )
-        .assured("the durable pointer reads"),
+        reopened
+            .active_namespace(&reopened.db.snapshot(), &checkpoint.domain)
+            .assured("the durable pointer reads"),
         StateNamespace::Restored(19)
     );
 }
@@ -208,9 +215,15 @@ pub(super) fn active_reclamation_retains_future_installations_and_exact_publicat
         .assured("future state reads")
         .assured("future header is retained");
     assert_eq!(
-        read_checkpoint(&view, &store.checkpoint_chunks, &future_key, &header)
-            .assured("the future installation remains complete")
-            .payload,
+        read_checkpoint(
+            &store.failures,
+            &view,
+            &store.checkpoint_chunks,
+            &future_key,
+            &header
+        )
+        .assured("the future installation remains complete")
+        .payload,
         b"future"
     );
     stage(&store, 19, &checkpoint, b"restored");
@@ -258,6 +271,7 @@ pub(super) fn cancellation_during_active_deletion_preserves_snapshot_and_resumes
         .hold_selected(
             &checkpoint,
             CheckpointMetadata {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 3,
                 length: u64::try_from(payload.len()).verified("test payload fits u64"),
                 digest: *blake3::hash(&payload).as_bytes(),
@@ -314,9 +328,15 @@ pub(super) fn cancellation_during_active_deletion_preserves_snapshot_and_resumes
         .assured("remaining chunks read");
     assert!(remaining > 0 && remaining < 1200);
     assert_eq!(
-        read_checkpoint(&reader, &store.checkpoint_chunks, &key, &header)
-            .assured("the retained reader still has the whole checkpoint")
-            .payload,
+        read_checkpoint(
+            &store.failures,
+            &reader,
+            &store.checkpoint_chunks,
+            &key,
+            &header,
+        )
+        .assured("the retained reader still has the whole checkpoint")
+        .payload,
         payload
     );
     drop(reader);

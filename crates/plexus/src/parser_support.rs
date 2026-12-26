@@ -45,17 +45,23 @@ use sorted_vec::SortedSet;
 use crate::{
     lexer::{Identifier, SpannedToken, Token, Word, lex},
     semantic_program::{
-        Prefix, RouteClause, read_assignment_prefix, read_assignment_target_prefix,
-        read_assignments_prefix, read_expression_list_prefix, read_expression_prefix,
+        Prefix, RouteClause, TYPED_CALL_HEAD, read_assignment_prefix,
+        read_assignment_target_prefix, read_assignments_prefix, read_expression_prefix,
         read_inheritance_prefix, read_invocation_prefix, read_route_construction_prefix,
     },
 };
 
 mod error_arms;
+mod http_responses;
+mod processor_key;
 mod reference_role;
 
 pub(crate) use error_arms::{
     alter_error_arms, alter_error_arms_operations, error_arms, error_arms_alteration,
+};
+pub(crate) use http_responses::response_arms;
+pub(crate) use processor_key::{
+    ProcessorKeyCompletion, key_construction, processor_key, processor_key_completion,
 };
 pub(crate) use reference_role::{RelayRole, codec_direction, codec_for, relay_in_role};
 
@@ -1546,7 +1552,7 @@ where
 
 /// A comma inside an `ALTER` operation that does not begin the next operation, so a list the
 /// operation holds goes on past it.
-fn alter_list_separator<'src>()
+pub(crate) fn alter_list_separator<'src>()
 -> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone {
     tok(Token::Comma).and_is(alter_op_separator().not()).boxed()
 }
@@ -1758,9 +1764,8 @@ fn expression_term_word<'src>()
 /// same grammar.
 ///
 /// Where the part cannot begin, the rejection expects `label`. Further inside it, semantic
-/// expression expectations retain the reader's expected and found tokens at their statement
-/// positions. Completion uses those semantic expectations, and a finished part offers the
-/// surrounding statement's continuations.
+/// expression references and the heads of typed calls retain their expectations at their statement
+/// positions. A finished part offers the surrounding statement's continuations.
 pub fn embedded<'src, O, R>(
     label: &'static str,
     read: R,
@@ -1793,8 +1798,8 @@ where
 /// `offset`.
 ///
 /// A reader that expected something else at its very first token found nothing of the part, so
-/// the rejection expects the part's `label` there. Any other rejection is the reader's first
-/// diagnostic, kept as its message.
+/// the rejection expects the part's `label` there. A typed call head keeps the expectations its
+/// grammar generated. Other rejections carry the reader's diagnostic and semantic references.
 fn embedded_rejection<'src>(
     errors: Vec<ParseError<'src>>,
     label: &'static str,
@@ -1820,6 +1825,16 @@ fn embedded_rejection<'src>(
         return <ParseError<'src> as LabelError<'src, &'src [Token], &'static str>>::expected_found(
             [label],
             found,
+            span,
+        );
+    }
+    if error.contexts().any(|(pattern, _)| {
+        matches!(pattern, RichPattern::Label(label) if label.as_ref() == TYPED_CALL_HEAD)
+    }) && let RichReason::ExpectedFound { expected, found } = error.reason()
+    {
+        return <ParseError<'src> as LabelError<'src, &'src [Token], RichPattern<'src, Token>>>::expected_found(
+            expected.iter().cloned(),
+            found.clone(),
             span,
         );
     }
@@ -1858,26 +1873,6 @@ pub fn where_expression<'src>()
     kw(Identifier::Where)
         .ignore_then(embedded_expression("where_expression"))
         .boxed()
-}
-
-/// The comma-separated expressions an `ALTER` operation sets, ending where the next operation
-/// begins.
-pub fn alter_expression_list<'src>(
-    label: &'static str,
-) -> impl Parser<'src, &'src [Token], Vec<Expression>, extra::Err<ParseError<'src>>> + Clone {
-    embedded(label, |tokens| {
-        read_expression_list_prefix(tokens, alter_list_separator())
-    })
-}
-
-/// The comma-separated expressions a statement clause holds, such as a deduplicator's keys or a
-/// reorderer's ordering.
-pub fn expression_list<'src>(
-    label: &'static str,
-) -> impl Parser<'src, &'src [Token], Vec<Expression>, extra::Err<ParseError<'src>>> + Clone {
-    embedded(label, |tokens| {
-        read_expression_list_prefix(tokens, tok(Token::Comma))
-    })
 }
 
 pub fn from_relay_clause<'src>()
@@ -2120,7 +2115,7 @@ fn parse_name<'src, N: Clone + 'static>(
 }
 
 /// Parse one word as the named concept `N`, rejecting words the surrounding grammar reserves.
-fn parse_name_excluding_reserved<'src, N: Clone + 'static>(
+pub(crate) fn parse_name_excluding_reserved<'src, N: Clone + 'static>(
     label: &'static str,
     reserved: &'static [Identifier],
     parse: fn(&str) -> Result<N, Report<NameError>>,
@@ -2735,11 +2730,6 @@ mod tests {
             let rejection = crate::parse_expression(text).expect_err("the text is rejected alone");
             Some(first_message(&rejection))
         };
-        let list = |text: &str| {
-            let rejection =
-                crate::parse_expression_list(text).expect_err("the list is rejected alone");
-            Some(first_message(&rejection))
-        };
         let construction = |text: &str| {
             let rejection = crate::parse_route_construction(text)
                 .expect_err("the construction is rejected alone");
@@ -2776,21 +2766,24 @@ mod tests {
                 standalone: construction("WHERE input.a % * 2"),
             },
             EmbeddedRejection {
-                statement: "CREATE DEDUPLICATOR d FROM sensors DEDUPLICATE ON input.id, 'a' 'b' \
-                            MAX TIME 10m UNPARAMETRIZED TO o INHERIT ALL FLUSH IMMEDIATE;",
+                statement: "CREATE DEDUPLICATOR d FROM sensors DEDUPLICATE ON SCHEMA key_values \
+                            SET id = input.id, note = 'a' 'b' MAX TIME 10m UNPARAMETRIZED TO o \
+                            INHERIT ALL FLUSH IMMEDIATE;",
                 token: "'b'",
                 standalone: None,
             },
             EmbeddedRejection {
-                statement: "ALTER DEDUPLICATOR d SET DEDUPLICATE ON input.id, 'a' 'b';",
+                statement: "ALTER DEDUPLICATOR d SET DEDUPLICATE ON SCHEMA key_values SET id = \
+                            input.id, note = 'a' 'b';",
                 token: "'b'",
                 standalone: None,
             },
             EmbeddedRejection {
-                statement: "CREATE DEDUPLICATOR d FROM sensors DEDUPLICATE ON input.id, * 1 MAX \
-                            TIME 10m UNPARAMETRIZED TO o INHERIT ALL FLUSH IMMEDIATE;",
+                statement: "CREATE DEDUPLICATOR d FROM sensors DEDUPLICATE ON SCHEMA key_values \
+                            SET id = input.id, amount = * 1 MAX TIME 10m UNPARAMETRIZED TO o \
+                            INHERIT ALL FLUSH IMMEDIATE;",
                 token: "*",
-                standalone: list("input.id, * 1"),
+                standalone: construction("SET id = input.id, amount = * 1"),
             },
             EmbeddedRejection {
                 statement: "CREATE JUNCTION apply_defaults FROM ss1 PARAMETRIZED BY \
@@ -2873,7 +2866,8 @@ mod tests {
                 vec!["FLUSH EACH", "FLUSH IMMEDIATE"],
             ),
             (
-                "CREATE DEDUPLICATOR d FROM r DEDUPLICATE ON TRY_CAST(input.a AS I64) ",
+                "CREATE DEDUPLICATOR d FROM r DEDUPLICATE ON SCHEMA key_values SET id = \
+                 TRY_PARSE::<I64>(input.a) ",
                 vec!["MAX"],
             ),
             (

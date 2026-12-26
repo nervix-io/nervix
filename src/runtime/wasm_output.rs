@@ -1,7 +1,12 @@
 use error_stack::{Report, ResultExt as _};
 
-use super::*;
-use crate::runtime_schema::{IpcMessages, IpcStreamError, StreamEnding, UnsupportedFieldKind};
+use super::{
+    message_error_program::{MessageErrorProgramInput, MessageErrorRemains},
+    *,
+};
+use crate::runtime_schema::{
+    IpcMessages, IpcStreamError, StreamEnding, UnsupportedFieldKind, rows_beyond_decimal_digits,
+};
 
 pub(super) struct WasmOutputContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
@@ -66,6 +71,14 @@ pub(super) struct WasmMaterializedOutput {
     pub(super) batch: RuntimeRecordBatch,
     pub(super) acks: WasmAckSidecar,
     pub(super) uninitialized_columns: HashSet<usize>,
+    decimal_errors: Vec<WasmOutputDecimalError>,
+}
+
+#[derive(Debug)]
+struct WasmOutputDecimalError {
+    row: usize,
+    field: usize,
+    input: Option<RuntimeRow>,
 }
 
 #[derive(Debug, Error)]
@@ -453,6 +466,7 @@ impl WasmOutputValidator<'_> {
         let has_input_columns = columns.iter().any(WasmOutputColumnRef::is_input);
         self.validate_source_tokens(&output_relay, &acks.rows, has_input_columns)?;
         let mut uninitialized_columns = HashSet::default();
+        let mut invalid_decimal_fields = BTreeMap::new();
         let arrays = columns
             .into_iter()
             .zip(destination_fields)
@@ -508,7 +522,11 @@ impl WasmOutputValidator<'_> {
                         ));
                     }
                     referenced_generated_columns[generated_index] = true;
-                    Ok(generated_batch.column(generated_index).clone())
+                    let array = generated_batch.column(generated_index);
+                    for row in rows_beyond_decimal_digits(array.as_ref()) {
+                        invalid_decimal_fields.entry(row).or_insert(field_index);
+                    }
+                    Ok(array.clone())
                 }
                 WasmOutputColumnRef::Input { column_index } => self.materialize_input_column(
                     &output_relay,
@@ -526,6 +544,26 @@ impl WasmOutputValidator<'_> {
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let mut decimal_errors = Vec::with_capacity(invalid_decimal_fields.len());
+        for (row, field) in invalid_decimal_fields {
+            let input = if let Some(token) = acks.rows[row].source_token {
+                let source = self
+                    .ack_map
+                    .get(&token.0)
+                    .verified("the source token of each output row was validated above");
+                Some(
+                    RuntimeRow::new(
+                        source.input_batch.clone(),
+                        source.input_row,
+                        source.metadata.clone(),
+                    )
+                    .change_context(WasmOutputError::MessageErrorInputRow)?,
+                )
+            } else {
+                None
+            };
+            decimal_errors.push(WasmOutputDecimalError { row, field, input });
+        }
         let batch_failure = || WasmOutputError::OutputBatchBuild {
             output_relay: output_relay.clone(),
         };
@@ -539,6 +577,7 @@ impl WasmOutputValidator<'_> {
             batch,
             acks,
             uninitialized_columns,
+            decimal_errors,
         })
     }
 
@@ -739,17 +778,27 @@ impl WasmOutputValidator<'_> {
     }
 }
 
+/// What became of the output one guest callback emitted.
+#[derive(Debug)]
+pub(super) enum WasmOutputDispatch {
+    /// All of it left for its routes, and the inputs the callback decided are held back.
+    Dispatched,
+    /// The guest emitted output it is not allowed to produce. None of it left, and the callback
+    /// decided no input.
+    Refused(Report<WasmInstanceError>),
+    /// A part of valid output could not be built. The parts before it may have left, and every
+    /// input the callback decided is held back.
+    CutShort(Report<WasmInstanceError>),
+}
+
 /// Dispatch the output one guest callback emitted, and hold back the success of every input the
-/// callback decided until the checkpoint that completes the callback reaches its boundary.
-///
-/// Output that fails validation decides nothing the guest reported: every input the branch holds
-/// goes to the processor's own error arms instead, and nothing is dispatched.
+/// callback decided until the guest's state is saved after it.
 pub(super) async fn dispatch_wasm_output_envelopes(
     context: WasmOutputContext<'_>,
     outputs: Vec<WasmEnvelope>,
     ack_map: &mut WasmAckMap,
-    holds: &mut WasmCheckpointHolds,
-) -> error_stack::Result<(), WasmInstanceError> {
+    holds: &mut WasmCallbackHolds,
+) -> WasmOutputDispatch {
     let WasmOutputContext {
         branch,
         node_kind,
@@ -772,23 +821,7 @@ pub(super) async fn dispatch_wasm_output_envelopes(
     .validate(outputs)
     {
         Ok(outputs) => outputs,
-        Err(error) => {
-            let failure = module.emission_failure(error);
-            let reporting = WasmCallbackReporting {
-                runtime: &branch.runtime,
-                domain: &branch.domain,
-                node_kind,
-                processor,
-                routing: branch.routing_snapshot.as_deref(),
-                key: &branch.key,
-                execution_now,
-            };
-            // Output the guest is not allowed to produce is the guest breaking its contract.
-            reporting
-                .fail_held_inputs(ack_map, holds, MessageErrorClass::INTERNAL, &failure)
-                .await;
-            return Ok(());
-        }
+        Err(error) => return WasmOutputDispatch::Refused(module.emission_failure(error)),
     };
     for token in wasm_callback_decided_tokens(&validated_outputs) {
         let context = ack_map.get(&token).verified(
@@ -812,8 +845,7 @@ pub(super) async fn dispatch_wasm_output_envelopes(
             &output.acks,
         )
         .await;
-        let output_route = &mut output_routes.routes[output.output_route_index];
-        let output_batch = relay_batch_from_wasm_output(
+        let built = relay_batch_from_wasm_output(
             key,
             output.schema,
             output.batch,
@@ -825,22 +857,39 @@ pub(super) async fn dispatch_wasm_output_envelopes(
                 result_roots,
                 execution_now,
             },
-        )
-        .map_err(|error| module.emission_failure(error))?;
+        );
+        let mut output_batch = match built {
+            Ok(output_batch) => output_batch,
+            Err(error) => return WasmOutputDispatch::CutShort(module.emission_failure(error)),
+        };
+        let dispatch = WasmRouteDispatchContext {
+            branch,
+            node_kind,
+            processor,
+            arms,
+            callback,
+            execution_now,
+        };
+        if !output.decimal_errors.is_empty() {
+            let Some(valid_rows) = dispatch
+                .handle_decimal_errors(
+                    output.output_route_index,
+                    output_batch.batch,
+                    output.decimal_errors,
+                )
+                .await
+            else {
+                continue;
+            };
+            output_batch.batch = valid_rows;
+        }
         if output_batch.batch.message_count() == 0 {
             continue;
         }
         if let Some(acks) = dispatch_wasm_output_route(
-            WasmRouteDispatchContext {
-                branch,
-                node_kind,
-                processor,
-                arms,
-                callback,
-                execution_now,
-            },
+            dispatch,
             output_batch,
-            output_route,
+            &mut output_routes.routes[output.output_route_index],
         )
         .await
         {
@@ -857,7 +906,7 @@ pub(super) async fn dispatch_wasm_output_envelopes(
             );
         }
     }
-    Ok(())
+    WasmOutputDispatch::Dispatched
 }
 
 pub(super) struct WasmRouteDispatchContext<'a> {
@@ -871,6 +920,86 @@ pub(super) struct WasmRouteDispatchContext<'a> {
 }
 
 impl WasmRouteDispatchContext<'_> {
+    async fn handle_decimal_errors(
+        &self,
+        output_route_index: usize,
+        mut batch: RelayRecordBatch,
+        errors: Vec<WasmOutputDecimalError>,
+    ) -> Option<RelayRecordBatch> {
+        let rows = batch.record_batch().num_rows();
+        let valid_count = rows.checked_sub(errors.len()).verified(
+            "the output validator records at most one decimal error for each materialized row",
+        );
+        let mut valid_rows = Vec::with_capacity(valid_count);
+        let mut next_row = 0;
+        let schema = batch.arrow_schema();
+        for WasmOutputDecimalError { row, field, input } in errors {
+            valid_rows.extend(next_row..row);
+            next_row = row
+                .checked_add(1)
+                .verified("the error row is below the batch length");
+            let field = schema.field(field).name();
+            let metadata = batch
+                .metadata
+                .row(row)
+                .verified("the attributed WASM output has metadata for each materialized row");
+            let acks = std::mem::take(&mut batch.acks[row]);
+            self.branch
+                .runtime
+                .handle_result_message_error(
+                    MessageErrorSourceContext {
+                        routing: self.branch.routing_snapshot.as_deref(),
+                        domain: &self.branch.domain,
+                        node_kind: self.node_kind,
+                        node: self.processor,
+                        execution_now: self.execution_now,
+                    },
+                    output_route_index,
+                    MessageErrorProgramInput {
+                        record: input.as_ref(),
+                        key: &batch.keys[row],
+                        metadata: &metadata,
+                        acks: &acks,
+                    },
+                    raised_message_error(
+                        self.execution_now,
+                        MessageErrorClass::VALIDATION,
+                        format!(
+                            "WASM output field '{field}' exceeds its declared decimal precision"
+                        ),
+                        MessageErrorOperation::Wasm,
+                        None,
+                        [FieldPath::new(format!("output.{field}"))],
+                    ),
+                    MessageErrorRemains {
+                        partial_output: None,
+                        materialized_state: &HashMap::default(),
+                        ingest_metadata: None,
+                        payload: None,
+                    },
+                )
+                .await;
+        }
+        valid_rows.extend(next_row..rows);
+        match batch.take(&valid_rows) {
+            Ok(batch) => Some(batch),
+            Err(failure) => {
+                self.branch
+                    .runtime
+                    .handle_internal_processor_error_for_acks(
+                        &self.branch.domain,
+                        self.node_kind,
+                        self.processor,
+                        failure.preserved.iter(),
+                        &failure
+                            .error
+                            .change_context(WasmOutputError::OutputRelayBatch),
+                    );
+                None
+            }
+        }
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the admitted expression executor owns its generic effects")
@@ -2200,9 +2329,9 @@ mod tests {
             .snapshot()
             .assured("the installed unpaced domain has a running clock")
             .now();
-        let mut holds = WasmCheckpointHolds::default();
+        let mut holds = WasmCallbackHolds::default();
         let result_roots = detached_result_roots();
-        dispatch_wasm_output_envelopes(
+        let dispatched = dispatch_wasm_output_envelopes(
             WasmOutputContext {
                 branch: &mut branch,
                 node_kind: ModelKind::WasmProcessor,
@@ -2220,8 +2349,11 @@ mod tests {
             &mut ack_map,
             &mut holds,
         )
-        .await
-        .assured("the callback reports a relay refusal as a row failure");
+        .await;
+        assert!(
+            matches!(dispatched, WasmOutputDispatch::Dispatched),
+            "the callback reports a relay refusal as a row failure: {dispatched:?}"
+        );
 
         assert!(matches!(sent_completion.wait().await, AckOutcome::NoAck(_)));
         let deferred_task = nervix_primitives::task::spawn(deferred_completion.wait());

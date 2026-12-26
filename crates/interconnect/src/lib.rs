@@ -30,29 +30,33 @@ use nervix_models::{
     ResourceName, SHORTEST_POSITIVE_DURATION, SubscriptionBinding, Timestamp, Unit,
     WasmStateResetScope,
 };
-use nervix_primitives::sync::{mpsc, watch};
+use nervix_primitives::sync::watch;
 use rkyv::{Archive, Deserialize, Serialize};
 use strum::IntoStaticStr;
 use thiserror::Error;
 
+mod application_progress;
 mod authentication;
 mod branch_ownership;
 pub use branch_ownership::{
-    BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
-    BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
-    BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication,
+    BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal,
+    BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject,
+    BranchPlaceMode, BranchPublicationRequest, BranchPublicationResponse, BranchTableEntryWire,
+    BranchTablePageRequest, BranchTablePublication, HeldBranchTable,
 };
 pub mod backup;
 mod capability_publication;
+mod client_endpoints;
+mod client_producer_rows;
 pub mod domain_stop;
 pub mod entity_drop;
 mod relay_message_span;
-mod relay_slicing;
+mod remote_ack_watch_charge;
 pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
-#[doc(hidden)]
-pub use relay_slicing::RelaySliceCursor;
+pub use remote_ack_watch_charge::RemoteAckWatchCharge;
 mod connection;
 mod entropy;
+mod handoff_releases;
 mod health;
 mod held_memory;
 mod identity;
@@ -66,6 +70,7 @@ mod partition_transition;
 mod peer_resolver;
 mod peer_target;
 mod pool;
+mod publication_rehearsal;
 mod request;
 mod retry;
 mod runtime_state;
@@ -76,16 +81,33 @@ mod simulation_runner;
 #[cfg(all(test, feature = "turmoil"))]
 #[path = "../tests/simulation/utc.rs"]
 mod simulation_utc;
+pub mod state_change;
 mod wasm_state;
 mod wire;
 
+pub use application_progress::{
+    ApplicationCompletionPeersRequest, ApplicationCompletionPeersResponse, ApplicationProgress,
+    ApplicationProgressPhase, ApplicationProgressReceipt, ApplicationProgressReport,
+    ApplicationRevisionRequest, HttpsListenerInstallation, RuntimeApplicationFailure,
+};
 pub use authentication::TransportClock;
+pub use client_endpoints::{
+    ClientEndpoint, ClientEndpointEntity, ClientEndpointsAwaitedRequest,
+    ClientEndpointsAwaitedResponse,
+};
+pub use client_producer_rows::{ForwardedProducerRows, ForwardedProducerRowsPart};
+#[cfg(feature = "shuttle")]
+pub use connection::IncomingQueue;
 pub use connection::{
-    ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
-    DuplexSender, EncodedMessage, IncomingByteStream, MemberLink, RelayAdmission,
-    RelayCancellationGuard, RelaySendProgress, relay_channel_watermark_bytes,
+    AcknowledgementUnderWay, ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver,
+    DuplexResponses, DuplexSendProgress, DuplexSender, EncodedMessage, IncomingByteStream,
+    IncomingEnvelopes, MemberLink, RelayAdmission, RelayCancellationGuard, RelayQuestion,
+    RelayQuestionWrite, RelaySendProgress, RelayUndecidedRun, relay_channel_watermark_bytes,
 };
 pub use entropy::TransportEntropy;
+pub use handoff_releases::{
+    HandoffRelease, HandoffReleaseCount, HandoffReleasesAnswer, HandoffReleasesRequest,
+};
 pub use health::{
     HealthProbeAnswer, LossRuling, ProbeEvidence, ProbeFinding, ProbeHistory, ProbeStanding,
     RunProbes, RunStanding,
@@ -108,37 +130,46 @@ pub use observation::{
 };
 pub use operation::{RemoteOperationFailure, RemoteOperationFailureKind, RemoteOperationSubject};
 pub use partition_transition::{
-    PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep,
-    PartitionClaimSubject, PartitionKeyLocation, PartitionTransitionAnswer,
-    PartitionTransitionRequest, PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint,
-    ReleasedKey, ReleasedRow, UnitPartitionHoldings,
+    AwaitedUnitHoldings, BranchClaimRequest, ChangedUnitHoldings, PartitionCatalogKey,
+    PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimSubject,
+    PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionHoldingsRequest,
+    PartitionHoldingsResponse, PartitionKeyLocation, PartitionKeyOfferEnd,
+    PartitionKeyOfferRequest, PartitionKeyOfferResponse, PartitionReleaseTime,
+    PartitionTransitionAnswer, PartitionTransitionDrainRequest, PartitionTransitionDrainStatus,
+    PartitionTransitionRequest, PartitionTransitionResponse, ProcessorClaimRequest,
+    ProcessorForgetRequest, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
+    StateClaimRequest, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;
 pub use pool::PoolClass;
+pub use publication_rehearsal::{
+    CHECKPOINT_FETCHES_PER_PEER, HANDOFF_CAPTURES_PER_PEER, PublicationRehearsalRequest,
+    PublicationRehearsalStep, RehearsedParkedRecords, RehearsedShare,
+};
 // This is already the public supertrait and response bound of the typed request contracts.
 // Keep that same bounded codec nameable by callers crossing the engine boundary.
 #[doc(hidden)]
 pub use request::RkyvMessage;
 pub use request::{
-    ApplicationCompletionPeersRequest, ApplicationCompletionPeersResponse, ApplicationHealthProbe,
-    ApplicationProgress, ApplicationProgressPhase, ApplicationProgressReceipt,
-    ApplicationProgressReport, ApplicationRevisionRequest, DomainClockAttachReceipt,
-    DomainClockAttachRequest, HandlerRegistrationError, HttpsListenerInstallation,
-    HttpsListenerInstallationRequest, HttpsListenerInstallationResponse, InterconnectDuplexRequest,
-    InterconnectRequest, InterconnectStreamRequest, RemoteRequestFailure, RequestContext,
-    RequestError, RequestFitError, RequestSubquota, RuntimeApplicationFailure, StreamHandlerError,
-    StreamingResponse,
+    ApplicationHealthProbe, DomainClockAttachReceipt, DomainClockAttachRequest,
+    HandlerRegistrationError, InterconnectDuplexRequest, InterconnectRequest,
+    InterconnectStreamRequest, MemberReturns, RemoteRequestFailure, RequestContext, RequestError,
+    RequestFitError, RequestStream, RequestSubquota, StreamHandlerError, StreamingResponse,
+    UnansweredRequests,
 };
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
-pub use retry::{LinkState, PeerRetry, RetryEnd};
+pub use retry::{LinkState, PeerRetry, PeerRunChanges, RetryEnd, Undelivered};
 pub use runtime_state::{
-    BranchCheckpointCursor, BranchCheckpointListing, BranchCheckpointListingRequest,
-    BranchCheckpointListingResponse, BranchCheckpointPage, BranchCheckpointRevision,
-    DescribeKafkaOffsets, FetchStateCheckpoint, KafkaOffsetRevision, OwnershipHandoffCheckpoint,
-    RuntimeState, RuntimeStateKind, StateCheckpointAvailable, StateCheckpointRead,
-    StatePlacementEnvelope, StateReplicationAck, StateSchema, StateSnapshotEnvelope,
-    StateSyncRequest, StateSyncResponse, SyncKafkaOffsets,
+    AwaitedMaterializedUnit, BranchCheckpointCursor, BranchCheckpointListing,
+    BranchCheckpointListingRequest, BranchCheckpointListingResponse, BranchCheckpointPage,
+    BranchCheckpointRevision, BranchCheckpointsChanged, ChangedMaterializedUnit,
+    DescribeKafkaOffsets, FetchStateCheckpoint, KafkaOffsetRevision, MaterializedUnitBranches,
+    MaterializedUnitsAwaitedRequest, MaterializedUnitsAwaitedResponse, OfferedCheckpoint,
+    OwnershipHandoffCheckpoint, ReplicaReadiness, RuntimeState, RuntimeStateKind,
+    StateCheckpointAvailable, StateCheckpointRead, StatePlacementEnvelope, StateReplicaReadiness,
+    StateReplicationAck, StateSchema, StateSnapshotEnvelope, StateSyncRequest, StateSyncResponse,
+    SyncKafkaOffsets,
 };
 pub use settings::{
     BulkChunkBytes, BulkReceiveWindow, BulkReceiveWindowError, ConcurrentHandshakes,
@@ -147,11 +178,11 @@ pub use settings::{
     InterconnectLiveness, MAX_HTTP2_WINDOW_BYTES, MaxReconnectBackoff, PeerReceiveOverrides,
     PeerReceiveSettings, PeerReceiveSettingsError, PingInterval, PingTimeout, ReconnectBackoff,
     ReconnectJitterPermille, RelayBatchBytes, RelayChannelRetention, RelayDecodedBytes,
-    StreamReceiveWindow, TransportSettingValues, TransportSettings, TransportSettingsError,
+    StreamReceiveWindow, StreamRequestWait, TransportSettingValues, TransportSettings,
+    TransportSettingsError,
 };
 pub use wasm_state::{
     CoordinateWasmStateResetRequest, CoordinateWasmStateResetResponse,
-    DescribeInheritedWasmStateRequest, DescribeInheritedWasmStateResponse,
     RecoverWasmProcessorStateRequest, RecoverWasmProcessorStateResponse,
     WasmStateResetRuntimeAction, WasmStateResetRuntimeRequest, WasmStateResetRuntimeResponse,
     WasmStateResetTarget,
@@ -271,7 +302,8 @@ impl TransportOptions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum Envelope {
     RelayPayload(RelayPayload),
     Ack(RemoteAckResolution),
@@ -361,8 +393,10 @@ impl RelayAdmissionStatus {
 #[strum(serialize_all = "snake_case")]
 pub enum RelayGrantRefusal {
     /// The receiver had no room for the grant within the wait its sender declared: room in Data for
-    /// the request, the body, the largest decoded batch and the decode scratch a grant reserves, or a
-    /// worker to decode the request. A grant larger than the whole budget is refused this way too.
+    /// the request, or for the body, the largest decoded batch, the decode scratch and the
+    /// acknowledgement watches a grant reserves together, or a worker to decode the request. A grant
+    /// the whole Data limit could never hold is refused this way only when its batch decodes into
+    /// too little to be asked for in parts.
     Memory,
     /// The application queue has no item left for another delivery, or the application that reads it
     /// has ended, as a stopping node's does before its transport.
@@ -373,8 +407,14 @@ pub enum RelayGrantRefusal {
     ChannelBusy,
     /// The grant names a sender process epoch other than its authenticated connection's.
     SenderEpoch,
-    /// The grant names a body longer than the relay body limit.
+    /// The grant names a body or a decoded batch beyond the receiver's bounds, or rows whose
+    /// acknowledgement watches the receiver's whole relay budget could never hold beside them. The
+    /// receiver answers with the bounds it asks for the batch's parts within.
     ReceiveBounds,
+    /// The grant request is longer than the receiver reads for one relay operation. It describes
+    /// every row of the batch, so a batch of very many rows outgrows it whatever its body takes,
+    /// and its sender asks for a part of the batch instead.
+    RowDescriptions,
     /// The grant carries no admission registration.
     MissingAdmission,
     /// The grant's admission registration names a node other than its authenticated sender.
@@ -413,6 +453,7 @@ impl RelayGrantRefusal {
             Self::OutOfOrder => 9,
             Self::AdmissionActive => 10,
             Self::ChannelUnopened => 11,
+            Self::RowDescriptions => 12,
         }
     }
 }
@@ -437,7 +478,16 @@ pub enum RelayPayloadKind {
 pub enum RelayPayloadRoute {
     Routed(#[rkyv(with = rkyv::with::AsBox)] RelayMessagePosition),
     SubscriptionFanout,
-    Ingress,
+    /// The rows enter the relay at the owner of their unit, which the sender's route names.
+    ///
+    /// Every node installs a route change on its own, so the receiver can still be on the route the
+    /// change replaced. `installed_by` is the committed runtime revision that installed the
+    /// sender's route, by which a receiver that does not own the unit tells which of the two is
+    /// behind. It is absent for a route no committed revision installed.
+    Ingress {
+        #[rkyv(with = rkyv::with::AsBox)]
+        installed_by: Option<u64>,
+    },
 }
 
 impl RelayPayloadRoute {
@@ -446,24 +496,27 @@ impl RelayPayloadRoute {
         match self {
             Self::Routed(_) => RelayPayloadKind::Routed,
             Self::SubscriptionFanout => RelayPayloadKind::SubscriptionFanout,
-            Self::Ingress => RelayPayloadKind::Ingress,
+            Self::Ingress { .. } => RelayPayloadKind::Ingress,
         }
     }
 
-    /// Preserve the original positions when the peer's receive bound splits a batch.
+    /// Preserve the original positions when a batch travels in parts.
     pub fn at_offset(self, rows: u64) -> Option<Self> {
         match self {
             Self::Routed(first) => Some(Self::Routed(first.offset(rows)?)),
-            Self::SubscriptionFanout | Self::Ingress => Some(self),
+            Self::SubscriptionFanout | Self::Ingress { .. } => Some(self),
         }
     }
 }
 
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum ControlEnvelope {
     Terminate,
     StateReplicationAck(StateReplicationAck),
     StateCheckpointAvailable(StateCheckpointAvailable),
+    BranchCheckpointsChanged(BranchCheckpointsChanged),
+    StateReplicaReadiness(StateReplicaReadiness),
     Request(RequestEnvelope),
     Response(ResponseEnvelope),
     RuntimeErrorEvent(RuntimeErrorEvent),
@@ -849,6 +902,26 @@ pub struct DomainDrainStatusEnvelope {
     pub outstanding_acks: u64,
     pub buffered_emitter_messages: u64,
     pub emitter_publishing: Vec<EmitterPublishingDrainStatusEnvelope>,
+    /// What the node also reads while the domain's processor units rest, in answer to
+    /// [`PausedDrainStep::Rest`] alone.
+    pub rest: Option<DomainRestEnvelope>,
+}
+
+/// What a node reads of a paused domain only while the domain's processor units rest.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DomainRestEnvelope {
+    /// What the units that start results as time passes, windows and WASM guests, have in hand on
+    /// the node: turns under way, what they collected or buffered, and flushes they owe. A message
+    /// that such a unit parked on `REQUIRED WAIT` is not part of it.
+    pub unit_work: u64,
+    /// Whether a record waits on the node for what only another record brings, while its source waits
+    /// for the answer: on `REQUIRED WAIT` for a state, in a correlator for its partner, or in a WASM
+    /// guest that has not decided it.
+    pub waiting_record: bool,
+    /// Every row that the domain's graph on the node ever started itself, as a window starts its
+    /// results. It only tells whether two readings are the same: if they differ here, such a row
+    /// started between them.
+    pub new_rows: u64,
 }
 
 impl DomainDrainStatusEnvelope {
@@ -858,6 +931,25 @@ impl DomainDrainStatusEnvelope {
             && self.active_generators == 0
             && self.outstanding_acks == 0
             && self.buffered_emitter_messages == 0
+    }
+
+    /// Whether the paused domain's work in flight on the node is gone while the domain's units rest,
+    /// and none of those that start results as time passes has anything in hand to make one from.
+    pub fn is_still(&self) -> bool {
+        let Some(rest) = &self.rest else {
+            return false;
+        };
+        self.is_drained() && rest.unit_work == 0
+    }
+
+    /// Whether the node, whose units rest, holds a record that waits for another one while its
+    /// outcome is open. A wait on `REQUIRED WAIT` can outlast the outcome, so one without any
+    /// outstanding acknowledgement holds nothing up.
+    pub fn holds_waiting_record(&self) -> bool {
+        let Some(rest) = &self.rest else {
+            return false;
+        };
+        rest.waiting_record && self.outstanding_acks != 0
     }
 }
 
@@ -945,10 +1037,44 @@ impl EntityDrainStatusEnvelope {
     }
 }
 
+/// One step of the drain of an entity gate's hold, which the coordinator asks every participant.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum EntityDrainStep {
+    /// The relays the hold closed handed on every batch they had accepted. What the units that read
+    /// them hold does not count.
+    EmptyRelays,
+    /// The node's share of the hold handed on everything it held. The acknowledgements its ingestors
+    /// still wait for do not count, since other nodes settle them. Nothing freezes: until every
+    /// participant answered this step, another one can still hand a batch on to the share.
+    HandOn,
+    /// The share holds nothing and no acknowledgement of its ingestors is outstanding. The units a
+    /// planned move takes from the node freeze with that reading, and no deadline ends the hold from
+    /// then on.
+    Settle,
+}
+
+/// Asks a participant of an entity gate's hold to drain its share of it, up to one step.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EntityDrainRequest {
+    /// This question's own identity.
     pub coordination: CoordinationIdentity,
+    /// The identity the hold was engaged under, by the same coordinator.
+    pub gate: CoordinationIdentity,
     pub domain: DomainName,
+    pub step: EntityDrainStep,
+}
+
+/// What the processor units of a paused domain do with the results that fall due in them while the
+/// domain drains. A window and a WASM guest start results as time passes, and a paused domain's
+/// clock runs on.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum PausedDrainStep {
+    /// They send them, because a record in motion can wait for a state that only such a result
+    /// brings.
+    Release,
+    /// They leave them for the unit that goes on from their state once the domain runs on, so that
+    /// everything in motion comes to an end.
+    Rest,
 }
 
 /// Asks a node to drain its part of a paused domain under a state that includes the pause, and to
@@ -960,6 +1086,24 @@ pub struct PausedDomainDrainRequest {
     /// The runtime revision whose application paused the domain on the asking node. The node
     /// announces a reading only once it applied this revision itself.
     pub revision: u64,
+    pub step: PausedDrainStep,
+    /// The processors whose state no unit goes on from after the change that paused the domain, each
+    /// named once. A reorderer among them releases the rows it holds, in the order of the key that
+    /// admitted them, before the node's part drains, and every row that reaches it during the pause at
+    /// once. A window or a WASM processor among them sends what falls due in it at either step.
+    pub ending_processors: Vec<NodeRef>,
+}
+
+/// Asks a node to deliver the rows the named graph nodes hold on it, and those that reach them
+/// later, until the coordinator withdraws the question. The coordinator's hold waits until an
+/// ingestor's records are finished, and these graph nodes can hold them. The node announces
+/// nothing: the coordinator reads what is left from the node that runs the ingestor.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecordDeliveryRequest {
+    pub coordination: CoordinationIdentity,
+    pub domain: DomainName,
+    /// The graph nodes that can hold the records, and the relays they read them from.
+    pub graph_nodes: Vec<NodeRef>,
 }
 
 /// What a coordinator asks a node about a drain. Each question has its own coordination identity,
@@ -969,7 +1113,7 @@ pub struct PausedDomainDrainRequest {
 /// part drained still releases work that reaches it later.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DrainWatch {
-    /// Settles once the node's part of an entity gate's hold drained.
+    /// Settles once the node's part of an entity gate's hold reached the asked step of its drain.
     Entity(EntityDrainRequest),
     /// Stands: the node's part of a paused domain.
     PausedDomain(PausedDomainDrainRequest),
@@ -977,15 +1121,52 @@ pub enum DrainWatch {
     BackupCut(backup::BackupCutDrainRequest),
     /// Settles once the node applied a drop, with what it discarded.
     DropReport(entity_drop::DropReportRequest),
+    /// One step of a stopping domain's drain, which stands or settles as the step says.
+    StopDrain(domain_stop::StopDrainRequest),
+    /// Settles once the node's teardown of a stopped domain ended, with what it cut.
+    StopReport(domain_stop::StopReportRequest),
+    /// Settles once the node's units of a parametrizer's partition transition hold, claim and park
+    /// nothing outside their partition, with their holdings.
+    PartitionTransition(partition_transition::PartitionTransitionDrainRequest),
+    /// Stands, with no reading: the node keeps delivering the rows of the graph nodes it names.
+    RecordDelivery(RecordDeliveryRequest),
+    /// Settles once a run of a statement's state change ended on the node, with what it changed.
+    StateChange(state_change::StateChangeRunRequest),
+    /// Settles once the node carried out one step of the rehearsal of a failed partition topology
+    /// publication, while its ingestors kept running.
+    PublicationRehearsal(publication_rehearsal::PublicationRehearsalRequest),
 }
 
 impl DrainWatch {
+    /// The identity of the hold or the run the question asks about, when it names one beside its
+    /// own.
+    pub fn gate(&self) -> Option<&CoordinationIdentity> {
+        match self {
+            Self::Entity(request) => Some(&request.gate),
+            Self::StateChange(request) => Some(&request.run),
+            Self::PausedDomain(_)
+            | Self::BackupCut(_)
+            | Self::DropReport(_)
+            | Self::StopDrain(_)
+            | Self::StopReport(_)
+            | Self::PartitionTransition(_)
+            | Self::RecordDelivery(_)
+            | Self::PublicationRehearsal(_) => None,
+        }
+    }
+
     pub fn coordination(&self) -> &CoordinationIdentity {
         match self {
             Self::Entity(request) => &request.coordination,
             Self::PausedDomain(request) => &request.coordination,
             Self::BackupCut(request) => &request.coordination,
             Self::DropReport(request) => &request.coordination,
+            Self::StopDrain(request) => &request.coordination,
+            Self::StopReport(request) => &request.coordination,
+            Self::PartitionTransition(request) => &request.coordination,
+            Self::RecordDelivery(request) => &request.coordination,
+            Self::StateChange(request) => &request.coordination,
+            Self::PublicationRehearsal(request) => &request.coordination,
         }
     }
 
@@ -995,6 +1176,12 @@ impl DrainWatch {
             Self::PausedDomain(request) => &request.domain,
             Self::BackupCut(request) => &request.domain,
             Self::DropReport(request) => &request.domain,
+            Self::StopDrain(request) => &request.domain,
+            Self::StopReport(request) => &request.domain,
+            Self::PartitionTransition(request) => &request.domain,
+            Self::RecordDelivery(request) => &request.domain,
+            Self::StateChange(request) => &request.domain,
+            Self::PublicationRehearsal(request) => &request.domain,
         }
     }
 }
@@ -1013,6 +1200,12 @@ pub enum DrainStatus {
     PausedDomain(DomainDrainStatusEnvelope),
     BackupCut(backup::BackupDrainStatus),
     DropReport(entity_drop::DropReportAnswer),
+    StopDrain(domain_stop::StopDrainStatus),
+    StopReport(domain_stop::StopReportAnswer),
+    PartitionTransition(partition_transition::PartitionTransitionDrainStatus),
+    StateChange(state_change::StateChangeRunAnswer),
+    /// The node carried out the step it was asked for.
+    PublicationRehearsal,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -1060,13 +1253,7 @@ pub struct DescribeMetricsRequest {
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DescribeMetricsResponse {
-    pub result: Result<DescribeMetricsEnvelope, RemoteOperationFailure>,
-}
-
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DescribeMetricsEnvelope {
-    pub metrics: Vec<String>,
-    pub checkpoints: Vec<nervix_models::WasmCheckpointInspection>,
+    pub result: Result<Vec<String>, RemoteOperationFailure>,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -1326,8 +1513,30 @@ impl Transport {
         node: ClusterNodeName,
         broken: nervix_primitives::sync::CancellationToken,
     ) {
+        const {
+            assert!(
+                matches!(M::STREAM, RequestStream::Own),
+                "a joint stream is leased for many requests, so no one request arms its break"
+            );
+        }
         self.inner
             .break_link_on_next_request_for_test(node, M::NAME, broken);
+    }
+
+    /// Arm one test transport to close the connection under its acknowledgement stream to `node`
+    /// before the next acknowledgement is written to it, as a link that breaks while the
+    /// acknowledgement is on its way. `broken` is cancelled once that connection has closed.
+    #[cfg(feature = "testing")]
+    pub fn break_link_on_next_acknowledgement_for_test(
+        &self,
+        node: ClusterNodeName,
+        broken: nervix_primitives::sync::CancellationToken,
+    ) {
+        self.inner.break_link_on_next_request_for_test(
+            node,
+            connection::ACKNOWLEDGEMENT_LINK_BREAK,
+            broken,
+        );
     }
 
     /// Listen on `listen_addr` as `identity`. Peers' advertised endpoints are resolved through
@@ -1339,7 +1548,7 @@ impl Transport {
         options: TransportOptions,
         executor: Executor,
         resolver: PeerResolver,
-    ) -> Result<(Self, mpsc::Receiver<ReceivedEnvelope>), Report<TransportError>> {
+    ) -> Result<(Self, IncomingEnvelopes), Report<TransportError>> {
         let (inner, incoming) = connection::TransportState::bind(
             listen_addr,
             identity,
@@ -1421,17 +1630,70 @@ impl Transport {
         self.inner.send(peer_node_id, envelope).await
     }
 
-    /// Send one relay payload, as [`Self::send`] does, and record in `progress` whether the send
-    /// started an exchange with `peer_node_id`. A sender that must learn whether a failed or
-    /// abandoned delivery can have reached its receiver keeps one `progress` across every send of
-    /// that delivery and reads it afterwards.
+    /// Hands `acknowledgement` to the stream that returns this node's acknowledgements to
+    /// `peer_node_id`, without waiting until that node has applied it: what is returned tells when
+    /// it has. The stream takes one acknowledgement after the other, so this waits while it has no
+    /// room for the next one, while the peer cannot be reached included. It arms no timer and
+    /// follows no membership, so its caller ends a wait for a peer that left.
+    pub async fn hand_over_acknowledgement(
+        &self,
+        peer_node_id: &ClusterNodeName,
+        acknowledgement: RemoteAckResolution,
+    ) -> Result<AcknowledgementUnderWay, Report<TransportError>> {
+        self.inner
+            .hand_over_acknowledgement(peer_node_id, acknowledgement)
+            .await
+    }
+
+    /// The question `payload` asks its receiver, written into `room`, relay memory its delivery
+    /// took for it together with its body and its records. A question longer than this node writes
+    /// in one message, or one that needs more than `room` and what the relay class can add at once,
+    /// is not kept, and `room` comes back untouched rather than the writing waiting while the
+    /// delivery holds memory.
+    pub async fn relay_question(
+        &self,
+        payload: &RelayPayload,
+        room: Reservation,
+    ) -> Result<RelayQuestionWrite, Report<TransportError>> {
+        self.inner.relay_question(payload, room).await
+    }
+
+    /// The bytes the question `payload` asks its receiver takes, counted without keeping them, so
+    /// that its delivery takes room for it in its one charge before it writes it. The length
+    /// depends only on the payload's shape: its position, registrations and body length are
+    /// integers of a fixed width.
+    pub async fn relay_question_len(
+        &self,
+        payload: &RelayPayload,
+    ) -> Result<u64, Report<TransportError>> {
+        self.inner.relay_question_len(payload).await
+    }
+
+    /// The question `payload` asks its receiver, written into relay memory of its own, which the
+    /// writing waits for as every message does. Only a caller that holds no other relay memory may
+    /// wait so; the node's deliveries write their questions with [`Self::relay_question`].
+    pub async fn relay_question_charged(
+        &self,
+        payload: &RelayPayload,
+    ) -> Result<RelayQuestion, Report<TransportError>> {
+        self.inner.relay_question_charged(payload).await
+    }
+
+    /// Send one relay payload, asking its receiver with `question`, the question the payload asks,
+    /// and record in `progress` whether the send started an exchange with `peer_node_id`. A sender
+    /// that must learn whether a failed or abandoned delivery can have reached its receiver keeps
+    /// one `progress` across every send of that delivery and reads it afterwards. The question's
+    /// bytes go as they are, so asking again writes nothing and takes no memory.
     pub async fn send_relay(
         &self,
         peer_node_id: &ClusterNodeName,
         payload: RelayPayload,
+        question: &RelayQuestion,
         progress: &RelaySendProgress,
     ) -> Result<(), Report<TransportError>> {
-        self.inner.send_relay(peer_node_id, payload, progress).await
+        self.inner
+            .send_relay(peer_node_id, payload, question, progress)
+            .await
     }
 
     /// Ask `peer_node_id` to cancel `delivery`, whose sender captured `timing`. A cancellation
@@ -1505,6 +1767,25 @@ impl Transport {
         self.inner.register_outbound_target(node_id, endpoint);
     }
 
+    /// Take `target`'s address as the one `node_id` announced for itself in an exchange that
+    /// authenticated it.
+    ///
+    /// While membership holds the node live and dialling its registered endpoint does not lead to
+    /// it, its pool dials this address too, and authenticates the node there against the same
+    /// endpoint. An address announced for an endpoint the node is not registered at changes
+    /// nothing.
+    pub fn note_announced_address(&self, node_id: &ClusterNodeName, target: &PeerTarget) {
+        self.inner.note_announced_address(node_id, target);
+    }
+
+    /// Take `target`'s address as the one gossip lists `run` at. The pool uses it as
+    /// [`Self::note_announced_address`] describes, unless it already knows where the node's present
+    /// run is reached: an earlier run than the one it knows of changes nothing, and neither does any
+    /// run while gossip does not list the address the node announced itself.
+    pub fn note_reported_address(&self, run: &ClusterNodeIdentity, target: &PeerTarget) {
+        self.inner.note_reported_address(run, target);
+    }
+
     /// Add `node_id`'s pool target at `endpoint` only when the node has no target, and return the
     /// endpoint the node is dialled at afterwards: `endpoint`, or the one it already had. Unlike
     /// [`Self::register_outbound_target`], this never moves a node, so restoring the route to an
@@ -1515,6 +1796,17 @@ impl Transport {
         endpoint: NodeEndpoint,
     ) -> NodeEndpoint {
         self.inner.restore_outbound_target(node_id, endpoint)
+    }
+
+    /// Waits until this node's application applied everything its peers were told had arrived
+    /// before this call.
+    ///
+    /// A peer's envelope arrived once it has a place in the application's queue, so for a moment
+    /// neither its sender nor this node's application counts what it does. A caller that reads
+    /// what this node holds after this wait finds the effect of every such envelope. The wait ends
+    /// as well once the application takes no more envelopes, which happens only as the node stops.
+    pub async fn wait_until_incoming_applied(&self) {
+        self.inner.wait_until_incoming_applied().await;
     }
 
     /// Reports whether every outbound pool except bulk is ready for node traffic.
@@ -1572,15 +1864,24 @@ impl Envelope {
             Self::Control(control) => control.pool_class(),
         }
     }
+
+    /// What the envelope carries, as a log names it: a control envelope by its own kind.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Control(control) => control.into(),
+            Self::RelayPayload(_) | Self::Ack(_) => self.into(),
+        }
+    }
 }
 
 impl ControlEnvelope {
     pub(crate) fn pool_class(&self) -> PoolClass {
         match self {
             Self::RuntimeErrorEvent(_) => PoolClass::Management,
-            Self::StateReplicationAck(_) | Self::StateCheckpointAvailable(_) => {
-                PoolClass::Replication
-            }
+            Self::StateReplicationAck(_)
+            | Self::StateCheckpointAvailable(_)
+            | Self::BranchCheckpointsChanged(_)
+            | Self::StateReplicaReadiness(_) => PoolClass::Replication,
             Self::Request(request) => request.class,
             Self::Response(response) => response.class,
             Self::Terminate => PoolClass::Commands,
@@ -1661,8 +1962,18 @@ pub enum TransportError {
     BulkReceiveWindowRefused { peer: ClusterNodeName },
     #[error("transport is shutting down")]
     ShuttingDown,
+    /// What this node sent was never taken: `end` ended its delivery first, as the member leaving
+    /// ends the delivery of an acknowledgement still owed to it.
+    #[error("what was sent to node '{peer}' was not delivered: {end}")]
+    Undeliverable {
+        peer: ClusterNodeName,
+        end: retry::RetryEnd,
+    },
     #[error("connection to {0} is closed")]
     Closed(NodeEndpoint),
+    /// The report beneath names what ended the stream for every request on it.
+    #[error("the stream this request shared with others ended before its answer")]
+    JointStreamEnded,
     #[error("peer handshake is invalid: {0}")]
     InvalidHandshake(String),
     /// A refused stream opening: the status the peer answered and its diagnostic text. The text is
@@ -1675,9 +1986,16 @@ pub enum TransportError {
     RelayGrantRefused(RelayGrantRefusal),
     #[error("the peer's receive bounds require a smaller relay batch: {0:?}")]
     RelayBoundsRefused(nervix_models::PeerReceiveBounds),
+    /// This node's grant request for the batch, which describes each of its rows, outgrew what this
+    /// node encodes for one relay operation. Nothing was sent.
+    #[error("describing the rows of the relay batch takes more than {limit} bytes")]
+    RelayRowDescriptions { limit: u64 },
     #[error("relay delivery was cancelled before runtime admission")]
     RelayCancelled,
-    #[error("relay delivery outcome is indeterminate after a peer process epoch change")]
+    /// The peer holds no verdict on the delivery: a newer run of it replaced the one that was
+    /// asked, its record of the attempt is gone, or one of the two nodes does not list the other as
+    /// a live member yet.
+    #[error("the peer cannot tell what became of the relay delivery")]
     RelayIndeterminate,
     #[error("relay delivery was rejected before runtime admission: {0}")]
     RelayRejected(String),
@@ -1778,8 +2096,9 @@ pub struct JoinRefusal {
 impl TransportError {
     /// Whether sending again can succeed while the peer stays live: a connection that failed or
     /// closed is set up anew, and a full queue or pool has room again later. This node's own
-    /// shutdown, an envelope it cannot encode or that exceeds its class limit, invalid settings and
-    /// a refused join fail every later send the same way.
+    /// shutdown, an envelope it cannot encode or that exceeds its class limit, a relay batch with
+    /// more rows than it can describe, invalid settings and a refused join fail every later send
+    /// the same way.
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Io(_)
@@ -1792,6 +2111,7 @@ impl TransportError {
             | Self::DeadlinePassed { .. }
             | Self::BulkReceiveWindowRefused { .. }
             | Self::Closed(_)
+            | Self::JointStreamEnded
             | Self::RemoteRejected { .. }
             | Self::RelayGrant(_)
             | Self::RelayGrantRefused(_)
@@ -1809,26 +2129,53 @@ impl TransportError {
             | Self::Encode(_)
             | Self::Http(_)
             | Self::PayloadTooLarge { .. }
+            | Self::RelayRowDescriptions { .. }
             | Self::BulkReceiveWindowUnbacked { .. }
             | Self::Http2StreamCapacity { .. }
             | Self::InvalidConnectionSlot { .. }
             | Self::InvalidHandshake(_)
             | Self::ShuttingDown
+            | Self::Undeliverable { .. }
             | Self::RefusedByPeer { .. }
             | Self::IncompatiblePeer { .. } => false,
         }
     }
 
     /// Whether this is a stream opening the peer refused in a way a later send of the same opening
-    /// may avoid: it has not registered the stream's handler yet, or its memory budget or execution
-    /// pool closed as it stops. Such a refusal, and only such a refusal, answers 503 Service
-    /// Unavailable, as [`RemoteRequestFailure`] declares.
+    /// may avoid: it has not registered the stream's handler yet, its memory budget or execution
+    /// pool closed as it stops, or its connection carries as many streams as it has places for. The
+    /// first two, and no other refusal it answers, answer 503 Service Unavailable, as
+    /// [`RemoteRequestFailure`] declares. A full connection resets the stream with `REFUSED_STREAM`
+    /// before it takes anything of the opening.
     pub fn refused_until_later(&self) -> bool {
-        matches!(
-            self,
-            Self::RemoteRejected { status, .. }
-                if *status == http::StatusCode::SERVICE_UNAVAILABLE.as_u16()
-        )
+        match self {
+            Self::RemoteRejected { status, .. } => {
+                *status == http::StatusCode::SERVICE_UNAVAILABLE.as_u16()
+            }
+            Self::Http2(error) => error.reason() == Some(h2::Reason::REFUSED_STREAM),
+            _ => false,
+        }
+    }
+
+    /// Whether the connection under an exchange ended: its socket failed, one of its ends closed
+    /// it, or it had closed before the exchange began. It leaves open how much of the exchange the
+    /// peer took. Every other failure is of the exchange itself, as a reset of its stream is, and
+    /// says nothing about the connection.
+    pub(crate) fn is_connection_loss(&self) -> bool {
+        match self {
+            Self::Io(_) | Self::Closed(_) => true,
+            Self::Http2(error) => error.is_io() || error.is_go_away(),
+            _ => false,
+        }
+    }
+
+    /// Whether the peer reset the stream this failed on. A peer does so to a stream of its own once
+    /// nobody there waits for what the stream still owes it.
+    pub(crate) fn is_peer_reset(&self) -> bool {
+        match self {
+            Self::Http2(error) => error.is_reset() && error.is_remote(),
+            _ => false,
+        }
     }
 
     /// Preserve a typed cause while retaining the transport's existing failure wording.
@@ -1984,13 +2331,18 @@ mod runtime_error_event_properties;
 
 mod state_inspection;
 pub use state_inspection::{
-    MaterializedKeyCatalogResponse, MaterializedPartitionFilter, MaterializedStatePageBody,
-    MaterializedStatePageDescriptor, MaterializedStatePageGroup, MaterializedStatePageReply,
-    MaterializedStatePageTransfer, ProcessorStatePageDescriptor, ProcessorStatePageReply,
-    ProcessorStateRunTransfer, ProcessorStateSectionTransfer, ReadMaterializedKeyCatalog,
-    ReadMaterializedStatePage, ReadPartitionedMaterializedStatePage, ReadProcessorStatePage,
-    StatePageBody,
+    CountMaterializedState, CountProcessorState, MaterializedKeyCatalogResponse,
+    MaterializedPartitionFilter, ReadMaterializedKeyCatalog, StateCountBasis, StateCountsResponse,
+};
+
+mod state_table_read;
+pub use state_table_read::{
+    ReadStateTablePage, StatePageBody, StateTableCopies, StateTableDescriptorRoom,
+    StateTablePageDescriptor, StateTablePageRefusal, StateTablePageReply, StateTableRunTransfer,
 };
 
 mod wasm_state_inspection;
-pub use wasm_state_inspection::{ReadWasmStatePage, WasmStatePageFrame};
+pub use wasm_state_inspection::{
+    DescribeWasmProcessorUnits, ReadWasmStatePage, WasmProcessorDescriptionFrame,
+    WasmStatePageFrame,
+};

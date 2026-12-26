@@ -89,6 +89,31 @@ host_enum! { StopCutReason from StopCutReason {
     SessionEnded = 3 as "SESSION_ENDED",
 } }
 
+host_enum! { StateChangeOperation from StateChangeOperation {
+    Delete = 1 as "DELETE",
+    Update = 2 as "UPDATE",
+} }
+
+host_enum! { PartitionChangeOutcome from PartitionChangeOutcome {
+    Applied = 1 as "APPLIED",
+    Cancelled = 2 as "CANCELLED",
+    Failed = 3 as "FAILED",
+} }
+
+host_enum! { StateChangeCancellation from StateChangeCancellation {
+    Requested = 1 as "REQUESTED",
+    LimitPassed = 2 as "LIMIT_PASSED",
+    TargetChanged = 3 as "TARGET_CHANGED",
+} }
+
+host_enum! { StateChangeFailure from StateChangeFailure {
+    ConditionFailed = 1 as "CONDITION_FAILED",
+    RowsTooLarge = 2 as "ROWS_TOO_LARGE",
+    Interrupted = 3 as "INTERRUPTED",
+    Refused = 4 as "REFUSED",
+    AssignmentFailed = 5 as "ASSIGNMENT_FAILED",
+} }
+
 host_enum! { InspectionRejection from InspectionRejection {
     UnknownEntity = 1 as "UNKNOWN_ENTITY",
     NotMaterialized = 2 as "NOT_MATERIALIZED",
@@ -99,6 +124,17 @@ host_enum! { InspectionRejection from InspectionRejection {
     NotReady = 7 as "NOT_READY",
     Deadline = 8 as "DEADLINE",
     ReplyTooLarge = 9 as "REPLY_TOO_LARGE",
+    UnknownTable = 10 as "UNKNOWN_TABLE",
+    UnknownColumn = 11 as "UNKNOWN_COLUMN",
+    InvalidCondition = 12 as "INVALID_CONDITION",
+} }
+
+host_enum! { InspectionColumnScope from InspectionColumnScope {
+    Partition = 1 as "PARTITION",
+    Branch = 2 as "BRANCH",
+    State = 3 as "STATE",
+    OrderingKey = 4 as "ORDERING_KEY",
+    CorrelationKey = 5 as "CORRELATION_KEY",
 } }
 
 host_enum! { InspectionStage from InspectionStage {
@@ -128,6 +164,7 @@ host_enum! {
         Closed = 11 as "CLOSED",
         Interrupted = 12 as "INTERRUPTED",
         ReopenRequired = 13 as "REOPEN_REQUIRED",
+        Fatal = 14 as "FATAL",
     }
 }
 
@@ -196,6 +233,18 @@ host_enum! {
 }
 
 host_enum! {
+    /// What a restoration the session refused for now waits for before the session sends it
+    /// again. Only `RETRY` has a length; every other wait ends at its event. A clock's
+    /// restoration never waits for `ANNOUNCEMENT`.
+    RestorationWait from RestorationWaitKind {
+        Announcement = 1 as "ANNOUNCEMENT",
+        TransactionEnd = 2 as "TRANSACTION_END",
+        RequestAnswered = 3 as "REQUEST_ANSWERED",
+        Retry = 4 as "RETRY",
+    }
+}
+
+host_enum! {
     /// What a cell holds: a value, a null, or a value the server withheld.
     CellState from CellState {
         Value = 1 as "VALUE",
@@ -205,7 +254,8 @@ host_enum! {
 }
 
 host_enum! {
-    /// One level of a field's type: a scalar, or one of the two kinds of list.
+    /// One level of a field's type: a scalar, a decimal of its level's digits, or one of the two
+    /// kinds of list.
     FieldType from FieldType {
         U8 = 1 as "U8",
         I8 = 2 as "I8",
@@ -224,6 +274,7 @@ host_enum! {
         FixedList = 15 as "FIXED_LIST",
         List = 16 as "LIST",
         Duration = 17 as "DURATION",
+        Decimal = 18 as "DECIMAL",
     }
 }
 
@@ -356,7 +407,7 @@ host_enum! {
     SubmissionResult from SubmissionResult {
         NotAdmitted = 1 as "NOT_ADMITTED",
         Completed = 2 as "COMPLETED",
-        ProcessingFailed = 3 as "PROCESSING_FAILED",
+        RowOutcomes = 3 as "ROW_OUTCOMES",
         OutcomeUnknown = 4 as "OUTCOME_UNKNOWN",
     }
 }
@@ -388,17 +439,17 @@ host_enum! {
 }
 
 host_enum! {
-    /// Why an admitted batch's acknowledgement failed.
-    ProcessingFailure from ProcessingFailure {
+    /// The result of an admitted row that did not complete.
+    SubmissionRowResult from SubmissionRowResult {
         AckTimedOut = 1 as "ACK_TIMED_OUT",
         Rejected = 2 as "REJECTED",
+        Interrupted = 3 as "INTERRUPTED",
     }
 }
 
 host_enum! {
     /// Why no terminal result could be established for a batch.
     Uncertainty from Uncertainty {
-        Interrupted = 1 as "INTERRUPTED",
         OwnerLost = 2 as "OWNER_LOST",
         SessionLost = 3 as "SESSION_LOST",
     }
@@ -447,6 +498,7 @@ impl From<Tls> for TlsRequirement {
 fn register_inspection_enums(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<EntityLabelViewKind>()?;
     module.add_class::<InspectionRejection>()?;
+    module.add_class::<InspectionColumnScope>()?;
     module.add_class::<InspectionStage>()?;
     module.add_class::<InspectionUnitKind>()?;
     Ok(())
@@ -458,6 +510,10 @@ fn register_report_enums(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<StopEnding>()?;
     module.add_class::<StopCutKind>()?;
     module.add_class::<StopCutReason>()?;
+    module.add_class::<StateChangeOperation>()?;
+    module.add_class::<PartitionChangeOutcome>()?;
+    module.add_class::<StateChangeCancellation>()?;
+    module.add_class::<StateChangeFailure>()?;
     Ok(())
 }
 
@@ -468,7 +524,7 @@ fn register_producer_enums(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<SubmissionResult>()?;
     module.add_class::<SubmissionRefusal>()?;
     module.add_class::<BatchDefect>()?;
-    module.add_class::<ProcessingFailure>()?;
+    module.add_class::<SubmissionRowResult>()?;
     module.add_class::<Uncertainty>()?;
     Ok(())
 }
@@ -483,6 +539,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<EventKind>()?;
     module.add_class::<EndReason>()?;
     module.add_class::<RestorationCause>()?;
+    module.add_class::<RestorationWait>()?;
     module.add_class::<CellState>()?;
     module.add_class::<FieldType>()?;
     module.add_class::<Part>()?;

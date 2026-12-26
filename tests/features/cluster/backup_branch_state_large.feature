@@ -38,9 +38,13 @@ Feature: Deduplicator keyspaces and windows larger than the bulk budget in backu
       START;
       """
     Given the active domain is "{{source_domain}}"
+    # The domain that the failed restore left keeps the hostname, which belongs to one domain, so the
+    # stopped copy is restored into a cluster of its own.
+    And the cluster is replaced by a fresh <cluster_size> node cluster whose nodes are named "restored"
     Then the current leader node is saved as placeholder "leader"
+    Given the restore coordinator uses remote placement in a multi-node cluster
     When the CLI restores "domain {{domain}} --as {{domain}}_stopped" from "large-branch-state.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore succeeded, restoring domain "{{domain}}_stopped" with 0 resource versions and 21 models
+    Then the CLI restore succeeded, restoring domain "{{domain}}_stopped" with 0 resource versions and 22 models
     And the CLI restore reports domain "{{domain}}_stopped" as "STOPPED" at start version 1
     And the CLI restore reports no warnings
     When the CLI backs up "domain {{domain}}_stopped --timeout 120s" from node "{{leader}}" into "large-branch-stopped.nvxb" reporting JSON
@@ -50,7 +54,7 @@ Feature: Deduplicator keyspaces and windows larger than the bulk budget in backu
     Then the current leader node is saved as placeholder "leader"
     Given the restore coordinator uses remote placement in a multi-node cluster
     When the CLI restores "domain {{domain}} --resume" from "large-branch-state.nvxb" on node "{{leader}}" reporting JSON with memory measurements
-    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 21 models
+    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 22 models
     And the CLI restore reports domain "{{domain}}" as "RUNNING" at start version 1
     And the CLI restore reports no warnings
     And the CLI restore execution reference is saved as placeholder "large_resume_reference"

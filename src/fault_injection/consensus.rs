@@ -3,19 +3,52 @@
 //! Layer: test harness, outside the product layer order.
 //!
 //! - **Owns.** Membership interruption, follower answer delays, append controls, proposal refusals,
-//!   held applications and observations from running nodes' consensus probes.
-//! - **Depends on.** The harness's shared probe registry and vocabulary node identities.
+//!   withheld elections, held applications and observations of running nodes' consensus and
+//!   admission verdicts.
+//! - **Depends on.** The harness's shared probe registry, gossip observations and node identities.
 //! - **Must not know.** Plexus, graph placement, runtime state or Raft retry policy.
 
 use std::time::Duration;
 
 use meticulous::OptionExt as _;
-use nervix_consensus::{CommandWrite, LicensingWrite};
-use nervix_models::{ClusterNodeName, CommandExecutionReference};
+use nervix_consensus::{CommandWrite, LicensingWrite, Proposer};
+use nervix_models::{AdmissionVerdicts, ClusterNodeName, CommandExecutionReference};
 
 use super::FaultInjection;
+use crate::cluster::ClusterHandle;
 
 impl FaultInjection {
+    /// Releases the node's observations when it stops, or when the harness reaps its task.
+    pub fn unregister_consensus(&self, node: &ClusterNodeName) {
+        if let Some(mut state) = self.inner.consensus_probes.get_mut(node) {
+            state.probe = None;
+            state.admission_gossip = None;
+        }
+    }
+
+    pub(crate) fn register_admission_gossip(&self, node: ClusterNodeName, cluster: &ClusterHandle) {
+        self.inner
+            .consensus_probes
+            .entry(node)
+            .or_default()
+            .admission_gossip = Some(cluster.observe_admission_gossip());
+    }
+
+    /// The verdicts that reached `observer` from `publisher` through the running gossip service.
+    pub async fn gossiped_admission_verdicts(
+        &self,
+        observer: &ClusterNodeName,
+        publisher: &ClusterNodeName,
+    ) -> Option<AdmissionVerdicts> {
+        let gossip = self
+            .inner
+            .consensus_probes
+            .get(observer)?
+            .admission_gossip
+            .clone()?;
+        gossip.from(publisher).await
+    }
+
     /// Arm `node`'s next licensing `write`, which may also be a future leader's, before leadership
     /// moves to it.
     pub async fn refuse_next_licensing_write_as_lapsed_lease(
@@ -156,6 +189,31 @@ impl FaultInjection {
             .get(node)
             .verified("the harness registered this node before observing delayed heartbeats");
         state.test_probe.delayed_heartbeat_requests()
+    }
+
+    /// Keeps the running `node` from starting an election, its pre-vote included, until
+    /// [`Self::allow_consensus_elections`].
+    pub fn withhold_consensus_elections(&self, node: &ClusterNodeName) {
+        self.running_proposer(node).withhold_elections();
+    }
+
+    /// Lets the running `node` start elections again.
+    pub fn allow_consensus_elections(&self, node: &ClusterNodeName) {
+        self.running_proposer(node).allow_elections();
+    }
+
+    fn running_proposer(&self, node: &ClusterNodeName) -> Proposer {
+        let state = self
+            .inner
+            .consensus_probes
+            .get(node)
+            .verified("the harness registered this node before controlling its elections");
+        state
+            .probe
+            .as_ref()
+            .verified("the harness started this node before controlling its elections")
+            .proposer
+            .clone()
     }
 
     /// Arm one data submission on the future leader, before transferring leadership to it.

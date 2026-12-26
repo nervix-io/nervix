@@ -241,11 +241,13 @@ impl WireValues<'_> {
             }));
         }
         for &refusal in crate::reply::ALL_SUBSCRIPTION_REFUSALS {
-            bodies.push(ReplyBody::Subscribe(SubscribeOutcome {
-                disposition: SubscribeDisposition::Refused(refusal),
-                message: self.arbitrary.string(),
-                diagnostics: self.diagnostics(),
-            }));
+            for &recovery in crate::refused_open::ALL_REFUSAL_RECOVERIES {
+                bodies.push(ReplyBody::Subscribe(SubscribeOutcome {
+                    disposition: SubscribeDisposition::Refused { refusal, recovery },
+                    message: self.arbitrary.string(),
+                    diagnostics: self.diagnostics(),
+                }));
+            }
         }
         for disposition in [
             UnsubscribeDisposition::Deleted(self.subscription()),
@@ -373,6 +375,9 @@ impl WireValues<'_> {
             DescribeUnitResult::Inferencer(nervix_models::InferencerStateSummary {
                 branches: self.arbitrary.entropy().any_u64(),
                 state_bytes: self.arbitrary.entropy().any_u64(),
+                sessions: self.arbitrary.entropy().any_u64(),
+                session_bytes: self.arbitrary.entropy().any_u64(),
+                run_bytes: self.arbitrary.entropy().any_u64(),
                 published_revision: Some(self.arbitrary.entropy().any_u64()),
                 persisted_revision: None,
                 replicas,

@@ -13,6 +13,8 @@
 
 use std::io::Read;
 
+use nervix_models::LocalDatabaseOperation;
+
 use super::{generation::*, *};
 
 /// A periodic writer pins its namespace before it waits for the executor's workers.
@@ -38,7 +40,7 @@ impl RuntimeStateStore {
     pub(in crate::runtime) async fn publish_checkpoint_artifact(
         &self,
         placement: &RuntimeStatePlacement,
-        revision: u64,
+        revision: nervix_models::CheckpointRevision,
         artifact: Arc<crate::runtime::StagedArtifact>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let writer = self.checkpoint_stream_writer();
@@ -55,12 +57,14 @@ impl RuntimeStateStore {
         // rather than losing the checkpoint.
         self.executor
             .run_blocking(reservation, move |_charge, cancellation| {
-                let file = std::fs::File::open(artifact.path())
+                let file = artifact
+                    .open_at(0)
                     .change_context(RuntimePersistenceError::RestoreRead)?;
                 writer.publish_checkpoint_stream(
                     &placement,
                     CheckpointMetadata {
-                        lsm: revision,
+                        lineage: revision.lineage,
+                        lsm: revision.lsm,
                         length: artifact.length(),
                         digest: artifact.digest(),
                     },
@@ -99,23 +103,16 @@ impl CheckpointStreamWriter {
         let writer = &self.writer;
         writer.with_installation(|| {
             check()?;
-            let namespace = backup::active_namespace(
-                &writer.namespace_view,
-                &writer.restore_publications,
-                &placement.domain,
-            )?;
-            if namespace
-                != backup::active_namespace(
-                    &writer.db.snapshot(),
-                    &writer.restore_publications,
-                    &placement.domain,
-                )?
-            {
+            let namespace = writer.active_namespace(&writer.namespace_view, &placement.domain)?;
+            if namespace != writer.active_namespace(&writer.db.snapshot(), &placement.domain)? {
                 return Ok(());
             }
             let placement_key = namespace.key(placement)?;
             let current = writer.selected(&writer.db.snapshot(), &placement_key)?;
-            if current.lsm.is_some_and(|revision| revision >= metadata.lsm) {
+            if current
+                .revision
+                .is_some_and(|revision| revision >= metadata.revision())
+            {
                 return Ok(());
             }
             let prefix = chunk_prefix(&placement_key, &metadata);
@@ -137,9 +134,12 @@ impl CheckpointStreamWriter {
                 key.extend_from_slice(&offset.to_be_bytes());
                 let mut batch = writer.db.batch();
                 batch.insert(&self.chunks, key, &buffer[..size]);
-                batch.commit().map_err(|cause| {
-                    Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-                })?;
+                batch
+                    .commit()
+                    .stop_on_failure(&self.writer.failures, LocalDatabaseOperation::Write)
+                    .map_err(|cause| {
+                        Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
+                    })?;
                 offset = offset
                     .checked_add(u64::try_from(size).verified("bounded chunk fits"))
                     .ok_or(RuntimePersistenceError::InvalidCheckpointChunks)?;
@@ -160,7 +160,7 @@ impl CheckpointStreamWriter {
             writer.select_header(
                 &placement_key,
                 current,
-                metadata.lsm,
+                metadata.revision(),
                 StoredCheckpoint::Segmented(metadata).encode()?,
                 Some(metadata),
             )?;
@@ -184,6 +184,7 @@ pub(super) mod tests {
 
     fn metadata(revision: u64, bytes: &[u8]) -> CheckpointMetadata {
         CheckpointMetadata {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: revision,
             length: u64::try_from(bytes.len()).verified("fixture fits"),
             digest: *blake3::hash(bytes).as_bytes(),
@@ -200,9 +201,11 @@ pub(super) mod tests {
                 .assured("database opens"),
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .assured("store opens");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("orders").assured("domain parses"),
             kind: nervix_models::ModelKind::Relay,
             identifier: nervix_models::ModelName::parse("state").assured("relay parses"),
@@ -343,6 +346,7 @@ pub(super) mod tests {
                 .assured("database reopens"),
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .assured("store reopens");
         let mut actual = Vec::new();

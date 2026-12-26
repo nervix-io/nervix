@@ -3,9 +3,9 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** The accepted argument types and result widths of `sign`, `trunc`, `round` with a
-//!   count of digits, `sin`, `atan2`, `log2`, `radians`, `degrees`, `is_nan`, `is_finite`,
-//!   `is_infinite`, the bitwise functions, the shifts and `bit_count`, the diagnostics outside those
-//!   signatures, and which of their calls over literals fold.
+//!   count of digits, `round_half_even`, `sin`, `atan2`, `log2`, `radians`, `degrees`, `is_nan`,
+//!   `is_finite`, `is_infinite`, the bitwise functions, the shifts and `bit_count`, the diagnostics
+//!   outside those signatures, and which of their calls over literals fold.
 //! - **Depends on.** The VM compiler and its constant folding.
 //! - **Must not know.** How execution evaluates a call.
 
@@ -55,6 +55,42 @@ fn compile_assignment(
 }
 
 #[test]
+fn decimal_constants_are_prepared_as_typed_literals() {
+    let target = DataType::Decimal128(10, 2);
+    let program = compile_assignment("PARSE::<DECIMAL<10, 2>>('19.990')", target.clone())
+        .expect("a constant decimal parses when the program compiles");
+    assert!(program.instructions.iter().any(|instruction| matches!(
+        &instruction.kind,
+        InstructionKind::Literal { dst, .. } if dst.ty.data_type() == target
+    )));
+    assert!(
+        !program
+            .instructions
+            .iter()
+            .any(|instruction| matches!(instruction.kind, InstructionKind::Cast { .. }))
+    );
+
+    let missing = compile_assignment("TRY_PARSE::<DECIMAL<10, 2>>('1e2')", target.clone())
+        .expect("a tolerant conversion prepares a typed null");
+    assert!(missing.instructions.iter().any(|instruction| matches!(
+        &instruction.kind,
+        InstructionKind::NullLiteral { data_type, .. } if data_type == &target
+    )));
+
+    let error = compile_assignment(
+        "CASE WHEN FALSE THEN PARSE::<DECIMAL<10, 2>>('1e2') ELSE PARSE::<DECIMAL<10, 2>>('1') END",
+        target,
+    )
+    .expect_err("the written strict constant is checked even in an unselected arm");
+    assert!(
+        error
+            .current_context()
+            .message
+            .contains("is not a decimal number")
+    );
+}
+
+#[test]
 fn every_new_builtin_has_its_declared_result_width() {
     let signatures = [
         ("sign(input.u8)", DataType::UInt8),
@@ -65,6 +101,11 @@ fn every_new_builtin_has_its_declared_result_width() {
         ("round(input.f32, input.u8)", DataType::Float32),
         ("round(input.i32, -2)", DataType::Int32),
         ("round(input.f64, input.u64)", DataType::Float64),
+        ("round_half_even(input.u8)", DataType::UInt8),
+        ("round_half_even(input.f32)", DataType::Float32),
+        ("round_half_even(input.f32, input.u8)", DataType::Float32),
+        ("round_half_even(input.i32, -2)", DataType::Int32),
+        ("ROUND_HALF_EVEN(input.f64, input.u64)", DataType::Float64),
         ("sin(input.i16)", DataType::Float64),
         ("atan2(input.i32, input.f32)", DataType::Float64),
         ("log2(input.u64)", DataType::Float64),
@@ -145,6 +186,21 @@ fn calls_outside_a_signature_are_rejected_when_the_statement_is_applied() {
             "unknown function 'round' with arity 3",
         ),
         (
+            "round_half_even(input.f64, 1.5)",
+            "unsupported_function",
+            "function 'round_half_even' requires integer input",
+        ),
+        (
+            "round_half_even()",
+            "unknown_function",
+            "unknown function 'round_half_even' with arity 0",
+        ),
+        (
+            "round_half_even(input.name)",
+            "unsupported_function",
+            "function 'round_half_even' requires numeric input",
+        ),
+        (
             "atan2(input.f64)",
             "unknown_function",
             "unknown function 'atan2' with arity 1",
@@ -192,7 +248,7 @@ fn calls_that_cannot_fail_fold_over_literals_and_calls_that_can_fail_do_not() {
     let program = parse_program(
         "SET masked = bitwise_and(12, 10), inverted = bitwise_not(0), ones = bit_count(255), \
          finite = is_finite(1.5), shifted = shift_left(1, 3), signed = sign(2.5), truncated = \
-         trunc(2.5), rounded = round(2.675, 2)",
+         trunc(2.5), rounded = round(2.675, 2), half_even = round_half_even(2.5)",
     )
     .expect("must parse");
     let input = StdArc::new(Schema::new(Vec::<Field>::new()));
@@ -205,6 +261,7 @@ fn calls_that_cannot_fail_fold_over_literals_and_calls_that_can_fail_do_not() {
         Field::new("signed", DataType::Float64, true),
         Field::new("truncated", DataType::Float64, true),
         Field::new("rounded", DataType::Float64, true),
+        Field::new("half_even", DataType::Float64, true),
     ]));
 
     let compiled =
@@ -226,6 +283,7 @@ fn calls_that_cannot_fail_fold_over_literals_and_calls_that_can_fail_do_not() {
             BuiltinLowering::Sign,
             BuiltinLowering::Trunc,
             BuiltinLowering::Round,
+            BuiltinLowering::RoundHalfEven,
         ]
     );
 }

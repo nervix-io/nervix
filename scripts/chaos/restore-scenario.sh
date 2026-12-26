@@ -40,8 +40,8 @@ restore_node() {
 }
 
 # Publishes one record a branch to the padded guest's topic, so every branch saves its padded state
-# once, and waits until the processor reports a committed checkpoint of every branch that the
-# deployment's replica count confirmed.
+# once, and waits until the processor reports every branch's save on its owner's disk and on every
+# replica the deployment assigns.
 restore_seed_guest_state() {
     local case_dir="$1"
     local seed="${case_dir}/padded-input.ndjson"
@@ -55,14 +55,14 @@ restore_seed_guest_state() {
     done
     kcat -b broker:9092 -P -t chaos_padded_input <"${seed}" >"${case_dir}/padded-producer.txt" 2>&1 \
         || restore_fail setup 'the padded guest records could not be published'
-    wait_for 'every padded branch checkpoint committed and replicated' 180 \
-        restore_guest_checkpoints_committed "${case_dir}/padded-checkpoints.json" \
-        || restore_fail product 'the padded guest never committed and replicated a checkpoint of every branch'
+    wait_for "every padded save on its owner's disk and every replica" 180 \
+        restore_guest_saves_copied "${case_dir}/padded-saves.json" \
+        || restore_fail product "the padded guest's saves never all reached their owner's disk and every replica"
 }
 
-# True when the padded processor reports a committed checkpoint of every branch that the
-# deployment's replica count confirmed, written to OUTPUT.
-restore_guest_checkpoints_committed() {
+# True when the padded processor reports every branch with its newest save on its owner's disk and on
+# every replica the deployment assigns, written to OUTPUT.
+restore_guest_saves_copied() {
     local output="$1"
     # A refused read (an owner failing over, a deadline) fails the command and is sampled again. The
     # records come from the CLI's stdout alone, apart from its stderr.
@@ -70,17 +70,8 @@ restore_guest_checkpoints_committed() {
         >"${output%.json}.txt" || return 1
     sed -n '/^{.*}$/p' "${output%.json}.txt" \
         | jq -cs -L "${script_dir}" 'include "wasm-state-records"; wasm_state_page' >"${output}"
-    # One page must list every branch entry, so a continuation means entries were left unread.
-    jq -e --argjson branches "${#restore_branches[@]}" --argjson replicas "${CHAOS_REPLICA_COUNT:-0}" '
-        [.units[].wasm.branches[].checkpoint | select(. != null)] as $checkpoints
-        | .outcome == "page" and .continuation == null
-        and ([.units[].wasm.checkpoints.total] | add) == $branches
-        and all(.units[]; .wasm.checkpoints.failed == 0)
-        and ($checkpoints | length) == $branches
-        and all($checkpoints[]; .stage == "replica_confirmed"
-                and .committed_revision == .latest_revision
-                and .required_replicas == $replicas and .confirmed_replicas == $replicas)
-    ' "${output}" >/dev/null 2>&1
+    jq -e -L "${script_dir}" --argjson branches "${#restore_branches[@]}" --argjson replicas "${CHAOS_REPLICA_COUNT:-0}" \
+        'include "wasm-state-records"; wasm_saves_copied($branches; $replicas)' "${output}" >/dev/null 2>&1
 }
 
 # Starts the sampler: one probe container that reads every node's restore staging, storage-class
@@ -251,8 +242,9 @@ restore_samples_summary() {
 # Starts restoring ARCHIVE, a file directly under ARCHIVE_DIR, as the domain TARGET through the
 # packaged CLI on SERVER_HOST in the background, in a container named after LABEL. Further CLI
 # options follow. The report, the CLI's standard error, the time the CLI exited and its exit status
-# go to CASE_DIR/LABEL.*, so they hold while the run's foreground still holds or heals a fault. Sets
-# restore_pid and restore_container.
+# go to CASE_DIR/LABEL.*, so they hold while the run's foreground still holds or heals a fault.
+# With --retain-client before the CLI options, the container stays on the network after the CLI
+# exits. The caller stops it after healing any fault that targets the client's address.
 restore_start() {
     local case_dir="$1"
     local label="$2"
@@ -263,13 +255,22 @@ restore_start() {
     shift 6
     rm -f "${case_dir}/${label}.exit" "${case_dir}/${label}.ended-ms"
     : >"${case_dir}/${label}.stderr"
-    epoch_ms >"${case_dir}/${label}.started-ms"
     restore_container="${project_name}-${label}"
+    local -a container=(run --rm --no-deps --name "${restore_container}" --user "$(id -u):$(id -g)"
+        -v "${archive_dir}:/chaos-backup:ro")
+    local -a invoke=(compose "${container[@]}" admin)
+    if [[ "${1:-}" == --retain-client ]]; then
+        shift
+        compose "${container[@]}" --detach admin >"${case_dir}/${label}.client.txt" 2>&1 \
+            || return 1
+        invoke=(run_bounded "${restore_command_seconds}" docker exec "${restore_container}"
+            timeout -k 5s "${restore_command_seconds}s")
+    fi
+    epoch_ms >"${case_dir}/${label}.started-ms"
     (
         local status=0
         compose_call_timeout="${restore_command_seconds}"
-        compose run --rm --no-deps --name "${restore_container}" --user "$(id -u):$(id -g)" \
-            -v "${archive_dir}:/chaos-backup:ro" admin \
+        "${invoke[@]}" \
             nervix-cli --server "http://${server_host}:47391" \
             --domain chaos_baseline --password "${CHAOS_PASSWORD}" \
             restore domain chaos_baseline --as "${target}" \

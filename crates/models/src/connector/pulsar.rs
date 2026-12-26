@@ -40,53 +40,18 @@ use super::{
     external_name::{ExternalNameError, external_names, refuse_control_characters, require_length},
 };
 use crate::{
-    AcknowledgementConfirmation, ClientName, ConnectorKind, DeclaredDelivery, DeclaredQuiesce,
-    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
-    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
-    EnvelopeClauseKind, HeaderLayout, HeaderModel, IngestAcknowledgement, IngestQuiesceMode,
-    IngestStartPosition, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
+    AcknowledgementConfirmation, ChoiceRequirement, ClientName, ConnectorKind, DeclaredDelivery,
+    DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm, EmitterClientReference,
+    EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterReference,
+    EmitterReferenceKind, EnvelopeClauseKind, HeaderLayout, HeaderModel, IngestAcknowledgement,
+    IngestQuiesceMode, IngestStartPosition, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
     IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration,
     IngestorMetadataField, IngestorMetadataType, IngestorReference, IngestorReferenceKind,
     IntakeFlush, LocatorDeclaration, LocatorName, NodeResolverUse, OptionChoice, OptionDeclaration,
     OptionForm, OptionPresence, OptionValue, PositionClass, RetryPolicy,
 };
 
-configured_client!(Pulsar: unpooled, config CLIENT_CONFIG, CreateClientPulsar => PulsarConfigEntry);
-
-/// The address scheme of a TLS connection to a Pulsar broker.
-const PULSAR_TLS_SCHEME: &str = "pulsar+ssl";
-
-/// The required largest message, in bytes, every connection of a Pulsar client takes from a
-/// broker: a broker announcing a larger maximum message size is refused, and no frame above it and
-/// its frame padding is read.
-pub const PULSAR_MAX_MESSAGE_SIZE_KEY: &str = "max_message_size";
-
-/// The current keys this connector reads, shared by validation, completion and inspection.
-///
-/// A local topic name is placed in `namespace`, so the namespace is exactly a tenant and a
-/// namespace, the two levels a qualified topic names before the topic. A plaintext connection uses
-/// no TLS setting, so every TLS key requires a `pulsar+ssl` address. The token is a credential, and
-/// the certificate and its key are a pair.
-const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
-    ClientConfigSchema::new(
-        &[
-            K::required("addr", V::Url(&["pulsar", PULSAR_TLS_SCHEME])),
-            K::optional("auth_token", V::String).secret(),
-            K::required(PULSAR_MAX_MESSAGE_SIZE_KEY, V::PositiveInteger),
-            K::defaulted("namespace", V::Levels("tenant/namespace"), "public/default"),
-            K::optional("tls_allow_insecure_connection", V::Boolean)
-                .only_for_scheme("addr", PULSAR_TLS_SCHEME),
-            K::TLS_CA.only_for_scheme("addr", PULSAR_TLS_SCHEME),
-            K::TLS_CERT.only_for_scheme("addr", PULSAR_TLS_SCHEME),
-            K::optional("tls_hostname_verification_enabled", V::Boolean)
-                .only_for_scheme("addr", PULSAR_TLS_SCHEME),
-            K::TLS_KEY.only_for_scheme("addr", PULSAR_TLS_SCHEME),
-        ],
-        &[],
-        &[],
-    )
-};
+configured_client!(Pulsar: unpooled, CreateClientPulsar => PulsarConfigEntry);
 
 /// The longest topic Nervix consumes, in bytes.
 #[cfg_attr(
@@ -182,18 +147,6 @@ pub struct PulsarTopicIngestor {
     pub quiesce: IngestQuiesceMode,
 }
 
-impl PulsarTopicIngestor {
-    /// Whether this ingestor's instances fit the type of its subscription. A type that reads through
-    /// one consumer requires one fixed instance or `INSTANCES PER TRANSPORT PARTITION`, which deals
-    /// the topic's partition topics among the instances so that each partition topic keeps one
-    /// consumer.
-    pub fn instances_fit_subscription(&self) -> bool {
-        self.instances == crate::IngestorInstances::PerTransportPartition
-            || matches!(self.instances, crate::IngestorInstances::Count(count) if count.get() == 1)
-            || !self.subscription.kind.reads_through_one_consumer()
-    }
-}
-
 /// The durable subscription a Pulsar ingestor reads through, who owns it on the broker, and the type
 /// its consumers read it as.
 #[derive(
@@ -239,14 +192,15 @@ pub enum PulsarSubscriptionType {
 }
 
 impl PulsarSubscriptionType {
-    /// The word a statement writes for this type after `TYPE`.
-    pub fn keyword(self) -> &'static str {
-        self.into()
-    }
-
-    /// Whether the broker delivers through one consumer at a time.
-    pub const fn reads_through_one_consumer(self) -> bool {
-        matches!(self, Self::Failover | Self::Exclusive)
+    /// The word a statement writes for this type after `TYPE`, which names the choice the
+    /// `PULSAR TOPIC` declaration offers for it.
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Shared => "SHARED",
+            Self::KeyShared => "KEY_SHARED",
+            Self::Failover => "FAILOVER",
+            Self::Exclusive => "EXCLUSIVE",
+        }
     }
 }
 
@@ -436,7 +390,9 @@ const PULSAR_CONNECTION_RECEIVE_BUFFER: DeclaredBuffer = DeclaredBuffer {
     holds: "the frame the broker is sending, held whole once its length is read: a message of up \
             to max_message_size and 10 KiB of room for the frame's command and metadata",
     bound: BufferBound::Bounded {
-        capacity: BufferCapacity::Setting(PULSAR_MAX_MESSAGE_SIZE_KEY),
+        capacity: BufferCapacity::Setting(
+            nervix_connector_pulsar_declarations::MAX_MESSAGE_SIZE.name,
+        ),
         overflow: BufferOverflow::StopClient,
     },
 };
@@ -594,11 +550,46 @@ const PULSAR_TOPIC_METADATA: IngestorMetadataDeclaration = IngestorMetadataDecla
     PARTITION_METADATA,
 ]);
 
+/// The keywords that open a `PULSAR TOPIC` ingestor's subscription type.
+const TYPE_OPTION: &str = "TYPE";
+
+/// The subscription types more than one consumer reads at a time, which a fixed count above one
+/// needs: each of its instances joins the whole topic's subscription as one more consumer, while
+/// `FAILOVER` keeps every consumer but one standing by and `EXCLUSIVE` refuses every consumer but
+/// one.
+const SEVERAL_CONSUMER_TYPES: &[ChoiceRequirement] = &[ChoiceRequirement {
+    option: TYPE_OPTION,
+    choices: &[
+        PulsarSubscriptionType::Shared.keyword(),
+        PulsarSubscriptionType::KeyShared.keyword(),
+    ],
+}];
+
+impl PulsarTopicIngestor {
+    /// The choice a statement whose subscription is `subscription` makes for the declared option
+    /// opened by `option`: the option a requirement of this entity names.
+    pub fn subscription_choice(
+        subscription: &PulsarSubscription,
+        option: &str,
+    ) -> Option<&'static str> {
+        match option {
+            TYPE_OPTION => Some(subscription.kind.keyword()),
+            _ => None,
+        }
+    }
+}
+
 impl IngestorDeclaration for PulsarTopicIngestor {
     const CAPABILITIES: IngestorEntityCapabilities = IngestorEntityCapabilities {
         external_partitions: crate::IngestorExternalPartitions::Enumerated(PARTITION_METADATA),
         events: crate::DeclaredEvents::NONE,
-        instancing: crate::IngestorInstancingCapability::PerTransportPartition,
+        // Every subscription type deals the partition topics among the instances, so each partition
+        // topic keeps one consumer and a statement writes the transport-partition form beside any
+        // type. Each instance of a fixed count joins the whole topic's subscription instead.
+        instancing: crate::IngestorInstancingCapability::PerTransportPartition {
+            requires: &[],
+            competing_requires: SEVERAL_CONSUMER_TYPES,
+        },
         // A Pulsar message carries its properties as a list, in the order the producer wrote them.
         headers: Some(HeaderModel::exact(HeaderLayout::OrderedRepeats)),
         metadata: PULSAR_TOPIC_METADATA,
@@ -653,26 +644,26 @@ impl IngestorDeclaration for PulsarTopicIngestor {
                 ]),
             },
             OptionDeclaration {
-                keywords: "TYPE",
+                keywords: TYPE_OPTION,
                 presence: OptionPresence::Required,
                 form: OptionForm::Choice(&[
                     OptionChoice {
-                        name: "SHARED",
+                        name: PulsarSubscriptionType::Shared.keyword(),
                         value: None,
                         example: "TYPE SHARED",
                     },
                     OptionChoice {
-                        name: "KEY_SHARED",
+                        name: PulsarSubscriptionType::KeyShared.keyword(),
                         value: None,
                         example: "TYPE KEY_SHARED",
                     },
                     OptionChoice {
-                        name: "FAILOVER",
+                        name: PulsarSubscriptionType::Failover.keyword(),
                         value: None,
                         example: "TYPE FAILOVER",
                     },
                     OptionChoice {
-                        name: "EXCLUSIVE",
+                        name: PulsarSubscriptionType::Exclusive.keyword(),
                         value: None,
                         example: "TYPE EXCLUSIVE",
                     },
@@ -718,6 +709,14 @@ impl IngestorEntityBody for PulsarTopicIngestor {
 
     fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
         self.mode.acknowledgement()
+    }
+
+    /// The subscription's type, which writing a fixed count above one requires.
+    fn chosen(&self, option: &str) -> Option<&'static str> {
+        match option {
+            "INSTANCES" => Some(self.instances.choice()),
+            _ => Self::subscription_choice(&self.subscription, option),
+        }
     }
 }
 
@@ -771,7 +770,6 @@ impl EmitterDeclaration for PulsarTopicEmitter {
             EnvelopeClauseKind::Timestamp,
             EnvelopeClauseKind::DeliverAfter,
         ],
-        properties: &[],
         external_code: Some(PULSAR_TOPIC_EMITTER_CODES),
         bounds: PULSAR_EMITTER_BOUNDS,
     };

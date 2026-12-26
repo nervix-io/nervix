@@ -42,8 +42,7 @@ use nervix_models::DomainNodeRef;
 use thiserror::Error;
 
 use super::{
-    RelayContainerSource, RestoredMaterializedSnapshot, Runtime, RuntimeStatePlacement,
-    SealedSource,
+    RestoredMaterializedSnapshot, Runtime, RuntimeStatePlacement, SealedSource,
     materialized_state::MaterializedRelayStateRead,
     state_snapshot_transfer::{
         DescribeStateSnapshot, DescribedStateSnapshot, FetchStateSnapshot, SealedSnapshotEnvelope,
@@ -182,9 +181,17 @@ impl Runtime {
     pub(crate) async fn describe_sealed_materialized_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
-        after_revision: Option<u64>,
+        after_revision: Option<nervix_models::CheckpointRevision>,
     ) -> Result<DescribedStateSnapshot, RemoteOperationFailure> {
         let subject = RemoteOperationSubject::state(&placement.to_remote());
+        let owner = if self.inner.remote_dispatcher.load().is_some() {
+            self.resolve_state_replication_request(placement)
+                .ok_or_else(|| RemoteOperationFailure::unavailable(subject.clone()))?
+                .owner
+        } else {
+            // Local state-exchange fixtures have no dispatcher and exercise an owner directly.
+            true
+        };
         let state = match self.inner.state_replication_routing.resolve(placement) {
             Some(route) => match route.state().as_deref() {
                 Some(super::state_replication::routing::ReplicatedState::MaterializedRelay(
@@ -197,17 +204,28 @@ impl Runtime {
         let Some(state) = state else {
             return Err(RemoteOperationFailure::unavailable(subject));
         };
-        match state
-            .seal_after(
-                &self.inner.executor,
-                &self.inner.snapshot_staging,
-                after_revision,
-            )
-            .await
-        {
+        let sealed = if owner {
+            state
+                .seal_after(
+                    &self.inner.executor,
+                    &self.inner.snapshot_staging,
+                    after_revision,
+                )
+                .await
+        } else {
+            state
+                .seal_after_installed(
+                    &self.inner.executor,
+                    &self.inner.snapshot_staging,
+                    after_revision,
+                )
+                .await
+        };
+        match sealed {
             Ok(Some(sealed)) => Ok(DescribedStateSnapshot::Sealed(SealedSnapshotEnvelope {
                 length: sealed.descriptor.length,
                 digest: sealed.descriptor.digest,
+                lineage: sealed.descriptor.lineage,
                 revision: sealed.descriptor.revision,
                 fence: sealed.descriptor.fence,
                 branch_generation: sealed.descriptor.branch_generation,
@@ -227,6 +245,13 @@ impl Runtime {
     ) -> Result<StreamingResponse, Report<StreamHandlerError>> {
         let placement = RuntimeStatePlacement::from_remote(request.placement)
             .map_err(StreamHandlerError::with_cause)?;
+        if self.inner.remote_dispatcher.load().is_some()
+            && self.resolve_state_replication_request(&placement).is_none()
+        {
+            let subject = RemoteOperationSubject::state(&placement.to_remote());
+            return Err(Report::new(RemoteOperationFailure::unavailable(subject))
+                .change_context(StreamHandlerError::PreconditionChanged));
+        }
         let state = match self.inner.state_replication_routing.resolve(&placement) {
             Some(route) => match route.state().as_deref() {
                 Some(super::state_replication::routing::ReplicatedState::MaterializedRelay(
@@ -288,7 +313,7 @@ impl Runtime {
         target_node_id: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
         schema: &nervix_primitives::sync::StdArc<arrow_schema::Schema>,
-        after_revision: Option<u64>,
+        after_revision: Option<nervix_models::CheckpointRevision>,
     ) -> error_stack::Result<Option<RestoredMaterializedSnapshot>, MaterializedSnapshotExchangeError>
     {
         let Some(envelope) = self
@@ -316,7 +341,7 @@ impl Runtime {
         &self,
         target_node_id: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
-        after_revision: Option<u64>,
+        after_revision: Option<nervix_models::CheckpointRevision>,
     ) -> error_stack::Result<Option<SealedSnapshotEnvelope>, MaterializedSnapshotExchangeError>
     {
         let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
@@ -401,7 +426,7 @@ impl Runtime {
                 target_node_id,
                 FetchStateSnapshot {
                     placement: placement.to_remote(),
-                    revision: envelope.revision,
+                    revision: envelope.checkpoint_revision(),
                 },
             )
             .await;
@@ -418,7 +443,7 @@ impl Runtime {
                 // Keep the retry state off the ordinary read's inline future: its one allocation
                 // exists only after a producer refuses the first opening.
                 Box::pin(async {
-                    let mut refused_revision = envelope.revision;
+                    let mut refused_revision = envelope.checkpoint_revision();
                     loop {
                         nervix_primitives::task::consume_budget().await;
                         let Some(envelope) = self
@@ -432,7 +457,7 @@ impl Runtime {
                                 },
                             ));
                         };
-                        if envelope.revision == refused_revision {
+                        if envelope.checkpoint_revision() == refused_revision {
                             // The producer has not published a replacement for the refused
                             // generation. Preserve the materialized dependency's WAIT/SKIP
                             // policy instead of turning temporary absence into a record error.
@@ -451,7 +476,7 @@ impl Runtime {
                                 target_node_id,
                                 FetchStateSnapshot {
                                     placement: placement.to_remote(),
-                                    revision: envelope.revision,
+                                    revision: envelope.checkpoint_revision(),
                                 },
                             )
                             .await
@@ -460,7 +485,7 @@ impl Runtime {
                             Err(error)
                                 if error.current_context().is_stream_precondition_change() =>
                             {
-                                refused_revision = envelope.revision;
+                                refused_revision = envelope.checkpoint_revision();
                             }
                             Err(error) => {
                                 return Err(
@@ -531,16 +556,17 @@ impl Runtime {
                 placement: placement.clone(),
             },
         )?;
-        let restored = RestoredMaterializedSnapshot::open_relay(
+        let mut restored = RestoredMaterializedSnapshot::open_relay(
             &self.inner.executor,
             schema,
-            RelayContainerSource::Sealed(SealedSource::staged(staged)),
+            SealedSource::staged(staged),
         )
         .await
         .change_context(MaterializedSnapshotExchangeError::OpenSnapshot {
             target: target_node_id.clone(),
             placement: placement.clone(),
         })?;
+        restored.lineage = envelope.lineage;
         Ok((envelope, restored))
     }
 
@@ -551,8 +577,11 @@ impl Runtime {
         target_node_id: &ClusterNodeName,
         state: &MaterializedRelayStateRead,
         installer: &super::MaterializedRelaySnapshotInstaller,
-        after_revision: Option<u64>,
-    ) -> error_stack::Result<Option<u64>, MaterializedSnapshotExchangeError> {
+        after_revision: Option<nervix_models::CheckpointRevision>,
+    ) -> error_stack::Result<
+        Option<nervix_models::CheckpointRevision>,
+        MaterializedSnapshotExchangeError,
+    > {
         let Some(restored) = self
             .fetch_sealed_materialized_snapshot(
                 target_node_id,
@@ -564,7 +593,7 @@ impl Runtime {
         else {
             return Ok(None);
         };
-        let revision = restored.revision;
+        let revision = nervix_models::CheckpointRevision::new(restored.lineage, restored.revision);
         installer.install(restored).change_context_lazy(|| {
             MaterializedSnapshotExchangeError::Install {
                 target: target_node_id.clone(),
@@ -590,6 +619,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn snapshot_stream_refuses_a_placement_this_node_does_not_own() {
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("snapshot_test").assured("the test domain name is valid"),
             state: RuntimeState::MaterializedRelay {
                 schema: SchemaFingerprint::from_digest([7; 32]),
@@ -603,7 +633,10 @@ mod tests {
         let error = Runtime::new()
             .stream_sealed_materialized_snapshot(FetchStateSnapshot {
                 placement: placement.to_remote(),
-                revision: 1,
+                revision: nervix_models::CheckpointRevision::new(
+                    placement.checkpoint_lineage.current(),
+                    1,
+                ),
             })
             .await
             .err()

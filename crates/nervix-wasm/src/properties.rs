@@ -43,6 +43,9 @@ fn assert_type(model: &ParseAsType, actual: &protocol::ProcessorType) {
             assert_eq!(len.get(), *actual);
             assert_type(element, decoded);
         }
+        (ParseAsType::Decimal(decimal), P::Decimal(digits)) => {
+            assert_eq!(decimal.digits(), *digits)
+        }
         (ParseAsType::Vec { element }, P::Vec { element: decoded }) => {
             assert_type(element, decoded)
         }
@@ -122,6 +125,7 @@ fn declares_an_empty_array(ty: &WasmProcessorType) -> bool {
         | WasmProcessorType::Bytes
         | WasmProcessorType::Datetime
         | WasmProcessorType::Duration
+        | WasmProcessorType::Decimal(_)
         | WasmProcessorType::F32
         | WasmProcessorType::F64 => false,
     }
@@ -146,7 +150,6 @@ fn bolero_host_state_descriptions_preserve_sections_and_refuse_empty_arrays() {
                     match ParseAsType::try_from(&field.ty) {
                         Ok(parsed) => {
                             assert!(!declares_an_empty_array(&field.ty));
-                            // Every type a guest declares projects back to itself.
                             assert_eq!(WasmProcessorType::from(&parsed), field.ty);
                         }
                         Err(refusal) => {

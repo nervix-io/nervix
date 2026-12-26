@@ -279,4 +279,4 @@ fn bolero_backup_capture_messages_round_trip() {
         });
 }
 
-mod malformed;
+pub(crate) mod malformed;

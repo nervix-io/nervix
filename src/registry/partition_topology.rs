@@ -27,7 +27,7 @@ use nervix_models::{
 use serde::Serialize;
 use thiserror::Error;
 
-use super::RegistryError;
+use super::{RegistryError, domain_state::in_node_order};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(crate) enum PartitionTopologyError {
@@ -256,15 +256,12 @@ pub(in crate::registry) fn validate_producers(
     domain: &DomainName,
     models: &ModelIndex,
 ) -> Result<(), Report<RegistryError>> {
-    for (node, model) in models {
+    for (node, model) in in_node_order(models) {
         let (routes, enumerable) = match model {
             Model::Ingestor(ingestor) => (
                 &ingestor.output_routes,
                 matches!(
-                    ingestor
-                        .input
-                        .entity_kind()
-                        .capabilities()
+                    nervix_models::IngestorEntityCapabilities::of(ingestor.input.entity_kind())
                         .external_partitions,
                     IngestorExternalPartitions::Enumerated(_)
                 ),
@@ -930,6 +927,116 @@ mod tests {
             crate::registry::ScheduleDelta::classify(&schedule, &next),
             crate::registry::ScheduleDelta::Rebuild
         ));
+    }
+
+    /// What the leader observes commits while a statement still moves units of the domain. Every
+    /// unit that stays where the statement put it therefore keeps its target, so the move still
+    /// activates, while a move that has yet to commit was planned against another base. Dealing a
+    /// reader's units anew is a move of its own, so it alone leaves that reader another target.
+    #[test]
+    fn an_observation_leaves_a_committed_move_good_and_a_planned_one_stale() {
+        let domain: DomainName = named("orders");
+        let nodes = [named("node-1"), named("node-2"), named("node-3")];
+        let capabilities = crate::registry::uniform_records(&nodes);
+        let reader: IngestorName = named("input");
+        for partitions in [
+            ParametrizerPartitions::Direct(nonzero!(4u16)),
+            ParametrizerPartitions::Inherited,
+            ParametrizerPartitions::InheritedGrouped(nonzero!(4u16)),
+        ] {
+            let models = models(partitions, &["input"]);
+            let graph = DomainState::build(&domain, &models)
+                .assured("the fixture graph validates")
+                .graph;
+            let specs = source_specs(&domain, &models).assured("the fixture client resolves");
+            let schedule =
+                |existing: Option<&nervix_models::ScheduledDomain>,
+                 observed: &BTreeMap<IngestorName, SourcePartitionObservation>| {
+                    let previous = match existing {
+                        Some(existing) => existing.schedule.partition_topology.clone(),
+                        None => PartitionTopology::default(),
+                    };
+                    graph
+                        .schedule_for_domain_with_topology(
+                            crate::registry::DomainSchedulingInputs {
+                                domain: &domain,
+                                cluster_nodes: &nodes,
+                                replica_count: 0,
+                                existing,
+                                records: &capabilities,
+                            },
+                            #[cfg(feature = "testing")]
+                            SchedulerMode::Sticky,
+                            &decide(&models, &specs, &previous, observed).topology,
+                            None,
+                        )
+                        .assured("the observed topology resolves before placement")
+                };
+
+            // The topic is observed first, grows, becomes unavailable and comes back.
+            let mut committed = schedule(None, &BTreeMap::new());
+            for count in [Some(12), Some(16), None, Some(16)] {
+                let observed = schedule(Some(&committed), &observations(&specs, &[count]));
+                let compared = assert_observation_keeps_committed_moves(&committed, &observed);
+                // An inherited parametrizer has no partition to schedule before it observed one.
+                let unobserved = committed.schedule.partition_topology.sources.is_empty();
+                assert_eq!(compared == 0, partitions.is_inherited() && unobserved);
+                committed = observed;
+            }
+
+            // A statement replaced the source, and the leader observes it for the first time.
+            let mut replaced = committed;
+            replaced
+                .schedule
+                .partition_topology
+                .sources
+                .get_mut(&reader)
+                .assured("the topic was observed above")
+                .configuration = PartitionSourceFingerprint::from_digest([9; 32]);
+            let observed = schedule(Some(&replaced), &observations(&specs, &[Some(16)]));
+            assert_ne!(
+                assert_observation_keeps_committed_moves(&replaced, &observed),
+                0
+            );
+        }
+    }
+
+    /// Compares every unit `observed` keeps where `committed` has it, and returns how many it
+    /// compared.
+    fn assert_observation_keeps_committed_moves(
+        committed: &nervix_models::ScheduledDomain,
+        observed: &nervix_models::ScheduledDomain,
+    ) -> usize {
+        let before = crate::registry::OwnershipFingerprints::of(committed)
+            .assured("the committed schedule fingerprints");
+        let after = crate::registry::OwnershipFingerprints::of(observed)
+            .assured("the observed schedule fingerprints");
+        let mut compared = 0_usize;
+        for placed in committed.nodes() {
+            let node = placed.identity();
+            let placement = observed.placement.of(&node);
+            let dealt_anew = node.kind == ModelKind::Ingestor
+                && placed.placement.units.keys().ne(placement.units.keys());
+            for (unit, scheduled) in &placed.placement.units {
+                let Some(kept) = placement.unit(*unit) else {
+                    continue;
+                };
+                assert_eq!(
+                    (&kept.primary_node, &kept.assigned_nodes),
+                    (&scheduled.primary_node, &scheduled.assigned_nodes),
+                    "an observation moves no unit it keeps"
+                );
+                let member = nervix_models::NodeUnitRef::new(node.clone(), *unit);
+                assert_eq!(
+                    before.target(&member) == after.target(&member),
+                    !dealt_anew,
+                    "{member:?}"
+                );
+                assert_ne!(before.base(&member), after.base(&member), "{member:?}");
+                compared += 1;
+            }
+        }
+        compared
     }
 
     #[test]

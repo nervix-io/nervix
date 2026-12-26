@@ -9,15 +9,16 @@ use flatbuffers::{FlatBufferBuilder, UnionWIPOffset, WIPOffset};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckWindow, ClientBatchDefect, ClientOutcomeUncertainty, ClientProcessingFailure,
-    ClientProducerAdmission, ClientProducerEndReason, ClientProducerRefusal,
-    ClientSubmissionOutcome, ClientSubmissionRefusal,
+    ClientProducerAdmission, ClientProducerEndReason, ClientProducerRefusal, ClientRowOutcome,
+    ClientRowResult, ClientSubmissionOutcome, ClientSubmissionRefusal, ClientSubmissionRows,
+    MAX_CLIENT_ROW_DETAIL_BYTES, SessionFrameBytes,
 };
 use strum::IntoEnumIterator as _;
 
 use super::{
     fixtures::{
-        decode_error, decode_event, finish_raw, finish_reply, limits, name, non_zero, raw_client,
-        raw_server, request, round_trip_client, round_trip_reply,
+        checked, decode_error, decode_event, finish_raw, finish_reply, limits, name, non_zero,
+        raw_client, raw_server, request, round_trip_client, round_trip_reply, settings, size,
     },
     samples::{credit, producer, producer_description, producer_fields},
 };
@@ -26,7 +27,8 @@ use crate::{
     CloseIngestorRequest, OpenIngestorDisposition, OpenIngestorOutcome, OpenIngestorRequest,
     ProducerAdmissionChanged, ProducerCreditDisposition, ProducerCreditId, ProducerCreditOutcome,
     ProducerCreditRefusal, ProducerCreditRequest, ProducerEnded, ProducerId, ProducerOpened, Reply,
-    ReplyBody, ServerEvent, ServerFrame, ServerMessage, SubmissionOutcome, SubmitBatchRequest,
+    ReplyBody, ReplyDelivery, ServerEvent, ServerFrame, ServerMessage, SubmissionOutcome,
+    SubmissionRowsAssembly, SubmissionRowsPart, SubmissionRowsParts, SubmitBatchRequest,
     VerifiedFrame, WireDecodeError, WireEncodeError, producer::all_submission_refusals, wire,
 };
 
@@ -35,6 +37,140 @@ fn reply(body: ReplyBody) -> Reply {
         request_id: request(7),
         body,
     }
+}
+
+#[test]
+fn dense_row_results_fit_byte_and_collection_limits_as_separate_frames() {
+    let row_count = NonZeroU32::new(7).assured("the batch has seven rows");
+    let rows = ClientSubmissionRows {
+        row_count,
+        incomplete: (0..row_count.get())
+            .map(|row| ClientRowOutcome {
+                row,
+                result: ClientRowResult::Failed {
+                    failure: ClientProcessingFailure::Rejected,
+                    message: "x".repeat(MAX_CLIENT_ROW_DETAIL_BYTES),
+                },
+            })
+            .collect(),
+    };
+    let by_bytes = checked(crate::SessionLimitSettings {
+        frame_bytes: size(SessionFrameBytes::MINIMUM),
+        ..settings()
+    });
+    let by_collection = checked(crate::SessionLimitSettings {
+        collection_entries: size(1),
+        ..settings()
+    });
+    for limits in [by_bytes, by_collection] {
+        let parts = SubmissionRowsParts::new(rows.clone(), limits)
+            .assured("the ordered result splits")
+            .collect::<Vec<_>>();
+        assert!(
+            parts.len() > 1,
+            "all of these entries cannot fit in a single part"
+        );
+        let mut assembly: Option<SubmissionRowsAssembly> = None;
+        for part in parts {
+            let reply = reply(ReplyBody::SubmissionRowsPart(Box::new(part)));
+            let ReplyDelivery::Frame(frame) =
+                reply.encode(&limits).assured("a part fits its own frame")
+            else {
+                panic!("typed results never require a generic reply transfer");
+            };
+            assert!(frame.len() <= limits.frame_bytes());
+            let verified = frame.verify(&limits).assured("an encoded part verifies");
+            let ServerMessage::Reply(Reply {
+                body: ReplyBody::SubmissionRowsPart(part),
+                ..
+            }) = ServerMessage::decode(&verified).assured("a verified row part decodes")
+            else {
+                panic!("the part is a typed submission reply");
+            };
+            assert!(part.incomplete.len() <= limits.collection_entries());
+            if let Some(assembly) = &mut assembly {
+                assert!(
+                    !assembly.is_complete(),
+                    "a missing part cannot imply completion"
+                );
+                assembly
+                    .append(*part)
+                    .assured("the next contiguous part is accepted");
+            } else {
+                assembly = Some(
+                    SubmissionRowsAssembly::start(*part, row_count)
+                        .assured("the first part is accepted"),
+                );
+            }
+        }
+        assert_eq!(
+            assembly.and_then(SubmissionRowsAssembly::finish),
+            Some(rows.clone())
+        );
+    }
+}
+
+#[test]
+fn row_assembly_rejects_gaps_duplicate_indices_and_counts_above_the_grant() {
+    let three = NonZeroU32::new(3).assured("the batch has three rows");
+    let two = NonZeroU32::new(2).assured("two rows did not complete");
+    let part = |offset, row| SubmissionRowsPart {
+        row_count: three,
+        total_results: two,
+        offset,
+        incomplete: vec![ClientRowOutcome {
+            row,
+            result: ClientRowResult::Interrupted,
+        }],
+    };
+    assert!(SubmissionRowsAssembly::start(part(0, 0), two).is_err());
+    assert!(SubmissionRowsAssembly::start(part(1, 2), three).is_err());
+    let mut assembly =
+        SubmissionRowsAssembly::start(part(0, 0), three).assured("the sequence begins at zero");
+    assert!(assembly.append(part(1, 0)).is_err());
+    assert!(assembly.append(part(0, 2)).is_err());
+    assert!(assembly.append(part(1, 3)).is_err());
+    assert!(!assembly.is_complete());
+    assembly
+        .append(part(1, 2))
+        .assured("invalid parts changed nothing");
+    assert!(assembly.finish().is_some());
+}
+
+#[test]
+fn a_row_part_with_duplicate_indices_decodes_as_a_typed_wire_error() {
+    let mut builder = FlatBufferBuilder::new();
+    let message = builder.create_string("");
+    let entry = wire::SubmissionRowOutcome::create(
+        &mut builder,
+        &wire::SubmissionRowOutcomeArgs {
+            row: 0,
+            result: Some(wire::SubmissionRowResult::Interrupted),
+            message: Some(message),
+        },
+    );
+    let incomplete = builder.create_vector(&[entry, entry]);
+    let part = wire::SubmissionRowsPart::create(
+        &mut builder,
+        &wire::SubmissionRowsPartArgs {
+            row_count: 2,
+            total_results: 2,
+            offset: 0,
+            incomplete: Some(incomplete),
+        },
+    );
+    let frame = raw_server(finish_reply(
+        builder,
+        wire::ReplyBody::SubmissionRowsPart,
+        part.as_union_value(),
+    ));
+    assert!(matches!(
+        decode_error(ServerMessage::decode(&frame)),
+        WireDecodeError::InvalidValue {
+            field: "SubmissionRowsPart.incomplete",
+            ..
+        }
+    ));
 }
 
 fn opened(window: AckWindow) -> ProducerOpened {
@@ -64,11 +200,13 @@ fn an_opened_producer_round_trips_under_either_window() {
 #[test]
 fn every_open_refusal_round_trips() {
     for refusal in ClientProducerRefusal::iter() {
-        let original = reply(ReplyBody::OpenIngestor(OpenIngestorOutcome {
-            disposition: OpenIngestorDisposition::Refused(refusal),
-            message: refusal.as_ref().to_string(),
-        }));
-        assert_eq!(round_trip_reply(&original), original);
+        for &recovery in crate::refused_open::ALL_REFUSAL_RECOVERIES {
+            let original = reply(ReplyBody::OpenIngestor(OpenIngestorOutcome {
+                disposition: OpenIngestorDisposition::Refused { refusal, recovery },
+                message: refusal.as_ref().to_string(),
+            }));
+            assert_eq!(round_trip_reply(&original), original);
+        }
     }
 }
 
@@ -77,9 +215,6 @@ fn every_submission_outcome_round_trips() {
     let mut outcomes = vec![ClientSubmissionOutcome::Completed];
     for refusal in all_submission_refusals() {
         outcomes.push(ClientSubmissionOutcome::NotAdmitted(refusal));
-    }
-    for failure in ClientProcessingFailure::iter() {
-        outcomes.push(ClientSubmissionOutcome::ProcessingFailed(failure));
     }
     for cause in ClientOutcomeUncertainty::iter() {
         outcomes.push(ClientSubmissionOutcome::OutcomeUnknown(cause));
@@ -91,6 +226,36 @@ fn every_submission_outcome_round_trips() {
         }));
         assert_eq!(round_trip_reply(&original), original);
     }
+}
+
+#[test]
+fn a_completed_submission_requires_its_empty_disposition_table() {
+    let mut builder = FlatBufferBuilder::new();
+    let message = builder.create_string("");
+    let table = builder.start_table();
+    builder.push_slot(
+        wire::SubmissionOutcome::VT_DISPOSITION_TYPE,
+        wire::SubmissionDisposition::SubmissionCompleted,
+        wire::SubmissionDisposition::NONE,
+    );
+    builder.push_slot_always(wire::SubmissionOutcome::VT_MESSAGE, message);
+    let outcome = builder.end_table(table);
+    let bytes = finish_reply(
+        builder,
+        wire::ReplyBody::SubmissionOutcome,
+        outcome.as_union_value(),
+    );
+    assert!(matches!(
+        VerifiedFrame::<ServerFrame>::verify(bytes, &limits()),
+        Err(report)
+            if matches!(
+                report.current_context(),
+                crate::FrameError::Invalid {
+                    violation: crate::FrameViolation::InconsistentUnion { field },
+                    ..
+                } if field == "disposition_type"
+            )
+    ));
 }
 
 #[test]

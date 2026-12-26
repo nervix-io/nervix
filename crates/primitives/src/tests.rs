@@ -10,10 +10,17 @@
 //! that the tracked locks keep the contracts of the locks they replace.
 
 #[cfg(all(feature = "native", not(feature = "loom")))]
+mod broadcast_channel;
+#[cfg(all(feature = "native", not(feature = "loom")))]
 mod families;
 mod findings;
 #[cfg(all(feature = "native", not(feature = "loom")))]
 mod notification;
+#[cfg(all(
+    feature = "native",
+    not(any(feature = "loom", feature = "shuttle", feature = "turmoil"))
+))]
+mod panic_endpoint;
 #[cfg(all(feature = "native", feature = "shuttle", not(feature = "loom")))]
 mod shuttle_races;
 #[cfg(all(feature = "native", feature = "turmoil"))]
@@ -229,6 +236,10 @@ mod ordinary {
             tokio::sync::watch::Sender<u8>,
         >());
         assert!(is_same_type::<
+            crate::sync::broadcast::Sender<u8>,
+            tokio::sync::broadcast::Sender<u8>,
+        >());
+        assert!(is_same_type::<
             crate::sync::mpsc::Sender<u8>,
             tokio::sync::mpsc::Sender<u8>,
         >());
@@ -240,14 +251,20 @@ mod ordinary {
             crate::sync::blocking::OnceLock<u8>,
             std::sync::OnceLock<u8>,
         >());
-        assert!(is_same_type::<
-            crate::task::JoinHandle<u8>,
-            tokio::task::JoinHandle<u8>,
-        >());
-        assert!(is_same_type::<
-            crate::task::AbortOnDropHandle<u8>,
-            tokio_util::task::AbortOnDropHandle<u8>,
-        >());
+        // The task join is the one adaptation: a newtype over the runtime's own handle, which a
+        // join completing reads once and which adds no field or allocation.
+        assert_eq!(
+            size_of::<crate::task::JoinHandle<u8>>(),
+            size_of::<tokio::task::JoinHandle<u8>>()
+        );
+        assert_eq!(
+            size_of::<crate::task::AbortOnDropHandle<u8>>(),
+            size_of::<tokio_util::task::AbortOnDropHandle<u8>>()
+        );
+        assert_eq!(
+            size_of::<crate::task::JoinSet<u8>>(),
+            size_of::<tokio::task::JoinSet<u8>>()
+        );
         assert!(is_same_type::<
             crate::runtime::Runtime,
             tokio::runtime::Runtime,
@@ -431,6 +448,12 @@ mod ordinary {
 
     #[cfg(feature = "native")]
     #[test]
+    fn the_broadcast_channel_keeps_its_contract() {
+        super::broadcast_channel::keeps_the_channel_contract();
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
     fn the_other_native_families_keep_their_contracts() {
         #[cfg(feature = "deloxide")]
         super::tracked_locks::detector_installed();
@@ -456,6 +479,14 @@ mod ordinary {
         super::tasks::abort_on_drop_handles_end_their_tasks().await;
     }
 
+    /// A task's panic re-raises in the task that joins it, on the multi-threaded runtime a node
+    /// runs.
+    #[cfg(feature = "native")]
+    #[crate::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_joined_panic_re_raises_in_the_awaiting_task() {
+        super::tasks::a_joined_panic_re_raises_in_the_awaiting_task().await;
+    }
+
     /// Tokio keeps a cooperative budget, so the control shows the pass spends it before the
     /// unconstrained pass reads every value it would refuse.
     #[cfg(feature = "native")]
@@ -463,6 +494,16 @@ mod ordinary {
     async fn an_unconstrained_read_is_never_refused_by_the_cooperative_budget() {
         super::tasks::a_spent_budget_leaves_delivered_values_unread().await;
         super::tasks::unconstrained_reads_take_every_delivered_value().await;
+    }
+
+    /// Tokio keeps a cooperative budget, so the control shows what a long set costs whose futures
+    /// go on past it before the same set within the budget polls each future about once.
+    #[cfg(feature = "native")]
+    #[crate::test]
+    async fn a_long_set_within_the_budget_costs_as_much_as_it_has_futures() {
+        super::tasks::a_long_set_beyond_the_budget_polls_all_its_futures_every_turn().await;
+        super::tasks::a_long_set_within_the_budget_polls_each_future_about_once().await;
+        super::tasks::futures_within_the_budget_all_finish().await;
     }
 }
 
@@ -561,10 +602,11 @@ mod shuttle_mode {
             crate::sync::blocking::mpsc::Sender<u8>,
             shuttle::sync::mpsc::Sender<u8>,
         >());
-        assert!(is_same_type::<
-            crate::task::JoinHandle<u8>,
-            shuttle_tokio::task::JoinHandle<u8>,
-        >());
+        // The task join wraps the modeled runtime's own handle, as it wraps Tokio's in every build.
+        assert_eq!(
+            size_of::<crate::task::JoinHandle<u8>>(),
+            size_of::<shuttle_tokio::task::JoinHandle<u8>>()
+        );
         assert!(is_same_type::<
             crate::runtime::Runtime,
             shuttle_tokio::runtime::Runtime,
@@ -640,6 +682,12 @@ mod shuttle_mode {
 
     #[cfg(feature = "native")]
     #[test]
+    fn the_broadcast_channel_keeps_its_contract_under_shuttle() {
+        shuttle::check_random(super::broadcast_channel::keeps_the_channel_contract, 1);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
     fn the_other_native_families_keep_their_contracts_under_shuttle() {
         shuttle::check_random(super::families::keep_their_contracts, 1);
     }
@@ -669,15 +717,26 @@ mod shuttle_mode {
         );
     }
 
+    /// Shuttle keeps no cooperative budget, so a future within it only forwards the poll.
+    #[cfg(feature = "native")]
+    #[test]
+    fn futures_within_the_budget_all_finish_under_shuttle() {
+        shuttle::check_random(
+            || shuttle::future::block_on(super::tasks::futures_within_the_budget_all_finish()),
+            1,
+        );
+    }
+
     /// Each registration and notification of `Notify`, each registration, take and wake of an
-    /// atomic waker, and each read of the watch channel's version that registers or decides, lets
-    /// the scheduler choose the next task. A drop does not.
+    /// atomic waker, each read of the watch channel's version that registers or decides, and each
+    /// subscription and send of the broadcast channel, lets the scheduler choose the next task. A
+    /// drop does not.
     #[cfg(feature = "native")]
     #[test]
     fn every_registration_and_notification_is_a_scheduling_point() {
         use std::pin::pin;
 
-        use crate::sync::{AtomicWaker, Notify, watch};
+        use crate::sync::{AtomicWaker, Notify, broadcast, watch};
 
         shuttle::check_random(
             || {
@@ -719,6 +778,19 @@ mod shuttle_mode {
                 assert!(context_switches() > before);
                 let before = context_switches();
                 drop(subscribed);
+                assert_eq!(context_switches(), before);
+
+                let (sender, receiver) = broadcast::channel(1);
+                let before = context_switches();
+                let subscribed = sender.subscribe();
+                assert!(context_switches() > before);
+                let before = context_switches();
+                assert!(sender.send(0_u8).is_ok());
+                assert!(context_switches() > before);
+                let before = context_switches();
+                drop(subscribed);
+                drop(receiver);
+                drop(sender);
                 assert_eq!(context_switches(), before);
             },
             1,
@@ -786,10 +858,11 @@ mod loom_mode {
             crate::sync::blocking::Mutex<u8>,
             parking_lot::Mutex<u8>,
         >());
-        assert!(is_same_type::<
-            crate::task::JoinHandle<u8>,
-            tokio::task::JoinHandle<u8>,
-        >());
+        // The task join wraps Tokio's own handle, as it does in every build.
+        assert_eq!(
+            size_of::<crate::task::JoinHandle<u8>>(),
+            size_of::<tokio::task::JoinHandle<u8>>()
+        );
         assert!(is_same_type::<
             crate::collections::DashMap<u8, u8>,
             dashmap::DashMap<u8, u8>,

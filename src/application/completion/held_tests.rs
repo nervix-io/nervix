@@ -4,7 +4,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** The owner tests of the held record answer, the leader view, the exchanges with
-//!   their bound of one open view exchange and one record exchange per node, and the barrier.
+//!   their bound of one open view exchange and one record exchange per node, the barrier, and its
+//!   wait for named nodes without a deadline.
 //! - **Depends on.** The production owners, with model leadership and availability in place of
 //!   consensus and gossip, and a wire that hands each request to the answering node's production
 //!   owner in place of the transport.
@@ -29,11 +30,12 @@ use nervix_models::{ClusterNodeIdentity, ClusterNodeName};
 use nervix_primitives::sync::{Arc, CancellationToken, watch};
 
 use super::{
-    ApplicationProgressState, ApplicationRevisionParticipants, ApplicationRevisionPhase,
-    BarrierNode, CompletionExchanges, LeaderView,
+    ApplicationProgressState, ApplicationRevisionIncomplete, CompletionExchanges, LeaderView,
     exchanges::{CompletionWire, ExchangeEnd},
-    model::{ModelAvailability, ModelLeadership, REVISION, identity, ready, tenure},
-    wait_for_application_revision,
+    model::{
+        ChangingAvailability, ModelAvailability, ModelLeadership, ModelNode, REVISION, failed,
+        identity, prepared, ready, tenure,
+    },
 };
 
 /// How long a test waits for an answer that must come.
@@ -46,12 +48,6 @@ async fn settle() {
     for _ in 0..SETTLING_YIELDS {
         nervix_primitives::task::yield_now().await;
     }
-}
-
-fn far_deadline() -> nervix_primitives::time::Instant {
-    nervix_primitives::time::Instant::now()
-        .checked_add(Duration::from_secs(3_600))
-        .assured("an hour from now is a representable instant")
 }
 
 #[nervix_primitives::test]
@@ -316,33 +312,6 @@ impl CompletionWire for ModelWire {
     }
 }
 
-/// A node whose barriers a test runs: what they read and the exchanges they share.
-struct ModelNode {
-    leadership: ModelLeadership,
-    availability: ModelAvailability,
-    exchanges: CompletionExchanges,
-    progress: ApplicationProgressState,
-}
-
-impl ModelNode {
-    async fn wait_for_ready_revision(&self) -> bool {
-        wait_for_application_revision(
-            BarrierNode {
-                leadership: &self.leadership,
-                availability: &self.availability,
-                exchanges: &self.exchanges,
-                progress: &self.progress,
-            },
-            REVISION,
-            ApplicationRevisionPhase::RuntimeReady,
-            ApplicationRevisionParticipants::EveryLiveNode,
-            far_deadline(),
-        )
-        .await
-        .is_ok()
-    }
-}
-
 #[nervix_primitives::test]
 async fn barriers_on_a_follower_share_one_exchange_per_node_ask_nothing_while_waiting_and_leave_no_waiter()
  {
@@ -462,4 +431,54 @@ async fn a_barrier_that_knows_no_leader_completes_once_its_node_is_elected() {
         completed,
         "the elected node's own record completes the barrier"
     );
+}
+
+/// What ends a wait for a named node that has not prepared the revision yet.
+#[derive(Clone, Copy, Debug)]
+enum NamedNode {
+    Prepares,
+    Fails,
+    Leaves,
+}
+
+#[nervix_primitives::test]
+async fn a_wait_for_a_named_node_ends_once_it_prepared_the_revision_failed_it_or_left() {
+    let owner = identity("owner", 2);
+    let unnamed = identity("unnamed", 3);
+    let live = BTreeSet::from([owner.clone(), unnamed]);
+    let named = BTreeSet::from([owner.node_id().clone()]);
+    for step in [NamedNode::Prepares, NamedNode::Fails, NamedNode::Leaves] {
+        let node = ModelNode::leading(
+            identity("asking", 1),
+            ChangingAvailability::new(live.clone()),
+        );
+        let mut waiting = Box::pin(
+            node.barrier()
+                .wait_until_runtime_revision_prepared_on(&named, REVISION),
+        );
+        assert!(
+            futures_util::poll!(waiting.as_mut()).is_pending(),
+            "the named node has not prepared the revision yet"
+        );
+
+        match step {
+            NamedNode::Prepares => node
+                .progress
+                .record_report(prepared(owner.clone(), REVISION), &live),
+            NamedNode::Fails => node
+                .progress
+                .record_report(failed(owner.clone(), REVISION, "no room"), &live),
+            NamedNode::Leaves => node.availability.leave(&owner),
+        }
+        let ended = nervix_primitives::time::timeout(BOUND, waiting)
+            .await
+            .assured("what the named node did ends the wait within its test bound");
+        match (step, ended) {
+            (NamedNode::Prepares | NamedNode::Leaves, Ok(())) => {}
+            (NamedNode::Fails, Err(ApplicationRevisionIncomplete::Failed { node, .. })) => {
+                assert_eq!(&node, owner.node_id());
+            }
+            (step, ended) => panic!("the wait ended with {ended:?} although its node {step:?}"),
+        }
+    }
 }

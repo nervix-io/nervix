@@ -31,9 +31,9 @@ pub(super) enum RoomFill {
 /// Where in its relay work a node takes the free room an armed fill names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RoomFillPoint {
-    /// Just before the node charges the acknowledgement watches of the next delivery another node
-    /// sends it.
-    AcknowledgementWatches,
+    /// Just before the node decodes the next delivery another node sends it whose rows it reports
+    /// the acknowledgements of. The delivery's grant already took all the room it needs.
+    Decoding,
     /// Just before the node stores the acknowledgement records of the next delivery it sends
     /// another node.
     RecordStorage,
@@ -67,17 +67,13 @@ impl FaultInjection {
             .insert(node_id.clone(), executor.clone());
     }
 
-    /// Arms `node_id` to take all of the free room its transfers use just before it charges the
-    /// acknowledgement watches of the next delivery another node sends it, and to hold that memory
-    /// until the scenario releases it.
-    pub fn fill_transfer_room_before_next_acknowledgement_watches_on(
-        &self,
-        node_id: ClusterNodeName,
-    ) {
-        self.inner.room_fills.insert(
-            node_id,
-            RoomFill::Armed(RoomFillPoint::AcknowledgementWatches),
-        );
+    /// Arms `node_id` to take all of the free room its transfers use just before it decodes the
+    /// next delivery another node sends it whose rows it reports the acknowledgements of, and to
+    /// hold that memory until the scenario releases it.
+    pub fn fill_transfer_room_before_next_decoding_on(&self, node_id: ClusterNodeName) {
+        self.inner
+            .room_fills
+            .insert(node_id, RoomFill::Armed(RoomFillPoint::Decoding));
     }
 
     /// Arms `node_id` to take all of the free room its transfers use just before it stores the
@@ -163,23 +159,23 @@ impl FaultInjection {
     }
 
     /// Takes all of `node_id`'s free room, once, when a scenario armed the fill before the
-    /// node charges acknowledgement watches.
+    /// node decodes a delivery.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             bounded,
-            reason = "the scenario fills the room of a node's total only before the first watches \
-                      the node charges after the fill was armed",
+            reason = "the scenario fills the room of a node's total only before the first \
+                      delivery the node decodes after the fill was armed",
             key = "one test node's armed room fill",
             bound = "one keyed entry and one charge of the free room; no guard across await"
         )
     )]
-    pub(crate) fn fill_transfer_room_before_acknowledgement_watches_if_armed(
+    pub(crate) fn fill_transfer_room_before_decoding_if_armed(
         &self,
         node_id: &ClusterNodeName,
         executor: &Executor,
     ) {
-        self.fill_transfer_room_at(node_id, executor, RoomFillPoint::AcknowledgementWatches);
+        self.fill_transfer_room_at(node_id, executor, RoomFillPoint::Decoding);
     }
 
     /// Takes all of `node_id`'s free room, once, when a scenario armed the fill before the

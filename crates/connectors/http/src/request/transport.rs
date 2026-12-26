@@ -25,13 +25,14 @@ use std::time::Duration;
 
 use error_stack::Report;
 use nervix_connector::{
-    ClientConfigError, ClientConfigResult, ConfiguredDeadline, optional_bool_client_config_value,
+    ClientConfigError, ClientConfigReader, ClientConfigReaderExt as _, ClientConfigResult,
+    ConfiguredDeadline,
 };
-use nervix_models::{ClientConfigEntry, ConnectorKind, CreateClientHttp};
+use nervix_connector_http_declarations as http_decl;
+use nervix_models::CreateClientHttp;
 use url::Url;
 
-/// The configuration key by which a client opts into following redirects.
-const FOLLOW_REDIRECTS: &str = "follow_redirects";
+use super::HTTP;
 
 /// What an HTTP client's configuration declares about how each of its requests travels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,18 +44,18 @@ pub(crate) struct ClientTransport {
 }
 
 impl ClientTransport {
-    /// What `config` declares. `timeout_ms` is required, as the client's declaration states.
-    pub(crate) fn declared(config: &[ClientConfigEntry]) -> ClientConfigResult<Self> {
+    /// What `reader` declares. `timeout_ms` is required, as the client's declaration states.
+    pub(crate) fn declared(reader: ClientConfigReader<'_>) -> ClientConfigResult<Self> {
         let contract = CreateClientHttp::TRANSPORT;
-        let Some(timeout) = ConfiguredDeadline::timeout(config)? else {
+        let Some(timeout) = ConfiguredDeadline::timeout(reader)? else {
             return Err(Report::new(ClientConfigError::MissingRequired {
-                connector: ConnectorKind::Http,
-                key: contract.timeout.key().to_string(),
+                connector: HTTP,
+                key: contract.timeout.name.to_string(),
             }));
         };
         Ok(Self {
             timeout: timeout.bound(),
-            redirects: Redirects::declared(config)?,
+            redirects: Redirects::declared(reader)?,
         })
     }
 }
@@ -83,10 +84,10 @@ pub(crate) struct RedirectAnswer<'a> {
 }
 
 impl Redirects {
-    /// What `config` declares: redirects are followed only when `follow_redirects` is `true`.
-    pub(crate) fn declared(config: &[ClientConfigEntry]) -> ClientConfigResult<Self> {
+    /// What `reader` declares: redirects are followed only when `follow_redirects` is `true`.
+    pub(crate) fn declared(reader: ClientConfigReader<'_>) -> ClientConfigResult<Self> {
         let contract = CreateClientHttp::TRANSPORT;
-        let follows = optional_bool_client_config_value(config, FOLLOW_REDIRECTS)?;
+        let follows = reader.optional_bool_config(&http_decl::FOLLOW_REDIRECTS)?;
         match follows {
             Some(true) => Ok(Self::Followed {
                 limit: contract.redirect_limit_with_opt_in,
@@ -153,6 +154,7 @@ impl RedirectAnswer<'_> {
 )]
 mod tests {
     use meticulous::ResultExt as _;
+    use nervix_models::ClientConfigEntry;
 
     use super::*;
 
@@ -163,6 +165,10 @@ mod tests {
             key: key.to_string(),
             value: value.to_string(),
         }
+    }
+
+    fn reader(entries: &[ClientConfigEntry]) -> ClientConfigReader<'_> {
+        ClientConfigReader::for_connector::<http_decl::HttpDeclarations>(entries)
     }
 
     fn url(text: &str) -> Url {
@@ -186,11 +192,12 @@ mod tests {
 
     #[test]
     fn a_client_declares_its_required_timeout_and_its_redirects() {
-        let declared = ClientTransport::declared(&[
+        let valid = [
             entry("timeout_ms", "1500"),
             entry("follow_redirects", "true"),
-        ])
-        .assured("a timeout and a boolean are valid");
+        ];
+        let declared =
+            ClientTransport::declared(reader(&valid)).assured("a timeout and a boolean are valid");
         assert_eq!(
             declared,
             ClientTransport {
@@ -198,18 +205,20 @@ mod tests {
                 redirects: Redirects::Followed { limit: 10 },
             }
         );
-        let missing = ClientTransport::declared(&[entry("follow_redirects", "true")])
+        let without_timeout = [entry("follow_redirects", "true")];
+        let missing = ClientTransport::declared(reader(&without_timeout))
             .expect_err("timeout_ms is required");
         assert!(matches!(
             missing.current_context(),
-            ClientConfigError::MissingRequired { connector: ConnectorKind::Http, key }
+            ClientConfigError::MissingRequired { connector: HTTP, key }
                 if key == "timeout_ms"
         ));
         assert_eq!(
             format!("{missing:#}"),
             "missing HTTP client config key 'timeout_ms'"
         );
-        let invalid = ClientTransport::declared(&[entry("timeout_ms", "soon")])
+        let bad_timeout = [entry("timeout_ms", "soon")];
+        let invalid = ClientTransport::declared(reader(&bad_timeout))
             .expect_err("a timeout is whole milliseconds");
         assert!(matches!(
             invalid.current_context(),
@@ -220,21 +229,23 @@ mod tests {
     #[test]
     fn only_a_true_follow_redirects_follows_with_the_declared_limit() {
         assert_eq!(
-            Redirects::declared(&[]).assured("an absent key is valid"),
+            Redirects::declared(reader(&[])).assured("an absent key is valid"),
             Redirects::Refused
         );
+        let disabled = [entry("follow_redirects", "false")];
         assert_eq!(
-            Redirects::declared(&[entry("follow_redirects", "false")])
-                .assured("false is a boolean"),
+            Redirects::declared(reader(&disabled)).assured("false is a boolean"),
             Redirects::Refused
         );
+        let enabled = [entry("follow_redirects", "TRUE")];
         assert_eq!(
-            Redirects::declared(&[entry("follow_redirects", "TRUE")]).assured("TRUE is a boolean"),
+            Redirects::declared(reader(&enabled)).assured("TRUE is a boolean"),
             Redirects::Followed {
                 limit: CreateClientHttp::TRANSPORT.redirect_limit_with_opt_in
             }
         );
-        assert!(Redirects::declared(&[entry("follow_redirects", "yes")]).is_err());
+        let invalid = [entry("follow_redirects", "yes")];
+        assert!(Redirects::declared(reader(&invalid)).is_err());
     }
 
     #[test]

@@ -30,6 +30,11 @@ impl IngestTaskHandles {
         self.inner.trackers.tracked_root()
     }
 
+    /// The drain trackers the intake retained when it bound its routes.
+    pub(super) fn ack_root_trackers(&self) -> &IngestorAckRootTrackers {
+        &self.inner.trackers
+    }
+
     pub(super) fn ingestion_time<'a>(
         &self,
         domain: &'a DomainName,
@@ -199,14 +204,9 @@ mod tests {
             .assured("the retained lifecycle admits running intake");
         state.status = nervix_models::DomainStatus::Paused;
         runtime.sync_domains(&BTreeMap::from([(domain.clone(), state.clone())]));
-        let paused = handles
+        handles
             .ingestion_time(&domain, &ingestor)
-            .err()
-            .assured("the same retained handle observes pause");
-        assert!(matches!(
-            paused.current_context(),
-            ingestion_time::IngestionTimeError::Paused { .. }
-        ));
+            .assured("the same retained handle gives admitted work its time during a pause");
 
         state.status = nervix_models::DomainStatus::Running;
         state.start_version = 1;

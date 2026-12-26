@@ -282,6 +282,81 @@ pub(super) struct IngestGroupContext {
     pub(super) filter_where: Option<CompiledProgramWithMaterializedInterest>,
 }
 
+/// The host's bound route and quiesce state for request-scoped ingestion. HTTP bodies and
+/// client batches keep their wire decoders, then each request dispatches through this intake.
+pub(super) struct RequestIntake {
+    pub(super) context: IngestGroupContext,
+    pub(super) parametrized_senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
+    pub(super) metrics: MessageMetricsHandle,
+    pub(super) quiesce: Arc<IngestorQuiesceControl>,
+    /// The work the ingestor's execution unit holds. A request its quiesce lets in counts among it
+    /// from before that decision until its rows are in the graph, so a drain, an ownership handoff
+    /// and a graceful stop wait for it.
+    pub(super) work: Arc<NodeQuiesceCounters>,
+}
+
+impl RequestIntake {
+    pub(super) fn collector(
+        &self,
+        runtime: &Runtime,
+        metadata: Arc<IngestMetadataProjection>,
+        row_bound: usize,
+    ) -> IngestRouteCollector {
+        IngestRouteCollector::new(
+            metadata,
+            row_bound,
+            self.metrics.clone(),
+            runtime.inner.data_plane.ingest_group_idle_flush(),
+        )
+        .held_in(runtime.executor())
+    }
+
+    /// Routes a codec's runs, and flushes their held work even if collecting a run failed.
+    pub(super) async fn dispatch_runs(
+        &self,
+        runtime: &Runtime,
+        collector: &mut IngestRouteCollector,
+        runs: Vec<IngestRun<'_>>,
+        ingested_at: Timestamp,
+    ) -> error_stack::Result<(), IngestGroupError> {
+        let context = &self.context;
+        let dispatch = if runs.is_empty() {
+            Ok(())
+        } else {
+            runtime
+                .dispatch_ingested_records(IngestGroupDispatch {
+                    handles: &context.handles,
+                    domain: &context.domain,
+                    ingestor: &context.ingestor,
+                    timestamp_source: context.timestamp_source.as_ref(),
+                    output_routes: &context.output_routes,
+                    filter_where: context.filter_where.as_ref(),
+                    runs,
+                    ingested_at,
+                    collector,
+                })
+                .await
+        };
+        let flushed = self.flush(runtime, collector).await;
+        dispatch.and(flushed)
+    }
+
+    async fn flush(
+        &self,
+        runtime: &Runtime,
+        collector: &mut IngestRouteCollector,
+    ) -> error_stack::Result<(), IngestGroupError> {
+        runtime
+            .flush_ingest_collector(
+                &self.context.domain,
+                &self.context.ingestor,
+                &self.parametrized_senders,
+                collector,
+            )
+            .await
+    }
+}
+
 /// The runs of messages an ingestor decoded into its ingest group and now accepts.
 ///
 /// The messages were decoded into the group's record builder by a [`BatchDecoding`], run by run in
@@ -365,20 +440,12 @@ pub(super) struct IngestGroupContribution<'a> {
 
 /// One validated client batch entering its ingestor's filter and routes as one ingest group.
 ///
-/// Every row shares the batch's ACK set, so the batch resolves once each of its rows has.
+/// Each ACK set names its original submitted row, before filtering and routing reorder it.
 pub(super) struct ClientBatchDispatch<'a> {
     pub(super) user: &'a UserName,
-    pub(super) handles: &'a IngestTaskHandles,
-    pub(super) domain: &'a DomainName,
-    pub(super) ingestor: &'a IngestorName,
-    pub(super) timestamp_source: Option<&'a IngestTimestampSource>,
-    pub(super) output_routes: &'a Arc<BoundIngestorRoutes>,
-    pub(super) filter_where: Option<&'a CompiledProgramWithMaterializedInterest>,
-    pub(super) parametrized_senders: &'a HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
-    pub(super) metrics: &'a MessageMetricsHandle,
     pub(super) batch: RuntimeRecordBatch,
     pub(super) payload_bytes: usize,
-    pub(super) acks: AckSet,
+    pub(super) acks: Vec<AckSet>,
     pub(super) ingested_at: Timestamp,
 }
 
@@ -838,6 +905,10 @@ pub(super) struct IngestRouteCollector {
     input_refused: bool,
     /// How this collector reports its groups to the node's held memory, when it does.
     held: Option<IngestHeld>,
+    /// Counts the open group as work its unit admitted, for as long as it holds rows an ingestor
+    /// host left here. Their transport may present none of them again, so a drain waits until a
+    /// flush handed them to their routes.
+    counted: Option<NodeQuiesceWorkGuard>,
 }
 
 impl IngestRouteCollector {
@@ -864,6 +935,7 @@ impl IngestRouteCollector {
             flush_at: None,
             input_refused: false,
             held: None,
+            counted: None,
         }
     }
 
@@ -882,6 +954,16 @@ impl IngestRouteCollector {
 
     pub(super) fn input_refused(&self) -> bool {
         self.input_refused
+    }
+
+    /// Leaves `in_hand`, the count of the input an ingestor host just took in, with the open group
+    /// until the flush that hands the group's rows to their routes. The group counts once, however
+    /// many intakes filled it, so the count of input that joined a counted group, or that left no
+    /// row here, ends now.
+    pub(super) fn count_until_flushed(&mut self, in_hand: NodeQuiesceWorkGuard) {
+        if self.counted.is_none() && !self.is_empty() {
+            self.counted = Some(in_hand);
+        }
     }
 
     /// Decodes one payload of a schemaful codec into the open group's record builder, as the one
@@ -1529,13 +1611,15 @@ impl Runtime {
         )
     )]
     /// Hands `batch` to the owner of the unit of `relay` its key lands in: this node's owner buffer
-    /// of that unit when this node owns it, and otherwise a delivery to the unit's owner.
+    /// of that unit when this node owns it, and otherwise a delivery to the unit's owner. `entry`
+    /// says how it passes the relay's gates on either way: a producer's batch as a producer, and a
+    /// batch another node delivered to the relay's owner here as what the relay already accepted.
     ///
-    /// A route change can move the unit while a delivery to its former owner has not reached that
-    /// owner. The rows no owner admitted then follow the unit to its owner on the new route once
-    /// that route is in force: the next delivery waits at the unit's dispatch gate, which the change
-    /// holds until it has installed the route. Each further delivery follows another such change,
-    /// so the rows go round at most once per route change that happens while they travel.
+    /// A route change can move the unit before its former owner admits a delivery to it. The rows
+    /// no owner admitted then follow the unit to its owner on the new route once that route is in
+    /// force: the next delivery waits at the unit's dispatch gate, which the change holds until it
+    /// has installed the route. Each further delivery follows another such change, so the rows go
+    /// round at most once per route change that happens while they travel.
     ///
     /// A delivery to another node encodes its body and stores its records through `executor`, the
     /// executor of the unit that hands the batch on.
@@ -1546,6 +1630,7 @@ impl Runtime {
         services: &RelayBoundaryServices,
         batch: &RelayRecordBatch,
         executor: &Executor,
+        entry: OwnerEntry,
     ) -> RelayDispatchResult {
         // A producer on another node sent this batch before it applied the drop that removed the
         // relay, with every producer and consumer of it: the batch counts as done.
@@ -1571,11 +1656,20 @@ impl Runtime {
                 None => batch,
             };
             if self.owns_relay_unit(services, unit) {
-                return services.enqueue_owner_batch(pending, unit).await;
+                return services.enqueue_owner_batch_as(pending, unit, entry).await;
             }
-            let delivery = services
-                .dispatch_to_owner(domain, relay, pending, unit, executor)
-                .await;
+            let delivery = match entry {
+                OwnerEntry::Produced => {
+                    services
+                        .dispatch_to_owner(domain, relay, pending, unit, executor)
+                        .await
+                }
+                OwnerEntry::Accepted => {
+                    services
+                        .forward_accepted_to_owner(domain, relay, pending, unit, executor)
+                        .await
+                }
+            };
             match delivery {
                 OwnerDelivery::Admitted => return Ok(()),
                 OwnerDelivery::Failed(rejection) => return Err(rejection),
@@ -1596,7 +1690,28 @@ impl Runtime {
     /// need to stop rather than continue collecting. A caller that only continues is therefore
     /// right to discard it, and discarding it loses no report. Such a caller names
     /// [`INGEST_FLUSH_FAILURES_ARE_HANDLED`] as its reason.
+    ///
+    /// The group counts as work its unit admitted until its entrypoints hold every row it routed.
+    /// A flush that leaves rows in the group leaves their count with them.
     pub(in crate::runtime) async fn flush_ingest_collector(
+        &self,
+        domain: &DomainName,
+        ingestor: &IngestorName,
+        parametrized_senders: &HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
+        collector: &mut IngestRouteCollector,
+    ) -> error_stack::Result<(), IngestGroupError> {
+        let flushed = self
+            .hand_on_open_group(domain, ingestor, parametrized_senders, collector)
+            .await;
+        if collector.is_empty() {
+            collector.counted = None;
+        }
+        flushed
+    }
+
+    /// Executes the open group and forwards what it routed, as [`Self::flush_ingest_collector`]
+    /// describes.
+    async fn hand_on_open_group(
         &self,
         domain: &DomainName,
         ingestor: &IngestorName,
@@ -1606,6 +1721,7 @@ impl Runtime {
         if collector.is_empty() {
             return Ok(());
         }
+        let mut first_error = None;
         let routing =
             collector
                 .routing_snapshot(self, domain)
@@ -1621,11 +1737,20 @@ impl Runtime {
                     requested_ingestor: ingestor.clone(),
                 }));
             }
-            self.execute_ingest_group(&routing, &context, rows, collector)
-                .await?;
+            // The rows routed before a failure still go on. Taking the group ended its idle close,
+            // so no later flush would be due for them.
+            if let Err(error) = self
+                .execute_ingest_group(&routing, &context, rows, collector)
+                .await
+            {
+                first_error = Some(error);
+            }
         }
         if collector.is_empty() {
-            return Ok(());
+            return match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
         }
         let groups = collector.drain_groups();
         if routing.passive_only {
@@ -1642,10 +1767,9 @@ impl Runtime {
                     &error,
                 );
             }
-            return Err(error);
+            return Err(first_error.unwrap_or(error));
         }
 
-        let mut first_error = None;
         for RoutedGroup { relay, messages } in groups {
             nervix_primitives::task::consume_budget().await;
             let acks = messages
@@ -2370,27 +2494,23 @@ impl Runtime {
             .await;
         outcome == MessageErrorOutcome::Refused
     }
+}
 
+impl RequestIntake {
     /// Runs one validated client batch through its ingestor as one ingest group, then forwards
-    /// the routed rows to their branch entrypoints.
+    /// the routed rows to their branch entrypoints. The caller counts the batch among the
+    /// ingestor's work while this runs.
     ///
-    /// Like [`Self::flush_ingest_collector`], every failure after the rows entered the group is
+    /// Like [`Runtime::flush_ingest_collector`], every failure after the rows entered the group is
     /// reported as the ingestor's batch failure or handled by its error arms before it is
     /// returned.
     pub(super) async fn dispatch_client_batch(
         &self,
+        runtime: &Runtime,
         dispatch: ClientBatchDispatch<'_>,
     ) -> error_stack::Result<(), IngestGroupError> {
         let ClientBatchDispatch {
             user,
-            handles,
-            domain,
-            ingestor,
-            timestamp_source,
-            output_routes,
-            filter_where,
-            parametrized_senders,
-            metrics,
             batch,
             payload_bytes,
             acks,
@@ -2398,24 +2518,27 @@ impl Runtime {
         } = dispatch;
         let row_count = batch.batch().num_rows();
         if row_count == 0 {
-            // An empty batch carries nothing to route, so it is complete once it is admitted.
-            acks.ack_success();
             return Ok(());
         }
+        #[cfg(feature = "testing")]
+        runtime
+            .inner
+            .fault_injection
+            .pause_ingestor_dispatch_if_armed(&self.context.domain, &self.context.ingestor)
+            .await;
         let fields = ClientBatchMetadata {
             user,
             payload_bytes,
         };
         let ingest_metadata = IngestFilterMapMetadata::client_batch(
-            output_routes.metadata.clone(),
+            self.context.output_routes.metadata.clone(),
             &fields,
             row_count,
         )
         .change_context(IngestGroupError::Metadata {
             operation: IngestMetadataOperation::Finish,
         })?;
-        let mut row_acks = Vec::with_capacity(row_count);
-        acks.split_into(row_count, &mut row_acks);
+        debug_assert_eq!(acks.len(), row_count);
         // Every row of the batch was received at the one instant the batch was admitted.
         let record_metadata =
             RecordMetadataColumns::from_ingestion_nanos(vec![ingested_at.unix_nanos(); row_count]);
@@ -2423,33 +2546,19 @@ impl Runtime {
             batch: Arc::new(batch),
             record_metadata,
             ingest_metadata,
-            acks: row_acks,
+            acks,
         };
-        let context = IngestGroupContext {
-            handles: handles.clone(),
-            domain: domain.clone(),
-            ingestor: ingestor.clone(),
-            timestamp_source: timestamp_source.cloned(),
-            output_routes: output_routes.clone(),
-            filter_where: filter_where.cloned(),
-        };
-        let mut collector = IngestRouteCollector::new(
-            IngestMetadataProjection::none(),
-            row_count,
-            metrics.clone(),
-            self.inner.data_plane.ingest_group_idle_flush(),
-        )
-        .held_in(self.executor());
-        let routing =
-            collector
-                .routing_snapshot(self, domain)
-                .change_context(IngestGroupError::Routing {
-                    domain: domain.clone(),
-                })?;
-        self.execute_ingest_group(&routing, &context, rows, &mut collector)
+        let mut collector = self.collector(runtime, IngestMetadataProjection::none(), row_count);
+        let domain = &self.context.domain;
+        let routing = collector.routing_snapshot(runtime, domain).change_context(
+            IngestGroupError::Routing {
+                domain: domain.clone(),
+            },
+        )?;
+        runtime
+            .execute_ingest_group(&routing, &self.context, rows, &mut collector)
             .await?;
-        self.flush_ingest_collector(domain, ingestor, parametrized_senders, &mut collector)
-            .await
+        self.flush(runtime, &mut collector).await
     }
 }
 

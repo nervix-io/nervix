@@ -115,6 +115,8 @@ impl RelayInteractionCommand for EmitterTaskCommand {
 pub(super) struct ScheduledEmitterTask {
     /// A client that stopped itself has no transport to drain. Its task still owns cleanup.
     pub(super) client_stop: nervix_connector::ClientReceiveStop,
+    /// How a teardown that reports its cuts learns what this task still held at its end.
+    pub(super) cut_report: Arc<emitter_task::cut_report::EmitterCutReport>,
     pub(super) commands: mpsc::Sender<EmitterTaskCommand>,
     /// The latest flush policy of this instance. The buffer's owner observes changes at its
     /// collection boundary, including when a command arrives during a publish.
@@ -159,12 +161,7 @@ pub(super) fn emitter_discard_channel() -> (EmitterDiscardHandle, EmitterDiscard
 }
 
 impl EmitterDiscardSignal {
-    /// Resolves once a drop asks to destroy the emitter.
-    pub(super) async fn requested(&self) {
-        self.signal.cancelled().await;
-    }
-
-    /// The signal itself, for a task that ends the emitter's other waits at the drop.
+    /// The signal itself, which every wait of the emitter's task ends at.
     pub(super) fn cancellation(&self) -> CancellationToken {
         self.signal.clone()
     }
@@ -281,6 +278,7 @@ impl ScheduledEmitterTask {
             mut task,
             discard,
             client_stop: _,
+            cut_report: _,
         } = self;
         let EmitterDiscardHandle { signal, released } = discard;
         signal.cancel();
@@ -912,6 +910,7 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             client_stop: nervix_connector::ClientReceiveStop::default(),
+            cut_report: Arc::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
@@ -957,6 +956,7 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             client_stop: nervix_connector::ClientReceiveStop::default(),
+            cut_report: Arc::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
@@ -1001,6 +1001,7 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             client_stop: nervix_connector::ClientReceiveStop::default(),
+            cut_report: Arc::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
@@ -1051,6 +1052,7 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             client_stop: nervix_connector::ClientReceiveStop::default(),
+            cut_report: Arc::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
@@ -1097,6 +1099,7 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             client_stop: nervix_connector::ClientReceiveStop::default(),
+            cut_report: Arc::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
@@ -1186,6 +1189,7 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             client_stop,
+            cut_report: Arc::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
@@ -1210,6 +1214,7 @@ mod tests {
         let (stop_signal, _) = watch::channel(None);
         let closed = ScheduledEmitterTask {
             client_stop: nervix_connector::ClientReceiveStop::default(),
+            cut_report: Arc::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
@@ -1244,6 +1249,7 @@ mod tests {
         let (stop_signal, _) = watch::channel(None);
         let busy = ScheduledEmitterTask {
             client_stop: nervix_connector::ClientReceiveStop::default(),
+            cut_report: Arc::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,

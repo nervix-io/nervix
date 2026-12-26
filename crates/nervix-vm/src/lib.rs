@@ -48,8 +48,10 @@ mod batch;
 mod bytes;
 mod cast;
 mod compiler;
+mod conversion;
 mod count;
 mod datetime;
+mod decimal;
 mod error;
 mod extremum;
 mod frontend;
@@ -69,11 +71,12 @@ mod semantics;
 mod settings;
 mod text_column;
 mod text_search;
+mod total;
 mod url_component;
 pub mod window;
 
 pub use batch::{TypedArray, TypedBatch};
-pub use cast::{CastTarget, ListCast};
+pub use cast::{CastTarget, ConversionKind, ListCast};
 pub use compiler::{
     CompileBinding, CompileNamespace, CompileOptions, InferredSetField, OutputMode,
     PredicateCompileOptions, SchemaSensitivity, UdfParameter, UdfSignature, UdfSignatures,
@@ -85,6 +88,7 @@ pub use compiler::{
     compile_program_with_options_for_relay, compile_program_with_options_for_relays,
     infer_set_expr_types_for_bindings, infer_set_expr_types_for_bindings_with_udfs,
 };
+pub use conversion::{ConversionFailure, Disclosure, closest_f32, read_datetime, read_decimal};
 pub use datetime::{
     DatetimeField, DatetimeFormat, DatetimeParser, DayPadding, FormatDefect, FormatDirective,
     FractionDigits, NameLength, OffsetStyle, Padding, ParseFormat, ParserZoneMismatch,
@@ -92,15 +96,17 @@ pub use datetime::{
 };
 pub use error::{
     BytesOperation, CollectionLimit, CompileError, CompileErrorCode, DatetimeOperation,
-    DivisionOperation, DurationOperation, ErrorCode, FloatOperation, IntegerOperation, IpOperation,
-    RowErrorLengths, RowErrorMask, RowErrors, RuntimeError, ShiftOperation, SideError,
-    SideErrorReason, TextOperation, UrlOperation,
+    DecimalOperation, DivisionOperation, DurationOperation, ErrorCode, FloatOperation,
+    IntegerOperation, IpOperation, RowErrorLengths, RowErrorMask, RowErrors, RuntimeError,
+    ShiftOperation, SideError, SideErrorReason, TextOperation, UrlOperation,
 };
 pub use extremum::{ClampBoundsDefect, Extremum};
 pub use frontend::{
-    ArgumentCount, AssignmentTargetSet, DatetimeLiteral, FrontendError, FrontendErrorKind,
-    FrontendResult, SemanticScopePolicy, lower_expression, lower_finalized_output_filter,
-    lower_generated_route, lower_parametrization, lower_route_construction, lower_set_only_route,
+    ArgumentCount, AssignmentTargetSet, AssignmentTypes, DatetimeLiteral, DeclaredResult,
+    FrontendError, FrontendErrorKind, FrontendResult, KeyInput, SemanticScopePolicy,
+    lower_assignment_value, lower_declared_route_construction, lower_expression,
+    lower_finalized_output_filter, lower_generated_route, lower_parametrization,
+    lower_processor_key, lower_route_construction, lower_set_only_route, lower_state_row_update,
     lower_transforming_route,
 };
 pub use ip_address::{IpFamily, IpNetwork, NetworkDefect, NetworkSource};

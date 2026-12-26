@@ -70,7 +70,7 @@ pub use openraft::raft::{
 use openraft::{
     BasicNode, ChangeMembers, Config, LogId, Raft, RaftNetworkFactory, Snapshot, SnapshotMeta,
     StoredMembership, Vote,
-    error::{ClientWriteError, RPCError, RaftError, StreamingError},
+    error::{ClientWriteError, InitializeError, RPCError, RaftError, StreamingError},
     metrics::{RaftMetrics, RaftServerMetrics},
     network::{RPCOption, RaftNetworkV2},
     type_config::{
@@ -88,7 +88,7 @@ use rkyv::{
 use serde::{Deserialize, Serialize};
 use sorted_vec::SortedSet;
 use thiserror::Error;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 mod announcements;
 #[cfg(test)]
@@ -100,6 +100,9 @@ mod archive_count_tests;
 mod cluster_identity;
 mod cluster_parameters;
 mod command_execution;
+mod committed_unit;
+pub use committed_unit::{AppliedUnit, CommittedUnit};
+mod continuation_secret;
 mod licensing;
 pub use licensing::{
     ActivationBinding, ActivationState, AwaitingLicenseRelease, ClusterLicensingState,
@@ -109,6 +112,7 @@ pub use licensing::{
     StoredDecision, StoredDecisionOperation, StoredLicenseTransitions, StoredTrustDocument,
     VerifiedLicenseDecision,
 };
+mod membership_retry;
 mod node_losses;
 mod node_records;
 #[cfg(any(test, feature = "testing"))]
@@ -123,6 +127,11 @@ pub use cluster_identity::{
     ClusterSigner, PendingClusterKey,
 };
 pub use cluster_parameters::ClusterParameterPlanningInputs;
+pub use continuation_secret::{
+    CONTINUATION_KEY_LEN, CONTINUATION_SECRET_LEN, ContinuationSecret, ContinuationSecretBytes,
+};
+use local_database::LocalDatabaseResultExt as _;
+pub use membership_retry::MembershipRetry;
 pub use node_losses::{LedMembers, NodeLossRefusal, RecordedMember};
 pub use node_records::CommittedNodeObservations;
 mod connectivity_fault;
@@ -136,11 +145,13 @@ mod durable_batch;
 mod leader_catch_up;
 mod leadership;
 mod lease_refusal;
+mod local_database;
 mod membership_admission;
 mod membership_interruption;
 #[cfg(feature = "testing")]
 pub use membership_interruption::InterruptedMembership;
 use membership_interruption::MembershipInterruption;
+mod partition_topology;
 #[cfg(test)]
 mod planning_parameter_fence_tests;
 mod raft_record;
@@ -150,6 +161,7 @@ mod restore;
 mod retention;
 mod runtime_admission_read;
 pub use runtime_admission_read::RuntimeAdmissionReadError;
+mod hostname_owners;
 mod schedule_records;
 mod settings;
 mod snapshot;
@@ -167,6 +179,7 @@ pub use command_execution::{
 use domain_change::validate_same_reads;
 pub use domain_change::{
     CountedNodes, DomainChange, DomainPlanningInputs, DomainReadConflict, DomainReads,
+    DomainRecords,
 };
 pub use domain_mutation::{
     DomainMutationError, DomainMutationLease, DomainMutationOwner, DomainMutationRecoveryFence,
@@ -211,6 +224,8 @@ use replication::AppendPath;
 #[cfg(test)]
 use storage::FjallLogReader;
 use storage::FjallStore;
+#[cfg(test)]
+mod topology_tests;
 mod transaction;
 mod transaction_records;
 #[cfg(test)]
@@ -444,6 +459,9 @@ impl ScheduleTopologyInputs {
 pub struct TransactionControlSnapshot {
     pub planning_inputs: DomainPlanningInputs,
     pub resources: ResourceVersionStatus,
+    /// The owner of each hostname the vhosts of every other domain serve, which a change of the
+    /// domain may not claim.
+    pub hostname_owners: nervix_models::HostnameOwners,
 }
 
 #[derive(
@@ -455,6 +473,17 @@ pub enum ConsensusCommand {
     },
     InstallClusterIdentity {
         identity: Box<ClusterIdentityRecord>,
+    },
+    /// Installs the cluster's first continuation secret. A secret already installed stays.
+    InstallContinuationSecret {
+        secret: ContinuationSecretBytes,
+    },
+    /// Replaces the continuation secret under its next generation for the `ROTATE CONTINUATION
+    /// SECRET` execution `reference` names, which records that generation in the same write, so a
+    /// second proposal of the same rotation changes nothing.
+    RotateContinuationSecret {
+        reference: nervix_models::CommandExecutionReference,
+        secret: ContinuationSecretBytes,
     },
     BeginClusterKeyRotation {
         identity: Box<ClusterIdentity>,
@@ -836,6 +865,8 @@ pub enum ConsensusConflict {
     ClusterParametersUnseeded,
     #[error("the admitted ALTER CLUSTER SET execution is unavailable")]
     ClusterParameterExecutionMissing,
+    #[error("the admitted ROTATE CONTINUATION SECRET execution is unavailable")]
+    ContinuationSecretExecutionMissing,
     #[error("{issue}")]
     InvalidClusterParameter {
         issue: nervix_models::ClusterParameterError,
@@ -872,6 +903,8 @@ pub enum ConsensusConflict {
     /// not run there.
     #[error("node '{}' does not run the MQTT ingestor instance whose session retirement it paid", .payer.as_str())]
     MqttSessionRetirementPayer { payer: ClusterNodeName },
+    #[error("partition topology for domain '{domain}' is waiting for an admitted transaction step")]
+    PartitionTopologyCommitPending { domain: DomainName },
 }
 
 impl From<String> for ConsensusConflict {
@@ -933,6 +966,8 @@ impl std::fmt::Display for ConsensusCommand {
                 write!(f, "announce-node-record:{}", record.identity())
             }
             Self::InstallClusterIdentity { .. } => f.write_str("install-cluster-identity"),
+            Self::InstallContinuationSecret { .. } => f.write_str("install-continuation-secret"),
+            Self::RotateContinuationSecret { .. } => f.write_str("rotate-continuation-secret"),
             Self::ActivateLicense { .. } => f.write_str("activate-license"),
             Self::ApplyLicenseDecision { .. } => f.write_str("apply-license-decision"),
             Self::InstallTrustDocuments { .. } => f.write_str("install-trust-documents"),
@@ -1215,6 +1250,9 @@ pub struct ConsensusSettings {
     pub raft_retention: RaftRetentionSettings,
     pub operations: RaftOperationSettings,
     pub database: nervix_models::DatabaseCapabilities,
+    /// Reports the consensus database's genuine failures: its open and recovery, its reads, writes
+    /// and syncs, its close and its engine's background work. The node stops at the first one.
+    pub database_failures: nervix_models::LocalDatabaseFailures,
     /// The most members the membership may have.
     pub largest_membership: usize,
 }
@@ -1271,6 +1309,25 @@ pub struct GossipState {
     pub dead_node_identities: BTreeSet<ClusterNodeIdentity>,
 }
 
+/// The live runs and advertisements that can change automatic membership decisions.
+/// Gossip also carries other data, such as cluster settings and subscription interest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MembershipCandidates(BTreeMap<ClusterNodeName, MembershipCandidate>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MembershipCandidate {
+    node_id: ClusterNodeName,
+    incarnation: ClusterNodeIncarnation,
+    interconnect_endpoint: Option<NodeEndpoint>,
+    prerequisites: Option<NodePrerequisites>,
+}
+
+impl MembershipCandidate {
+    fn identity(&self) -> ClusterNodeIdentity {
+        ClusterNodeIdentity::new(self.node_id.clone(), self.incarnation)
+    }
+}
+
 impl GossipState {
     fn admission_candidates(&self) -> impl Iterator<Item = &GossipNode> {
         self.live_nodes
@@ -1302,7 +1359,27 @@ impl GossipState {
     }
 
     pub fn latest_nodes_by_id(&self) -> BTreeMap<ClusterNodeName, GossipNode> {
-        self.latest_nodes(self.live_nodes.iter())
+        Self::latest_nodes(self.live_nodes.iter())
+            .into_iter()
+            .map(|(id, node)| (id, node.clone()))
+            .collect()
+    }
+
+    pub fn membership_candidates(&self) -> MembershipCandidates {
+        MembershipCandidates(
+            self.latest_admission_candidates()
+                .into_iter()
+                .map(|(id, node)| {
+                    let candidate = MembershipCandidate {
+                        node_id: id.clone(),
+                        incarnation: node.incarnation,
+                        interconnect_endpoint: node.interconnect_endpoint.clone(),
+                        prerequisites: node.prerequisites.clone(),
+                    };
+                    (id, candidate)
+                })
+                .collect(),
+        )
     }
 
     /// The newest observed process for an explicit removal, including an incarnation that
@@ -1325,24 +1402,23 @@ impl GossipState {
     }
 
     fn latest_nodes<'a>(
-        &self,
         nodes: impl IntoIterator<Item = &'a GossipNode>,
-    ) -> BTreeMap<ClusterNodeName, GossipNode> {
-        let mut current = BTreeMap::<ClusterNodeName, GossipNode>::new();
+    ) -> BTreeMap<ClusterNodeName, &'a GossipNode> {
+        let mut current = BTreeMap::<ClusterNodeName, &'a GossipNode>::new();
         for node in nodes {
             let replace = match current.get(&node.node_id) {
                 Some(observed) => observed.incarnation < node.incarnation,
                 None => true,
             };
             if replace {
-                current.insert(node.node_id.clone(), node.clone());
+                current.insert(node.node_id.clone(), node);
             }
         }
         current
     }
 
-    fn latest_admission_candidates(&self) -> BTreeMap<ClusterNodeName, GossipNode> {
-        self.latest_nodes(self.admission_candidates())
+    fn latest_admission_candidates(&self) -> BTreeMap<ClusterNodeName, &GossipNode> {
+        Self::latest_nodes(self.admission_candidates())
     }
 }
 
@@ -1364,6 +1440,9 @@ pub struct ConsensusRuntimeState {
     pub parameters: Option<ClusterParameterRecord>,
     pub revision: u64,
     pub schedule: ClusterSchedule,
+    /// One Raft-ordered checkpoint history for each placed unit whose owner has an admitted run.
+    pub checkpoint_lineages:
+        BTreeMap<nervix_models::DomainNodeUnitRef, nervix_models::CheckpointLineage>,
     pub domains: BTreeMap<DomainName, DomainState>,
     pub domain_clock_authorities: BTreeMap<DomainName, DomainClockAuthority>,
     /// The MQTT session retirements each domain's ingestor instances owe, by domain. A domain that
@@ -1481,6 +1560,13 @@ enum MembershipMutation {
 }
 
 impl MembershipSnapshot {
+    fn observed(metrics: &RaftMetrics<TypeConfig>) -> Self {
+        Self {
+            effective: metrics.membership_config.clone(),
+            committed: metrics.committed_membership_config.clone(),
+        }
+    }
+
     fn voter_ids(&self) -> BTreeSet<ClusterNodeName> {
         self.effective.membership().voter_ids().collect()
     }
@@ -1511,20 +1597,19 @@ impl MembershipSnapshot {
     /// `refused` holds keeps the refusal it received and stays outside, whatever else would
     /// admit it now. A newcomer that would take the membership past `largest_membership` members
     /// stays outside too.
-    fn automatic_mutations(
+    fn membership_plan(
         &self,
-        gossip: &GossipState,
+        candidates: &MembershipCandidates,
         admission_fences: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
         refused: &RefusedRuns,
         largest_membership: usize,
     ) -> MembershipPlan {
-        let candidates = gossip.latest_admission_candidates();
         let voters = self.voter_ids();
         let VoterJudgment {
             accepted,
             mut verdicts,
             mut refusals,
-        } = self.judge_voter_runs(&candidates, &voters);
+        } = self.judge_voter_runs(candidates, &voters);
         if self.joint_target().is_some() {
             return MembershipPlan {
                 mutations: vec![MembershipMutation::CompleteVoterChange],
@@ -1538,7 +1623,7 @@ impl MembershipSnapshot {
         let mut refused_newcomers = BTreeMap::new();
         // How many members there are, the newcomers this plan admits included.
         let mut members = self.effective.membership().nodes().count();
-        for node in candidates.into_values() {
+        for node in candidates.0.values() {
             let run = node.identity();
             let is_member = self.node(&node.node_id).is_some();
             if !is_member && let Some(refusal) = refused.refusal_of(&run) {
@@ -1552,7 +1637,7 @@ impl MembershipSnapshot {
                 continue;
             }
             if !voters.contains(&node.node_id)
-                && let Some(reason) = AdmissionRefusalReason::of(&node, &accepted)
+                && let Some(reason) = AdmissionRefusalReason::of(node, &accepted)
             {
                 if let AdmissionRefusalReason::Incompatible { voter, mismatch } = &reason {
                     verdicts.insert(
@@ -1580,7 +1665,7 @@ impl MembershipSnapshot {
                 });
                 continue;
             }
-            let Some(endpoint) = node.interconnect_endpoint else {
+            let Some(endpoint) = &node.interconnect_endpoint else {
                 continue;
             };
             let is_fenced = match admission_fences.get(&node.node_id) {
@@ -1626,10 +1711,10 @@ impl MembershipSnapshot {
             if !is_voter {
                 mutations.push(MembershipMutation::AddLearner {
                     node_id: node.node_id.clone(),
-                    endpoint,
+                    endpoint: endpoint.clone(),
                 });
             }
-            desired_voters.insert(node.node_id);
+            desired_voters.insert(node.node_id.clone());
         }
 
         if desired_voters != voters {
@@ -1645,6 +1730,22 @@ impl MembershipSnapshot {
         }
     }
 
+    #[cfg(test)]
+    fn automatic_mutations(
+        &self,
+        gossip: &GossipState,
+        admission_fences: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
+        refused: &RefusedRuns,
+        largest_membership: usize,
+    ) -> MembershipPlan {
+        self.membership_plan(
+            &gossip.membership_candidates(),
+            admission_fences,
+            refused,
+            largest_membership,
+        )
+    }
+
     /// Judges the runs of the live voters that published a record this build reads, in the order
     /// the runs started. A run is accepted when it can run beside every run accepted before it, and
     /// refused naming the first of those, in name order, that it cannot. The run that started
@@ -1654,11 +1755,11 @@ impl MembershipSnapshot {
     /// joining.
     fn judge_voter_runs(
         &self,
-        candidates: &BTreeMap<ClusterNodeName, GossipNode>,
+        candidates: &MembershipCandidates,
         voters: &BTreeSet<ClusterNodeName>,
     ) -> VoterJudgment {
         let mut oldest_first = BTreeMap::new();
-        for node in candidates.values() {
+        for node in candidates.0.values() {
             if voters.contains(&node.node_id) {
                 oldest_first.insert(RunStart::of(node), node);
             }
@@ -1705,7 +1806,7 @@ struct RunStart {
 }
 
 impl RunStart {
-    fn of(node: &GossipNode) -> Self {
+    fn of(node: &MembershipCandidate) -> Self {
         Self {
             incarnation: node.incarnation,
             node_id: node.node_id.clone(),
@@ -1760,7 +1861,7 @@ impl AdmissionRefusalReason {
     /// Why `candidate` cannot join beside the live voters whose records are `voter_records`, if it
     /// cannot.
     fn of(
-        candidate: &GossipNode,
+        candidate: &MembershipCandidate,
         voter_records: &BTreeMap<ClusterNodeName, NodePrerequisites>,
     ) -> Option<Self> {
         let Some(record) = &candidate.prerequisites else {
@@ -1913,19 +2014,13 @@ impl RefusedRuns {
 
     /// Forgets every refused run that is no longer the current run of one of `candidates`: its
     /// node left gossip, or a newer run of the node replaced it.
-    fn retain_candidates(&mut self, candidates: &BTreeMap<ClusterNodeName, GossipNode>) {
-        self.0
-            .retain(|run, _| Self::is_current_run(run, candidates));
-    }
-
-    fn is_current_run(
-        run: &ClusterNodeIdentity,
-        candidates: &BTreeMap<ClusterNodeName, GossipNode>,
-    ) -> bool {
-        match candidates.get(run.node_id()) {
-            Some(node) => node.identity() == *run,
-            None => false,
-        }
+    fn retain_candidates(&mut self, candidates: &MembershipCandidates) {
+        self.0.retain(|run, _| {
+            candidates
+                .0
+                .get(run.node_id())
+                .is_some_and(|node| node.incarnation == run.incarnation())
+        });
     }
 }
 
@@ -1940,6 +2035,7 @@ struct MembershipJudgments {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StateMachineData {
     cluster_identity: Option<Arc<ClusterIdentityRecord>>,
+    continuation_secret: Option<Arc<continuation_secret::ContinuationSecretRecord>>,
     licensing: Option<Arc<LicensingRecord>>,
     licensing_environment: Arc<LicensingEnvironment>,
     licensing_verification: Option<LicenseVerification>,
@@ -1977,6 +2073,7 @@ impl StateMachineData {
     fn empty(licensing_environment: Arc<LicensingEnvironment>) -> Self {
         Self {
             cluster_identity: None,
+            continuation_secret: None,
             licensing: None,
             licensing_environment,
             licensing_verification: None,
@@ -2073,7 +2170,41 @@ impl StateMachineData {
         TransactionControlSnapshot {
             planning_inputs: self.domain_planning_inputs(domain),
             resources: (&self.resources).into(),
+            hostname_owners: self.hostname_owners_beside(domain),
         }
+    }
+
+    /// The committed owner history of each placed unit. A node record for a server that owns no
+    /// unit does not change any of these histories.
+    fn checkpoint_lineages(
+        &self,
+    ) -> BTreeMap<nervix_models::DomainNodeUnitRef, nervix_models::CheckpointLineage> {
+        let mut checkpoint_lineages = BTreeMap::new();
+        for (domain, _) in self.schedule.schedules() {
+            for (unit, placement) in self.schedule.units(domain) {
+                let Some(owner) = placement.actual.execution_node() else {
+                    continue;
+                };
+                let Some(admitted_run) = self.node_records.get(owner) else {
+                    continue;
+                };
+                let key = nervix_models::DomainNodeUnitRef::new(
+                    nervix_models::DomainNodeRef::node_in(
+                        domain.clone(),
+                        unit.node.kind,
+                        unit.node.identifier.clone(),
+                    ),
+                    unit.unit,
+                );
+                checkpoint_lineages.insert(
+                    key,
+                    nervix_models::CheckpointLineage::new(
+                        placement.owner_revision.max(admitted_run.revision),
+                    ),
+                );
+            }
+        }
+        checkpoint_lineages
     }
 
     /// What every node applies from this state: the schedule, the domains, their clock authorities
@@ -2083,14 +2214,22 @@ impl StateMachineData {
             parameters: self.parameters,
             revision: self.runtime_revision,
             schedule: (&self.schedule).into(),
+            checkpoint_lineages: self.checkpoint_lineages(),
             domains: (&self.domains).into(),
             domain_clock_authorities: (&self.domain_clock_authorities).into(),
             mqtt_session_retirements: self.schedule.owed_session_retirements(),
         }
     }
 
-    fn record_runtime_revision(&mut self, revision: u64, applied: &AppliedConsensusCommand) {
-        if applied.schedule_changed || applied.domains_changed {
+    fn record_runtime_revision(
+        &mut self,
+        revision: u64,
+        applied: &AppliedConsensusCommand,
+        checkpoint_lineages_changed: bool,
+    ) {
+        // Inspectors keep a continuation across an unrelated server's return. The runtime
+        // installer still wakes when an actual owner's admitted run changes its checkpoint line.
+        if applied.schedule_changed || applied.domains_changed || checkpoint_lineages_changed {
             self.runtime_revision = revision;
         }
     }
@@ -2715,7 +2854,8 @@ pub struct Observer {
     inner: Arc<ConsensusState>,
 }
 
-/// Retained Raft leadership and membership observation.
+/// Retained Raft leadership and membership observation. It reports what changes after it was
+/// taken: the leadership and membership it starts from count as seen.
 pub struct RaftTopologyWatcher {
     state: WatchReceiverOf<TypeConfig, RaftServerMetrics<TypeConfig>>,
     metrics: WatchReceiverOf<TypeConfig, RaftMetrics<TypeConfig>>,
@@ -2723,6 +2863,21 @@ pub struct RaftTopologyWatcher {
 }
 
 impl RaftTopologyWatcher {
+    /// Starts from what the receivers hold now. OpenRaft hands out receivers that have seen
+    /// nothing, so a first wait on them would report an election from before the subscription.
+    fn new(
+        state: WatchReceiverOf<TypeConfig, RaftServerMetrics<TypeConfig>>,
+        metrics: WatchReceiverOf<TypeConfig, RaftMetrics<TypeConfig>>,
+    ) -> Self {
+        let mut watcher = Self {
+            state,
+            metrics,
+            pending: false,
+        };
+        watcher.mark_seen();
+        watcher
+    }
+
     /// The current leader and term once Raft's full metrics report its committed election.
     pub fn leader_tenure(&self) -> Option<LeaderTenure> {
         let observed = self.metrics.borrow_watched();
@@ -2738,10 +2893,55 @@ impl RaftTopologyWatcher {
         })
     }
 
+    /// Coalesce topology changes before a pass reads the current state. A publication still
+    /// crossing from the server metrics into the full metrics remains pending.
+    pub fn mark_seen(&mut self) {
+        let metrics = self.metrics.borrow_watched();
+        let server = self.state.borrow_and_update();
+        self.pending = !Self::matches(&metrics, &server);
+    }
+
+    /// Wait for a different leadership observation or for consensus to stop.
+    pub async fn changed_tenure(&mut self, preceding: Option<&LeaderTenure>) -> bool {
+        while self.leader_tenure().as_ref() == preceding {
+            nervix_primitives::task::consume_budget().await;
+            if !self.changed().await {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The tenure `node` leads once Raft's full metrics show one other than `refused`, or nothing
+    /// once the Raft core has stopped.
+    ///
+    /// A new leader's peers can follow it before its own metrics show its election. So a node that
+    /// is asked for what only the leader answers waits here instead of refusing.
+    async fn next_tenure_of(
+        &mut self,
+        node: &ClusterNodeName,
+        refused: Option<&LeaderTenure>,
+    ) -> Option<LeaderTenure> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let observed = LeaderTenure::observed(&self.metrics.borrow_watched());
+            if let Some(tenure) = observed
+                && tenure.leader_id() == node
+                && Some(&tenure) != refused
+            {
+                return Some(tenure);
+            }
+            if !self.changed().await {
+                return None;
+            }
+        }
+    }
+
     /// Wait for a server-state change, returning `false` after the Raft core has stopped.
     pub async fn changed(&mut self) -> bool {
         if !self.pending {
-            // A subscription itself can land between the two publications.
+            // A caller can read the leader, which marks its state seen, between the two
+            // publications.
             let aligned = {
                 let metrics = self.metrics.borrow_watched();
                 Self::matches(&metrics, &self.state.borrow_watched())
@@ -3332,6 +3532,7 @@ impl Consensus {
             path.as_ref().to_path_buf(),
             &settings.executor,
             settings.database,
+            settings.database_failures.clone(),
         )
         .await
         .map_err(|error| Report::new(error).change_context(ConsensusError::Storage))?;
@@ -3341,6 +3542,7 @@ impl Consensus {
             settings.operations,
             settings.raft_retention,
             settings.licensing.clone(),
+            settings.database_failures.clone(),
         )
         .await
         .map_err(|error| Report::new(error).change_context(ConsensusError::Storage))?;
@@ -3357,6 +3559,7 @@ impl Consensus {
             path.as_ref().to_path_buf(),
             &settings.executor,
             settings.database,
+            settings.database_failures.clone(),
         )
         .await
         .map_err(|error| Report::new(error).change_context(ConsensusError::Storage))?;
@@ -3368,16 +3571,20 @@ impl Consensus {
             settings.operations,
             settings.raft_retention,
             settings.licensing.clone(),
+            settings.database_failures.clone(),
         )
         .await
         .map_err(|error| Report::new(error).change_context(ConsensusError::Storage))?;
         Self::from_store(store, settings, test_probe).await
     }
 
+    /// Opens and recovers the consensus database, whose genuine failures, its background work's
+    /// included, `failures` reports.
     async fn open_database(
         path: PathBuf,
         executor: &nervix_execution::Executor,
         capacity: nervix_models::DatabaseCapabilities,
+        failures: nervix_models::LocalDatabaseFailures,
     ) -> io::Result<Database> {
         let reservation = executor
             .reserve(nervix_execution::MemoryClass::Management, 4096)
@@ -3397,7 +3604,13 @@ impl Consensus {
                         usize::try_from(capacity.max_open_files.get())
                             .assured("validated open-file limits fit this platform"),
                     ))
+                    .with_poison_listener(local_database::poison_listener(failures.clone()))
                     .open()
+                    .stop_on_failure(
+                        &failures,
+                        nervix_models::LocalDatabaseStore::Engine,
+                        nervix_models::LocalDatabaseOperation::Open,
+                    )
                     .map_err(io::Error::other)
             })
             .await
@@ -3907,20 +4120,22 @@ impl Consensus {
         self.inner.store.wait_for_idle().await.assured(
             "the live consensus executor owns the ordered worker and its no-op barrier cannot fail",
         );
+        self.inner.store.sync_before_close().await.discarded(
+            "a genuine failure of the sync stopped the node as the store reported it, and the \
+             store still closes for a process that outlives the report",
+        );
         let metrics_task = self.inner.metrics_task.lock().take();
         let retention_task = self.inner.retention_task.lock().take();
-        for (name, handle) in [("metrics", metrics_task), ("retention", retention_task)] {
+        for handle in [metrics_task, retention_task] {
             let Some(handle) = handle else {
                 continue;
             };
             handle.abort();
-            // The abort makes a cancellation the expected outcome and it says nothing new. A panic
-            // is the opposite: the task died on its own and this join is the last place that fact
-            // exists.
-            if let Err(error) = handle.await
-                && !error.is_cancelled()
-            {
-                error!(%error, "consensus {name} task panicked before shutdown could join it");
+            // The abort makes a cancellation the expected outcome and it says nothing new. The
+            // task's panic would have ended the process, and its join re-raises one where nothing
+            // did.
+            match handle.await {
+                Ok(()) | Err(nervix_primitives::task::Cancelled) => {}
             }
         }
     }
@@ -3984,6 +4199,12 @@ impl Observer {
         self.inner.store.inner.command_execution_tx.subscribe()
     }
 
+    /// The applied index of the last publication that changed a domain's mutation lease: a command,
+    /// or another holder, taking, renewing or giving it up. Subscribe before reading the leases.
+    pub fn subscribe_domain_mutations(&self) -> watch::Receiver<u64> {
+        self.inner.store.inner.domain_mutation_tx.subscribe()
+    }
+
     /// The applied index of the last publication that changed what restore staging retention
     /// reads: a domain restore installation, or whether an installing restore still applies.
     /// Subscribe before reading the retention.
@@ -3997,6 +4218,12 @@ impl Observer {
         self.inner.store.inner.parameters_tx.subscribe()
     }
 
+    /// The last applied revision that changed the presence of the cluster identity or the
+    /// admission fences. Ordinary application writes leave this subscription quiet.
+    pub fn subscribe_membership_inputs(&self) -> watch::Receiver<u64> {
+        self.inner.store.inner.membership_tx.subscribe()
+    }
+
     /// The applied index of the last publication that changed a cordon, node record or loss
     /// verdict. Store open and snapshot installation also publish. One retained index coalesces
     /// a burst of writes. Subscribe before reading any of these inputs.
@@ -4005,12 +4232,10 @@ impl Observer {
     }
 
     /// Observe retained leadership and membership changes without exposing OpenRaft to callers.
+    /// The watcher reports what changes after this call and no election before it, so subscribe
+    /// before reading the leadership or the membership.
     pub fn subscribe_topology(&self) -> RaftTopologyWatcher {
-        RaftTopologyWatcher {
-            state: self.inner.raft.server_metrics(),
-            metrics: self.inner.raft.metrics(),
-            pending: false,
-        }
+        RaftTopologyWatcher::new(self.inner.raft.server_metrics(), self.inner.raft.metrics())
     }
 
     pub async fn current_schedule(&self) -> ClusterSchedule {
@@ -4032,6 +4257,11 @@ impl Observer {
         reads: &DomainReads,
     ) -> error_stack::Result<(), DomainReadConflict> {
         self.inner.store.inner.state().validate_domain_reads(reads)
+    }
+
+    /// The committed records of `domain` in this node's applied state.
+    pub fn domain_records(&self, domain: &DomainName) -> DomainRecords {
+        self.inner.store.inner.state().domain_records(domain)
     }
 
     pub async fn transaction_control_snapshot(
@@ -4575,6 +4805,20 @@ impl Proposer {
             .await;
     }
 
+    /// Keeps this node from starting an election, its pre-vote included, until
+    /// [`Self::allow_elections`]. A follower whose leader goes silent then keeps following instead
+    /// of campaigning, so a test harness can let a cut-off leader regain its quorum in its own term.
+    #[cfg(feature = "testing")]
+    pub fn withhold_elections(&self) {
+        self.inner.raft.runtime_config().elect(false);
+    }
+
+    /// Lets this node start elections again after [`Self::withhold_elections`].
+    #[cfg(feature = "testing")]
+    pub fn allow_elections(&self) {
+        self.inner.raft.runtime_config().elect(true);
+    }
+
     fn applied_response(response: ConsensusResponse) -> error_stack::Result<(), ConsensusError> {
         match response {
             ConsensusResponse::Applied => Ok(()),
@@ -4876,8 +5120,7 @@ impl Proposer {
 
     /// Publish external partition topology against the schedule it was derived from.
     ///
-    /// This narrow update is allowed while a domain mutation owns broader model work. The broader
-    /// plan states what it read and will conflict if this metadata changed it.
+    /// A transaction with an admitted step left to commit defers this publication for its domain.
     pub async fn update_partition_topology(
         &self,
         tenure: LeaderTenure,
@@ -5534,13 +5777,12 @@ impl Administrator {
             self.inner.local_node_id.clone(),
             BasicNode::new(self.inner.interconnect_advertise_addr.to_string()),
         );
-        {
-            let mapping_input = self.inner.raft.initialize(nodes).await.map(|_| ());
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err(Report::new(error).change_context(ConsensusError::Startup)),
-            }
-        }?;
+        match self.inner.raft.initialize(nodes).await {
+            Ok(()) => {}
+            // A received Raft message may have initialized the node after the local store read.
+            Err(RaftError::APIError(InitializeError::NotAllowed(_))) => return Ok(false),
+            Err(error) => return Err(Report::new(error).change_context(ConsensusError::Startup)),
+        }
         self.inner.events.report(format!(
             "raft initialized with single-node membership {}",
             self.inner.local_node_id
@@ -5548,23 +5790,19 @@ impl Administrator {
         Ok(true)
     }
 
-    /// Brings the membership in line with what gossip shows while this node leads, and judges
-    /// every live run against the live voters. The verdicts are held for
-    /// [`Self::admission_verdicts`] before any membership change is attempted, so a change that
-    /// fails does not withhold them, and a reconciliation that finds another node leading
-    /// withdraws them.
+    /// Judges the live runs while this node leads and, when writes may proceed, reconciles
+    /// membership. It reads the live runs inside the same turn as the membership plan.
     pub async fn reconcile_nodes(
         &self,
-        gossip: impl Future<Output = GossipState>,
+        inputs: impl Future<Output = (MembershipCandidates, bool)>,
     ) -> error_stack::Result<(), ConsensusError> {
         let mut judgments = self.inner.membership_mutation.lock().await;
-        let gossip = gossip.await;
-        let candidates = gossip.latest_admission_candidates();
+        let (candidates, apply) = inputs.await;
         judgments.refused.retain_candidates(&candidates);
         // One observation gives both the leadership and the term the verdicts are published under.
         let metrics = self.inner.raft.metrics().borrow_watched().clone();
         if metrics.current_leader.as_ref() != Some(&self.inner.local_node_id) {
-            self.inner.admission_verdicts.send_replace(None);
+            self.set_admission_verdicts(None);
             return Ok(());
         }
 
@@ -5581,8 +5819,8 @@ impl Administrator {
                 refusals,
                 verdicts,
                 refused_newcomers,
-            } = current.automatic_mutations(
-                &gossip,
+            } = current.membership_plan(
+                &candidates,
                 &admission_fences,
                 &judgments.refused,
                 self.inner.largest_membership,
@@ -5591,12 +5829,13 @@ impl Administrator {
             judgments
                 .refused
                 .record_refused_newcomers(refused_newcomers);
-            self.inner
-                .admission_verdicts
-                .send_replace(Some(AdmissionVerdicts::new(
-                    metrics.current_term,
-                    verdicts.clone(),
-                )));
+            self.set_admission_verdicts(Some(AdmissionVerdicts::new(
+                metrics.current_term,
+                verdicts,
+            )));
+            if !apply {
+                return Ok(());
+            }
             for mutation in mutations {
                 nervix_primitives::task::consume_budget().await;
                 match mutation {
@@ -5605,35 +5844,18 @@ impl Administrator {
                     }
                     MembershipMutation::UpdateAddress { node_id, endpoint } => {
                         let operation = format!("update address of '{node_id}' to {endpoint}");
-                        self.inner.events.report(format!("raft {operation}"));
-                        let proposed_under = self.inner.leader_tenure();
-                        let update = nervix_primitives::declare_timer!(
-                            deadline,
-                            "Bounds the wait by the operation's deadline",
-                            timeout(
-                                *self.inner.operations.membership_mutation_timeout.value(),
-                                self.inner.raft.change_membership(
-                                    ChangeMembers::SetNodes(BTreeMap::from([(
-                                        node_id,
-                                        BasicNode::new(endpoint.to_string()),
-                                    )])),
-                                    true,
-                                ),
-                            )
+                        self.change_member(
+                            &node_id,
+                            operation,
+                            self.inner.raft.change_membership(
+                                ChangeMembers::SetNodes(BTreeMap::from([(
+                                    node_id.clone(),
+                                    BasicNode::new(endpoint.to_string()),
+                                )])),
+                                true,
+                            ),
                         )
-                        .await;
-                        let result = match update {
-                            Ok(result) => result,
-                            Err(_) => {
-                                let observed = self.membership_snapshot();
-                                return Err(Report::new(
-                                    self.membership_timeout(operation, &observed),
-                                ));
-                            }
-                        };
-                        if let Err(error) = result {
-                            return Err(self.inner.write_failure(error, proposed_under));
-                        }
+                        .await?;
                     }
                     MembershipMutation::AddLearner { node_id, endpoint } => {
                         let operation = if current.node(&node_id).is_some() {
@@ -5641,33 +5863,16 @@ impl Administrator {
                         } else {
                             format!("add learner '{node_id}' at {endpoint}")
                         };
-                        self.inner.events.report(format!("raft {operation}"));
-                        let proposed_under = self.inner.leader_tenure();
-                        let admission = nervix_primitives::declare_timer!(
-                            deadline,
-                            "Bounds the wait by the operation's deadline",
-                            timeout(
-                                *self.inner.operations.membership_mutation_timeout.value(),
-                                membership_admission::catch_up_learner(
-                                    &self.inner.raft,
-                                    node_id,
-                                    endpoint.to_string(),
-                                ),
-                            )
+                        self.change_member(
+                            &node_id,
+                            operation,
+                            membership_admission::catch_up_learner(
+                                &self.inner.raft,
+                                node_id.clone(),
+                                endpoint.to_string(),
+                            ),
                         )
-                        .await;
-                        let result = match admission {
-                            Ok(result) => result,
-                            Err(_) => {
-                                let observed = self.membership_snapshot();
-                                return Err(Report::new(
-                                    self.membership_timeout(operation, &observed),
-                                ));
-                            }
-                        };
-                        if let Err(error) = result {
-                            return Err(self.inner.write_failure(error, proposed_under));
-                        }
+                        .await?;
                     }
                     MembershipMutation::ChangeVoters { voters } => {
                         if voters == current.voter_ids() {
@@ -5675,6 +5880,7 @@ impl Administrator {
                         }
                         let operation = format!("promote voters {voters:?}");
                         let proposed_under = self.inner.leader_tenure();
+                        let progress = self.observe_membership_attempt(None);
                         let membership = nervix_primitives::declare_timer!(
                             deadline,
                             "Bounds the wait by the operation's deadline",
@@ -5689,17 +5895,22 @@ impl Administrator {
                         let result = match membership {
                             Ok(result) => result,
                             Err(_) => {
-                                let observed = self.membership_snapshot();
-                                if observed.is_committed_uniform(&voters) {
+                                let metrics = self.inner.raft.metrics().borrow_watched().clone();
+                                if MembershipSnapshot::observed(&metrics)
+                                    .is_committed_uniform(&voters)
+                                {
                                     continue;
                                 }
-                                return Err(Report::new(
-                                    self.membership_timeout(operation, &observed),
-                                ));
+                                return Err(self
+                                    .automatic_membership_timeout(operation, &metrics, progress));
                             }
                         };
                         if let Err(error) = result {
-                            return Err(self.inner.write_failure(error, proposed_under));
+                            return Err(self.membership_write_failure(
+                                error,
+                                proposed_under,
+                                progress,
+                            ));
                         }
                     }
                 }
@@ -5717,6 +5928,39 @@ impl Administrator {
         Ok(())
     }
 
+    async fn change_member(
+        &self,
+        peer: &ClusterNodeName,
+        operation: String,
+        mutation: impl Future<
+            Output = Result<
+                openraft::raft::ClientWriteResponse<TypeConfig>,
+                RaftError<TypeConfig, ClientWriteError<TypeConfig>>,
+            >,
+        >,
+    ) -> error_stack::Result<(), ConsensusError> {
+        self.inner.events.report(format!("raft {operation}"));
+        let proposed_under = self.inner.leader_tenure();
+        let progress = self.observe_membership_attempt(Some(peer));
+        let result = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait for this member's change by the membership mutation timeout",
+            timeout(
+                *self.inner.operations.membership_mutation_timeout.value(),
+                mutation
+            )
+        )
+        .await;
+        match result {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(self.membership_write_failure(error, proposed_under, progress)),
+            Err(_) => {
+                let metrics = self.inner.raft.metrics().borrow_watched().clone();
+                Err(self.automatic_membership_timeout(operation, &metrics, progress))
+            }
+        }
+    }
+
     /// Finish the existing transition's target, preserving ordinary learners and removing voters
     /// excluded by a pending DROP NODE. Further discovery work uses the current publication.
     async fn complete_voter_change(
@@ -5724,6 +5968,7 @@ impl Administrator {
     ) -> error_stack::Result<MembershipSnapshot, ConsensusError> {
         let operation = "complete recorded voter change".to_string();
         let proposed_under = self.inner.leader_tenure();
+        let progress = self.observe_membership_attempt(None);
         let completion = async {
             let result = async {
                 let current = self
@@ -5739,7 +5984,9 @@ impl Administrator {
                     .await
             }
             .await
-            .map_err(|error| self.inner.write_failure(error, proposed_under))?;
+            .map_err(|error| {
+                self.membership_write_failure(error, proposed_under, progress.clone())
+            })?;
             match result {
                 MembershipCompletion::NoJointChange { current } => Ok(current),
                 MembershipCompletion::Applied { voters } => {
@@ -5759,14 +6006,15 @@ impl Administrator {
         {
             Ok(result) => result,
             Err(_) => {
-                let observed = self.membership_snapshot();
+                let metrics = self.inner.raft.metrics().borrow_watched().clone();
+                let observed = MembershipSnapshot::observed(&metrics);
                 if observed
                     .target_voters()
                     .is_some_and(|voters| observed.is_committed_uniform(voters))
                 {
                     return Ok(observed);
                 }
-                Err(Report::new(self.membership_timeout(operation, &observed)))
+                Err(self.automatic_membership_timeout(operation, &metrics, progress))
             }
         }
     }
@@ -5839,10 +6087,20 @@ impl Administrator {
         }
     }
 
-    /// The verdicts on live runs this node holds while it leads, as its last membership
-    /// reconciliation judged them, or `None` while it does not lead.
-    pub fn admission_verdicts(&self) -> Option<AdmissionVerdicts> {
-        self.inner.admission_verdicts.borrow().clone()
+    /// The verdicts on live runs this node holds while it leads. The watch publishes them
+    /// before membership mutations begin and stays quiet when the verdicts are unchanged.
+    pub fn subscribe_admission_verdicts(&self) -> watch::Receiver<Option<AdmissionVerdicts>> {
+        self.inner.admission_verdicts.subscribe()
+    }
+
+    fn set_admission_verdicts(&self, verdicts: Option<AdmissionVerdicts>) {
+        self.inner.admission_verdicts.send_if_modified(|current| {
+            if *current == verdicts {
+                return false;
+            }
+            *current = verdicts;
+            true
+        });
     }
 
     pub async fn drop_node(
@@ -5942,11 +6200,17 @@ impl Administrator {
     }
 
     fn membership_snapshot(&self) -> MembershipSnapshot {
-        let metrics = self.inner.raft.metrics().borrow_watched().clone();
-        MembershipSnapshot {
-            effective: metrics.membership_config,
-            committed: metrics.committed_membership_config,
-        }
+        MembershipSnapshot::observed(&self.inner.raft.metrics().borrow_watched())
+    }
+
+    fn automatic_membership_timeout(
+        &self,
+        operation: String,
+        metrics: &RaftMetrics<TypeConfig>,
+        progress: MembershipRetry,
+    ) -> Report<ConsensusError> {
+        let observed = MembershipSnapshot::observed(metrics);
+        Report::new(self.membership_timeout(operation, &observed)).attach(progress)
     }
 
     fn membership_timeout(
@@ -7011,6 +7275,12 @@ fn apply_consensus_command_at(
         ConsensusCommand::InstallClusterIdentity { identity } => {
             return cluster_identity::install(state, identity);
         }
+        ConsensusCommand::InstallContinuationSecret { secret } => {
+            return continuation_secret::install(state, secret);
+        }
+        ConsensusCommand::RotateContinuationSecret { reference, secret } => {
+            return continuation_secret::rotate(state, reference, secret);
+        }
         ConsensusCommand::BeginClusterKeyRotation {
             identity,
             pending_key,
@@ -7256,19 +7526,13 @@ fn apply_consensus_command_at(
             changes.schedule_changed = true;
         }
         ConsensusCommand::UpdatePartitionTopology { tenure, change } => {
-            if context.leader_term != tenure.term {
-                return AppliedConsensusCommand::conflict(
-                    "partition observation leader tenure changed".to_string(),
-                );
-            }
-            if let Err(refusal) = state.apply_domain_change(change) {
-                return AppliedConsensusCommand::conflict(refusal.current_context().clone());
-            }
-            changes.schedule_changed = true;
+            return partition_topology::apply(state, tenure, change, context);
         }
         ConsensusCommand::ApplyAutomaticDomainSchedule { fence, change } => {
             if let Err(reason) = validate_domain_mutation(state, change.domain(), None) {
-                return AppliedConsensusCommand::conflict(reason.to_string());
+                return AppliedConsensusCommand::conflict(ConsensusConflict::DomainMutation {
+                    cause: Box::new(reason.current_context().clone()),
+                });
             }
             if context.leader_term != fence.leader_tenure.term {
                 return AppliedConsensusCommand::conflict(
@@ -8654,9 +8918,13 @@ fn transaction_schedule_rollback(
             reason: reason.to_string(),
         }));
     }
+    let raft_revision = match &state.last_applied_log_id {
+        Some(log_id) => log_id.index,
+        None => 0,
+    };
     state
         .schedule
-        .after(domain, &rollback.writes)
+        .after(domain, &rollback.writes, raft_revision)
         .change_context_lazy(|| TransactionMutationError::EffectMismatch {
             id: transaction.id.clone(),
         })
@@ -8701,11 +8969,19 @@ struct RaftTransition {
     leader: Option<ClusterNodeName>,
 }
 
+/// The record stored at `key` of `keyspace`, part of `store`. A read that fails reports a genuine
+/// failure through `failures`; an absent key is an ordinary `None`.
 fn read_key<T: durable_batch::StorageDecode>(
     keyspace: &Keyspace,
+    failures: &nervix_models::LocalDatabaseFailures,
+    store: nervix_models::LocalDatabaseStore,
     key: &[u8],
 ) -> io::Result<Option<T>> {
-    let Some(bytes) = keyspace.get(key).map_err(io_error)? else {
+    let Some(bytes) = keyspace
+        .get(key)
+        .stop_on_failure(failures, store, nervix_models::LocalDatabaseOperation::Read)
+        .map_err(io_error)?
+    else {
         return Ok(None);
     };
     storage_decode(bytes.as_ref()).map(Some)
@@ -8789,19 +9065,19 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        AdmissionRefusal, AdmissionRefusalReason, AppliedEntryContext, AutomaticScheduleFence,
-        ClusterSchedule, CommandExecution, CommandExecutionAdmissionPolicy,
+        AdmissionRefusal, AdmissionRefusalReason, AppliedConsensusCommand, AppliedEntryContext,
+        AutomaticScheduleFence, ClusterSchedule, CommandExecution, CommandExecutionAdmissionPolicy,
         CommandExecutionDisposition, CommandExecutionEffect, CommandExecutionRequestConflict,
         CommandExecutionResult, CommandExecutionState, ConsensusCommand, ConsensusConflict,
         ConsensusResponse, DomainChange, DomainReadConflict, FjallLogReader, FjallStore,
         GossipNode, GossipState, IncomingSnapshotTransfer, IncompatibleVoter, LeaderTenure,
         MembershipMutation, MembershipSnapshot, NewcomerRefusal, ProtocolOriginError, RefusedRuns,
         ResourceRecords, SnapshotChunkPart, SnapshotMeta, SnapshotTransferError,
-        SnapshotTransferIds, StateMachineData, StoredMembership, TransactionApplicationOutcome,
-        TransactionCommandResult, TransactionCommitAdmissionFailure, TransactionMutationError,
-        TransactionOutcome, TransactionStatement, TransactionStatementRequest,
-        TransactionStepEffect, TransactionStepResult, TypeConfig, UserRecord,
-        apply_consensus_command, apply_consensus_command_at, io_error, storage_decode,
+        SnapshotTransferIds, StateMachineChanges, StateMachineData, StoredMembership,
+        TransactionApplicationOutcome, TransactionCommandResult, TransactionCommitAdmissionFailure,
+        TransactionMutationError, TransactionOutcome, TransactionStatement,
+        TransactionStatementRequest, TransactionStepEffect, TransactionStepResult, TypeConfig,
+        UserRecord, apply_consensus_command, apply_consensus_command_at, io_error, storage_decode,
         validate_protocol_origin,
     };
     use crate::{
@@ -8811,59 +9087,6 @@ mod tests {
 
     fn domain(raw: &str) -> DomainName {
         DomainName::try_from(raw).expect("valid domain")
-    }
-
-    #[nervix_primitives::test]
-    async fn topology_wakes_only_after_leadership_is_visible_to_observers() {
-        use futures_util::FutureExt as _;
-        use openraft::{
-            metrics::{RaftMetrics, RaftServerMetrics},
-            type_config::{TypeConfigExt as _, async_runtime::watch::WatchSender as _},
-        };
-
-        let node = ClusterNodeName::parse("node-1").expect("valid node");
-        let initial = RaftMetrics::<TypeConfig>::new_initial(node.clone());
-        let server = RaftServerMetrics {
-            id: node.clone(),
-            vote: initial.vote.clone(),
-            state: initial.state,
-            current_leader: None,
-            membership_config: initial.membership_config.clone(),
-            committed_membership_config: initial.committed_membership_config.clone(),
-        };
-        let (server_tx, state) = TypeConfig::watch_channel(server);
-        let (metrics_tx, metrics) = TypeConfig::watch_channel(initial);
-        let mut topology = super::RaftTopologyWatcher {
-            state,
-            metrics,
-            pending: false,
-        };
-
-        server_tx.send_if_modified(|state| {
-            state.vote = super::Vote::new_committed(1, node.clone());
-            state.current_leader = Some(node.clone());
-            true
-        });
-        assert!(topology.leader_tenure().is_none());
-        assert!(topology.changed().now_or_never().is_none());
-        metrics_tx.send_if_modified(|metrics| {
-            metrics.vote = super::Vote::new_committed(1, node.clone());
-            metrics.current_term = 1;
-            metrics.current_leader = Some(node.clone());
-            true
-        });
-        assert_eq!(topology.changed().now_or_never(), Some(true));
-        let tenure = topology
-            .leader_tenure()
-            .expect("the election was published");
-        assert_eq!(tenure.leader_id(), &node);
-        assert_eq!(tenure.term(), 1);
-
-        metrics_tx.send_if_modified(|metrics| {
-            metrics.last_log_index = Some(12);
-            true
-        });
-        assert!(topology.changed().now_or_never().is_none());
     }
 
     fn captured_inputs(state: &StateMachineData, raw: &str) -> Box<super::DomainPlanningInputs> {
@@ -10062,6 +10285,7 @@ mod tests {
             crate::RaftOperationSettings::default(),
             crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await?;
         let config = nervix_primitives::sync::StdArc::new(super::Config::default().validate()?);
@@ -10163,6 +10387,7 @@ mod tests {
             crate::RaftOperationSettings::default(),
             crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await?;
         let voters = BTreeSet::from([node.clone()]);
@@ -10475,7 +10700,7 @@ mod tests {
             dead_node_identities: BTreeSet::from([node_identity("node-4", 4)]),
         };
 
-        refused.retain_candidates(&gossip.latest_admission_candidates());
+        refused.retain_candidates(&gossip.membership_candidates());
 
         assert_eq!(
             refused.refusal_of(&node_identity("node-2", 2)),
@@ -10793,7 +11018,7 @@ mod tests {
             dead_node_ids: BTreeSet::new(),
             dead_node_identities: BTreeSet::new(),
         };
-        refused.retain_candidates(&without_node_4.latest_admission_candidates());
+        refused.retain_candidates(&without_node_4.membership_candidates());
         let next_pass = voters(&["node-1", "node-2"]).automatic_mutations(
             &without_node_4,
             &BTreeMap::new(),
@@ -11015,7 +11240,7 @@ mod tests {
             live_voter("node-1", 1, HEARTBEAT),
             live_voter("node-3", 3, HEARTBEAT),
         ]);
-        refused.retain_candidates(&without_node_2.latest_admission_candidates());
+        refused.retain_candidates(&without_node_2.membership_candidates());
         let next_pass =
             voters(&["node-1"]).automatic_mutations(&without_node_2, &BTreeMap::new(), &refused, 2);
         assert!(next_pass.mutations.is_empty());
@@ -11029,7 +11254,7 @@ mod tests {
             live_voter("node-1", 1, HEARTBEAT),
             live_voter("node-3", 9, HEARTBEAT),
         ]);
-        refused.retain_candidates(&newer.latest_admission_candidates());
+        refused.retain_candidates(&newer.membership_candidates());
         let last_pass =
             voters(&["node-1"]).automatic_mutations(&newer, &BTreeMap::new(), &refused, 2);
         assert!(last_pass.refusals.is_empty());
@@ -11430,6 +11655,48 @@ mod tests {
     }
 
     #[test]
+    fn partition_topology_waits_until_the_last_admitted_step_commits() {
+        let mut state = StateMachineData::default();
+        let before = vhost_schedule("tenant", 1);
+        let after = vhost_schedule("tenant", 2);
+        let observed = vhost_schedule("tenant", 3);
+        let impact = admitted_model_step(
+            &mut state,
+            &before,
+            &DomainWrites::between(Some(&before), Some(&after)),
+        );
+        let observation = |state: &StateMachineData| ConsensusCommand::UpdatePartitionTopology {
+            tenure: LeaderTenure {
+                leader_id: ClusterNodeName::parse("node-1").assured("valid fixture node"),
+                term: 0,
+            },
+            change: schedule_change(state, "tenant", Some(&observed)),
+        };
+
+        let proposal = observation(&state);
+        let deferred = apply_consensus_command(&mut state, &proposal);
+        assert_eq!(
+            deferred.response,
+            ConsensusResponse::Conflict(ConsensusConflict::PartitionTopologyCommitPending {
+                domain: domain("tenant"),
+            }),
+        );
+        assert!(!deferred.schedule_changed);
+        assert_eq!(state.schedule.scheduled(&domain("tenant")), Some(before));
+
+        let change = captured_inputs(&state, "tenant").model_change(Some(&after));
+        let transaction = advance_model_step(&mut state, impact, change)
+            .result
+            .expect("the admitted step retains the schedule it read");
+        assert!(matches!(transaction.state, TransactionState::Committing(_)));
+
+        let proposal = observation(&state);
+        let applied = apply_consensus_command(&mut state, &proposal);
+        assert_eq!(applied.response, ConsensusResponse::Applied);
+        assert_eq!(state.schedule.scheduled(&domain("tenant")), Some(observed));
+    }
+
+    #[test]
     fn automatic_schedule_publication_rejects_a_stale_leader_tenure() {
         let proposed = scheduled_domain("tenant");
         let mut state = StateMachineData::default();
@@ -11667,7 +11934,7 @@ mod tests {
                 mutation: None,
             },
         );
-        state.record_runtime_revision(41, &domain_change);
+        state.record_runtime_revision(41, &domain_change, false);
         assert_eq!(state.runtime_revision, 41);
 
         let user_change = apply_consensus_command(
@@ -11683,7 +11950,7 @@ mod tests {
                 }),
             },
         );
-        state.record_runtime_revision(42, &user_change);
+        state.record_runtime_revision(42, &user_change, false);
         assert_eq!(state.runtime_revision, 41);
 
         let change = schedule_change(&state, "tenant", Some(&scheduled_domain("tenant")));
@@ -11695,8 +11962,23 @@ mod tests {
                 mutation: None,
             },
         );
-        state.record_runtime_revision(43, &changed);
+        state.record_runtime_revision(43, &changed, false);
         assert_eq!(state.runtime_revision, 43);
+
+        let placement_only = AppliedConsensusCommand::applied(StateMachineChanges {
+            placement_changed: true,
+            ..StateMachineChanges::default()
+        });
+        state.record_runtime_revision(44, &placement_only, false);
+        assert_eq!(
+            state.runtime_revision, 43,
+            "an unrelated node return does not invalidate an inspection continuation"
+        );
+        state.record_runtime_revision(45, &placement_only, true);
+        assert_eq!(
+            state.runtime_revision, 45,
+            "an owner's new checkpoint history wakes the runtime installer"
+        );
     }
 
     /// A domain whose one ingestor, `events`, reads the persistent MQTT topic `topic` with one
@@ -13043,6 +13325,54 @@ mod tests {
     }
 
     #[test]
+    fn a_hostname_an_applying_step_gave_up_stays_its_domains_until_the_step_finishes() {
+        let before = vhost_schedule("tenant", 1);
+        let after = ScheduledDomain::new(domain("tenant"), Vec::new(), Vec::new());
+        let mut state = StateMachineData::default();
+        applying_model_step(&mut state, &before, &after);
+        let edge = nervix_models::VhostName::try_from("edge").expect("valid vhost name");
+
+        let owners = state.transaction_control(&domain("orders")).hostname_owners;
+        let claim = ScheduledDomain::new(
+            domain("orders"),
+            vec![nervix_models::NodeSchedule::new(
+                nervix_models::Model::Vhost(nervix_models::CreateVhost {
+                    labels: Default::default(),
+                    name: nervix_models::VhostName::try_from("front").expect("valid vhost name"),
+                    hostnames: vec!["edge.example.com".to_string()],
+                    tls: None,
+                }),
+                nervix_models::SchemaFingerprint::from_digest([1; 32]),
+            )],
+            Vec::new(),
+        );
+        let change = captured_inputs(&state, "orders").model_change(Some(&claim));
+        let refused = apply_consensus_command(
+            &mut state,
+            &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change: Box::new(change),
+                mutation: None,
+            },
+        );
+
+        assert_eq!(
+            owners.owner_of("edge.example.com"),
+            Some(&nervix_models::HostnameOwner {
+                domain: domain("tenant"),
+                vhost: edge.clone(),
+            }),
+            "undoing the step would give the hostname back to the domain that gave it up"
+        );
+        assert!(matches!(
+            refused.response,
+            ConsensusResponse::Conflict(ConsensusConflict::DomainReads {
+                cause: DomainReadConflict::Hostname { owner_domain, owner_vhost, .. },
+            }) if owner_domain == domain("tenant") && owner_vhost == edge
+        ));
+    }
+
+    #[test]
     fn replicated_append_retry_and_commit_preview_validation_are_exact() {
         let owner =
             UserName::parse("app_user").assured("the test owner is an identifier-shaped literal");
@@ -14057,6 +14387,7 @@ mod tests {
             crate::RaftOperationSettings::default(),
             crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await
         .expect("store should open");
@@ -14112,6 +14443,7 @@ mod tests {
             crate::RaftOperationSettings::default(),
             crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await
         .expect("store should open");
@@ -14177,6 +14509,7 @@ mod durability_tests {
             crate::RaftOperationSettings::default(),
             crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await?;
         let mut notifications = store.inner.resource_tx.subscribe();

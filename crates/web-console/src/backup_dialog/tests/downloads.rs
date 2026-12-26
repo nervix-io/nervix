@@ -24,6 +24,7 @@ use crate::{
             in_memory::{InMemoryBrowser, SavedArchive, Script},
         },
     },
+    leader_watch::LeaderWatch,
     pacing::ConsolePacing,
 };
 
@@ -127,10 +128,16 @@ fn whole_archive() -> Script {
 }
 
 fn download() -> ArchiveDownload {
+    download_of_session(LeaderWatch::new(Some(CONSOLE.to_string())))
+}
+
+/// A download started in the console whose session learns of the leader through `session`.
+fn download_of_session(session: LeaderWatch) -> ArchiveDownload {
     ArchiveDownload {
         reference: reference(),
         summary: summary(ARCHIVE),
         base_url: Some(CONSOLE.to_string()),
+        leader: session.follow(),
         auth_token: "token".to_string(),
         file_name: "tenant.nvxb".to_string(),
         pacing: ConsolePacing::default(),
@@ -317,6 +324,74 @@ fn a_download_gives_up_on_redirects_once_its_archive_is_retained_no_longer() {
     let ended = run(briefly_retained_download(), &browser);
     assert_eq!(*ended.failure(), DownloadError::Transport);
     assert_eq!(browser.observed().opened.len(), 6);
+}
+
+#[test]
+fn a_download_goes_on_at_the_leader_the_session_names_without_a_pause() {
+    let no_leader = Script::answering([redirected(None)]);
+    let holder = Script::answering([sent_to_holder(Some(HOLDER_CONSOLE))]);
+    let interrupted = Script::answering([start(), Received::Ended]);
+    let browser = InMemoryBrowser::with_scripts([no_leader, holder, interrupted, whole_archive()])
+        .holding_timers();
+    let session = LeaderWatch::new(Some(CONSOLE.to_string()));
+    let mut running = std::pin::pin!(download_of_session(session).run(&browser, |_| ()));
+    assert!(running.as_mut().now_or_never().is_none());
+    session.no_leader_known();
+    assert!(running.as_mut().now_or_never().is_none());
+    assert_eq!(browser.observed().opened.len(), 1);
+    session.leader_at(LEADER_CONSOLE.to_string());
+    assert!(
+        running.as_mut().now_or_never().is_none(),
+        "the interrupted download pauses before it asks the leader again"
+    );
+    session.leader_at(LEADER_CONSOLE.to_string());
+    running
+        .as_mut()
+        .now_or_never()
+        .assured("the named leader ends the download's wait")
+        .assured("the download completes at the leader");
+    assert_eq!(
+        browser.observed().opened,
+        vec![
+            download_address(CONSOLE),
+            download_address(LEADER_CONSOLE),
+            download_address(HOLDER_CONSOLE),
+            download_address(LEADER_CONSOLE),
+        ],
+        "the leader the session named reports where the archive is from then on"
+    );
+}
+
+#[test]
+fn a_download_without_a_leader_ends_with_its_retention_and_arms_no_pause() {
+    let browser = InMemoryBrowser::with_scripts([Script::answering([redirected(None)])]);
+    let session = LeaderWatch::new(Some(CONSOLE.to_string()));
+    session.no_leader_known();
+    let download = ArchiveDownload {
+        summary: summary_retained_for(ARCHIVE, SHORT_RETENTION),
+        ..download_of_session(session)
+    };
+    let ended = run(download, &browser);
+    assert_eq!(*ended.failure(), DownloadError::NoLeader);
+    assert_eq!(
+        browser.observed().waits,
+        vec![SHORT_RETENTION],
+        "only the end of the retention is timed while no leader is known"
+    );
+}
+
+#[test]
+fn a_download_follows_no_redirect_once_its_archive_is_retained_no_longer() {
+    let redirect = Script::answering([redirected(Some(LEADER_CONSOLE))]);
+    let browser = InMemoryBrowser::with_scripts([redirect, whole_archive()]);
+    let expired = ArchiveDownload {
+        summary: summary_retained_for(ARCHIVE, Duration::ZERO),
+        ..download()
+    };
+    let ended = run(expired, &browser);
+    assert_eq!(*ended.failure(), DownloadError::RedirectLoop);
+    assert_eq!(browser.observed().opened, vec![download_address(CONSOLE)]);
+    assert!(browser.observed().waits.is_empty());
 }
 
 #[test]

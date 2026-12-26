@@ -115,6 +115,7 @@ mod mysql;
 mod nats;
 mod otel;
 mod postgres;
+mod prometheus;
 mod pulsar;
 mod rabbitmq;
 mod redis;
@@ -185,14 +186,6 @@ fn conflict_target<'src>()
         .delimited_by(tok(Token::LParen), tok(Token::RParen))
 }
 
-fn token_is_keyword(token: &Token, expected: Identifier) -> bool {
-    if let Token::Word(Word::KnownWord { iden, .. }) = token {
-        *iden == expected
-    } else {
-        false
-    }
-}
-
 fn expected_label_error<'src>(
     label: &'static str,
     found: Option<MaybeRef<'src, Token>>,
@@ -247,7 +240,7 @@ fn whole_phrase<'src>(
         let (first_word, rest) = words
             .split_first()
             .assured("every phrase this parser reads names at least one word");
-        let mut matched = token_is_keyword(first_token, *first_word);
+        let mut matched = first_token.is_keyword(*first_word);
         for word in rest {
             if !matched {
                 break;
@@ -255,7 +248,7 @@ fn whole_phrase<'src>(
             let next = inp.next_maybe();
             matched = next
                 .as_deref()
-                .is_some_and(|token| token_is_keyword(token, *word));
+                .is_some_and(|token: &Token| token.is_keyword(*word));
         }
         if matched {
             return Ok(());
@@ -291,7 +284,10 @@ fn instances_clause<'src, S>()
 where
     S: EmitterEntityModel + 'src,
 {
-    match S::KIND.capabilities().instancing.refusal(S::KIND) {
+    match EmitterEntityCapabilities::of(S::KIND)
+        .instancing
+        .refusal(S::KIND)
+    {
         None => kw(Identifier::Instances)
             .ignore_then(instances_form())
             .or_not()
@@ -322,7 +318,7 @@ where
             let next = inp.next_maybe();
             let matched = next
                 .as_deref()
-                .is_some_and(|token| token_is_keyword(token, *word));
+                .is_some_and(|token: &Token| token.is_keyword(*word));
             if !matched {
                 inp.rewind(before);
                 return Ok(());
@@ -439,7 +435,7 @@ where
         + Clone
         + 'src,
 {
-    match S::KIND.capabilities().batch {
+    match EmitterEntityCapabilities::of(S::KIND).batch {
         EmitterBatchLegality::Required { .. } => definition
             .then(batch_clause())
             .map(|(destination, batch)| ParsedDestination {
@@ -702,7 +698,7 @@ where
 }
 
 fn declared_operations<'src>(kind: EmitterEntityKind) -> Vec<Operation<'src>> {
-    let capabilities = kind.capabilities();
+    let capabilities = EmitterEntityCapabilities::of(kind);
     let mut choices = Vec::new();
     match capabilities.instancing.refusal(kind) {
         None => choices.push(
@@ -760,7 +756,7 @@ fn declared_operations<'src>(kind: EmitterEntityKind) -> Vec<Operation<'src>> {
                 .boxed(),
         );
     }
-    choices.extend(envelope::alterations(&capabilities));
+    choices.extend(envelope::alterations(kind, &capabilities));
     let changes = match capabilities.body {
         EmitterBodyForm::Values => ConstructionChanges::FilterOnly,
         EmitterBodyForm::Codec | EmitterBodyForm::CodecOrWithoutBody | EmitterBodyForm::Native => {
@@ -799,7 +795,8 @@ fn declared_creation<'src>()
         creation::<PostgresTableEmitter, _>(postgres::table_body()),
         creation::<MySqlTableEmitter, _>(mysql::table_body()),
         creation::<MongoDbCollectionEmitter, _>(mongodb::collection_body()),
-        creation::<IcebergTableEmitter, _>(iceberg::table_body())
+        creation::<IcebergTableEmitter, _>(iceberg::table_body()),
+        creation::<PrometheusExpositionEmitter, _>(prometheus::exposition_body())
     )
 }
 fn declared_alteration<'src>()
@@ -865,7 +862,11 @@ fn declared_alteration<'src>()
         alteration::<PostgresTableEmitter, _, _>(postgres::table_body(), postgres::change()),
         alteration::<MySqlTableEmitter, _, _>(mysql::table_body(), mysql::change()),
         alteration::<MongoDbCollectionEmitter, _, _>(mongodb::collection_body(), mongodb::change()),
-        alteration::<IcebergTableEmitter, _, _>(iceberg::table_body(), iceberg::change())
+        alteration::<IcebergTableEmitter, _, _>(iceberg::table_body(), iceberg::change()),
+        alteration::<PrometheusExpositionEmitter, _, _>(
+            prometheus::exposition_body(),
+            prometheus::change()
+        )
     )
 }
 

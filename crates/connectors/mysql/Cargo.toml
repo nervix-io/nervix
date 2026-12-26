@@ -13,6 +13,7 @@ default = []
 shuttle = [
   "nervix-connector-fake/shuttle",
   "nervix-connector/shuttle",
+  "nervix-execution/shuttle",
   "nervix-primitives/shuttle",
 ]
 
@@ -27,6 +28,8 @@ meticulous = { workspace = true }
 # This is mysql_async's AWS-LC-backed Rustls feature; do not use default-rustls-ring.
 mysql_async = { workspace = true, features = ["default-rustls"] }
 nervix-connector = { workspace = true }
+nervix-connector-mysql-declarations = { workspace = true }
+nervix-execution = { workspace = true }
 nervix-models = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
 nervix-recovery = { workspace = true }
@@ -41,3 +44,5 @@ mysql_common = { workspace = true }
 nervix-arbitrary = { workspace = true }
 nervix-connector-fake = { workspace = true }
 nervix-primitives = { workspace = true, features = ["test-util"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-util"] }

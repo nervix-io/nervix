@@ -19,15 +19,13 @@ use nervix_models::{
     DomainClockObservation, DomainClockObservedState, DomainClockPeriod, DomainClockSkew,
     DomainClockState, DomainClockTickObservation, DomainTimeRate, PacedDomainClock, Timestamp,
 };
-use nervix_primitives::sync::{Arc, blocking::Mutex, mpsc};
+use nervix_primitives::sync::mpsc;
 
-use super::{DEADLINE, client_on, detached_exchange, domain, reply_frame, verified};
+use super::{DEADLINE, client_on, detached_exchange, domain, install, reply_frame, verified};
 use crate::{
     Client, ClientError, DomainClockEvent, DomainClockInterruption, DomainClockRestorationCause,
-    DomainClockRestorationFailure,
-    exchange::{
-        Exchange, ExchangeReader, PendingReplies, ReaderFlow, SESSION_LIMITS, SessionEvents,
-    },
+    DomainClockRestorationFailure, RestorationWait,
+    exchange::{Exchange, ExchangeReader, ReaderFlow, SESSION_LIMITS, SessionEvents},
 };
 
 /// One exchange the test serves: the frames the client sends on it, and the reader the client
@@ -42,14 +40,12 @@ impl ServedExchange {
     /// client knows no server, so a session it loses is not opened again.
     fn connect() -> (Client, Self) {
         let (frames, requests) = mpsc::channel(8);
-        let pending = Arc::new(Mutex::new(PendingReplies::new()));
         let exchange = detached_exchange(
             frames,
-            pending.clone(),
             SessionEvents::new(crate::ClientCapabilities::default()).emitters,
         );
         let reader = ExchangeReader::new(
-            pending,
+            exchange.requests.pending.clone(),
             exchange.emitters.clone(),
             exchange.generation.clone(),
             nervix_client_wire::SessionLimits::DEFAULT,
@@ -62,11 +58,10 @@ impl ServedExchange {
     /// installs.
     fn reopen(client: &Client) -> (Exchange, Self) {
         let (frames, requests) = mpsc::channel(8);
-        let pending = Arc::new(Mutex::new(PendingReplies::new()));
         let emitters = client.inner.events.emitters.clone();
-        let exchange = detached_exchange(frames, pending.clone(), emitters.clone());
+        let exchange = detached_exchange(frames, emitters.clone());
         let reader = ExchangeReader::new(
-            pending,
+            exchange.requests.pending.clone(),
             emitters,
             exchange.generation.clone(),
             nervix_client_wire::SessionLimits::DEFAULT,
@@ -107,6 +102,12 @@ impl ServedExchange {
         let flow = self.reader.route(verified(frame)).await;
         assert_eq!(flow, ReaderFlow::Continue);
     }
+}
+
+/// Whether a restoration of the client still waits: each holds a subscription to the session's
+/// transaction while it follows its request.
+fn restorations_waiting(client: &Client) -> bool {
+    client.inner.events.emitters.transaction.receiver_count() > 0
 }
 
 fn paced() -> DomainClockObservation {
@@ -231,7 +232,7 @@ async fn an_attachment_moved_before_its_old_session_ends_keeps_the_tick_it_repor
     let current = client.inner.exchange.lock().await;
     let installing = {
         let client = client.clone();
-        nervix_primitives::task::spawn(async move { client.install(replacement).await })
+        nervix_primitives::task::spawn(async move { install(&client, replacement).await })
     };
     let restore = new.next_request().await;
     assert!(
@@ -283,7 +284,7 @@ async fn a_detach_sent_while_a_refused_restoration_waits_releases_the_clock_for_
     let (client, mut old) = ServedExchange::connect();
     attach(&client, &mut old, unpaced()).await;
     let (replacement, mut new) = ServedExchange::reopen(&client);
-    client.install(replacement).await;
+    install(&client, replacement).await;
     assert_eq!(
         next_event(&client).await,
         DomainClockEvent::Interrupted(DomainClockInterruption {
@@ -295,6 +296,12 @@ async fn a_detach_sent_while_a_refused_restoration_waits_releases_the_clock_for_
         restore.request,
         ClientRequest::AttachDomainClock(_)
     ));
+    // The client learned of its session's transaction before the refusal arrived.
+    client
+        .inner
+        .events
+        .emitters
+        .publish_transaction(Some(super::open_transaction("tx-1", 0)));
     new.answer(
         restore.request_id,
         refused_attach("the session holds a transaction"),
@@ -306,9 +313,10 @@ async fn a_detach_sent_while_a_refused_restoration_waits_releases_the_clock_for_
             domain: domain("tenant"),
             cause: DomainClockRestorationCause::InTransaction,
             message: "the session holds a transaction".to_string(),
-            retry_after: Duration::from_secs(1),
+            wait: RestorationWait::TransactionEnd,
         })
     );
+    assert!(restorations_waiting(&client));
 
     let detaching = {
         let client = client.clone();
@@ -337,6 +345,14 @@ async fn a_detach_sent_while_a_refused_restoration_waits_releases_the_clock_for_
         outcome.disposition,
         DomainClockDetachDisposition::NotAttached(domain("tenant"))
     );
+    nervix_primitives::time::timeout(DEADLINE, async {
+        while restorations_waiting(&client) {
+            nervix_primitives::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .assured("the released clock's restoration stops waiting for the transaction at once");
+    client.inner.events.emitters.publish_transaction(None);
 
     // The session answers what the client sent after the detach the way a session does: it
     // attaches a clock it does not hold.
@@ -390,7 +406,7 @@ async fn a_detach_the_old_session_answers_during_a_reconnect_stays_released_on_t
     let current = client.inner.exchange.lock().await;
     let installing = {
         let client = client.clone();
-        nervix_primitives::task::spawn(async move { client.install(replacement).await })
+        nervix_primitives::task::spawn(async move { install(&client, replacement).await })
     };
     // The paused clock moves only once every task waits, so the install has gone as far as it can
     // before it replaces the old exchange.
@@ -447,7 +463,7 @@ async fn a_restoration_left_unanswered_past_the_request_timeout_wakes_the_waitin
     let (client, mut old) = ServedExchange::connect();
     attach(&client, &mut old, unpaced()).await;
     let (replacement, mut new) = ServedExchange::reopen(&client);
-    client.install(replacement).await;
+    install(&client, replacement).await;
     assert_eq!(
         next_event(&client).await,
         DomainClockEvent::Interrupted(DomainClockInterruption {
@@ -513,7 +529,7 @@ async fn a_detach_refused_during_a_reconnect_leaves_the_clock_restored_on_the_ne
     let current = client.inner.exchange.lock().await;
     let installing = {
         let client = client.clone();
-        nervix_primitives::task::spawn(async move { client.install(replacement).await })
+        nervix_primitives::task::spawn(async move { install(&client, replacement).await })
     };
     // The paused clock moves only once every task waits, so the install has gone as far as it can
     // before it replaces the old exchange.
@@ -579,7 +595,7 @@ async fn a_clock_attached_while_a_reconnect_opens_its_exchange_is_attached_again
     let current = client.inner.exchange.lock().await;
     let installing = {
         let client = client.clone();
-        nervix_primitives::task::spawn(async move { client.install(replacement).await })
+        nervix_primitives::task::spawn(async move { install(&client, replacement).await })
     };
     // The paused clock moves only once every task waits, so the install has attached the clocks
     // the client followed when it began before the old session answers.
@@ -619,4 +635,68 @@ async fn a_clock_attached_while_a_reconnect_opens_its_exchange_is_attached_again
             clock: unpaced(),
         })
     );
+}
+
+/// A restoration the session refused because it holds a transaction attaches the clock again once
+/// the transaction ends, and not while it stays active.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_clock_restoration_refused_in_a_transaction_attaches_again_when_it_ends() {
+    let (client, mut old) = ServedExchange::connect();
+    attach(&client, &mut old, unpaced()).await;
+    let (replacement, mut new) = ServedExchange::reopen(&client);
+    install(&client, replacement).await;
+    assert!(matches!(
+        next_event(&client).await,
+        DomainClockEvent::Interrupted(_)
+    ));
+    let restore = new.next_request().await;
+    let emitters = client.inner.events.emitters.clone();
+    emitters.publish_transaction(Some(super::open_transaction("tx-1", 0)));
+    new.answer(
+        restore.request_id,
+        refused_attach("the session holds a transaction"),
+    )
+    .await;
+    let DomainClockEvent::RestorationFailed(failure) = next_event(&client).await else {
+        panic!("a refused attach is reported as a failed restoration");
+    };
+    assert_eq!(failure.wait, RestorationWait::TransactionEnd);
+    nervix_primitives::time::sleep(Duration::from_secs(3600)).await;
+    assert!(
+        new.sent_request().is_none(),
+        "nothing is sent while the transaction stays active"
+    );
+    emitters.publish_transaction(None);
+    let again = new.next_request().await;
+    assert!(
+        matches!(again.request, ClientRequest::AttachDomainClock(_)),
+        "the end of the transaction attaches the clock again"
+    );
+    new.answer(again.request_id, attached(unpaced())).await;
+}
+
+/// A refusal as `InTransaction` while the client knows of no open transaction is sent again at
+/// once: its replies arrive in order, so no transaction is left to end.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_clock_restoration_refused_with_no_transaction_open_attaches_again_at_once() {
+    let (client, mut old) = ServedExchange::connect();
+    attach(&client, &mut old, unpaced()).await;
+    let (replacement, mut new) = ServedExchange::reopen(&client);
+    install(&client, replacement).await;
+    assert!(matches!(
+        next_event(&client).await,
+        DomainClockEvent::Interrupted(_)
+    ));
+    let restore = new.next_request().await;
+    new.answer(
+        restore.request_id,
+        refused_attach("the session holds a transaction"),
+    )
+    .await;
+    let again = new.next_request().await;
+    assert!(
+        matches!(again.request, ClientRequest::AttachDomainClock(_)),
+        "no transaction is open, so the attach is sent again at once"
+    );
+    new.answer(again.request_id, attached(unpaced())).await;
 }

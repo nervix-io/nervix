@@ -173,7 +173,8 @@ impl Default for MemoryBudgets {
 /// count against these before it allocates, and every incremental writer fails at them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OperationLimits {
-    /// The complete encoded body of one relay batch, including its metadata.
+    /// The complete encoded body of one relay batch, and apart from it the request that describes
+    /// the batch's rows to its receiver. A batch whose rows outgrow one request goes in parts.
     pub relay_encoded_bytes: ByteUnit,
     /// The decoded data one relay batch retains.
     pub relay_decoded_bytes: ByteUnit,

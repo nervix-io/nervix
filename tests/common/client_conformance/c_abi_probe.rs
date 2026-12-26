@@ -9,25 +9,26 @@ use std::{io, ptr, slice, time::Duration};
 use nervix_client_ffi::{
     Cancel, CellState, ClockEvent, ClockEventKind, ClockState, ConnectionOptions, DomainClock,
     EndReason, EntityLabelsInspection, Event, EventKind, Execution, FailureKind, FieldType,
-    Outcome, Part, RestorationCause, Schema, Session, nx_cancel_free, nx_cancel_new,
-    nx_cancel_trigger, nx_cancel_with_deadline, nx_clock_event_domain, nx_clock_event_generation,
-    nx_clock_event_kind_of, nx_clock_event_paced, nx_clock_event_release, nx_clock_event_retain,
-    nx_clock_event_state, nx_clock_event_tick, nx_connect_options_add_seed,
-    nx_connect_options_basic_auth, nx_connect_options_ca_certificate, nx_connect_options_free,
-    nx_connect_options_new, nx_connect_options_timeout, nx_connect_options_tls_requirement,
-    nx_domain_clock_admission_window, nx_domain_clock_admits, nx_domain_clock_generation,
-    nx_domain_clock_logical_time_at, nx_domain_clock_paced, nx_domain_clock_release,
-    nx_domain_clock_retain, nx_domain_clock_state, nx_domain_clock_tick,
+    Outcome, Part, RestorationCause, RestorationWaitKind, Schema, Session, nx_cancel_free,
+    nx_cancel_new, nx_cancel_trigger, nx_cancel_with_deadline, nx_clock_event_domain,
+    nx_clock_event_generation, nx_clock_event_kind_of, nx_clock_event_paced,
+    nx_clock_event_release, nx_clock_event_retain, nx_clock_event_state, nx_clock_event_tick,
+    nx_connect_options_add_seed, nx_connect_options_basic_auth, nx_connect_options_ca_certificate,
+    nx_connect_options_free, nx_connect_options_new, nx_connect_options_timeout,
+    nx_connect_options_tls_requirement, nx_domain_clock_admission_window, nx_domain_clock_admits,
+    nx_domain_clock_generation, nx_domain_clock_logical_time_at, nx_domain_clock_paced,
+    nx_domain_clock_release, nx_domain_clock_retain, nx_domain_clock_state, nx_domain_clock_tick,
     nx_domain_clock_wall_duration_until, nx_entity_labels_count, nx_entity_labels_entry,
     nx_entity_labels_free, nx_entity_labels_revision, nx_error_execution_reference, nx_error_free,
     nx_error_kind_of, nx_error_message, nx_event_cell_varlen, nx_event_column_fixed,
     nx_event_column_states, nx_event_column_varlen, nx_event_end_reason, nx_event_frame,
     nx_event_kind_of, nx_event_release, nx_event_restoration_cause, nx_event_restoration_message,
-    nx_event_restoration_retry_after, nx_event_retain, nx_event_row_count, nx_event_schema,
-    nx_event_subscription, nx_execution_free, nx_execution_reference, nx_outcome_diagnostic,
-    nx_outcome_diagnostic_count, nx_outcome_disposition, nx_outcome_entity_labels,
-    nx_outcome_execution_reference, nx_outcome_free, nx_outcome_message, nx_outcome_schema,
-    nx_outcome_subscription, nx_schema_field, nx_schema_field_count, nx_schema_free,
+    nx_event_restoration_retry_after, nx_event_restoration_wait, nx_event_retain,
+    nx_event_row_count, nx_event_schema, nx_event_subscription, nx_execution_free,
+    nx_execution_reference, nx_outcome_diagnostic, nx_outcome_diagnostic_count,
+    nx_outcome_disposition, nx_outcome_entity_labels, nx_outcome_execution_reference,
+    nx_outcome_free, nx_outcome_message, nx_outcome_schema, nx_outcome_subscription,
+    nx_schema_field, nx_schema_field_count, nx_schema_field_level_decimal, nx_schema_free,
     nx_schema_parametrizer, nx_session_connect, nx_session_domain_clock, nx_session_execute,
     nx_session_free, nx_session_next_clock_event, nx_session_next_event, nx_session_prepare,
 };
@@ -802,18 +803,52 @@ impl OwnedOutcome {
     }
 }
 
+/// The digits of a `DECIMAL` level: `precision` in all, `scale` of them after the point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Digits {
+    pub(super) precision: u8,
+    pub(super) scale: u8,
+}
+
+impl Digits {
+    /// The bytes of one unscaled value: 16 for a precision up to 38, 32 above it.
+    pub(super) fn width(self) -> usize {
+        if self.precision <= 38 { 16 } else { 32 }
+    }
+
+    /// The report's spelling of a decimal of these digits.
+    pub(super) fn type_name(self) -> String {
+        format!("DECIMAL<{},{}>", self.precision, self.scale)
+    }
+}
+
+/// The report's spelling of a decimal's unscaled words, which the binding copies in native byte
+/// order: their bytes from the least significant, as hex.
+pub(super) fn decimal_text(words: &[u8]) -> String {
+    let mut little_endian = words.to_vec();
+    if cfg!(target_endian = "big") {
+        little_endian.reverse();
+    }
+    format!("decimal:{}", hex(&little_endian))
+}
+
 /// One field of a schema, as the report names it.
 #[derive(Debug, Clone)]
 struct Field {
     name: String,
     field_type: FieldType,
+    /// The digits of a `DECIMAL` field, which every other field lacks.
+    digits: Option<Digits>,
     nullable: bool,
     sensitive: bool,
 }
 
 impl Field {
-    fn type_name(&self) -> &'static str {
-        match self.field_type {
+    fn type_name(&self) -> String {
+        if let Some(digits) = self.digits {
+            return digits.type_name();
+        }
+        let name = match self.field_type {
             FieldType::U8 => "U8",
             FieldType::I8 => "I8",
             FieldType::U16 => "U16",
@@ -831,7 +866,9 @@ impl Field {
             FieldType::FixedList => "FIXED_LIST",
             FieldType::List => "LIST",
             FieldType::Duration => "DURATION",
-        }
+            FieldType::Decimal => "DECIMAL",
+        };
+        name.to_string()
     }
 
     fn line(&self, prefix: &str) -> String {
@@ -881,9 +918,28 @@ impl OwnedSchema {
             })?;
             // SAFETY: the binding wrote a borrowed name of `name_len` bytes.
             let name = String::from_utf8_lossy(&unsafe { copied(name, name_len) }).into_owned();
+            let digits = if field_type == FieldType::Decimal {
+                let mut precision = 0;
+                let mut scale = 0;
+                // SAFETY: the schema is live and both out-parameters are writable.
+                check(unsafe {
+                    nx_schema_field_level_decimal(
+                        self.0,
+                        part,
+                        index,
+                        0,
+                        &mut precision,
+                        &mut scale,
+                    )
+                })?;
+                Some(Digits { precision, scale })
+            } else {
+                None
+            };
             fields.push(Field {
                 name,
                 field_type,
+                digits,
                 nullable,
                 sensitive,
             });
@@ -965,6 +1021,10 @@ impl EventReference {
             | FieldType::F64
             | FieldType::Datetime
             | FieldType::Duration => Some(8),
+            FieldType::Decimal => match field.digits {
+                Some(digits) => Some(digits.width()),
+                None => return Err(io::Error::other("a DECIMAL field names no digits")),
+            },
             FieldType::String | FieldType::Bytes => None,
             FieldType::FixedList | FieldType::List => {
                 return Err(io::Error::other("list columns are read from the frame"));
@@ -1103,6 +1163,7 @@ fn render_value(
                 FieldType::Bool => format!("bool:{}", bytes[0] != 0),
                 FieldType::Datetime => format!("datetime:{}", i64::from_ne_bytes(eight(bytes))),
                 FieldType::Duration => format!("duration:{}", i64::from_ne_bytes(eight(bytes))),
+                FieldType::Decimal => decimal_text(bytes),
                 other => return Err(io::Error::other(format!("{other:?} is not fixed-width"))),
             };
             Ok(rendered)
@@ -1236,6 +1297,16 @@ fn restoration_cause_name(cause: RestorationCause) -> &'static str {
     }
 }
 
+/// The name a probe report gives `wait`.
+fn restoration_wait_name(wait: RestorationWaitKind) -> &'static str {
+    match wait {
+        RestorationWaitKind::Announcement => "announcement",
+        RestorationWaitKind::TransactionEnd => "transaction_end",
+        RestorationWaitKind::RequestAnswered => "request_answered",
+        RestorationWaitKind::Retry => "retry",
+    }
+}
+
 /// The name a probe report gives `reason`.
 fn end_reason_name(reason: EndReason) -> &'static str {
     match reason {
@@ -1276,9 +1347,9 @@ fn run_restoration(
         }
         EventKind::RestorationFailed => {
             let mut cause = RestorationCause::Failed;
+            let mut wait = RestorationWaitKind::Announcement;
             let mut message = ptr::null();
             let mut len = 0;
-            let mut nanos = 0;
             // SAFETY: the event is live and the outputs are writable; the returned text is copied
             // before this reference is released.
             let text = unsafe {
@@ -1288,15 +1359,27 @@ fn run_restoration(
                     &mut message,
                     &mut len,
                 ))?;
-                check(nx_event_restoration_retry_after(answer.0, &mut nanos))?;
+                check(nx_event_restoration_wait(answer.0, &mut wait))?;
                 String::from_utf8(copied(message, len)).map_err(io::Error::other)?
             };
-            if nanos == 0 {
-                return Err(io::Error::other("the restoration retry wait was zero"));
-            }
+            let after = match wait {
+                RestorationWaitKind::Retry => {
+                    let mut nanos = 0;
+                    // SAFETY: the event is live and the output is writable.
+                    unsafe { check(nx_event_restoration_retry_after(answer.0, &mut nanos)) }?;
+                    if nanos == 0 {
+                        return Err(io::Error::other("the restoration retry wait was zero"));
+                    }
+                    " after=positive"
+                }
+                RestorationWaitKind::Announcement
+                | RestorationWaitKind::TransactionEnd
+                | RestorationWaitKind::RequestAnswered => "",
+            };
             emit(&format!(
-                "RESTORATION cause={} message={text} wait=positive",
-                restoration_cause_name(cause)
+                "RESTORATION cause={} message={text} wait={}{after}",
+                restoration_cause_name(cause),
+                restoration_wait_name(wait)
             ))?;
         }
         EventKind::Rows

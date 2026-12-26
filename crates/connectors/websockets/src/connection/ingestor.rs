@@ -46,12 +46,14 @@ use meticulous::OptionExt as _;
 #[cfg(test)]
 use meticulous::ResultExt as _;
 use nervix_connector::{
-    BrokerIngestorConnector, ConfiguredDeadline, DeadlineElapsed, IngestMessageHeaders,
-    IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues, IngestRowHeaders,
-    IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
-    IngestorMessage, IngestorReadCancellation, IngestorReadHold, IngestorResult, IngestorResume,
-    RetainedIngestHeaders, RustlsClientConfigProvider,
+    BrokerIngestorConnector, ClientConfigReader, ConfiguredDeadline, ConnectorDeclarations,
+    ConnectorDefinedNames, DeadlineElapsed, IngestMessageHeaders, IngestMessageMetadata,
+    IngestMetadataRow, IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest,
+    IngestorConnector, IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation,
+    IngestorReadHold, IngestorResult, IngestorResume, RetainedIngestHeaders,
+    RustlsClientConfigProvider, WebsocketDataFrame, WebsocketSignalingHost,
 };
+use nervix_connector_websockets_declarations as ws_decl;
 use nervix_dns::{DnsResolver, LookupShare, OperationBudget};
 use nervix_models::{
     ClientConfigEntry, ConnectorKind, WEBSOCKETS_CONTROL_FRAME_BUDGET, WebsocketsClientConfig,
@@ -73,10 +75,7 @@ use tokio_tungstenite::{
     },
 };
 
-use crate::{
-    CompiledSignalingProtocol, SignalingDataEmitter, WebsocketDataFrame, WebsocketSignalingError,
-    WebsocketSignalingSession,
-};
+use crate::{CompiledSignalingProtocol, WebsocketSignalingError, WebsocketSignalingSession};
 
 const WEBSOCKETS: ConnectorKind = ConnectorKind::Websockets;
 
@@ -229,7 +228,8 @@ impl WebsocketsConnectionIngestorPlan {
     ) -> Result<Self, Report<WebsocketsConnectionIngestorPlanError>> {
         let config = WebsocketsClientConfig::parse(&entries)
             .change_context(WebsocketsConnectionIngestorPlanError::Configuration)?;
-        let connect_timeout = ConfiguredDeadline::connect(&entries)
+        let reader = ClientConfigReader::for_connector::<ws_decl::WebsocketsDeclarations>(&entries);
+        let connect_timeout = ConfiguredDeadline::connect(reader)
             .change_context(WebsocketsConnectionIngestorPlanError::Configuration)?;
         let parsed = config.endpoint();
         let endpoint_requires_tls = parsed.scheme() == "wss";
@@ -239,7 +239,7 @@ impl WebsocketsConnectionIngestorPlan {
         let port = parsed
             .port_or_known_default()
             .verified("ws and wss have known default ports, and explicit ports were parsed");
-        let idle_deadline = connection::WebsocketIdleDeadline::new(&entries, config.idle_timeout())
+        let idle_deadline = connection::WebsocketIdleDeadline::new(reader, config.idle_timeout())
             .change_context(WebsocketsConnectionIngestorPlanError::Configuration)?;
         let transport_config = Self::transport_config(&config)?;
         Ok(Self {
@@ -592,6 +592,10 @@ impl IngestorReadHold for WebsocketsConnectionIngestor {
     }
 }
 
+impl ConnectorDeclarations for WebsocketsConnectionIngestor {
+    const DEFINED_NAMES: ConnectorDefinedNames = ws_decl::WebsocketsDeclarations::DEFINED_NAMES;
+}
+
 #[async_trait]
 impl IngestorConnector for WebsocketsConnectionIngestor {
     const KIND: nervix_models::IngestorEntityKind = nervix_models::IngestorEntityKind::Websockets(
@@ -611,7 +615,10 @@ impl IngestorConnector for WebsocketsConnectionIngestor {
     ) -> impl Future<Output = IngestorResult<Self>> + Send {
         async move {
             let tls_connector = if plan.endpoint.requires_tls {
-                let config = RustlsClientConfigProvider::new(&plan.entries, &host.tls_policy())
+                let reader = ClientConfigReader::for_connector::<ws_decl::WebsocketsDeclarations>(
+                    &plan.entries,
+                );
+                let config = RustlsClientConfigProvider::new(reader, &host.tls_policy())
                     .build_with_default_roots()
                     .change_context(IngestorError::Open {
                         connector: WEBSOCKETS.keyword(),
@@ -734,12 +741,13 @@ impl IngestorConnector for WebsocketsConnectionIngestor {
         let headers = WebsocketConnection::capture_headers(response.headers());
         if let Some(protocol) = self.signaling_protocol.as_ref() {
             let mut pending = self.pending.for_handshake();
-            let sink = pending.sink(headers.clone());
+            let delivery = pending.delivery(headers.clone());
+            let host = WebsocketSignalingHost::new(&delivery);
             let session = WebsocketSignalingSession::sending_at_most(
                 protocol.clone(),
                 self.largest_signaling_message,
             );
-            let handshake = pending.complete(session.run(&mut relay, &sink)).await;
+            let handshake = pending.complete(session.run(&mut relay, &host)).await;
             match handshake {
                 Ok(completed) => self.pending = completed,
                 Err(mut failure) => {
@@ -963,7 +971,10 @@ mod tests {
             .frames()
             .find_map(|frame| frame.downcast_ref::<nervix_connector::DeadlineElapsed>())
             .assured("the elapsed deadline is the innermost cause");
-        assert_eq!(elapsed.key, nervix_models::DeadlineKey::ConnectTimeout);
+        assert_eq!(
+            elapsed.key,
+            &nervix_connector::ClientConfigKey::CONNECT_TIMEOUT
+        );
         assert_eq!(elapsed.bound, Duration::from_millis(200));
         assert!(format!("{failure:#}").contains("within connect_timeout_ms 200ms"));
         silent.abort();
@@ -1035,7 +1046,7 @@ mod tests {
         ));
         assert!(matches!(
             failure.downcast_ref::<nervix_connector::TlsClientConfigError>(),
-            Some(nervix_connector::TlsClientConfigError::ParseCaCertificate { .. })
+            Some(nervix_connector::TlsClientConfigError::ParseCaCertificate)
         ));
     }
 
@@ -1118,7 +1129,6 @@ mod tests {
             .assured("the ingestor opens");
         let server = async {
             let (stream, _) = listener.accept().await.assured("the ingestor connects");
-            #[expect(clippy::result_large_err, reason = "tungstenite requires an unboxed HTTP rejection response in its handshake callback")]
             let verify_upgrade = |request: &tokio_tungstenite::tungstenite::handshake::server::Request, mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
                 for (name, value) in &expected {
                     assert_eq!(request.headers().get(name).assured("the request contains every declared application field").as_bytes(), value.as_bytes());
@@ -1751,11 +1761,6 @@ mod tests {
     ) {
         let (stream, _) = listener.accept().await.assured("the ingestor connects");
         let mut offer = None;
-        #[expect(
-            clippy::result_large_err,
-            reason = "tungstenite requires an unboxed HTTP rejection response in its handshake \
-                      callback"
-        )]
         let answer_upgrade = |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
                               mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
             if let Some(value) = request.headers().get("sec-websocket-protocol") {

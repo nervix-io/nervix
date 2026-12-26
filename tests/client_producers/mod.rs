@@ -99,6 +99,7 @@ struct ScenarioSubmission {
     producer: String,
     /// The exact IPC body handed to the transport, before any server-side decoding.
     bytes: usize,
+    rows: Option<usize>,
     state: SubmissionState,
 }
 
@@ -117,8 +118,8 @@ enum SubmissionState {
         session: String,
         request: RequestId,
     },
-    /// A raw batch whose credit the server did not grant. It was never sent, and is answered as
-    /// the Rust client answers such a batch.
+    /// A raw batch whose credit the server did not grant. It was never sent, and its outcome is
+    /// that refusal: no client holds the batch of a raw session for the next producer.
     CreditRefused(Answered),
 }
 
@@ -156,63 +157,57 @@ struct ObservedOutcome {
     class: &'static str,
     cause: String,
     message: String,
+    rows: Option<Box<nervix_models::ClientSubmissionRows>>,
 }
 
 impl ObservedOutcome {
+    fn summary(class: &'static str, cause: String, message: String) -> Self {
+        Self {
+            class,
+            cause,
+            message,
+            rows: None,
+        }
+    }
+
+    fn row_outcomes(rows: Box<nervix_models::ClientSubmissionRows>) -> Self {
+        Self {
+            class: "row outcomes",
+            cause: String::new(),
+            message: String::new(),
+            rows: Some(rows),
+        }
+    }
+
     fn from_native(outcome: ProducerOutcome) -> Self {
         match outcome {
-            ProducerOutcome::Completed => Self {
-                class: "completed",
-                cause: String::new(),
-                message: String::new(),
-            },
-            ProducerOutcome::NotAdmitted { refusal, message } => Self {
-                class: "not admitted",
-                cause: refusal_label(refusal),
-                message,
-            },
-            ProducerOutcome::ProcessingFailed { failure, message } => Self {
-                class: "processing failed",
-                cause: failure.as_ref().to_string(),
-                message,
-            },
+            ProducerOutcome::Completed => Self::summary("completed", String::new(), String::new()),
+            ProducerOutcome::NotAdmitted { refusal, message } => {
+                Self::summary("not admitted", refusal_label(refusal), message)
+            }
+            ProducerOutcome::Rows(rows) => Self::row_outcomes(rows),
             ProducerOutcome::OutcomeUnknown { cause, message } => {
                 let cause = match cause {
-                    SubmissionUncertainty::Interrupted => "interrupted",
                     SubmissionUncertainty::OwnerLost => "owner_lost",
                     SubmissionUncertainty::SessionLost => "session_lost",
                 };
-                Self {
-                    class: "unknown outcome",
-                    cause: cause.to_string(),
-                    message,
-                }
+                Self::summary("unknown outcome", cause.to_string(), message)
             }
         }
     }
 
     fn from_wire(outcome: ClientSubmissionOutcome, message: String) -> Self {
         match outcome {
-            ClientSubmissionOutcome::Completed => Self {
-                class: "completed",
-                cause: String::new(),
-                message,
-            },
-            ClientSubmissionOutcome::NotAdmitted(refusal) => Self {
-                class: "not admitted",
-                cause: refusal_label(refusal),
-                message,
-            },
-            ClientSubmissionOutcome::ProcessingFailed(failure) => Self {
-                class: "processing failed",
-                cause: failure.as_ref().to_string(),
-                message,
-            },
-            ClientSubmissionOutcome::OutcomeUnknown(cause) => Self {
-                class: "unknown outcome",
-                cause: cause.as_ref().to_string(),
-                message,
-            },
+            ClientSubmissionOutcome::Completed => {
+                Self::summary("completed", String::new(), message)
+            }
+            ClientSubmissionOutcome::NotAdmitted(refusal) => {
+                Self::summary("not admitted", refusal_label(refusal), message)
+            }
+            ClientSubmissionOutcome::Rows(rows) => Self::row_outcomes(rows),
+            ClientSubmissionOutcome::OutcomeUnknown(cause) => {
+                Self::summary("unknown outcome", cause.as_ref().to_string(), message)
+            }
         }
     }
 }
@@ -338,6 +333,17 @@ fn column(field: &SchemaField, cells: &[&str]) -> ArrayRef {
             }
             StdArc::new(Int32Array::from(values))
         }
+        ParseAsType::U32 => {
+            let mut values = Vec::with_capacity(cells.len());
+            for cell in cells {
+                let value = optional_cell(cell).map(|text| {
+                    text.parse::<u32>()
+                        .expect("a U32 cell holds an unsigned integer")
+                });
+                values.push(value);
+            }
+            StdArc::new(arrow_array::UInt32Array::from(values))
+        }
         ParseAsType::F64 => {
             let mut values = Vec::with_capacity(cells.len());
             for cell in cells {
@@ -358,7 +364,43 @@ fn column(field: &SchemaField, cells: &[&str]) -> ArrayRef {
             }
             StdArc::new(BooleanArray::from(values))
         }
+        ParseAsType::Decimal(decimal) => {
+            // A cell is decimal text, read exactly under the field's digits, and the column holds
+            // its unscaled integers in the width the digits take.
+            let mut values = Vec::with_capacity(cells.len());
+            for cell in cells {
+                let value = optional_cell(cell).map(|text| {
+                    nervix_models::DecimalValue::read(&text, decimal.digits())
+                        .unwrap_or_else(|refusal| panic!("'{text}' is no {decimal}: {refusal}"))
+                        .unscaled()
+                });
+                values.push(value);
+            }
+            decimal_column(*decimal, values)
+        }
         other => panic!("the harness builds no column of type {other:?}"),
+    }
+}
+
+/// A column of `decimal` holding `values`, unscaled integers Arrow takes whatever their digits.
+fn decimal_column(
+    decimal: nervix_models::DecimalType,
+    values: Vec<Option<nervix_models::i256>>,
+) -> ArrayRef {
+    match decimal.width() {
+        nervix_models::DecimalWidth::Bits128 => {
+            let narrow = values
+                .into_iter()
+                .map(|value| value.map(|value| value.as_i128()))
+                .collect::<Vec<_>>();
+            StdArc::new(
+                arrow_array::Decimal128Array::from(narrow)
+                    .with_data_type(decimal.arrow_data_type()),
+            )
+        }
+        nervix_models::DecimalWidth::Bits256 => StdArc::new(
+            arrow_array::Decimal256Array::from(values).with_data_type(decimal.arrow_data_type()),
+        ),
     }
 }
 
@@ -426,6 +468,23 @@ fn defective_body(fields: &[SchemaField], kind: &str) -> Bytes {
         "two record batches" => {
             let batch = RecordBatch::new_empty(StdArc::new(SchemaField::arrow_schema(fields)));
             arrow_stream(&[batch.clone(), batch])
+        }
+        // One row whose every decimal field holds ten to its precision, one digit more than the
+        // field holds, which Arrow builds and writes without checking.
+        "with a decimal beyond its digits" => {
+            let mut columns = Vec::with_capacity(fields.len());
+            for field in fields {
+                let ParseAsType::Decimal(decimal) = &field.ty else {
+                    panic!("this defect is written for a schema of decimal fields only");
+                };
+                let beyond = nervix_models::i256::from_i128(10)
+                    .checked_pow(u32::from(decimal.precision()))
+                    .expect("ten to a precision of at most 76 fits 256 bits");
+                columns.push(decimal_column(*decimal, vec![Some(beyond)]));
+            }
+            let schema = StdArc::new(SchemaField::arrow_schema(fields));
+            let batch = RecordBatch::try_new(schema, columns).expect("the columns make one batch");
+            arrow_stream(&[batch])
         }
         other => panic!("unknown defective batch kind '{other}'"),
     }
@@ -513,7 +572,7 @@ async fn open_producer(
                     description: Box::new(opened.description),
                     frames_seen: 0,
                 }),
-                OpenIngestorDisposition::Refused(refusal) => Err(OpenRefused {
+                OpenIngestorDisposition::Refused { refusal, .. } => Err(OpenRefused {
                     refusal,
                     message: outcome.message,
                 }),
@@ -918,6 +977,10 @@ async fn submit(
     body: SubmittedBody,
     credit_use: CreditUse,
 ) {
+    let rows = match &body {
+        SubmittedBody::Rows(batch) => Some(batch.num_rows()),
+        SubmittedBody::Written(_) => None,
+    };
     let (submission, bytes) = match world.scenario_producer(&producer) {
         ScenarioProducer::Native(native) => {
             assert_eq!(
@@ -974,6 +1037,7 @@ async fn submit(
     let submission = ScenarioSubmission {
         producer,
         bytes,
+        rows,
         state: submission,
     };
     assert!(
@@ -1093,6 +1157,55 @@ async fn when_producer_submits_rows(
     #[step] step: &Step,
 ) {
     submit_rows(world, producer, batch, step, CreditUse::Exact).await;
+}
+
+#[when(expr = "producer {string} submits batch {string} with {int} zero-divisor rows")]
+async fn when_producer_submits_zero_divisors(
+    world: &mut ScenarioWorld,
+    producer: String,
+    batch: String,
+    count: usize,
+) {
+    let fields = &world.scenario_producer(&producer).description().fields;
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].name.as_str(), "divisor");
+    let rows = RecordBatch::try_new(
+        StdArc::new(SchemaField::arrow_schema(fields)),
+        vec![StdArc::new(Int64Array::from(vec![0; count]))],
+    )
+    .expect("the producer accepts a divisor column");
+    submit(
+        world,
+        producer,
+        batch,
+        SubmittedBody::Rows(rows),
+        CreditUse::Exact,
+    )
+    .await;
+}
+
+/// Submits the rows of the step's table `count` times, each time once the batch before it
+/// completed, so whatever takes the rows takes every batch on its own.
+#[when(expr = "producer {string} completes {int} batches one after another, each with rows")]
+async fn when_producer_completes_batches_one_after_another(
+    world: &mut ScenarioWorld,
+    producer: String,
+    count: usize,
+    #[step] step: &Step,
+) {
+    for position in 1..=count {
+        nervix_primitives::task::consume_budget().await;
+        let batch = format!("{producer} {position} of {count}");
+        submit_rows(
+            world,
+            producer.clone(),
+            batch.clone(),
+            step,
+            CreditUse::Exact,
+        )
+        .await;
+        assert_outcome(world, batch, "completed", "").await;
+    }
 }
 
 #[when(expr = "producer {string} submits batch {string} naming no granted credit with rows")]
@@ -1376,14 +1489,70 @@ async fn then_batch_completes(world: &mut ScenarioWorld, batch: String) {
     assert_outcome(world, batch, "completed", "").await;
 }
 
+#[then(expr = "batch {string} reports only row {int} rejected")]
+async fn then_batch_reports_rejected_row(world: &mut ScenarioWorld, batch: String, row: u64) {
+    assert_row_outcomes(world, batch, [row], "rejected").await;
+}
+
+#[then(expr = "batch {string} reports only rows {string} rejected")]
+async fn then_batch_reports_rejected_rows(world: &mut ScenarioWorld, batch: String, rows: String) {
+    let rows = rows.split(',').map(|row| row.trim().parse().unwrap());
+    assert_row_outcomes(world, batch, rows, "rejected").await;
+}
+
+#[then(expr = "batch {string} reports all {int} rows rejected")]
+async fn then_batch_reports_every_row_rejected(
+    world: &mut ScenarioWorld,
+    batch: String,
+    count: u64,
+) {
+    assert_row_outcomes(world, batch, 1..=count, "rejected").await;
+}
+
+#[then(expr = "batch {string} reports only row {int} interrupted")]
+async fn then_batch_reports_interrupted_row(world: &mut ScenarioWorld, batch: String, row: u64) {
+    assert_row_outcomes(world, batch, [row], "interrupted").await;
+}
+
+async fn assert_row_outcomes(
+    world: &mut ScenarioWorld,
+    batch: String,
+    rows: impl IntoIterator<Item = u64>,
+    cause: &str,
+) {
+    let batch = expand_placeholders(world, &batch);
+    let answered = answered(world, &batch).await;
+    let outcomes = answered.outcome.rows.as_ref().unwrap_or_else(|| {
+        panic!(
+            "batch '{batch}' did not report row outcomes: {:?}",
+            answered.outcome
+        )
+    });
+    if let Some(submitted) = world.producers.submissions[&batch].rows {
+        assert_eq!(
+            usize::try_from(outcomes.row_count.get()).expect("the row count fits the host"),
+            submitted,
+            "batch '{batch}' row count"
+        );
+    }
+    let actual = outcomes
+        .incomplete
+        .iter()
+        .map(|row| {
+            let cause = match &row.result {
+                nervix_models::ClientRowResult::Failed { failure, .. } => failure.as_ref(),
+                nervix_models::ClientRowResult::Interrupted => "interrupted",
+            };
+            (u64::from(row.row) + 1, cause)
+        })
+        .collect::<Vec<_>>();
+    let expected = rows.into_iter().map(|row| (row, cause)).collect::<Vec<_>>();
+    assert_eq!(actual, expected, "batch '{batch}' noncompleted rows");
+}
+
 #[then(expr = "batch {string} is not admitted because {string}")]
 async fn then_batch_is_not_admitted(world: &mut ScenarioWorld, batch: String, cause: String) {
     assert_outcome(world, batch, "not admitted", &cause).await;
-}
-
-#[then(expr = "batch {string} fails processing because {string}")]
-async fn then_batch_fails_processing(world: &mut ScenarioWorld, batch: String, cause: String) {
-    assert_outcome(world, batch, "processing failed", &cause).await;
 }
 
 #[then(expr = "batch {string} has an unknown outcome because {string}")]
@@ -1766,6 +1935,39 @@ async fn then_producer_is_interrupted(
         );
         nervix_primitives::time::sleep(PRODUCER_POLL_INTERVAL).await;
     }
+}
+
+/// Measures how long after the event saved in a timestamp placeholder the producer's attachment was
+/// restored, and requires it within the step's bound. The wait itself outlasts the bound, so a
+/// restoration that only comes back after the client's own backoff fails with its measured delay.
+#[then(
+    expr = "producer {string} is attached again within {string} of timestamp placeholder {string}"
+)]
+async fn then_producer_is_attached_again_within(
+    world: &mut ScenarioWorld,
+    producer: String,
+    bound: String,
+    anchor: String,
+) {
+    let bound = parse_duration_text(&bound).expect("the step's delay bound is a valid duration");
+    let ScenarioProducer::Native(native) = world.scenario_producer(&producer) else {
+        panic!("a restored attachment is observed on a native producer");
+    };
+    let native = native.clone();
+    let what = format!("producer '{producer}'");
+    let delay = measured_restoration_delay(
+        world,
+        &anchor,
+        &what,
+        || native.connection() == ProducerConnection::Active,
+        || format!("{:?}", native.connection()),
+    )
+    .await;
+    assert!(
+        delay < bound,
+        "producer '{producer}' was attached again {delay:?} after timestamp placeholder \
+         '{anchor}', not within {bound:?}"
+    );
 }
 
 #[when(expr = "producer {string} is closed")]

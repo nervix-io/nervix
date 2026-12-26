@@ -26,15 +26,13 @@ use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
 use nervix_primitives::{
     sync::{Semaphore, StdArc},
     task::JoinHandle,
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, timeout_at},
 };
 use rdkafka::{
     config::ClientConfig, consumer::Consumer as _, error::KafkaResult, message::BorrowedMessage,
 };
 
-use super::{
-    GroupCommitRequest, KafkaConsumer, KafkaTopicIngestorError, retirement::KafkaConsumerHandle,
-};
+use super::{GroupCommitRequest, KafkaTopicIngestorError, retirement::KafkaConsumerHandle};
 
 #[cfg_attr(
     nervix_lint,
@@ -68,7 +66,7 @@ impl KafkaControl {
             .create_native_config()
             .change_context(KafkaTopicIngestorError::Initialize)?;
         let value = native
-            .get("socket.timeout.ms")
+            .get(nervix_connector_kafka_declarations::SOCKET_TIMEOUT.name)
             .change_context(KafkaTopicIngestorError::Initialize)?;
         let milliseconds = value.parse::<u32>().assured(
             "librdkafka validates socket.timeout.ms as an integer from 10 to 300000 and renders \
@@ -88,14 +86,15 @@ impl KafkaControl {
             reason = "the admitted job invokes its caller's synchronous Kafka operation"
         )
     )]
-    pub(super) async fn run<T, F>(
+    pub(super) async fn run<D, T, F>(
         &self,
-        consumer: &KafkaConsumerHandle,
+        consumer: &D,
         operation: F,
     ) -> Result<T, Report<KafkaTopicIngestorError>>
     where
+        D: Clone + Send + 'static,
         T: Send + 'static,
-        F: FnOnce(&KafkaConsumer, &ControlBudget<'_>) -> Result<T, Report<KafkaTopicIngestorError>>
+        F: FnOnce(&D, &ControlBudget<'_>) -> Result<T, Report<KafkaTopicIngestorError>>
             + Send
             + 'static,
     {
@@ -144,22 +143,6 @@ impl KafkaControl {
         .map_err(|_| Report::new(KafkaTopicIngestorError::ControlTimeout { timeout: bound }))?
     }
 
-    /// Wait for an admitted control operation that could outlive its caller, without admitting
-    /// another worker job. The ingestor has exclusive access when it uses this fence.
-    pub(super) async fn wait_for_turn(&self) -> Result<(), Report<KafkaTopicIngestorError>> {
-        let _turn = nervix_primitives::declare_timer!(
-            deadline,
-            "Bounds the wait by the operation's deadline",
-            timeout(self.timeout, self.turn.acquire())
-        )
-        .await
-        .map_err(|_| KafkaTopicIngestorError::ControlTimeout {
-            timeout: self.timeout,
-        })?
-        .assured("the control owner never closes its semaphore");
-        Ok(())
-    }
-
     /// Poll records on the caller. rust-rdkafka yields on the poll that delivers a rebalance.
     /// Catch that yield before another poll can take a record from a changing assignment.
     pub(super) async fn receive<'a>(
@@ -197,7 +180,11 @@ impl KafkaControl {
         self.finish_rebalance_with(
             consumer,
             |consumer| consumer.context().has_pending_rebalance(),
-            |consumer| consumer.finish_rebalance(),
+            |consumer| {
+                consumer
+                    .finish_rebalance()
+                    .change_context(KafkaTopicIngestorError::PauseHeldAssignment)
+            },
         )
         .await
     }
@@ -210,7 +197,7 @@ impl KafkaControl {
         &mut self,
         consumer: &D,
         pending: impl FnOnce(&D) -> bool,
-        finish: impl FnOnce(&D) + Send + 'static,
+        finish: impl FnOnce(&D) -> Result<(), Report<KafkaTopicIngestorError>> + Send + 'static,
     ) -> Result<(), Report<KafkaTopicIngestorError>> {
         if !self.rebalance_pending {
             return Ok(());
@@ -223,7 +210,7 @@ impl KafkaControl {
             let consumer = consumer.clone();
             let operation = move |_: Reservation, _: &Cancellation| {
                 let _turn = turn;
-                finish(&consumer);
+                finish(&consumer)
             };
             let charge = self
                 .executor
@@ -238,10 +225,15 @@ impl KafkaControl {
                 .await
                 .run(charge, operation)
                 .await
-                .change_context(KafkaTopicIngestorError::ControlExecution)?;
+                .change_context(KafkaTopicIngestorError::ControlExecution)??;
         }
         self.rebalance_pending = false;
         Ok(())
+    }
+
+    /// Whether a rebalance the read or a hold took from the driver has not been seen to finish.
+    pub(super) fn has_unfinished_rebalance(&self) -> bool {
+        self.rebalance_pending
     }
 
     /// The supervisor owns admission and the answer until the synchronous commit actually ends.

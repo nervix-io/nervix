@@ -9,10 +9,11 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{
     ArchiveDigest, BackupArchiveSummary, BackupDownloadError, BackupResources, ClientError,
     CommandDisposition, CommandExecutionReference, CommandOutcome, Diagnostic, LeaderRedirect,
-    OutcomeOrigin, RestoreArchive, RestoreMode, RestoreReport, RestoreStep, RestoreStepOutcome,
-    RestoreStepReport, RestoredDomain, RowSchema, SourceSpan, SubscriptionEvent,
-    SubscriptionHandle, SubscriptionInterruption, SubscriptionOpened, SubscriptionRestorationCause,
-    SubscriptionRestorationFailure, SubscriptionRowsEvent, UnknownOutcomeCause,
+    OutcomeOrigin, RestorationWait, RestoreArchive, RestoreMode, RestoreReport, RestoreStep,
+    RestoreStepOutcome, RestoreStepReport, RestoredDomain, RowSchema, SourceSpan,
+    SubscriptionEvent, SubscriptionHandle, SubscriptionInterruption, SubscriptionOpened,
+    SubscriptionRestorationCause, SubscriptionRestorationFailure, SubscriptionRowsEvent,
+    UnknownOutcomeCause,
     wire::{
         CellWriter, RequestRejection, RowParametrization, RowsSkippedCause, ServerEvent,
         ServerMessage, SessionLimits, SubscriptionDeliveryLost, SubscriptionEndReason,
@@ -20,35 +21,40 @@ use nervix_client_core::{
         WireEncodeError,
     },
 };
-use nervix_models::{DurationValue, ParseAsType, SchemaField, Timestamp};
+use nervix_models::{
+    DecimalType, DecimalValue, DurationValue, ParseAsType, SchemaField, Timestamp,
+};
 use nervix_primitives::{sync::Arc, time::Instant};
 
 use crate::{
     CellState, Disposition, EndReason, Event, EventKind, FailureKind, FieldType, Outcome,
-    RestorationCause, Schema, nx_cancel_free, nx_cancel_new, nx_cancel_trigger,
-    nx_cancel_with_deadline, nx_connect_options_basic_auth, nx_connect_options_free,
-    nx_connect_options_new, nx_error_execution_reference, nx_error_free, nx_error_kind_of,
-    nx_error_message, nx_event_cell_varlen, nx_event_column_fixed, nx_event_column_states,
-    nx_event_column_varlen, nx_event_end_reason, nx_event_frame, nx_event_kind_of,
-    nx_event_release, nx_event_restoration_cause, nx_event_restoration_message,
-    nx_event_restoration_retry_after, nx_event_retain, nx_event_row_count, nx_event_schema,
-    nx_event_subscription, nx_execution_free, nx_outcome_backup, nx_outcome_diagnostic,
-    nx_outcome_diagnostic_count, nx_outcome_disposition, nx_outcome_execution_reference,
-    nx_outcome_free, nx_outcome_message, nx_outcome_restore, nx_outcome_schema,
-    nx_outcome_subscription, nx_schema_field, nx_schema_field_count, nx_schema_free,
-    nx_schema_parametrizer, nx_session_connect, nx_session_free,
+    RestorationCause, RestorationWaitKind, Schema, nx_cancel_free, nx_cancel_new,
+    nx_cancel_trigger, nx_cancel_with_deadline, nx_connect_options_basic_auth,
+    nx_connect_options_free, nx_connect_options_new, nx_error_execution_reference, nx_error_free,
+    nx_error_kind_of, nx_error_message, nx_event_cell_varlen, nx_event_column_fixed,
+    nx_event_column_states, nx_event_column_varlen, nx_event_end_reason, nx_event_frame,
+    nx_event_kind_of, nx_event_release, nx_event_restoration_cause, nx_event_restoration_message,
+    nx_event_restoration_retry_after, nx_event_restoration_wait, nx_event_retain,
+    nx_event_row_count, nx_event_schema, nx_event_subscription, nx_execution_free,
+    nx_outcome_backup, nx_outcome_diagnostic, nx_outcome_diagnostic_count, nx_outcome_disposition,
+    nx_outcome_execution_reference, nx_outcome_free, nx_outcome_message, nx_outcome_restore,
+    nx_outcome_schema, nx_outcome_subscription, nx_schema_field, nx_schema_field_count,
+    nx_schema_free, nx_schema_parametrizer, nx_session_connect, nx_session_free,
 };
 
 mod batches;
 mod clock_events;
+mod cluster_status;
 mod command_reports;
 mod connect_options;
+mod decimals;
 mod domain_clock;
 mod endpoints;
 mod field_descriptors;
 mod inspections;
 mod notices;
 mod properties;
+mod state_change;
 
 const ROWS: i32 = 1;
 const BRANCH_KEY: i32 = 2;
@@ -65,6 +71,21 @@ fn failure_kind(failure: *mut crate::Failure) -> FailureKind {
         nx_error_free(failure);
         kind
     }
+}
+
+#[test]
+fn a_panic_in_a_call_returns_the_fatal_failure_or_a_neutral_value() {
+    let failed = crate::abi::guarded(None, || panic!("injected panic in a fallible call"));
+    assert_eq!(failure_kind(failed), FailureKind::Fatal);
+    let count: u64 = crate::abi::guarded_value(None, || panic!("injected panic in a count"));
+    assert_eq!(count, 0);
+    let flag: bool = crate::abi::guarded_value(None, || panic!("injected panic in a flag"));
+    assert!(!flag);
+    let kind: EventKind = crate::abi::guarded_value(None, || panic!("injected panic in a kind"));
+    assert_eq!(kind, EventKind::Interrupted);
+    let handle: *mut Event =
+        crate::abi::guarded_value(None, || panic!("injected panic in a handle"));
+    assert!(handle.is_null());
 }
 
 fn succeeded(failure: *mut crate::Failure) {
@@ -97,9 +118,22 @@ fn field(raw: &str, ty: ParseAsType) -> SchemaField {
     }
 }
 
+/// The types of the schema's two decimal fields, one held in 16 bytes and one in 32.
+fn decimal_types() -> [DecimalType; 2] {
+    [(10, 2), (40, 4)].map(|(precision, scale)| {
+        DecimalType::new(precision, scale).assured("the test's digits are within the bounds")
+    })
+}
+
+/// The decimal `text` names under `ty`.
+fn decimal(text: &str, ty: DecimalType) -> DecimalValue {
+    DecimalValue::read(text, ty.digits()).assured("the test's text is a value of its type")
+}
+
 /// A parametrized schema with one field of every fixed-width and variable-length type, a nullable
-/// field, a sensitive field and a list field.
+/// field, a sensitive field, a list field and a decimal field of each width.
 fn schema() -> RowSchema {
+    let [price, notional] = decimal_types();
     RowSchema {
         fields: vec![
             field("u8", ParseAsType::U8),
@@ -130,6 +164,8 @@ fn schema() -> RowSchema {
                 },
             ),
             field("wait", ParseAsType::Duration),
+            field("price", ParseAsType::Decimal(price)),
+            field("notional", ParseAsType::Decimal(notional)),
         ],
         parametrization: Some(
             RowParametrization::new(name("tenants"), vec![field("tenant", ParseAsType::String)])
@@ -184,10 +220,18 @@ fn write_row(
     cells.push_bytes(&[0, 255, 0x80])?;
     cells.push_redacted()?;
     cells.push_list(|elements| elements.push_i64(9))?;
+    let [price, notional] = decimal_types();
     if extreme {
         cells.push_duration(DurationValue::MIN)?;
+        cells.push_decimal(decimal("-99999999.99", price))?;
+        cells.push_decimal(decimal(
+            "999999999999999999999999999999999999.9999",
+            notional,
+        ))?;
     } else {
         cells.push_duration(DurationValue::from_nanoseconds(1_500_000_000))?;
+        cells.push_decimal(decimal("19.9", price))?;
+        cells.push_decimal(decimal("-0.0001", notional))?;
     }
     Ok(())
 }
@@ -409,6 +453,15 @@ fn states(event: &Shared, part: i32, column: usize, cells: usize) -> Vec<u8> {
     states
 }
 
+/// The 32 bytes a copied decimal column holds for `value`, in the host's byte order.
+fn native_words(value: nervix_models::i256) -> [u8; 32] {
+    if cfg!(target_endian = "big") {
+        value.to_be_bytes()
+    } else {
+        value.to_le_bytes()
+    }
+}
+
 #[test]
 fn a_rows_event_copies_every_fixed_width_column_in_one_call_each() {
     let event = Shared::new(rows_event(schema()));
@@ -460,6 +513,24 @@ fn a_rows_event_copies_every_fixed_width_column_in_one_call_each() {
         fixed::<8>(&event, ROWS, 16, 2),
         [i64::MIN.to_ne_bytes(), 1_500_000_000_i64.to_ne_bytes()]
     );
+    assert_eq!(
+        fixed::<16>(&event, ROWS, 17, 2),
+        [
+            (-9_999_999_999_i128).to_ne_bytes(),
+            1_990_i128.to_ne_bytes()
+        ]
+    );
+    let largest = nervix_models::i256::from_i128(10)
+        .checked_pow(40)
+        .and_then(|bound| bound.checked_sub(nervix_models::i256::ONE))
+        .assured("ten to the fortieth fits 256 bits");
+    assert_eq!(
+        fixed::<32>(&event, ROWS, 18, 2),
+        [
+            native_words(largest),
+            native_words(nervix_models::i256::MINUS_ONE)
+        ]
+    );
     let value = u8::from(CellState::Value);
     let null = u8::from(CellState::Null);
     let redacted = u8::from(CellState::Redacted);
@@ -494,7 +565,10 @@ fn a_redacted_fixed_width_cell_is_written_as_zero_bytes() {
             cells.push_bytes(&[])?;
             cells.push_redacted()?;
             cells.push_list(|_| Ok(()))?;
-            cells.push_duration(DurationValue::ZERO)
+            cells.push_duration(DurationValue::ZERO)?;
+            let [price, notional] = decimal_types();
+            cells.push_decimal(decimal("0", price))?;
+            cells.push_decimal(decimal("0", notional))
         })
         .assured("the row fits the limits");
     let frame = batch
@@ -653,7 +727,7 @@ fn reading_a_column_as_the_wrong_type_or_shape_is_refused() {
         assert_eq!(failure_kind(past_rows), FailureKind::InvalidArgument);
         let past_key = nx_event_cell_varlen(event.0, BRANCH_KEY, 1, 0, &mut value, &mut value_len);
         assert_eq!(failure_kind(past_key), FailureKind::InvalidArgument);
-        let past_columns = nx_event_column_states(event.0, ROWS, 17, values.as_mut_ptr(), 2);
+        let past_columns = nx_event_column_states(event.0, ROWS, 19, values.as_mut_ptr(), 2);
         assert_eq!(failure_kind(past_columns), FailureKind::InvalidArgument);
         let unknown_part = nx_event_column_states(event.0, 3, 0, values.as_mut_ptr(), 2);
         assert_eq!(failure_kind(unknown_part), FailureKind::InvalidArgument);
@@ -719,7 +793,7 @@ fn retained_references_keep_the_frame_until_the_last_one_is_released() {
         succeeded(nx_schema_field_count(schema, ROWS, &mut count));
         nx_schema_free(schema);
     }
-    assert_eq!(count, 17);
+    assert_eq!(count, 19);
     // SAFETY: releasing null is allowed and does nothing.
     unsafe { nx_event_release(ptr::null_mut()) };
 }
@@ -766,7 +840,7 @@ fn every_event_kind_reports_its_subscription_and_count() {
                 subscription: handle(),
                 cause: SubscriptionRestorationCause::Unavailable,
                 message: "the serving node is catching up with committed domain state".to_string(),
-                retry_after: Duration::from_secs(2),
+                wait: RestorationWait::Announcement,
             }),
             EventKind::RestorationFailed,
             0,
@@ -902,9 +976,19 @@ fn a_subscription_restoration_failure_exposes_its_message_and_retry_wait() {
     let failed = Shared::new(SubscriptionEvent::RestorationFailed(
         SubscriptionRestorationFailure {
             subscription: handle(),
+            cause: SubscriptionRestorationCause::Unavailable,
+            message: "the serving node could not open it now".to_string(),
+            wait: RestorationWait::Retry {
+                after: Duration::from_millis(250),
+            },
+        },
+    ));
+    let announced = Shared::new(SubscriptionEvent::RestorationFailed(
+        SubscriptionRestorationFailure {
+            subscription: handle(),
             cause: SubscriptionRestorationCause::InTransaction,
             message: "session holds a transaction".to_string(),
-            retry_after: Duration::from_millis(250),
+            wait: RestorationWait::TransactionEnd,
         },
     ));
     let other = Shared::new(SubscriptionEvent::Interrupted(SubscriptionInterruption {
@@ -913,10 +997,11 @@ fn a_subscription_restoration_failure_exposes_its_message_and_retry_wait() {
     let mut message = ptr::null();
     let mut len = 0;
     let mut nanos = 0;
-    // SAFETY: both events are live and every non-null out-parameter is writable.
+    let mut wait = RestorationWaitKind::Announcement;
+    // SAFETY: every event is live and every non-null out-parameter is writable.
     unsafe {
         succeeded(nx_event_restoration_message(
-            failed.0,
+            announced.0,
             &mut message,
             &mut len,
         ));
@@ -924,14 +1009,27 @@ fn a_subscription_restoration_failure_exposes_its_message_and_retry_wait() {
             slice::from_raw_parts(message, len),
             b"session holds a transaction"
         );
+        succeeded(nx_event_restoration_wait(failed.0, &mut wait));
+        assert_eq!(wait, RestorationWaitKind::Retry);
         succeeded(nx_event_restoration_retry_after(failed.0, &mut nanos));
         assert_eq!(nanos, 250_000_000);
+        succeeded(nx_event_restoration_wait(announced.0, &mut wait));
+        assert_eq!(wait, RestorationWaitKind::TransactionEnd);
+        assert_eq!(
+            failure_kind(nx_event_restoration_retry_after(announced.0, &mut nanos)),
+            FailureKind::Type,
+            "a wait for an event has no declared retry to read"
+        );
         assert_eq!(
             failure_kind(nx_event_restoration_message(
                 other.0,
                 &mut message,
                 &mut len
             )),
+            FailureKind::Type,
+        );
+        assert_eq!(
+            failure_kind(nx_event_restoration_wait(other.0, &mut wait)),
             FailureKind::Type,
         );
         assert_eq!(
@@ -952,6 +1050,10 @@ fn a_subscription_restoration_failure_exposes_its_message_and_retry_wait() {
                 &mut message,
                 ptr::null_mut()
             )),
+            FailureKind::InvalidArgument,
+        );
+        assert_eq!(
+            failure_kind(nx_event_restoration_wait(failed.0, ptr::null_mut())),
             FailureKind::InvalidArgument,
         );
         assert_eq!(
@@ -1004,6 +1106,8 @@ fn command_outcome(disposition: CommandDisposition, subscription: bool) -> Comma
         restore: None,
         drop_report: None,
         stop_report: None,
+        state_change: None,
+        cluster_status: None,
     }
 }
 
@@ -1155,7 +1259,7 @@ unsafe fn read_schema(schema: *mut Schema) {
             failure_kind(nx_schema_field(
                 schema,
                 ROWS,
-                17,
+                19,
                 &mut name,
                 &mut name_len,
                 &mut field_type,

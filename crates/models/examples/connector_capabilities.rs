@@ -21,10 +21,11 @@ use nervix_models::{
     EmitterEntityCapabilities, EmitterEntityKind, EmitterInstancingCapability,
     EmitterReferenceKind, ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
     HeaderModel, IngestorDrive, IngestorEntityCapabilities, IngestorEntityKind, IngestorHostPolicy,
-    IngestorReferenceKind, LocatorDeclaration, LocatorName, LostInFlightAction,
-    LostInFlightDeclaration, LostInFlightTransports, OmittedDeadline, OptionDeclaration,
-    OptionForm, OptionPresence, OptionValue, OtelEmitterEntity, OtelValueField, PollIntakeBatch,
+    IngestorInstances, IngestorInstancingCapability, IngestorReferenceKind, LocatorDeclaration,
+    LocatorName, LostInFlightAction, LostInFlightDeclaration, LostInFlightTransports,
+    OmittedDeadline, OptionDeclaration, OptionForm, OptionPresence, OptionValue, PollIntakeBatch,
     RateLimitDeclaration, RateLimitHandling, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
+    defined_names,
 };
 use serde_json::{Value, json};
 use strum::IntoEnumIterator as _;
@@ -102,6 +103,10 @@ fn option_value(value: OptionValue) -> String {
         OptionValue::Client(connector) => format!("{connector} client"),
         OptionValue::Clause => "composed clause".to_owned(),
         OptionValue::Size => "byte size".to_owned(),
+        OptionValue::ResponseArms => "ordered status arms ending with ANY".to_owned(),
+        OptionValue::ResponseBodyArms => "how a body is read, then ordered arms ending with ANY, \
+                                          some testing the body"
+            .to_owned(),
     }
 }
 
@@ -142,6 +147,32 @@ fn requirements(requirements: &[ChoiceRequirement]) -> String {
     )
 }
 
+/// The choices each instancing form of `instancing` requires, named by its form, such as
+/// ` (PER TRANSPORT PARTITION requires OFFSET BY DOMAIN)`. Empty where no form requires any.
+fn instancing_requirements(instancing: IngestorInstancingCapability) -> String {
+    let forms = [
+        ("a count above one", instancing.competing_requires()),
+        (
+            IngestorInstances::PerTransportPartition.choice(),
+            instancing.requires(IngestorInstances::PerTransportPartition),
+        ),
+    ];
+    let mut phrases = Vec::new();
+    for (form, requires) in forms {
+        if requires.is_empty() {
+            continue;
+        }
+        phrases.push(format!(
+            "{form} requires {}",
+            ChoiceRequirement::conjunction(requires)
+        ));
+    }
+    if phrases.is_empty() {
+        return String::new();
+    }
+    format!(" ({})", phrases.join("; "))
+}
+
 fn ingestor(kind: IngestorEntityKind) -> Value {
     let IngestorEntityCapabilities {
         external_partitions,
@@ -157,11 +188,11 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         delivery,
         quiesce,
         rate_limit,
-        // Read with the entity's alternatives through `kind.locators()` below.
+        // Read with the entity's alternatives through `IngestorEntityCapabilities::locators_of` below.
         locator: _,
         options: declared_options,
         bounds: declared_bounds,
-    } = kind.capabilities();
+    } = IngestorEntityCapabilities::of(kind);
     let external_partitions = match external_partitions {
         nervix_models::IngestorExternalPartitions::None => Value::Null,
         nervix_models::IngestorExternalPartitions::Enumerated(field) => json!({
@@ -178,7 +209,7 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         IngestorReferenceKind::Client(connector) => json!(connector.keyword()),
         IngestorReferenceKind::Endpoint(_) | IngestorReferenceKind::Schema => Value::Null,
     };
-    let declared_locators = kind.locators();
+    let declared_locators = IngestorEntityCapabilities::locators_of(kind);
     let modes: Vec<_> = delivery
         .iter()
         .map(|delivery| format!("{}{}", delivery.example, requirements(delivery.requires)))
@@ -247,9 +278,15 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         kind.phrase(),
         option_template(declared_options),
     );
+    // Each instancing form names the choices it requires, as a mode does.
+    let instancing = format!(
+        "{}{}",
+        instancing.as_ref(),
+        instancing_requirements(instancing)
+    );
     json!({
         "entity": kind.phrase(), "connector": kind.connector().keyword(), "events": events,
-        "instancing": instancing.as_ref(), "external_partitions": external_partitions,
+        "instancing": instancing, "external_partitions": external_partitions,
         "payload": payload,
         "reference": reference, "client": client, "locator": locators(&declared_locators),
         "options": options,
@@ -257,8 +294,8 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         "headers": header_model(headers), "host": host_policy(kind, host),
         "position": position_class.as_ref(),
         "confirmation": acknowledgement_confirmation.as_ref(),
-        "external_outcomes": external_outcomes(kind.external_outcomes()),
-        "answers": external_answers(kind.external_answers()),
+        "external_outcomes": external_outcomes(IngestorEntityCapabilities::external_outcomes_of(kind)),
+        "answers": external_answers(IngestorEntityCapabilities::external_answers_of(kind)),
         "bounds": bounds(declared_bounds), "template": template,
     })
 }
@@ -290,7 +327,9 @@ fn host_policy(kind: IngestorEntityKind, policy: IngestorHostPolicy) -> Value {
     }
     parts.push(format!(
         "input taken in while paused {}",
-        kind.capabilities().quiesced_intake().meaning()
+        IngestorEntityCapabilities::of(kind)
+            .quiesced_intake()
+            .meaning()
     ));
     json!({
         "every_node": execution.is_every_node(), "drive": drive.as_ref(), "runs": parts,
@@ -336,7 +375,7 @@ fn bounds(declared: DeclaredBounds) -> Value {
     let deadline_keys: Vec<_> = declared
         .deadline_keys()
         .into_iter()
-        .map(|key| key.key())
+        .map(|key| key.name)
         .collect();
     json!({
         "buffers": buffers, "waits": waits, "driver_limits": driver_limits,
@@ -376,6 +415,12 @@ fn buffer_bound(bound: BufferBound) -> String {
              refused again"
         }
         BufferOverflow::FailPoll => "when exceeded, fails the poll; the next poll reads again",
+        BufferOverflow::RefuseUnjudged => {
+            "when exceeded, refuses the record or the poll it answers with a limit error"
+        }
+        BufferOverflow::OmitPayload => {
+            "when exceeded, the error reaches its arms without a payload"
+        }
         BufferOverflow::RejectValue => {
             "when exceeded, ends the payload at that value as a decode rejection; the values \
              before it stay sent and nothing after it is read"
@@ -386,6 +431,10 @@ fn buffer_bound(bound: BufferBound) -> String {
         BufferOverflow::CloseSession => "when exceeded, closes only that peer's session",
         BufferOverflow::StopClient => {
             "when exceeded, stops the instance using the client with a client error"
+        }
+        BufferOverflow::RejectNewSeries => {
+            "when full, rejects a row that would create a new series under the emitter's \
+             message-error policy; existing series keep updating"
         }
     };
     format!("{capacity}; {overflow}")
@@ -402,7 +451,7 @@ fn wait_bound(bound: WaitBound) -> String {
                 OmittedDeadline::Unbounded => "unbounded when omitted".to_owned(),
                 OmittedDeadline::Derived(rule) => format!("when omitted, {rule}"),
             };
-            format!("`{}`; {omitted}", key.key())
+            format!("`{}`; {omitted}", key.name)
         }
         WaitBound::Clause(clause) => format!("`{clause}`"),
         WaitBound::ClientKey { key, rule } => format!("client key `{key}`; {rule}"),
@@ -444,17 +493,20 @@ fn emitter(kind: EmitterEntityKind) -> Value {
         locator: declared_locator,
         options,
         envelope,
-        properties,
         external_code,
         bounds: declared_bounds,
-    } = kind.capabilities();
+    } = EmitterEntityCapabilities::of(kind);
+    let properties = defined_names(kind.connector()).properties_for(kind);
     // The client kind the entity's statements reference, which reads the client's keys.
     let client = match reference {
         EmitterReferenceKind::Client(connector) => json!(connector.keyword()),
-        EmitterReferenceKind::Schema | EmitterReferenceKind::StorageClient(_) => Value::Null,
+        EmitterReferenceKind::Endpoint(_)
+        | EmitterReferenceKind::Schema
+        | EmitterReferenceKind::StorageClient(_) => Value::Null,
     };
     let reference = match reference {
         EmitterReferenceKind::Client(connector) => format!("{connector} client"),
+        EmitterReferenceKind::Endpoint(endpoint) => format!("{endpoint} endpoint"),
         EmitterReferenceKind::Schema => "SCHEMA <schema>".to_owned(),
         EmitterReferenceKind::StorageClient(stores) => {
             let names: Vec<_> = stores.iter().map(ToString::to_string).collect();
@@ -504,12 +556,12 @@ fn emitter(kind: EmitterEntityKind) -> Value {
         "batch_transformation": requires_batch_transformation,
         "envelope": envelope, "properties": properties,
         "external_code": external_code.map(external_code_declaration),
-        "external_outcomes": external_outcomes(kind.external_outcomes()),
+        "external_outcomes": external_outcomes(EmitterEntityCapabilities::external_outcomes_of(kind)),
         "lost_in_flight": lost_in_flight_declaration(lost_in_flight),
-        "answers": external_answers(kind.external_answers()),
+        "answers": external_answers(EmitterEntityCapabilities::external_answers_of(kind)),
         "bounds": bounds(declared_bounds), "template": emitter_template(kind, body),
-        "value_contract": otel_value_contract(kind), "frame_limits": frame_limits(kind),
-        "store_encodings": kind.store_encodings().map(store_encodings),
+        "value_contract": closed_value_contract(kind), "frame_limits": frame_limits(kind),
+        "store_encodings": EmitterEntityCapabilities::store_encodings_of(kind).map(store_encodings),
     })
 }
 
@@ -620,28 +672,21 @@ fn frame_limits(kind: EmitterEntityKind) -> Option<Vec<String>> {
     ])
 }
 
-/// Each OTEL shape projects its one public table, without a second catalog in the renderer.
-fn otel_value_contract(kind: EmitterEntityKind) -> Option<Value> {
-    use nervix_models::{
-        OTEL_HISTOGRAM_VALUE_FIELDS, OTEL_LOG_VALUE_FIELDS, OTEL_NUMBER_VALUE_FIELDS,
-        OTEL_TRACE_VALUE_FIELDS, OTEL_UNSUPPORTED_FEATURES,
-    };
-    let shapes: &[(&str, &[OtelValueField])] = match kind {
-        EmitterEntityKind::Otel(OtelEmitterEntity::Logs) => &[("LOGS", OTEL_LOG_VALUE_FIELDS)],
-        EmitterEntityKind::Otel(OtelEmitterEntity::Traces) => {
-            &[("TRACES", OTEL_TRACE_VALUE_FIELDS)]
-        }
-        EmitterEntityKind::Otel(OtelEmitterEntity::Metrics) => &[
-            ("GAUGE / SUM", OTEL_NUMBER_VALUE_FIELDS),
-            ("HISTOGRAM", OTEL_HISTOGRAM_VALUE_FIELDS),
-        ],
-        _ => return None,
+/// Any emitter entity that declares closed `VALUES` projects its unified declaration table, with
+/// no per-connector case in the renderer.
+fn closed_value_contract(kind: EmitterEntityKind) -> Option<Value> {
+    let declared = defined_names(kind.connector()).values_for(kind)?;
+    let (Some(attributes_type), Some(resource_type)) =
+        (declared.attributes_type, declared.resource_type)
+    else {
+        return None;
     };
     let mut fields = Vec::new();
-    for (shape, declarations) in shapes {
-        for field in *declarations {
+    for shape in declared.shapes {
+        for field in shape.fields {
             fields.push(format!(
-                "{shape} `{}`: {}; {}; {}",
+                "{} `{}`: {}; {}; {}",
+                shape.shape,
                 field.key,
                 field.rule.value_type(),
                 field.presence,
@@ -649,21 +694,25 @@ fn otel_value_contract(kind: EmitterEntityKind) -> Option<Value> {
             ));
         }
     }
-    let unsupported: Vec<_> = OTEL_UNSUPPORTED_FEATURES
+    let unsupported: Vec<_> = declared
+        .unsupported
         .iter()
         .map(|item| format!("{}: {}", item.feature, item.reason))
         .collect();
-    Some(json!({"fields": fields, "unsupported": unsupported,
-        "attributes": format!("{}; {}", nervix_models::MappedValueType::Attribute, nervix_models::OTEL_ATTRIBUTES_ENCODING),
-        "resource": format!("{}; {}", nervix_models::MappedValueType::Literal, nervix_models::OTEL_RESOURCE_ENCODING),
+    Some(json!({
+        "fields": fields,
+        "unsupported": unsupported,
+        "attributes": format!("{}; {}", attributes_type, declared.attributes_encoding),
+        "resource": format!("{}; {}", resource_type, declared.resource_encoding),
     }))
 }
 
 /// Synopses use the current destination grammar; all clauses and choices come from declarations.
 fn emitter_template(kind: EmitterEntityKind, body: &str) -> String {
-    let declared = kind.capabilities();
+    let declared = EmitterEntityCapabilities::of(kind);
     let mut destination = match declared.reference {
         EmitterReferenceKind::Schema => "SCHEMA <schema>".to_owned(),
+        EmitterReferenceKind::Endpoint(_) => "<endpoint>".to_owned(),
         EmitterReferenceKind::StorageClient(_) => "<storage_client>".to_owned(),
         EmitterReferenceKind::Client(_) => "<client>".to_owned(),
     };
@@ -691,7 +740,10 @@ fn emitter_template(kind: EmitterEntityKind, body: &str) -> String {
     for clause in declared.envelope {
         body_clause.push_str(&format!("\n    [{}]", clause.example()));
     }
-    if !declared.properties.is_empty() {
+    if !defined_names(kind.connector())
+        .properties_for(kind)
+        .is_empty()
+    {
         body_clause.push_str("\n    [PROPERTIES { '<key>' = <expression>, ... }]");
     }
     let batch = match declared.batch {
@@ -715,9 +767,15 @@ fn emitter_template(kind: EmitterEntityKind, body: &str) -> String {
             }
         }
     };
+    let mode = if declared.publishing_modes.is_empty() {
+        ""
+    } else {
+        "\n    MODE <mode>"
+    };
     format!(
-        "CREATE {} EMITTER <name>\n  FROM <relay>\n  TO {destination}\n    MODE \
-         <mode>{lost_in_flight}{body_clause}\n  <construction>{batch}\n  FLUSH IMMEDIATE;",
+        "CREATE {} EMITTER <name>\n  FROM <relay>\n  TO \
+         {destination}{mode}{lost_in_flight}{body_clause}\n  <construction>{batch}\n  FLUSH \
+         IMMEDIATE;",
         kind.phrase()
     )
 }
@@ -727,7 +785,7 @@ fn client(kind: ConnectorKind) -> Option<Value> {
         pooling,
         config,
         options,
-    } = kind.client()?;
+    } = ClientDeclaration::of(kind)?;
     let pool = match pooling {
         ClientPooling::Pooled => "pooled; explicit POOL SIZE MIN <minimum> MAX <maximum>",
         ClientPooling::Unpooled => "unpooled",
@@ -757,13 +815,7 @@ fn client(kind: ConnectorKind) -> Option<Value> {
         Some(stripped) => json!({ "prefix": stripped.prefix, "properties": stripped.properties }),
         None => Value::Null,
     };
-    let declared_constraints: &[&str] = match kind {
-        ConnectorKind::Otel => &[
-            nervix_models::OTEL_HEADERS_FORMAT,
-            nervix_models::OTEL_TLS_ENDPOINT_RULE,
-        ],
-        _ => &[],
-    };
+    let declared_constraints: &[&str] = defined_names(kind).client_constraints(kind);
     let mut constraints: Vec<String> = declared_constraints
         .iter()
         .map(|value| (*value).to_owned())

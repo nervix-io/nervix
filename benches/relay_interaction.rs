@@ -1,16 +1,19 @@
-use std::time::Duration;
+use std::{hint::black_box, time::Duration};
 
 use arch_into::ArchInto as _;
-use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use nervix_primitives::time::Instant;
 use nervix_server::runtime::relay_interaction_benchmark::{
     DeliveryObservationBenchmark, RelayInteractionBenchmark, RelayInteractionBenchmarkEvent,
+    RelayOwnerBranchStep, RelayOwnerBranchStepKey,
 };
 
 const READY_CHUNK: u64 = 1_024;
 const COLLECTED_BATCHES: u64 = 64;
 const FAN_IN_SOURCES: usize = 8;
 const DELIVERY_OBSERVATION_ROWS: [usize; 3] = [1, 64, 1_024];
+/// Branch counts a relay owner holds while batches of each of its branches reach it in turn.
+const OWNER_HELD_BRANCHES: [usize; 3] = [1, 64, 4_096];
 
 fn consume_ready_batches(source_count: usize, iterations: u64) -> Duration {
     let runtime = nervix_primitives::runtime::Builder::new_current_thread()
@@ -189,6 +192,27 @@ fn relay_interaction_benches(criterion: &mut Criterion) {
         bencher.iter(|| shared.observe());
     });
     delivery.finish();
+
+    // A batch of each held branch in turn, least recently used first, as interleaved branches
+    // arrive. Building a batch's key is setup; the measured step is the owner finding the part.
+    let mut owner = criterion.benchmark_group("relay_interaction/owner_branch_step");
+    owner.throughput(Throughput::Elements(1));
+    for held in OWNER_HELD_BRANCHES {
+        let mut step = RelayOwnerBranchStep::new(held);
+        let mut next = 0_usize;
+        owner.bench_with_input(BenchmarkId::new("held", held), &held, |bencher, &held| {
+            bencher.iter_batched_ref(
+                || {
+                    let key = RelayOwnerBranchStepKey::tenant(next);
+                    next = (next + 1) % held;
+                    key
+                },
+                |key| black_box(step.step(key)),
+                BatchSize::SmallInput,
+            );
+        });
+    }
+    owner.finish();
 }
 
 criterion_group!(benches, relay_interaction_benches);

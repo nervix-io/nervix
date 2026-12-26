@@ -222,6 +222,18 @@ impl Runtime {
         *self.inner.local_intake.borrow() == LocalIntake::Closed
     }
 
+    /// Whether nothing more of what `ingestor`, a unit running here, reads enters its graph. A unit
+    /// whose quiesce control is not installed yet still admits.
+    pub(in crate::runtime) fn ingestor_has_stopped_admitting(
+        &self,
+        ingestor: &DomainNodeUnitRef,
+    ) -> bool {
+        match self.inner.ingestor_quiescence.get(ingestor) {
+            Some(control) => control.has_stopped_admitting(),
+            None => false,
+        }
+    }
+
     pub(crate) fn local_domain_drain_status(&self, domain: &DomainName) -> LocalDomainDrainStatus {
         let sources = RuntimeDomainDrainSources {
             runtime: self,
@@ -267,12 +279,7 @@ impl LocalDomainDrainSources for RuntimeDomainDrainSources<'_> {
             if &ingestor.key().entity.domain != self.domain {
                 continue;
             }
-            let stopped_admitting = match self.runtime.inner.ingestor_quiescence.get(ingestor.key())
-            {
-                Some(control) => control.is_quiesced(),
-                None => false,
-            };
-            if !stopped_admitting {
+            if !self.runtime.ingestor_has_stopped_admitting(ingestor.key()) {
                 LocalDomainDrainStatus::tally(&mut admitting, 1);
             }
         }
@@ -403,6 +410,8 @@ struct OneRelayAndNode {
     relay: DomainNodeRef,
     fanout: RelayConsumerFanout,
     counters: Arc<NodeQuiesceCounters>,
+    /// The node's quiesce control, where the node is an ingestor.
+    ingestor: Option<Arc<IngestorQuiesceControl>>,
 }
 
 #[cfg(all(test, any(feature = "shuttle", feature = "loom")))]
@@ -416,6 +425,16 @@ impl OneRelayAndNode {
             ),
             fanout: RelayConsumerFanout::with_capacity(NonZeroUsize::MIN),
             counters: Arc::new(NodeQuiesceCounters::default()),
+            ingestor: None,
+        }
+    }
+
+    /// The same relay behind an ingestor that reads through `control`.
+    #[cfg(feature = "loom")]
+    fn behind_ingestor(control: Arc<IngestorQuiesceControl>) -> Self {
+        Self {
+            ingestor: Some(control),
+            ..Self::new()
         }
     }
 
@@ -470,7 +489,10 @@ impl LocalDomainDrainSources for OneRelayAndNode {
     }
 
     fn admitting_ingestors(&self) -> usize {
-        0
+        match &self.ingestor {
+            Some(control) if !control.has_stopped_admitting() => 1,
+            Some(_) | None => 0,
+        }
     }
 
     fn active_generators(&self) -> usize {

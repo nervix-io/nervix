@@ -6,12 +6,156 @@ which tells the parts when a branch starts or ends.
 
 A record stays in the same parametrization and partition between its entry point and the
 reingestor or emitter that ends the branch. A reingestor can enter a different parametrization by
-computing its destination key, or send the record onward unparametrized. The registry compares the
-destination parametrizer with every input relay's parametrizer. The scheduler can place the units that
-serve a partition on different cluster nodes.
+computing its destination key, or send the record onward unparametrized. An emitter is not a part
+of any branch: the rows it receives have left their branch, so it keeps no branch state and follows
+no decision of the parametrizer partition, and a branch's removal never discards rows it holds.
+The registry compares the destination parametrizer with every input relay's parametrizer. The
+scheduler can place the units that serve a partition on different cluster nodes.
+[Partitioned Branches](partitioned-branches.md) describes how keys are divided into partitions and
+how each partition runs.
+
+A change of a direct parametrizer's partition count keeps one partition holding each branch at
+every moment while keys move. A key the new count places elsewhere stays with the unit that held it
+until the unit of its new partition claims it, which a record of the key or an offer of the holding
+unit starts, and the parametrizer's epoch keeps its transition
+while any unit still holds, claims or parks a key outside its partition. The leader retires the
+transition as soon as the nodes that run the parametrizer's keyed units answer that none does, as
+[Changing The Partition Count](relay.md#changing-the-partition-count) describes. The owner of each
+partition then drops everything it kept for the transition. [Partition
+transitions and key claims](data-plane-concurrency.md#partition-transitions-and-key-claims)
+describes how a key moves.
+
+The partition's owner tells every node that follows the partition about each branch it creates or
+removes, and it answers the request that caused the change only after that. A node that misses such
+news gets the complete table of branches instead, so no node goes on with a branch the partition
+removed. When the node was out of reach, its return alone brings it the table, as soon as the owner
+can reach it again. When the node restarted or the request ended too early, the owner's next answer
+brings it the table, or else the owner's next regular look at its partition.
+[Parametrizer Partition Decisions](interconnect.md#parametrizer-partition-decisions) describes how
+the news travels.
+
+A node can't always tell that it missed something. A server that was paused, for example, does not
+know that it stood still. If the branch `beta` began meanwhile, and the server then takes over a
+window that holds rows of `beta`, its own table doesn't name `beta`. So a unit that restored
+branches asks the partition's owner first whether that table is current:
+
+- Until the owner has confirmed the table, no restored branch ends because the table doesn't name
+  it. The branch waits with its state, as it does on a node that has no table yet.
+- Until then nobody on the node lists the partition's branches by that table either.
+  `SHOW ... STATE`, `DELETE ... STATE` and `UPDATE ... STATE` wait for the owner's answer, so none
+  of them leaves the rows of `beta` out.
+- A node that missed something gets the owner's table with the answer. `beta` goes on with its rows,
+  and a branch that ended while the node was away ends there too, together with its state.
+- An owner that itself goes on from an older copy of its registry decides by that copy. A branch
+  the copy lacks ends, as [Window Acknowledgements And
+  Recovery](processors.md#window-acknowledgements-and-recovery) describes for a window.
+
+A relay that keeps materialized state can meet the same problem with a single record. Suppose its
+server has lost contact with the partition's owner, and the branch `beta` begins. A third server
+that still reaches both delivers the first record of `beta`. The relay keeps the record, so nothing
+is lost while the owner is away. From then on `SHOW ... STATE`, `DELETE ... STATE` and `UPDATE ...
+STATE` of that partition wait on the server for the owner's answer as well, so none of them leaves
+the record of `beta` out.
+
+While a partition count changes, the owner's answer also helps a unit to tell a branch that it has
+claimed from an outdated copy of it, as [Settling an installed
+claim](data-plane-concurrency.md#settling-an-installed-claim) describes.
+
+A planned move gives a partition to another cluster node, as when a node is drained. The next owner
+starts from a copy of the partition's registry. From that copy to the end of the move the owner
+decides about no branch, so the next owner misses no decision. A key that first appears meanwhile
+waits with its record where the record came in. Its branch begins at the next owner, or at the same
+owner when the move is given up. Records of the partition's known keys wait as well. [Moving a
+parametrizer partition](data-plane-concurrency.md#moving-a-parametrizer-partition) describes who
+waits and what ends the wait.
+
+A replica promoted in place of a partition's owner keeps only the branches its copy of the
+partition's registry names, and the parts of every other branch end with their state. So the owner
+stores its registry and offers it to its replicas as it creates branches, at most once every
+`--runtime-state-publication-interval`, as [Naming a new branch to its
+replicas](data-plane-concurrency.md#naming-a-new-branch-to-its-replicas) describes. A registry
+belongs to the time in which its owner owned the partition, also one that an owner stores after
+another node replaced it. An owner that comes back as a replica therefore takes its successor's
+registry, as [When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone) describes.
+
+Before a route of an entry point or a processor unit takes a record, it asks the partition's owner
+about the record's branch: the route has the owner place the key, and both tell the owner that the
+branch is active. While they run, they ask until the owner answers, however long the owner is away,
+because only the owner decides whether the branch lives.
+
+A processor unit and a reingestor's route always end when their node takes the domain down, whether
+or not the owner answers. The node removes the domain's plan before it ends them, and without the
+plan it no longer knows whom to ask. What is stopping then asks no longer. The branch table its own
+node holds decides instead, and the node keeps that table until all of the domain's units and routes
+have ended:
+
+- A record whose branch the table names runs in that branch.
+- A record whose branch the table does not name is refused, never dropped, so its source sends it
+  again.
+
+What a unit runs this late can still be refused by the relay behind it, which ends in the same
+teardown. [Saving What The Node Holds](shutdown.md#saving-what-the-node-holds) tells what becomes of
+such a record.
+
+The routes of an ingestor end while the plan is still there. Such a route still asks the owner, but
+it does not go on asking: when its question fails, or the owner rests for a planned move, the table
+decides as well.
+
+A route that ends in a change of a running domain keeps asking, and waits for a planned move of the
+partition to end, since such a change refuses nothing the domain accepted. It turns to the table
+only when the owner's node has left the cluster or [runs no
+graph](control-plane.md#a-node-that-runs-no-graph), or its own node's transport has stopped: no
+answer can come then, and the change that waits for the route is what installs the owner's
+successor. That is also true when a move of the partition was committed after the change that ends
+the route, but then the former owner still answers, with a refusal, and the route goes on asking it
+until its node leaves the cluster. [Let a server finish dropping an ingestor after a partition moved
+meanwhile](https://app.clickup.com/t/1k5v1m797r2) closes this gap.
+
+A processor unit that hands its work over to another node, or whose processor is dropped, keeps
+asking as well. But it waits for no planned move, because its node may install the partition's next
+owner only once the unit has ended. If the owner refuses the unit's report, because it rests or
+another owner took its place, or if the owner's node has left the cluster or runs no graph, the
+record runs in the branch the table names, and the branch's idle time runs on from the activity the
+owner recorded last.
 
 The
 [repository rule](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#a-branch-owns-its-runtime)
 defines the ownership and partition contracts.
 [Architecture Rules And The Debt Ratchet](architecture-enforcement.md) describes their enforcement
 during the move to branch-owned runtime.
+
+## The Branch Table
+
+Each partition keeps its branches in one table. The partition's owner holds the table that decides,
+and every other node that runs parts of the partition holds one that follows it. The table links its
+branches in two ways. Hashing leads from a key to its branch, which is how a record finds its
+branch, and a sorted order leads from one key to the next, which is how a [state
+read](state-inspection.md#the-order-of-a-read) walks the table from any key on. Only the table's own
+operations change the two, and each of them changes both, so a branch never stands in one and is
+missing from the other. No other index and no list of keys stands beside the table.
+
+Keys sort by their real values, field by field in the order the key schema declares them. With a key
+of `(tenant STRING, user_id I64)`, all branches of tenant `acme` lie together, and among them user 9
+stands before user 10. So a read of one tenant, or of a range of its users, goes straight to the
+first of those branches and stops behind the last. Each field compares the way a
+[reorderer](processors.md#reorderer) compares it: numbers by their value, decimals included, texts
+by their UTF-8 bytes, times by their instant and lists element by element.
+
+Two different keys never share a place, even when all their values compare equal. One instant
+written with two offsets makes two keys, and so do `0.0` and `-0.0`. They stand next to each other.
+
+The order only says where a branch stands. Which branch a full partition evicts, and when an idle
+one expires, is still decided by the partition's registry, which keeps the branches in the order of
+their last use.
+
+A table is never changed in place. Each change makes a new version, which shares every other entry
+with the one before. So a page of a state read takes the version of that moment and walks it
+undisturbed while records arrive and branches come and go. The owner's own node reads the owner's
+table and keeps no second one. A node that follows the partition applies a change to the version the
+change was made from, and takes the complete table when it missed one.
+
+Finding a branch compares its key with one key of the table at most, except where the hashes of two
+keys are equal, however many branches the partition has. For the sorted order, a key's values become
+bytes that sort the same way, so putting a branch into its place compares plain bytes, about 17
+times among 100,000 branches. `just bench-branch-table` measures how long it takes to find, add and
+expire a branch, and how much memory one takes.

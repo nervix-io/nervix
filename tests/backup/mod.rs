@@ -26,11 +26,12 @@ use crate::common::{
 };
 
 mod branch_keys;
-mod branch_state;
+pub(crate) mod branch_state;
 mod cleanup;
 mod cli_lifecycle;
 pub(crate) mod client_inspection;
 pub(crate) mod console;
+mod copy_order;
 mod cut_diagnostics;
 mod delivery;
 mod fidelity;
@@ -93,7 +94,7 @@ const _: () = assert!(
 const MODELS_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// Where a scenario's archive named `name` lives.
-fn archive_path(world: &mut ScenarioWorld, name: &str) -> PathBuf {
+pub(crate) fn archive_path(world: &mut ScenarioWorld, name: &str) -> PathBuf {
     let name = expand_placeholders(world, name);
     let directory = world.backup_directory.get_or_insert_with(|| {
         tempfile::Builder::new()

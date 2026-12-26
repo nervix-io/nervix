@@ -118,6 +118,33 @@ impl ScriptedServer {
         self.greet(max_payload).await
     }
 
+    /// Accepts the client's next connection and greets it with a `max_payload` of `max_payload`
+    /// bytes, then reads until the client ends the connection. Returns what the client sent,
+    /// which is nothing when it refuses the server before it logs in. The server keeps its port.
+    pub(crate) async fn announce(&self, max_payload: usize) -> Vec<u8> {
+        let (stream, _) = self
+            .listener
+            .accept()
+            .await
+            .expect("the client connects to the scripted server");
+        let (mut read, mut write) = stream.into_split();
+        let info = serde_json::json!({
+            "server_id": "scripted",
+            "max_payload": max_payload,
+            "proto": 1,
+            "headers": true,
+        });
+        write
+            .write_all(format!("INFO {info}\r\n").as_bytes())
+            .await
+            .expect("the scripted server greets its client");
+        let mut sent = Vec::new();
+        read.read_to_end(&mut sent)
+            .await
+            .expect("the scripted server reads until its client ends the connection");
+        sent
+    }
+
     /// Goes down without giving up its port: every connection a client opens from now on ends
     /// before the server greets it, until [`DownServer::come_back`].
     pub(crate) fn go_down(self) -> DownServer {
@@ -459,6 +486,27 @@ impl ScriptedConnection {
         message.extend_from_slice(reply.as_bytes());
         message.extend_from_slice(b"\r\n");
         self.send(&message).await;
+    }
+
+    /// Sends an updated `INFO` announcing a `max_payload` of `max_payload` bytes on the open
+    /// connection, as a server whose limit changed.
+    pub(crate) async fn announce(&mut self, max_payload: usize) {
+        let info = serde_json::json!({
+            "server_id": "scripted",
+            "max_payload": max_payload,
+            "proto": 1,
+            "headers": true,
+        });
+        self.send(format!("INFO {info}\r\n").as_bytes()).await;
+    }
+
+    /// Sends only the size line of a message of `payload` bytes, on a subject the client does not
+    /// subscribe to, as a server whose next message exceeds the client's limit. Returns the line's
+    /// length without its terminator.
+    pub(crate) async fn send_message_line(&mut self, payload: usize) -> usize {
+        let line = format!("MSG _SCRIPTED.unsubscribed 1 {payload}");
+        self.send(format!("{line}\r\n").as_bytes()).await;
+        line.len()
     }
 
     /// Ends the connection, as a server that went down.

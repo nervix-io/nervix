@@ -11,7 +11,7 @@ import org.junit.jupiter.api.Test;
 public final class VocabularyTests {
     @Test
     void everyEnumerationKeepsItsMembersAndCodes() {
-        assertArrayEquals(new Nervix.InspectionRejection[] { Nervix.InspectionRejection.UNKNOWN_ENTITY, Nervix.InspectionRejection.NOT_MATERIALIZED, Nervix.InspectionRejection.INVALID_SELECTION, Nervix.InspectionRejection.INVALID_LIMIT, Nervix.InspectionRejection.STALE_CONTINUATION, Nervix.InspectionRejection.OWNER_UNAVAILABLE, Nervix.InspectionRejection.NOT_READY, Nervix.InspectionRejection.DEADLINE, Nervix.InspectionRejection.REPLY_TOO_LARGE }, Nervix.InspectionRejection.values());
+        assertArrayEquals(new Nervix.InspectionRejection[] { Nervix.InspectionRejection.UNKNOWN_ENTITY, Nervix.InspectionRejection.NOT_MATERIALIZED, Nervix.InspectionRejection.INVALID_SELECTION, Nervix.InspectionRejection.INVALID_LIMIT, Nervix.InspectionRejection.STALE_CONTINUATION, Nervix.InspectionRejection.OWNER_UNAVAILABLE, Nervix.InspectionRejection.NOT_READY, Nervix.InspectionRejection.DEADLINE, Nervix.InspectionRejection.REPLY_TOO_LARGE, Nervix.InspectionRejection.UNKNOWN_TABLE, Nervix.InspectionRejection.UNKNOWN_COLUMN, Nervix.InspectionRejection.INVALID_CONDITION }, Nervix.InspectionRejection.values());
         assertEquals(1, Nervix.InspectionRejection.UNKNOWN_ENTITY.code());
         assertEquals(2, Nervix.InspectionRejection.NOT_MATERIALIZED.code());
         assertEquals(3, Nervix.InspectionRejection.INVALID_SELECTION.code());
@@ -21,6 +21,15 @@ public final class VocabularyTests {
         assertEquals(7, Nervix.InspectionRejection.NOT_READY.code());
         assertEquals(8, Nervix.InspectionRejection.DEADLINE.code());
         assertEquals(9, Nervix.InspectionRejection.REPLY_TOO_LARGE.code());
+        assertEquals(10, Nervix.InspectionRejection.UNKNOWN_TABLE.code());
+        assertEquals(11, Nervix.InspectionRejection.UNKNOWN_COLUMN.code());
+        assertEquals(12, Nervix.InspectionRejection.INVALID_CONDITION.code());
+        assertArrayEquals(new Nervix.InspectionColumnScope[] { Nervix.InspectionColumnScope.PARTITION, Nervix.InspectionColumnScope.BRANCH, Nervix.InspectionColumnScope.STATE, Nervix.InspectionColumnScope.ORDERING_KEY, Nervix.InspectionColumnScope.CORRELATION_KEY }, Nervix.InspectionColumnScope.values());
+        assertEquals(1, Nervix.InspectionColumnScope.PARTITION.code());
+        assertEquals(2, Nervix.InspectionColumnScope.BRANCH.code());
+        assertEquals(3, Nervix.InspectionColumnScope.STATE.code());
+        assertEquals(4, Nervix.InspectionColumnScope.ORDERING_KEY.code());
+        assertEquals(5, Nervix.InspectionColumnScope.CORRELATION_KEY.code());
         assertArrayEquals(new Nervix.InspectionStage[] { Nervix.InspectionStage.LIVE, Nervix.InspectionStage.STORED }, Nervix.InspectionStage.values());
         assertEquals(1, Nervix.InspectionStage.LIVE.code());
         assertEquals(2, Nervix.InspectionStage.STORED.code());
@@ -58,6 +67,23 @@ public final class VocabularyTests {
         assertEquals(1, Nervix.StopCutReason.ENFORCEMENT.code());
         assertEquals(2, Nervix.StopCutReason.NOT_SAVED_YET.code());
         assertEquals(3, Nervix.StopCutReason.SESSION_ENDED.code());
+        assertArrayEquals(new Nervix.StateChangeOperation[] { Nervix.StateChangeOperation.DELETE, Nervix.StateChangeOperation.UPDATE }, Nervix.StateChangeOperation.values());
+        assertEquals(1, Nervix.StateChangeOperation.DELETE.code());
+        assertEquals(2, Nervix.StateChangeOperation.UPDATE.code());
+        assertArrayEquals(new Nervix.PartitionChangeOutcome[] { Nervix.PartitionChangeOutcome.APPLIED, Nervix.PartitionChangeOutcome.CANCELLED, Nervix.PartitionChangeOutcome.FAILED }, Nervix.PartitionChangeOutcome.values());
+        assertEquals(1, Nervix.PartitionChangeOutcome.APPLIED.code());
+        assertEquals(2, Nervix.PartitionChangeOutcome.CANCELLED.code());
+        assertEquals(3, Nervix.PartitionChangeOutcome.FAILED.code());
+        assertArrayEquals(new Nervix.StateChangeCancellation[] { Nervix.StateChangeCancellation.REQUESTED, Nervix.StateChangeCancellation.LIMIT_PASSED, Nervix.StateChangeCancellation.TARGET_CHANGED }, Nervix.StateChangeCancellation.values());
+        assertEquals(1, Nervix.StateChangeCancellation.REQUESTED.code());
+        assertEquals(2, Nervix.StateChangeCancellation.LIMIT_PASSED.code());
+        assertEquals(3, Nervix.StateChangeCancellation.TARGET_CHANGED.code());
+        assertArrayEquals(new Nervix.StateChangeFailure[] { Nervix.StateChangeFailure.CONDITION_FAILED, Nervix.StateChangeFailure.ROWS_TOO_LARGE, Nervix.StateChangeFailure.INTERRUPTED, Nervix.StateChangeFailure.REFUSED, Nervix.StateChangeFailure.ASSIGNMENT_FAILED }, Nervix.StateChangeFailure.values());
+        assertEquals(1, Nervix.StateChangeFailure.CONDITION_FAILED.code());
+        assertEquals(2, Nervix.StateChangeFailure.ROWS_TOO_LARGE.code());
+        assertEquals(3, Nervix.StateChangeFailure.INTERRUPTED.code());
+        assertEquals(4, Nervix.StateChangeFailure.REFUSED.code());
+        assertEquals(5, Nervix.StateChangeFailure.ASSIGNMENT_FAILED.code());
         assertArrayEquals(new Nervix.CellState[] {
             Nervix.CellState.VALUE, Nervix.CellState.NULL, Nervix.CellState.REDACTED
         }, Nervix.CellState.values());
@@ -72,7 +98,7 @@ public final class VocabularyTests {
         assertEquals(2, Nervix.TlsRequirement.REQUIRED.code());
 
         assertArrayEquals(new Nervix.FieldType[] {
-            Nervix.FieldType.U8, Nervix.FieldType.I8, Nervix.FieldType.U16, Nervix.FieldType.I16, Nervix.FieldType.U32, Nervix.FieldType.I32, Nervix.FieldType.U64, Nervix.FieldType.I64, Nervix.FieldType.F32, Nervix.FieldType.F64, Nervix.FieldType.BOOL, Nervix.FieldType.STRING, Nervix.FieldType.BYTES, Nervix.FieldType.DATETIME, Nervix.FieldType.FIXED_LIST, Nervix.FieldType.LIST, Nervix.FieldType.DURATION
+            Nervix.FieldType.U8, Nervix.FieldType.I8, Nervix.FieldType.U16, Nervix.FieldType.I16, Nervix.FieldType.U32, Nervix.FieldType.I32, Nervix.FieldType.U64, Nervix.FieldType.I64, Nervix.FieldType.F32, Nervix.FieldType.F64, Nervix.FieldType.BOOL, Nervix.FieldType.STRING, Nervix.FieldType.BYTES, Nervix.FieldType.DATETIME, Nervix.FieldType.FIXED_LIST, Nervix.FieldType.LIST, Nervix.FieldType.DURATION, Nervix.FieldType.DECIMAL
         }, Nervix.FieldType.values());
         assertEquals(1, Nervix.FieldType.U8.code());
         assertEquals(2, Nervix.FieldType.I8.code());
@@ -91,6 +117,7 @@ public final class VocabularyTests {
         assertEquals(15, Nervix.FieldType.FIXED_LIST.code());
         assertEquals(16, Nervix.FieldType.LIST.code());
         assertEquals(17, Nervix.FieldType.DURATION.code());
+        assertEquals(18, Nervix.FieldType.DECIMAL.code());
 
         assertArrayEquals(new Nervix.Part[] {
             Nervix.Part.ROWS, Nervix.Part.BRANCH
@@ -165,6 +192,14 @@ public final class VocabularyTests {
         assertEquals(5, Nervix.RestorationCause.UNAVAILABLE.code());
         assertEquals(6, Nervix.RestorationCause.REJECTED.code());
         assertEquals(7, Nervix.RestorationCause.FAILED.code());
+
+        assertArrayEquals(new Nervix.RestorationWait[] {
+            Nervix.RestorationWait.ANNOUNCEMENT, Nervix.RestorationWait.TRANSACTION_END, Nervix.RestorationWait.REQUEST_ANSWERED, Nervix.RestorationWait.RETRY
+        }, Nervix.RestorationWait.values());
+        assertEquals(1, Nervix.RestorationWait.ANNOUNCEMENT.code());
+        assertEquals(2, Nervix.RestorationWait.TRANSACTION_END.code());
+        assertEquals(3, Nervix.RestorationWait.REQUEST_ANSWERED.code());
+        assertEquals(4, Nervix.RestorationWait.RETRY.code());
 
         assertArrayEquals(new Nervix.ClockEndReason[] {
             Nervix.ClockEndReason.DOMAIN_REMOVED
@@ -244,11 +279,11 @@ public final class VocabularyTests {
         assertEquals(7, Nervix.ReopenReason.REFUSED.code());
 
         assertArrayEquals(new Nervix.SubmissionResult[] {
-            Nervix.SubmissionResult.NOT_ADMITTED, Nervix.SubmissionResult.COMPLETED, Nervix.SubmissionResult.PROCESSING_FAILED, Nervix.SubmissionResult.OUTCOME_UNKNOWN
+            Nervix.SubmissionResult.NOT_ADMITTED, Nervix.SubmissionResult.COMPLETED, Nervix.SubmissionResult.ROW_OUTCOMES, Nervix.SubmissionResult.OUTCOME_UNKNOWN
         }, Nervix.SubmissionResult.values());
         assertEquals(1, Nervix.SubmissionResult.NOT_ADMITTED.code());
         assertEquals(2, Nervix.SubmissionResult.COMPLETED.code());
-        assertEquals(3, Nervix.SubmissionResult.PROCESSING_FAILED.code());
+        assertEquals(3, Nervix.SubmissionResult.ROW_OUTCOMES.code());
         assertEquals(4, Nervix.SubmissionResult.OUTCOME_UNKNOWN.code());
 
         assertArrayEquals(new Nervix.SubmissionRefusal[] {
@@ -273,16 +308,20 @@ public final class VocabularyTests {
         assertEquals(7, Nervix.BatchDefect.TOO_LARGE.code());
         assertEquals(8, Nervix.BatchDefect.INVALID_DATA.code());
 
-        assertArrayEquals(new Nervix.ProcessingFailure[] {
-            Nervix.ProcessingFailure.ACK_TIMED_OUT, Nervix.ProcessingFailure.REJECTED
-        }, Nervix.ProcessingFailure.values());
-        assertEquals(1, Nervix.ProcessingFailure.ACK_TIMED_OUT.code());
-        assertEquals(2, Nervix.ProcessingFailure.REJECTED.code());
+        assertArrayEquals(new Nervix.SubmissionRowResult[] {
+            Nervix.SubmissionRowResult.ACK_TIMED_OUT, Nervix.SubmissionRowResult.REJECTED, Nervix.SubmissionRowResult.INTERRUPTED
+        }, Nervix.SubmissionRowResult.values());
+        assertEquals(1, Nervix.SubmissionRowResult.ACK_TIMED_OUT.code());
+        assertEquals(2, Nervix.SubmissionRowResult.REJECTED.code());
+        assertEquals(3, Nervix.SubmissionRowResult.INTERRUPTED.code());
+        var row = new Nervix.SubmissionRow(7, Nervix.SubmissionRowResult.REJECTED, "row rejected");
+        assertEquals(7, row.row());
+        assertEquals(Nervix.SubmissionRowResult.REJECTED, row.result());
+        assertEquals("row rejected", row.message());
 
         assertArrayEquals(new Nervix.Uncertainty[] {
-            Nervix.Uncertainty.INTERRUPTED, Nervix.Uncertainty.OWNER_LOST, Nervix.Uncertainty.SESSION_LOST
+            Nervix.Uncertainty.OWNER_LOST, Nervix.Uncertainty.SESSION_LOST
         }, Nervix.Uncertainty.values());
-        assertEquals(1, Nervix.Uncertainty.INTERRUPTED.code());
         assertEquals(2, Nervix.Uncertainty.OWNER_LOST.code());
         assertEquals(3, Nervix.Uncertainty.SESSION_LOST.code());
 
@@ -301,7 +340,7 @@ public final class VocabularyTests {
         assertEquals(2, Nervix.CompletionKind.LOCAL_DIRECTORY_LOOKUP.code());
 
         assertArrayEquals(new Nervix.FailureKind[] {
-            Nervix.FailureKind.INVALID_ARGUMENT, Nervix.FailureKind.CONNECT, Nervix.FailureKind.TRANSPORT, Nervix.FailureKind.UNCERTAIN, Nervix.FailureKind.REJECTED, Nervix.FailureKind.DEADLINE, Nervix.FailureKind.CANCELLED, Nervix.FailureKind.OVERFLOW, Nervix.FailureKind.PROTOCOL, Nervix.FailureKind.TYPE, Nervix.FailureKind.CLOSED, Nervix.FailureKind.INTERRUPTED, Nervix.FailureKind.REOPEN_REQUIRED
+            Nervix.FailureKind.INVALID_ARGUMENT, Nervix.FailureKind.CONNECT, Nervix.FailureKind.TRANSPORT, Nervix.FailureKind.UNCERTAIN, Nervix.FailureKind.REJECTED, Nervix.FailureKind.DEADLINE, Nervix.FailureKind.CANCELLED, Nervix.FailureKind.OVERFLOW, Nervix.FailureKind.PROTOCOL, Nervix.FailureKind.TYPE, Nervix.FailureKind.CLOSED, Nervix.FailureKind.INTERRUPTED, Nervix.FailureKind.REOPEN_REQUIRED, Nervix.FailureKind.FATAL
         }, Nervix.FailureKind.values());
         assertEquals(1, Nervix.FailureKind.INVALID_ARGUMENT.code());
         assertEquals(2, Nervix.FailureKind.CONNECT.code());
@@ -316,6 +355,7 @@ public final class VocabularyTests {
         assertEquals(11, Nervix.FailureKind.CLOSED.code());
         assertEquals(12, Nervix.FailureKind.INTERRUPTED.code());
         assertEquals(13, Nervix.FailureKind.REOPEN_REQUIRED.code());
+        assertEquals(14, Nervix.FailureKind.FATAL.code());
 
     }
 
@@ -339,10 +379,24 @@ public final class VocabularyTests {
         var level = new Nervix.FieldLevel(Nervix.FieldType.FIXED_LIST, 2);
         assertEquals(Nervix.FieldType.FIXED_LIST, level.type());
         assertEquals(2, level.length());
-        var failure = new Nervix.RestorationFailure(Nervix.RestorationCause.UNAVAILABLE, "unavailable", 10);
+        assertNull(level.digits());
+        var digits = new Nervix.Digits(10, 2);
+        assertEquals(10, digits.precision());
+        assertEquals(2, digits.scale());
+        assertEquals(16, digits.width());
+        assertEquals(32, new Nervix.Digits(40, 4).width());
+        var decimal = new Nervix.FieldLevel(Nervix.FieldType.DECIMAL, 0, digits);
+        assertEquals(digits, decimal.digits());
+        // Only a DECIMAL level names digits, and a DECIMAL level always does.
+        assertThrows(IllegalArgumentException.class, () -> new Nervix.FieldLevel(Nervix.FieldType.DECIMAL, 0));
+        assertThrows(IllegalArgumentException.class, () -> new Nervix.FieldLevel(Nervix.FieldType.U8, 0, digits));
+        var failure = new Nervix.RestorationFailure(Nervix.RestorationCause.UNAVAILABLE, "unavailable", Nervix.RestorationWait.RETRY, 10L);
         assertEquals(Nervix.RestorationCause.UNAVAILABLE, failure.cause());
         assertEquals("unavailable", failure.message());
-        assertEquals(10, failure.waitNanos());
+        assertEquals(Nervix.RestorationWait.RETRY, failure.restorationWait());
+        assertEquals(10L, failure.retryAfterNanos());
+        var announced = new Nervix.RestorationFailure(Nervix.RestorationCause.UNAVAILABLE, "unavailable", Nervix.RestorationWait.ANNOUNCEMENT, null);
+        assertNull(announced.retryAfterNanos());
         var diagnostic = new Nervix.Diagnostic("expected a statement", new long[] {0, 1});
         assertEquals("expected a statement", diagnostic.message());
         assertArrayEquals(new long[] {0, 1}, diagnostic.span());
@@ -379,6 +433,39 @@ public final class VocabularyTests {
         assertEquals(Nervix.StopEnding.ENFORCED_BY_OPERATOR, stop.ending());
         assertEquals("reference", stop.enforcingRequest());
         assertEquals(List.of(stopped, missing), stop.nodes());
+        var changed = new Nervix.PartitionStateChange(
+            1L, 4, 3, -1L, 2, Nervix.PartitionChangeOutcome.FAILED, null, Nervix.StateChangeFailure.CONDITION_FAILED);
+        assertEquals(1L, changed.partition());
+        assertEquals(4, changed.branchesExamined());
+        assertEquals(3, changed.branchesChanged());
+        assertEquals("18446744073709551615", Long.toUnsignedString(changed.rowsChanged()));
+        assertEquals(2, changed.rowsInFlight());
+        assertEquals(Nervix.PartitionChangeOutcome.FAILED, changed.outcome());
+        assertNull(changed.cancellation());
+        assertEquals(Nervix.StateChangeFailure.CONDITION_FAILED, changed.failure());
+        var fingerprint = new byte[32];
+        var failed = new Nervix.FailedBranchChange(1L, fingerprint, Nervix.StateChangeFailure.CONDITION_FAILED);
+        assertEquals(1L, failed.partition());
+        assertSame(fingerprint, failed.branch());
+        assertEquals(Nervix.StateChangeFailure.CONDITION_FAILED, failed.failure());
+        var stateChange = new Nervix.StateChangeReport(
+            "DEDUPLICATOR", "seen", "keys", Nervix.StateChangeOperation.DELETE, List.of(changed), List.of(failed), 7);
+        assertEquals("DEDUPLICATOR", stateChange.entityKind());
+        assertEquals("seen", stateChange.entity());
+        assertEquals("keys", stateChange.table());
+        assertEquals(Nervix.StateChangeOperation.DELETE, stateChange.operation());
+        assertEquals(List.of(changed), stateChange.partitions());
+        assertEquals(List.of(failed), stateChange.failedBranches());
+        assertEquals(7, stateChange.failedBranchesNotShown());
+        var refused = new Nervix.RefusedGraphs(43, "orders", "relay 'paid' names no schema");
+        assertEquals(43, refused.revision());
+        assertEquals("orders", refused.domain());
+        assertEquals("relay 'paid' names no schema", refused.reason());
+        var status = new Nervix.ClusterStatus("node-3", null, refused, "{}");
+        assertEquals("node-3", status.node());
+        assertNull(status.loadedRevision());
+        assertEquals(refused, status.refused());
+        assertEquals("{}", status.json());
         var mapping = new Nervix.PacedClock(1, 100, 10, 1000, 2000, 2.0);
         assertEquals(1, mapping.generation());
         assertEquals(100, mapping.periodNanos());
@@ -489,6 +576,13 @@ public final class VocabularyTests {
         {
             Nervix.ClientException failure = new Nervix.ReopenRequiredException("cause", "execution", Nervix.OpenRefusal.DOMAIN_STOPPED.code());
             assertEquals(Nervix.FailureKind.REOPEN_REQUIRED, failure.kind());
+            assertEquals("cause", failure.getMessage());
+            assertEquals("execution", failure.executionReference());
+            assertEquals(Nervix.OpenRefusal.DOMAIN_STOPPED, failure.openRefusal());
+        }
+        {
+            Nervix.ClientException failure = new Nervix.FatalException("cause", "execution", Nervix.OpenRefusal.DOMAIN_STOPPED.code());
+            assertEquals(Nervix.FailureKind.FATAL, failure.kind());
             assertEquals("cause", failure.getMessage());
             assertEquals("execution", failure.executionReference());
             assertEquals(Nervix.OpenRefusal.DOMAIN_STOPPED, failure.openRefusal());

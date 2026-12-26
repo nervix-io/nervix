@@ -18,7 +18,7 @@ use std::time::Duration;
 use arch_into::ArchInto as _;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{
-    DomainClockRestorationCause, SubscriptionEvent, SubscriptionRestorationCause,
+    DomainClockRestorationCause, RestorationWait, SubscriptionEvent, SubscriptionRestorationCause,
     wire::{CellView, CellsView, RowBatchView, SubscriptionEndReason},
 };
 use nervix_models::{ParseAsType, SchemaField};
@@ -106,6 +106,49 @@ impl From<DomainClockRestorationCause> for RestorationCause {
             DomainClockRestorationCause::Rejected(_) => Self::Rejected,
             DomainClockRestorationCause::Failed => Self::Failed,
         }
+    }
+}
+
+/// What a restoration the session refused for now waits for before the library sends it again,
+/// with its stable values. Only [`Self::Retry`] has a length, which
+/// [`declared_retry`] reads; every other wait ends at its event. A clock's restoration never waits
+/// for `Announcement`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum RestorationWaitKind {
+    /// The server announces when the cause of the refusal has passed.
+    Announcement = 1,
+    /// The session's transaction ends.
+    TransactionEnd = 2,
+    /// One of the session's requests in flight has its terminal reply.
+    RequestAnswered = 3,
+    /// Nothing announces the cause's end: the library sends the restoration again after a declared
+    /// retry.
+    Retry = 4,
+}
+
+impl From<RestorationWait> for RestorationWaitKind {
+    fn from(wait: RestorationWait) -> Self {
+        match wait {
+            RestorationWait::Announcement => Self::Announcement,
+            RestorationWait::TransactionEnd => Self::TransactionEnd,
+            RestorationWait::RequestAnswered => Self::RequestAnswered,
+            RestorationWait::Retry { .. } => Self::Retry,
+        }
+    }
+}
+
+/// How long the library waits before it sends a restoration again, when `wait` is a declared
+/// retry. A wait for an event has no length, and reading one is a type failure.
+pub fn declared_retry(wait: RestorationWait) -> Result<Duration, Failure> {
+    match wait {
+        RestorationWait::Retry { after } => Ok(after),
+        RestorationWait::Announcement
+        | RestorationWait::TransactionEnd
+        | RestorationWait::RequestAnswered => Err(Failure::new(
+            FailureKind::Type,
+            "the restoration waits for an event, not a declared retry",
+        )),
     }
 }
 
@@ -311,10 +354,20 @@ impl Event {
         }
     }
 
-    /// How long the client will wait before its next restoration attempt.
+    /// What the client waits for before its next restoration attempt.
+    pub fn restoration_wait(&self) -> Result<RestorationWaitKind, Failure> {
+        Ok(RestorationWaitKind::from(self.restoration_failure_wait()?))
+    }
+
+    /// How long the client waits before its next restoration attempt, when it waits for a declared
+    /// retry.
     pub fn restoration_retry_after(&self) -> Result<Duration, Failure> {
+        declared_retry(self.restoration_failure_wait()?)
+    }
+
+    fn restoration_failure_wait(&self) -> Result<RestorationWait, Failure> {
         match &self.event {
-            SubscriptionEvent::RestorationFailed(failure) => Ok(failure.retry_after),
+            SubscriptionEvent::RestorationFailed(failure) => Ok(failure.wait),
             _ => Err(Failure::new(
                 FailureKind::Type,
                 "the event carries no restoration failure",
@@ -346,9 +399,20 @@ impl Event {
 
     /// The cells of `part` and the type of `column` within it, after checking the column exists.
     fn column(&self, part: Part, column: usize) -> Result<(PartCells<'_>, FieldType), Failure> {
+        let (cells, ty) = self.typed_column(part, column)?;
+        Ok((cells, FieldType::from(&ty)))
+    }
+
+    /// The cells of `part` and the complete type of `column` within it, after checking the column
+    /// exists.
+    fn typed_column(
+        &self,
+        part: Part,
+        column: usize,
+    ) -> Result<(PartCells<'_>, ParseAsType), Failure> {
         let rows = self.rows()?;
         let schema = Schema::new(rows.schema.clone());
-        let field_type = FieldType::from(&schema.field(part, column)?.ty);
+        let field_type = schema.field(part, column)?.ty.clone();
         let batch = rows.rows.batch();
         let cells = match part {
             Part::Rows => PartCells::Rows(batch),
@@ -393,11 +457,14 @@ impl Event {
 
     /// The bytes a fixed-width column takes in native byte order: one width per cell.
     pub fn fixed_len(&self, part: Part, column: usize) -> Result<usize, Failure> {
-        let (cells, field_type) = self.column(part, column)?;
-        let Some(width) = field_type.fixed_width() else {
+        let (cells, ty) = self.typed_column(part, column)?;
+        let Some(width) = FieldType::width_of(&ty) else {
             return Err(Failure::new(
                 FailureKind::Type,
-                format!("column {column} holds {field_type:?}, which is not fixed-width"),
+                format!(
+                    "column {column} holds {:?}, which is not fixed-width",
+                    FieldType::from(&ty)
+                ),
             ));
         };
         cells
@@ -413,11 +480,14 @@ impl Event {
         column: usize,
         values: &mut [u8],
     ) -> Result<(), Failure> {
-        let (cells, field_type) = self.column(part, column)?;
-        let Some(width) = field_type.fixed_width() else {
+        let (cells, ty) = self.typed_column(part, column)?;
+        let Some(width) = FieldType::width_of(&ty) else {
             return Err(Failure::new(
                 FailureKind::Type,
-                format!("column {column} holds {field_type:?}, which is not fixed-width"),
+                format!(
+                    "column {column} holds {:?}, which is not fixed-width",
+                    FieldType::from(&ty)
+                ),
             ));
         };
         let expected = cells
@@ -463,6 +533,14 @@ impl Event {
             }
             CellView::Duration(value) => {
                 target.copy_from_slice(&value.nanoseconds().to_ne_bytes());
+            }
+            // A conforming decimal cell holds its field's width, the width of the target, as
+            // little-endian words; a big-endian host reads them reversed.
+            CellView::Decimal(value) => {
+                target.copy_from_slice(value.unscaled_bytes());
+                if cfg!(target_endian = "big") {
+                    target.reverse();
+                }
             }
             CellView::String(_) | CellView::Bytes(_) | CellView::List(_) => {
                 return Err(Failure::new(
@@ -704,6 +782,7 @@ impl ColumnLevels {
             | ParseAsType::String
             | ParseAsType::Datetime
             | ParseAsType::Duration
+            | ParseAsType::Decimal(_)
             | ParseAsType::F32
             | ParseAsType::F64
             | ParseAsType::Bytes => self.push_value(ty, cell),
@@ -712,7 +791,7 @@ impl ColumnLevels {
 
     /// Lays out one value of a scalar level: its native-order bytes, or its text.
     fn push_value(&mut self, ty: &ParseAsType, cell: Option<CellView<'_>>) {
-        match (FieldType::from(ty).fixed_width(), cell) {
+        match (FieldType::width_of(ty), cell) {
             (Some(width), Some(cell)) => {
                 let start = self.fixed.len();
                 let end = start
@@ -785,7 +864,7 @@ impl Event {
             }
             let innermost = levels.lists.len();
             let scalar = TypeLevels::of(&field.ty).level(innermost)?;
-            match FieldType::from(scalar).fixed_width() {
+            match FieldType::width_of(scalar) {
                 Some(_) => builder.fixed(column, innermost, &levels.fixed)?,
                 None => {
                     builder.varlen(column, innermost, &levels.varlen_offsets, &levels.varlen)?

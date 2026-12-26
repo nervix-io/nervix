@@ -1,7 +1,8 @@
 //! Frame-write liveness against a real HTTP/2 flow-control window.
 //!
 //! Layer: test harness.
-//! - **Owns.** Moving and held receiver checks for the duplex frame writer.
+//! - **Owns.** Moving and held receiver checks for the duplex frame writer, and what each half of
+//!   a stream reports once its connection is lost.
 //! - **Depends on.** The writer, execution reservations, HTTP/2 and permitted in-memory I/O.
 //! - **Must not know.** Raft commands, peer discovery or runtime graph ownership.
 
@@ -9,7 +10,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use h2::{client, server};
-use http::Request;
+use http::{Request, Response};
 use nervix_execution::{Executor, MemoryClass};
 use nervix_primitives::{sync::oneshot, task::spawn, time::sleep};
 use nervix_recovery::Discarded as _;
@@ -210,4 +211,71 @@ async fn a_duplex_frame_waits_for_a_receiver_that_holds_its_window_and_is_writte
     );
     driver.abort();
     let _ = driver.await;
+}
+
+/// A connection can go away between the moment its peer made room for a frame and the moment the
+/// frame is written. The writer reports the connection's failure then too, as the reader does.
+#[nervix_primitives::test]
+async fn a_frame_its_lost_connection_had_room_for_reports_the_connection() {
+    let (client_io, server_io) = tokio::io::duplex(1024);
+    let (opened, is_open) = oneshot::channel::<()>();
+    let peer = spawn(async move {
+        let mut connection = server::handshake(server_io).await?;
+        let (_request, mut respond) = connection
+            .accept()
+            .await
+            .expect("the test opens one request")?;
+        let _answers: SendStream<Bytes> = respond.send_response(Response::new(()), false)?;
+        // Ending here drops the connection with its half of the pipe.
+        nervix_primitives::select! {
+            opened = is_open => opened.expect("the test waits for its stream to open"),
+            closed = poll_fn(|context| connection.poll_closed(context)) => closed?,
+        }
+        Ok::<_, h2::Error>(())
+    });
+    let (mut client, connection) = client::handshake(client_io)
+        .await
+        .expect("the test HTTP/2 client handshakes");
+    let driver = spawn(connection);
+    client = client.ready().await.expect("the test client is ready");
+    let request = Request::builder()
+        .uri("https://localhost/frame")
+        .body(())
+        .expect("the test request is valid");
+    let (response, stream) = client
+        .send_request(request, false)
+        .expect("the test opens one frame stream");
+    let answers = response
+        .await
+        .expect("the peer takes the stream")
+        .into_body();
+    opened
+        .send(())
+        .expect("the peer keeps its connection until the stream is open");
+    peer.await
+        .expect("the peer task joins")
+        .expect("the peer ends its connection itself");
+    driver
+        .await
+        .discarded("the connection the peer dropped ends its driver either way");
+
+    let executor = Executor::default();
+    let mut writer = FrameWriter::new(stream);
+    let assigned = writer
+        .send_granted(Bytes::from_static(&[0x5a]), false)
+        .expect_err("a closed stream takes no bytes");
+    assert!(
+        matches!(assigned.current_context(), TransportError::Http2(error) if error.is_io()),
+        "{assigned:?}"
+    );
+    let cause = FrameReader::open(&executor, MemoryClass::Commands.into(), 1024, answers)
+        .await
+        .expect("the reader's first charge fits its memory class")
+        .next_frame()
+        .await
+        .expect_err("a lost connection ends its streams with a failure");
+    assert!(
+        matches!(cause.current_context(), TransportError::Http2(error) if error.is_io()),
+        "{cause:?}"
+    );
 }

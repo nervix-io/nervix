@@ -47,7 +47,7 @@ use aws_sdk_sqs::{
     error::ProvideErrorMetadata,
     types::{MessageAttributeValue, SendMessageBatchRequestEntry},
 };
-pub use connection::{EmptyCaFile, InvalidSqsClientKey};
+pub use connection::InvalidSqsClientKey;
 use connection::{FailedRequest, SqsClientConfig, SqsRequest, SqsServiceClient};
 use error_stack::{Report, ResultExt as _};
 pub use ingestor::{
@@ -1006,6 +1006,11 @@ impl RecordEmitter for SqsQueueEmitter {
         }
         outcome
     }
+}
+
+impl nervix_connector::ConnectorDeclarations for SqsQueueEmitter {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_connector_sqs_declarations::SqsDeclarations::DEFINED_NAMES;
 }
 
 impl nervix_connector::EmitterConnector for SqsQueueEmitter {

@@ -41,12 +41,14 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
     Cancellation, CpuForm, CpuSemaphore, Executor, HeldBytes, MemoryClass, Reservation,
 };
-use nervix_models::{HeldMemoryHolder, ParseAsType, Timestamp, WasmProcessorLimits};
+use nervix_models::{DecimalType, HeldMemoryHolder, ParseAsType, Timestamp, WasmProcessorLimits};
 #[cfg(test)]
 use nervix_primitives::sync::Arc;
-#[cfg(test)]
-use nervix_primitives::sync::atomic::Ordering;
-use nervix_primitives::sync::{StdArc, mpsc};
+use nervix_primitives::sync::{
+    StdArc,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
 // The external engine's epoch driver runs outside every model. Its wake handle is initialized
 // once by its constructor, read only when its owner drops, and never carries a modeled protocol.
 use nervix_primitives::unmodeled::{sync::OnceLock, thread::Thread, time::Instant as EpochInstant};
@@ -226,7 +228,7 @@ pub enum WasmGuestOperation {
     #[strum(serialize = "state reset")]
     StateReset,
     /// `nervix_describe_state`, which a state inspection calls on a scratch instance it restored
-    /// from the branch's committed checkpoint, and decoding what it wrote.
+    /// from the branch's newest save, and decoding what it wrote.
     #[strum(serialize = "state description")]
     StateDescription,
     /// `nervix_current_domain_time_nanos`.
@@ -603,12 +605,74 @@ struct GuestResourceLimiter {
     max_memory_bytes: usize,
     max_table_elements: u64,
     executor: Executor,
-    /// The charge for the guest's linear memory: the size Wasmtime last asked to grow it to.
+    /// The charge for the guest's linear memory: the size Wasmtime last asked to grow it to. It
+    /// shows in the node's held memory, on its line for guests.
     memory: Reservation,
-    /// The charge for the guest's table, one pointer for each slot.
+    /// The charge for the guest's table, one pointer for each slot, shown on the same line.
     table: Reservation,
     /// The slots `table` is charged for.
     table_slots: u64,
+    /// The guest's place in its execution unit's figures, which this limiter keeps equal to what it
+    /// charges; none for a guest the host creates only to discard it.
+    tally: Option<TalliedGuest>,
+}
+
+/// What the live guests of one execution unit hold together: how many there are, and the bytes of
+/// linear memory and table their limiters charge. Each guest's limiter keeps its own share current.
+///
+/// The figures are standalone counters: nothing reads one to decide anything, so no ordering
+/// between them is claimed and a reader sees each as it stood at some moment of its read.
+#[derive(Debug, Default)]
+pub struct GuestMemoryTally {
+    guests: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl GuestMemoryTally {
+    /// How many guests of the unit live now.
+    pub fn guests(&self) -> u64 {
+        self.guests.load(Ordering::Relaxed)
+    }
+
+    /// The bytes of linear memory and table the unit's guests are charged for now.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+}
+
+/// One guest's share of its unit's figures, counted from when it joins them until it ends.
+#[derive(Debug)]
+struct TalliedGuest {
+    tally: StdArc<GuestMemoryTally>,
+    /// What this guest adds to the unit's bytes now.
+    bytes: u64,
+}
+
+impl TalliedGuest {
+    fn join(tally: StdArc<GuestMemoryTally>, bytes: u64) -> Self {
+        tally.guests.fetch_add(1, Ordering::Relaxed);
+        tally.bytes.fetch_add(bytes, Ordering::Relaxed);
+        Self { tally, bytes }
+    }
+
+    /// Counts `bytes` from now on in place of what this guest counted.
+    fn set(&mut self, bytes: u64) {
+        if let Some(grown) = bytes.checked_sub(self.bytes) {
+            self.tally.bytes.fetch_add(grown, Ordering::Relaxed);
+        } else if let Some(shrunk) = self.bytes.checked_sub(bytes) {
+            self.tally.bytes.fetch_sub(shrunk, Ordering::Relaxed);
+        }
+        self.bytes = bytes;
+    }
+}
+
+impl Drop for TalliedGuest {
+    fn drop(&mut self) {
+        // The unit's figures are the sum of what live guests added, each of which takes back only
+        // its own, so neither falls below zero.
+        self.tally.bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.tally.guests.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 // `memory_growing` reads the size of the memory being grown as every byte of linear memory the
@@ -629,13 +693,39 @@ impl GuestResourceLimiter {
     }
 
     fn new(limits: WasmProcessorLimits, executor: &Executor) -> Self {
+        // Every byte a guest is charged for is memory a graph holds on the node, so both charges
+        // show on the node's line for guests, at whatever size they grow or narrow to.
+        let guests = executor.held_memory().line(HeldMemoryHolder::Guests);
         Self {
             max_memory_bytes: limits.max_memory_bytes.get().arch_into(),
             max_table_elements: limits.max_table_elements,
             executor: executor.clone(),
-            memory: executor.charge_nothing(GUEST_MEMORY_CLASS),
-            table: executor.charge_nothing(GUEST_MEMORY_CLASS),
+            memory: executor.charge_nothing(GUEST_MEMORY_CLASS).held_as(&guests),
+            table: executor.charge_nothing(GUEST_MEMORY_CLASS).held_as(&guests),
             table_slots: 0,
+            tally: None,
+        }
+    }
+
+    /// The bytes the guest is charged for now: its linear memory and its table.
+    fn charged_bytes(&self) -> u64 {
+        self.memory
+            .bytes()
+            .checked_add(self.table.bytes())
+            .assured("both charges fit their class, whose capacity fits u64 twice")
+    }
+
+    /// Counts this guest in `tally`, its execution unit's figures, from now until it ends.
+    fn join_tally(&mut self, tally: StdArc<GuestMemoryTally>) {
+        let bytes = self.charged_bytes();
+        self.tally = Some(TalliedGuest::join(tally, bytes));
+    }
+
+    /// Brings the guest's share of its unit's figures up to what it is charged for now.
+    fn update_tally(&mut self) {
+        let bytes = self.charged_bytes();
+        if let Some(tally) = &mut self.tally {
+            tally.set(bytes);
         }
     }
 
@@ -650,7 +740,9 @@ impl GuestResourceLimiter {
             capacity,
         };
         let charge = Self::charge_to(&self.executor, &mut self.memory, bytes, table_bytes, beyond);
-        charge.await
+        let charged = charge.await;
+        self.update_tally();
+        charged
     }
 
     /// Charges the guest's table for exactly `slots`, the size Wasmtime asked to grow it to,
@@ -669,7 +761,9 @@ impl GuestResourceLimiter {
             return Err(GuestMemoryRefused(Report::new(beyond(capacity))));
         };
         let charge = Self::charge_to(&self.executor, &mut self.table, bytes, memory_bytes, beyond);
-        charge.await?;
+        let charged = charge.await;
+        self.update_tally();
+        charged?;
         self.table_slots = slots;
         Ok(())
     }
@@ -1103,6 +1197,7 @@ pub enum WasmProcessorType {
     Bytes,
     Datetime,
     Duration,
+    Decimal(DecimalType),
     F32,
     F64,
     Array {
@@ -1194,6 +1289,7 @@ impl WasmProcessorType {
             protocol::ProcessorType::Bytes => Self::Bytes,
             protocol::ProcessorType::Datetime => Self::Datetime,
             protocol::ProcessorType::Duration => Self::Duration,
+            protocol::ProcessorType::Decimal(digits) => Self::Decimal(digits.into()),
             protocol::ProcessorType::F32 => Self::F32,
             protocol::ProcessorType::F64 => Self::F64,
             protocol::ProcessorType::Array { element, len } => Self::Array {
@@ -1225,6 +1321,7 @@ impl TryFrom<&WasmProcessorType> for ParseAsType {
             WasmProcessorType::Bytes => Self::Bytes,
             WasmProcessorType::Datetime => Self::Datetime,
             WasmProcessorType::Duration => Self::Duration,
+            WasmProcessorType::Decimal(decimal) => Self::Decimal(*decimal),
             WasmProcessorType::F32 => Self::F32,
             WasmProcessorType::F64 => Self::F64,
             WasmProcessorType::Array { element, len } => {
@@ -1279,6 +1376,7 @@ impl From<&ParseAsType> for WasmProcessorType {
             ParseAsType::Bytes => Self::Bytes,
             ParseAsType::Datetime => Self::Datetime,
             ParseAsType::Duration => Self::Duration,
+            ParseAsType::Decimal(decimal) => Self::Decimal(*decimal),
             ParseAsType::F32 => Self::F32,
             ParseAsType::F64 => Self::F64,
             ParseAsType::Array { element, len } => Self::Array {
@@ -1475,6 +1573,7 @@ impl WasmProcessorType {
             Self::Bytes => protocol::ProcessorType::Bytes,
             Self::Datetime => protocol::ProcessorType::Datetime,
             Self::Duration => protocol::ProcessorType::Duration,
+            Self::Decimal(decimal) => protocol::ProcessorType::Decimal(decimal.digits()),
             Self::F32 => protocol::ProcessorType::F32,
             Self::F64 => protocol::ProcessorType::F64,
             Self::Array { element, len } => protocol::ProcessorType::Array {
@@ -2064,8 +2163,8 @@ impl WasmGuestStateLifetime {
 /// Whether the guest operation in progress may ask the host to replace this branch's guest-state
 /// lifetime, and what it has asked for.
 ///
-/// Only a callback the host completes with a checkpoint owns uncommitted effects a reset can
-/// discard, so only a callback admits a request. Every other operation — initializing, saving,
+/// Only a callback the host completes by saving the guest's state owns uncommitted effects a reset
+/// can discard, so only a callback admits a request. Every other operation — initializing, saving,
 /// restoring, draining the emit queue — is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GuestStateResetRequests {
@@ -2392,6 +2491,13 @@ impl BranchWasmGuest {
     /// callback that made it, and a callback that asked and then failed is still asking.
     pub fn take_requested_state_reset(&mut self) -> WasmGuestStateLifetime {
         self.store.data_mut().take_requested_state_reset()
+    }
+
+    /// Counts this guest in `tally`, the figures of the execution unit whose branch it serves, from
+    /// now until it ends: one more live guest, and what its linear memory and table are charged for
+    /// as they grow.
+    pub fn join_tally(&mut self, tally: StdArc<GuestMemoryTally>) {
+        self.store.data_mut().resource_limiter.join_tally(tally);
     }
 
     /// Settles a guest callback that reports failure through its return code and the global-error
@@ -3184,7 +3290,7 @@ mod tests {
 
     use std::path::{Path, PathBuf};
 
-    use arrow_array::{Int32Array, RecordBatch, StringArray};
+    use arrow_array::{Decimal128Array, Decimal256Array, Int32Array, RecordBatch, StringArray};
     use arrow_ipc::writer::StreamWriter;
     use arrow_schema::{DataType, Field, Schema};
     use nervix_models::{CreateSchema, FieldName, ParseAsType, SchemaField, SchemaName};
@@ -3193,7 +3299,6 @@ mod tests {
 
     use super::*;
 
-    /// The guest protocol schema of a test schema.
     fn guest_schema(schema: &nervix_models::CreateSchema) -> WasmProcessorSchema {
         WasmProcessorSchema::from(schema)
     }
@@ -4896,18 +5001,59 @@ mod tests {
             "{} must export the Nervix guest functions",
             path.display()
         );
+        let mut branch_init = init();
+        for (name, precision, scale, optional) in
+            [("price", 5, 2, true), ("notional", 40, 4, false)]
+        {
+            let field = WasmProcessorField {
+                name: name.to_string(),
+                ty: WasmProcessorType::Decimal(
+                    DecimalType::new(precision, scale).assured("the test declares valid digits"),
+                ),
+                optional,
+            };
+            branch_init.input_schema.fields.push(field.clone());
+            branch_init.output_schemas[0].fields.push(field);
+        }
+        let schema = StdArc::new(Schema::new(vec![
+            Field::new("value", DataType::Int32, false),
+            Field::new("price", DataType::Decimal128(5, 2), true),
+            Field::new("notional", DataType::Decimal256(40, 4), false),
+        ]));
+        let prices = Decimal128Array::from(vec![Some(5), Some(1_999), Some(0), None])
+            .with_data_type(DataType::Decimal128(5, 2));
+        let notional = nervix_models::i256::from_i128(10)
+            .checked_pow(39)
+            .assured("10 to the 39th fits Decimal256(40, 4)");
+        let notionals =
+            Decimal256Array::from(vec![notional; 4]).with_data_type(DataType::Decimal256(40, 4));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                StdArc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                StdArc::new(prices),
+                StdArc::new(notionals),
+            ],
+        )
+        .assured("the test IPC batch agrees with the branch's input schema");
+        let mut writer =
+            StreamWriter::try_new(Vec::new(), &schema).assured("the guest's input stream opens");
+        writer
+            .write(&batch)
+            .assured("the guest's input batch encodes");
+        let ipc = writer.into_inner().assured("the input stream closes");
         let mut branch = compiled
             .instantiate_branch(
                 &Executor::default(),
                 limits(),
-                init(),
+                branch_init,
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
                 None,
             )
             .await
             .expect("guest branch must instantiate");
         let input = WasmEnvelope::input(
-            sample_arrow_ipc(&[1, 2, 3, 4]),
+            ipc,
             WasmAckSidecar {
                 rows: vec![
                     output_row(10),
@@ -4947,7 +5093,14 @@ mod tests {
         assert!(generated_arrow_ipc_batch.is_empty());
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].output_relay, "output_events");
-        assert_eq!(outputs[0].columns, &[WasmOutputColumnRef::input(0)]);
+        assert_eq!(
+            outputs[0].columns,
+            &[
+                WasmOutputColumnRef::input(0),
+                WasmOutputColumnRef::input(1),
+                WasmOutputColumnRef::input(2),
+            ]
+        );
         assert_eq!(outputs[0].acks.rows, vec![output_row(20), output_row(40)]);
         assert_eq!(outputs[0].acks.acked, vec![token_set(10), token_set(30)]);
     }
@@ -5312,11 +5465,13 @@ mod tests {
             .compile_processor(&Executor::default(), read_guest(&go_guest_path()))
             .await
             .expect("guest module must compile");
+        let mut branch_init = init();
+        branch_init.output_schemas[0].fields[0].name = "kept_value".to_string();
         let mut branch = compiled
             .instantiate_branch(
                 &Executor::default(),
                 limits(),
-                init(),
+                branch_init,
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
                 None,
             )
@@ -5340,15 +5495,15 @@ mod tests {
                 .is_empty(),
             "the Go guest buffers this batch instead of emitting it"
         );
-        assert_eq!(
-            branch
-                .flush(test_execution_context())
-                .await
-                .expect("quiesce flush must reach the Go guest")
-                .len(),
-            1,
-            "every guest language implements the same quiesce contract"
-        );
+        let output = branch
+            .flush(test_execution_context())
+            .await
+            .expect("quiesce flush must reach the Go guest");
+        let [WasmEnvelope::Output { outputs, .. }] = output.as_slice() else {
+            panic!("the Go guest must emit one envelope when it flushes");
+        };
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].columns, [WasmOutputColumnRef::input(0)]);
         assert!(
             branch
                 .flush(test_execution_context())
@@ -7222,6 +7377,78 @@ mod tests {
             0,
             "dropping the guest returns its whole charge"
         );
+    }
+
+    /// What a guest is charged shows on the node's line for guests, and in its unit's tally once it
+    /// joins it, at every size it grows to; a guest that joined no tally stays out of every tally,
+    /// and both figures lose a guest's share when it ends.
+    #[nervix_primitives::test]
+    async fn a_guests_charge_shows_in_held_memory_and_in_its_units_tally_until_it_ends() {
+        let executor = Executor::default();
+        let guests = || {
+            executor
+                .held_memory()
+                .report()
+                .bytes_of(HeldMemoryHolder::Guests)
+                .expect("the report has a line for guests")
+        };
+        let compiled = runtime()
+            .compile_processor(&executor, GROWING_GUEST_WASM)
+            .await
+            .expect("module must compile");
+        let mut guest = compiled
+            .instantiate_branch(&executor, limits(), init(), test_execution_context(), None)
+            .await
+            .expect("the guest instantiates");
+        let initial = WASM_PAGE_BYTES + table_bytes(1);
+        assert_eq!(
+            guests(),
+            initial,
+            "instantiation shows the initial page and slot"
+        );
+        let tally = StdArc::new(GuestMemoryTally::default());
+        guest.join_tally(StdArc::clone(&tally));
+        assert_eq!((tally.guests(), tally.bytes()), (1, initial));
+        let scratch = compiled
+            .instantiate_branch(&executor, limits(), init(), test_execution_context(), None)
+            .await
+            .expect("a second guest instantiates");
+        assert_eq!(
+            guests(),
+            2 * initial,
+            "every live guest shows on the node's line"
+        );
+        assert_eq!(
+            (tally.guests(), tally.bytes()),
+            (1, initial),
+            "a guest that joined no tally stays out of it"
+        );
+
+        guest
+            .process_batch_in_context(b"grow", test_execution_context())
+            .await
+            .expect("the growths fit the class");
+
+        let grown = 2 * WASM_PAGE_BYTES + table_bytes(2);
+        assert_eq!(
+            guests(),
+            grown + initial,
+            "the node's line follows every growth"
+        );
+        assert_eq!(
+            (tally.guests(), tally.bytes()),
+            (1, grown),
+            "the unit's tally follows every growth"
+        );
+        drop(guest);
+        assert_eq!(
+            (tally.guests(), tally.bytes()),
+            (0, 0),
+            "an ending guest takes its share of the tally back"
+        );
+        assert_eq!(guests(), initial);
+        drop(scratch);
+        assert_eq!(guests(), 0, "every ended guest leaves the node's line");
     }
 
     #[nervix_primitives::test]

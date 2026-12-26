@@ -8,11 +8,12 @@ use std::num::NonZeroU64;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, CommandExecutionReference,
-    DomainNodeRef, ModelKind, ParseAsType, SchemaField, Timestamp, Unit, WasmBranchStateInspection,
-    WasmCheckpointCounts, WasmCheckpointStage, WasmCheckpointState, WasmGuestStateDescription,
-    WasmGuestStateField, WasmGuestStateRender, WasmGuestStateRenderStage, WasmGuestStateSection,
-    WasmRecoveryCounts, WasmRecoveryInspection, WasmSavedStateRejection, WasmStateGeneration,
-    WasmStateInspectionFormat, WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetInspection,
+    DomainNodeRef, MAX_NAME_LEN, ModelKind, ParseAsType, SchemaField, Timestamp, Unit,
+    WasmBranchStateInspection, WasmCheckpointCounts, WasmCheckpointState,
+    WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
+    WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts, WasmRecoveryInspection,
+    WasmReplicaProgress, WasmSavedStateRejection, WasmStateGeneration, WasmStateInspectionFormat,
+    WasmStateProgress, WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetInspection,
     WasmStateResetReadiness, WasmStateResetReason, WasmStateResetScope,
 };
 
@@ -147,9 +148,18 @@ pub(crate) fn wasm_guest_section() -> WasmGuestStateSection {
     }
 }
 
-/// A WASM processor's state read: one partition unit whose latest reset of one branch is ready,
-/// with a confirmed branch whose guest describes one section and a durable branch whose render
-/// failed and that also recorded a recovery.
+fn replica(node: &str, revision: u64) -> WasmReplicaProgress {
+    WasmReplicaProgress {
+        node: name(node),
+        replicated_revision: NonZeroU64::new(revision),
+    }
+}
+
+/// A WASM processor's state read: one partition unit with two replicas whose latest reset of one
+/// branch is ready. One branch's newest save is on its owner's disk and on one replica, and its
+/// guest describes one section. The other branch's is on its way to the disk and to both replicas,
+/// one of which holds nothing yet; its guest could not save after its last callback, its render
+/// failed and it recorded a recovery.
 pub(crate) fn wasm_inspection() -> StateInspection {
     let mut reset = WasmStateReset::publishing(
         reference("0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44"),
@@ -176,7 +186,7 @@ pub(crate) fn wasm_inspection() -> StateInspection {
             units: vec![StateInspectionUnit {
                 unit: Unit::partition(1),
                 owner: name("node_a"),
-                replicas: vec![name("node_b")],
+                replicas: vec![name("node_b"), name("node_c")],
                 origin: StateInspectionOrigin {
                     node: ClusterNodeIdentity::new(name("node_a"), ClusterNodeIncarnation::new(17)),
                     fingerprint: [41; 32],
@@ -196,10 +206,15 @@ pub(crate) fn wasm_inspection() -> StateInspection {
                     entries: 3,
                     checkpoints: WasmCheckpointCounts {
                         total: 2,
-                        locally_durable: 1,
-                        awaiting_replicas: 1,
-                        replica_confirmed: 1,
-                        ..WasmCheckpointCounts::default()
+                        empty: 0,
+                        awaiting_storage: 1,
+                        awaiting_replicas: 2,
+                        failed: 1,
+                    },
+                    progress: WasmStateProgress {
+                        published_revision: NonZeroU64::new(4),
+                        persisted_revision: NonZeroU64::new(4),
+                        replicas: vec![replica("node_b", 4), replica("node_c", 3)],
                     },
                     recoveries: WasmRecoveryCounts {
                         recovered: 1,
@@ -210,11 +225,10 @@ pub(crate) fn wasm_inspection() -> StateInspection {
                             branch: Some(BranchKeyFingerprint::new([1; 32])),
                             checkpoint: Some(WasmCheckpointState {
                                 generation: generation(2),
-                                committed_revision: NonZeroU64::new(4),
-                                latest_revision: NonZeroU64::new(4),
-                                stage: WasmCheckpointStage::ReplicaConfirmed,
-                                required_replicas: Some(1),
-                                confirmed_replicas: Some(1),
+                                published_revision: NonZeroU64::new(4),
+                                persisted_revision: NonZeroU64::new(4),
+                                replicas: vec![replica("node_b", 4), replica("node_c", 3)],
+                                latest_save_failed: false,
                             }),
                             recovery: None,
                             description: Some(WasmGuestStateDescription {
@@ -229,11 +243,10 @@ pub(crate) fn wasm_inspection() -> StateInspection {
                             branch: Some(BranchKeyFingerprint::new([2; 32])),
                             checkpoint: Some(WasmCheckpointState {
                                 generation: generation(1),
-                                committed_revision: NonZeroU64::new(3),
-                                latest_revision: NonZeroU64::new(4),
-                                stage: WasmCheckpointStage::LocallyDurable,
-                                required_replicas: Some(2),
-                                confirmed_replicas: Some(1),
+                                published_revision: NonZeroU64::new(3),
+                                persisted_revision: NonZeroU64::new(2),
+                                replicas: vec![replica("node_b", 2), replica("node_c", 0)],
+                                latest_save_failed: true,
                             }),
                             recovery: Some(WasmRecoveryInspection {
                                 generation: generation(1),
@@ -386,7 +399,7 @@ fn a_cut_wasm_read_keeps_its_completed_records_and_typed_refusal() {
     }
     let refusal = StateInspection {
         entity: state.entity,
-        result: StateInspectionResult::Rejected(StateInspectionRejection::Deadline),
+        result: StateInspectionResult::Rejected(StateInspectionRejection::Deadline.into()),
     };
     let mut terminal = command_outcome(CommandDisposition::Failed);
     terminal.statements.clear();
@@ -691,7 +704,7 @@ fn embedded_frames_share_the_verified_reply_and_survive_its_release() {
 fn every_current_stage_and_refusal_has_a_lossless_wire_variant() {
     for &reason in codec::ALL_STATE_INSPECTION_REJECTIONS {
         let mut state = inspection(1);
-        state.result = StateInspectionResult::Rejected(reason);
+        state.result = StateInspectionResult::Rejected(StateInspectionRefusal::new(reason));
         let original = outcome(state);
         assert_eq!(
             round_trip_reply(&Reply {
@@ -702,6 +715,7 @@ fn every_current_stage_and_refusal_has_a_lossless_wire_variant() {
             ReplyBody::Command(Box::new(original))
         );
     }
+    assert_eq!(codec::ALL_STATE_TABLE_COLUMN_SCOPES.len(), 5);
     for &stage in codec::ALL_STATE_INSPECTION_STAGES {
         let mut state = inspection(1);
         let StateInspectionResult::Page(page) = &mut state.result else {
@@ -738,35 +752,72 @@ fn bolero_state_inspection_envelope_round_trips() {
                     arbitrary.name::<nervix_models::RelayName>(),
                 )),
             };
-            if arbitrary.entropy().flag() {
-                let reason = codec::ALL_STATE_INSPECTION_REJECTIONS[arbitrary.entropy().index(
-                    std::num::NonZeroUsize::new(codec::ALL_STATE_INSPECTION_REJECTIONS.len())
-                        .assured("the rejection catalog is nonempty"),
-                )];
-                state.result = StateInspectionResult::Rejected(reason);
-            } else {
-                let StateInspectionResult::Page(page) = &mut state.result else {
-                    panic!("the fixture is a page");
-                };
-                page.continuation = arbitrary
-                    .entropy()
-                    .flag()
-                    .then(|| arbitrary.non_empty_string());
-                page.counts.resident_memory = arbitrary.resident_state_memory();
-                let unit = &mut page.units[0];
-                unit.counts.resident_memory = page.counts.resident_memory;
-                unit.owner = arbitrary.name();
-                unit.origin.node = ClusterNodeIdentity::new(
-                    unit.owner.clone(),
-                    ClusterNodeIncarnation::new(arbitrary.positive_u64().get()),
-                );
-                unit.origin.fingerprint = std::array::from_fn(|_| arbitrary.entropy().byte());
-                unit.origin.generation = arbitrary.positive_u64().get();
-                unit.origin.revision = arbitrary.positive_u64().get();
-                unit.origin.stage = codec::ALL_STATE_INSPECTION_STAGES[arbitrary.entropy().index(
-                    std::num::NonZeroUsize::new(codec::ALL_STATE_INSPECTION_STAGES.len())
-                        .assured("the stage catalog is nonempty"),
-                )];
+            match arbitrary.entropy().byte() % 5 {
+                0 => {
+                    let reason = codec::ALL_STATE_INSPECTION_REJECTIONS[arbitrary.entropy().index(
+                        std::num::NonZeroUsize::new(codec::ALL_STATE_INSPECTION_REJECTIONS.len())
+                            .assured("the rejection catalog is nonempty"),
+                    )];
+                    let detail = arbitrary
+                        .entropy()
+                        .flag()
+                        .then(|| arbitrary.non_empty_string());
+                    state.result =
+                        StateInspectionResult::Rejected(StateInspectionRefusal { reason, detail });
+                }
+                1 => {
+                    state = state_table_inspection(
+                        arbitrary.entropy().flag(),
+                        arbitrary.positive_u64().get(),
+                        arbitrary
+                            .entropy()
+                            .flag()
+                            .then(|| arbitrary.non_empty_string()),
+                    );
+                }
+                2 => {
+                    state = ordering_key_inspection();
+                    if let StateInspectionResult::Table(table) = &mut state.result {
+                        table.continuation = arbitrary
+                            .entropy()
+                            .flag()
+                            .then(|| arbitrary.non_empty_string());
+                    }
+                }
+                3 => {
+                    state = correlation_key_inspection();
+                    if let StateInspectionResult::Table(table) = &mut state.result {
+                        table.continuation = arbitrary
+                            .entropy()
+                            .flag()
+                            .then(|| arbitrary.non_empty_string());
+                    }
+                }
+                _ => {
+                    let StateInspectionResult::Page(page) = &mut state.result else {
+                        panic!("the fixture is a page");
+                    };
+                    page.continuation = arbitrary
+                        .entropy()
+                        .flag()
+                        .then(|| arbitrary.non_empty_string());
+                    page.counts.resident_memory = arbitrary.resident_state_memory();
+                    let unit = &mut page.units[0];
+                    unit.counts.resident_memory = page.counts.resident_memory;
+                    unit.owner = arbitrary.name();
+                    unit.origin.node = ClusterNodeIdentity::new(
+                        unit.owner.clone(),
+                        ClusterNodeIncarnation::new(arbitrary.positive_u64().get()),
+                    );
+                    unit.origin.fingerprint = std::array::from_fn(|_| arbitrary.entropy().byte());
+                    unit.origin.generation = arbitrary.positive_u64().get();
+                    unit.origin.revision = arbitrary.positive_u64().get();
+                    unit.origin.stage =
+                        codec::ALL_STATE_INSPECTION_STAGES[arbitrary.entropy().index(
+                            std::num::NonZeroUsize::new(codec::ALL_STATE_INSPECTION_STAGES.len())
+                                .assured("the stage catalog is nonempty"),
+                        )];
+                }
             }
             let original = outcome(state);
             let decoded = round_trip_reply(&Reply {
@@ -858,14 +909,40 @@ fn a_wasm_state_stream_round_trips_every_typed_fact_beside_its_json_lines_and_te
     assert_eq!(wasm["reset"]["phase"], "ready");
     assert_eq!(wasm["reset"]["reason"], "transaction");
     assert_eq!(wasm["reset"]["readiness"], "ready");
-    assert_eq!(wasm["checkpoints"]["awaiting_replicas"], 1);
-    assert_eq!(wasm["recoveries"]["recovered"], 1);
     assert_eq!(
-        wasm["branches"][0]["checkpoint"]["stage"],
-        "replica_confirmed"
+        wasm["checkpoints"],
+        serde_json::json!({
+            "total": 2,
+            "empty": 0,
+            "awaiting_storage": 1,
+            "awaiting_replicas": 2,
+            "failed": 1,
+        })
     );
+    assert_eq!(wasm["published_revision"], 4);
+    assert_eq!(wasm["persisted_revision"], 4);
+    assert_eq!(
+        wasm["replicas"],
+        serde_json::json!([
+            { "node": "node_b", "replicated_revision": 4 },
+            { "node": "node_c", "replicated_revision": 3 },
+        ])
+    );
+    assert_eq!(wasm["recoveries"]["recovered"], 1);
     assert_eq!(wasm["branches"][0]["recovery"], serde_json::Value::Null);
-    assert_eq!(wasm["branches"][1]["checkpoint"]["committed_revision"], 3);
+    assert_eq!(
+        wasm["branches"][1]["checkpoint"],
+        serde_json::json!({
+            "generation": 1,
+            "published_revision": 3,
+            "persisted_revision": 2,
+            "replicas": [
+                { "node": "node_b", "replicated_revision": 2 },
+                { "node": "node_c", "replicated_revision": null },
+            ],
+            "latest_save_failed": true,
+        })
+    );
     assert_eq!(
         wasm["branches"][1]["recovery"]["rejection"],
         "application_state"
@@ -914,9 +991,14 @@ fn a_wasm_state_stream_round_trips_every_typed_fact_beside_its_json_lines_and_te
         "state default generation: 1\nstate reset: READY, branch, generation 2\nstate reset \
          reason: TRANSACTION\nstate reset readiness: READY",
         "rejected state recoveries: attempted=0 recovered=1 failed=0\nstate structures: 2",
-        "checkpoints awaiting replicas: 1\nfailed checkpoints: 0",
-        "generation=2 committed_revision=4 latest_revision=4 stage=REPLICA_CONFIRMED \
-         required_replicas=1 confirmed_replicas=1",
+        "checkpoints awaiting local storage: 1\ncheckpoints awaiting replicas: 2\nfailed \
+         checkpoints: 1",
+        "published revision: 4\npersisted revision: 4\nreplica node_b replicated revision: \
+         4\nreplica node_c replicated revision: 3",
+        "generation=2 published_revision=4 persisted_revision=4 \
+         replicated_revisions=node_b:4,node_c:3 latest_save_failed=false",
+        "generation=1 published_revision=3 persisted_revision=2 \
+         replicated_revisions=node_b:2,node_c:none latest_save_failed=true",
         "generation=1, application state rejected, recovered",
         &described_line,
         &section_line,
@@ -952,10 +1034,14 @@ fn every_render_stage_has_a_lossless_wire_variant_and_a_section_keeps_every_fiel
     };
     let unit = page.units[0].wasm.as_mut().assured("WASM facts");
     let mut fields = Vec::new();
-    for (index, ty) in ParseAsType::scalar_variants().iter().enumerate() {
+    // A guest declares no DECIMAL, so its description names every scalar type without parameters.
+    for (index, kind) in nervix_models::ScalarKind::ALL.into_iter().enumerate() {
+        let Some(ty) = kind.parameterless() else {
+            continue;
+        };
         fields.push(WasmGuestStateField {
             name: name(&format!("scalar_{index}")),
-            ty: ty.clone(),
+            ty,
             optional: index % 2 == 0,
         });
     }
@@ -1031,14 +1117,14 @@ fn an_entry_measures_its_description_on_top_of_its_own_facts() {
         encoded_wasm_branch_entry_bytes(&described, &limits).assured("a bounded entry encodes");
     let bare_bytes =
         encoded_wasm_branch_entry_bytes(&bare, &limits).assured("a bounded entry encodes");
-    assert!(bare_bytes <= MAX_ENCODED_WASM_BRANCH_ENTRY_BYTES);
+    assert!(bare_bytes <= max_encoded_wasm_branch_entry_bytes(2));
     assert!(described_bytes > bare_bytes);
 }
 
 #[test]
-fn every_wasm_stage_reset_and_recovery_variant_has_a_lossless_wire_variant() {
+fn every_wasm_save_reset_and_recovery_variant_has_a_lossless_wire_variant() {
     let mut cases = Vec::new();
-    for &stage in wasm::ALL_WASM_CHECKPOINT_STAGES {
+    for latest_save_failed in [false, true] {
         for &readiness in wasm::ALL_WASM_RESET_READINESS {
             let mut state = wasm_inspection();
             let StateInspectionResult::Page(page) = &mut state.result else {
@@ -1049,7 +1135,7 @@ fn every_wasm_stage_reset_and_recovery_variant_has_a_lossless_wire_variant() {
                 .checkpoint
                 .as_mut()
                 .assured("a checkpoint")
-                .stage = stage;
+                .latest_save_failed = latest_save_failed;
             unit.reset.as_mut().assured("a reset").readiness = readiness;
             cases.push(state);
         }
@@ -1096,13 +1182,17 @@ fn every_wasm_stage_reset_and_recovery_variant_has_a_lossless_wire_variant() {
     unit.reset = None;
     unit.branches.truncate(1);
     unit.branches[0].branch = None;
+    unit.progress = WasmStateProgress {
+        published_revision: None,
+        persisted_revision: None,
+        replicas: Vec::new(),
+    };
     unit.branches[0].checkpoint = Some(WasmCheckpointState {
         generation: generation(u64::MAX),
-        committed_revision: None,
-        latest_revision: None,
-        stage: WasmCheckpointStage::Empty,
-        required_replicas: None,
-        confirmed_replicas: None,
+        published_revision: None,
+        persisted_revision: None,
+        replicas: Vec::new(),
+        latest_save_failed: false,
     });
     cases.push(unparametrized);
     for state in cases {
@@ -1148,6 +1238,14 @@ fn every_largest_wasm_branch_entry_fits_its_encoded_bound() {
     let longest = reference(&"r".repeat(128));
     let count = 64_usize;
     for index in 0..count {
+        let assigned = index % 9;
+        let mut replicas = Vec::with_capacity(assigned);
+        for replica in 0..assigned {
+            replicas.push(WasmReplicaProgress {
+                node: name(&format!("{}{replica}", "n".repeat(MAX_NAME_LEN - 1))),
+                replicated_revision: Some(NonZeroU64::MAX),
+            });
+        }
         let mut fingerprint = [0xff; 32];
         fingerprint[..8].copy_from_slice(
             &u64::try_from(index)
@@ -1158,11 +1256,10 @@ fn every_largest_wasm_branch_entry_fits_its_encoded_bound() {
             branch: Some(BranchKeyFingerprint::new(fingerprint)),
             checkpoint: Some(WasmCheckpointState {
                 generation: generation(u64::MAX),
-                committed_revision: Some(NonZeroU64::MAX),
-                latest_revision: Some(NonZeroU64::MAX),
-                stage: WasmCheckpointStage::LocallyDurable,
-                required_replicas: Some(u32::MAX),
-                confirmed_replicas: Some(u32::MAX),
+                published_revision: Some(NonZeroU64::MAX),
+                persisted_revision: Some(NonZeroU64::MAX),
+                replicas,
+                latest_save_failed: true,
             }),
             recovery: Some(WasmRecoveryInspection {
                 generation: generation(u64::MAX),
@@ -1173,9 +1270,10 @@ fn every_largest_wasm_branch_entry_fits_its_encoded_bound() {
             description: None,
         };
         let bytes = encoded_wasm_branch_entry_bytes(&entry, &limits).assured("a bounded entry");
+        let bound = max_encoded_wasm_branch_entry_bytes(assigned);
         assert!(
-            bytes <= MAX_ENCODED_WASM_BRANCH_ENTRY_BYTES,
-            "a largest entry took {bytes} bytes"
+            bytes <= bound,
+            "a largest entry with {assigned} replicas took {bytes} of {bound} bytes"
         );
     }
 }
@@ -1185,7 +1283,47 @@ struct CraftedUnit {
     default_generation: u64,
     reset: Option<CraftedReset>,
     entries: u64,
+    progress: CraftedProgress,
     branches: Vec<CraftedEntry>,
+}
+
+/// The revisions of a unit or of a branch's newest save, with one replica.
+struct CraftedProgress {
+    published_revision: u64,
+    persisted_revision: u64,
+    replica: &'static str,
+    replicated_revision: u64,
+}
+
+impl CraftedProgress {
+    fn valid() -> Self {
+        Self {
+            published_revision: 3,
+            persisted_revision: 2,
+            replica: "node_b",
+            replicated_revision: 1,
+        }
+    }
+
+    fn replicas<'fbb>(
+        &self,
+        fbb: &mut flatbuffers::FlatBufferBuilder<'fbb>,
+    ) -> flatbuffers::WIPOffset<
+        flatbuffers::Vector<
+            'fbb,
+            flatbuffers::ForwardsUOffset<crate::wire::WasmReplicaFacts<'fbb>>,
+        >,
+    > {
+        let node = fbb.create_string(self.replica);
+        let replica = crate::wire::WasmReplicaFacts::create(
+            fbb,
+            &crate::wire::WasmReplicaFactsArgs {
+                node: Some(node),
+                replicated_revision: Some(self.replicated_revision),
+            },
+        );
+        fbb.create_vector(&[replica])
+    }
 }
 
 struct CraftedReset {
@@ -1204,7 +1342,7 @@ struct CraftedEntry {
 
 struct CraftedCheckpoint {
     generation: u64,
-    committed_revision: Option<u64>,
+    progress: CraftedProgress,
 }
 
 impl CraftedUnit {
@@ -1217,12 +1355,13 @@ impl CraftedUnit {
                 scope: crate::wire::WasmStateScope::WasmUnparametrizedScope,
             }),
             entries: 2,
+            progress: CraftedProgress::valid(),
             branches: vec![
                 CraftedEntry {
                     branch: 1,
                     checkpoint: Some(CraftedCheckpoint {
                         generation: 2,
-                        committed_revision: Some(3),
+                        progress: CraftedProgress::valid(),
                     }),
                     recovery_generation: None,
                     guest_field_sensitive: Some(true),
@@ -1270,19 +1409,23 @@ impl CraftedUnit {
             let bytes = fbb.create_vector(&[crafted.branch; 32]);
             let branch =
                 wire::Fingerprint::create(&mut fbb, &wire::FingerprintArgs { bytes: Some(bytes) });
-            let checkpoint = crafted.checkpoint.as_ref().map(|checkpoint| {
-                wire::WasmCheckpointFacts::create(
-                    &mut fbb,
-                    &wire::WasmCheckpointFactsArgs {
-                        generation: checkpoint.generation,
-                        committed_revision: checkpoint.committed_revision,
-                        latest_revision: checkpoint.committed_revision,
-                        stage: Some(wire::WasmCheckpointStage::ReplicaConfirmed),
-                        required_replicas: Some(1),
-                        confirmed_replicas: Some(1),
-                    },
-                )
-            });
+            let checkpoint = match &crafted.checkpoint {
+                Some(checkpoint) => {
+                    let progress = &checkpoint.progress;
+                    let replicas = progress.replicas(&mut fbb);
+                    Some(wire::WasmCheckpointFacts::create(
+                        &mut fbb,
+                        &wire::WasmCheckpointFactsArgs {
+                            generation: checkpoint.generation,
+                            published_revision: Some(progress.published_revision),
+                            persisted_revision: Some(progress.persisted_revision),
+                            replicas: Some(replicas),
+                            latest_save_failed: false,
+                        },
+                    ))
+                }
+                None => None,
+            };
             let recovery = match crafted.recovery_generation {
                 Some(generation) => {
                     let request = fbb.create_string("recovery-0003");
@@ -1374,11 +1517,18 @@ impl CraftedUnit {
             &wire::WasmCheckpointCountsArgs {
                 total: 1,
                 empty: 0,
-                captured: 0,
-                locally_durable: 0,
-                awaiting_replicas: 0,
-                replica_confirmed: 1,
+                awaiting_storage: 1,
+                awaiting_replicas: 1,
                 failed: 0,
+            },
+        );
+        let replicas = self.progress.replicas(&mut fbb);
+        let progress = wire::WasmProgressFacts::create(
+            &mut fbb,
+            &wire::WasmProgressFactsArgs {
+                published_revision: Some(self.progress.published_revision),
+                persisted_revision: Some(self.progress.persisted_revision),
+                replicas: Some(replicas),
             },
         );
         let recoveries = wire::WasmRecoveryCounts::create(
@@ -1396,6 +1546,7 @@ impl CraftedUnit {
                 reset,
                 entries: self.entries,
                 checkpoints: Some(checkpoints),
+                progress: Some(progress),
                 recoveries: Some(recoveries),
             },
         );
@@ -1475,22 +1626,79 @@ fn a_peer_wasm_unit_table_is_refused_for_what_the_encoder_never_writes() {
     let mut zero_checkpoint = CraftedUnit::valid();
     zero_checkpoint.branches[0].checkpoint = Some(CraftedCheckpoint {
         generation: 0,
-        committed_revision: Some(3),
+        progress: CraftedProgress::valid(),
     });
     assert_eq!(
         zero_checkpoint.refusal(),
         generation("WasmCheckpointFacts.generation")
     );
-    let mut zero_revision = CraftedUnit::valid();
-    zero_revision.branches[0].checkpoint = Some(CraftedCheckpoint {
-        generation: 2,
-        committed_revision: Some(0),
-    });
-    assert_eq!(
-        zero_revision.refusal(),
-        crate::WireDecodeError::ZeroValue {
-            field: "WasmCheckpointFacts.committed_revision",
-        }
+    // A revision a copy holds is never zero, whichever copy it names: an absent one is absent.
+    let zero_published = CraftedProgress {
+        published_revision: 0,
+        ..CraftedProgress::valid()
+    };
+    let zero_persisted = CraftedProgress {
+        persisted_revision: 0,
+        ..CraftedProgress::valid()
+    };
+    let zero_replicated = CraftedProgress {
+        replicated_revision: 0,
+        ..CraftedProgress::valid()
+    };
+    for (progress, of_checkpoint, of_unit) in [
+        (
+            zero_published,
+            "WasmCheckpointFacts.published_revision",
+            "WasmProgressFacts.published_revision",
+        ),
+        (
+            zero_persisted,
+            "WasmCheckpointFacts.persisted_revision",
+            "WasmProgressFacts.persisted_revision",
+        ),
+        (
+            zero_replicated,
+            "WasmReplicaFacts.replicated_revision",
+            "WasmReplicaFacts.replicated_revision",
+        ),
+    ] {
+        let unit = CraftedUnit {
+            progress: CraftedProgress { ..progress },
+            ..CraftedUnit::valid()
+        };
+        assert_eq!(
+            unit.refusal(),
+            crate::WireDecodeError::ZeroValue { field: of_unit }
+        );
+        let mut branch = CraftedUnit::valid();
+        branch.branches[0].checkpoint = Some(CraftedCheckpoint {
+            generation: 2,
+            progress,
+        });
+        assert_eq!(
+            branch.refusal(),
+            crate::WireDecodeError::ZeroValue {
+                field: of_checkpoint
+            }
+        );
+    }
+    let unnamed_replica = CraftedUnit {
+        progress: CraftedProgress {
+            replica: "",
+            ..CraftedProgress::valid()
+        },
+        ..CraftedUnit::valid()
+    };
+    let refusal = unnamed_replica.refusal();
+    assert!(
+        matches!(
+            refusal,
+            crate::WireDecodeError::InvalidValue {
+                field: "WasmReplicaFacts.node",
+                ..
+            }
+        ),
+        "{refusal:?}"
     );
     let mut zero_recovery = CraftedUnit::valid();
     zero_recovery.branches[1].recovery_generation = Some(0);
@@ -1522,7 +1730,7 @@ fn a_peer_wasm_unit_table_is_refused_for_what_the_encoder_never_writes() {
 }
 
 #[test]
-fn a_checkpoint_without_a_durability_boundary_renders_its_replica_counts_as_unknown() {
+fn a_branch_that_saved_nothing_renders_every_revision_as_absent() {
     let state = WasmUnitStateInspection {
         default_generation: generation(1),
         reset: None,
@@ -1530,37 +1738,460 @@ fn a_checkpoint_without_a_durability_boundary_renders_its_replica_counts_as_unkn
         checkpoints: WasmCheckpointCounts {
             total: 1,
             empty: 1,
-            captured: 0,
-            locally_durable: 0,
+            awaiting_storage: 0,
             awaiting_replicas: 0,
-            replica_confirmed: 0,
             failed: 0,
+        },
+        progress: WasmStateProgress {
+            published_revision: None,
+            persisted_revision: None,
+            replicas: vec![replica("node_b", 0)],
         },
         recoveries: WasmRecoveryCounts {
             attempted: 0,
             recovered: 0,
             failed: 0,
         },
-        branches: vec![WasmBranchStateInspection {
-            branch: None,
-            checkpoint: Some(WasmCheckpointState {
-                generation: generation(1),
-                committed_revision: None,
-                latest_revision: None,
-                stage: WasmCheckpointStage::Empty,
-                required_replicas: None,
-                confirmed_replicas: None,
-            }),
-            recovery: None,
-            description: None,
-        }],
+        branches: vec![
+            WasmBranchStateInspection {
+                branch: None,
+                checkpoint: Some(WasmCheckpointState {
+                    generation: generation(1),
+                    published_revision: None,
+                    persisted_revision: None,
+                    replicas: Vec::new(),
+                    latest_save_failed: false,
+                }),
+                recovery: None,
+                description: None,
+            },
+            WasmBranchStateInspection {
+                branch: Some(BranchKeyFingerprint::new([1; 32])),
+                checkpoint: Some(WasmCheckpointState {
+                    generation: generation(1),
+                    published_revision: None,
+                    persisted_revision: None,
+                    replicas: vec![replica("node_b", 0)],
+                    latest_save_failed: true,
+                }),
+                recovery: None,
+                description: None,
+            },
+        ],
     };
     assert_eq!(
         super::wasm::entry_lines(&state),
         vec![
-            "checkpoint branch=unparametrized generation=1 committed_revision=none \
-             latest_revision=none stage=EMPTY required_replicas=unknown confirmed_replicas=unknown"
-                .to_string()
+            "checkpoint branch=unparametrized generation=1 published_revision=none \
+             persisted_revision=none replicated_revisions=- latest_save_failed=false"
+                .to_string(),
+            format!(
+                "checkpoint branch={} generation=1 published_revision=none \
+                 persisted_revision=none replicated_revisions=node_b:none latest_save_failed=true",
+                "01".repeat(32)
+            ),
         ]
     );
+    assert_eq!(
+        wasm_unit_summary_lines(&state),
+        vec![
+            "state default generation: 1",
+            "state structures: 1",
+            "checkpoints awaiting local storage: 0",
+            "checkpoints awaiting replicas: 0",
+            "failed checkpoints: 0",
+            "published revision: unavailable",
+            "persisted revision: unavailable",
+            "replica node_b replicated revision: unavailable",
+        ]
+    );
+}
+
+pub(crate) fn state_table_inspection(
+    parametrized: bool,
+    value: u64,
+    continuation: Option<String>,
+) -> StateInspection {
+    let limits = SessionLimits::DEFAULT;
+    let mut columns = Vec::new();
+    if parametrized {
+        columns.push(StateTableColumn::partition());
+        columns.push(StateTableColumn {
+            scope: StateTableColumnScope::Branch,
+            field: SchemaField {
+                name: name("id"),
+                ty: ParseAsType::String,
+                optional: false,
+                sensitive: false,
+            },
+        });
+        columns.push(StateTableColumn {
+            scope: StateTableColumnScope::Branch,
+            field: SchemaField {
+                name: name("secret"),
+                ty: ParseAsType::String,
+                optional: false,
+                sensitive: true,
+            },
+        });
+    }
+    columns.push(StateTableColumn {
+        scope: StateTableColumnScope::State,
+        field: SchemaField {
+            name: name("id"),
+            ty: ParseAsType::U64,
+            optional: false,
+            sensitive: false,
+        },
+    });
+    columns.push(StateTableColumn {
+        scope: StateTableColumnScope::State,
+        field: SchemaField {
+            name: name("seen_at"),
+            ty: ParseAsType::Datetime,
+            optional: false,
+            sensitive: false,
+        },
+    });
+
+    let mut encoder = StateRowsEncoder::unparametrized(&limits);
+    encoder
+        .push_row(|writer| {
+            if parametrized {
+                writer.push_u32(2)?;
+                writer.push_string("acct-1")?;
+                writer.push_redacted()?;
+            }
+            writer.push_u64(value)?;
+            writer.push_datetime(Timestamp::from_unix_nanos(1_700_000_000_000_000_000))
+        })
+        .assured("flat state table row encodes");
+    let frame = encoder
+        .finish(&limits)
+        .assured("flat state table frame finishes");
+    StateInspection {
+        entity: StateInspectionEntity::DomainNode(DomainNodeRef::node_in(
+            name("billing"),
+            ModelKind::Deduplicator,
+            name::<nervix_models::DeduplicatorName>("seen"),
+        )),
+        result: StateInspectionResult::Table(StateTablePage {
+            table: name("keys"),
+            columns,
+            frames: vec![frame],
+            rows: 1,
+            continuation,
+        }),
+    }
+}
+
+#[test]
+fn state_table_page_round_trips_and_renders_scoped_columns() {
+    let state = state_table_inspection(true, 42, Some("next-token".to_string()));
+    let original = outcome(state.clone());
+    let decoded = round_trip_reply(&Reply {
+        request_id: request(1),
+        body: ReplyBody::Command(Box::new(original.clone())),
+    });
+    assert_eq!(decoded.body, ReplyBody::Command(Box::new(original)));
+
+    let text = state
+        .display_text()
+        .assured("flat state table renders text");
+    assert!(text.contains("table: keys\n"));
+    assert!(text.contains("rows: 1\n"));
+    assert!(text.contains("\"partition\":2"));
+    assert!(text.contains("\"branch.id\":\"acct-1\""));
+    assert!(text.contains("\"branch.secret\":\"<masked>\""));
+    assert!(text.contains("\"state.id\":42"));
+    assert!(text.contains("continuation: next-token\n"));
+
+    let json: serde_json::Value =
+        serde_json::from_str(&state.to_json()).assured("flat state table renders valid JSON");
+    assert_eq!(json["outcome"], "table");
+    assert_eq!(json["table"], "keys");
+    assert_eq!(json["rows"], 1);
+    assert_eq!(json["columns"][0]["scope"], "partition");
+    assert_eq!(json["columns"][0]["display_name"], "partition");
+    assert_eq!(json["columns"][1]["scope"], "branch");
+    assert_eq!(json["columns"][1]["name"], "id");
+    assert_eq!(json["columns"][1]["display_name"], "branch.id");
+    assert_eq!(json["columns"][3]["scope"], "state");
+    assert_eq!(json["columns"][3]["name"], "id");
+    assert_eq!(json["columns"][3]["display_name"], "state.id");
+}
+
+/// A read whose time is up before it finds a row answers with none and a token to go on from. A
+/// client gets the token, and both projections show it.
+#[test]
+fn a_state_table_without_rows_keeps_its_continuation() {
+    let mut state = state_table_inspection(true, 42, Some("next-token".to_string()));
+    let StateInspectionResult::Table(table) = &mut state.result else {
+        panic!("the fixture is a table");
+    };
+    table.frames.clear();
+    table.rows = 0;
+    let original = outcome(state.clone());
+    let decoded = round_trip_reply(&Reply {
+        request_id: request(1),
+        body: ReplyBody::Command(Box::new(original.clone())),
+    });
+    assert_eq!(decoded.body, ReplyBody::Command(Box::new(original)));
+
+    let text = state
+        .display_text()
+        .assured("a table without rows renders text");
+    assert!(
+        text.ends_with("table: keys\nrows: 0\ncontinuation: next-token\n"),
+        "{text}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&state.to_json()).assured("a table without rows renders valid JSON");
+    assert_eq!(json["outcome"], "table");
+    assert_eq!(json["rows"], 0);
+    assert_eq!(json["frames"], serde_json::json!([]));
+    assert_eq!(json["continuation"], "next-token");
+}
+
+/// A reorderer's `pending` table: the held row's own `sequence`, then the `sequence` field of
+/// the key it is ordered by, which shares the row field's name in a scope of its own.
+pub(crate) fn ordering_key_inspection() -> StateInspection {
+    let limits = SessionLimits::DEFAULT;
+    let column = |scope, field: &str, ty| StateTableColumn {
+        scope,
+        field: SchemaField {
+            name: name(field),
+            ty,
+            optional: false,
+            sensitive: false,
+        },
+    };
+    let columns = vec![
+        column(StateTableColumnScope::State, "sequence", ParseAsType::I64),
+        column(StateTableColumnScope::State, "output", ParseAsType::U32),
+        column(
+            StateTableColumnScope::OrderingKey,
+            "sequence",
+            ParseAsType::I64,
+        ),
+    ];
+    let mut encoder = StateRowsEncoder::unparametrized(&limits);
+    encoder
+        .push_row(|writer| {
+            writer.push_i64(7)?;
+            writer.push_u32(0)?;
+            writer.push_i64(-7)
+        })
+        .assured("a held row encodes");
+    let frame = encoder
+        .finish(&limits)
+        .assured("the held rows' frame finishes");
+    StateInspection {
+        entity: StateInspectionEntity::DomainNode(DomainNodeRef::node_in(
+            name("events"),
+            ModelKind::Reorderer,
+            name::<nervix_models::ReordererName>("held"),
+        )),
+        result: StateInspectionResult::Table(StateTablePage {
+            table: name("pending"),
+            columns,
+            frames: vec![frame],
+            rows: 1,
+            continuation: None,
+        }),
+    }
+}
+
+/// The ordering key's columns keep their declared names beside a `state` column of the same name:
+/// they round trip in their scope, text writes them as `ordering_key.<field>`, and a key column
+/// that comes before a `state` column, or repeats a key field, makes no valid table.
+#[test]
+fn ordering_key_columns_keep_their_names_apart_from_state_columns() {
+    let state = ordering_key_inspection();
+    let original = outcome(state.clone());
+    let decoded = round_trip_reply(&Reply {
+        request_id: request(1),
+        body: ReplyBody::Command(Box::new(original.clone())),
+    });
+    assert_eq!(decoded.body, ReplyBody::Command(Box::new(original)));
+    let text = state.display_text().assured("the table renders text");
+    assert!(text.contains("\"state.sequence\":7"), "{text}");
+    assert!(text.contains("\"ordering_key.sequence\":-7"), "{text}");
+    let json: serde_json::Value =
+        serde_json::from_str(&state.to_json()).assured("the table renders valid JSON");
+    assert_eq!(json["columns"][2]["scope"], "ordering_key");
+    assert_eq!(json["columns"][2]["name"], "sequence");
+    assert_eq!(json["columns"][2]["display_name"], "ordering_key.sequence");
+
+    let StateInspectionResult::Table(table) = &state.result else {
+        panic!("the fixture is a table");
+    };
+    assert!(table.valid_structure());
+    let mut key_first = table.clone();
+    key_first.columns.rotate_right(1);
+    assert!(
+        !key_first.valid_structure(),
+        "a key column before the state columns"
+    );
+    let mut repeated = table.clone();
+    repeated.columns.push(repeated.columns[2].clone());
+    assert!(!repeated.valid_structure(), "a repeated key field");
+}
+
+/// A correlator's `left` table: the waiting record's own `id`, then the `id` field of the key it
+/// waits under, which shares the record field's name in a scope of its own.
+pub(crate) fn correlation_key_inspection() -> StateInspection {
+    let limits = SessionLimits::DEFAULT;
+    let column = |scope, field: &str, ty| StateTableColumn {
+        scope,
+        field: SchemaField {
+            name: name(field),
+            ty,
+            optional: false,
+            sensitive: false,
+        },
+    };
+    let columns = vec![
+        column(StateTableColumnScope::State, "id", ParseAsType::I64),
+        column(
+            StateTableColumnScope::CorrelationKey,
+            "id",
+            ParseAsType::I64,
+        ),
+    ];
+    let mut encoder = StateRowsEncoder::unparametrized(&limits);
+    encoder
+        .push_row(|writer| {
+            writer.push_i64(9)?;
+            writer.push_i64(90)
+        })
+        .assured("a waiting record encodes");
+    let frame = encoder
+        .finish(&limits)
+        .assured("the waiting records' frame finishes");
+    StateInspection {
+        entity: StateInspectionEntity::DomainNode(DomainNodeRef::node_in(
+            name("events"),
+            ModelKind::Correlator,
+            name::<nervix_models::CorrelatorName>("pair"),
+        )),
+        result: StateInspectionResult::Table(StateTablePage {
+            table: name("left"),
+            columns,
+            frames: vec![frame],
+            rows: 1,
+            continuation: None,
+        }),
+    }
+}
+
+/// The correlation key's columns keep their declared names beside a `state` column of the same
+/// name: they round trip in their scope, text writes them as `correlation_key.<field>`, and a table
+/// whose key columns mix the correlation and ordering scopes is not valid.
+#[test]
+fn correlation_key_columns_keep_their_names_apart_from_state_columns() {
+    let state = correlation_key_inspection();
+    let original = outcome(state.clone());
+    let decoded = round_trip_reply(&Reply {
+        request_id: request(1),
+        body: ReplyBody::Command(Box::new(original.clone())),
+    });
+    assert_eq!(decoded.body, ReplyBody::Command(Box::new(original)));
+    let text = state.display_text().assured("the table renders text");
+    assert!(text.contains("\"state.id\":9"), "{text}");
+    assert!(text.contains("\"correlation_key.id\":90"), "{text}");
+    let json: serde_json::Value =
+        serde_json::from_str(&state.to_json()).assured("the table renders valid JSON");
+    assert_eq!(json["columns"][1]["scope"], "correlation_key");
+    assert_eq!(json["columns"][1]["name"], "id");
+    assert_eq!(json["columns"][1]["display_name"], "correlation_key.id");
+
+    let StateInspectionResult::Table(table) = &state.result else {
+        panic!("the fixture is a table");
+    };
+    assert!(table.valid_structure());
+    let mut mixed = table.clone();
+    let mut ordering = mixed.columns[1].clone();
+    ordering.scope = StateTableColumnScope::OrderingKey;
+    ordering.field.name = name("sequence");
+    mixed.columns.push(ordering);
+    assert!(!mixed.valid_structure(), "key columns of two scopes");
+}
+
+#[test]
+fn state_inspection_refusal_with_detail_round_trips_and_renders() {
+    let refusal = StateInspection {
+        entity: StateInspectionEntity::DomainNode(DomainNodeRef::node_in(
+            name("billing"),
+            ModelKind::Deduplicator,
+            name::<nervix_models::DeduplicatorName>("seen"),
+        )),
+        result: StateInspectionResult::Rejected(StateInspectionRefusal::with_detail(
+            StateInspectionRejection::UnknownTable,
+            "unknown table 'bogus'; available tables: keys",
+        )),
+    };
+    let original = outcome(refusal.clone());
+    let decoded = round_trip_reply(&Reply {
+        request_id: request(1),
+        body: ReplyBody::Command(Box::new(original.clone())),
+    });
+    assert_eq!(decoded.body, ReplyBody::Command(Box::new(original)));
+    let text = refusal.display_text().assured("refusal renders text");
+    assert!(text.contains(
+        "inspection refused: unknown_table: unknown table 'bogus'; available tables: keys\n"
+    ));
+    let json: serde_json::Value =
+        serde_json::from_str(&refusal.to_json()).assured("refusal renders JSON");
+    assert_eq!(json["outcome"], "rejected");
+    assert_eq!(json["rejection"], "unknown_table");
+    assert_eq!(
+        json["detail"],
+        "unknown table 'bogus'; available tables: keys"
+    );
+}
+
+#[test]
+fn bolero_malformed_state_table_frames_fail_typed() {
+    let valid_reply = Reply {
+        request_id: request(1),
+        body: ReplyBody::Command(Box::new(outcome(state_table_inspection(
+            true,
+            7,
+            Some("c".to_string()),
+        )))),
+    };
+    let ReplyDelivery::Frame(encoded) = valid_reply
+        .encode(&SessionLimits::DEFAULT)
+        .assured("valid state table frame encodes")
+    else {
+        panic!("expected single frame");
+    };
+    let seed = encoded.into_bytes();
+
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(1024)
+        .for_each(|bytes: &[u8]| {
+            let limits = SessionLimits::DEFAULT;
+            let raw = if bytes.is_empty() {
+                bytes::Bytes::new()
+            } else if bytes[0] & 1 == 0 {
+                // Mutate a valid state-table frame at arbitrary offsets.
+                let mut mutated = seed.to_vec();
+                let len = mutated.len();
+                for chunk in bytes[1..].chunks(2) {
+                    if chunk.len() == 2 && len > 0 {
+                        let offset = usize::from(chunk[0]) % len;
+                        mutated[offset] ^= chunk[1].max(1);
+                    }
+                }
+                bytes::Bytes::from(mutated)
+            } else {
+                bytes::Bytes::copy_from_slice(bytes)
+            };
+            if let Ok(verified) = VerifiedFrame::<ServerFrame>::verify(raw, &limits) {
+                let _ = ServerMessage::decode(&verified);
+            }
+        });
 }

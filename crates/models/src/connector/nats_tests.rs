@@ -16,15 +16,21 @@ use rstest::rstest;
 
 use super::*;
 use crate::{
-    ClientConfigEntry, ClientConfigFile, ClientConfigOwner, ClientConfigPresence,
-    ClientConfigSchemaError, ClientConfigValue, ClientPooling, ConnectorOutcome, EmitterEntityKind,
-    EmitterPublishingModeKind, ExternalResponseCode, IngestDeliveryKind, IngestQuiesceKind,
-    IngestorEntityKind,
+    ClientConfig, ClientConfigBlock, ClientConfigEntity, ClientConfigEntry, ClientConfigFile,
+    ClientConfigKey, ClientConfigOwner, ClientConfigPresence, ClientConfigSchemaError,
+    ClientConfigValue, ClientPooling, ConnectorOutcome, EmitterEntityCapabilities,
+    EmitterEntityKind, EmitterPublishingModeKind, ExternalResponseCode, IngestDeliveryKind,
+    IngestQuiesceKind, IngestorEntityCapabilities, IngestorEntityKind, NatsEmitterEntity,
+    NatsIngestorEntity, defined_names,
 };
+
+const NATS_MAX_MESSAGE_SIZE_KEY: &str = nervix_connector_nats_declarations::MAX_MESSAGE_SIZE.name;
+const NATS_MAX_PULL_BYTES_KEY: &str = nervix_connector_nats_declarations::MAX_PULL_BYTES.name;
 
 #[test]
 fn subject_ingestion_declares_an_unacknowledged_queue_subscription() {
-    let ingest = IngestorEntityKind::Nats(NatsIngestorEntity::Subject).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Nats(NatsIngestorEntity::Subject));
 
     assert_eq!(
         ingest.reference,
@@ -54,7 +60,8 @@ fn subject_ingestion_declares_an_unacknowledged_queue_subscription() {
 
 #[test]
 fn subject_ingestion_requires_its_queue_group_and_instance_count() {
-    let ingest = IngestorEntityKind::Nats(NatsIngestorEntity::Subject).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Nats(NatsIngestorEntity::Subject));
 
     assert_eq!(
         ingest.locator,
@@ -88,7 +95,7 @@ fn subject_ingestion_requires_its_queue_group_and_instance_count() {
 
 #[test]
 fn subject_and_stream_emission_declare_their_publication_contracts() {
-    let emit = EmitterEntityKind::Nats(NatsEmitterEntity::Subject).capabilities();
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Nats(NatsEmitterEntity::Subject));
 
     assert_eq!(
         emit.reference,
@@ -107,9 +114,13 @@ fn subject_and_stream_emission_declare_their_publication_contracts() {
     );
     assert!(emit.options.is_empty());
     assert_eq!(emit.envelope, &[EnvelopeClauseKind::ReplyTo]);
-    assert!(emit.properties.is_empty());
+    assert!(
+        defined_names(ConnectorKind::Nats)
+            .properties_for(EmitterEntityKind::Nats(NatsEmitterEntity::Subject))
+            .is_empty()
+    );
 
-    let stream = EmitterEntityKind::Nats(NatsEmitterEntity::Stream).capabilities();
+    let stream = EmitterEntityCapabilities::of(EmitterEntityKind::Nats(NatsEmitterEntity::Stream));
     assert_eq!(
         stream.publishing_kinds(),
         &[EmitterPublishingModeKind::BrokerAck]
@@ -140,7 +151,7 @@ fn ingestor_outcome(
     answer: ExternalResponseCode<'_>,
 ) -> Option<ConnectorOutcome> {
     ExternalOutcomeDeclaration::outcome_of(
-        IngestorEntityKind::Nats(kind).external_outcomes(),
+        IngestorEntityCapabilities::external_outcomes_of(IngestorEntityKind::Nats(kind)),
         answer,
     )
 }
@@ -151,7 +162,7 @@ fn emitter_outcome(
     answer: ExternalResponseCode<'_>,
 ) -> Option<ConnectorOutcome> {
     ExternalOutcomeDeclaration::outcome_of(
-        EmitterEntityKind::Nats(kind).external_outcomes(),
+        EmitterEntityCapabilities::external_outcomes_of(EmitterEntityKind::Nats(kind)),
         answer,
     )
 }
@@ -270,35 +281,36 @@ fn a_stream_emitter_holds_messages_no_stream_of_its_takes_and_rejects_oversized_
 #[test]
 fn the_stream_emitter_declares_its_outcomes_beside_its_code_and_the_subject_emitter_apart() {
     let subject = EmitterEntityKind::Nats(NatsEmitterEntity::Subject);
-    assert_eq!(subject.capabilities().external_code, None);
-    assert!(!subject.external_outcomes().is_empty());
+    assert_eq!(EmitterEntityCapabilities::of(subject).external_code, None);
+    assert!(!EmitterEntityCapabilities::external_outcomes_of(subject).is_empty());
 
     let stream = EmitterEntityKind::Nats(NatsEmitterEntity::Stream);
-    let code = stream
-        .capabilities()
+    let code = EmitterEntityCapabilities::of(stream)
         .external_code
         .assured("a JetStream server answers a refused publish with its error code");
     assert_eq!(code, NATS_STREAM_EMITTER_CODES);
-    assert_eq!(stream.external_outcomes(), code.outcomes);
+    assert_eq!(
+        EmitterEntityCapabilities::external_outcomes_of(stream),
+        code.outcomes
+    );
 }
 
 #[test]
 fn both_entities_declare_ordered_headers_and_their_complete_metadata() {
     let headers = Some(HeaderModel::exact(HeaderLayout::OrderedRepeats));
     for entity in [NatsIngestorEntity::Subject, NatsIngestorEntity::Stream] {
-        let ingest = IngestorEntityKind::Nats(entity).capabilities();
+        let ingest = IngestorEntityCapabilities::of(IngestorEntityKind::Nats(entity));
         assert_eq!(ingest.headers, headers);
         assert!(ingest.reads_headers());
     }
     for entity in [NatsEmitterEntity::Subject, NatsEmitterEntity::Stream] {
         assert_eq!(
-            EmitterEntityKind::Nats(entity).capabilities().headers,
+            EmitterEntityCapabilities::of(EmitterEntityKind::Nats(entity)).headers,
             headers
         );
     }
     let fields = |entity| {
-        IngestorEntityKind::Nats(entity)
-            .capabilities()
+        IngestorEntityCapabilities::of(IngestorEntityKind::Nats(entity))
             .metadata
             .fields()
             .iter()
@@ -328,7 +340,8 @@ fn both_entities_declare_ordered_headers_and_their_complete_metadata() {
 
 #[test]
 fn subject_ingestion_declares_the_drivers_read_ahead_and_unkeyed_waits() {
-    let ingest = IngestorEntityKind::Nats(NatsIngestorEntity::Subject).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Nats(NatsIngestorEntity::Subject));
 
     let buffers: Vec<BufferBound> = ingest.bounds.buffers.iter().map(|b| b.bound).collect();
     assert_eq!(
@@ -355,12 +368,12 @@ fn subject_ingestion_declares_the_drivers_read_ahead_and_unkeyed_waits() {
         ]
     );
     assert!(ingest.bounds.deadline_keys().is_empty());
-    assert!(ingest.bounds.driver_limits.is_empty());
+    assert_eq!(ingest.bounds.driver_limits, &[NATS_ANNOUNCED_LIMIT]);
 }
 
 #[test]
 fn subject_emission_bounds_a_core_write_by_its_client_timeout() {
-    let emit = EmitterEntityKind::Nats(NatsEmitterEntity::Subject).capabilities();
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Nats(NatsEmitterEntity::Subject));
 
     assert_eq!(emit.bounds.buffers.len(), 2);
     assert_eq!(
@@ -384,21 +397,24 @@ fn subject_emission_bounds_a_core_write_by_its_client_timeout() {
             WaitBound::Unbounded,
             WaitBound::Driver("5 s per address"),
             WaitBound::Key {
-                key: DeadlineKey::Timeout,
+                key: ClientConfigKey::TIMEOUT,
                 omitted: OmittedDeadline::Unbounded,
             },
         ]
     );
-    assert_eq!(emit.bounds.deadline_keys(), vec![DeadlineKey::Timeout]);
+    assert_eq!(emit.bounds.deadline_keys(), vec![ClientConfigKey::TIMEOUT]);
     assert_eq!(
         emit.bounds.driver_limits,
-        &["Messages above the server's max_payload are rejected."]
+        &[
+            "Messages above the server's max_payload are rejected.",
+            NATS_ANNOUNCED_LIMIT,
+        ]
     );
 }
 
 #[test]
 fn stream_emission_bounds_pub_ack_answers_by_its_window() {
-    let emit = EmitterEntityKind::Nats(NatsEmitterEntity::Stream).capabilities();
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Nats(NatsEmitterEntity::Stream));
     assert_eq!(emit.bounds.buffers.len(), 3);
     assert_eq!(
         emit.bounds.buffers[0].bound,
@@ -542,6 +558,101 @@ fn client_schema_accepts_the_current_connection_settings() {
             config_entry("tls_key_file", "identity.key"),
         ])
         .assured("every declared key admits a value of its declared type");
+}
+
+const SUBJECT_INGESTOR: ClientConfigEntity =
+    ClientConfigEntity::Ingestor(IngestorEntityKind::Nats(NatsIngestorEntity::Subject));
+const STREAM_INGESTOR: ClientConfigEntity =
+    ClientConfigEntity::Ingestor(IngestorEntityKind::Nats(NatsIngestorEntity::Stream));
+const SUBJECT_EMITTER: ClientConfigEntity =
+    ClientConfigEntity::Emitter(EmitterEntityKind::Nats(NatsEmitterEntity::Subject));
+const STREAM_EMITTER: ClientConfigEntity =
+    ClientConfigEntity::Emitter(EmitterEntityKind::Nats(NatsEmitterEntity::Stream));
+
+/// The settings a NATS client that sets a time limit hands one of its entities.
+fn limited_settings(entity: ClientConfigEntity) -> Vec<ClientConfigEntry> {
+    let config = ClientConfig {
+        global: vec![
+            config_entry("addr", "nats://127.0.0.1:4222"),
+            config_entry(NATS_MAX_MESSAGE_SIZE_KEY, "1048576"),
+            config_entry("timeout_ms", "2000"),
+        ],
+        ..ClientConfig::default()
+    };
+    CreateClientNats::<u64>::DECLARATION
+        .config
+        .validate_blocks(ConnectorKind::Nats, &config)
+        .assured("every NATS client may set its time limit in CONFIG");
+    config.entries_for(entity.block()).into_owned()
+}
+
+#[rstest]
+#[case::subject_emitter(SUBJECT_EMITTER)]
+#[case::stream_ingestor(STREAM_INGESTOR)]
+fn an_entity_that_uses_the_time_limit_accepts_a_client_that_sets_it(
+    #[case] entity: ClientConfigEntity,
+) {
+    CreateClientNats::<u64>::DECLARATION
+        .config
+        .validate_entity_readers(&limited_settings(entity), entity)
+        .assured("the entity's own wait ends at timeout_ms");
+}
+
+#[rstest]
+#[case::subject_ingestor(SUBJECT_INGESTOR)]
+#[case::stream_emitter(STREAM_EMITTER)]
+fn an_entity_that_would_ignore_the_time_limit_refuses_a_client_that_sets_it(
+    #[case] entity: ClientConfigEntity,
+) {
+    let refusal = CreateClientNats::<u64>::DECLARATION
+        .config
+        .validate_entity_readers(&limited_settings(entity), entity)
+        .expect_err("none of the entity's waits ends at timeout_ms");
+    assert_eq!(
+        refusal.current_context(),
+        &ClientConfigSchemaError::KeyNotRead {
+            key: "timeout_ms",
+            block: ClientConfigBlock::Global,
+            entity,
+        }
+    );
+}
+
+#[test]
+fn the_time_limit_is_read_by_exactly_the_entities_that_declare_a_wait_it_ends() {
+    let timeout = CreateClientNats::<u64>::DECLARATION
+        .config
+        .key(ClientConfigKey::TIMEOUT.name)
+        .assured("the NATS client declares its time limit");
+    let mut entities = Vec::new();
+    for kind in IngestorEntityKind::all() {
+        if kind.connector() == ConnectorKind::Nats {
+            entities.push((
+                ClientConfigEntity::Ingestor(kind),
+                IngestorEntityCapabilities::of(kind).bounds.deadline_keys(),
+            ));
+        }
+    }
+    for kind in EmitterEntityKind::all() {
+        if kind.connector() == ConnectorKind::Nats {
+            entities.push((
+                ClientConfigEntity::Emitter(kind),
+                EmitterEntityCapabilities::of(kind).bounds.deadline_keys(),
+            ));
+        }
+    }
+    assert_eq!(
+        entities.len(),
+        4,
+        "NATS has two ingestor and two emitter entities"
+    );
+    for (entity, deadlines) in entities {
+        assert_eq!(
+            timeout.readers.reads(entity),
+            deadlines.contains(&ClientConfigKey::TIMEOUT),
+            "{entity}"
+        );
+    }
 }
 
 #[rstest]
@@ -845,7 +956,8 @@ fn queue_groups_are_bounded_and_refuse_whitespace() {
 
 #[test]
 fn stream_ingestion_declares_acknowledged_pulls_answered_by_the_server() {
-    let ingest = IngestorEntityKind::Nats(NatsIngestorEntity::Stream).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Nats(NatsIngestorEntity::Stream));
 
     assert_eq!(
         ingest.reference,
@@ -881,7 +993,8 @@ fn stream_ingestion_declares_acknowledged_pulls_answered_by_the_server() {
 
 #[test]
 fn stream_ingestion_requires_its_consumer_and_names_no_instance_count() {
-    let ingest = IngestorEntityKind::Nats(NatsIngestorEntity::Stream).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Nats(NatsIngestorEntity::Stream));
 
     assert_eq!(
         ingest.locator,
@@ -912,7 +1025,8 @@ fn stream_ingestion_requires_its_consumer_and_names_no_instance_count() {
 
 #[test]
 fn stream_ingestion_declares_the_pull_window_and_release_waits() {
-    let ingest = IngestorEntityKind::Nats(NatsIngestorEntity::Stream).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Nats(NatsIngestorEntity::Stream));
 
     let buffers: Vec<BufferBound> = ingest.bounds.buffers.iter().map(|b| b.bound).collect();
     assert_eq!(
@@ -942,7 +1056,7 @@ fn stream_ingestion_declares_the_pull_window_and_release_waits() {
     );
     let waits: Vec<WaitBound> = ingest.bounds.waits.iter().map(|wait| wait.bound).collect();
     let release_bound = WaitBound::Key {
-        key: DeadlineKey::Timeout,
+        key: ClientConfigKey::TIMEOUT,
         omitted: OmittedDeadline::Unbounded,
     };
     assert_eq!(
@@ -959,12 +1073,16 @@ fn stream_ingestion_declares_the_pull_window_and_release_waits() {
             release_bound,
         ]
     );
-    assert_eq!(ingest.bounds.deadline_keys(), vec![DeadlineKey::Timeout]);
-    assert_eq!(ingest.bounds.driver_limits.len(), 4);
+    assert_eq!(
+        ingest.bounds.deadline_keys(),
+        vec![ClientConfigKey::TIMEOUT]
+    );
+    assert_eq!(ingest.bounds.driver_limits.len(), 5);
     assert!(
         ingest.bounds.driver_limits[2].contains("a pull request asks for at most"),
         "the declaration states the most one pull request asks for"
     );
+    assert_eq!(ingest.bounds.driver_limits[4], NATS_ANNOUNCED_LIMIT);
 }
 
 #[test]

@@ -22,6 +22,10 @@ use crate::{
     },
 };
 
+/// What the first row holds, one figure for each kind of holder in the report's order. The length is
+/// the number of kinds, so a new kind does not compile until the sample gives it a figure.
+const HELD_BYTES: [u64; HeldMemoryHolder::ALL.len()] = [0, 1, u64::MAX, 3, 4, 5, 6, 7, 8, 9, 10];
+
 pub(crate) fn example() -> NodeInspection {
     let text =
         |value: &str| PropertyText::new(value).assured("the fixture holds valid property text");
@@ -49,7 +53,7 @@ pub(crate) fn example() -> NodeInspection {
                             .assured("a single device is in bounds"),
                             driver: Detected::Value(text("550.54.15")),
                         },
-                        onnx: OnnxRuntimeDetection::Loaded(OnnxRuntime {
+                        onnx: OnnxRuntime {
                             version: Detected::Value(text("1.30.0")),
                             providers: Detected::Value(
                                 ExecutionProviders::try_from(vec![
@@ -59,7 +63,7 @@ pub(crate) fn example() -> NodeInspection {
                                 .assured("the example providers fit the list"),
                             ),
                             cuda: CudaProviderRegistration::Registered,
-                        }),
+                        },
                     },
                     tags: NodeTags::from_assignments(["owner=Data Δ=Ops", "zone=eu"])
                         .assured("the fixture tags are distinct and printable"),
@@ -68,7 +72,7 @@ pub(crate) fn example() -> NodeInspection {
                     total_bytes: u64::MAX,
                     lines: HeldMemoryHolder::ALL
                         .into_iter()
-                        .zip([0, 1, u64::MAX, 3, 4, 5, 6])
+                        .zip(HELD_BYTES)
                         .map(|(holder, bytes)| HeldMemoryLine { holder, bytes })
                         .collect(),
                 })),
@@ -117,6 +121,26 @@ fn round_trip(inspection: NodeInspection, message: String) {
 }
 
 #[test]
+fn the_projection_names_every_holder_of_held_memory_with_its_bytes() {
+    let projection = node_inspection_json(&example());
+    let expected = concat!(
+        r#""held_memory":{"Reported":{"total_bytes":18446744073709551615,"lines":["#,
+        r#"{"holder":"Ingest","bytes":0},"#,
+        r#"{"holder":"Buffers","bytes":1},"#,
+        r#"{"holder":"Relays","bytes":18446744073709551615},"#,
+        r#"{"holder":"WaitingForRoom","bytes":3},"#,
+        r#"{"holder":"Deliveries","bytes":4},"#,
+        r#"{"holder":"Emitters","bytes":5},"#,
+        r#"{"holder":"Generators","bytes":6},"#,
+        r#"{"holder":"State","bytes":7},"#,
+        r#"{"holder":"Sessions","bytes":8},"#,
+        r#"{"holder":"Runs","bytes":9},"#,
+        r#"{"holder":"Guests","bytes":10}]}}"#,
+    );
+    assert!(projection.contains(expected), "{projection}");
+}
+
+#[test]
 fn node_inspection_formats_and_detection_states_keep_the_typed_result() {
     let example = example();
     round_trip(example.clone(), "readable node preview".to_string());
@@ -129,7 +153,8 @@ fn node_inspection_formats_and_detection_states_keep_the_typed_result() {
             .as_mut()
             .assured("the first row has its committed record");
         record.properties.gpus = GpuInventory::Undetected(reason);
-        record.properties.onnx = OnnxRuntimeDetection::Undetected(reason);
+        record.properties.onnx.version = Detected::Undetected(reason);
+        record.properties.onnx.providers = Detected::Undetected(reason);
         round_trip(example.clone(), "undetected".to_string());
     }
     for &holder in NODE_HELD_MEMORY_HOLDERS {
@@ -150,11 +175,11 @@ fn node_inspection_formats_and_detection_states_keep_the_typed_result() {
             .as_mut()
             .assured("the first row has its committed record");
         record.properties.gpus = GpuInventory::NoDevice;
-        record.properties.onnx = OnnxRuntimeDetection::Loaded(OnnxRuntime {
+        record.properties.onnx = OnnxRuntime {
             version: Detected::Undetected(UndetectedReason::QueryFailed),
-            providers: Detected::Undetected(UndetectedReason::LibraryUnavailable),
+            providers: Detected::Undetected(UndetectedReason::NotReported),
             cuda,
-        });
+        };
         round_trip(example.clone(), "loaded ONNX Runtime".to_string());
     }
 }

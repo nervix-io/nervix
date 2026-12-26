@@ -77,6 +77,7 @@ impl SessionServiceImpl {
             }
             LeadershipObservation::NoLeader => LeaderRedirect::NoLeader,
             LeadershipObservation::UnconfirmedLease { term } => {
+                self.inner.leadership.write_refused(term);
                 LeaderRedirect::UnconfirmedLease { term }
             }
         }

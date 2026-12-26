@@ -275,6 +275,7 @@ pub(super) fn rewrite_lookup_hash_map_expr(
         Expr::Cast {
             expr: inner,
             data_type,
+            kind,
             on_failure,
         } => nervix_vm::program::SpannedNode {
             inner: Expr::Cast {
@@ -284,6 +285,7 @@ pub(super) fn rewrite_lookup_hash_map_expr(
                     pending_calls,
                 )?),
                 data_type: data_type.clone(),
+                kind: *kind,
                 on_failure: *on_failure,
             },
             span: expr.span,

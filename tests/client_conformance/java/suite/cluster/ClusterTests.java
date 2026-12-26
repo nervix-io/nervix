@@ -5,6 +5,8 @@ import static io.nervix.client.suite.support.Cluster.*;
 import io.nervix.client.Nervix;
 import io.nervix.client.suite.support.Cluster;
 import java.lang.ref.WeakReference;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.net.ServerSocket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -307,6 +309,69 @@ public final class ClusterTests {
         completed(session, "DELETE SUBSCRIPTION " + name + ";");
     }
 
+    /** The unscaled words of {@code value} under {@code digits}, in native byte order, as a batch builder takes them. */
+    private static byte[] words(BigDecimal value, Nervix.Digits digits) {
+        byte[] bigEndian = value.setScale(digits.scale(), RoundingMode.UNNECESSARY).unscaledValue().toByteArray();
+        byte[] words = new byte[digits.width()];
+        boolean little = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
+        for (int index = 0; index < words.length; index++) {
+            int source = bigEndian.length - 1 - index;
+            byte cell = source >= 0 ? bigEndian[source] : (byte) (bigEndian[0] < 0 ? -1 : 0);
+            words[little ? index : words.length - 1 - index] = cell;
+        }
+        return words;
+    }
+
+    @Test
+    void subscriptionsReadDecimalsOfBothWidthsAsExactBigDecimals() {
+        String name = cluster.unique("priced");
+        for (String statement : List.of(
+                "CREATE SCHEMA " + name + "_row ( price DECIMAL<10, 2>, notional DECIMAL<40, 4> OPTIONAL );",
+                "CREATE RELAY " + name + "_rows SCHEMA " + name + "_row UNPARAMETRIZED;",
+                "CREATE CLIENT PRODUCER INGESTOR " + name + "_in FROM SCHEMA " + name + "_row "
+                    + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+                    + "TIMESTAMP NOW TO " + name + "_rows INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;",
+                "CREATE SUBSCRIPTION " + name + " TO " + name + "_rows;")) {
+            completed(session, statement);
+        }
+        var price = new Nervix.Digits(10, 2);
+        var notional = new Nervix.Digits(40, 4);
+        try (var fields = new Nervix.Fields(); var cancel = deadline()) {
+            fields.addDecimal("price", price.precision(), price.scale(), false, false)
+                .addDecimal("notional", notional.precision(), notional.scale(), true, false);
+            try (var producer = session.openProducer(cluster.domain, name + "_in", fields, 1, BYTES, cancel);
+                    var schema = producer.schema(); var builder = new Nervix.BatchBuilder(schema, 2)) {
+                builder.fixed(0, 0, ByteBuffer.allocate(2 * price.width())
+                    .put(words(new BigDecimal("19.99"), price)).put(words(new BigDecimal("-99999999.99"), price)).array());
+                builder.states(1, new byte[] {(byte) Nervix.CellState.VALUE.code(), (byte) Nervix.CellState.NULL.code()});
+                builder.fixed(1, 0, ByteBuffer.allocate(2 * notional.width())
+                    .put(words(new BigDecimal("999999999999999999999999999999999999.9999"), notional))
+                    .put(new byte[notional.width()]).array());
+                try (var batch = builder.finish()) {
+                    long submitted = producer.submit(batch, cancel);
+                    try (var outcome = producer.rejoin(submitted, cancel)) {
+                        assertEquals(Nervix.SubmissionResult.COMPLETED, outcome.info().result(), outcome.info().message());
+                    }
+                }
+                producer.end(cancel);
+            }
+        }
+        // ANCHOR: read_decimals
+        try (var cancel = deadline(); var event = session.nextEvent(cancel); var schema = event.schema()) {
+            assertEquals(Nervix.EventKind.ROWS, event.kind());
+            var priceLevel = schema.fields(Nervix.Part.ROWS).get(0).levels().getFirst();
+            assertEquals(Nervix.FieldType.DECIMAL, priceLevel.type());
+            assertEquals(new Nervix.Digits(10, 2), priceLevel.digits());
+            assertArrayEquals(new BigDecimal[] {new BigDecimal("19.99"), new BigDecimal("-99999999.99")},
+                event.decimals(Nervix.Part.ROWS, 0));
+            // A null cell reads as null; every value keeps every digit of its scale.
+            assertArrayEquals(new BigDecimal[] {new BigDecimal("999999999999999999999999999999999999.9999"), null},
+                event.decimals(Nervix.Part.ROWS, 1));
+        }
+        // ANCHOR_END: read_decimals
+        completed(session, "DELETE SUBSCRIPTION " + name + ";");
+    }
+
     @Test
     void producerAndConsumerCarryTheirDescriptionsAndExactColumnarValues() {
         // ANCHOR: application
@@ -369,7 +434,8 @@ public final class ClusterTests {
                 assertEquals("", info.message());
                 assertNull(info.refusal());
                 assertNull(info.defect());
-                assertNull(info.failure());
+                assertNull(info.rowCount());
+                assertTrue(info.incomplete().isEmpty());
                 assertNull(info.uncertainty());
             }
             // ANCHOR_END: rejoin
@@ -381,7 +447,7 @@ public final class ClusterTests {
     }
 
     @Test
-    void retriesKeepDeliveryIdentityAndRejectsReportProcessingFailure() {
+    void retriesKeepDeliveryIdentityAndRejectionReportsItsRow() {
         try (var producer = cluster.producer(session, "typed_in"); var consumer = cluster.consumer(session);
                 var schema = producer.schema(); var batch = build(schema, 401); var cancel = deadline()) {
             long submitted = producer.submitIpc(batch.ipc(), cancel);
@@ -408,8 +474,13 @@ public final class ClusterTests {
                 assertEquals(Nervix.Settlement.CONFIRMED, delivery.reject("application refused the delivery", cancel));
             }
             try (var outcome = producer.rejoin(rejected, cancel)) {
-                assertEquals(Nervix.SubmissionResult.PROCESSING_FAILED, outcome.info().result());
-                assertEquals(Nervix.ProcessingFailure.REJECTED, outcome.info().failure());
+                var info = outcome.info();
+                assertEquals(Nervix.SubmissionResult.ROW_OUTCOMES, info.result());
+                assertEquals(1L, info.rowCount().longValue());
+                assertEquals(1, info.incomplete().size());
+                assertEquals(0, info.incomplete().getFirst().row());
+                assertEquals(Nervix.SubmissionRowResult.REJECTED, info.incomplete().getFirst().result());
+                assertFalse(info.incomplete().getFirst().message().isEmpty());
             }
             // ANCHOR_END: reject
         }

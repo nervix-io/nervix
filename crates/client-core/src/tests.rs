@@ -21,6 +21,7 @@ mod host_stack;
 #[cfg(not(feature = "shuttle"))]
 mod leader_routing;
 mod outcomes;
+mod poison;
 #[cfg(not(feature = "shuttle"))]
 mod progress;
 #[cfg(not(feature = "shuttle"))]
@@ -36,6 +37,7 @@ mod session;
 mod subscription_retention;
 #[cfg(not(feature = "shuttle"))]
 mod transport_settings;
+mod unconnected;
 
 // The producer tests poll the client's own state against the wall clock, which a Shuttle build's
 // models do not keep outside a Shuttle test.
@@ -73,7 +75,7 @@ use nervix_models::{
     TransactionPreviewIdentity, TransactionStatus,
 };
 use nervix_primitives::sync::{Arc, blocking::Mutex, mpsc, watch};
-use tonic::{Status, transport::Channel};
+use tonic::Status;
 use url::Url;
 
 use self::requests::{command_request, listing, register, subscribe_request, unsubscribe_request};
@@ -174,6 +176,8 @@ fn wire_outcome(
         restore: None,
         drop_report: None,
         stop_report: None,
+        state_change: None,
+        cluster_status: None,
     }
 }
 
@@ -298,11 +302,15 @@ fn ended_frame(handle: SubscriptionHandle) -> VerifiedFrame<ServerFrame> {
 }
 
 /// An exchange served by hand, whose production reader waits until the exchange ends.
-fn detached_exchange(
+pub(crate) fn detached_exchange(
     frames: mpsc::Sender<EncodedFrame<ClientFrame>>,
-    pending: Arc<Mutex<PendingReplies>>,
     emitters: EventTargets,
 ) -> Exchange {
+    let pending = PendingReplies::new();
+    let ending = pending
+        .observe_end()
+        .assured("a new exchange's registry is open");
+    let pending = Arc::new(Mutex::new(pending));
     let generation = emitters
         .begin_generation(&nervix_client_wire::SessionLimits::DEFAULT)
         .assured("default client retention fits the fixture session");
@@ -312,22 +320,29 @@ fn detached_exchange(
         generation.clone(),
         nervix_client_wire::SessionLimits::DEFAULT,
     );
+    let leadership_announcements = reader.leadership_announcements.clone();
+    let poison = emitters.poison.clone();
+    let poison_watch = Exchange::end_when_poisoned(&poison, &pending);
     Exchange {
         requests: Arc::new(ExchangeRequests {
             limits: nervix_client_wire::SessionLimits::DEFAULT,
             frames,
             pending,
+            poison,
         }),
         reader: Some(nervix_primitives::task::spawn(
             reader.run(nervix_primitives::stream::pending()),
         )),
         emitters,
         generation,
-        channel: Channel::from_static("http://127.0.0.1:9").connect_lazy(),
+        channel: unconnected::channel(),
+        leadership_announcements,
+        ending,
+        _poison_watch: poison_watch,
     }
 }
 
-fn client_on(exchange: Exchange, session_domain: Option<DomainName>) -> Client {
+pub(crate) fn client_on(exchange: Exchange, session_domain: Option<DomainName>) -> Client {
     client_reaching(exchange, session_domain, ServerDirectory::default())
 }
 
@@ -359,15 +374,22 @@ fn client_configured(
     Client::assemble(exchange, events, connector, session_domain, servers)
 }
 
+/// Makes `exchange` the client's, as the reconnect that opened it does.
+async fn install(client: &Client, exchange: Exchange) {
+    let guard = client.reconnect_guard().await;
+    client
+        .install(exchange, &guard)
+        .await
+        .assured("an installation nothing stops makes the exchange the client's");
+}
+
 /// A client whose exchange lost its transport: every request finds nothing to send it on.
 pub(crate) fn test_client(domain_name: &str) -> Client {
     let (frames, outbound) = mpsc::channel(1);
     drop(outbound);
-    let pending = Arc::new(Mutex::new(PendingReplies::new()));
     client_on(
         detached_exchange(
             frames,
-            pending,
             SessionEvents::new(crate::ClientCapabilities::default()).emitters,
         ),
         Some(domain(domain_name)),
@@ -407,17 +429,9 @@ impl Loopback {
         let capabilities = crate::ClientCapabilities::from_options(&options)
             .assured("the test's connection capabilities validate");
         let (frames, requests) = mpsc::channel(8);
-        let pending = Arc::new(Mutex::new(PendingReplies::new()));
-        let client = client_configured(
-            detached_exchange(
-                frames,
-                pending.clone(),
-                SessionEvents::new(capabilities).emitters,
-            ),
-            session_domain,
-            servers,
-            options,
-        );
+        let exchange = detached_exchange(frames, SessionEvents::new(capabilities).emitters);
+        let pending = exchange.requests.pending.clone();
+        let client = client_configured(exchange, session_domain, servers, options);
         Self {
             client,
             requests,
@@ -437,28 +451,88 @@ impl Loopback {
         ClientMessage::decode(&frame).assured("a request the client encoded decodes")
     }
 
-    /// Completes a waiter directly; dispatcher witnesses separately route encoded frames.
+    /// Completes a waiter directly, as the reader does when its reply arrives; dispatcher witnesses
+    /// separately route encoded frames.
     async fn answer(&self, request: RequestId, body: ReplyBody) {
         let waiter = self
             .pending
             .lock()
-            .take(request)
+            .answer(request)
             .assured("the request waits for its reply");
         waiter
             .send(body)
             .assured("the client waits for the reply to its request");
     }
 
+    /// Answers a request of the client other than any the test reads, as a session does when one
+    /// of the client's earlier requests completes and frees its place among those in flight.
+    #[cfg(not(feature = "shuttle"))]
+    fn answer_another_request(&self) {
+        let mut pending = self.pending.lock();
+        let other = pending
+            .register(crate::exchange::ExpectedReply::of(
+                &ClientRequest::ListDomains,
+            ))
+            .assured("the exchange takes requests");
+        let waiter = pending
+            .answer(other.request_id)
+            .assured("the request waits for its reply");
+        drop(waiter);
+    }
+
+    /// Announces that the refused open `request` can be sent again, as the reader does when the
+    /// server's announcement arrives.
+    #[cfg(not(feature = "shuttle"))]
+    fn announce(&self, kind: nervix_client_wire::RefusedOpenKind, request: RequestId) {
+        self.pending
+            .lock()
+            .announce_refused_open(nervix_client_wire::RefusedOpenAvailable {
+                kind,
+                request_id: request,
+            });
+    }
+
+    /// How many refused opens of the current exchange wait for an announcement.
+    #[cfg(not(feature = "shuttle"))]
+    fn refused_opens_waiting(&self) -> usize {
+        self.pending.lock().refused_opens_waiting()
+    }
+
+    /// Whether every restoration of the client stopped waiting: each holds a subscription to the
+    /// session's transaction while it follows its request.
+    #[cfg(not(feature = "shuttle"))]
+    fn restorations_stopped(&self) -> bool {
+        self.client
+            .inner
+            .events
+            .emitters
+            .transaction
+            .receiver_count()
+            == 0
+    }
+
+    /// Waits until `condition` holds, well within the deadline: a millisecond at a time, so a
+    /// paused clock advances while it waits and a condition that never holds fails the test.
+    #[cfg(not(feature = "shuttle"))]
+    async fn eventually(&self, what: &str, condition: impl Fn(&Self) -> bool) {
+        let reached = nervix_primitives::time::timeout(DEADLINE, async {
+            while !condition(self) {
+                nervix_primitives::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(reached.is_ok(), "{what}");
+    }
+
     /// Replaces the exchange the way a reconnect does, restoring on the replacement what the
     /// client holds.
     async fn replace_exchange(&mut self) {
         let (frames, requests) = mpsc::channel(8);
-        let pending = Arc::new(Mutex::new(PendingReplies::new()));
         let emitters = self.client.inner.events.emitters.clone();
-        let replacement = detached_exchange(frames, pending.clone(), emitters);
+        let replacement = detached_exchange(frames, emitters);
         self.requests = requests;
-        self.pending = pending;
-        self.client.install(replacement).await;
+        self.pending = replacement.requests.pending.clone();
+        install(&self.client, replacement).await;
     }
 }
 
@@ -496,6 +570,8 @@ fn reader_fixture(capacity: usize) -> ReaderFixture {
         clocks: crate::domain_clock::DomainClockAttachments::new(),
         producers: crate::producer::ProducerRegistry::default(),
         consumers: crate::consumer::DesiredConsumers::default(),
+        transaction: watch::channel(None).0,
+        poison: crate::poison::Poison::default(),
     };
     let generation = emitters
         .begin_generation(&nervix_client_wire::SessionLimits::DEFAULT)
@@ -1002,6 +1078,8 @@ async fn event_queue_counts_retained_bytes_as_well_as_records() {
         clocks: crate::domain_clock::DomainClockAttachments::new(),
         producers: crate::producer::ProducerRegistry::default(),
         consumers: crate::consumer::DesiredConsumers::default(),
+        transaction: watch::channel(None).0,
+        poison: crate::poison::Poison::default(),
     };
     let generation = emitters
         .begin_generation(&nervix_client_wire::SessionLimits::DEFAULT)
@@ -1031,6 +1109,7 @@ async fn closing_a_failed_exchange_preserves_its_grpc_status_for_waiters() {
         limits: nervix_client_wire::SessionLimits::DEFAULT,
         frames,
         pending: fixture.pending.clone(),
+        poison: crate::poison::Poison::default(),
     };
     let mut request = exchange
         .register_for(&ClientRequest::ListDomains)
@@ -1177,11 +1256,14 @@ fn transport_failure_classification_preserves_uncertainty_and_authentication() {
 
 #[nervix_primitives::test]
 async fn an_exchange_that_used_every_identity_takes_no_further_requests() {
-    let mut pending = PendingReplies::Open {
-        next_request_id: Some(RequestId::new(NonZeroU64::MAX)),
-        waiters: ahash::HashMap::default(),
-        reader_ending: nervix_primitives::sync::watch::channel(()).0,
+    let mut pending = PendingReplies::new();
+    let PendingReplies::Open {
+        next_request_id, ..
+    } = &mut pending
+    else {
+        panic!("a new exchange is open");
     };
+    *next_request_id = Some(RequestId::new(NonZeroU64::MAX));
     let last = pending
         .register(listing())
         .assured("the last identity is still free");
@@ -1602,7 +1684,10 @@ fn upload_replies_keep_an_absent_version_absent() {
         redirected.disposition,
         CommandDisposition::NotLeader(LeaderRedirect { leader: None })
     );
-    assert_eq!(redirected.routing(), Routing::AwaitElection);
+    assert_eq!(
+        redirected.routing(),
+        Routing::AwaitLeader(crate::outcome::LeaderRetryCause::Election)
+    );
     assert_eq!(
         redirected.resource_upload,
         Some(ResourceUploadOutcome {
@@ -1656,9 +1741,14 @@ fn replies_ask_for_the_routing_their_disposition_needs() {
         match outcome.routing() {
             Routing::Complete => "complete".to_string(),
             Routing::Redirect(leader) => format!("redirect {leader}"),
-            Routing::AwaitElection => "await election".to_string(),
+            Routing::AwaitLeader(crate::outcome::LeaderRetryCause::Election) => {
+                "await election".to_string()
+            }
             Routing::Detached => "detached".to_string(),
             Routing::AwaitOutcome => "await outcome".to_string(),
+            Routing::AwaitLeader(crate::outcome::LeaderRetryCause::UnknownOutcome) => {
+                "await leader outcome".to_string()
+            }
         }
     };
 
@@ -1698,6 +1788,12 @@ fn replies_ask_for_the_routing_their_disposition_needs() {
     assert_eq!(
         routing_of(CommandDisposition::OutcomeUnknown(
             UnknownOutcomeCause::LeadershipLost
+        )),
+        "await leader outcome"
+    );
+    assert_eq!(
+        routing_of(CommandDisposition::OutcomeUnknown(
+            UnknownOutcomeCause::StillApplying
         )),
         "await outcome"
     );
@@ -1754,7 +1850,11 @@ async fn execute_rejects_subscription_statements_in_a_batch() {
 #[nervix_primitives::test]
 async fn execute_rejects_client_local_command_during_transaction() {
     let client = test_client("default");
-    *client.inner.transaction.lock().await = Some(open_transaction("tx-1", 0));
+    client
+        .inner
+        .events
+        .emitters
+        .publish_transaction(Some(open_transaction("tx-1", 0)));
 
     let outcome = client
         .execute("USE prod;")
@@ -1786,11 +1886,9 @@ async fn use_domain_is_served_by_the_client() {
 async fn a_subscription_needs_a_selected_domain() {
     let (frames, outbound) = mpsc::channel(1);
     drop(outbound);
-    let pending = Arc::new(Mutex::new(PendingReplies::new()));
     let client = client_on(
         detached_exchange(
             frames,
-            pending,
             SessionEvents::new(crate::ClientCapabilities::default()).emitters,
         ),
         None,
@@ -1882,7 +1980,10 @@ async fn subscription_diagnostics_address_the_query_the_caller_passed() {
         .answer(
             request.request_id,
             ReplyBody::Subscribe(SubscribeOutcome {
-                disposition: SubscribeDisposition::Refused(SubscriptionRefusal::RelayNotFound),
+                disposition: SubscribeDisposition::Refused {
+                    refusal: SubscriptionRefusal::RelayNotFound,
+                    recovery: nervix_client_wire::RefusalRecovery::Retry,
+                },
                 message: "relay 'order' does not exist".to_string(),
                 diagnostics: vec![
                     Diagnostic {
@@ -2066,7 +2167,10 @@ async fn an_acknowledged_subscription_retries_restoration_on_the_replacement_exc
         .answer(
             first_restore.request_id,
             ReplyBody::Subscribe(SubscribeOutcome {
-                disposition: SubscribeDisposition::Refused(SubscriptionRefusal::Unavailable),
+                disposition: SubscribeDisposition::Refused {
+                    refusal: SubscriptionRefusal::Unavailable,
+                    recovery: nervix_client_wire::RefusalRecovery::Retry,
+                },
                 message: "relay is starting".to_string(),
                 diagnostics: Vec::new(),
             }),

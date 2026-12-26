@@ -127,6 +127,7 @@ std::string type_name(nx_type type) {
     case NX_TYPE_FIXED_LIST: return "FIXED_LIST";
     case NX_TYPE_LIST: return "LIST";
     case NX_TYPE_DURATION: return "DURATION";
+    case NX_TYPE_DECIMAL: return "DECIMAL";
     }
     throw std::runtime_error("unknown type");
 }
@@ -141,14 +142,49 @@ std::string hex(std::string_view value) {
     return text;
 }
 
+// The bytes of one unscaled DECIMAL value: 16 for a precision up to 38, 32 above it.
+size_t decimal_width(uint8_t precision) { return precision <= 38 ? 16 : 32; }
+
+// The report's spelling of a decimal type.
+std::string decimal_type(uint8_t precision, uint8_t scale) {
+    return "DECIMAL<" + std::to_string(precision) + "," + std::to_string(scale) + ">";
+}
+
+// A decimal as the report spells it, the hex of its unscaled integer from the least significant
+// byte, once its canonical text has read back to the same words.
+std::string decimal_text(const uint8_t *words, uint8_t precision, uint8_t scale) {
+    size_t width = decimal_width(precision);
+    size_t text_len = 0;
+    check(nx_decimal_text(words, width, precision, scale, nullptr, 0, &text_len));
+    std::vector<uint8_t> text(text_len);
+    check(nx_decimal_text(words, width, precision, scale, text.data(), text.size(), &text_len));
+    std::vector<uint8_t> again(width);
+    check(nx_decimal_words(text.data(), text.size(), precision, scale, again.data(), width));
+    if (std::memcmp(again.data(), words, width) != 0) {
+        throw std::runtime_error("a decimal's canonical text reads back to other words");
+    }
+    const uint16_t byte_order = 1;
+    bool little = *reinterpret_cast<const uint8_t *>(&byte_order) == 1;
+    std::string unscaled;
+    for (size_t index = 0; index < width; index++) {
+        unscaled.push_back(static_cast<char>(words[little ? index : width - 1 - index]));
+    }
+    return "decimal:" + hex(unscaled);
+}
+
 struct Field {
     std::string name;
     nx_type type;
     bool nullable;
     bool sensitive;
+    // The digits of a DECIMAL field, zero for every other field.
+    uint8_t precision;
+    uint8_t scale;
 
     std::string line(const std::string &prefix) const {
-        return prefix + " " + name + " " + type_name(type) + " " +
+        std::string type_text =
+            type == NX_TYPE_DECIMAL ? decimal_type(precision, scale) : type_name(type);
+        return prefix + " " + name + " " + type_text + " " +
                (nullable ? "nullable" : "required") + " " + (sensitive ? "sensitive" : "public");
     }
 };
@@ -165,7 +201,13 @@ std::vector<Field> fields_of(const nx_schema *schema, nx_part part) {
         bool sensitive = false;
         check(nx_schema_field(schema, part, index, &name, &name_len, &type, &nullable,
                               &sensitive));
-        fields.push_back(Field{borrowed(name, name_len), type, nullable, sensitive});
+        uint8_t precision = 0;
+        uint8_t scale = 0;
+        if (type == NX_TYPE_DECIMAL) {
+            check(nx_schema_field_level_decimal(schema, part, index, 0, &precision, &scale));
+        }
+        fields.push_back(
+            Field{borrowed(name, name_len), type, nullable, sensitive, precision, scale});
     }
     return fields;
 }
@@ -197,7 +239,8 @@ struct Column {
     static Column copy(const Field &field, const nx_event *event, nx_part part, size_t column,
                        size_t cells) {
         Column copied;
-        size_t width = fixed_width(field.type);
+        size_t width = field.type == NX_TYPE_DECIMAL ? decimal_width(field.precision)
+                                                     : fixed_width(field.type);
         if (width > 0) {
             copied.values.resize(cells * width);
             check(nx_event_column_fixed(event, part, column, copied.values.data(),
@@ -241,6 +284,10 @@ struct Column {
         case NX_TYPE_BOOL: out << "bool:" << (value_at<uint8_t>(values, row) != 0 ? "true" : "false"); break;
         case NX_TYPE_DATETIME: out << "datetime:" << value_at<int64_t>(values, row); break;
         case NX_TYPE_DURATION: out << "duration:" << value_at<int64_t>(values, row); break;
+        case NX_TYPE_DECIMAL:
+            out << decimal_text(values.data() + row * decimal_width(field.precision),
+                                field.precision, field.scale);
+            break;
         case NX_TYPE_STRING:
         case NX_TYPE_BYTES: {
             std::string copied(reinterpret_cast<const char *>(data.data()) + offsets[row],
@@ -405,6 +452,16 @@ const char *restoration_cause_name(nx_restoration_cause cause) {
     throw std::runtime_error("the binding reported an unknown restoration cause");
 }
 
+const char *restoration_wait_name(nx_restoration_wait wait) {
+    switch (wait) {
+    case NX_RESTORATION_WAIT_ANNOUNCEMENT: return "announcement";
+    case NX_RESTORATION_WAIT_TRANSACTION_END: return "transaction_end";
+    case NX_RESTORATION_WAIT_REQUEST_ANSWERED: return "request_answered";
+    case NX_RESTORATION_WAIT_RETRY: return "retry";
+    }
+    throw std::runtime_error("the binding reported an unknown restoration wait");
+}
+
 const char *end_reason_name(nx_end_reason reason) {
     switch (reason) {
     case NX_END_RELAY_REMOVED: return "relay_removed";
@@ -443,17 +500,24 @@ void run_restoration(const Session &session) {
         std::cout << "ENDED reason=" << end_reason_name(reason) << std::endl;
     } else if (kind == NX_EVENT_RESTORATION_FAILED) {
         nx_restoration_cause cause{};
+        nx_restoration_wait wait{};
         const uint8_t *message = nullptr;
         size_t message_len = 0;
-        uint64_t wait_nanos = 0;
         check(nx_event_restoration_cause(answer.get(), &cause));
         check(nx_event_restoration_message(answer.get(), &message, &message_len));
-        check(nx_event_restoration_retry_after(answer.get(), &wait_nanos));
-        if (wait_nanos == 0) {
-            throw std::runtime_error("the restoration retry wait was zero");
-        }
+        check(nx_event_restoration_wait(answer.get(), &wait));
         std::cout << "RESTORATION cause=" << restoration_cause_name(cause)
-                  << " message=" << borrowed(message, message_len) << " wait=positive" << std::endl;
+                  << " message=" << borrowed(message, message_len)
+                  << " wait=" << restoration_wait_name(wait);
+        if (wait == NX_RESTORATION_WAIT_RETRY) {
+            uint64_t wait_nanos = 0;
+            check(nx_event_restoration_retry_after(answer.get(), &wait_nanos));
+            if (wait_nanos == 0) {
+                throw std::runtime_error("the restoration retry wait was zero");
+            }
+            std::cout << " after=positive";
+        }
+        std::cout << std::endl;
     } else {
         throw std::runtime_error("the reopening was neither refused nor ended");
     }
@@ -949,6 +1013,18 @@ constexpr uint8_t scribble = 0xaa;
 struct Level {
     nx_type type;
     uint32_t length;
+    // The digits of a DECIMAL level, zero for every other level.
+    uint8_t precision = 0;
+    uint8_t scale = 0;
+
+    Level(nx_type type, uint32_t length) : type(type), length(length) {}
+
+    static Level decimal(uint8_t precision, uint8_t scale) {
+        Level level(NX_TYPE_DECIMAL, 0);
+        level.precision = precision;
+        level.scale = scale;
+        return level;
+    }
 };
 
 // One field the probe expects an endpoint to have.
@@ -983,6 +1059,8 @@ const std::vector<FieldSpec> &input_fields() {
         {"spans", {{NX_TYPE_LIST, 0}, {NX_TYPE_FIXED_LIST, 2}, {NX_TYPE_DATETIME, 0}}, true, false},
         {"secret", {{NX_TYPE_STRING, 0}}, false, true},
         {"wait", {{NX_TYPE_DURATION, 0}}, false, false},
+        {"price", {Level::decimal(10, 2)}, false, false},
+        {"notional", {Level::decimal(40, 4)}, true, false},
     };
     return fields;
 }
@@ -1015,6 +1093,11 @@ struct Row {
     std::vector<std::array<int64_t, 2>> spans;
     std::string secret = "s";
     int64_t wait = 0;
+    // A DECIMAL<10, 2> in its canonical text, which the binding reads into unscaled words.
+    std::string price = "0.00";
+    // A DECIMAL<40, 4> in its canonical text, when the row has one.
+    bool has_notional = false;
+    std::string notional;
 };
 
 // A row of `tenant` whose every other value is the zero of its type.
@@ -1055,6 +1138,9 @@ std::vector<Row> typed_rows() {
     first.spans = {{INT64_MIN, INT64_MAX}};
     first.secret = "s1";
     first.wait = INT64_MAX;
+    first.price = "99999999.99";
+    first.has_notional = true;
+    first.notional = "999999999999999999999999999999999999.9999";
 
     Row second;
     second.id = 2;
@@ -1073,6 +1159,9 @@ std::vector<Row> typed_rows() {
     second.maybe = 0;
     second.secret = "s2";
     second.wait = INT64_MIN;
+    second.price = "-99999999.99";
+    second.has_notional = true;
+    second.notional = "-999999999999999999999999999999999999.9999";
 
     Row third;
     third.id = 3;
@@ -1099,6 +1188,7 @@ std::vector<Row> typed_rows() {
     third.has_spans = true;
     third.secret = "s3";
     third.wait = 1;
+    third.price = "19.99";
     return {first, second, third};
 }
 
@@ -1106,6 +1196,17 @@ template <typename T> void push_native(std::vector<uint8_t> &target, T value) {
     uint8_t buffer[sizeof(T)];
     std::memcpy(buffer, &value, sizeof(T));
     target.insert(target.end(), buffer, buffer + sizeof(T));
+}
+
+// Appends the unscaled words the binding reads from a decimal's text, or zeros for none.
+void push_decimal(std::vector<uint8_t> &target, const std::string *value, uint8_t precision,
+                  uint8_t scale) {
+    std::vector<uint8_t> words(decimal_width(precision));
+    if (value != nullptr) {
+        check(nx_decimal_words(bytes(*value), value->size(), precision, scale, words.data(),
+                               words.size()));
+    }
+    target.insert(target.end(), words.begin(), words.end());
 }
 
 // What a host passes the binding for one column.
@@ -1208,6 +1309,12 @@ HostColumn column_of(const std::string &name, const std::vector<Row> &rows) {
         } else if (name == "secret") {
             column.varlen = true;
             column.add_varlen(row.secret);
+        } else if (name == "price") {
+            push_decimal(column.values, &row.price, 10, 2);
+        } else if (name == "notional") {
+            column.has_states = true;
+            column.states.push_back(row.has_notional ? NX_CELL_VALUE : NX_CELL_NULL);
+            push_decimal(column.values, row.has_notional ? &row.notional : nullptr, 40, 4);
         } else {
             throw std::runtime_error("the probe holds no column named " + name);
         }
@@ -1221,11 +1328,22 @@ HostColumn column_of(const std::string &name, const std::vector<Row> &rows) {
 Fields fields_of(const std::vector<FieldSpec> &specs) {
     Fields fields(nx_fields_new());
     for (const FieldSpec &spec : specs) {
-        check(nx_fields_add(fields.get(), bytes(spec.name), spec.name.size(), spec.levels[0].type,
-                            spec.levels[0].length, spec.nullable, spec.sensitive));
+        const Level &first = spec.levels[0];
+        if (first.type == NX_TYPE_DECIMAL) {
+            check(nx_fields_add_decimal(fields.get(), bytes(spec.name), spec.name.size(),
+                                        first.precision, first.scale, spec.nullable,
+                                        spec.sensitive));
+        } else {
+            check(nx_fields_add(fields.get(), bytes(spec.name), spec.name.size(), first.type,
+                                first.length, spec.nullable, spec.sensitive));
+        }
         for (size_t level = 1; level < spec.levels.size(); level++) {
-            check(nx_fields_element(fields.get(), spec.levels[level].type,
-                                    spec.levels[level].length));
+            const Level &element = spec.levels[level];
+            if (element.type == NX_TYPE_DECIMAL) {
+                check(nx_fields_element_decimal(fields.get(), element.precision, element.scale));
+            } else {
+                check(nx_fields_element(fields.get(), element.type, element.length));
+            }
         }
     }
     return fields;
@@ -1251,6 +1369,9 @@ struct ReportedField {
                 end++;
             }
             return "ARRAY<" + type_text(levels, end) + dimensions + ">";
+        }
+        if (levels[from].type == NX_TYPE_DECIMAL) {
+            return decimal_type(levels[from].precision, levels[from].scale);
         }
         return type_name(levels[from].type);
     }
@@ -1280,6 +1401,10 @@ std::vector<ReportedField> reported_fields(const nx_schema *schema) {
             Level read{NX_TYPE_U8, 0};
             check(nx_schema_field_level(schema, NX_PART_ROWS, index, level, &read.type,
                                         &read.length));
+            if (read.type == NX_TYPE_DECIMAL) {
+                check(nx_schema_field_level_decimal(schema, NX_PART_ROWS, index, level,
+                                                    &read.precision, &read.scale));
+            }
             levels.push_back(read);
         }
         if (levels.empty() || levels[0].type != type) {
@@ -1338,6 +1463,9 @@ struct ColumnView {
     std::vector<std::vector<uint64_t>> list_offsets;
     std::vector<uint32_t> list_lengths;
     nx_type leaf_type = NX_TYPE_U8;
+    // The digits of a DECIMAL leaf, zero for every other leaf.
+    uint8_t leaf_precision = 0;
+    uint8_t leaf_scale = 0;
     std::vector<uint8_t> values;
     std::vector<uint64_t> value_offsets;
 
@@ -1357,6 +1485,8 @@ struct ColumnView {
             list_lengths.push_back(field.levels[level].length);
         }
         leaf_type = field.levels[innermost].type;
+        leaf_precision = field.levels[innermost].precision;
+        leaf_scale = field.levels[innermost].scale;
         size_t cells = batch_cells(batch, index, innermost);
         if (leaf_type == NX_TYPE_STRING || leaf_type == NX_TYPE_BYTES) {
             value_offsets.resize(cells + 1);
@@ -1367,7 +1497,9 @@ struct ColumnView {
             check(nx_batch_varlen(batch, index, innermost, value_offsets.data(),
                                   value_offsets.size(), values.data(), values.size(), &data_len));
         } else {
-            values.resize(cells * fixed_width(leaf_type));
+            size_t width = leaf_type == NX_TYPE_DECIMAL ? decimal_width(leaf_precision)
+                                                        : fixed_width(leaf_type);
+            values.resize(cells * width);
             check(nx_batch_fixed(batch, index, innermost, values.data(), values.size()));
         }
     }
@@ -1378,6 +1510,10 @@ struct ColumnView {
             std::string_view value(reinterpret_cast<const char *>(values.data()) + value_offsets[index],
                                    value_offsets[index + 1] - value_offsets[index]);
             return std::string(leaf_type == NX_TYPE_STRING ? "str:" : "bytes:") + hex(value);
+        }
+        if (leaf_type == NX_TYPE_DECIMAL) {
+            return decimal_text(values.data() + index * decimal_width(leaf_precision),
+                                leaf_precision, leaf_scale);
         }
         switch (leaf_type) {
         case NX_TYPE_U8: std::snprintf(buffer, sizeof buffer, "u8:%" PRIu8, value_at<uint8_t>(values, index)); break;
@@ -1480,16 +1616,21 @@ std::string outcome_text(const nx_submission_outcome *outcome) {
         }
         return text;
     }
-    case NX_SUBMISSION_PROCESSING_FAILED: {
-        nx_processing_failure failure = NX_FAILURE_ACK_TIMED_OUT;
-        check(nx_submission_outcome_failure(outcome, &failure));
-        return failure == NX_FAILURE_REJECTED ? "processing_failed rejected"
-                                              : "processing_failed ack_timed_out";
+    case NX_SUBMISSION_ROW_OUTCOMES: {
+        static const char *const names[] = {"", "ack_timed_out", "rejected", "interrupted"};
+        std::string text = "row_outcomes rows=" + std::to_string(nx_submission_outcome_row_count(outcome));
+        for (size_t i = 0; i < nx_submission_outcome_incomplete_count(outcome); ++i) {
+            uint32_t row = 0;
+            nx_submission_row_result result = NX_SUBMISSION_ROW_ACK_TIMED_OUT;
+            check(nx_submission_outcome_row(outcome, i, &row, &result, nullptr, nullptr));
+            text += " " + std::to_string(row) + ":" + names[result];
+        }
+        return text;
     }
     case NX_SUBMISSION_OUTCOME_UNKNOWN: {
-        nx_submission_uncertainty cause = NX_UNCERTAINTY_INTERRUPTED;
+        nx_submission_uncertainty cause = NX_UNCERTAINTY_OWNER_LOST;
         check(nx_submission_outcome_uncertainty(outcome, &cause));
-        static const char *const causes[] = {"", "interrupted", "owner_lost", "session_lost"};
+        static const char *const causes[] = {"", "", "owner_lost", "session_lost"};
         return std::string("outcome_unknown ") + causes[cause];
     }
     }
@@ -1790,16 +1931,26 @@ void Endpoints::run() {
     retained_batch.reset();
     print_outcome(producer, first);
 
-    // An application rejection finishes the batch through the emitter's error arms.
-    uint64_t second = submit(producer, build_batch(input_schema.get(), {plain_row(10, "beta")}));
+    // Settle each branch separately and check the result of their shared submission.
+    uint64_t second = submit(producer, build_batch(input_schema.get(), {plain_row(11, "acme"), plain_row(10, "beta")}));
     std::cout << "SUBMITTED second" << std::endl;
-    Delivery rejected = next(consumer);
-    const std::string reason = "application refused";
-    deadline = with_deadline(wait_millis);
-    check(nx_delivery_reject(rejected.get(), bytes(reason), reason.size(), deadline.get(),
-                             &settlement));
-    std::cout << "REJECT " << settlement_name(settlement) << std::endl;
-    rejected.reset();
+    std::string accepted_result, rejected_result;
+    for (size_t i = 0; i < 2; ++i) {
+        Delivery delivery = next(consumer);
+        const auto ids = batch_ids(batch_of(delivery.get()).get(), output);
+        if (ids == std::vector<uint32_t>{11}) {
+            accepted_result = ack(delivery.get());
+        } else if (ids == std::vector<uint32_t>{10}) {
+            const std::string reason = "application refused";
+            deadline = with_deadline(wait_millis);
+            check(nx_delivery_reject(delivery.get(), bytes(reason), reason.size(), deadline.get(),
+                                     &settlement));
+            rejected_result = settlement_name(settlement);
+        }
+    }
+    expect(!accepted_result.empty() && !rejected_result.empty(), "each branch has one delivery");
+    std::cout << "ACK " << accepted_result << std::endl;
+    std::cout << "REJECT " << rejected_result << std::endl;
     print_outcome(producer, second);
 
     // Two outstanding batches use up the producer's credit, so a third waits for an outcome.

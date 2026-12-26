@@ -12,14 +12,14 @@ use std::{
 
 use nervix_primitives::sync::{Mutex, blocking::OnceLock};
 pub(crate) use nervix_test_environment::{
-    CLICKHOUSE_ADDR, CLICKHOUSE_TLS_ADDR, DependencyEndpoints, ICEBERG_REST_ADDR, KAFKA_ADDR,
-    KAFKA_DOCKER_ADDR, KAFKA_DOCKER_NETWORK, MOCK_HTTP_ADDR, MOCK_WS_ADDR, MOCK_WSS_ADDR,
-    MONGODB_ADDR, MONGODB_MTLS_ADDR, MONGODB_REPLICA_SET_ADDR, MONGODB_TLS_ADDR, MQTT_ADDR,
-    MQTT_TLS_ADDR, MYSQL_ADDR, MYSQL_TLS_ADDR, NATS_ADDR, NATS_TLS_ADDR, PULSAR_ADDR,
-    PULSAR_ADMIN_ADDR, PULSAR_AUTH_ADDR, PULSAR_AUTH_TOKEN, PULSAR_TLS_ADDR, QUICKWIT_ADDR,
-    RABBITMQ_ADDR, RABBITMQ_MANAGEMENT_ADDR, RABBITMQ_TLS_ADDR, REDIS_ADDR,
-    REDIS_REQUIRED_PASSWORD_ADDR, REDIS_SMALL_BULK_LIMIT_ADDR, REDIS_TLS_ADDR, RUSTFS_ADDR,
-    SQS_ENDPOINT, SQS_TLS_ENDPOINT,
+    AWS_KMS_ACCOUNT, AWS_KMS_ENDPOINT, AWS_KMS_TLS_ENDPOINT, CLICKHOUSE_ADDR, CLICKHOUSE_TLS_ADDR,
+    DependencyEndpoints, ICEBERG_REST_ADDR, KAFKA_ADDR, KAFKA_DOCKER_ADDR, KAFKA_DOCKER_NETWORK,
+    MOCK_HTTP_ADDR, MOCK_WS_ADDR, MOCK_WSS_ADDR, MONGODB_ADDR, MONGODB_MTLS_ADDR,
+    MONGODB_REPLICA_SET_ADDR, MONGODB_TLS_ADDR, MQTT_ADDR, MQTT_TLS_ADDR, MYSQL_ADDR,
+    MYSQL_TLS_ADDR, NATS_ADDR, NATS_TLS_ADDR, PULSAR_ADDR, PULSAR_ADMIN_ADDR, PULSAR_AUTH_ADDR,
+    PULSAR_AUTH_TOKEN, PULSAR_TLS_ADDR, QUICKWIT_ADDR, RABBITMQ_ADDR, RABBITMQ_MANAGEMENT_ADDR,
+    RABBITMQ_TLS_ADDR, REDIS_ADDR, REDIS_REQUIRED_PASSWORD_ADDR, REDIS_SMALL_BULK_LIMIT_ADDR,
+    REDIS_TLS_ADDR, RUSTFS_ADDR, SQS_ENDPOINT, SQS_TLS_ENDPOINT,
     collector_exports::CollectorSignal,
     collector_output::{CollectorOutput, CollectorWait},
 };
@@ -190,6 +190,7 @@ impl TestDependencies {
         start_clickhouse => "clickhouse",
         start_postgres => "postgres",
         start_mysql => "mysql",
+        start_mariadb => "mariadb",
         start_mongodb => "mongodb",
         start_mongodb_mutual_tls => "mongodb-mutual-tls",
         start_mongodb_replica_set => "mongodb-replica-set",
@@ -199,14 +200,17 @@ impl TestDependencies {
         start_prometheus => "prometheus",
         start_prometheus_tls => "prometheus-tls",
         start_sqs => "sqs",
+        start_aws_kms => "aws-kms",
         start_mock_server => "mock-server",
         start_iceberg => "iceberg",
         start_gcs => "gcs",
+        start_cloud_kms => "cloud-kms",
         start_azurite => "azurite",
         start_quickwit => "quickwit",
         start_otel_collector => "otel-collector",
         start_jaeger => "jaeger",
         start_sentry => "sentry",
+        start_vault => "vault",
     }
 
     /// Gives `user` a SCRAM-SHA-512 credential for `password` on the suite's Kafka broker.

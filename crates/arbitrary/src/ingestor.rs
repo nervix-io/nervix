@@ -27,6 +27,22 @@ use crate::{
     route::{ParametrizationScope, RouteFlush, RouteShape},
 };
 
+/// JAQ programs an arm tests a body with, or takes a code from one with. Each compiles; among them
+/// are ones that accept a body, refuse it, yield nothing and fail, and ones whose text holds each
+/// quote, both, and a line break, which a statement has to carry.
+const BODY_PROGRAMS: [&str; 10] = [
+    ".ok == false",
+    ".ok == false and .error == \"ratelimited\"",
+    ".error",
+    ".items | length > 1",
+    "if type == \"object\" then .error // \"it's unnamed\" else . end",
+    "# the service's own \"code\"\n.error",
+    "true, false",
+    "null",
+    "empty",
+    "error(\"not a 'body'\")",
+];
+
 impl Arbitrary<'_> {
     /// An ingestor over a source of any connector and entity, whose every route constructs its
     /// own outgoing branch.
@@ -159,9 +175,13 @@ impl Arbitrary<'_> {
         let mut headers = Vec::new();
         for index in 0..(self.entropy().byte() % 3) {
             let value = if self.entropy.flag() {
+                let prefix = nervix_models::defined_names(nervix_models::ConnectorKind::Http)
+                    .client_schema(nervix_models::ConnectorKind::Http)
+                    .assured("HTTP declares a client schema")
+                    .secret_key_prefix()
+                    .assured("HTTP declares a secret key prefix");
                 nervix_models::HttpRequestHeaderValue::ClientSecret(format!(
-                    "{}fixture-{}'\"\\",
-                    nervix_models::HTTP_CLIENT_SECRET_KEY_PREFIX,
+                    "{prefix}fixture-{}'\"\\",
                     self.entropy().byte()
                 ))
             } else {
@@ -176,6 +196,95 @@ impl Arbitrary<'_> {
             });
         }
         headers
+    }
+
+    /// A complete list of `ON RESPONSE` arms of the statement `reader` describes: up to four arms
+    /// of one to three patterns each, statuses and hundreds at their edges included, with no
+    /// pattern an earlier arm already decides, and the final `ANY` arm. About half of the lists test
+    /// bodies: some of their arms, at least one, have a condition, some of those take a code from
+    /// the body, and the list says how a body is read.
+    pub fn http_response_rules(
+        &mut self,
+        reader: nervix_models::HttpResponseReader,
+    ) -> nervix_models::HttpResponseRules {
+        use nervix_models::{
+            HttpJudgedBody, HttpResponseArm, HttpResponseFormat, HttpResponseOutcome,
+            HttpResponseReader, HttpStatusPattern,
+        };
+        let tests_bodies = self.entropy().flag();
+        let mut decided: Vec<HttpStatusPattern> = Vec::new();
+        let mut arms = Vec::new();
+        for _ in 0..self.entropy().count(4) {
+            let mut patterns = Vec::new();
+            for _ in 0..self.entropy().between(1..=3) {
+                let pattern = if self.entropy().flag() {
+                    let status = self.entropy().boundary_biased(
+                        u64::from(nervix_models::HTTP_LOWEST_STATUS)
+                            ..=u64::from(nervix_models::HTTP_HIGHEST_STATUS),
+                    );
+                    HttpStatusPattern::Status(
+                        u16::try_from(status).verified("the range above ends at 599"),
+                    )
+                } else {
+                    let digit = self.entropy().between(1..=5);
+                    HttpStatusPattern::Hundred(
+                        u8::try_from(digit).verified("the range above ends at 5"),
+                    )
+                };
+                let reachable = !decided
+                    .iter()
+                    .chain(&patterns)
+                    .any(|earlier: &HttpStatusPattern| earlier.covers(pattern));
+                if reachable {
+                    patterns.push(pattern);
+                }
+            }
+            if patterns.is_empty() {
+                continue;
+            }
+            let outcome = self.entropy().pick(HttpResponseOutcome::ALL);
+            let condition = if tests_bodies && self.entropy().flag() {
+                Some(self.http_body_condition(outcome))
+            } else {
+                // Without a condition the arm decides every answer its patterns cover.
+                decided.extend(&patterns);
+                None
+            };
+            arms.push(HttpResponseArm {
+                statuses: patterns,
+                condition,
+                outcome,
+            });
+        }
+        let body = if arms.iter().any(|arm| arm.condition.is_some()) {
+            Some(HttpJudgedBody {
+                format: self.entropy().pick(HttpResponseFormat::ALL),
+                max_size: match reader {
+                    HttpResponseReader::Emitter => Some(self.payload_size_limit()),
+                    HttpResponseReader::PollingIngestor => None,
+                },
+            })
+        } else {
+            None
+        };
+        nervix_models::HttpResponseRules {
+            body,
+            arms,
+            any: self.entropy().pick(HttpResponseOutcome::ALL),
+        }
+    }
+
+    /// The test an arm of `outcome` puts a body to, with a code program on about half of the arms
+    /// whose answers are errors.
+    fn http_body_condition(
+        &mut self,
+        outcome: nervix_models::HttpResponseOutcome,
+    ) -> nervix_models::HttpBodyCondition {
+        let takes_code = outcome != nervix_models::HttpResponseOutcome::Ok && self.entropy().flag();
+        nervix_models::HttpBodyCondition {
+            matcher: self.entropy().pick(BODY_PROGRAMS).to_owned(),
+            code: takes_code.then(|| self.entropy().pick(BODY_PROGRAMS).to_owned()),
+        }
     }
 
     /// An HTTP request polled on a cadence of domain time.
@@ -193,6 +302,7 @@ impl Arbitrary<'_> {
             method,
             headers,
             max_body_size,
+            responses: self.http_response_rules(nervix_models::HttpResponseReader::PollingIngestor),
             every: self.clock_period(),
             mode: HttpRequestIngestMode::NoAck,
             quiesce: IngestQuiesceMode::Suspend,
@@ -267,26 +377,31 @@ impl Arbitrary<'_> {
         } else {
             PulsarSubscriptionOwnership::Provisioned
         };
-        let kind = self.pulsar_subscription_type();
-        // A type that reads through one consumer keeps one consumer per topic: one fixed instance,
-        // or the partition topics dealt among the instances.
-        let instances = if kind.reads_through_one_consumer() {
-            if self.entropy.flag() {
-                nervix_models::IngestorInstances::PerTransportPartition
-            } else {
-                nervix_models::IngestorInstances::Count(NonZeroU64::MIN)
-            }
-        } else {
+        let subscription = PulsarSubscription {
+            name,
+            ownership,
+            kind: self.pulsar_subscription_type(),
+        };
+        // The declaration admits a count above one only beside a type more than one consumer reads;
+        // beside the others one consumer per topic remains: one fixed instance, or the partition
+        // topics dealt among the instances.
+        let competing = <PulsarTopicIngestor as nervix_models::IngestorDeclaration>::CAPABILITIES
+            .instancing
+            .competing_requires();
+        let several_fit = nervix_models::ChoiceRequirement::all_met(competing, &|option| {
+            PulsarTopicIngestor::subscription_choice(&subscription, option)
+        });
+        let instances = if several_fit {
             self.ingestor_instances()
+        } else if self.entropy.flag() {
+            nervix_models::IngestorInstances::PerTransportPartition
+        } else {
+            nervix_models::IngestorInstances::Count(NonZeroU64::MIN)
         };
         let source = PulsarTopicIngestor {
             client,
             topic,
-            subscription: PulsarSubscription {
-                name,
-                ownership,
-                kind,
-            },
+            subscription,
             instances,
             mode: self.pulsar_mode(),
             rate_limits: RateLimits::NONE,

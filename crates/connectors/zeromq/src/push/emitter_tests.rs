@@ -16,11 +16,11 @@ use std::{
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    DeadlineElapsed, EmitterConnector as _, EmitterLifecycle as _, EmitterLifecycleError,
-    EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError,
-    PerRecordOutcomeParts, RecordEmitter,
+    ClientConfigKey, DeadlineElapsed, EmitterConnector as _, EmitterLifecycle as _,
+    EmitterLifecycleError, EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult,
+    EmitterWriteError, PerRecordOutcomeParts, RecordEmitter,
 };
-use nervix_models::{ClientConfigEntry, DEFAULT_CONNECT_TIMEOUT, DeadlineKey, Timestamp};
+use nervix_models::{ClientConfigEntry, DEFAULT_CONNECT_TIMEOUT, Timestamp};
 use nervix_primitives::{
     net::{TcpListener, TcpSocket},
     stream::{Stream, StreamExt as _},
@@ -48,6 +48,13 @@ const READ_BOUND: Duration = Duration::from_secs(60);
 /// The client's `max_message_size`: a PUSH socket reads only its peers' handshake, which is far
 /// smaller.
 const MESSAGE_SIZE: &str = "1048576";
+
+/// How long a listening socket of these tests waits after an accept fails for a reason of its
+/// own, the node's default. No accept of theirs fails that way.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// A `handshake_timeout_ms` no peer of these tests reaches unless it means to.
+const PEERS_GREET_WITHIN: &str = "60000";
 
 fn entries(pairs: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
     pairs
@@ -86,6 +93,7 @@ async fn prepared(config: &[(&str, &str)]) -> EmitterStartResult<ZeroMqPushEmitt
     ZeroMqPushEmitter::open(
         super::ZeroMqPushEmitterConfig {
             config: entries(config),
+            accept_retry_delay: ACCEPT_RETRY_DELAY,
         },
         nervix_connector_fake::FakeEmitterHost::default().host(),
     )
@@ -146,6 +154,7 @@ async fn a_failed_bind_keeps_its_typed_cause_and_the_same_owner_can_resume() {
         ("addr", &address),
         ("max_message_size", MESSAGE_SIZE),
         ("bind", "true"),
+        ("handshake_timeout_ms", PEERS_GREET_WITHIN),
         ("max_connections", "16"),
     ])
     .await
@@ -210,6 +219,7 @@ async fn opening_prepares_configuration_without_dialling_or_binding() {
             ("addr", address.as_str()),
             ("max_message_size", MESSAGE_SIZE),
             ("bind", "true"),
+            ("handshake_timeout_ms", PEERS_GREET_WITHIN),
             ("max_connections", "16"),
         ],
     ] {
@@ -295,12 +305,12 @@ async fn publish(
 
 /// Asserts that `failure` ran out of the deadline `key` set to `bound`, with the elapsed deadline
 /// beneath it, and that its message leads the report, as the emitter shows it.
-fn assert_elapsed<C>(failure: &Report<C>, key: DeadlineKey, bound: Duration, message: &str) {
+fn assert_elapsed<C>(failure: &Report<C>, key: ClientConfigKey, bound: Duration, message: &str) {
     let elapsed = failure
         .frames()
         .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
         .assured("the elapsed deadline stays beneath the failure");
-    assert_eq!(elapsed.key, key);
+    assert_eq!(elapsed.key, &key);
     assert_eq!(elapsed.bound, bound);
     assert_eq!(description(failure), message);
 }
@@ -328,7 +338,7 @@ async fn a_resume_whose_peer_refuses_every_connection_fails_at_connect_timeout_m
     );
     assert_elapsed(
         &failure,
-        DeadlineKey::ConnectTimeout,
+        ClientConfigKey::CONNECT_TIMEOUT,
         Duration::from_secs(1),
         "connecting to the ZeroMQ peer did not finish within connect_timeout_ms 1s",
     );
@@ -371,7 +381,7 @@ async fn a_resume_whose_peer_never_answers_its_handshake_fails_at_connect_timeou
     );
     assert_elapsed(
         &failure,
-        DeadlineKey::ConnectTimeout,
+        ClientConfigKey::CONNECT_TIMEOUT,
         Duration::from_secs(1),
         "connecting to the ZeroMQ peer did not finish within connect_timeout_ms 1s",
     );
@@ -393,7 +403,7 @@ async fn a_resume_without_connect_timeout_ms_takes_the_default_deadline() {
     assert_eq!(started.elapsed(), DEFAULT_CONNECT_TIMEOUT);
     assert_elapsed(
         &failure,
-        DeadlineKey::ConnectTimeout,
+        ClientConfigKey::CONNECT_TIMEOUT,
         DEFAULT_CONNECT_TIMEOUT,
         "connecting to the ZeroMQ peer did not finish within connect_timeout_ms 30s",
     );
@@ -466,7 +476,7 @@ async fn a_send_to_a_peer_that_stops_reading_fails_at_timeout_ms() {
     );
     assert_elapsed(
         &failure,
-        DeadlineKey::Timeout,
+        ClientConfigKey::TIMEOUT,
         Duration::from_secs(2),
         "sending a message to the ZeroMQ peer did not finish within timeout_ms 2s",
     );
@@ -545,6 +555,7 @@ async fn a_send_with_no_peer_connected_fails_without_holding_the_message() {
         ("addr", "tcp://127.0.0.1:0"),
         ("max_message_size", MESSAGE_SIZE),
         ("bind", "true"),
+        ("handshake_timeout_ms", PEERS_GREET_WITHIN),
         ("max_connections", "16"),
     ])
     .await
@@ -603,7 +614,7 @@ fn a_send_the_driver_refuses_keeps_its_typed_cause() {
 #[nervix_primitives::test]
 async fn a_push_emitter_whose_peer_answers_nothing_fails_transiently_and_verifies_nothing() {
     assert_eq!(
-        ZeroMqPushEmitter::KIND.external_answers(),
+        nervix_models::EmitterEntityCapabilities::external_answers_of(ZeroMqPushEmitter::KIND),
         nervix_models::ExternalAnswers::None
     );
     let occupied = TcpListener::bind("127.0.0.1:0")
@@ -615,6 +626,7 @@ async fn a_push_emitter_whose_peer_answers_nothing_fails_transiently_and_verifie
         ("addr", &address),
         ("max_message_size", MESSAGE_SIZE),
         ("bind", "true"),
+        ("handshake_timeout_ms", PEERS_GREET_WITHIN),
         ("max_connections", "16"),
     ])
     .await
@@ -774,6 +786,7 @@ async fn a_bound_socket_drops_a_peer_whose_handshake_announces_more_than_max_mes
         ("addr", &address),
         ("max_message_size", "1024"),
         ("bind", "true"),
+        ("handshake_timeout_ms", PEERS_GREET_WITHIN),
         ("max_connections", "16"),
     ])
     .await
@@ -818,6 +831,19 @@ async fn listening_emitter(
     SocketAddr,
     impl Stream<Item = SocketEvent> + Unpin,
 ) {
+    listening_emitter_greeted_within(max_connections, PEERS_GREET_WITHIN).await
+}
+
+/// A listening emitter that gives each peer `handshake_timeout_ms` to complete its handshake, the
+/// address its peers connect to, and its socket's monitor.
+async fn listening_emitter_greeted_within(
+    max_connections: &str,
+    handshake_timeout_ms: &str,
+) -> (
+    ZeroMqPushEmitter,
+    SocketAddr,
+    impl Stream<Item = SocketEvent> + Unpin,
+) {
     let (listener, address) = scripted_listener().await;
     let bound = listener
         .local_addr()
@@ -827,6 +853,7 @@ async fn listening_emitter(
         ("addr", &address),
         ("max_message_size", "1024"),
         ("bind", "true"),
+        ("handshake_timeout_ms", handshake_timeout_ms),
         ("max_connections", max_connections),
     ])
     .await
@@ -881,6 +908,83 @@ async fn a_listening_emitter_closes_a_connection_beyond_max_connections_and_send
         .assured("the held peer receives the message")
         .assured("the receive succeeds");
     assert_eq!(message.get(0).map(|frame| frame.len()), Some(64));
+}
+
+/// A peer that connects to a listening emitter and never sends its greeting is closed once the
+/// client's `handshake_timeout_ms` has passed since its accept, having taken only the socket's own
+/// greeting, and its place frees: a well-behaved peer then connects and receives.
+#[nervix_primitives::test]
+async fn a_listening_emitter_closes_a_peer_that_never_greets_at_its_handshake_timeout() {
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(300);
+    /// The length of the ZMTP 3.0 greeting the socket sends first (RFC 23).
+    const GREETING_BYTES: usize = 64;
+    let (mut emitter, bound, mut events) = listening_emitter_greeted_within("1", "300").await;
+
+    let connected = Instant::now();
+    let mut silent = ScriptedPeer::connect(bound).await;
+    assert_eq!(
+        silent.bytes_until_closed(READ_BOUND).await,
+        Some(GREETING_BYTES),
+        "the socket keeps the connection of a peer that never greets"
+    );
+    assert!(
+        connected.elapsed() >= HANDSHAKE_TIMEOUT,
+        "the socket closed the connection after {:?}, before its handshake timeout",
+        connected.elapsed()
+    );
+
+    let mut admitted = admitted_puller(&format!("tcp://{bound}")).await;
+    registered(&mut events).await;
+    let outcome = publish(&mut emitter, 64).await;
+    assert!(
+        outcome.infrastructure_error.is_none(),
+        "the admitted peer takes the message"
+    );
+    assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)]);
+    let message = timeout(READ_BOUND, admitted.recv())
+        .await
+        .assured("the admitted peer receives the message")
+        .assured("the receive succeeds");
+    assert_eq!(message.get(0).map(|frame| frame.len()), Some(64));
+}
+
+/// A listening client that names no `handshake_timeout_ms`, or one that breaks the deadline rule,
+/// never opens a socket: the open fails as invalid configuration.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_listening_client_without_a_valid_handshake_timeout_never_opens() {
+    let (_refusing, address) = refusing_address();
+    let mut configs = vec![vec![
+        ("addr", address.as_str()),
+        ("max_message_size", MESSAGE_SIZE),
+        ("bind", "true"),
+        ("max_connections", "16"),
+    ]];
+    for value in ["0", "1s", ""] {
+        configs.push(vec![
+            ("addr", address.as_str()),
+            ("max_message_size", MESSAGE_SIZE),
+            ("bind", "true"),
+            ("max_connections", "16"),
+            ("handshake_timeout_ms", value),
+        ]);
+    }
+    for config in configs {
+        let failure = prepared(&config)
+            .await
+            .err()
+            .assured("a listening client without a handshake deadline never opens a socket");
+        assert_eq!(
+            failure.current_context(),
+            &EmitterOpenError::InvalidConfiguration {
+                connector: ZEROMQ.keyword()
+            },
+            "{config:?}: {failure:?}"
+        );
+        assert!(
+            failure.contains::<crate::ZeroMqAttachmentError>(),
+            "{config:?}: the refusal names the attachment's key: {failure:?}"
+        );
+    }
 }
 
 /// A peer that leaves a listening emitter gives its place back at once, though the emitter sends

@@ -549,10 +549,20 @@ CREATE KAFKA TOPIC INGESTOR auth_server_activity
     PARAMETRIZED BY by_device SET tenant_id = message.tenant_id, device_id = message.device_id
     FLUSH EACH 250ms MAX BATCH SIZE 1MiB;
 
+CREATE SCHEMA activity_key (
+  event_id STRING
+);
+
+CREATE SCHEMA session_edge_key (
+  session_id STRING,
+  edge_id STRING
+);
+
 CREATE DEDUPLICATOR edge_location_lookup
   FROM edge_activity_landing
   ATTACHED
-  DEDUPLICATE ON input.event_id
+  DEDUPLICATE ON SCHEMA activity_key
+  INHERIT event_id
   MAX TIME 30m
   PARAMETRIZED BY by_device
   TO edge_activity_enriched_landing
@@ -567,7 +577,8 @@ CREATE DEDUPLICATOR edge_location_lookup
 CREATE DEDUPLICATOR device_activity_splitter
   FROM device_activity_landing
   ATTACHED
-  DEDUPLICATE ON input.event_id
+  DEDUPLICATE ON SCHEMA activity_key
+  INHERIT event_id
   MAX TIME 30m
   PARAMETRIZED BY by_device
   TO device_connect_events
@@ -586,7 +597,8 @@ CREATE DEDUPLICATOR device_activity_splitter
 CREATE DEDUPLICATOR edge_activity_splitter
   FROM edge_activity_enriched_landing
   ATTACHED
-  DEDUPLICATE ON input.event_id
+  DEDUPLICATE ON SCHEMA activity_key
+  INHERIT event_id
   MAX TIME 30m
   PARAMETRIZED BY by_device
   TO edge_connect_events
@@ -601,7 +613,8 @@ CREATE DEDUPLICATOR edge_activity_splitter
 CREATE DEDUPLICATOR auth_activity_splitter
   FROM auth_activity_landing
   ATTACHED
-  DEDUPLICATE ON input.event_id
+  DEDUPLICATE ON SCHEMA activity_key
+  INHERIT event_id
   MAX TIME 30m
   PARAMETRIZED BY by_device
   TO auth_authorized_events
@@ -678,7 +691,8 @@ CREATE WASM PROCESSOR geoip_device_location_resolver
 CREATE DEDUPLICATOR device_location_distance
   FROM device_location_geo_events
   ATTACHED
-  DEDUPLICATE ON input.event_id
+  DEDUPLICATE ON SCHEMA activity_key
+  INHERIT event_id
   MAX TIME 30m
   PARAMETRIZED BY by_device
   TO device_location_checked_events
@@ -696,7 +710,9 @@ CREATE CORRELATOR device_edge_connect_correlator
   LEFT FROM device_connect_events
   RIGHT FROM edge_connect_events
   ATTACHED
-  CORRELATE WHERE left.session_id = right.session_id AND left.edge_id = right.edge_id
+  CORRELATE BY SCHEMA session_edge_key
+    LEFT INHERIT session_id, edge_id
+    RIGHT INHERIT session_id, edge_id
   MATCH EARLIEST
   MAX TIME 5s
   ON CORRELATION TIMEOUT DROP, DROP
@@ -728,7 +744,8 @@ CREATE CORRELATOR device_edge_connect_correlator
 CREATE DEDUPLICATOR connect_distance_score
   FROM device_edge_connect_events
   ATTACHED
-  DEDUPLICATE ON input.event_id
+  DEDUPLICATE ON SCHEMA activity_key
+  INHERIT event_id
   MAX TIME 30m
   PARAMETRIZED BY by_device
   TO device_edge_connect_scored_events
@@ -740,7 +757,9 @@ CREATE CORRELATOR connected_session_correlator
   LEFT FROM device_edge_connect_scored_events
   RIGHT FROM auth_authorized_events
   ATTACHED
-  CORRELATE WHERE left.session_id = right.session_id AND left.edge_id = right.edge_id
+  CORRELATE BY SCHEMA session_edge_key
+    LEFT INHERIT session_id, edge_id
+    RIGHT INHERIT session_id, edge_id
   MATCH EARLIEST
   MAX TIME 10s
   ON CORRELATION TIMEOUT SEND TO connect_without_auth_events, SEND TO uncorrelated_auth_events
@@ -777,7 +796,9 @@ CREATE CORRELATOR disconnect_correlator
   LEFT FROM device_disconnect_events
   RIGHT FROM edge_disconnect_events
   ATTACHED
-  CORRELATE WHERE left.session_id = right.session_id AND left.edge_id = right.edge_id
+  CORRELATE BY SCHEMA session_edge_key
+    LEFT INHERIT session_id, edge_id
+    RIGHT INHERIT session_id, edge_id
   MATCH EARLIEST
   MAX TIME 5s
   ON CORRELATION TIMEOUT SEND TO device_disconnect_unmatched, SEND TO edge_disconnect_unmatched
@@ -809,7 +830,8 @@ CREATE CORRELATOR disconnect_correlator
 CREATE DEDUPLICATOR device_disconnect_only_projector
   FROM device_disconnect_unmatched
   ATTACHED
-  DEDUPLICATE ON input.event_id
+  DEDUPLICATE ON SCHEMA activity_key
+  INHERIT event_id
   MAX TIME 30m
   PARAMETRIZED BY by_device
   TO disconnect_events_device_only
@@ -831,7 +853,8 @@ CREATE DEDUPLICATOR device_disconnect_only_projector
 CREATE DEDUPLICATOR edge_disconnect_only_projector
   FROM edge_disconnect_unmatched
   ATTACHED
-  DEDUPLICATE ON input.event_id
+  DEDUPLICATE ON SCHEMA activity_key
+  INHERIT event_id
   MAX TIME 30m
   PARAMETRIZED BY by_device
   TO disconnect_events_edge_only
@@ -852,7 +875,8 @@ CREATE DEDUPLICATOR edge_disconnect_only_projector
 CREATE DEDUPLICATOR denied_auth_security_mapper
   FROM auth_denied_events
   ATTACHED
-  DEDUPLICATE ON input.event_id
+  DEDUPLICATE ON SCHEMA activity_key
+  INHERIT event_id
   MAX TIME 30m
   PARAMETRIZED BY by_device
   TO security_auth_denied_events
@@ -866,7 +890,8 @@ CREATE DEDUPLICATOR denied_auth_security_mapper
 CREATE DEDUPLICATOR uncorrelated_auth_security_mapper
   FROM uncorrelated_auth_events
   ATTACHED
-  DEDUPLICATE ON input.event_id
+  DEDUPLICATE ON SCHEMA activity_key
+  INHERIT event_id
   MAX TIME 30m
   PARAMETRIZED BY by_device
   TO security_uncorrelated_auth_events
@@ -880,7 +905,8 @@ CREATE DEDUPLICATOR uncorrelated_auth_security_mapper
 CREATE DEDUPLICATOR connect_without_auth_security_mapper
   FROM connect_without_auth_events
   ATTACHED
-  DEDUPLICATE ON input.event_id
+  DEDUPLICATE ON SCHEMA activity_key
+  INHERIT event_id
   MAX TIME 30m
   PARAMETRIZED BY by_device
   TO security_connect_without_auth_events
@@ -905,7 +931,8 @@ CREATE JUNCTION security_event_junction
 CREATE DEDUPLICATOR location_distance_alert_mapper
   FROM device_location_checked_events
   ATTACHED
-  DEDUPLICATE ON input.event_id
+  DEDUPLICATE ON SCHEMA activity_key
+  INHERIT event_id
   MAX TIME 30m
   PARAMETRIZED BY by_device
   TO location_distance_alerts
@@ -922,7 +949,8 @@ CREATE DEDUPLICATOR location_distance_alert_mapper
 CREATE DEDUPLICATOR connection_distance_alert_mapper
   FROM connected_sessions
   ATTACHED
-  DEDUPLICATE ON input.event_id
+  DEDUPLICATE ON SCHEMA activity_key
+  INHERIT event_id
   MAX TIME 30m
   PARAMETRIZED BY by_device
   TO connection_distance_alerts

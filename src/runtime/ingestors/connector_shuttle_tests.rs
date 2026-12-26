@@ -253,8 +253,8 @@ impl PacedIngestorLoopServices for ChannelHost {
         })
     }
 
-    fn should_skip_poll(&self) -> bool {
-        self.quiesce.should_skip_poll()
+    fn begin_poll(&mut self) -> bool {
+        !self.quiesce.should_skip_poll()
     }
 
     fn record_poll_error(&self, reason: String, _hint: Option<nervix_connector::BackoffHint>) {
@@ -764,6 +764,11 @@ struct ConfirmationProgress {
 struct ConfirmingChannelIngestor {
     queue: Vec<u64>,
     progress: StdArc<ConfirmationProgress>,
+}
+
+impl nervix_connector::ConnectorDeclarations for ConfirmingChannelIngestor {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_models::defined_names(Self::KIND.connector());
 }
 
 impl IngestorConnector for ConfirmingChannelIngestor {
@@ -1395,7 +1400,7 @@ fn instance_unit_handoff() {
         stop.send_replace(true);
         task.await.assured(JOIN);
         handoff.await.assured(JOIN);
-        ending.terminate();
+        ending.terminate(IngestorQuiesceEnd::Stopped);
 
         let replacement = make_control(0);
         let (

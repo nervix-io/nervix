@@ -1178,9 +1178,13 @@ pub(crate) fn committed_record(
     record.record.properties.cpu_model =
         nervix_models::Detected::Undetected(nervix_models::UndetectedReason::NotReported);
     record.record.properties.gpus = nervix_models::GpuInventory::NoDevice;
-    record.record.properties.onnx = nervix_models::OnnxRuntimeDetection::Undetected(
-        nervix_models::UndetectedReason::LibraryUnavailable,
-    );
+    record.record.properties.onnx = nervix_models::OnnxRuntime {
+        version: nervix_models::Detected::Undetected(nervix_models::UndetectedReason::NotReported),
+        providers: nervix_models::Detected::Undetected(
+            nervix_models::UndetectedReason::NotReported,
+        ),
+        cuda: nervix_models::CudaProviderRegistration::NotInLibrary,
+    };
     record.record.tags = nervix_models::NodeTags::from_assignments(tags.iter().copied())
         .assured("a fixture names valid tags");
     record
@@ -1240,14 +1244,12 @@ pub(crate) fn uniform_capabilities() -> NodeCapabilities {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
 
     use meticulous::ResultExt as _;
 
     #[test]
     fn committed_capacity_weights_partition_owners_and_repeats_the_same_assignment() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry opens");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("domain name");
         registry
             .apply_batch(
@@ -1303,13 +1305,11 @@ mod tests {
         );
         drop(graph);
         drop(registry);
-        std::fs::remove_dir_all(path).expect("closed registry directory");
     }
 
     #[test]
     fn single_parametrizer_partition_has_an_owner_and_replica() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         registry
             .apply_batch(&domain, partitioned_relay_models("events", 1, false))
@@ -1338,7 +1338,6 @@ mod tests {
         assert_eq!(unit.replica_nodes().len(), 1);
         drop(graph);
         drop(registry);
-        std::fs::remove_dir_all(path).expect("the test database is closed");
     }
 
     use nervix_models::{
@@ -1351,21 +1350,20 @@ mod tests {
 
     use super::*;
     use crate::registry::{
-        storage::Registry,
         test_fixtures::{
             branch_schema, client_model, codec, emitter, endpoint, full_graph_batch, ingestor,
             ingestor_with_params, named, node_placement, parametrizer_for_relay, placement,
             processor, reingestor, relay, relay_parametrized_by_relay_parametrizer,
-            relay_parametrized_like, schema, syslog_client, temp_db_path,
-            unparametrized_transforming_outputs, vhost, wire_schema,
+            relay_parametrized_like, schema, syslog_client, unparametrized_transforming_outputs,
+            vhost, wire_schema,
         },
+        view::Registry,
     };
 
     #[cfg(feature = "testing")]
     #[test]
     fn placement_require_binds_the_random_test_scheduler() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("placement_random_require").expect("valid domain");
         let mut models = full_graph_batch();
         models.push(placement(
@@ -1423,14 +1421,11 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].members.len(), 5);
         assert_eq!(schedule.placement.group_primary(&groups[0]), Some(owner));
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn placement_suggest_separation_outranks_upstream_locality() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("placement_suggest").expect("valid domain");
         let mut models = full_graph_batch();
         models.push(placement(
@@ -1476,14 +1471,11 @@ mod tests {
             relay, processor,
             "the relay-to-processor hop prefers separation"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn placement_prefer_colocation_outranks_majority_upstream_locality() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("placement_prefer").expect("valid domain");
         registry
             .apply_batch(
@@ -1562,8 +1554,6 @@ mod tests {
             Some(&named::<ClusterNodeName>("node-2")),
             "explicit placement preference must beat two upstream-locality votes for node-1"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     /// A parametrizer of `partitions` partitions keyed by one string field, and a relay it
@@ -1617,8 +1607,7 @@ mod tests {
     fn processor_partition_locality_prefers_each_upstream_primary_including_materialized_inputs() {
         use meticulous::ResultExt as _;
 
-        let path = temp_db_path();
-        let registry = Registry::open(&path).assured("the test database is writable");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").assured("the fixture name is valid");
         let mut models = partitioned_relay_models("events", 4, true);
         models.push(crate::registry::test_fixtures::relay_parametrized_by(
@@ -1673,13 +1662,11 @@ mod tests {
         }
         drop(graph);
         drop(registry);
-        std::fs::remove_dir_all(path).assured("the test database is closed");
     }
 
     #[test]
     fn schedule_places_each_relay_partition_as_its_own_unit_spread_over_the_cluster() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         registry
             .apply_batch(&domain, partitioned_relay_models("tenant_events", 4, false))
@@ -1752,14 +1739,11 @@ mod tests {
             )
             .assured("the fixture topology resolves");
         assert_eq!(again, schedule, "the same inputs place the same partitions");
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn schedule_gives_each_materialized_relay_partition_its_own_replicas() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         registry
             .apply_batch(&domain, partitioned_relay_models("tenant_state", 2, true))
@@ -1788,14 +1772,11 @@ mod tests {
             );
             assert_eq!(unit.replica_nodes().len(), 1);
         }
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn schedule_spreads_independent_ingestors_before_locality_applies() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1846,14 +1827,11 @@ mod tests {
                 .assigned_nodes,
             vec![named::<ClusterNodeName>("node-2")]
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn schedule_prefers_upstream_locality_for_dedicated_chain() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1896,8 +1874,6 @@ mod tests {
 
         assert_eq!(processor_node, ingestor_node);
         assert_eq!(emitter_node, processor_node);
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[cfg(feature = "testing")]
@@ -1955,8 +1931,7 @@ mod tests {
     #[cfg(feature = "testing")]
     #[test]
     fn random_test_schedule_is_stable_for_unchanged_inputs() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1997,14 +1972,11 @@ mod tests {
                 "periodic reconciliation must not move an unchanged random schedule"
             );
         }
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn syslog_server_ingestor_is_assigned_to_every_cluster_node() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("syslog_cluster_wide").expect("valid domain");
         let mut models = full_graph_batch();
         let ingestor = models
@@ -2058,15 +2030,12 @@ mod tests {
         );
         assert_eq!(ingestor.execution_node(), None);
         assert!(cluster_nodes.iter().all(|node| ingestor.executes_on(node)));
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[cfg(feature = "testing")]
     #[test]
     fn random_test_schedule_ignores_upstream_locality_across_domains() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -2107,14 +2076,11 @@ mod tests {
             observed_cross_node_path,
             "independent random assignments should split paths across test domains"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn schedule_prefers_majority_upstream_locality_for_shared_downstream() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -2198,14 +2164,11 @@ mod tests {
                 .assigned_nodes,
             vec![named::<ClusterNodeName>("node-1")]
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn schedule_places_server_side_ingestors_on_all_live_nodes() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -2319,14 +2282,11 @@ mod tests {
                 live_nodes[..2]
             );
         }
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn schedule_removes_server_side_ingestor_placements_for_missing_nodes() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -2429,7 +2389,5 @@ mod tests {
                 named::<ClusterNodeName>("node-3")
             ]
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 }

@@ -271,12 +271,6 @@ impl EmitterConnectorContext {
                          semaphore admits no more work as the node stops",
                         self.emitter.as_str()
                     ))),
-                ExecutionError::JobPanicked { .. } => Err(error
-                    .change_context(EmitterRuntimeError::EncodeBatch)
-                    .attach_printable(format!(
-                        "emitter '{}' encoding panicked behind the data-path semaphore",
-                        self.emitter.as_str()
-                    ))),
             },
         }
     }
@@ -715,7 +709,7 @@ mod tests {
     use crate::{
         runtime::test_fixtures::{
             FilledCpuPlace, emitter_context, input_batch_with, input_schema, named,
-            single_worker_executor,
+            node_worker_stack::on_a_node_worker_stack, single_worker_executor,
         },
         runtime_schema::{RuntimeSchemaError, compile_codec, test_runtime_row},
     };
@@ -938,8 +932,12 @@ mod tests {
         ))
     }
 
-    #[nervix_primitives::test]
-    async fn each_record_carries_its_rows_envelope_unchanged_and_a_row_without_one_is_refused() {
+    #[test]
+    fn each_record_carries_its_rows_envelope_unchanged_and_a_row_without_one_is_refused() {
+        on_a_node_worker_stack(writes_each_envelope_unchanged());
+    }
+
+    async fn writes_each_envelope_unchanged() {
         let policy = EmitterBatchPolicy {
             max_messages: BatchMessageLimit::try_from(4_u32)
                 .assured("the fixture supplies a positive message limit"),

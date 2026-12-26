@@ -247,14 +247,16 @@ async fn when_large_materialized_round_is_submitted(
                                 break;
                             }
                         }
-                        ProducerOutcome::ProcessingFailed { failure, message } => {
+                        ProducerOutcome::Rows(rows) if rows.incomplete.iter().all(|entry| {
+                            matches!(entry.result, nervix_models::ClientRowResult::Failed { .. })
+                        }) => {
                             // The fixture retains each row's explicit event timestamp on replay, so a
                             // partially applied attempt does not create another materialized revision.
                             // Replaying a reported failed attempt preserves its complete value oracle;
                             // an unknown outcome or a final admission refusal remains a setup failure.
                             println!(
                                 "materialized input round {round}, tenant {tenant}, attempt {attempts}: \
-                                 replaying reported processing failure {failure:?}: {message}"
+                                 replaying reported processing failures {:?}", rows.incomplete
                             );
                             nervix_primitives::time::sleep(Duration::from_millis(100)).await;
                         }
@@ -417,7 +419,7 @@ async fn capture_missing_materialized_state(
         relays.into_iter(),
         |node, relay| {
             let node = node.clone();
-            let query = format!("SHOW RELAY state_{relay} MATERIALIZED STATE;");
+            let query = format!("SHOW RELAY state_{relay} MATERIALIZED STATE record;");
             async move {
                 let uri = cluster.grpc_uri(node.as_str())?;
                 let options = crate::client_connect_options(&uri)?;

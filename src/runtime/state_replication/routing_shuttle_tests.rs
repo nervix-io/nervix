@@ -11,7 +11,7 @@
 use nervix_model_harness::shuttle::check_interleavings;
 
 use super::{
-    tests::{assigned, install, placed},
+    tests::{assigned, install, placed, rev},
     *,
 };
 
@@ -32,7 +32,7 @@ fn replacement_and_retirement_race_frames() {
             let first = first.clone();
             let peer = peer.clone();
             async move {
-                routes.acknowledge(&first, &peer, 1);
+                routes.acknowledge(&first, &peer, rev(1));
             }
         });
         slot.store(Some(assigned(2)));
@@ -50,7 +50,7 @@ fn replacement_and_retirement_race_frames() {
         );
         let first_held = first_state.replication().with_progress(|p| p.held(&peer));
         assert!(matches!(first_held, None | Some(1)));
-        routes.acknowledge(&second, &peer, 2);
+        routes.acknowledge(&second, &peer, rev(2));
         assert_eq!(
             second_state.replication().with_progress(|p| p.held(&peer)),
             Some(2)
@@ -60,14 +60,14 @@ fn replacement_and_retirement_race_frames() {
             let second = second.clone();
             let peer = peer.clone();
             async move {
-                routes.acknowledge(&second, &peer, 3);
+                routes.acknowledge(&second, &peer, rev(3));
             }
         });
         routes.retire_entity(&second.entity());
         ending_frame
             .await
             .assured("a model task panic fails the entire Shuttle execution");
-        routes.acknowledge(&second, &peer, 4);
+        routes.acknowledge(&second, &peer, rev(4));
         let final_held = second_state.replication().with_progress(|p| p.held(&peer));
         assert!(
             matches!(final_held, Some(2 | 3)),
@@ -151,4 +151,50 @@ fn shuttle_inferencer_eviction_racing_replacement_keeps_the_successor_route() {
             assert!(Arc::ptr_eq(state, &successor));
         });
     });
+}
+
+/// A state's route is published while its owner goes on in two later histories, one after the other:
+/// each time the history the placement carries first, and then that of every route published by
+/// then. Whichever comes first, the state ends up replicating in the last one. Left in an earlier
+/// one, its owner would offer none of its checkpoints any more, and would take no replica's word
+/// for holding one.
+fn a_route_published_as_later_owner_histories_begin() {
+    shuttle::future::block_on(async {
+        let first = nervix_models::CheckpointLineage::new(1);
+        let last = nervix_models::CheckpointLineage::new(3);
+        let routes = Arc::new(StateReplicationRouting::default());
+        let slot = Arc::new(ArcSwapOption::from(Some(assigned(1))));
+        let placement = placed(0, 0, 1);
+        placement.checkpoint_lineage.store(first);
+        routes.register_assignment(&placement.entity(), &slot);
+        let publishing = nervix_primitives::task::spawn({
+            let routes = routes.clone();
+            let placement = placement.clone();
+            async move { install(&routes, &slot, &placement) }
+        });
+        for later in [nervix_models::CheckpointLineage::new(2), last] {
+            placement.checkpoint_lineage.store(later);
+            routes.set_checkpoint_lineages(&std::collections::BTreeMap::from([(
+                placement.unit_ref(),
+                later,
+            )]));
+        }
+        let state = publishing
+            .await
+            .assured("a model task panic fails the whole execution");
+        let announcer = state
+            .replication()
+            .offer(1)
+            .expect("nothing offers a checkpoint of the state yet");
+        assert_eq!(
+            announcer.lineage(),
+            Some(last),
+            "a state whose route is published beside later owner histories offers in the last one"
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_route_published_as_later_owner_histories_begin_replicates_in_the_last_one() {
+    check_interleavings(a_route_published_as_later_owner_histories_begin);
 }

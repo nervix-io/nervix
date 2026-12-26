@@ -29,10 +29,12 @@ use crate::{
         CloseIngestorOutcome, OpenIngestorOutcome, ProducerAdmissionChanged, ProducerCreditOutcome,
         ProducerEnded, SubmissionOutcome,
     },
+    refused_open::RefusedOpenAvailable,
     reply::{
         CancelOutcome, InspectionOutcome, RequestCancelled, RequestRejected, SubscribeOutcome,
         SuggestOutcome, UnsubscribeOutcome,
     },
+    submission_rows::SubmissionRowsPart,
     subscription::{
         SubscriptionDeliveryLost, SubscriptionEnded, SubscriptionRows, SubscriptionRowsSkipped,
     },
@@ -68,6 +70,7 @@ pub enum ReplyBody {
     OpenIngestor(OpenIngestorOutcome),
     ProducerCredit(ProducerCreditOutcome),
     Submission(SubmissionOutcome),
+    SubmissionRowsPart(Box<SubmissionRowsPart>),
     CloseIngestor(CloseIngestorOutcome),
     OpenEmitter(OpenEmitterOutcome),
     ReadEmitterBatch(ReadEmitterBatchOutcome),
@@ -95,7 +98,12 @@ impl Reply {
     /// A reply larger than the session transfer limit is refused; the server answers the request
     /// with a rejection instead of truncating it.
     pub fn encode(&self, limits: &SessionLimits) -> Result<ReplyDelivery, Report<WireEncodeError>> {
-        let mut encoder = Encoder::new(limits.transfer_bytes(), limits);
+        let maximum = if matches!(self.body, ReplyBody::SubmissionRowsPart(_)) {
+            limits.frame_bytes()
+        } else {
+            limits.transfer_bytes()
+        };
+        let mut encoder = Encoder::new(maximum, limits);
         let body = match &self.body {
             ReplyBody::Command(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::WasmStateRecord(record) => record.encode_body(&mut encoder)?,
@@ -116,6 +124,7 @@ impl Reply {
             ReplyBody::OpenIngestor(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::ProducerCredit(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::Submission(outcome) => outcome.encode_body(&mut encoder)?,
+            ReplyBody::SubmissionRowsPart(part) => part.encode_body(&mut encoder)?,
             ReplyBody::CloseIngestor(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::OpenEmitter(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::ReadEmitterBatch(outcome) => outcome.encode_body(&mut encoder)?,
@@ -246,6 +255,12 @@ impl Reply {
                 decoder,
                 reply_member(reply.body_as_submission_outcome()),
             )?),
+            wire::ReplyBody::SubmissionRowsPart => {
+                ReplyBody::SubmissionRowsPart(Box::new(SubmissionRowsPart::decode(
+                    decoder,
+                    reply_member(reply.body_as_submission_rows_part()),
+                )?))
+            }
             wire::ReplyBody::CloseIngestorOutcome => {
                 ReplyBody::CloseIngestor(CloseIngestorOutcome::decode(
                     decoder,
@@ -294,6 +309,7 @@ pub enum ServerEvent {
     SessionOpened(crate::SessionOpened),
     Notice(ServerNotice),
     Leadership(LeadershipObserved),
+    LeaderWriteReady,
     Domains(DomainsObserved),
     DomainSnapshot(DomainSnapshotObserved),
     Cluster(ClusterObserved),
@@ -307,6 +323,7 @@ pub enum ServerEvent {
     DomainClockAttachmentEnded(DomainClockAttachmentEnded),
     ProducerAdmissionChanged(ProducerAdmissionChanged),
     ProducerEnded(ProducerEnded),
+    RefusedOpenAvailable(RefusedOpenAvailable),
 }
 
 /// Everything a server frame can hold.
@@ -359,6 +376,7 @@ impl ServerMessage {
                     server_member(message.body_as_leadership_observed()),
                 )?)
             }
+            wire::ServerBody::LeaderWriteReady => ServerEvent::LeaderWriteReady,
             wire::ServerBody::DomainsObserved => ServerEvent::Domains(DomainsObserved::decode(
                 decoder,
                 server_member(message.body_as_domains_observed()),
@@ -430,6 +448,12 @@ impl ServerMessage {
                 decoder,
                 server_member(message.body_as_producer_ended()),
             )?),
+            wire::ServerBody::RefusedOpenAvailable => {
+                ServerEvent::RefusedOpenAvailable(RefusedOpenAvailable::decode(
+                    decoder,
+                    server_member(message.body_as_refused_open_available()),
+                )?)
+            }
             undeclared => {
                 return Err(decoder.unknown_union("ServerMessage.body", undeclared.0));
             }

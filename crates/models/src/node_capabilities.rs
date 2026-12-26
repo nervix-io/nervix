@@ -341,5 +341,6 @@ pub struct NodeCapabilityRecord {
 )]
 pub struct ShutdownCapabilities {
     pub shutdown_timeout: Duration,
+    pub fatal_shutdown_timeout: Duration,
     pub task_grace_period: Duration,
 }

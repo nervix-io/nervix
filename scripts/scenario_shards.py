@@ -15,7 +15,7 @@ The archive holds these files, under their paths below the checkout:
   reads as an object: a file with an execute bit, outside the incremental and fingerprint
   directories, the output of a build script's run and the build scripts themselves, whose name
   without its extensions names a workspace package or target, found and matched as cargo-llvm-cov
-  0.9 finds and matches it in the layout Cargo 1.100 builds. Those are the scenario executable,
+  0.9 finds and matches it in Cargo's build layout. Those are the scenario executable,
   wherever its build unit lies, the CLI, the paced simulation driver, the native Python extension,
   the C ABI for conformance clients, the deadlock report tool and the formatter, so a shard's
   report reads the objects the build's own report would read. Each is stored without its DWARF
@@ -26,8 +26,8 @@ The archive holds these files, under their paths below the checkout:
   their debug information;
 - the fingerprint of each build unit that holds one of those objects: cargo-llvm-cov searches a
   unit's output only beside its fingerprint, so a restored object is read as the build's is;
-- the Playwright driver that the build script of playwright-rs downloaded into its output
-  directory, whose path the scenario executable holds. A scenario executable that names a driver
+- the Playwright driver that the scenario build places in `target/llvm-cov-target/playwright-driver`,
+  whose path the scenario executable holds. A scenario executable that names a driver
   the build did not leave fails the pack, rather than leaving a shard to whatever driver it finds;
 - the ONNX fixtures and the ONNX Runtime package the ONNX scenarios load, and the WASM guests the
   WASM processor scenarios upload;
@@ -67,6 +67,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+if __package__:
+    from . import build_parallelism
+else:
+    import build_parallelism
+
 ROOT = Path(__file__).resolve().parent.parent
 COVERAGE_DEBUG = Path("target/llvm-cov-target/debug")
 MANIFEST = Path("target/scenario-suite/manifest.json")
@@ -85,10 +90,9 @@ BUILD_SCRIPT_STEMS = frozenset({"build-script-build", "build_script_build"})
 BUILD_SCRIPT_PREFIX = "build_script_build-"
 # Files with these extensions are never objects, whatever their mode.
 NON_OBJECT_EXTENSIONS = frozenset({".d", ".rlib", ".rmeta"})
-# The build script of playwright-rs downloads its driver into its output directory, and the crate
-# holds that directory's path from compile time. A build whose download failed names none.
-PLAYWRIGHT_DRIVERS = "build/playwright-rs/*/out/playwright-driver/playwright-*"
-PLAYWRIGHT_DRIVER_PATH = b"/out/playwright-driver/"
+# The coverage recipe directs playwright-rs to assemble its driver below the coverage target
+# directory. The scenario executable holds the driver directory's path from compile time.
+PLAYWRIGHT_DRIVER_ROOT = COVERAGE_DEBUG.parent / "playwright-driver"
 PYTHON_WHEELS = Path("target/paced-simulation/wheels")
 ONNX_FIXTURES = Path("tests/fixtures/onnx")
 WASM_GUESTS = (
@@ -99,16 +103,17 @@ WASM_GUESTS = (
 SCENARIO_EXECUTABLE = re.compile(r"^scenarios-[0-9a-f]+$")
 # The shard counts a workflow matrix may hold; GitHub runs at most 256 jobs of one matrix.
 MAXIMUM_SHARDS = 256
-COMPRESSION = ("zstd", "-T0", "-3")
+COMPRESSION = ("zstd", "-3")
+# Each level-3 worker holds its own compression buffers as well as an input block.
+COMPRESSION_MEMORY_PER_CPU = 64 * 1024**2
 ELF_MAGIC = b"\x7fELF"
 # What an archive's objects are stored without: their DWARF debug information. The symbol table and
 # every other section stay, the coverage mapping `cargo llvm-cov report` reads among them.
 STRIP = ("objcopy", "--strip-debug")
-# Where the stripped copies wait to be archived, under their paths below the checkout, and how many
-# are stripped at once. An objcopy holds about the copy it writes in memory: 0.74 GiB for a 2.9 GiB
-# server test executable, so eight at once stay within a build runner's memory.
+# The stripped copies wait below their paths in the checkout. An objcopy holds about the copy it
+# writes in memory: 0.74 GiB for a 2.9 GiB server test executable, rounded up to a whole GiB.
 STRIPPED = Path("target/archive-stripped")
-STRIPPING_AT_ONCE = 8
+STRIPPING_MEMORY_PER_CPU = 1024**3
 
 
 class ShardError(Exception):
@@ -333,16 +338,17 @@ def files_below(root: Path, directory: Path) -> list[Path]:
 
 def playwright_drivers(root: Path, executable: Path) -> list[Path]:
     """The Playwright driver directories the scenario executable names, relative to `root`."""
-    candidates = sorted((root / COVERAGE_DEBUG).glob(PLAYWRIGHT_DRIVERS))
+    driver_root = root / PLAYWRIGHT_DRIVER_ROOT
+    candidates = sorted(path for path in driver_root.glob("playwright-*") if path.is_dir())
     named = []
     with (root / executable).open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as image:
         for candidate in candidates:
-            if image.find(str(candidate).encode()) != -1:
+            if image.find(os.fsencode(candidate)) != -1:
                 named.append(candidate.relative_to(root))
-        names_a_driver = image.find(PLAYWRIGHT_DRIVER_PATH) != -1
+        names_a_driver = image.find(os.fsencode(driver_root / "playwright-")) != -1
     if names_a_driver and not named:
         raise ShardError(
-            f"{executable} names a Playwright driver below {COVERAGE_DEBUG / 'build'}, "
+            f"{executable} names a Playwright driver below {PLAYWRIGHT_DRIVER_ROOT}, "
             f"and the build left none of {[str(path) for path in candidates]}"
         )
     return named
@@ -430,8 +436,10 @@ def strip_objects(root: Path, objects: Sequence[Path]) -> set[Path]:
         shutil.copymode(root / path, copy)
 
     started = time.monotonic()
-    with ThreadPoolExecutor(STRIPPING_AT_ONCE) as pool:
-        list(pool.map(strip, first_paths.values()))
+    if first_paths:
+        sizing = build_parallelism.size_runner("strip test archive objects", memory_per_cpu=STRIPPING_MEMORY_PER_CPU)
+        with ThreadPoolExecutor(max_workers=sizing.cpus) as pool:
+            list(pool.map(strip, first_paths.values()))
     for first, path in links:
         copy = staging / path
         copy.parent.mkdir(parents=True, exist_ok=True)
@@ -478,6 +486,7 @@ def write_listed(root: Path, archive: Path, manifest_path: Path, paths: Sequence
     written.write_text(json.dumps(manifest.to_json(), indent=1) + "\n")
     listing = "\0".join([*sources, manifest_path.as_posix()]) + "\0"
     archive.parent.mkdir(parents=True, exist_ok=True)
+    sizing = build_parallelism.size_runner("compress test archive", memory_per_cpu=COMPRESSION_MEMORY_PER_CPU)
     started = time.monotonic()
     with archive.open("wb") as output:
         # A stripped copy is stored under the path of the object it was copied from.
@@ -489,7 +498,7 @@ def write_listed(root: Path, archive: Path, manifest_path: Path, paths: Sequence
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
         )
-        compress = subprocess.Popen([*COMPRESSION, "--stdout"], stdin=tar.stdout, stdout=output)
+        compress = subprocess.Popen([*COMPRESSION, f"-T{sizing.cpus}", "--stdout"], stdin=tar.stdout, stdout=output)
         if tar.stdin is None or tar.stdout is None:
             raise ShardError("tar was started without its pipes")
         tar.stdout.close()
@@ -518,7 +527,7 @@ def restore_archive(
         raise ShardError(f"{archive} is missing")
     started = time.monotonic()
     with archive.open("rb") as source:
-        decompress = subprocess.Popen([COMPRESSION[0], "--decompress", "-T0", "--stdout"], stdin=source, stdout=subprocess.PIPE)
+        decompress = subprocess.Popen([COMPRESSION[0], "--decompress", "--stdout"], stdin=source, stdout=subprocess.PIPE)
         tar = subprocess.Popen(["tar", "--extract", "--file=-", "--directory", str(root)], stdin=decompress.stdout)
         if decompress.stdout is None:
             raise ShardError(f"{COMPRESSION[0]} was started without its output pipe")

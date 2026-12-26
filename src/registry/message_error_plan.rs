@@ -23,7 +23,8 @@ use nervix_models::{
 };
 use nervix_primitives::sync::Arc;
 use nervix_vm::{
-    FrontendResult, SemanticScopePolicy, lower_route_construction,
+    FrontendResult, SemanticScopePolicy, lower_declared_route_construction,
+    lower_route_construction,
     program::{Program, SpannedNode},
 };
 use thiserror::Error;
@@ -287,12 +288,13 @@ impl MessageErrorPlanContext<'_> {
             flush_policy,
         } = list;
         let target = self.relay(node, relay)?;
-        let program = lower_route_construction(
+        let program = lower_declared_route_construction(
             &RouteConstruction {
                 assignments: assignments.to_vec(),
                 ..RouteConstruction::default()
             },
             SemanticScopePolicy::read_write("error_output", "error_output"),
+            &target.schema.arrow_schema(),
         )
         .change_context_lazy(|| MessageErrorPlanError::InvalidSet {
             node: node.clone(),
@@ -454,8 +456,10 @@ impl ErrorArmsSpecs {
                 Model::Ingestor(model) => {
                     schemas.input = Some(context.ingestor_input_schema(node, &model.input)?);
                     schemas.allow_header_reads = model.input.reads_headers();
-                    schemas.ingest_metadata =
-                        Some(model.input.entity_kind().capabilities().metadata);
+                    schemas.ingest_metadata = Some(
+                        nervix_models::IngestorEntityCapabilities::of(model.input.entity_kind())
+                            .metadata,
+                    );
                     context.add_node_arms(node, &model.error_arms, schemas.clone())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
@@ -661,8 +665,8 @@ mod tests {
                  MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;",
             )),
             with_error_arms(parsed_model(
-                "CREATE REORDERER order_events FROM events BY input.value MAX TIME 10s \
-                 UNPARAMETRIZED TO out INHERIT ALL FLUSH IMMEDIATE;",
+                "CREATE REORDERER order_events FROM events BY SCHEMA payload INHERIT value MAX \
+                 TIME 10s UNPARAMETRIZED TO out INHERIT ALL FLUSH IMMEDIATE;",
             )),
             with_error_arms(parsed_model(
                 "CREATE GENERATOR generate USING MATERIALIZED STATE events EACH 100ms \

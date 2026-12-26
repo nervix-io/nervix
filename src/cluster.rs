@@ -57,7 +57,6 @@ use nervix_models::{
 use nervix_primitives::{
     collections::DashMap,
     publication::{ArcSwap, Guard},
-    stream::StreamExt,
     sync::{CancellationToken, StdArc, blocking::Mutex, broadcast, mpsc, watch},
     task::JoinHandle,
     time::Instant,
@@ -76,8 +75,11 @@ mod membership;
 mod parameters;
 mod peer_health_watcher;
 mod prerequisites;
+#[cfg(feature = "testing")]
+pub(crate) use prerequisites::AdmissionGossipObservation;
 mod run_probes;
 mod settings;
+mod subscriber_runs;
 use membership::LiveMembers;
 pub(crate) use membership::MembershipChange;
 use peer_health_watcher::PeerHealthStateWatcher;
@@ -85,11 +87,12 @@ pub use prerequisites::{
     ClockProbeError, ClockSkew, PrerequisitesView, register_clock_probe_handler,
 };
 use run_probes::PresentRunsWatcher;
-pub(crate) use run_probes::RunEvidence;
+pub(crate) use run_probes::{RunEvidence, RunProbesWatch};
 pub use settings::{
     ClockSkewTolerance, GossipInterval, GossipReceiveQueueCapacity, GossipTombstoneGracePeriod,
     MembershipSettings, MembershipSettingsError, MembershipValues, NodeUnavailabilityTimeout,
 };
+use subscriber_runs::RunPresence;
 
 const KEY_CLUSTER_ID: &str = "cluster_id";
 const KEY_NODE_ID: &str = "node_id";
@@ -177,26 +180,31 @@ const _: () = assert!(
     "a gossip Syn's cluster identifier must fit beside the largest digest"
 );
 
+/// Chitchat and its state lock belong to the same unmodeled gossip service.
+type ChitchatState = nervix_primitives::unmodeled::sync::Mutex<Chitchat>;
+
 #[cfg_attr(
     nervix_lint,
     nervix::value(cluster_access, reason = "gossip membership and cluster observations")
 )]
 pub struct ClusterHandle {
     local_run: ClusterNodeIdentity,
-    chitchat: StdArc<nervix_primitives::unmodeled::sync::Mutex<Chitchat>>,
+    chitchat: StdArc<ChitchatState>,
     /// The membership task owns the other reference and replaces this snapshot whenever the
-    /// Chitchat live-node state watcher changes.
+    /// Chitchat live-node state watcher changes, or the runs this node's own probes find present.
     subscription_interest: StdArc<SubscriptionInterestPublication>,
     prerequisites: PrerequisitesView,
     /// The transport the gossip server and the membership task also hold, kept here so shutdown
     /// can close it before it asks the gossip server to stop.
     gossip_transport: InterconnectGossipTransport,
     chitchat_server: Mutex<Option<ChitchatHandle>>,
+    gossip_shutdown: CancellationToken,
     events: ClusterEvents,
     peer_health_state: watch::Sender<PeerHealthStateSnapshot>,
     /// What this node's probes found of every member's recorded run.
     run_probes: watch::Sender<RunProbes>,
-    node_unavailability_timeout: nervix_primitives::publication::ArcSwap<Duration>,
+    /// The interval this node judges its probes by, shared with every run-probes watch taken.
+    node_unavailability_timeout: StdArc<nervix_primitives::publication::ArcSwap<Duration>>,
     membership_task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -219,8 +227,8 @@ impl TerminatingAdvertisement {
     }
 }
 
-fn subscription_interests_from_live_nodes(
-    nodes: &BTreeMap<ChitchatId, NodeState>,
+fn subscription_interests_of<'a>(
+    nodes: impl IntoIterator<Item = (&'a ChitchatId, &'a NodeState)>,
 ) -> SubscriptionInterestIndex {
     let mut index = SubscriptionInterestIndex::default();
     for (chitchat_id, state) in nodes {
@@ -258,9 +266,23 @@ impl SubscriptionInterestPublication {
         }
     }
 
-    fn publish(&self, nodes: &BTreeMap<ChitchatId, NodeState>) {
-        let index = subscription_interests_from_live_nodes(nodes);
-        let runs = membership::live_incarnations(nodes);
+    /// Publishes the interests of `heard`, the nodes gossip calls live, and of `unheard`, the runs
+    /// gossip lost that this node's own probes still find present. Leaving those out would make a
+    /// relay owner skip the subscribers of a node that is only silent for a moment. The process
+    /// identities stay those gossip calls live.
+    ///
+    /// Both arrive in one index, so no reader sees a run missing while it moves from one to the
+    /// other. A publication that lists what the last one did announces nothing.
+    fn publish(
+        &self,
+        heard: &BTreeMap<ChitchatId, NodeState>,
+        unheard: &BTreeMap<ChitchatId, NodeState>,
+    ) {
+        let index = subscription_interests_of(heard.iter().chain(unheard));
+        let runs = membership::live_incarnations(heard);
+        if index == **self.index.load() && runs == **self.live_runs.load() {
+            return;
+        }
         self.install(index, runs);
     }
 
@@ -558,6 +580,21 @@ impl PeerHealthSnapshot {
                 }
             })
             .collect()
+    }
+
+    /// The runs application health observed within the node-unavailability interval and that have
+    /// not failed for all of it.
+    fn recently_observed_runs(&self) -> BTreeSet<ClusterNodeIdentity> {
+        let mut runs = BTreeSet::new();
+        for (node_id, target) in &self.targets {
+            if self
+                .status(node_id)
+                .is_some_and(ProbeStanding::has_recent_evidence)
+            {
+                runs.insert(target.identity.clone());
+            }
+        }
+        runs
     }
 
     /// A previously discovered incarnation keeps its established health target while Chitchat
@@ -859,6 +896,11 @@ pub(crate) struct LiveNodeWatcher {
 }
 
 impl LiveNodeWatcher {
+    /// Coalesce updates already published before the next read of the live set.
+    pub(crate) fn mark_seen(&mut self) {
+        self.states.mark_unchanged();
+    }
+
     /// Waits for the next change after the subscription or after the previous wait returned.
     /// `false` once gossip stopped publishing the live set.
     pub(crate) async fn changed(&mut self) -> bool {
@@ -1131,6 +1173,9 @@ impl InterconnectGossipTransport {
         self.inner
             .interconnect
             .register_outbound_target(context.peer_node_id().clone(), target.endpoint());
+        self.inner
+            .interconnect
+            .note_announced_address(context.peer_node_id(), &target);
         self.inner.routes.insert(
             request.from,
             GossipRoute {
@@ -1177,9 +1222,9 @@ impl InterconnectGossipTransport {
         newest
     }
 
-    /// Dials every live node at the endpoint its newest run advertises. Registering an earlier
-    /// run's endpoint too would move the node's target back and forth, retiring its connections
-    /// each time.
+    /// Dials every live node at the endpoint its newest run advertises, and passes on the address
+    /// gossip holds for that run. Registering an earlier run's endpoint too would move the node's
+    /// target back and forth, retiring its connections each time.
     fn refresh_routes(&self, nodes: &BTreeMap<ChitchatId, NodeState>) {
         for (node_id, id) in self.newest_runs(nodes.keys()) {
             let Some(state) = nodes.get(id) else {
@@ -1192,9 +1237,14 @@ impl InterconnectGossipTransport {
                 continue;
             }
             let target = PeerTarget::new(id.gossip_advertise_addr, endpoint.host().to_string());
+            let run = ClusterNodeIdentity::new(
+                node_id.clone(),
+                ClusterNodeIncarnation::new(id.generation_id),
+            );
             self.inner
                 .interconnect
                 .register_outbound_target(node_id.clone(), endpoint);
+            self.inner.interconnect.note_reported_address(&run, &target);
             self.inner.routes.insert(
                 id.gossip_advertise_addr,
                 GossipRoute {
@@ -1554,6 +1604,8 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
             Err(error) => return Err(io::Error::other(error.into_error())),
         }
     }
+    #[cfg(feature = "testing")]
+    let fault_injection = settings.fault_injection.clone();
     let transport = InterconnectGossipTransport::build(
         settings.interconnect.clone(),
         gossip_advertise_addr,
@@ -1625,7 +1677,20 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
 
     let events = ClusterEvents::for_session_notices(settings.session_notice_capacity);
     let chitchat_state = chitchat.chitchat();
-    let mut live_nodes = chitchat_state.lock().await.live_nodes_watch_stream();
+    #[cfg(feature = "testing")]
+    {
+        let node_id = node_id.clone();
+        let state = chitchat_state.clone();
+        let closed = transport.inner.closed.clone();
+        nervix_primitives::task::spawn(async move {
+            closed
+                .run_until_cancelled(
+                    fault_injection.take_gossip_state_turns(&node_id, || state.lock()),
+                )
+                .await;
+        });
+    }
+    let mut live_nodes = chitchat_state.lock().await.live_nodes_watcher();
     let subscription_interest = StdArc::new(SubscriptionInterestPublication::new());
     let subscription_interest_publisher = subscription_interest.clone();
     let prerequisites = PrerequisitesView::new();
@@ -1636,10 +1701,26 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
         node_id.clone(),
         ClusterNodeIncarnation::new(generation_id),
     ));
+    let peer_health_state = watch::channel(PeerHealthStateSnapshot::default()).0;
+    let run_probes = watch::channel(RunProbes::default()).0;
+    let node_unavailability_timeout = StdArc::new(ArcSwap::from_pointee(
+        settings.membership.node_unavailability_timeout(),
+    ));
+    let presence = RunPresence {
+        peer_health: peer_health_state.clone(),
+        run_probes: run_probes.clone(),
+        interval: node_unavailability_timeout.clone(),
+    };
+    let known_nodes = chitchat_state.clone();
     let membership_task = nervix_primitives::task::spawn(async move {
-        while let Some(nodes) = live_nodes.next().await {
+        let mut presence_changes = presence.watch();
+        loop {
             nervix_primitives::task::consume_budget().await;
-            subscription_interest_publisher.publish(&nodes);
+            let nodes = live_nodes.borrow_and_update().clone();
+            // One pass publishes the interests of the nodes gossip hears and of the runs it lost
+            // that this node's probes still find present, whichever of the two changed.
+            let unheard = presence.unheard(&known_nodes, &nodes).await;
+            subscription_interest_publisher.publish(&nodes, &unheard);
             prerequisites_publisher.publish(&nodes);
             route_transport.refresh_routes(&nodes);
             // Chitchat wakes this task for every change of a member's published keys; only a
@@ -1647,6 +1728,14 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
             for change in members.observe(&nodes) {
                 change.record();
                 event_tx.offer(change);
+            }
+            nervix_primitives::select! {
+                changed = live_nodes.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                () = presence_changes.wait_for_change() => {}
             }
         }
     });
@@ -1658,12 +1747,11 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
         prerequisites,
         gossip_transport: transport,
         chitchat_server: Mutex::new(Some(chitchat)),
+        gossip_shutdown: CancellationToken::new(),
         events,
-        peer_health_state: watch::channel(PeerHealthStateSnapshot::default()).0,
-        run_probes: watch::channel(RunProbes::default()).0,
-        node_unavailability_timeout: nervix_primitives::publication::ArcSwap::from_pointee(
-            settings.membership.node_unavailability_timeout(),
-        ),
+        peer_health_state,
+        run_probes,
+        node_unavailability_timeout,
         membership_task: Mutex::new(Some(membership_task)),
     })
 }
@@ -1680,6 +1768,11 @@ pub enum GossipServerEnd {
 }
 
 impl ClusterHandle {
+    /// This is cancelled immediately before the cluster intentionally stops its gossip server.
+    pub(crate) fn gossip_shutdown_token(&self) -> CancellationToken {
+        self.gossip_shutdown.clone()
+    }
+
     /// Waits for the gossip server to end, and returns how it did. The node's shutdown of it ends
     /// it as well, so the caller decides whether that end was expected.
     pub(crate) fn gossip_server_end(&self) -> impl Future<Output = GossipServerEnd> + use<> {
@@ -1705,24 +1798,29 @@ impl ClusterHandle {
     }
 
     pub async fn shutdown(&self) -> io::Result<()> {
+        self.gossip_shutdown.cancel();
         self.gossip_transport.close();
-        let chitchat_server = self.chitchat_server.lock().take();
-        let result = match chitchat_server {
-            Some(chitchat_server) => chitchat_server.shutdown().await.map_err(io::Error::other),
-            None => Ok(()),
-        };
+        let result = self.stop_gossip_server().await;
 
         let membership_task = self.membership_task.lock().take();
         if let Some(membership_task) = membership_task {
             membership_task.abort();
-            if let Err(error) = membership_task.await
-                && !error.is_cancelled()
-            {
-                return Err(io::Error::other(error));
+            // The abort asked for the cancellation; the task's panic would have ended the
+            // process.
+            match membership_task.await {
+                Ok(()) | Err(nervix_primitives::task::Cancelled) => {}
             }
         }
 
         result
+    }
+
+    pub(crate) async fn stop_gossip_server(&self) -> io::Result<()> {
+        let chitchat_server = self.chitchat_server.lock().take();
+        match chitchat_server {
+            Some(chitchat_server) => chitchat_server.shutdown().await.map_err(io::Error::other),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<MembershipChange> {
@@ -2024,7 +2122,16 @@ impl ClusterHandle {
         }
     }
 
-    /// Wait until this node's live Chitchat view contains the interest advertised by the exact
+    /// The nodes that may own a relay whose rows a subscription here is to receive: every node
+    /// gossip calls live, one that application health finds unavailable included, and every node
+    /// this node's probes still find present though gossip lost it.
+    pub(crate) async fn possible_relay_owners(&self) -> BTreeSet<ClusterNodeName> {
+        let mut nodes = self.gossip_state().await.live_node_ids();
+        nodes.extend(self.live_node_ids().await);
+        nodes
+    }
+
+    /// Wait until this node's subscription interest index contains the interest advertised by the exact
     /// subscriber incarnation at or beyond the requested interest key version. The interconnect
     /// request that calls this method owns the deadline.
     pub(crate) async fn wait_for_subscription_interest(
@@ -2082,14 +2189,7 @@ impl ClusterHandle {
     }
 
     pub(crate) fn peer_health_snapshot(&self) -> PeerHealthSnapshot {
-        let now = Instant::now();
-        let mut effective = None;
-        self.peer_health_state.send_if_modified(|snapshot| {
-            let previous_revision = snapshot.revision();
-            effective = Some(snapshot.effective_snapshot(now, self.node_unavailability_timeout()));
-            snapshot.revision() != previous_revision
-        });
-        effective.assured("the peer-health watch update closure always publishes its snapshot")
+        effective_peer_health(&self.peer_health_state, self.node_unavailability_timeout())
     }
 
     fn peer_health_status_lines(&self) -> Vec<String> {
@@ -2143,6 +2243,21 @@ impl ClusterHandle {
             &self.node_unavailability_timeout,
         )
     }
+}
+
+/// The peer health `state` holds as it stands now, judged by `interval`.
+fn effective_peer_health(
+    state: &watch::Sender<PeerHealthStateSnapshot>,
+    interval: Duration,
+) -> PeerHealthSnapshot {
+    let now = Instant::now();
+    let mut effective = None;
+    state.send_if_modified(|snapshot| {
+        let previous_revision = snapshot.revision();
+        effective = Some(snapshot.effective_snapshot(now, interval));
+        snapshot.revision() != previous_revision
+    });
+    effective.assured("the peer-health watch update closure always publishes its snapshot")
 }
 
 fn subscription_interest_key(domain: &str, relay: &str) -> String {

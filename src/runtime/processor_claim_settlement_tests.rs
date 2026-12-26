@@ -1,0 +1,2219 @@
+//! How a processor unit settles an installed claim, once a stored lifecycle names its key.
+//!
+//! Layer: test harness.
+//!
+//! - **Owns.** Tests of the order an installed claim follows (the branch begins, a stored lifecycle
+//!   names its key, the key's input runs, its holder is asked to forget it), of what the unit's
+//!   stop, handoff and drop do with a claim that still waits, of the forgets a restored unit still
+//!   owes, and of the keys a restored unit leaves out because it gave them away; and the partitioned
+//!   window unit, driven or running, that the tests of a holder's forgets and of outdated copies
+//!   share.
+//! - **Depends on.** The window fixture of the processor restore tests, the production partition
+//!   moves and supervisor loop, and the runtime's executor fixtures.
+//! - **Must not know.** How a holder releases or forgets a key, or how state travels between nodes.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
+
+use std::{collections::BTreeMap, num::NonZeroU16};
+
+use error_stack::Report;
+use futures_util::FutureExt as _;
+use nervix_branches::{ClaimOrigin, KeyHold, StateOrigin};
+use nervix_interconnect::{
+    PartitionClaimOutcome, PartitionReleaseTime, RemoteOperationFailure,
+    state_change::{HolderVisit, VisitedKey},
+};
+use nervix_models::{
+    DomainStatus, KeyVisit, ParametrizerPartitionEpoch, ParametrizerPartitions,
+    PartitionEpochNumber, ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain,
+    UnitPartitionCounts,
+};
+
+use super::*;
+use crate::runtime::{
+    ExecutionRevision, NodeQuiesceWorkGuard,
+    branch_listing::ListConfirmation,
+    branch_lru_state::BranchLruSnapshotError,
+    branch_runtime::persist_branch_lru_snapshot,
+    claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
+    entity_drop::DiscardedWorkCounts,
+    partition_claims::{CatalogedKey, ForgetPage, ReadCatalog, UnitPartitionTransition},
+    partition_holdings::HolderReply,
+    processor_branch_task::ProcessorBranchInput,
+    processor_partition_moves::{
+        ClaimProgressOutcome, HolderKeyRequest, HolderStep, ProcessorBranchSlot,
+    },
+    state_change::{
+        lookup::{BranchLookup, StateKeeper as _, StatePlace, UnitBranch, UnitBranches},
+        moves::{RangeVisits, VisitedKeys},
+    },
+    test_fixtures::{
+        FreezingMove, TestUnitFreeze, holder_start, install_test_domain_revision,
+        install_test_domain_status, place_test_units, small_bulk_executor, test_execution_revision,
+    },
+};
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_forget_confirmation_tests.rs"]
+mod forget_confirmation;
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_outdated_copy_tests.rs"]
+mod outdated_copies;
+
+/// The unit whose claims the tests follow.
+const CLAIMANT: Unit = Unit::partition(5);
+
+/// The unit four partitions placed `beta`, `gamma` and `zeta` in. The claimant takes `beta` and
+/// `zeta` from it, and `gamma` stays there.
+const HOLDER: Unit = Unit::partition(1);
+
+/// How many partitions the parametrizer had before its count changed.
+const FORMER_PARTITIONS: NonZeroU16 = nonzero_ext::nonzero!(4u16);
+
+/// How many partitions the parametrizer has now.
+const PARTITIONS: NonZeroU16 = nonzero_ext::nonzero!(8u16);
+
+/// A lifecycle snapshot interval no test reaches, so only a claim's own save stores the lifecycle.
+const SNAPSHOTS_LATER: Duration = Duration::from_secs(3_600);
+
+/// The key of one tenant's branch.
+fn tenant(name: &str) -> BranchKey {
+    string_branch_key("tenant", name).expect("the fixture's branches have keys")
+}
+
+/// The catalog a claimant reads when its holder still names each of `keys`.
+fn catalog_of(keys: &[&BranchKey]) -> ReadCatalog {
+    ReadCatalog::naming(keys.iter().map(|key| CatalogedKey {
+        key: (*key).clone(),
+        holder: HOLDER,
+    }))
+}
+
+/// The report of a claim that brought the state of `key`, whose branch goes on as the lifetime
+/// `incarnation`.
+fn installed_claim(key: &BranchKey, incarnation: u64) -> ClaimProgress {
+    ClaimProgress::Claimed {
+        key: key.clone(),
+        result: Ok(ClaimedKey::Installed {
+            origin: ClaimOrigin {
+                holder: HOLDER,
+                start: holder_start(1),
+            },
+            incarnation,
+            last_activity: Timestamp::from_unix_nanos(1_000),
+        }),
+        offer: None,
+    }
+}
+
+/// The counts of a unit that claims one key, whose input waits, and settled no claim before.
+const ONE_CLAIM: UnitPartitionCounts = UnitPartitionCounts {
+    held: 0,
+    claiming: 1,
+    waiting: 1,
+    claimed: 0,
+};
+
+/// The names the store's lifecycle gives `keys`.
+fn named_branches(keys: &[&BranchKey]) -> Option<BTreeSet<String>> {
+    Some(keys.iter().map(|key| key.as_str().to_string()).collect())
+}
+
+/// The fixture's window processor as one unit of a parametrizer that grows from four partitions to
+/// eight, on a node of its own: the claimant, unless a test asks for the holder. No other unit runs
+/// here, so every request the claimant's claims send fails at once, and each test reports what a
+/// holder would have answered.
+struct RepartitionedUnit {
+    fixture: OpenWindowFixture,
+    transition: UnitPartitionTransition,
+    executor: Executor,
+    runtime: Runtime,
+    domain: DomainName,
+    _directory: tempfile::TempDir,
+}
+
+impl RepartitionedUnit {
+    /// The claimant on a node that snapshots each lifecycle every `snapshot_interval`.
+    fn new(snapshot_interval: Duration) -> Self {
+        Self::on(single_worker_executor(), snapshot_interval)
+    }
+
+    /// The claimant on a node that admits its work through `executor`.
+    fn on(executor: Executor, snapshot_interval: Duration) -> Self {
+        Self::placed(CLAIMANT, executor, snapshot_interval)
+    }
+
+    /// The holder on a node that snapshots each lifecycle every `snapshot_interval`. As in every
+    /// plan, the relays its processor feeds are divided by the count the unit runs with.
+    fn holder(snapshot_interval: Duration) -> Self {
+        let mut unit = Self::placed(HOLDER, single_worker_executor(), snapshot_interval);
+        unit.divide_relays_by(unit.transition.current);
+        unit
+    }
+
+    fn placed(unit: Unit, executor: Executor, snapshot_interval: Duration) -> Self {
+        let mut fixture = OpenWindowFixture::new();
+        let transition = UnitPartitionTransition {
+            parametrizer: named::<ParametrizerName>("by_tenant"),
+            epoch: PartitionEpochNumber::FIRST.next(),
+            current: RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(
+                PARTITIONS,
+            )),
+            previous: RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(
+                FORMER_PARTITIONS,
+            )),
+            holding: Default::default(),
+            unit,
+        };
+        fixture.template.owner = NodeUnitRef::new(fixture.template.owner.node.clone(), unit);
+        fixture.template.partition_transition = Some(transition.clone());
+
+        let directory = tempfile::tempdir().expect("the state directory opens");
+        let database = fjall::Database::builder(directory.path())
+            .open()
+            .expect("the state database opens");
+        let environment = RuntimeEnvironment {
+            db: Some(database),
+            ..RuntimeEnvironment::transient(executor.clone())
+        };
+        let settings = RuntimeSettings::resolve(Some(snapshot_interval), None)
+            .expect("the runtime settings declare no validation");
+        let runtime = Runtime::with_environment(environment, settings)
+            .expect("the runtime opens its state store");
+        let domain = domain("restarted");
+        install_unpaced_test_domain(&runtime, &domain);
+        // Every unit of the processor runs on this node, so each claim step finds the owner of the
+        // unit it asks; with no interconnect here, the step then fails at once and reports it.
+        let mut revision = test_execution_revision(&domain, Vec::new());
+        place_test_units(
+            &mut revision,
+            &fixture.template.owner.node,
+            (0..u32::from(PARTITIONS.get())).map(Unit::partition),
+            &named("node-1"),
+        );
+        install_test_domain_revision(
+            &runtime,
+            &domain,
+            revision,
+            DomainRoutingSnapshot::default(),
+        );
+        runtime.publish_unit_state_assignment(
+            DomainNodeUnitRef::new(
+                DomainNodeRef::node_in(
+                    domain.clone(),
+                    ModelKind::WindowProcessor,
+                    fixture.processor.clone(),
+                ),
+                unit,
+            ),
+            ScheduledStateAssignment {
+                identity: ScheduledStateIdentity {
+                    schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
+                    inferencer_model: None,
+                    wasm_state_generations: None,
+                },
+                checkpoint_owners: None,
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+            },
+        );
+        Self {
+            fixture,
+            transition,
+            executor,
+            runtime,
+            domain,
+            _directory: directory,
+        }
+    }
+
+    /// Ends the unit's transition, as the control plane does once no unit holds a key the new
+    /// count places in another one.
+    fn end_transition(&mut self) {
+        self.fixture.template.partition_transition = None;
+    }
+
+    /// Has an external producer place the keys, under both counts.
+    fn inherit_partitions(&mut self) {
+        let inherited = |count| {
+            RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Inherited(count))
+        };
+        self.transition.current = inherited(PARTITIONS);
+        self.transition.previous = inherited(FORMER_PARTITIONS);
+        self.fixture.template.partition_transition = Some(self.transition.clone());
+    }
+
+    /// Divides the relays the unit's processor feeds by `partitioning`.
+    fn divide_relays_by(&mut self, partitioning: RelayPartitioning) {
+        for relay in self.fixture.template.relays.values_mut() {
+            relay.services = Arc::new(relay.services.repartitioned(partitioning));
+        }
+    }
+
+    /// Begins the copy of the unit's node for the backup that paused the domain.
+    fn begin_capture(&self) {
+        install_test_domain_status(&self.runtime, &self.domain, DomainStatus::Paused);
+        self.runtime
+            .hold_domain_for_capture(&self.domain)
+            .assured("the unit's node has the domain");
+    }
+
+    /// Ends the pause, as the backup does once every node ended its copy.
+    fn resume(&self) {
+        install_test_domain_status(&self.runtime, &self.domain, DomainStatus::Running);
+    }
+
+    /// The transition counts the unit publishes, once it published any.
+    fn counts(&self) -> Option<UnitPartitionCounts> {
+        let holdings = self.runtime.partition_transition_holdings(
+            &self.domain,
+            &self.transition.parametrizer,
+            self.transition.epoch,
+        );
+        holdings.first().map(|holdings| holdings.counts)
+    }
+
+    fn stored(&self) -> Option<BTreeSet<String>> {
+        stored_branches(&self.fixture, &self.runtime, &self.domain)
+    }
+
+    /// The revision of the lifecycle the unit's store holds.
+    fn stored_revision(&self) -> Option<u64> {
+        let stored = self
+            .runtime
+            .stored_runtime_state_snapshot(&self.lifecycle_placement())
+            .expect("the state store reads the lifecycle")?;
+        Some(stored.lsm)
+    }
+
+    /// The room left in the bulk class of the unit's node.
+    fn free_bulk_bytes(&self) -> u64 {
+        self.executor
+            .memory(nervix_execution::MemoryClass::Bulk)
+            .available_bytes()
+    }
+
+    fn lifecycle_placement(&self) -> RuntimeStatePlacement {
+        branch_lru_placement(&self.runtime, &self.domain, &self.fixture.template)
+            .expect("the unit's lifecycle is placed")
+    }
+
+    /// Makes the unit's branches follow the partition their parametrizer's new count places them
+    /// in, on a node no table of that partition has reached yet.
+    fn follow_partition(&mut self) -> TestBranchPartition {
+        self.follow_partition_of(named("node-1"))
+    }
+
+    /// The same for a partition that `owner` decides.
+    fn follow_partition_of(&mut self, owner: ClusterNodeName) -> TestBranchPartition {
+        self.route_by_the_new_count();
+        self.fixture.template.parametrizer = Some(self.transition.parametrizer.clone());
+        self.runtime.install_test_branch_partition_of_epoch(
+            &self.domain,
+            &self.transition.parametrizer,
+            self.transition.unit,
+            self.transition.epoch,
+            owner,
+        )
+    }
+
+    /// The same on the node that decides that partition, which names no branch yet.
+    fn decide_partition(&mut self) -> TestBranchPartition {
+        self.route_by_the_new_count();
+        self.decide_own_partition()
+    }
+
+    /// Publishes the revision of the new count.
+    fn route_by_the_new_count(&self) {
+        let mut epoch = ParametrizerPartitionEpoch::changed(
+            None,
+            ResolvedParametrizerPartitions::Direct(FORMER_PARTITIONS),
+            ResolvedParametrizerPartitions::Direct(PARTITIONS),
+        );
+        if self.fixture.template.partition_transition.is_none() {
+            epoch = epoch.retired();
+        }
+        self.route_by(PARTITIONS, Some(epoch));
+    }
+
+    /// The same as [`Self::decide_partition`] while an activation of the new count starts the unit:
+    /// the node still routes by the revision of the previous count, whose partition names `key` as
+    /// the lifetime `incarnation`.
+    fn decide_partition_before_its_revision_is_published(
+        &mut self,
+        key: &BranchKey,
+        incarnation: u64,
+    ) -> TestBranchPartition {
+        self.route_by(FORMER_PARTITIONS, None);
+        self.runtime.install_test_branch_partition(
+            &self.domain,
+            &self.transition.parametrizer,
+            HOLDER,
+            named("node-1"),
+            [(key.clone(), incarnation)],
+        );
+        self.decide_own_partition()
+    }
+
+    /// Installs the unit's partition in the epoch the unit runs in, on the node that decides it.
+    fn decide_own_partition(&mut self) -> TestBranchPartition {
+        self.fixture.template.parametrizer = Some(self.transition.parametrizer.clone());
+        self.runtime.install_test_owned_branch_partition_of_epoch(
+            &self.domain,
+            &self.transition.parametrizer,
+            self.transition.unit,
+            self.transition.epoch,
+            named("node-1"),
+        )
+    }
+
+    /// Publishes the revision this node routes by: the unit's parametrizer with `partitions`
+    /// partitions, in `epoch` once its count changed.
+    fn route_by(&self, partitions: NonZeroU16, epoch: Option<ParametrizerPartitionEpoch>) {
+        let parametrizer = self.transition.parametrizer.clone();
+        let key_schema = nervix_models::CreateSchema {
+            labels: Default::default(),
+            name: named("tenant_key"),
+            fields: vec![nervix_models::SchemaField {
+                name: named("tenant"),
+                ty: ParseAsType::String,
+                optional: false,
+                sensitive: false,
+            }],
+        };
+        let declared = nervix_models::Model::Parametrizer(nervix_models::CreateParametrizer {
+            labels: Default::default(),
+            name: parametrizer.clone(),
+            schema: key_schema.name.clone(),
+            ttl: "1h".to_string(),
+            partitions: ParametrizerPartitions::Direct(partitions),
+            max_branches: nonzero_ext::nonzero!(1024u64),
+        });
+        let node = named::<nervix_models::ClusterNodeName>("node-1");
+        // The parametrizer is scheduled as one unit per partition, each placed on this node.
+        let declared = scheduled_model(declared)
+            .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
+                parametrizer.clone(),
+                key_schema.clone(),
+                ResolvedParametrizerPartitions::Direct(partitions),
+            )))
+            .placed_on(Some(node.clone()), vec![node.clone()]);
+        let mut epochs = BTreeMap::new();
+        if let Some(epoch) = epoch {
+            epochs.insert(parametrizer, epoch);
+        }
+        let scheduled = ScheduledDomain::new(
+            self.domain.clone(),
+            vec![
+                scheduled_model(nervix_models::Model::Schema(key_schema)),
+                declared,
+            ],
+            Vec::new(),
+        )
+        .with_partition_epochs(epochs);
+        let mut revision = ExecutionRevision::from_scheduled(&scheduled)
+            .expect("the schedule of the parametrizer is complete");
+        // The processor's units run where its parametrizer's do, on this node, so each claim step
+        // finds the owner of the unit it asks. With no interconnect here, the step then fails at
+        // once and reports it.
+        place_test_units(
+            &mut revision,
+            &self.fixture.template.owner.node,
+            (0..u32::from(PARTITIONS.get())).map(Unit::partition),
+            &node,
+        );
+        install_test_domain_revision(
+            &self.runtime,
+            &self.domain,
+            revision,
+            DomainRoutingSnapshot::default(),
+        );
+    }
+
+    /// The branches a unit runs once its restore brought back `lifetimes`, each a key and the
+    /// lifetime its list names.
+    async fn restored_branches(&self, lifetimes: &[(&BranchKey, u64)]) -> ProcessorBranches {
+        let mut instances = ProcessorBranches::new();
+        for (key, incarnation) in lifetimes {
+            let branch = Some((*key).clone());
+            let task = self
+                .fixture
+                .build_branch(
+                    &self.runtime,
+                    &self.domain,
+                    &branch,
+                    ProcessorBranchLifetime::Restored,
+                    *incarnation,
+                )
+                .await;
+            instances.insert_restored(
+                branch,
+                Timestamp::from_unix_nanos(1_000),
+                *incarnation,
+                ProcessorBranchSlot::Live(task),
+            );
+        }
+        instances
+    }
+
+    /// Stores what the unit left behind as its node crashed: a list of revision 5 that names `key`
+    /// as the lifetime 4, and the key's window with one row of latency 10.
+    async fn store_crashed_unit(&self, key: &BranchKey) {
+        let branch = OpenBranch {
+            key: Some(key.clone()),
+            incarnation: 4,
+            latency: 10,
+        };
+        self.fixture
+            .store_checkpoints(&self.runtime, &self.domain, 5, &[branch])
+            .await;
+    }
+
+    /// Stores what the holder left behind as its node crashed after it gave `beta` away and before
+    /// it stored its next list: a list of revision 5 that still names `beta`, as the lifetime 3,
+    /// beside `gamma`, as the lifetime 4, with the window each of them had open.
+    async fn store_crashed_holder(&self) {
+        let branches = [
+            OpenBranch {
+                key: Some(tenant("beta")),
+                incarnation: 3,
+                latency: 10,
+            },
+            OpenBranch {
+                key: Some(tenant("gamma")),
+                incarnation: 4,
+                latency: 20,
+            },
+        ];
+        self.fixture
+            .store_checkpoints(&self.runtime, &self.domain, 5, &branches)
+            .await;
+    }
+
+    /// The unit, as its domain names it.
+    fn moved_unit(&self) -> DomainNodeUnitRef {
+        let owner = &self.fixture.template.owner;
+        DomainNodeUnitRef::new(owner.node.in_domain(&self.domain), owner.unit)
+    }
+
+    /// Freezes the unit, as a planned move does while it captures the unit's branches.
+    fn freeze(&self) -> TestUnitFreeze {
+        TestUnitFreeze::of(&self.runtime, self.moved_unit())
+    }
+
+    /// Begins a planned move of the unit, or nothing while the unit still has work the move waits
+    /// for.
+    fn begin_planned_move(&self) -> Option<FreezingMove> {
+        FreezingMove::begin(&self.runtime, &self.moved_unit())
+    }
+
+    /// Asks the unit, which `processor` runs, for one step of the claim of `key`, as the claimant's
+    /// node does. `step` names the step around the unit's reply.
+    async fn answer_claimant<T>(
+        &self,
+        processor: &RunningProcessor,
+        key: &BranchKey,
+        step: impl FnOnce(HolderReply<T>) -> HolderStep,
+    ) -> Result<T, RemoteOperationFailure> {
+        let (reply, answer) = HolderReply::channel();
+        let request = HolderKeyRequest {
+            epoch: self.transition.epoch,
+            key: Some(key.clone()),
+            step: step(reply),
+        };
+        processor
+            .commands
+            .send(ProcessorNodeCommand::PartitionKey(request))
+            .await
+            .expect("the unit takes the step");
+        timeout(WAIT, answer)
+            .await
+            .expect("the unit answers the step")
+            .expect("the unit keeps the step's response")
+    }
+
+    /// Waits until the unit publishes `counts`.
+    async fn until_counts(&self, counts: UnitPartitionCounts) {
+        timeout(WAIT, async {
+            while self.counts() != Some(counts) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the unit publishes the expected counts");
+    }
+
+    /// Starts the unit's task over `input`, and waits until it began its moves.
+    async fn start(&self, input: &RelayBroadcast<RelayRecordBatch>) -> RunningProcessor {
+        let processor = self
+            .fixture
+            .start_in_transition(&self.runtime, &self.domain, input);
+        timeout(WAIT, async {
+            while self.counts().is_none() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the unit publishes its holdings once it restored its branches");
+        processor
+    }
+
+    /// Hands the unit's task one row of `key` and returns how its acknowledgement will end.
+    async fn send(
+        &self,
+        input: &RelayBroadcast<RelayRecordBatch>,
+        key: &BranchKey,
+        latency: i64,
+    ) -> AckCompletion {
+        let (acks, completion) = AckSet::root();
+        input
+            .broadcast(self.fixture.input_batch(&Some(key.clone()), latency, acks))
+            .await
+            .expect("the input queues");
+        completion
+    }
+
+    /// Waits until the window of `key`, whose branch goes on as the claimed lifetime 4, holds rows
+    /// of `latencies` in that order.
+    async fn until_window_holds(&self, key: &BranchKey, latencies: &[i64]) {
+        let expected = Some(latencies.to_vec());
+        let branch = Some(key.clone());
+        timeout(WAIT, async {
+            loop {
+                let published = self
+                    .fixture
+                    .published_latencies(&self.runtime, &self.domain, &branch, 4)
+                    .await;
+                if published == expected {
+                    return;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the claimed key's window holds its input in arrival order");
+    }
+
+    /// Brings the unit's task to the point where the claim of `key` installed its branch and waits
+    /// for a stored lifecycle, whose save waits for room in the held bulk class. The unit parked
+    /// the key's input before.
+    async fn install_while_its_save_waits(
+        &self,
+        processor: &RunningProcessor,
+        key: &BranchKey,
+    ) -> HeldBulkMemory {
+        // Nothing was stored for the key, so its branch installs without room in the bulk class.
+        let held = HeldBulkMemory::hold(&self.executor);
+        report(processor, installed_claim(key, 4)).await;
+        timeout(WAIT, async {
+            while !held.has_waiter() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the save of the lifecycle that names the claimed key waits for its room");
+        let branches = processor
+            .inspected_branches()
+            .await
+            .expect("a unit whose claim waits for a stored lifecycle names its branches");
+        assert!(
+            branches.contains(&Some(key.clone())),
+            "the claim installed its key's branch, found {branches:?}"
+        );
+        held
+    }
+}
+
+/// Hands the unit's task the catalog that names each of `keys`, once the task has taken every input
+/// that was queued before.
+async fn report_catalog(processor: &RunningProcessor, keys: &[&BranchKey]) {
+    // A checkpoint takes every queued input before it answers.
+    processor
+        .checkpoint()
+        .await
+        .expect("the processor checkpoints its branches");
+    report(processor, ClaimProgress::CatalogRead(Ok(catalog_of(keys)))).await;
+}
+
+/// Asks the unit's task for the branch of `key`, as a statement that changes the unit's state does
+/// once it heard from the holder that the key left it.
+async fn seek(
+    processor: &RunningProcessor,
+    key: &BranchKey,
+) -> oneshot::Receiver<Vec<StatePlace<UnitBranch>>> {
+    let left = RangeVisits::of(&[HolderVisit {
+        holder: HOLDER,
+        start: holder_start(1),
+        keys: vec![VisitedKey {
+            fingerprint: key.fingerprint(),
+            visit: KeyVisit::Left,
+        }],
+    }]);
+    let (response, found) = oneshot::channel();
+    let lookup = BranchLookup::new(
+        VisitedKeys::Placed(Arc::new(left)),
+        [Some(key.clone())],
+        response,
+    );
+    processor
+        .reads
+        .send(ProcessorUnitRead::LocateBranches(lookup))
+        .await
+        .expect("the unit takes the lookup");
+    found
+}
+
+/// Reports `progress` to the unit's task, as one of its claim tasks does.
+async fn report(processor: &RunningProcessor, progress: ClaimProgress) {
+    processor
+        .commands
+        .send(ProcessorNodeCommand::PartitionClaim(progress))
+        .await
+        .expect("the unit takes the report");
+}
+
+/// Drops the unit, which ends at once and releases every input it holds as done.
+async fn drop_unit(processor: RunningProcessor) {
+    let (response, released) = oneshot::channel::<DiscardedWorkCounts>();
+    processor
+        .commands
+        .send(ProcessorNodeCommand::Discard { response })
+        .await
+        .expect("the processor takes its drop");
+    timeout(WAIT, released)
+        .await
+        .expect("a drop waits for nothing its claims wait for")
+        .expect("the processor keeps its response");
+    timeout(WAIT, processor.task)
+        .await
+        .expect("the processor task stops")
+        .expect("the processor task joins");
+}
+
+/// The claims of a unit whose loop the test runs itself, one step at a time.
+struct DrivenClaims<'unit> {
+    unit: &'unit RepartitionedUnit,
+    context: ProcessorRuntimeContext,
+    template: Arc<BranchTemplate>,
+    instances: ProcessorBranches,
+    moves: ProcessorPartitionMoves,
+    save: ClaimedLifecycleSave,
+    /// Whether the partition's owner confirmed the table that decides about `instances`.
+    confirmation: ListConfirmation,
+    /// What the unit's claim tasks report.
+    reports: mpsc::Receiver<ProcessorNodeCommand>,
+}
+
+impl<'unit> DrivenClaims<'unit> {
+    /// Begins the moves of `unit` once its restore installed `instances`.
+    fn begin(unit: &'unit RepartitionedUnit, instances: ProcessorBranches) -> Self {
+        let template = Arc::new(unit.fixture.template.clone());
+        let (commands, reports) = mpsc::channel(8);
+        let moves = ProcessorPartitionMoves::begin(
+            &unit.runtime,
+            &unit.domain,
+            &template,
+            unit.transition.clone(),
+            &instances,
+            commands,
+            4,
+        );
+        Self {
+            unit,
+            context: ProcessorRuntimeContext::new(unit.runtime.clone(), unit.domain.clone()),
+            template,
+            instances,
+            moves,
+            save: ClaimedLifecycleSave::default(),
+            confirmation: ListConfirmation::without_restored_branches(),
+            reports,
+        }
+    }
+
+    /// Hands the unit one row of `key`. Returns it when it runs now, and nothing when it waits.
+    fn admit(&mut self, key: &BranchKey, latency: i64) -> Option<ProcessorBranchInput> {
+        let counters = self
+            .unit
+            .runtime
+            .unit_quiesce_counters(&self.unit.domain, self.template.owner.clone());
+        let input = ProcessorBranchInput {
+            relay: self.unit.fixture.input_relay.clone(),
+            batch: self
+                .unit
+                .fixture
+                .input_batch(&Some(key.clone()), latency, AckSet::empty()),
+            work: NodeQuiesceWorkGuard::begin(counters),
+        };
+        self.moves.admit(
+            &self.unit.runtime,
+            &self.unit.domain,
+            &self.template,
+            &self.instances,
+            input,
+        )
+    }
+
+    fn progress(&mut self, progress: ClaimProgress) -> ClaimProgressOutcome {
+        self.moves.progress(
+            &self.context,
+            &self.template,
+            &mut self.instances,
+            &self.confirmation,
+            progress,
+        )
+    }
+
+    /// Where the branch of `key` came from, as the unit tells a statement, while it has the branch
+    /// and nothing moves it.
+    fn origin_of(&mut self, key: &BranchKey) -> Option<StateOrigin> {
+        let branches = UnitBranches {
+            runtime: &self.unit.runtime,
+            domain: &self.unit.domain,
+            template: &self.template,
+            instances: &self.instances,
+            restoring: false,
+            building: None,
+            confirmation: &self.confirmation,
+            moves: Some(&mut self.moves),
+        };
+        match branches.hold(&Some(key.clone())) {
+            KeyHold::Held { origin, .. } => Some(origin),
+            KeyHold::Moving | KeyHold::GivenAway | KeyHold::NotHeld => None,
+        }
+    }
+
+    /// Parks a row of `key`, whose catalog names it, and installs the branch its claim brings.
+    /// Nothing of the key runs with the install.
+    async fn install(&mut self, key: &BranchKey, incarnation: u64) {
+        let outcome = self.progress(installed_claim(key, incarnation));
+        assert!(outcome.released.is_empty());
+        let Some(install) = outcome.install else {
+            panic!("a claim that brought its key's state asks for the key's branch");
+        };
+        let built = install.begin(&self.context, &self.template).outcome().await;
+        let released = self.moves.finish_install(
+            &self.context,
+            &self.template,
+            &mut self.instances,
+            install,
+            built,
+        );
+        assert!(
+            released.is_empty(),
+            "no input runs before a stored lifecycle names its key"
+        );
+        assert!(self.instances.contains_key(&Some(key.clone())));
+    }
+
+    /// Starts the save the installed claims wait for, as each pass of the unit's loop does.
+    fn store_owed(&mut self) {
+        self.moves.store_owed_lifecycle(
+            &mut self.save,
+            &self.context,
+            &self.template,
+            &self.instances,
+        );
+    }
+
+    /// Settles what the unit owes for the keys it restored, as the unit's loop does whenever it
+    /// compared its branches with its partition's table.
+    fn settle_owed(&mut self) {
+        self.moves.settle_owed_forgets(
+            &self.unit.runtime,
+            &self.unit.domain,
+            &mut self.instances,
+            &self.confirmation,
+        );
+    }
+
+    /// Takes the end of the running save.
+    async fn saved(&mut self) {
+        let saved = timeout(WAIT, self.save.until_ended())
+            .await
+            .expect("the save ends");
+        assert!(
+            matches!(saved, Some(LifecycleSaveEnd::Stored { .. })),
+            "the save stores the lifecycle, found {saved:?}"
+        );
+        assert!(
+            !self
+                .moves
+                .lifecycle_saved(&self.unit.domain, saved, &self.instances),
+            "a stored lifecycle asks for no snapshot"
+        );
+    }
+
+    /// The report that a read of the unit's catalog failed, as each one does on a node no holder
+    /// answers on.
+    async fn failed_catalog_read(&mut self) -> ClaimProgress {
+        let report = timeout(WAIT, self.reports.recv())
+            .await
+            .expect("a unit that may owe a holder a forget reads its catalog without input");
+        let Some(ProcessorNodeCommand::PartitionClaim(failed @ ClaimProgress::CatalogRead(Err(_)))) =
+            report
+        else {
+            panic!("the read of a catalog no holder answers reports its failure");
+        };
+        failed
+    }
+
+    /// The next report that a stored lifecycle names a key, or that a holder was asked to forget
+    /// one. The catalog reads and claims of the test's node fail, and it skips their reports.
+    async fn next_settlement(&mut self) -> ClaimProgress {
+        timeout(WAIT, async {
+            loop {
+                let Some(ProcessorNodeCommand::PartitionClaim(progress)) =
+                    self.reports.recv().await
+                else {
+                    panic!("the unit's claim tasks report their progress");
+                };
+                if let ClaimProgress::Recorded { .. } | ClaimProgress::Forgotten { .. } = progress {
+                    return progress;
+                }
+            }
+        })
+        .await
+        .expect("the claim goes on")
+    }
+
+    /// Takes what the unit's claim tasks reported so far, none of which may settle a claim or ask
+    /// a holder to forget a key. A task that waits for nothing reports within the pause.
+    async fn assert_unsettled(&mut self) {
+        sleep(Duration::from_millis(50)).await;
+        while let Some(Some(report)) = self.reports.recv().now_or_never() {
+            assert!(
+                !matches!(
+                    report,
+                    ProcessorNodeCommand::PartitionClaim(
+                        ClaimProgress::Recorded { .. } | ClaimProgress::Forgotten { .. }
+                    )
+                ),
+                "no claim may settle and no holder may be asked yet"
+            );
+        }
+    }
+
+    /// Waits until a stored lifecycle names `expected`, and settles its claim. Returns the rows it
+    /// parked, in the order they run.
+    async fn settle(&mut self, expected: &BranchKey) -> Vec<i64> {
+        let recorded = self.next_settlement().await;
+        assert!(
+            matches!(
+                &recorded,
+                ClaimProgress::Recorded { key, holder } if key == expected && *holder == HOLDER
+            ),
+            "the holder of a key is asked to forget it only once a stored lifecycle names the key"
+        );
+        let mut latencies = Vec::new();
+        for input in self.progress(recorded).released {
+            let latency = input
+                .batch
+                .batch
+                .value(0, "latency")
+                .expect("the input's row has its latency column");
+            let Some(RuntimeValue::I64(latency)) = latency else {
+                panic!("a latency is an I64, found {latency:?}");
+            };
+            latencies.push(latency);
+        }
+        latencies
+    }
+
+    /// Waits until the holder of `expected` was asked to forget it and no other key, which fails
+    /// on a node without one. What a restored unit owes a holder it asks for in one request, so a
+    /// key this one does not name is a key the unit owes nothing for.
+    async fn asked_to_forget(&mut self, expected: &BranchKey) {
+        let forgotten = self.next_settlement().await;
+        assert!(
+            matches!(
+                &forgotten,
+                ClaimProgress::Forgotten { page, result: Err(_) }
+                    if *page == ForgetPage::of(expected, HOLDER)
+            ),
+            "the key's holder is asked to forget it alone"
+        );
+    }
+}
+
+/// A claim whose branch runs here still waits until a stored lifecycle names its key. Until then
+/// every input of the key stays parked, one that arrives after the branch began included, and the
+/// key's holder keeps its state.
+#[nervix_primitives::test]
+async fn an_installed_claim_settles_only_once_a_stored_lifecycle_names_its_key() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let beta = tenant("beta");
+    assert!(claims.admit(&beta, 20).is_none());
+    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
+    claims.install(&beta, 4).await;
+    assert!(
+        claims.admit(&beta, 30).is_none(),
+        "an input that arrives after the branch began waits behind the parked one"
+    );
+    assert_eq!(
+        unit.counts(),
+        Some(UnitPartitionCounts {
+            held: 0,
+            claiming: 1,
+            waiting: 1,
+            claimed: 0,
+        })
+    );
+    claims.assert_unsettled().await;
+    assert_eq!(unit.stored(), None);
+
+    claims.store_owed();
+    claims.saved().await;
+    assert_eq!(unit.stored(), named_branches(&[&beta]));
+    assert_eq!(
+        claims.settle(&beta).await,
+        vec![20, 30],
+        "the key's input runs in arrival order"
+    );
+    assert_eq!(
+        unit.counts(),
+        Some(UnitPartitionCounts {
+            held: 0,
+            claiming: 0,
+            waiting: 0,
+            claimed: 1,
+        })
+    );
+    claims.asked_to_forget(&beta).await;
+    assert!(
+        claims.admit(&beta, 40).is_some(),
+        "the settled key's next input runs at once"
+    );
+    claims.store_owed();
+    assert!(!claims.save.runs(), "no claim waits for another save");
+}
+
+/// The claims that installed before a save started share it. One that installs while it runs waits
+/// for the next, which starts once the first has ended.
+#[nervix_primitives::test]
+async fn a_claim_that_installs_while_a_save_runs_waits_for_the_next_one() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let beta = tenant("beta");
+    let zeta = tenant("zeta");
+    let upsilon = tenant("upsilon");
+    for (key, latency) in [(&beta, 1), (&zeta, 2), (&upsilon, 3)] {
+        assert!(claims.admit(key, latency).is_none());
+    }
+    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[
+        &beta, &zeta, &upsilon,
+    ]))));
+    claims.install(&beta, 4).await;
+    claims.install(&zeta, 6).await;
+    claims.store_owed();
+    claims.install(&upsilon, 2).await;
+    claims.store_owed();
+    claims.saved().await;
+    assert_eq!(unit.stored(), named_branches(&[&beta, &zeta]));
+    for _ in 0..2 {
+        // The waits of the two claims report in any order.
+        let recorded = claims.next_settlement().await;
+        assert!(
+            matches!(
+                &recorded,
+                ClaimProgress::Recorded { key, .. } if key == &beta || key == &zeta
+            ),
+            "only the claims the stored lifecycle names settle"
+        );
+    }
+
+    claims.store_owed();
+    assert!(claims.save.runs(), "the later claim asks for a save itself");
+    claims.saved().await;
+    assert_eq!(unit.stored(), named_branches(&[&beta, &zeta, &upsilon]));
+    assert_eq!(claims.settle(&upsilon).await, vec![3]);
+}
+
+/// A save that failed is not repeated, at once or by a timer: its claim waits until the unit's own
+/// snapshot stores the lifecycle, in that snapshot's own time.
+#[nervix_primitives::test]
+async fn a_claim_whose_save_failed_waits_for_the_units_own_snapshot() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let beta = tenant("beta");
+    assert!(claims.admit(&beta, 20).is_none());
+    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
+    claims.install(&beta, 4).await;
+    claims.store_owed();
+    assert!(claims.save.runs());
+    // The save ends before it has begun to write, and the unit learns that it failed.
+    claims.save = ClaimedLifecycleSave::default();
+    let snapshot_due = claims.moves.lifecycle_saved(
+        &unit.domain,
+        Some(LifecycleSaveEnd::Failed(Report::new(
+            BranchLruSnapshotError::Persist { lsm: 1 },
+        ))),
+        &claims.instances,
+    );
+    assert!(!snapshot_due, "the unit's snapshot comes in its own time");
+    claims.store_owed();
+    assert!(!claims.save.runs(), "the failed save is not repeated");
+    claims.assert_unsettled().await;
+    assert_eq!(unit.stored(), None);
+
+    let mut persisted = 0;
+    persist_branch_lru_snapshot(
+        &unit.runtime,
+        &unit.domain,
+        &claims.template,
+        &claims.instances,
+        &mut persisted,
+    )
+    .expect("the unit's own snapshot stores the lifecycle");
+    claims
+        .moves
+        .observe_stored_lifecycle(persisted, &claims.instances);
+    assert_eq!(unit.stored(), named_branches(&[&beta]));
+    assert_eq!(claims.settle(&beta).await, vec![20]);
+}
+
+/// A unit that ended after a stored lifecycle named a claimed key, and before the key's holder was
+/// told to forget it, restores the key. It then reads its catalog without waiting for input and,
+/// once it stored a lifecycle itself, tells every holder that still names one of its keys to forget
+/// it. A key it does not hold is claimed as ever, when its first input asks for it.
+#[nervix_primitives::test]
+async fn a_restored_unit_tells_the_holders_that_still_name_its_keys_to_forget_them() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    let zeta = tenant("zeta");
+    let partition = unit.follow_partition();
+    partition.replace(1, [(beta.clone(), 4)]);
+    let instances = unit.restored_branches(&[(&beta, 4)]).await;
+    let mut claims = DrivenClaims::begin(&unit, instances);
+    // This node has no interconnect, so the read the unit started itself fails at once and reports
+    // it.
+    claims.failed_catalog_read().await;
+
+    let outcome = claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta, &zeta]))));
+    assert!(outcome.released.is_empty());
+    assert_eq!(unit.stored(), None, "the unit stored no lifecycle yet");
+    claims.store_owed();
+    claims.saved().await;
+    assert_eq!(unit.stored(), named_branches(&[&beta]));
+    claims.asked_to_forget(&beta).await;
+    claims.settle_owed();
+    claims.store_owed();
+    assert!(
+        !claims.save.runs(),
+        "a key whose holder was asked is settled"
+    );
+    assert_eq!(
+        unit.counts(),
+        Some(UnitPartitionCounts::default()),
+        "a key without input is not claimed"
+    );
+    assert!(
+        claims.admit(&beta, 20).is_some(),
+        "the restored key's input runs at once"
+    );
+    assert!(claims.admit(&zeta, 30).is_none());
+    assert_eq!(
+        unit.counts(),
+        Some(UnitPartitionCounts {
+            held: 0,
+            claiming: 1,
+            waiting: 1,
+            claimed: 0,
+        })
+    );
+}
+
+/// A crash can bring back a copy of a key that had moved away before it, and a later partition
+/// count can place the key in this unit again. The newest state of such a key lies in the unit that
+/// took it, and the key's partition shows that: its table does not name the copy. The unit leaves
+/// that holder alone and claims the key from it when input asks for the key, as it claims any
+/// other.
+#[nervix_primitives::test]
+async fn a_restored_unit_leaves_a_key_its_partition_does_not_name_with_its_holder() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let [stale, claimed] = ["beta", "zeta"].map(tenant);
+    let partition = unit.follow_partition();
+    partition.replace(1, [(claimed.clone(), 6)]);
+    let instances = unit.restored_branches(&[(&stale, 4), (&claimed, 6)]).await;
+    let mut claims = DrivenClaims::begin(&unit, instances);
+
+    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[
+        &stale, &claimed,
+    ]))));
+    claims.store_owed();
+    claims.saved().await;
+    claims.asked_to_forget(&claimed).await;
+
+    // The unit's loop ends the stale copy.
+    claims.instances.remove(&Some(stale.clone()));
+    assert!(claims.admit(&stale, 20).is_none());
+    assert_eq!(unit.counts(), Some(ONE_CLAIM));
+}
+
+/// Settling what a unit claimed before it restarted passes over a claim in flight, which settles
+/// with its holder itself: the holder keeps its copy until the claim's own input has run.
+#[nervix_primitives::test]
+async fn a_restored_unit_leaves_a_claim_in_flight_to_settle_with_its_holder_itself() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let [in_flight, restored] = ["beta", "zeta"].map(tenant);
+    let partition = unit.follow_partition();
+    let instances = unit.restored_branches(&[(&restored, 4)]).await;
+    let mut claims = DrivenClaims::begin(&unit, instances);
+    assert!(claims.admit(&in_flight, 20).is_none());
+    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[
+        &in_flight, &restored,
+    ]))));
+    claims.install(&in_flight, 6).await;
+    // The table arrives while the installed claim waits for its lifecycle, and names both keys.
+    partition.replace(1, [(in_flight.clone(), 6), (restored.clone(), 4)]);
+    claims.settle_owed();
+    claims.store_owed();
+    claims.saved().await;
+    assert_eq!(unit.stored(), named_branches(&[&in_flight, &restored]));
+
+    // One stored lifecycle ends both waits, whose tasks report in any order.
+    let mut settled = None;
+    let mut asked = false;
+    for _ in 0..2 {
+        match claims.next_settlement().await {
+            ClaimProgress::Recorded { key, holder } if key == in_flight => {
+                settled = Some(ClaimProgress::Recorded { key, holder });
+            }
+            ClaimProgress::Forgotten { page, .. } if page == ForgetPage::of(&restored, HOLDER) => {
+                asked = true;
+            }
+            _ => panic!("the holder of a key in flight is asked only once its input ran"),
+        }
+    }
+    assert!(asked, "the restored key's holder is asked to forget it");
+    let settled = settled.expect("the installed claim learns that its lifecycle is stored");
+    assert_eq!(claims.progress(settled).released.len(), 1);
+    claims.asked_to_forget(&in_flight).await;
+}
+
+/// A backup pauses the domain and has every node copy its state, each in its own time. A key whose
+/// claim settled after the claimant's node began its copy can be missing there, so the holder keeps
+/// the key for the copy of its own node. The claimant asks it to forget the key once the domain runs
+/// again. The key's input doesn't wait for that.
+#[nervix_primitives::test]
+async fn a_claim_that_settles_during_a_copy_of_its_node_leaves_the_key_with_its_holder() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let beta = tenant("beta");
+    assert!(claims.admit(&beta, 20).is_none());
+    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
+    unit.begin_capture();
+    claims.install(&beta, 4).await;
+    claims.store_owed();
+    claims.saved().await;
+    assert_eq!(claims.settle(&beta).await, vec![20]);
+    claims.assert_unsettled().await;
+
+    unit.resume();
+
+    claims.asked_to_forget(&beta).await;
+}
+
+/// A unit that ended during a copy of its node no longer speaks for the key it claimed: whoever
+/// runs the unit next may have come back without the key, and then the holder has the only state of
+/// it. So the holder is never asked on behalf of the ended unit.
+#[nervix_primitives::test]
+async fn a_unit_that_ended_during_a_copy_of_its_node_asks_no_holder_afterwards() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let beta = tenant("beta");
+    assert!(claims.admit(&beta, 20).is_none());
+    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
+    unit.begin_capture();
+    claims.install(&beta, 4).await;
+    claims.store_owed();
+    claims.saved().await;
+    assert_eq!(claims.settle(&beta).await, vec![20]);
+    claims.assert_unsettled().await;
+
+    // The unit's next moves know nothing of the claims of the ended ones.
+    let next = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    drop(std::mem::replace(&mut claims.moves, next.moves));
+    unit.resume();
+
+    claims.assert_unsettled().await;
+}
+
+/// The forgets that a restored unit still owes wait for the end of its node's copy as well.
+#[nervix_primitives::test]
+async fn a_restored_unit_tells_no_holder_to_forget_a_key_during_a_copy_of_its_node() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    let partition = unit.follow_partition();
+    partition.replace(1, [(beta.clone(), 4)]);
+    let instances = unit.restored_branches(&[(&beta, 4)]).await;
+    let mut claims = DrivenClaims::begin(&unit, instances);
+    claims.failed_catalog_read().await;
+    unit.begin_capture();
+    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
+    claims.store_owed();
+    claims.saved().await;
+    assert_eq!(unit.stored(), named_branches(&[&beta]));
+    claims.assert_unsettled().await;
+
+    unit.resume();
+
+    claims.asked_to_forget(&beta).await;
+}
+
+/// While a step stops a stale copy, its key's partition can take the key's lifetime over from the
+/// partition that had it, and its table then names the copy as well. So nothing is settled for a
+/// key whose branch a step is changing, and once the copy has ended the unit owes nothing for it.
+#[nervix_primitives::test]
+async fn a_restored_key_stays_undecided_while_a_step_changes_its_branch() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    let partition = unit.follow_partition();
+    partition.replace(1, [(beta.clone(), 4)]);
+    let mut instances = ProcessorBranches::new();
+    instances.insert_restored(
+        Some(beta.clone()),
+        Timestamp::from_unix_nanos(1_000),
+        4,
+        ProcessorBranchSlot::Changing,
+    );
+    let mut claims = DrivenClaims::begin(&unit, instances);
+    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
+    assert!(claims.moves.may_owe_forgets());
+    claims.store_owed();
+    assert!(!claims.save.runs(), "no holder is to be told anything yet");
+
+    claims.instances.remove(&Some(beta.clone()));
+    claims.settle_owed();
+    assert!(!claims.moves.may_owe_forgets());
+    claims.store_owed();
+    assert!(!claims.save.runs());
+    assert!(
+        claims.admit(&beta, 20).is_none(),
+        "the key's next input claims it from the holder that still has it"
+    );
+    assert_eq!(unit.counts(), Some(ONE_CLAIM));
+}
+
+/// The unit's loop ends a restored copy its partition does not name before it takes any input, so
+/// the key's first input claims the key's newest state instead of running on the stale copy.
+#[nervix_primitives::test]
+async fn a_restored_unit_ends_a_copy_its_partition_does_not_name_before_it_takes_input() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    unit.store_crashed_unit(&beta).await;
+    let _partition = unit.decide_partition();
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    processor.until_it_runs(&[]).await;
+
+    let completion = unit.send(&input, &beta, 20).await;
+    report_catalog(&processor, &[&beta]).await;
+    unit.until_counts(ONE_CLAIM).await;
+    processor.stop().await;
+    assert!(
+        matches!(ack_outcome(completion).await, AckOutcome::NoAck(_)),
+        "the state of a claim in flight lies in its holder, so its input goes back to its source"
+    );
+}
+
+/// An activation starts a unit before it publishes the revision its node routes by. Until then the
+/// node still finds a key in its partition of the previous count, whose table names the very
+/// lifetime a stale copy has. The unit goes by the table of its own partition from its start.
+#[nervix_primitives::test]
+async fn a_unit_started_before_its_revision_is_published_goes_by_its_own_partitions_table() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    unit.store_crashed_unit(&beta).await;
+    let _partition = unit.decide_partition_before_its_revision_is_published(&beta, 4);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    processor.until_it_runs(&[]).await;
+    processor.stop().await;
+}
+
+/// Nor does what the previous count's partition names make the unit owe anything: only its own
+/// partition's table shows that it claimed a key.
+#[nervix_primitives::test]
+async fn a_unit_started_before_its_revision_is_published_owes_nothing_for_a_stale_copy() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    let _partition = unit.decide_partition_before_its_revision_is_published(&beta, 4);
+    let instances = unit.restored_branches(&[(&beta, 4)]).await;
+    let mut claims = DrivenClaims::begin(&unit, instances);
+    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
+    claims.store_owed();
+    assert!(
+        !claims.save.runs(),
+        "the key's holder keeps its newest state"
+    );
+    assert!(!claims.moves.may_owe_forgets());
+}
+
+/// The partition's table can reach the node after the catalog was read. Until its owner confirmed
+/// it, nothing says where a restored key's newest state lies, so no holder is told to forget the
+/// key. Once the confirmed table names the copy, the unit stores a list of its own before it tells
+/// the holder.
+#[nervix_primitives::test]
+async fn a_restored_unit_settles_its_claims_once_its_partitions_table_arrives() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    unit.store_crashed_unit(&beta).await;
+    let mut owner = SilentOwner::beside(&unit.runtime).await;
+    let partition = unit.follow_partition_of(owner.node.clone());
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    report_catalog(&processor, &[&beta]).await;
+    processor.until_it_runs(&[(Some(beta.clone()), 4)]).await;
+    assert_eq!(unit.stored_revision(), Some(5));
+
+    owner.until_asked_about_its_table().await;
+    partition.replace(1, [(beta.clone(), 4)]);
+    owner.confirm_table();
+    timeout(WAIT, async {
+        while unit.stored_revision() == Some(5) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the unit stores its own list before it settles a claim it restored");
+    assert_eq!(unit.stored(), named_branches(&[&beta]));
+    processor.stop().await;
+}
+
+/// A transition ends once no unit holds a key of another one. A unit can still start from an older
+/// list that names a key it gave away, as when a replica is promoted before it fetched the newest.
+/// The unit leaves that key out by itself: no table of its partition has reached the node, and the
+/// key's newest state lies in the unit that took it over. Its next list names the key no longer.
+#[nervix_primitives::test]
+async fn a_unit_that_comes_back_after_its_transition_leaves_out_the_key_it_gave_away() {
+    let mut unit = RepartitionedUnit::holder(Duration::from_millis(200));
+    unit.end_transition();
+    let _partition = unit.follow_partition();
+    unit.store_crashed_holder().await;
+    let gamma = tenant("gamma");
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit
+        .fixture
+        .start(&unit.runtime, &unit.domain, &input, Vec::new());
+    processor.until_it_runs(&[(Some(gamma.clone()), 4)]).await;
+    unit.until_window_holds(&gamma, &[20]).await;
+    timeout(WAIT, async {
+        while unit.stored() != named_branches(&[&gamma]) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the unit's next snapshot names only the keys that are still its own");
+    processor.stop().await;
+}
+
+/// A planned move captures a holder's branches while the unit is frozen, and the unit's next owner
+/// restores them. A key the unit forgot after the capture would be held there again, with nobody
+/// left to ask for its end. The frozen unit still gives the key to its claimant, whose own move may
+/// wait for it, and forgets its copy only once the freeze ends.
+#[nervix_primitives::test]
+async fn a_frozen_holder_gives_a_key_away_and_forgets_it_only_once_its_freeze_ends() {
+    let mut unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
+    let _partition = unit.follow_partition();
+    unit.store_crashed_holder().await;
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let beta = tenant("beta");
+    let gamma = tenant("gamma");
+    processor
+        .until_it_runs(&[(Some(beta.clone()), 3), (Some(gamma.clone()), 4)])
+        .await;
+    let freeze = unit.freeze();
+    let captured = processor
+        .checkpoint()
+        .await
+        .expect("the frozen unit answers its move's checkpoint");
+    let captured = branch_lifetimes(&captured)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect::<Vec<_>>();
+    assert!(
+        captured.contains(&Some(beta.clone())),
+        "the move takes the key to the unit's next owner"
+    );
+
+    let released = unit
+        .answer_claimant(&processor, &beta, |reply| HolderStep::Release {
+            time: PartitionReleaseTime::WorkFinished,
+            reply,
+        })
+        .await;
+    assert!(
+        matches!(released, Ok(PartitionClaimOutcome::Released { .. })),
+        "{released:?}"
+    );
+    let forgotten = unit
+        .answer_claimant(&processor, &beta, HolderStep::Forget)
+        .await;
+    assert!(
+        matches!(forgotten, Err(RemoteOperationFailure::NotReady { .. })),
+        "a frozen unit is not ready to forget a key"
+    );
+
+    // The move is given up, which changes nothing the unit holds. The refused claimant asks again
+    // only once what the unit publishes changed.
+    let mut published = unit.runtime.inner.partition_holdings.subscribe();
+    freeze.lift();
+    timeout(WAIT, published.changed())
+        .await
+        .expect("the unit publishes its holdings again once its freeze ended")
+        .expect("the node keeps the registry of its units' holdings");
+    let forgotten = unit
+        .answer_claimant(&processor, &beta, HolderStep::Forget)
+        .await;
+    assert!(forgotten.is_ok(), "the unit takes the forget it refused");
+    let left = processor
+        .checkpoint()
+        .await
+        .expect("the unit checkpoints its branches");
+    assert_eq!(branch_lifetimes(&left), [(Some(gamma), 4)]);
+    processor.stop().await;
+}
+
+/// While the transition is open, the unit that takes the key over may not have done so yet. The
+/// same unit then brings the key back and holds it for the other one.
+#[nervix_primitives::test]
+async fn a_unit_that_comes_back_inside_its_transition_keeps_the_key_it_has_to_give_away() {
+    let mut unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
+    let _partition = unit.follow_partition();
+    unit.store_crashed_holder().await;
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    processor
+        .until_it_runs(&[(Some(tenant("beta")), 3), (Some(tenant("gamma")), 4)])
+        .await;
+    unit.until_counts(UnitPartitionCounts {
+        held: 1,
+        claiming: 0,
+        waiting: 0,
+        claimed: 0,
+    })
+    .await;
+    processor.stop().await;
+}
+
+/// Only a count that places the keys itself tells a unit which of them left it. The external
+/// producer of an inherited parametrizer places its keys, and unparametrized work has no key.
+#[nervix_primitives::test]
+async fn only_a_direct_count_tells_a_unit_which_keys_left_it() {
+    let beta = Some(tenant("beta"));
+    let mut unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
+    assert!(
+        !unit.fixture.template.has_moved_away(&beta),
+        "the unit holds the key until the other unit took it over"
+    );
+
+    unit.end_transition();
+    assert!(unit.fixture.template.has_moved_away(&beta));
+    assert!(
+        !unit.fixture.template.has_moved_away(&Some(tenant("gamma"))),
+        "the new count leaves the key where it was"
+    );
+
+    unit.divide_relays_by(RelayPartitioning::of_partitions(
+        ResolvedParametrizerPartitions::Inherited(PARTITIONS),
+    ));
+    assert!(!unit.fixture.template.has_moved_away(&beta));
+
+    unit.divide_relays_by(RelayPartitioning::Whole);
+    unit.fixture.template.owner =
+        NodeUnitRef::new(unit.fixture.template.owner.node.clone(), Unit::SINGLE);
+    assert!(!unit.fixture.template.has_moved_away(&None));
+    assert!(!unit.fixture.template.has_moved_away(&beta));
+}
+
+/// Only a record tells a unit that a key which inherits its partition belongs there. A branch the
+/// unit brought along is one it may hold for another unit until then, and its own from then on,
+/// whatever other units have for the key. A branch it took over names where it came from.
+#[nervix_primitives::test]
+async fn a_branch_is_the_units_own_once_a_record_of_its_inherited_key_arrived() {
+    let [beta, zeta] = [tenant("beta"), tenant("zeta")];
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    unit.inherit_partitions();
+    let instances = unit.restored_branches(&[(&beta, 3)]).await;
+    let mut claims = DrivenClaims::begin(&unit, instances);
+    assert_eq!(claims.origin_of(&beta), Some(StateOrigin::Unknown));
+
+    assert!(
+        claims.admit(&beta, 20).is_none(),
+        "the unit asks first whether another unit has the key"
+    );
+    assert_eq!(claims.origin_of(&beta), None, "the key is on its way");
+    let located = claims.progress(ClaimProgress::Located {
+        key: beta.clone(),
+        result: Ok(None),
+        offer: None,
+    });
+    assert_eq!(located.released.len(), 1);
+    assert_eq!(claims.origin_of(&beta), Some(StateOrigin::Own));
+
+    claims.install(&zeta, 4).await;
+    assert_eq!(
+        claims.origin_of(&zeta),
+        Some(StateOrigin::Claimed(ClaimOrigin {
+            holder: HOLDER,
+            start: holder_start(1),
+        }))
+    );
+}
+
+/// Where the count places the keys, one unit at most holds a key for another, so a unit never needs
+/// to tell a branch of its own from one it took over before it started anew.
+#[nervix_primitives::test]
+async fn a_direct_count_leaves_the_origin_of_a_restored_branch_unknown() {
+    let beta = tenant("beta");
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let instances = unit.restored_branches(&[(&beta, 3)]).await;
+    let mut claims = DrivenClaims::begin(&unit, instances);
+
+    assert!(claims.admit(&beta, 20).is_some());
+    assert_eq!(claims.origin_of(&beta), Some(StateOrigin::Unknown));
+}
+
+/// A unit that restored no key another unit may hold owes no forget, so it reads its catalog only
+/// when an input asks for it.
+#[nervix_primitives::test]
+async fn a_unit_that_claimed_nothing_before_reads_no_catalog_at_its_start() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    // A read the unit started would report its failure at once on this node.
+    sleep(Duration::from_millis(50)).await;
+    assert!(claims.reports.recv().now_or_never().is_none());
+
+    assert!(claims.admit(&tenant("beta"), 20).is_none());
+    let read = timeout(WAIT, claims.reports.recv())
+        .await
+        .expect("the first input of a key that may lie elsewhere starts the read");
+    assert!(matches!(
+        read,
+        Some(ProcessorNodeCommand::PartitionClaim(
+            ClaimProgress::CatalogRead(Err(_))
+        ))
+    ));
+}
+
+/// The unit's loop saves the lifecycle beside its other work. While the save waits for memory the
+/// unit answers and the claimed key's input waits. Once the lifecycle is stored, the input runs.
+#[nervix_primitives::test]
+async fn a_unit_runs_a_claimed_keys_input_once_the_lifecycle_that_names_it_is_stored() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let beta = tenant("beta");
+    let mut first = unit.send(&input, &beta, 20).await;
+    // A checkpoint first takes every queued input, so `beta`'s is parked once it answers.
+    processor
+        .checkpoint()
+        .await
+        .expect("the processor checkpoints its branches");
+    report(
+        &processor,
+        ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))),
+    )
+    .await;
+    let held = unit.install_while_its_save_waits(&processor, &beta).await;
+    let second = unit.send(&input, &beta, 30).await;
+    assert!(
+        first.wait_for_progress().now_or_never().is_none(),
+        "the key's input waits for the lifecycle that names it"
+    );
+    assert_eq!(unit.stored(), None);
+
+    held.release();
+    for completion in [first, second] {
+        assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
+    }
+    assert_eq!(unit.stored(), named_branches(&[&beta]));
+    unit.until_window_holds(&beta, &[20, 30]).await;
+    processor.stop().await;
+}
+
+/// A record whose key another unit holds is the claimant's work from the moment the unit takes it
+/// in until a stored lifecycle names the key. A planned move waits for that work before it freezes
+/// the unit, so the state it captures always has the key a record asked for.
+#[nervix_primitives::test]
+async fn a_planned_move_waits_until_the_key_a_record_asked_for_has_settled() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let beta = tenant("beta");
+    let record = unit.send(&input, &beta, 20).await;
+    unit.until_counts(UnitPartitionCounts {
+        claiming: 0,
+        ..ONE_CLAIM
+    })
+    .await;
+    assert!(
+        unit.begin_planned_move().is_none(),
+        "the unit still looks for the key's holder"
+    );
+
+    report(
+        &processor,
+        ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))),
+    )
+    .await;
+    unit.until_counts(ONE_CLAIM).await;
+    assert!(
+        unit.begin_planned_move().is_none(),
+        "the unit claims the key"
+    );
+
+    let held = unit.install_while_its_save_waits(&processor, &beta).await;
+    assert!(
+        unit.begin_planned_move().is_none(),
+        "no stored lifecycle names the installed key yet"
+    );
+
+    held.release();
+    assert_eq!(ack_outcome(record).await, AckOutcome::Ack);
+    let planned_move = timeout(WAIT, async {
+        loop {
+            if let Some(planned_move) = unit.begin_planned_move() {
+                return planned_move;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("nothing is left to wait for once the key has settled");
+    let captured = processor
+        .checkpoint()
+        .await
+        .expect("the frozen unit answers its move's checkpoint");
+    assert_eq!(branch_lifetimes(&captured), [(Some(beta), 4)]);
+
+    planned_move.give_up();
+    processor.stop().await;
+}
+
+/// A statement asks for a key that left its holder while no input of the key waits, so a planned
+/// move can freeze the unit and capture its branches while the claim is under way. A branch
+/// installed after the capture would stay behind with this owner, and its holder would be told to
+/// forget it. The frozen unit leaves the key with its holder, and takes it in, for the statement
+/// too, once the freeze ends.
+#[nervix_primitives::test]
+async fn a_frozen_unit_takes_in_a_key_a_statement_asked_for_only_once_its_freeze_ends() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let beta = tenant("beta");
+    let mut found = seek(&processor, &beta).await;
+    unit.until_counts(UnitPartitionCounts {
+        claiming: 0,
+        ..ONE_CLAIM
+    })
+    .await;
+    report(
+        &processor,
+        ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))),
+    )
+    .await;
+    unit.until_counts(ONE_CLAIM).await;
+    let freeze = unit.freeze();
+    let captured = processor
+        .checkpoint()
+        .await
+        .expect("the frozen unit answers its move's checkpoint");
+    assert!(
+        branch_lifetimes(&captured).is_empty(),
+        "the move captures no branch of a key that is still claimed"
+    );
+
+    report(&processor, installed_claim(&beta, 4)).await;
+    let held = processor
+        .checkpoint()
+        .await
+        .expect("the frozen unit answers a second checkpoint");
+    assert!(
+        branch_lifetimes(&held).is_empty(),
+        "a key the move did not capture still belongs to its holder"
+    );
+    assert_eq!(
+        unit.counts(),
+        Some(ONE_CLAIM),
+        "the claim is not settled, so nothing asks the holder to forget the key"
+    );
+    assert!(
+        found.try_recv().is_err(),
+        "the statement waits for the key with the claim"
+    );
+
+    freeze.lift();
+    let places = timeout(WAIT, found)
+        .await
+        .expect("the claim goes on once the freeze ended")
+        .expect("the unit answers the statement");
+    assert!(
+        matches!(
+            places.as_slice(),
+            [StatePlace::Here {
+                state: UnitBranch::Running { .. },
+                own: false,
+            }]
+        ),
+        "the statement finds the key's branch where it belongs"
+    );
+    assert_eq!(unit.stored(), named_branches(&[&beta]));
+    processor.stop().await;
+}
+
+/// A unit parks one input of keys it still locates or claims. The input of a claim whose branch
+/// runs here already, and which waits only for its stored lifecycle, leaves that place free, so the
+/// unit goes on taking its other keys' input while the lifecycle is saved.
+#[nervix_primitives::test]
+async fn a_unit_takes_its_other_keys_input_while_an_installed_claim_waits_for_its_lifecycle() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let beta = tenant("beta");
+    let mut claimed = unit.send(&input, &beta, 20).await;
+    report_catalog(&processor, &[&beta]).await;
+    let held = unit.install_while_its_save_waits(&processor, &beta).await;
+
+    // No unit holds `upsilon`, so its branch begins here at once.
+    let other = unit.send(&input, &tenant("upsilon"), 30).await;
+    assert_eq!(ack_outcome(other).await, AckOutcome::Ack);
+    assert!(
+        claimed.wait_for_progress().now_or_never().is_none(),
+        "the claimed key's input still waits for the lifecycle that names it"
+    );
+
+    held.release();
+    assert_eq!(ack_outcome(claimed).await, AckOutcome::Ack);
+    processor.stop().await;
+}
+
+/// A node can miss that a partition took a key over, because the partition's owner publishes its
+/// decisions only to the nodes it sees running. The unit compares its branches with its node's
+/// table each time the table changes, and leaves out the branch of a claim that still waits for its
+/// lifecycle: ended now, the branch would take the state its claim brought with it.
+#[nervix_primitives::test]
+async fn a_unit_keeps_the_branch_of_a_waiting_claim_that_its_table_does_not_name() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let zeta = tenant("zeta");
+    unit.store_crashed_unit(&zeta).await;
+    let partition = unit.follow_partition();
+    partition.replace(1, [(zeta.clone(), 4)]);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let beta = tenant("beta");
+    let mut completion = unit.send(&input, &beta, 20).await;
+    report_catalog(&processor, &[&beta]).await;
+    let held = unit.install_while_its_save_waits(&processor, &beta).await;
+    processor
+        .until_it_runs(&[(Some(zeta.clone()), 4), (Some(beta.clone()), 4)])
+        .await;
+
+    // The branch the unit restored ends, which shows that the unit compared all of them. The last
+    // save of its window waits for the same room as the claim's save, and every checkpoint of the
+    // unit waits for that end, so only a read tells which branches still run.
+    partition.replace(2, []);
+    let running = timeout(WAIT, async {
+        loop {
+            let running = processor
+                .inspected_branches()
+                .await
+                .expect("a unit that restored its branches names those it runs");
+            if !running.contains(&Some(zeta.clone())) {
+                return running;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the unit ends the branch its partition's table no longer names");
+    assert_eq!(
+        running,
+        [Some(beta)],
+        "the branch whose claim still waits goes on"
+    );
+    assert!(
+        completion.wait_for_progress().now_or_never().is_none(),
+        "the key's input still waits for the lifecycle that names it"
+    );
+
+    // No owner of the partition runs here to answer for the key once its claim settles, so the
+    // unit ends where it stands, before its save finds room.
+    processor.task.abort();
+    let ended = timeout(WAIT, processor.task)
+        .await
+        .expect("the aborted task ends");
+    assert!(ended.is_err(), "the unit had no time to end itself");
+    held.release();
+}
+
+/// The save beside the loop charges the bulk class for all it holds. A lifecycle that needs more
+/// than the whole class can never be admitted there, so the unit stores it with its own snapshot,
+/// which takes no charge, at once and not at its next interval.
+#[nervix_primitives::test]
+async fn a_unit_stores_a_lifecycle_too_large_for_a_claims_save_at_once() {
+    /// The length of a tenant's name. A save holds about three times its lifecycle, so the small
+    /// bulk class has room for one that names two such keys and never for one that names three.
+    /// The store takes no state of a branch whose key is much longer.
+    const LONG_NAME: usize = 60_000;
+
+    let unit = RepartitionedUnit::on(small_bulk_executor(), SNAPSHOTS_LATER);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    // The count's change moves each of these keys from the holder to the claimant.
+    let first = tenant(&"g".repeat(LONG_NAME));
+    let second = tenant(&"t".repeat(LONG_NAME));
+    let third = tenant(&"u".repeat(LONG_NAME));
+    let first_input = unit.send(&input, &first, 20).await;
+    report_catalog(&processor, &[&first, &second, &third]).await;
+    report(&processor, installed_claim(&first, 4)).await;
+    assert_eq!(ack_outcome(first_input).await, AckOutcome::Ack);
+
+    for (key, incarnation) in [(&second, 6), (&third, 8)] {
+        let claimed = unit.send(&input, key, 30).await;
+        processor
+            .checkpoint()
+            .await
+            .expect("the processor checkpoints its branches");
+        report(&processor, installed_claim(key, incarnation)).await;
+        assert_eq!(ack_outcome(claimed).await, AckOutcome::Ack);
+    }
+    assert_eq!(unit.stored(), named_branches(&[&first, &second, &third]));
+    processor.stop().await;
+}
+
+/// An enforced stop can end a unit where it stands: after a claim's save, and before the unit's
+/// next snapshot. Started again in the same process, the unit goes on from the lifecycle that save
+/// stored, and not from the older one the node still holds in memory.
+#[nervix_primitives::test]
+async fn a_unit_ended_after_a_claims_save_goes_on_from_the_lifecycle_the_save_stored() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    // The unit's last snapshot named no branch.
+    let snapshot = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
+        lsm: 1,
+        payload: encode_branch_lru_snapshot(&[]).expect("an empty lifecycle encodes"),
+    };
+    unit.runtime
+        .replicated_branch_lifecycle(&unit.lifecycle_placement())
+        .publish(snapshot);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let beta = tenant("beta");
+    let completion = unit.send(&input, &beta, 20).await;
+    report_catalog(&processor, &[&beta]).await;
+    report(&processor, installed_claim(&beta, 4)).await;
+    assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
+    assert_eq!(unit.stored(), named_branches(&[&beta]));
+
+    processor.task.abort();
+    let ended = timeout(WAIT, processor.task)
+        .await
+        .expect("the aborted task ends");
+    assert!(ended.is_err(), "the unit had no time to end itself");
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let restarted = unit.start(&input).await;
+    restarted.until_it_runs(&[(Some(beta), 4)]).await;
+    restarted.stop().await;
+}
+
+/// Any save of the unit's lifecycle settles the claims it names. The unit's periodic snapshot takes
+/// no memory from the bulk class, so it settles a claim whose own save finds no room there.
+#[nervix_primitives::test]
+async fn a_units_own_snapshot_settles_a_claim_whose_save_finds_no_memory() {
+    let unit = RepartitionedUnit::new(Duration::from_millis(200));
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let beta = tenant("beta");
+    let completion = unit.send(&input, &beta, 20).await;
+    processor
+        .checkpoint()
+        .await
+        .expect("the processor checkpoints its branches");
+    report(
+        &processor,
+        ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))),
+    )
+    .await;
+    let held = HeldBulkMemory::hold(&unit.executor);
+    report(&processor, installed_claim(&beta, 4)).await;
+    assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
+    assert_eq!(unit.stored(), named_branches(&[&beta]));
+    held.release();
+    processor.stop().await;
+}
+
+/// A unit that ends asks its partition's owner nothing, so it settles the installed claims whose
+/// branches its node's table names. A claim whose branch the table does not name, or names in
+/// another lifetime, stays with its holder, and the input it parked is left to be refused.
+#[nervix_primitives::test]
+async fn a_unit_that_ends_settles_only_the_claims_whose_branches_its_table_names() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let [kept, removed, replaced] = ["beta", "zeta", "upsilon"].map(tenant);
+    let partition = unit.follow_partition();
+    partition.replace(1, [(kept.clone(), 4), (replaced.clone(), 9)]);
+    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let keys = [&kept, &removed, &replaced];
+    for key in keys {
+        assert!(claims.admit(key, 20).is_none());
+    }
+    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&keys))));
+    for key in keys {
+        claims.install(key, 4).await;
+    }
+    assert!(claims.moves.awaits_stored_lifecycle(&claims.instances));
+
+    let settled = claims
+        .moves
+        .settle_installed(&unit.runtime, &unit.domain, &claims.instances);
+    let settled = settled
+        .into_iter()
+        .map(|input| input.batch.key)
+        .collect::<Vec<_>>();
+    assert_eq!(settled, vec![Some(kept)]);
+    let mut refused = BTreeSet::new();
+    for input in claims.moves.drain_parked() {
+        refused.extend(input.batch.key.map(|key| key.as_str().to_string()));
+    }
+    assert_eq!(Some(refused), named_branches(&[&removed, &replaced]));
+}
+
+/// A unit that stops while an installed claim waits for its lifecycle stores that lifecycle itself
+/// and runs the key's input, which its node took in and holds the state for. Only the input of a
+/// claim still in flight, whose state lies in its holder, is refused. The unit waits for no one: a
+/// domain's teardown takes the execution, which names the partition's owner, out of the node before
+/// the domain's units end.
+#[nervix_primitives::test]
+async fn a_unit_that_stops_runs_the_input_of_a_claim_that_waits_for_its_lifecycle() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    let zeta = tenant("zeta");
+    let partition = unit.follow_partition();
+    partition.replace(1, [(beta.clone(), 4)]);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let installed = unit.send(&input, &beta, 20).await;
+    let in_flight = unit.send(&input, &zeta, 30).await;
+    processor
+        .checkpoint()
+        .await
+        .expect("the processor checkpoints its branches");
+    report(
+        &processor,
+        ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta, &zeta]))),
+    )
+    .await;
+    let held = unit.install_while_its_save_waits(&processor, &beta).await;
+
+    let execution = unit.runtime.inner.executions.remove(&unit.domain);
+    assert!(
+        execution.is_some(),
+        "the node ran the domain until its teardown"
+    );
+    processor.shutdown.send_replace(true);
+    assert!(
+        matches!(ack_outcome(in_flight).await, AckOutcome::NoAck(_)),
+        "the state of a claim in flight lies in its holder, so its input goes back to its source"
+    );
+    held.release();
+    assert_eq!(ack_outcome(installed).await, AckOutcome::Ack);
+    timeout(WAIT, processor.task)
+        .await
+        .expect("the processor task stops")
+        .expect("the processor task joins");
+    assert_eq!(unit.stored(), named_branches(&[&beta]));
+    unit.until_window_holds(&beta, &[20]).await;
+}
+
+/// A unit that ends and cannot store its lifecycle settles none of its installed claims. Nothing
+/// stored names their keys, so a restart would not bring their branches back: the keys stay with
+/// their holders, and the input goes back to its source, which sends it again.
+#[nervix_primitives::test]
+async fn a_unit_that_cannot_store_its_last_lifecycle_refuses_the_input_of_its_installed_claims() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    let partition = unit.follow_partition();
+    partition.replace(1, [(beta.clone(), 4)]);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let completion = unit.send(&input, &beta, 20).await;
+    report_catalog(&processor, &[&beta]).await;
+    let held = unit.install_while_its_save_waits(&processor, &beta).await;
+
+    let placement = unit.lifecycle_placement();
+    // Without the identity its state is stored under, the unit has no place for its lifecycle.
+    unit.runtime.clear_state_identities(&unit.domain);
+    processor.shutdown.send_replace(true);
+    assert!(
+        matches!(ack_outcome(completion).await, AckOutcome::NoAck(_)),
+        "input whose branch no stored lifecycle names goes back to its source"
+    );
+    held.release();
+    timeout(WAIT, processor.task)
+        .await
+        .expect("the processor task stops")
+        .expect("the processor task joins");
+    let stored = unit
+        .runtime
+        .stored_runtime_state_snapshot(&placement)
+        .expect("the state store reads the lifecycle");
+    assert!(stored.is_none(), "the unit stored no lifecycle");
+}
+
+/// The store keeps the lifecycle of the unit's later owner instead of the last one the unit stores.
+/// That later owner never learned of the claim, so no stored lifecycle names the key: its input
+/// goes back to its source, and the key stays with its holder.
+#[nervix_primitives::test]
+async fn a_unit_refuses_its_claims_input_when_the_store_keeps_another_owners_lifecycle() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    let partition = unit.follow_partition();
+    partition.replace(1, [(beta.clone(), 4)]);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let completion = unit.send(&input, &beta, 20).await;
+    report_catalog(&processor, &[&beta]).await;
+    let held = unit.install_while_its_save_waits(&processor, &beta).await;
+
+    let later_owners = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(9),
+        lsm: 1,
+        payload: encode_branch_lru_snapshot(&[]).expect("an empty lifecycle encodes"),
+    };
+    unit.runtime
+        .inner
+        .state_store
+        .as_ref()
+        .expect("the unit's node keeps its state")
+        .persist_captured_snapshot(&unit.lifecycle_placement(), &later_owners)
+        .expect("the later owner's lifecycle is stored");
+    // The claim's own save writes after the later owner's and is refused, so the last save of the
+    // unit decides about the input.
+    held.release();
+    processor.stop().await;
+    assert!(
+        matches!(ack_outcome(completion).await, AckOutcome::NoAck(_)),
+        "input whose branch no stored lifecycle names goes back to its source"
+    );
+    assert_eq!(
+        unit.stored(),
+        named_branches(&[]),
+        "the store still holds the later owner's lifecycle"
+    );
+}
+
+/// A unit handed to another node while an installed claim waits for its lifecycle runs the key's
+/// input before it hands the branch over, so its successor goes on with that input's effect.
+#[nervix_primitives::test]
+async fn a_unit_that_is_handed_over_runs_the_input_of_a_claim_that_waits_for_its_lifecycle() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    let partition = unit.follow_partition();
+    partition.replace(1, [(beta.clone(), 4)]);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let completion = unit.send(&input, &beta, 20).await;
+    processor
+        .checkpoint()
+        .await
+        .expect("the processor checkpoints its branches");
+    report(
+        &processor,
+        ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))),
+    )
+    .await;
+    let held = unit.install_while_its_save_waits(&processor, &beta).await;
+
+    let (response, handoffs) = oneshot::channel();
+    processor
+        .commands
+        .send(ProcessorNodeCommand::Handoff { response })
+        .await
+        .expect("the processor takes its handoff");
+    held.release();
+    assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
+    let handoffs = timeout(WAIT, handoffs)
+        .await
+        .expect("the processor hands its branches over")
+        .expect("the processor keeps its response");
+    assert_eq!(handoffs.len(), 1, "the claimed key's branch is handed over");
+    timeout(WAIT, processor.task)
+        .await
+        .expect("the processor task stops")
+        .expect("the processor task joins");
+    assert_eq!(unit.stored(), named_branches(&[&beta]));
+
+    // The successor of the unit goes on from what it was handed. It follows no partition, since no
+    // owner answers for the input it dispatches on the test's node.
+    unit.fixture.template.parametrizer = None;
+    let output = unit.fixture.start_output(&unit.runtime, &unit.domain);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let successor = unit.fixture.spawn(
+        &unit.runtime,
+        &unit.domain,
+        &input,
+        handoffs,
+        true,
+        Duration::from_secs(60),
+    );
+    let next = unit.send(&input, &beta, 30).await;
+    assert_eq!(ack_outcome(next).await, AckOutcome::Ack);
+    // The successor's window holds the row its predecessor ran as it ended.
+    unit.until_window_holds(&beta, &[20, 30]).await;
+    successor.stop().await;
+    output
+        .stop(TaskStopWait::Finish { report_after: WAIT })
+        .await
+        .expect("the fixture relay owner stops");
+}
+
+/// A dropped unit ends at once, whatever its claims wait for: the save that still waits for its
+/// place is withdrawn, the parked input is released as done and nothing is stored.
+#[nervix_primitives::test]
+async fn a_dropped_unit_releases_the_input_of_a_claim_that_waits_for_its_lifecycle() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let free = unit.free_bulk_bytes();
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let beta = tenant("beta");
+    let completion = unit.send(&input, &beta, 20).await;
+    processor
+        .checkpoint()
+        .await
+        .expect("the processor checkpoints its branches");
+    report(
+        &processor,
+        ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))),
+    )
+    .await;
+    let held = unit.install_while_its_save_waits(&processor, &beta).await;
+
+    drop_unit(processor).await;
+    assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
+    // A save that still waited would take its place as soon as there is room.
+    held.release();
+    assert_eq!(
+        unit.free_bulk_bytes(),
+        free,
+        "the drop withdrew the save, which holds no place and waits for none"
+    );
+    assert_eq!(unit.stored(), None, "a dropped unit stores nothing");
+}
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_key_offer_tests.rs"]
+mod key_offers;

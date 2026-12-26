@@ -15,7 +15,10 @@
     )
 )]
 
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use ahash::HashSet;
 use arch_into::ArchInto;
@@ -31,12 +34,15 @@ use nervix_models::{
     CreateReorderer, CreateWindowProcessor, EmitterBody, EmitterPayloadPresentation, ErrorArms,
     FieldPath, HeaderModel, HttpBodyReading, IcebergTableEmitter, IngestTimestampSource,
     IngestorEntity, IngestorInput, KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model,
-    ModelKind, ModelName, NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef, PlacementName,
-    PlacementPolicy, ProcessorInputs, ProcessorOutputs, RequestedResourceVersion,
-    ResourceDescription, ResourceEntryContent, ResourceManifestEntry, ResourceUsage,
-    ResourceVersionEntries, Unit, UnitKind, WasmUnitStateInspection, expression_to_plexus,
+    ModelKind, ModelName, NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef,
+    OwnershipStateComponent, PlacementName, PlacementPolicy, ProcessorInputs, ProcessorOutputs,
+    RequestedResourceVersion, ResourceDescription, ResourceEntryContent, ResourceManifestEntry,
+    ResourceUsage, ResourceVersionEntries, Unit, UnitKind, WasmUnitDescription,
 };
-use nervix_vm::window::{WindowAggregateDemand, WindowAggregateProgram, WindowArguments};
+use nervix_vm::window::{
+    WindowAggregateDemand, WindowAggregateFunction, WindowAggregateInvocation,
+    WindowAggregateProgram, WindowArguments,
+};
 use sorted_vec::SortedSet;
 
 use crate::{
@@ -582,7 +588,9 @@ pub(in crate::application) fn format_ingestor_describe_output(
     }
     lines.push(format!(
         "headers: {}",
-        format_header_model(ingestor.input.entity_kind().capabilities().headers)
+        format_header_model(
+            nervix_models::IngestorEntityCapabilities::of(ingestor.input.entity_kind()).headers
+        )
     ));
 
     append_entity_label_lines(&mut lines, &ingestor.labels);
@@ -915,14 +923,15 @@ pub(in crate::application) fn format_lookup_describe_output(
     lines.join("\n")
 }
 
-fn format_expression_list(expressions: &[nervix_models::Expression]) -> String {
-    expressions
-        .iter()
-        .map(|expression| {
-            expression_to_plexus(expression).unwrap_or_else(|error| format!("<invalid: {error}>"))
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+/// The `persistent state:` and `replicated state:` lines a processor's `DESCRIBE` writes for
+/// `state`, the state its branches keep: whether the owner saves it and its replicas copy it, as
+/// the declaration of each kind's state says.
+fn format_state_replication_lines(state: OwnershipStateComponent) -> [String; 2] {
+    let replicated = state.replication().is_replicated();
+    [
+        format!("persistent state: {replicated}"),
+        format!("replicated state: {replicated}"),
+    ]
 }
 
 pub(in crate::application) fn format_deduplicator_describe_output(
@@ -931,6 +940,7 @@ pub(in crate::application) fn format_deduplicator_describe_output(
     scheduled_node: Option<&NodeSchedule>,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
+    let key = deduplicator.deduplicate_on.to_canonical_plexus()?;
     let mut lines = vec![
         format!("deduplicator: {}", name.as_str()),
         "kind: DEDUPLICATOR".to_string(),
@@ -939,10 +949,7 @@ pub(in crate::application) fn format_deduplicator_describe_output(
     lines.extend([
         format!("from: {}", processor_input_names(&deduplicator.from)),
         format!("mode: {}", deduplicator.mode.as_ref()),
-        format!(
-            "deduplicate on: {}",
-            format_expression_list(&deduplicator.deduplicate_on)
-        ),
+        format!("deduplicate on: {key}"),
         format!("max time: {}", deduplicator.max_time),
         format!(
             "filter-where: {}",
@@ -953,16 +960,16 @@ pub(in crate::application) fn format_deduplicator_describe_output(
             }
         ),
         "branch-local: true".to_string(),
-        "persistent state: true".to_string(),
-        "replicated state: true".to_string(),
+    ]);
+    lines.extend(format_state_replication_lines(
+        OwnershipStateComponent::Deduplicator,
+    ));
+    lines.extend([
         "state structures: 1".to_string(),
         "structure 0:".to_string(),
         "  function: DEDUPLICATE_ON".to_string(),
         "  storage: recent_key_set".to_string(),
-        format!(
-            "  key expressions: {}",
-            format_expression_list(&deduplicator.deduplicate_on)
-        ),
+        format!("  key construction: {key}"),
         format!("  max time: {}", deduplicator.max_time),
     ]);
     lines.extend(format_error_arm_lines("", &deduplicator.error_arms)?);
@@ -1055,9 +1062,8 @@ pub(in crate::application) fn format_correlator_describe_output(
         format!("mode: {}", correlator.mode.as_ref()),
         format!("match: {}", correlator.match_policy.as_ref()),
         format!(
-            "correlate where: {}",
-            expression_to_plexus(&correlator.correlate_where)
-                .unwrap_or_else(|error| format!("<invalid: {error}>"))
+            "correlate by: {}",
+            correlator.correlate_by.to_canonical_plexus()?
         ),
         format!("max time: {}", correlator.max_time),
         format!(
@@ -1077,11 +1083,10 @@ pub(in crate::application) fn format_correlator_describe_output(
             format_correlation_timeout_action(&correlator.timeout_policy.right)
         ),
         "branch-local: true".to_string(),
-        // The records a correlator holds live only in its running branch tasks: no snapshot
-        // persists them and no replica copies them.
-        "persistent state: false".to_string(),
-        "replicated state: false".to_string(),
     ]);
+    lines.extend(format_state_replication_lines(
+        OwnershipStateComponent::CorrelatorRecords,
+    ));
     lines.extend(format_error_arm_lines("", &correlator.error_arms)?);
     lines.extend(format_processor_output_lines(&correlator.output_routes)?);
     append_entity_label_lines(&mut lines, &correlator.labels);
@@ -1103,6 +1108,7 @@ pub(in crate::application) fn format_reorderer_describe_output(
     scheduled_node: Option<&NodeSchedule>,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
+    let key = reorderer.order_by.to_canonical_plexus()?;
     let mut lines = vec![
         format!("reorderer: {}", name.as_str()),
         "kind: REORDERER".to_string(),
@@ -1111,7 +1117,7 @@ pub(in crate::application) fn format_reorderer_describe_output(
     lines.extend([
         format!("from: {}", processor_input_names(&reorderer.from)),
         format!("mode: {}", reorderer.mode.as_ref()),
-        format!("order by: {}", format_expression_list(&reorderer.order_by)),
+        format!("order by: {key}"),
         format!("max time: {}", reorderer.max_time),
         format!(
             "filter-where: {}",
@@ -1122,11 +1128,10 @@ pub(in crate::application) fn format_reorderer_describe_output(
             }
         ),
         "branch-local: true".to_string(),
-        // The rows a reorderer holds live only in its running branch tasks: no snapshot persists
-        // them and no replica copies them.
-        "persistent state: false".to_string(),
-        "replicated state: false".to_string(),
     ]);
+    lines.extend(format_state_replication_lines(
+        OwnershipStateComponent::ReordererRows,
+    ));
     lines.extend(format_error_arm_lines("", &reorderer.error_arms)?);
     lines.extend(format_processor_output_lines(&reorderer.output_routes)?);
     append_entity_label_lines(&mut lines, &reorderer.labels);
@@ -1350,8 +1355,9 @@ pub(in crate::application) fn format_window_processor_describe_output(
     lines.extend(format_error_arm_lines("", &processor.error_arms)?);
     lines.extend(format_processor_output_lines(&processor.output_routes)?);
     let references = aggregate.demand_reference_counts();
+    let chosen = ChosenFunctionNames::of(&aggregate.invocations());
     for demand in aggregate.demands() {
-        lines.extend(format_window_aggregate_demand(demand, &references));
+        lines.extend(format_window_aggregate_demand(demand, &references, &chosen));
     }
     append_entity_label_lines(&mut lines, &processor.labels);
     Ok(lines.join("\n"))
@@ -1361,7 +1367,7 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
     name: impl Into<ModelName>,
     processor: &nervix_models::CreateWasmProcessor,
     scheduled_node: Option<&NodeSchedule>,
-    summaries: &[(Unit, WasmUnitStateInspection)],
+    units: &[WasmUnitDescription],
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
@@ -1396,18 +1402,23 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
         ),
         "flush: guest-controlled".to_string(),
         "branch-local: true".to_string(),
-        "persistent state: true".to_string(),
-        "replicated state: true".to_string(),
     ]);
+    lines.extend(format_state_replication_lines(
+        OwnershipStateComponent::WasmProcessor,
+    ));
     lines.extend(format_error_arm_lines("", &processor.error_arms)?);
     lines.extend(format_processor_output_lines(&processor.output_routes)?);
-    // The summary of each unit's lifetimes and counts; `SHOW WASM PROCESSOR ... STATE` pages the
-    // branch entries behind them.
-    for (unit, summary) in summaries {
-        if let nervix_models::UnitKind::Partition(partition) = unit.kind() {
+    // The summary of each unit's lifetimes and counts, and what the unit's live guests hold on its
+    // owner; `SHOW WASM PROCESSOR ... STATE` pages the branch entries behind the summary.
+    for described in units {
+        if let UnitKind::Partition(partition) = described.unit.kind() {
             lines.push(format!("state partition: {partition}"));
         }
-        lines.extend(nervix_client_wire::wasm_unit_summary_lines(summary));
+        lines.extend(nervix_client_wire::wasm_unit_summary_lines(
+            &described.state,
+        ));
+        lines.push(format!("guests: {}", described.guests.guests));
+        lines.push(format!("guest bytes: {}", described.guests.bytes));
     }
     append_entity_label_lines(&mut lines, &processor.labels);
     Ok(lines.join("\n"))
@@ -1510,18 +1521,11 @@ pub(in crate::application) fn format_resource_usage_lines(usages: &[ResourceUsag
 fn format_window_aggregate_demand(
     demand: &WindowAggregateDemand,
     references: &[usize],
+    chosen: &ChosenFunctionNames,
 ) -> Vec<String> {
     let mut lines = vec![
         format!("structure {}:", demand.id),
-        format!(
-            "  functions: {}",
-            demand
-                .functions
-                .iter()
-                .map(|function| function.plexus_name())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        format!("  functions: {}", chosen.functions(demand).join(", ")),
         format!("  storage: {}", demand.storage.plexus_name()),
         format!(
             "  references: {}",
@@ -1550,6 +1554,49 @@ fn format_window_aggregate_demand(
         ));
     }
     lines
+}
+
+/// The written names of a window's `SUM` and `AVG` calls with the result type each settled on,
+/// such as `SUM::<I64>`, by the structure that answers them and then by function.
+struct ChosenFunctionNames {
+    by_structure: BTreeMap<usize, BTreeMap<WindowAggregateFunction, BTreeSet<String>>>,
+}
+
+impl ChosenFunctionNames {
+    fn of(invocations: &[&WindowAggregateInvocation]) -> Self {
+        let mut by_structure: BTreeMap<_, BTreeMap<_, BTreeSet<_>>> = BTreeMap::new();
+        for invocation in invocations {
+            if invocation.result_type.is_none() {
+                continue;
+            }
+            by_structure
+                .entry(invocation.demand_id)
+                .or_default()
+                .entry(invocation.function)
+                .or_default()
+                .insert(invocation.plexus_name());
+        }
+        Self { by_structure }
+    }
+
+    /// The functions a structure serves, in its order: each `SUM` and `AVG` once for every result
+    /// type its calls settled on, in name order, such as `SUM::<I64>, SUM::<U16>`, and every other
+    /// function by name.
+    fn functions(&self, demand: &WindowAggregateDemand) -> Vec<String> {
+        let by_function = self.by_structure.get(&demand.id);
+        let mut functions = Vec::with_capacity(demand.functions.len());
+        for function in demand.functions.iter() {
+            let names = match by_function {
+                Some(by_function) => by_function.get(function),
+                None => None,
+            };
+            match names {
+                Some(names) => functions.extend(names.iter().cloned()),
+                None => functions.push(function.plexus_name().to_string()),
+            }
+        }
+        functions
+    }
 }
 
 fn format_window_aggregate_input(expr: &nervix_vm::program::Expr) -> String {
@@ -1817,10 +1864,10 @@ mod tests {
         assert_eq!(EmitterInstanceStatus::Stopped.to_string(), "stopped");
     }
 
-    /// A reorderer's held rows and a correlator's held records live only in their running branch
-    /// tasks, so their descriptions say that no snapshot persists them and no replica copies them.
+    /// A snapshot persists the rows a reorderer holds and its replicas copy them, while a
+    /// correlator's held records live only in its running branch tasks. Each description says so.
     #[test]
-    fn a_reorderer_and_a_correlator_describe_what_they_hold_as_neither_persisted_nor_replicated() {
+    fn only_a_reorderer_describes_what_it_holds_as_persisted_and_replicated() {
         let entropy = [0_u8; 256];
         let mut arbitrary =
             nervix_arbitrary::Arbitrary::new(&entropy, nervix_arbitrary::Domain::Plexus);
@@ -1829,14 +1876,11 @@ mod tests {
             format_reorderer_describe_output(name.clone(), &arbitrary.create_reorderer(), None);
         let correlator =
             format_correlator_describe_output(name, &arbitrary.create_correlator(), None);
-        for description in [reorderer, correlator] {
+        for (description, kept) in [(reorderer, true), (correlator, false)] {
             let description = description.assured("a generated model renders as canonical Plexus");
-            assert!(
-                description.contains(
-                    "branch-local: true\npersistent state: false\nreplicated state: false\n"
-                ),
-                "{description}"
-            );
+            let expected =
+                format!("branch-local: true\npersistent state: {kept}\nreplicated state: {kept}\n");
+            assert!(description.contains(&expected), "{description}");
         }
     }
 

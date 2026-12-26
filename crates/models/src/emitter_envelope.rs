@@ -248,7 +248,7 @@ impl EmitterEnvelope {
         entity: EmitterEntityKind,
         alteration: &EmitterEnvelopeAlteration,
     ) -> error_stack::Result<(), EnvelopeDeclarationError> {
-        let declared = entity.capabilities();
+        let declared = EmitterEntityCapabilities::of(entity);
         match alteration.clause() {
             Some(clause) => {
                 if !declared.declares_envelope_clause(clause) {
@@ -259,7 +259,10 @@ impl EmitterEnvelope {
                 }
             }
             None => {
-                if declared.properties.is_empty() {
+                if crate::defined_names(entity.connector())
+                    .properties_for(entity)
+                    .is_empty()
+                {
                     return Err(Report::new(
                         EnvelopeDeclarationError::UndeclaredProperties { entity },
                     ));
@@ -403,7 +406,9 @@ impl EmitterEnvelope {
         &self,
         entity: EmitterEntityKind,
     ) -> Option<EnvelopeDeclarationError> {
-        self.violation_against(entity, &entity.capabilities())
+        let declared = EmitterEntityCapabilities::of(entity);
+        let properties = crate::defined_names(entity.connector()).properties_for(entity);
+        self.violation_against(entity, &declared, properties)
     }
 
     /// The first violation of `declared`, the declaration of `entity`, this envelope makes.
@@ -411,6 +416,7 @@ impl EmitterEnvelope {
         &self,
         entity: EmitterEntityKind,
         declared: &EmitterEntityCapabilities,
+        properties: &[crate::PropertyDeclaration],
     ) -> Option<EnvelopeDeclarationError> {
         for clause in self.clauses() {
             let kind = clause.kind();
@@ -423,7 +429,7 @@ impl EmitterEnvelope {
         }
         let mut set = BTreeSet::new();
         for property in &self.properties {
-            if declared.property(&property.name).is_none() {
+            if !properties.iter().any(|decl| decl.name == property.name) {
                 return Some(EnvelopeDeclarationError::UndeclaredProperty {
                     entity,
                     name: property.name.clone(),

@@ -12,15 +12,17 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
+use std::collections::BTreeSet;
+
 use ahash::{HashMap, HashSet};
 use meticulous::ResultExt as _;
 use nervix_models::{
     AlterClient, AlterCorrelator, AlterDeduplicator, AlterEmitter, AlterGenerator, AlterInferencer,
     AlterIngestor, AlterJunction, AlterParametrizer, AlterPlacement, AlterReingestor, AlterRelay,
     AlterReorderer, AlterSchema, AlterWasmProcessor, AlterWindowProcessor, AlterWireSchema,
-    AvroType, CborType, DomainName, DomainSchedule, DropModel, JsonType, Model, ModelChangeAspect,
-    ModelIndex, ModelKind, NodeRef, QuiesceLevel, RequestedResourceVersion, ResourceName,
-    StatePurge, Statement,
+    AvroType, CborType, DomainSchedule, DropModel, JsonType, Model, ModelChangeAspect, ModelIndex,
+    ModelKind, NodeRef, QuiesceLevel, RequestedResourceVersion, ResourceName, StatePurge,
+    Statement,
 };
 use nervix_recovery::Discarded;
 use thiserror::Error;
@@ -28,7 +30,7 @@ use thiserror::Error;
 use crate::registry::{
     domain_state::DomainState,
     graph::ActiveGraph,
-    storage::{ALTERATIONS_ARE_VALIDATED_ON_THE_FINAL_MODELS, RuntimeChanges},
+    view::{ALTERATIONS_ARE_VALIDATED_ON_THE_FINAL_MODELS, RuntimeChanges},
 };
 /// One change to a domain's Models.
 ///
@@ -365,9 +367,6 @@ pub(in crate::registry) enum RegistryPersistMutation {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PlannedMutations {
-    pub(in crate::registry) domain: DomainName,
-    pub(in crate::registry) batch_size: usize,
-    pub(in crate::registry) operation_name: String,
     pub(in crate::registry) base_models: ModelIndex,
     pub(in crate::registry) base_graph: ActiveGraph,
     pub(in crate::registry) domain_state: DomainState,
@@ -426,8 +425,57 @@ impl PlannedMutations {
         &self.base_graph
     }
 
+    /// The graph that publishing the domain's Models from before the batch gives it again: its base
+    /// graph, or none for a domain the batch started from no Model.
+    pub(crate) fn restored_graph(&self) -> Option<ActiveGraph> {
+        if self.base_models.is_empty() {
+            return None;
+        }
+        Some(self.base_graph.clone())
+    }
+
     pub(crate) fn resulting_graph(&self) -> &ActiveGraph {
         &self.domain_state.graph
+    }
+
+    /// The processors whose state ends with the change although something is still to come out of
+    /// it, each named once. What is left in them leaves before the change applies, because no unit
+    /// goes on from it.
+    ///
+    /// A reorderer is one of them when the change replaces its ordering key, by `ALTER REORDERER …
+    /// SET BY` or by an edit of its key schema's fields: the rows it holds were admitted under the
+    /// key that ends, so they leave in that key's order. A window and a WASM processor, which start
+    /// results as time passes, are when the change drops them or gives their state another meaning.
+    pub(crate) fn ending_processors(&self) -> Vec<NodeRef> {
+        let mut ending = BTreeSet::new();
+        for change in self.quiesce.changed() {
+            let ends = match change.node.kind {
+                ModelKind::Reorderer => change.state_resets.contains(&StatePurge::ReordererBuffer),
+                kind => kind.starts_results_in_time() && !change.state_resets.is_empty(),
+            };
+            if ends {
+                ending.insert(change.node.clone());
+            }
+        }
+        for (processor, base) in &self.base_graph.indices {
+            if !processor.kind.starts_results_in_time() {
+                continue;
+            }
+            let goes_on = match self.domain_state.graph.indices.get(processor) {
+                Some(candidate) => {
+                    self.base_graph.schema_fingerprint_for_index(*base)
+                        == self
+                            .domain_state
+                            .graph
+                            .schema_fingerprint_for_index(*candidate)
+                }
+                None => false,
+            };
+            if !goes_on {
+                ending.insert(processor.clone());
+            }
+        }
+        ending.into_iter().collect()
     }
 
     /// Every model the batch would create or replace, ordered by kind and identifier so boundary
@@ -557,10 +605,24 @@ pub(in crate::registry) fn classify_quiesce(
         let (change_level, state_resets) = match candidate.get(key) {
             Some(candidate_model) => {
                 let aspects = base_model.change_aspects_against(candidate_model);
-                if aspects.is_empty() {
+                let mut purges = aspects.state_purges();
+                if let Some(purge) =
+                    key_schema_change_purge(base, candidate, base_model, candidate_model)
+                    && !purges.contains(&purge)
+                {
+                    purges.push(purge);
+                }
+                if aspects.is_empty() && purges.is_empty() {
                     continue;
                 }
-                (aspects.quiesce_level(), aspects.state_purges())
+                // Every purge an aspect declares comes at entity pause or above, and so does the
+                // purge an edit of the key schema's fields adds to a processor that did not change.
+                let level = if purges.is_empty() {
+                    aspects.quiesce_level()
+                } else {
+                    aspects.quiesce_level().max(QuiesceLevel::EntityPause)
+                };
+                (level, purges)
             }
             None => (ModelChangeAspect::EntityDropped.quiesce_level(), Vec::new()),
         };
@@ -623,4 +685,41 @@ pub(in crate::registry) fn classify_quiesce(
         affected_entities,
         changed,
     }
+}
+
+/// The state a processor keeps under its named key that an edit of the key schema's fields
+/// invalidates, when `before` and `after` are one deduplicator, one reorderer or one correlator
+/// whose key schema's fields differ between `base` and `candidate`.
+fn key_schema_change_purge(
+    base: &ModelIndex,
+    candidate: &ModelIndex,
+    before: &Model,
+    after: &Model,
+) -> Option<StatePurge> {
+    let (before_schema, after_schema, purge) = match (before, after) {
+        (Model::Deduplicator(before), Model::Deduplicator(after)) => (
+            &before.deduplicate_on.schema,
+            &after.deduplicate_on.schema,
+            StatePurge::DeduplicatorKeyspace,
+        ),
+        (Model::Reorderer(before), Model::Reorderer(after)) => (
+            &before.order_by.schema,
+            &after.order_by.schema,
+            StatePurge::ReordererBuffer,
+        ),
+        // A changed key schema changes what every waiting record's key means.
+        (Model::Correlator(before), Model::Correlator(after)) => (
+            &before.correlate_by.schema,
+            &after.correlate_by.schema,
+            StatePurge::CorrelationBuffer,
+        ),
+        _ => return None,
+    };
+    let before_fields = base
+        .configured::<nervix_models::CreateSchema>(before_schema)
+        .map(|schema| &schema.fields);
+    let after_fields = candidate
+        .configured::<nervix_models::CreateSchema>(after_schema)
+        .map(|schema| &schema.fields);
+    (before_fields != after_fields).then_some(purge)
 }

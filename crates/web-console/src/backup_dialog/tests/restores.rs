@@ -34,6 +34,7 @@ use crate::{
             drain_polls, measure_archive, queued_bytes_limit,
         },
     },
+    leader_watch::LeaderWatch,
     pacing::ConsolePacing,
 };
 
@@ -90,12 +91,18 @@ fn archive_of(bytes: &[u8]) -> RestoreArchive {
 }
 
 fn upload(bytes: Vec<u8>) -> RestoreUpload<MemoryFile> {
+    upload_of_session(LeaderWatch::new(Some(CONSOLE.to_string())), bytes)
+}
+
+/// A restore started in the console whose session learns of the leader through `session`.
+fn upload_of_session(session: LeaderWatch, bytes: Vec<u8>) -> RestoreUpload<MemoryFile> {
     RestoreUpload {
         reference: reference(),
         statement: STATEMENT.to_string(),
         archive: archive_of(&bytes),
         file: MemoryFile::readable(bytes),
         base_url: Some(CONSOLE.to_string()),
+        leader: session.follow(),
         auth_token: "token".to_string(),
         pacing: ConsolePacing::default(),
     }
@@ -345,6 +352,66 @@ fn a_restore_follows_the_leader_and_streams_again_while_its_outcome_is_unknown()
         ]
     );
     assert_eq!(observed.waits, vec![retry_pause(), retry_pause()]);
+}
+
+#[test]
+fn a_restore_goes_on_at_the_leader_the_session_names_without_a_pause() {
+    for waited in [
+        CommandDisposition::NotLeader(redirect_to(None)),
+        CommandDisposition::OutcomeUnknown(UnknownOutcomeCause::StillApplying),
+    ] {
+        let browser = InMemoryBrowser::with_scripts([
+            answering_at_the_end(answered(waited)),
+            answering_at_the_end(completed()),
+        ])
+        .holding_timers();
+        let session = LeaderWatch::new(Some(CONSOLE.to_string()));
+        let upload = upload_of_session(session, archive_bytes());
+        let mut running = std::pin::pin!(upload.run(&browser, |_, _| ()));
+        assert!(running.as_mut().now_or_never().is_none());
+        session.no_leader_known();
+        assert!(running.as_mut().now_or_never().is_none());
+        assert_eq!(browser.observed().opened.len(), 1);
+        session.leader_at(LEADER_CONSOLE.to_string());
+        let ended = running
+            .as_mut()
+            .now_or_never()
+            .assured("the named leader ends the restore's wait");
+        assert!(matches!(ended, Ok(RestoreEnd::Outcome(_))));
+        assert_eq!(
+            browser.observed().opened,
+            vec![
+                "ws://127.0.0.1:47420/console/backups/restore?auth=token".to_string(),
+                "ws://127.0.0.1:47421/console/backups/restore?auth=token".to_string(),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_restore_without_a_leader_ends_with_its_retry_validity_and_arms_no_pause() {
+    let validity = Duration::from_secs(5);
+    let pacing = SessionPacing::new(
+        Setting::resolve(None, &()).assured("the default snapshot interval is valid"),
+        Some(Setting::new(validity, &()).assured("five seconds is a valid retry validity")),
+        WebConsoleCapabilities::default(),
+    );
+    let refused_early = answering_after(
+        1,
+        answered(CommandDisposition::NotLeader(redirect_to(None))),
+    );
+    let browser = InMemoryBrowser::with_scripts([refused_early]).announcing(pacing);
+    let session = LeaderWatch::new(Some(CONSOLE.to_string()));
+    session.no_leader_known();
+    let ended = run(upload_of_session(session, archive_bytes()), &browser);
+    assert!(ended.result.is_err());
+    let observed = browser.observed();
+    assert_eq!(observed.opened.len(), 1);
+    assert_eq!(
+        observed.waits,
+        vec![validity],
+        "only the end of the retry validity is timed while no leader is known"
+    );
 }
 
 #[test]

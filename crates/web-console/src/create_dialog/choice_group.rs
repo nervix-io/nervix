@@ -309,6 +309,14 @@ pub(super) fn selected_choice(
                     node.kind == ModelKind::Relay && relay.as_str() == node.identifier.as_str()
                 })
             }),
+        (ChoiceControl::ProcessorKeySchema, ChoiceValue::Model(node)) => {
+            signals.active_processor().is_some_and(|signal| {
+                signal
+                    .get()
+                    .key_schema()
+                    .is_some_and(|schema| schema.selects(ModelKind::Schema, node))
+            })
+        }
         (ChoiceControl::ProcessorInputRelay, ChoiceValue::Model(node)) => {
             signals.active_processor().is_some_and(|signal| {
                 signal.get().from.active().is_some_and(|input| {
@@ -373,7 +381,10 @@ pub(super) fn selected_choice(
         (
             ChoiceControl::GeneratorRelay
             | ChoiceControl::ProcessorResource
-            | ChoiceControl::ProcessorResourceVersion,
+            | ChoiceControl::ProcessorResourceVersion
+            | ChoiceControl::InferencerStateSchema
+            | ChoiceControl::InferencerStateField
+            | ChoiceControl::InferencerInputStateField,
             value,
         ) => signals.generated_family_selected(control, value),
         (ChoiceControl::ProcessorErrorRelay, ChoiceValue::Model(node)) => {
@@ -586,6 +597,11 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
                 }
             });
         }
+        (ChoiceControl::ProcessorKeySchema, ChoiceValue::Model(node)) => {
+            if let Some(signal) = signals.active_processor() {
+                signal.update(|draft| draft.select_key_schema(&node));
+            }
+        }
         (ChoiceControl::ProcessorInputRelay, ChoiceValue::Model(node)) => {
             if let Some(signal) = signals.active_processor() {
                 signal.update(|draft| draft.select_input(&node));
@@ -693,6 +709,9 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
             | ChoiceControl::ProcessorResource
             | ChoiceControl::ProcessorResourceVersion
             | ChoiceControl::InferencerInputField
+            | ChoiceControl::InferencerStateSchema
+            | ChoiceControl::InferencerStateField
+            | ChoiceControl::InferencerInputStateField
             | ChoiceControl::ProcessorBranchKeyField
             | ChoiceControl::WasmGuestField,
             value,

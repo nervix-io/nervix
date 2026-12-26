@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::FutureExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_execution::{DataKind, Executor};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, RemoteAckRegistration,
 };
@@ -66,6 +67,8 @@ impl RecordWitness {
 
 pub(super) struct CorrelationCase {
     owners: RemoteDispatchRegistry,
+    /// The executor whose relay class the case's records are charged to.
+    executor: Executor,
     model: CorrelationModel,
     /// Which receiver runs the case ended, which the registry and the model both read.
     membership: TestMembership,
@@ -85,16 +88,17 @@ impl CorrelationCase {
             Some(byte) => 1 + usize::from(byte % 4),
             None => 1,
         };
-        let owners = RemoteDispatchRegistry::with_capacity(capacity);
-        assert_eq!(owners.executor.snapshot().data.total_bytes, 0);
+        let owners = RemoteDispatchRegistry::new(capacity);
+        let executor = Executor::default();
+        assert_eq!(executor.snapshot().data.total_bytes, 0);
         // Record storage is transfer work: it may take the total up to Data and the Transfer Extra.
-        let memory_capacity = owners
-            .executor
+        let memory_capacity = executor
             .data_limits()
-            .ceiling(nervix_execution::DataKind::Transfer)
+            .ceiling(DataKind::Transfer)
             .assured("the default Data and Transfer Extra add up to a byte count");
         let mut case = Self {
             owners,
+            executor,
             model: CorrelationModel::new(capacity),
             membership: TestMembership::default(),
             records: Vec::new(),
@@ -160,10 +164,11 @@ impl CorrelationCase {
                 .pop()
                 .assured("single registration prepared exactly one row");
             self.owners
-                .register_ack(receiver, root)
+                .register_ack(&self.executor, receiver, root)
                 .map(|id| vec![Some(id)])
         } else {
-            self.owners.register_acks(receiver, rows.acks)
+            self.owners
+                .register_acks(&self.executor, receiver, rows.acks)
         };
         match (expected, actual) {
             (Some(expected), Ok(actual)) => {
@@ -248,7 +253,6 @@ impl CorrelationCase {
             .checked_sub(reserved)
             .assured("bounded deliveries fit in the room for transfer work");
         let reservation = self
-            .owners
             .executor
             .try_reserve(nervix_execution::DataKind::Transfer, available)
             .assured("this case is the sole owner of the executor's total");
@@ -256,14 +260,14 @@ impl CorrelationCase {
         self.model.refuse(&rows.records);
         let error = self
             .owners
-            .register_acks(Self::node(parameter), rows.acks)
+            .register_acks(&self.executor, Self::node(parameter), rows.acks)
             .expect_err("record storage cannot fit while all of its room is held");
         assert_eq!(
             *error.current_context(),
             RemoteDispatchError::CorrelationMemory
         );
         assert_eq!(
-            self.owners.executor.snapshot().data.total_bytes,
+            self.executor.snapshot().data.total_bytes,
             self.memory_capacity
         );
         drop(reservation);
@@ -378,7 +382,7 @@ impl CorrelationCase {
         assert_eq!(self.owners.deliveries.is_closed(), self.model.closed);
         assert_eq!(self.owners.admissions.is_closed(), self.model.closed);
         assert_eq!(
-            self.owners.executor.snapshot().data.total_bytes,
+            self.executor.snapshot().data.total_bytes,
             self.model
                 .memory(self.bytes_per_row, self.bytes_per_delivery)
         );
@@ -451,7 +455,7 @@ impl CorrelationCase {
                 );
             }
         }
-        assert_eq!(self.owners.executor.snapshot().data.total_bytes, 0);
+        assert_eq!(self.executor.snapshot().data.total_bytes, 0);
         self.shutdown();
         self.assert_matches();
         self.shutdown();

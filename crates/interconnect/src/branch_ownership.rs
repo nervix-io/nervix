@@ -15,6 +15,7 @@ use nervix_models::{
     RemoteBranchKey, Timestamp, Unit,
 };
 use rkyv::{Archive, Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::{InterconnectRequest, PoolClass, RemoteOperationFailure, RequestSubquota};
 
@@ -64,6 +65,9 @@ pub struct BranchDecisionChange {
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
 pub struct BranchTablePublication {
     pub subject: BranchPartitionSubject,
+    /// The revision the changes were made to. A view at any other one missed something, so it
+    /// needs the complete table instead.
+    pub follows: u64,
     pub version: u64,
     pub changes: Vec<BranchDecisionChange>,
 }
@@ -110,6 +114,22 @@ pub enum BranchOwnershipRequest {
         part: NodeUnitRef,
         pending_work: u64,
     },
+    /// A follower asks whether the table it holds is still the owner's. Its node may have been out
+    /// of reach, or stood still, without noticing, so it cannot tell by itself. The owner answers
+    /// once the follower holds its present table, which it sends first to one that missed a change.
+    ConfirmTable {
+        subject: BranchPartitionSubject,
+        /// What the follower holds of the owner's table. One that lost the table it had confirmed,
+        /// as a restarted node has, names none, and the owner could not know that otherwise.
+        held: HeldBranchTable,
+    },
+}
+
+/// What a partition's owner tells one follower. The placements and activity reports that wait for
+/// the owner hold shared command streams meanwhile, on every node. The owner's news travels on
+/// reserved Commands streams, so it never waits for a stream that only its own answer can free.
+#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
+pub enum BranchPublicationRequest {
     /// The owner sends its committed transition to a node's one view of this partition.
     Publish(BranchTablePublication),
     /// The owner asks a follower to fetch its complete table in bounded pages before another
@@ -118,6 +138,51 @@ pub enum BranchOwnershipRequest {
         subject: BranchPartitionSubject,
         version: u64,
     },
+}
+
+impl BranchPublicationRequest {
+    /// The partition whose owner sends this news.
+    pub fn subject(&self) -> &BranchPartitionSubject {
+        match self {
+            Self::Publish(publication) => &publication.subject,
+            Self::ReplaceTable { subject, .. } => subject,
+        }
+    }
+}
+
+/// Why a node answered a question about a partition, or its owner's news, with nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Error, Archive, Serialize, Deserialize)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "the fixed wire response classifies why a node took no part in a partition's \
+                  exchange"
+    )
+)]
+pub enum BranchExchangeRefusal {
+    /// The node could not build the committed graphs and runs none. It owns no partition and
+    /// follows none, whatever the schedule says, and asking again changes nothing until it loads
+    /// its graphs. So whoever asked goes on without it, as without a node that is down.
+    #[error("the node that answered runs no graph")]
+    RunsNoGraph,
+    /// The node runs graphs, and refused or failed this operation.
+    #[error("{0}")]
+    Operation(RemoteOperationFailure),
+}
+
+/// The table a follower holds, as it answers an owner's news and as it asks whether that table is
+/// still the owner's. It names what the follower has rather than what it was sent, so an owner that
+/// reads another revision here knows what is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub struct HeldBranchTable {
+    /// The revision of the asking owner's table, absent when the follower holds none of it.
+    pub version: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
+pub struct BranchPublicationResponse {
+    pub result: Result<HeldBranchTable, BranchExchangeRefusal>,
 }
 
 /// A follower reads one bounded page while it may hold a branch placement request open. Page
@@ -138,9 +203,8 @@ pub enum BranchOwnershipAnswer {
     },
     Withdrawn,
     Reported,
-    Published {
-        version: u64,
-    },
+    /// The follower that asked holds the table the owner had when it answered.
+    TableConfirmed,
     Table {
         version: u64,
         total: u64,
@@ -150,7 +214,7 @@ pub enum BranchOwnershipAnswer {
 
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
 pub struct BranchOwnershipResponse {
-    pub result: Result<BranchOwnershipAnswer, RemoteOperationFailure>,
+    pub result: Result<BranchOwnershipAnswer, BranchExchangeRefusal>,
 }
 
 impl InterconnectRequest for BranchOwnershipRequest {
@@ -158,6 +222,14 @@ impl InterconnectRequest for BranchOwnershipRequest {
 
     const NAME: &'static str = "branch_ownership";
     const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
+}
+
+impl InterconnectRequest for BranchPublicationRequest {
+    type Response = BranchPublicationResponse;
+
+    const NAME: &'static str = "branch_publication";
+    const CLASS: PoolClass = PoolClass::Commands;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::BranchPublication;
 }
 
 impl InterconnectRequest for BranchTablePageRequest {
@@ -170,7 +242,10 @@ impl InterconnectRequest for BranchTablePageRequest {
 
 #[cfg(test)]
 mod properties {
+    use std::num::NonZeroUsize;
+
     use meticulous::{OptionExt as _, ResultExt as _};
+    use nervix_arbitrary::{Arbitrary, Domain};
     use nervix_execution::Executor;
     use nervix_models::{ModelKind, ModelName, NodeRef, RemoteRuntimeField, RemoteRuntimeValue};
 
@@ -183,6 +258,7 @@ mod properties {
         partition: u32,
         value: i64,
         incarnation: u64,
+        follows: u64,
         revision: u64,
         request: u64,
         time: i64,
@@ -201,6 +277,16 @@ mod properties {
                     std::num::NonZeroU64::new(self.epoch.max(1)).assured("positive epoch"),
                 ),
             }
+        }
+
+        fn unit(&self) -> NodeUnitRef {
+            NodeUnitRef::new(
+                NodeRef::new(
+                    ModelKind::Parametrizer,
+                    ModelName::parse("tenants").assured("valid branch"),
+                ),
+                Unit::partition(self.partition),
+            )
         }
 
         fn key(&self) -> RemoteBranchKey {
@@ -231,6 +317,7 @@ mod properties {
             ];
             BranchTablePublication {
                 subject: self.subject(),
+                follows: self.follows,
                 version: self.revision,
                 changes: kinds
                     .into_iter()
@@ -294,16 +381,70 @@ mod properties {
                 part,
                 pending_work: self.pending,
             });
-            requests.push(BranchOwnershipRequest::Publish(self.publication()));
-            requests.push(BranchOwnershipRequest::ReplaceTable {
-                subject: self.subject(),
-                version: self.revision,
-            });
+            for version in [Some(self.revision), None] {
+                requests.push(BranchOwnershipRequest::ConfirmTable {
+                    subject: self.subject(),
+                    held: HeldBranchTable { version },
+                });
+            }
             requests
         }
 
-        fn answers(&self) -> Vec<BranchOwnershipResponse> {
+        fn publications(&self) -> Vec<BranchPublicationRequest> {
             vec![
+                BranchPublicationRequest::Publish(self.publication()),
+                BranchPublicationRequest::ReplaceTable {
+                    subject: self.subject(),
+                    version: self.revision,
+                },
+            ]
+        }
+
+        fn refusals(&self) -> Vec<BranchExchangeRefusal> {
+            let owner = ClusterNodeName::parse("node-1").assured("valid node");
+            let subjects = [
+                RemoteOperationSubject::Entity {
+                    domain: self.subject().domain,
+                    entity: self.unit().node,
+                },
+                RemoteOperationSubject::moving_unit(&self.subject().domain, self.unit(), &owner),
+                RemoteOperationSubject::MovingUnit {
+                    domain: self.subject().domain,
+                    unit: self.unit(),
+                    node: owner,
+                    claimant: Some(ClusterNodeName::parse("node-2").assured("valid node")),
+                },
+            ];
+            let mut refusals = vec![BranchExchangeRefusal::RunsNoGraph];
+            for subject in subjects {
+                refusals.push(BranchExchangeRefusal::Operation(
+                    RemoteOperationFailure::not_ready(subject),
+                ));
+            }
+            refusals
+        }
+
+        fn held_tables(&self) -> Vec<BranchPublicationResponse> {
+            let mut answers = vec![
+                BranchPublicationResponse {
+                    result: Ok(HeldBranchTable {
+                        version: Some(self.revision),
+                    }),
+                },
+                BranchPublicationResponse {
+                    result: Ok(HeldBranchTable { version: None }),
+                },
+            ];
+            for refusal in self.refusals() {
+                answers.push(BranchPublicationResponse {
+                    result: Err(refusal),
+                });
+            }
+            answers
+        }
+
+        fn answers(&self) -> Vec<BranchOwnershipResponse> {
+            let mut answers = vec![
                 BranchOwnershipResponse {
                     result: Ok(BranchOwnershipAnswer::Placed {
                         incarnation: self.incarnation,
@@ -317,9 +458,7 @@ mod properties {
                     result: Ok(BranchOwnershipAnswer::Reported),
                 },
                 BranchOwnershipResponse {
-                    result: Ok(BranchOwnershipAnswer::Published {
-                        version: self.revision,
-                    }),
+                    result: Ok(BranchOwnershipAnswer::TableConfirmed),
                 },
                 BranchOwnershipResponse {
                     result: Ok(BranchOwnershipAnswer::Table {
@@ -332,18 +471,13 @@ mod properties {
                         entries: self.entries(),
                     }),
                 },
-                BranchOwnershipResponse {
-                    result: Err(RemoteOperationFailure::not_ready(
-                        RemoteOperationSubject::Entity {
-                            domain: self.subject().domain,
-                            entity: NodeRef::new(
-                                ModelKind::Parametrizer,
-                                ModelName::parse("tenants").assured("valid branch"),
-                            ),
-                        },
-                    )),
-                },
-            ]
+            ];
+            for refusal in self.refusals() {
+                answers.push(BranchOwnershipResponse {
+                    result: Err(refusal),
+                });
+            }
+            answers
         }
     }
 
@@ -382,6 +516,10 @@ mod properties {
                         nervix_primitives::task::consume_budget().await;
                         assert_round_trip(&executor, PoolClass::Commands, request).await;
                     }
+                    for publication in case.publications() {
+                        nervix_primitives::task::consume_budget().await;
+                        assert_round_trip(&executor, PoolClass::Commands, publication).await;
+                    }
                     assert_round_trip(
                         &executor,
                         PoolClass::Commands,
@@ -396,10 +534,141 @@ mod properties {
                         nervix_primitives::task::consume_budget().await;
                         assert_round_trip(&executor, PoolClass::Commands, answer).await;
                     }
+                    for held in case.held_tables() {
+                        nervix_primitives::task::consume_budget().await;
+                        assert_round_trip(&executor, PoolClass::Commands, held).await;
+                    }
                     let snapshot = executor.snapshot();
                     assert_eq!(snapshot.management_memory.reserved_bytes, 0);
                     assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
                 })
+            });
+    }
+
+    /// Up to four changes a partition's owner made to its table, under keys of every type a field
+    /// can have.
+    fn publication(arbitrary: &mut Arbitrary<'_>) -> BranchPublicationRequest {
+        let subject = BranchPartitionSubject {
+            domain: arbitrary.name(),
+            parametrizer: arbitrary.name(),
+            unit: arbitrary.unit(),
+            epoch: PartitionEpochNumber::FIRST,
+        };
+        let mut changes = Vec::new();
+        for _ in 0..arbitrary.entropy().count(4) {
+            let kind = arbitrary.entropy().pick([
+                BranchDecisionKind::Create,
+                BranchDecisionKind::Keep,
+                BranchDecisionKind::Drain,
+                BranchDecisionKind::Remove,
+            ]);
+            changes.push(BranchDecisionChange {
+                key: arbitrary.remote_branch_key(),
+                incarnation: arbitrary.entropy().any_u64(),
+                kind,
+            });
+        }
+        BranchPublicationRequest::Publish(BranchTablePublication {
+            subject,
+            follows: arbitrary.entropy().any_u64(),
+            version: arbitrary.entropy().any_u64(),
+            changes,
+        })
+    }
+
+    /// One page of a table with up to four branches, under keys of every type a field can have.
+    fn table_page(arbitrary: &mut Arbitrary<'_>) -> BranchOwnershipResponse {
+        let mut entries = Vec::new();
+        for _ in 0..arbitrary.entropy().count(4) {
+            entries.push(BranchTableEntryWire {
+                key: arbitrary.remote_branch_key(),
+                incarnation: arbitrary.entropy().any_u64(),
+                draining: arbitrary.entropy().flag(),
+            });
+        }
+        BranchOwnershipResponse {
+            result: Ok(BranchOwnershipAnswer::Table {
+                version: arbitrary.entropy().any_u64(),
+                total: arbitrary.entropy().any_u64(),
+                entries,
+            }),
+        }
+    }
+
+    /// Cuts `encoded` short or changes up to four of its bytes.
+    fn damage(encoded: &mut Vec<u8>, arbitrary: &mut Arbitrary<'_>) {
+        if arbitrary.entropy().flag() {
+            let kept = arbitrary.entropy().count(encoded.len());
+            encoded.truncate(kept);
+        }
+        let Some(length) = NonZeroUsize::new(encoded.len()) else {
+            return;
+        };
+        for _ in 0..arbitrary.entropy().count(4) {
+            let at = arbitrary.entropy().index(length);
+            encoded[at] = arbitrary.entropy().byte();
+        }
+    }
+
+    /// Reads `message` after its bytes were damaged. The codec refuses it with a typed error or
+    /// reads another message, which it then keeps: a peer that passed it on would send the same
+    /// bytes. The bytes are compared because a damaged number of a key may be no number at all,
+    /// which equals nothing.
+    async fn assert_damage_is_refused_or_read<M: RkyvMessage>(
+        executor: &Executor,
+        message: M,
+        arbitrary: &mut Arbitrary<'_>,
+    ) {
+        let class = PoolClass::Commands;
+        let limit = class.payload_limit(executor);
+        let (mut encoded, _charge) = message
+            .encode_rkyv(executor.clone(), class, limit)
+            .await
+            .assured("a table record of four keys fits its class");
+        damage(&mut encoded, arbitrary);
+        let Ok((read, _charge)) = M::decode_rkyv(executor.clone(), class, encoded).await else {
+            return;
+        };
+        let (sent_on, _charge) = read
+            .encode_rkyv(executor.clone(), class, limit)
+            .await
+            .assured("a message that was read can be sent on");
+        let (read_again, _charge) = M::decode_rkyv(executor.clone(), class, sent_on.clone())
+            .await
+            .assured("the production encoder's message decodes");
+        let (sent_again, _charge) = read_again
+            .encode_rkyv(executor.clone(), class, limit)
+            .await
+            .assured("a message that was read can be sent on");
+        assert_eq!(sent_again, sent_on);
+    }
+
+    #[test]
+    fn bolero_damaged_branch_table_records_fail_typed() {
+        let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("ordinary test runtime builds");
+        bolero::check!()
+            .with_iterations(256)
+            .with_max_len(1024)
+            .for_each(|bytes: &[u8]| {
+                let mut arbitrary = Arbitrary::new(bytes, Domain::Vocabulary);
+                runtime.block_on(async {
+                    let executor = Executor::default();
+                    if arbitrary.entropy().flag() {
+                        let sent = publication(&mut arbitrary);
+                        assert_damage_is_refused_or_read(&executor, sent, &mut arbitrary).await;
+                    } else {
+                        let sent = table_page(&mut arbitrary);
+                        assert_damage_is_refused_or_read(&executor, sent, &mut arbitrary).await;
+                    }
+                    let memory = executor.snapshot().commands_memory;
+                    assert_eq!(
+                        memory.reserved_bytes, 0,
+                        "a refused message gives back the memory it was read into"
+                    );
+                });
             });
     }
 }

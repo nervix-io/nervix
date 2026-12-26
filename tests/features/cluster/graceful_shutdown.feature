@@ -119,6 +119,49 @@ Feature: Graceful shutdown
       kind=junction name=bystander_echo owner=node-1 replicas=- transition_from=node-3 state_recovery=complete
       """
 
+  @shutdown_handoff_busy_gossip
+  Scenario: A stopping owner hands its work over within its drain budget while another task keeps taking the leader's gossip state
+    Given graceful shutdown drain is enabled
+    And shutdown timeout is configured as "30s"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    When leadership is transferred to node "node-1"
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA busy_gossip_event ( id I64 );
+      CREATE RELAY busy_gossip_input SCHEMA busy_gossip_event UNPARAMETRIZED;
+      CREATE RELAY busy_gossip_output SCHEMA busy_gossip_event UNPARAMETRIZED;
+      CREATE JUNCTION busy_gossip_route FROM busy_gossip_input UNPARAMETRIZED
+        TO busy_gossip_output INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION busy_gossip_echo FROM busy_gossip_input UNPARAMETRIZED
+        TO busy_gossip_output INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      RELOCATE RELAY busy_gossip_input ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY busy_gossip_output ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE JUNCTION busy_gossip_route ONTO NODE node-3 IGNORE PREFERENCES;
+      RELOCATE JUNCTION busy_gossip_echo ONTO NODE node-3 IGNORE PREFERENCES;
+      CORDON NODE node-2;
+      """
+    Then node "node-1" eventually reports status containing "kind=junction name=busy_gossip_route owner=node-3"
+    And node "node-1" eventually reports status containing "kind=junction name=busy_gossip_echo owner=node-3"
+    When another task holds the gossip state of node "node-1" for "100ms" at a time
+    And node "node-3" is gracefully stopped
+    Then the last shutdown of node "node-3" reports its moves "Moved"
+    When the gossip state of node "node-1" is left free
+    And these Plexus commands are executed through the client on node "node-1"
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      kind=junction name=busy_gossip_route owner=node-1 replicas=- transition_from=node-3 state_recovery=complete
+      """
+    And the last command output contains
+      """
+      kind=junction name=busy_gossip_echo owner=node-1 replicas=- transition_from=node-3 state_recovery=complete
+      """
+
   Scenario: Graceful shutdown preserves an operator cordon across restart
     Given graceful shutdown drain is enabled
     And the production sticky scheduler is configured
@@ -351,8 +394,9 @@ Feature: Graceful shutdown
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -736,8 +780,9 @@ Feature: Graceful shutdown
           PARAMETRIZED BY by_shutdown_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA shutdown_order_dedup_key (order_id I64);
       CREATE DEDUPLICATOR shutdown_order_dedup FROM shutdown_orders
-        DEDUPLICATE ON input.order_id
+        DEDUPLICATE ON SCHEMA shutdown_order_dedup_key INHERIT order_id
         MAX TIME 10m
         PARAMETRIZED BY by_shutdown_tenant
         TO shutdown_unique_orders
@@ -1683,8 +1728,9 @@ Feature: Graceful shutdown
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_source_txns
         TO deduped
@@ -1864,3 +1910,63 @@ Feature: Graceful shutdown
     When node "node-1" is stopped while timing shutdown
     Then the last cluster operation completes within "60s"
     When the remote relay admission pause for domain "{{domain}}" is released
+
+  # The save of a node that no other node can take work from is woken when the work it waits for
+  # comes to rest, so the node stops within moments of its flush, whatever the cluster commits.
+  @graceful_shutdown_save_answers_on_events
+  Scenario Outline: A node no other node can take work from saves what it holds as soon as its work rests on <cluster_size> nodes
+    Given graceful shutdown drain is enabled
+    And shutdown timeout is configured as "3m"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And ZeroMQ emission endpoint "{{zeromq_emit_addr}}" is observed
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      <cordons>
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA saved_event ( sequence I64, tenant STRING );
+      CREATE WIRE JSON SCHEMA saved_event_wire MODE STRICT ( sequence integer, tenant string );
+      CREATE WIRE JSON CODEC saved_event_codec
+        FROM WIRE SCHEMA saved_event_wire
+        TO SCHEMA saved_event;
+      CREATE RELAY saved_ingested SCHEMA saved_event UNPARAMETRIZED;
+      CREATE RELAY saved_routed SCHEMA saved_event UNPARAMETRIZED;
+      CREATE VHOST edge saved-shutdown-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT saved_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR saved_ingestor
+        FROM saved_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING saved_event_codec
+        TO saved_ingested
+          INHERIT ALL
+          UNPARAMETRIZED
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      CREATE JUNCTION saved_route FROM saved_ingested UNPARAMETRIZED
+        TO saved_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      CREATE ZEROMQ CLIENT saved_sink CONFIG {
+        'addr' = '{{zeromq_emit_addr}}',
+        'bind' = 'false',
+        'max_message_size' = '16777216'
+      };
+      CREATE ZEROMQ PUSH EMITTER saved_output FROM saved_routed
+        TO saved_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING saved_event_codec
+        INHERIT ALL
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      START;
+      """
+    And http payload is posted to node "node-1" with host "saved-shutdown-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":1}
+      """
+    Then the observed broker does not receive a payload within "2s"
+    When node "node-1" is stopped while timing shutdown
+    Then the last cluster operation completes within "15s"
+    And within "5s" the observed broker receives payloads
+      """
+      {"sequence":1,"tenant":"alpha"}
+      """
+
+    Examples:
+      | cluster_size | cordons                                 |
+      | 1            |                                         |
+      | 3            | CORDON NODE node-2; CORDON NODE node-3; |

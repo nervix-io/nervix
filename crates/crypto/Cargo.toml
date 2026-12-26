@@ -14,6 +14,9 @@ workspace = true
 # context and module status on the same module, so the build links that one module. The `fips`
 # features of nervix-server and nervix-cli enable it.
 fips = ["aws-lc-rs/fips", "rustls/fips", "dep:aws-lc-fips-sys"]
+# Test constructors for other crates' tests, such as a sealer that has already sealed up to its
+# invocation limit. Product builds never enable it.
+testing = []
 
 [dependencies]
 aws-lc-fips-sys = { workspace = true, optional = true }
@@ -21,12 +24,14 @@ aws-lc-rs = { workspace = true }
 aws-lc-sys = { workspace = true }
 error-stack = { workspace = true }
 jsonwebtoken = { workspace = true }
+libc = { workspace = true }
 meticulous = { workspace = true }
 nervix-crypto-policy = { workspace = true }
 nervix-primitives = { workspace = true }
 nervix-recovery = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
+signal-hook = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { workspace = true }
 

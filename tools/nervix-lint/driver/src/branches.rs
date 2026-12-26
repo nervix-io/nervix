@@ -31,6 +31,9 @@ enum BranchRole {
 enum Collection {
     Keyed,
     Indexed,
+    /// The parametrizer partition's own collection. Its definition fixes that it holds branches, so
+    /// it has no type argument to tell that from.
+    Branches,
 }
 
 #[derive(Clone, Copy)]
@@ -55,8 +58,7 @@ impl Definition {
             | "imbl::ord::map::GenericOrdMap"
             | "rpds::map::hash_trie_map::HashTrieMap"
             | "rpds::map::red_black_tree_map::RedBlackTreeMap"
-            | "nervix_branches::registry::BranchRegistry"
-            | "nervix_branches::membership::OwnedBranches" => Some(Collection::Keyed),
+            | "nervix_branches::registry::BranchRegistry" => Some(Collection::Keyed),
             "alloc::vec::Vec"
             | "alloc::collections::vec_deque::VecDeque"
             | "alloc::collections::linked_list::LinkedList"
@@ -72,21 +74,28 @@ impl Definition {
             | "rpds::set::red_black_tree_set::RedBlackTreeSet"
             | "slab::Slab"
             | "sorted_vec::SortedVec"
-            | "sorted_vec::SortedSet"
-            | "nervix_branches::membership::BranchPresence"
-            | "nervix_branches::membership::BranchMembership" => Some(Collection::Indexed),
+            | "sorted_vec::SortedSet" => Some(Collection::Indexed),
+            "nervix_server::runtime::parametrizer_partition::linked_branches::LinkedBranches"
+            | "nervix_lint_fixtures::branch_ownership::LinkedBranches" => {
+                Some(Collection::Branches)
+            }
             _ => None,
         };
         let branch = match path {
             "nervix_server::runtime::branch_key::BranchKey"
             | "nervix_server::runtime::branch_key::BranchScope"
+            | "nervix_server::runtime::branch_key_order::BranchSortKey"
+            | "nervix_server::runtime::branch_key_order::OrderedBranchKey"
+            | "nervix_server::runtime::parametrizer_partition::walk::WalkedBranch"
             | "nervix_server::metrics::LiveBranchMetricKey"
             | "nervix_server::runtime::backup_state::BranchStateIdentity"
             | "nervix_server::runtime::state_store::RuntimeStatePlacement"
             | "nervix_models::quiesce::impact::BranchKeyFingerprint"
             | "nervix_models::remote_branch_key::BranchKeyFields"
             | "nervix_models::remote_branch_key::InheritedBranchKeyFields"
+            | "nervix_models::state_table_position::BranchKeyPosition"
             | "nervix_lint_fixtures::BranchKey"
+            | "nervix_lint_fixtures::BranchSortKey"
             | "nervix_lint_fixtures::BranchIncarnation" => Some(BranchRole::Key),
             "nervix_server::runtime::branch_runtime::BranchRuntime"
             | "nervix_server::runtime::generator::GeneratorBranchTaskState"
@@ -164,8 +173,9 @@ impl BranchRules {
             .then(|| (name.to_string(), syntax.span))
     }
 
-    /// The three declarations assigned to the parametrizer partition. The mechanism's generic
-    /// type is still diagnosable when instantiated outside its designated owner.
+    /// The declarations assigned to the parametrizer partition: its registry, the table it
+    /// publishes, each node's view of that table, and the two maps that link a table's branches.
+    /// The type of each is still diagnosable outside its designated owner.
     fn partition_storage(cx: &LateContext<'_>, field: &FieldDef<'_>) -> bool {
         let owner = definition_path(cx.tcx, cx.tcx.parent(field.def_id.to_def_id()));
         matches!(
@@ -175,13 +185,17 @@ impl BranchRules {
                     | "nervix_lint_fixtures::branch_ownership::ParametrizerPartition",
                 "registry"
             ) | (
-                "nervix_server::runtime::parametrizer_partition::BranchTable"
+                "nervix_server::runtime::parametrizer_partition::table::BranchTable"
                     | "nervix_lint_fixtures::branch_ownership::BranchTable",
                 "branches"
             ) | (
-                "nervix_server::runtime::parametrizer_partition::BranchTableView"
+                "nervix_server::runtime::parametrizer_partition::table::BranchTableView"
                     | "nervix_lint_fixtures::branch_ownership::BranchTableView",
                 "branches"
+            ) | (
+                "nervix_server::runtime::parametrizer_partition::linked_branches::LinkedBranches"
+                    | "nervix_lint_fixtures::branch_ownership::LinkedBranches",
+                "entries" | "sorted"
             )
         )
     }
@@ -464,11 +478,16 @@ impl BranchRules {
                     return false;
                 }
                 if let Some(collection) = definition.collection {
-                    let first = arguments.type_at(0);
                     let first_is_branch = match collection {
-                        Collection::Keyed => self.branch_key(cx, first, &mut HashSet::new()),
-                        Collection::Indexed => self.branch_element(cx, first, &mut HashSet::new()),
+                        Collection::Branches => return true,
+                        Collection::Keyed => {
+                            self.branch_key(cx, arguments.type_at(0), &mut HashSet::new())
+                        }
+                        Collection::Indexed => {
+                            self.branch_element(cx, arguments.type_at(0), &mut HashSet::new())
+                        }
                     };
+                    let first = arguments.type_at(0);
                     if first_is_branch || self.holds_branch_collection(cx, first, visited) {
                         return true;
                     }

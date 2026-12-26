@@ -53,6 +53,7 @@ use arrow_buffer::{
     ArrowNativeType, BooleanBuffer, Buffer, NullBuffer, ScalarBuffer,
     bit_iterator::BitIndexIterator,
 };
+use meticulous::OptionExt as _;
 use nervix_approx_into::ApproxInto as _;
 use nervix_simd_kernels::{
     CheckedArithmetic, CheckedLanes, ConstantDivision, DivisionLane, FlagPacker, LaneOperands,
@@ -63,7 +64,7 @@ use crate::{
     batch::TypedArray,
     error::{DivisionOperation, FloatOperation, IntegerOperation, SideErrorReason},
     operand::Operand,
-    semantics::{ClassifiedFloat, FloatClass},
+    semantics::{ClassifiedFloat, Equality, FloatClass},
 };
 
 mod bitwise;
@@ -288,6 +289,12 @@ impl<N: Copy + Default> Lanes<N> {
         }
     }
 
+    /// Lanes a caller computed one at a time, such as values read from text: each lane's value and
+    /// whether its operation failed.
+    pub(crate) fn from_values(values: Vec<N>, failed: BooleanBuffer) -> Self {
+        Self { values, failed }
+    }
+
     fn new(values: Vec<N>, words: Vec<u64>) -> Self {
         let lanes = values.len();
         Self {
@@ -359,10 +366,60 @@ pub(crate) struct Checked<T: ArrowPrimitiveType> {
 impl<T: ArrowPrimitiveType> Checked<T> {
     /// The result of an operation whose scalar operand is null: every lane is null, and no lane
     /// failed because no lane had a value to operate on.
-    fn all_null(lanes: usize) -> Self {
+    pub(crate) fn all_null(lanes: usize) -> Self {
         Self {
             column: PrimitiveArray::new_null(lanes),
             failed: FailedLanes(None),
+        }
+    }
+
+    /// Applies `lane` to every value of `input`. A lane without a result fails, and a null lane is
+    /// not computed.
+    pub(crate) fn of_values<I: ArrowPrimitiveType>(
+        input: &PrimitiveArray<I>,
+        mut lane: impl FnMut(I::Native) -> Option<T::Native>,
+    ) -> Self {
+        let lane = |value| checked_lane(lane(value));
+        let lanes = match input.nulls() {
+            Some(valid) => Lanes::unary_valid(input.values(), valid, lane),
+            None => Lanes::unary(input.values(), lane),
+        };
+        Self::from_lanes(lanes, input.nulls().cloned())
+    }
+
+    /// Applies `lane` to the operands of every lane of a binary operation, which may be stored in
+    /// different types. A lane without a result fails, and a lane with a null operand is not
+    /// computed. A scalar operand is read once.
+    pub(crate) fn of_pairs<L: ArrowPrimitiveType, R: ArrowPrimitiveType>(
+        left: Operand<'_, PrimitiveArray<L>>,
+        right: Operand<'_, PrimitiveArray<R>>,
+        mut lane: impl FnMut(L::Native, R::Native) -> Option<T::Native>,
+    ) -> Self {
+        match (left, right) {
+            (Operand::Scalar(scalar), Operand::Column(column)) => {
+                if scalar.is_null(0) {
+                    return Self::all_null(column.len());
+                }
+                let left = scalar.value(0);
+                Self::of_values(column, |right| lane(left, right))
+            }
+            (Operand::Column(column), Operand::Scalar(scalar)) => {
+                if scalar.is_null(0) {
+                    return Self::all_null(column.len());
+                }
+                let right = scalar.value(0);
+                Self::of_values(column, |left| lane(left, right))
+            }
+            (Operand::Column(left), Operand::Column(right))
+            | (Operand::Scalar(left), Operand::Scalar(right)) => {
+                let nulls = NullBuffer::union(left.nulls(), right.nulls());
+                let lane = |left, right| checked_lane(lane(left, right));
+                let lanes = match &nulls {
+                    Some(valid) => Lanes::binary_valid(left.values(), right.values(), valid, lane),
+                    None => Lanes::binary(left.values(), right.values(), lane),
+                };
+                Self::from_lanes(lanes, nulls)
+            }
         }
     }
 
@@ -389,6 +446,15 @@ impl<T: ArrowPrimitiveType> Checked<T> {
     }
 }
 
+/// A lane whose operation has a result only where it succeeds, as the value and the failure the lane
+/// loops store.
+fn checked_lane<N: Default>(result: Option<N>) -> (N, bool) {
+    match result {
+        Some(value) => (value, false),
+        None => (N::default(), true),
+    }
+}
+
 /// The lanes of one batch whose checked operation failed. It holds no bitmap when no lane failed,
 /// which is the common case and costs no allocation.
 pub(crate) struct FailedLanes(Option<BooleanBuffer>);
@@ -411,6 +477,11 @@ impl FailedLanes {
             return None;
         }
         Some(failed)
+    }
+
+    /// The failed lanes as a bitmap, or `None` when no lane failed.
+    pub(crate) fn into_bitmap(self) -> Option<BooleanBuffer> {
+        self.0
     }
 
     /// Every failed lane, in ascending order.
@@ -766,6 +837,9 @@ pub(crate) trait CheckedFloat:
     /// Rounds to the nearest integer, with halves rounded away from zero.
     fn rounded_half_away(self) -> Self;
 
+    /// Rounds to the nearest integer, with halves rounded to the even one.
+    fn rounded_half_to_even(self) -> Self;
+
     /// Rounds toward zero, which keeps the sign of a result that is zero.
     fn rounded_toward_zero(self) -> Self;
 
@@ -796,6 +870,10 @@ macro_rules! checked_float {
 
                 fn rounded_half_away(self) -> Self {
                     self.round()
+                }
+
+                fn rounded_half_to_even(self) -> Self {
+                    self.round_ties_even()
                 }
 
                 fn rounded_toward_zero(self) -> Self {
@@ -941,12 +1019,22 @@ impl FloatClass {
     }
 }
 
+/// Where a builtin that rounds to the nearest value sends one exactly halfway between two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Halves {
+    /// Away from zero, as `round` does.
+    AwayFromZero,
+    /// To the neighbour whose last digit is even, as `round_half_even` does.
+    ToEven,
+}
+
 /// A builtin that rounds to an integral value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rounding {
     Ceil,
     Floor,
-    Round,
+    /// `round` or `round_half_even`.
+    Nearest(Halves),
     Trunc,
 }
 
@@ -963,8 +1051,11 @@ impl Rounding {
             Self::Floor => Lanes::unary(values, |value: T::Native| {
                 value.rounded_down().finite_lane()
             }),
-            Self::Round => Lanes::unary(values, |value: T::Native| {
+            Self::Nearest(Halves::AwayFromZero) => Lanes::unary(values, |value: T::Native| {
                 value.rounded_half_away().finite_lane()
+            }),
+            Self::Nearest(Halves::ToEven) => Lanes::unary(values, |value: T::Native| {
+                value.rounded_half_to_even().finite_lane()
             }),
             Self::Trunc => Lanes::unary(values, |value: T::Native| {
                 value.rounded_toward_zero().finite_lane()
@@ -979,7 +1070,8 @@ impl Rounding {
         let operation = match self {
             Self::Ceil => FloatOperation::Ceil,
             Self::Floor => FloatOperation::Floor,
-            Self::Round => FloatOperation::Round,
+            Self::Nearest(Halves::AwayFromZero) => FloatOperation::Round,
+            Self::Nearest(Halves::ToEven) => FloatOperation::RoundHalfEven,
             Self::Trunc => FloatOperation::Trunc,
         };
         SideErrorReason::NonFiniteResult(operation)
@@ -998,14 +1090,21 @@ pub(crate) enum Comparison {
 }
 
 impl Comparison {
+    pub(crate) const fn for_equality(equality: Equality) -> Self {
+        match equality {
+            Equality::Equal => Self::Eq,
+            Equality::Unequal => Self::NotEq,
+        }
+    }
+
     /// Compares two numeric operands lane by lane.
     ///
     /// Floats compare by IEEE 754: NaN is unequal to every value including itself, every ordering
     /// comparison with NaN is false, and `0.0` equals `-0.0`. The Arrow comparison kernels order
     /// floats by the IEEE 754 total order instead, so numeric comparison packs the operator's own
     /// result into the bitmap, the same vectorized loop those kernels use. A scalar operand is
-    /// read once and compared against every lane of the column, and a null scalar makes every
-    /// lane null.
+    /// read once and compared against every lane of the column. Equality uses the validity
+    /// bitmaps to decide rows with null operands, while ordering propagates nulls.
     pub(crate) fn evaluate<T>(
         self,
         left: Operand<'_, PrimitiveArray<T>>,
@@ -1018,23 +1117,23 @@ impl Comparison {
         match (left, right) {
             (Operand::Scalar(scalar), Operand::Column(column)) => {
                 if scalar.is_null(0) {
-                    return BooleanArray::new_null(column.len());
+                    return self.with_null_scalar(column);
                 }
                 let value = scalar.value(0);
                 let lanes = column.len();
                 let column_values = &column.values()[..lanes];
                 let results = self.collect(lanes, |lane| (value, column_values[lane]));
-                BooleanArray::new(results, column.nulls().cloned())
+                self.with_validity(results, column.nulls(), None)
             }
             (Operand::Column(column), Operand::Scalar(scalar)) => {
                 if scalar.is_null(0) {
-                    return BooleanArray::new_null(column.len());
+                    return self.with_null_scalar(column);
                 }
                 let value = scalar.value(0);
                 let lanes = column.len();
                 let column_values = &column.values()[..lanes];
                 let results = self.collect(lanes, |lane| (column_values[lane], value));
-                BooleanArray::new(results, column.nulls().cloned())
+                self.with_validity(results, column.nulls(), None)
             }
             (Operand::Column(left), Operand::Column(right))
             | (Operand::Scalar(left), Operand::Scalar(right)) => {
@@ -1042,9 +1141,78 @@ impl Comparison {
                 let left_values = &left.values()[..lanes];
                 let right_values = &right.values()[..lanes];
                 let results = self.collect(lanes, |lane| (left_values[lane], right_values[lane]));
-                BooleanArray::new(results, NullBuffer::union(left.nulls(), right.nulls()))
+                self.with_validity(results, left.nulls(), right.nulls())
             }
         }
+    }
+
+    fn with_null_scalar(self, column: &dyn Array) -> BooleanArray {
+        let len = column.len();
+        let result = match (self, column.nulls()) {
+            (Self::Eq, Some(validity)) => !validity.inner(),
+            (Self::NotEq, Some(validity)) => validity.inner().clone(),
+            (Self::Eq, None) => BooleanBuffer::new_unset(len),
+            (Self::NotEq, None) => BooleanBuffer::new_set(len),
+            _ => return BooleanArray::new_null(len),
+        };
+        BooleanArray::new(result, None)
+    }
+
+    fn with_validity(
+        self,
+        values: BooleanBuffer,
+        left: Option<&NullBuffer>,
+        right: Option<&NullBuffer>,
+    ) -> BooleanArray {
+        let unequal = match self {
+            Self::Eq => false,
+            Self::NotEq => true,
+            _ => return BooleanArray::new(values, NullBuffer::union(left, right)),
+        };
+        let left = left.filter(|validity| validity.null_count() != 0);
+        let right = right.filter(|validity| validity.null_count() != 0);
+        let len = values.len();
+        let result = match (left, right) {
+            (None, None) => values,
+            (Some(validity), None) | (None, Some(validity)) => {
+                // Only one side can be missing. Those rows compare unequal.
+                BooleanBuffer::from_bitwise_binary_op(
+                    values.values(),
+                    values.offset(),
+                    validity.validity(),
+                    validity.offset(),
+                    len,
+                    |values, present| {
+                        if unequal {
+                            values | !present
+                        } else {
+                            values & present
+                        }
+                    },
+                )
+            }
+            (Some(left), Some(right)) => {
+                let left = left.inner().bit_chunks().iter_padded();
+                let right = right.inner().bit_chunks().iter_padded();
+                let mut value_words = values.bit_chunks().iter_padded();
+                let bits: Buffer = left
+                    .zip(right)
+                    .map(|(left, right)| {
+                        let values = value_words.next().assured(
+                            "the comparison and both validity bitmaps cover the same rows",
+                        );
+                        let present = left & right;
+                        if unequal {
+                            (values & present) | (left ^ right)
+                        } else {
+                            (values & present) | !(left | right)
+                        }
+                    })
+                    .collect();
+                BooleanBuffer::new(bits, 0, len)
+            }
+        };
+        BooleanArray::new(result, None)
     }
 
     /// Packs this comparison of the operand pair `operands` yields for each lane into a bitmap.
@@ -1148,6 +1316,8 @@ impl F64Operand {
             | TypedArray::Binary(_)
             | TypedArray::Datetime(_)
             | TypedArray::Duration(_)
+            | TypedArray::Decimal128(_)
+            | TypedArray::Decimal256(_)
             | TypedArray::Generic(_)
             | TypedArray::Uninitialized { .. } => None,
         }

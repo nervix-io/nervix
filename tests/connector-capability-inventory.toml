@@ -249,6 +249,24 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "ON RESPONSE <statuses>"
+entity = "HTTP REQUEST INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/http_client_ingestion.feature", scenario = "A poll the ON RESPONSE arms refuse reaches the ingestor's own error arms with its status and body on <cluster_size> nodes" },
+  { feature = "tests/features/runtime/http_client_ingestion.feature", scenario = "A poll the ON RESPONSE arms call OK is decoded whatever its status on <cluster_size> nodes" },
+  { feature = "tests/features/runtime/http_client_ingestion.feature", scenario = "A poll the ON RESPONSE arms call MISCONFIGURED is shown as misconfigured until the endpoint accepts it on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "ON RESPONSE WHERE JAQ"
+entity = "HTTP REQUEST INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "A poll whose body says it failed raises the service's own code on the ingestor's arms, and one that succeeded is decoded on <cluster_size> nodes" },
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "A poll answered with a body <case> raises a <class> error on the ingestor's arms and polls again on schedule on <cluster_size> nodes" },
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "A poll whose body the arms call <outcome> shows the service's own code and polls again on <cluster_size> nodes" },
+]
+
+[[capability]]
 capability = "metadata.status"
 entity = "HTTP REQUEST INGESTOR"
 scenarios = [
@@ -718,6 +736,7 @@ entity = "MYSQL TABLE EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/mysql_emission.feature", scenario = "MySQL emitter handles insert conflicts with <conflict_action>" },
   { feature = "tests/features/runtime/mysql_declarations.feature", scenario = "MySQL declarations preserve qualified names and conflict choices on <nodes> nodes" },
+  { feature = "tests/features/runtime/sql_decimal_emission.feature", scenario = "<database> writes exact decimal values and JSON text, and refuses rows beyond the column's digits" },
 ]
 
 [[capability]]
@@ -1019,6 +1038,7 @@ capability = "ON CONFLICT DO UPDATE"
 entity = "POSTGRES TABLE EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/postgres_emission.feature", scenario = "Postgres emitter handles insert conflicts with <conflict_action>" },
+  { feature = "tests/features/runtime/sql_decimal_emission.feature", scenario = "PostgreSQL writes exact numeric values and arrays, and refuses rows beyond the column's digits" },
 ]
 
 [[capability]]
@@ -1916,6 +1936,13 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "STALLED PEER handshake_timeout_ms"
+entity = "ZEROMQ PULL INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/zeromq_ingestion.feature", scenario = "A listening ZeroMQ ingestor closes a peer that never completes its handshake at handshake_timeout_ms and keeps receiving from its other peers" },
+]
+
+[[capability]]
 capability = "BATCH"
 entity = "ZEROMQ PUSH EMITTER"
 scenarios = [
@@ -1936,6 +1963,13 @@ entity = "ZEROMQ PUSH EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/stalled_peers.feature", scenario = "A ZeroMQ emitter whose peer never answers its handshake is reported within connect_timeout_ms" },
   { feature = "tests/features/runtime/zeromq_emission.feature", scenario = "A connect-mode ZeroMQ emitter whose peer never accepts is reported within connect_timeout_ms and delivers once the peer appears" },
+]
+
+[[capability]]
+capability = "STALLED PEER handshake_timeout_ms"
+entity = "ZEROMQ PUSH EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/zeromq_emission.feature", scenario = "A listening ZeroMQ emitter closes a peer that never completes its handshake at handshake_timeout_ms and keeps sending to its other peers" },
 ]
 
 [[capability]]
@@ -2660,6 +2694,7 @@ entity = "HTTP REQUEST EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/http_emitter_responses.feature", scenario = "HTTP terminal response <status> rejects only its record" },
   { feature = "tests/features/runtime/emitter_give_up.feature", scenario = "An HTTP emitter that cannot reach its destination for longer than GIVE UP AFTER fails exactly the rows it did not deliver" },
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "A record given up on carries the code its answers' bodies named on <cluster_size> nodes" },
 ]
 
 [[capability]]
@@ -2777,4 +2812,58 @@ entity = "SQS QUEUE EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/sqs_emission.feature", scenario = "An SQS emitter whose queue is deleted gives up its row with the queue service's error code" },
   { feature = "tests/features/runtime/sqs_emission.feature", scenario = "The queue service's refusal of one message rejects its row identically under SEND SINGLE and SEND BATCH" },
+]
+
+[[capability]]
+capability = "ON RESPONSE <statuses>"
+entity = "HTTP REQUEST EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/http_emitter_responses.feature", scenario = "A status the ON RESPONSE arms call OK delivers its record" },
+  { feature = "tests/features/runtime/http_emitter_responses.feature", scenario = "A status the ON RESPONSE arms refuse rejects only its record" },
+  { feature = "tests/features/runtime/http_emitter_responses.feature", scenario = "A status the ON RESPONSE arms call <outcome> keeps its record until the endpoint accepts it" },
+]
+
+[[capability]]
+capability = "ON RESPONSE WHERE JAQ"
+entity = "HTTP REQUEST EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "An answer whose body says the request failed refuses its record with the service's own code on <cluster_size> nodes" },
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "An answer whose body the arms call <outcome> keeps its record and shows the service's own code on <cluster_size> nodes" },
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "An answer whose body is <case> refuses its record as <class> on <cluster_size> nodes" },
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "The arms test a <format> body on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "STALLED PEER idle_timeout_ms"
+entity = "HTTP REQUEST EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "An HTTP emitter whose endpoint falls silent partway through the body its arms read is reported within idle_timeout_ms on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "LABELS"
+entity = "PROMETHEUS EXPOSITION EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/prometheus_exposition_emitter.feature", scenario = "Counter and gauge series are served on the owning node and empty on non-owners on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "MAX SERIES"
+entity = "PROMETHEUS EXPOSITION EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/prometheus_exposition_emitter.feature", scenario = "MAX SERIES and negative counter increments are reported as message errors on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "METRIC COUNTER"
+entity = "PROMETHEUS EXPOSITION EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/prometheus_exposition_emitter.feature", scenario = "Counter and gauge series are served on the owning node and empty on non-owners on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "METRIC GAUGE"
+entity = "PROMETHEUS EXPOSITION EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/prometheus_exposition_emitter.feature", scenario = "Counter and gauge series are served on the owning node and empty on non-owners on <cluster_size> nodes" },
 ]

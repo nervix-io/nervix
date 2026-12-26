@@ -4,14 +4,13 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Running each heavy step a command or the unit's own schedule starts on a task of
-//!   its own (a checkpoint's visit of every branch, a WASM reset's preparation and the
-//!   confirmations its commit waits for, a claimant's release or forget of a key, and the branch
-//!   stops of an expiry scan or of an eviction to the branch limit), what each step holds while it
-//!   runs and what it reports once it ends; for a checkpoint, an expiry and an eviction, also
-//!   marking the branches the step changes in the unit's branch list and applying its result.
+//!   its own (a checkpoint's visit of every branch, a WASM reset's preparation, a claimant's
+//!   release or forget of a key, the release of a key at rest, and the branch stops of an expiry
+//!   scan or of an eviction to the branch limit), what each step holds while it runs and what it
+//!   reports once it ends; for a checkpoint, an expiry and an eviction, also marking the branches
+//!   the step changes in the unit's branch list and applying its result.
 //! - **Depends on.** Processor branch tasks and their stop, the unit's branch list, the WASM
-//!   reset's fresh guests and initial checkpoints, partition-move checkpoint descriptors and the
-//!   branch lifecycle's replica confirmation.
+//!   reset's fresh guests and partition-move checkpoint descriptors.
 //! - **Must not know.** The unit's input or how its commands arrive: the supervisor starts each
 //!   step, hands its result back here or to the step's owner, and answers the command that started
 //!   it.
@@ -31,24 +30,26 @@
 use std::future::Future;
 
 use nervix_interconnect::{PartitionClaimOutcome, RemoteOperationFailure};
-use nervix_primitives::task::AbortOnDropHandle;
+use nervix_primitives::task::{AbortOnDropHandle, Cancelled};
 
 use super::{
-    processor_branch_task::*,
-    processor_partition_moves::ReleasedProcessorBranch,
-    processor_wasm_state_reset::{ConfirmedReset, PreparedReset},
-    *,
+    partition_holdings::HolderReply, processor_branch_task::*,
+    processor_partition_moves::ReleasedProcessorBranch, processor_wasm_state_reset::PreparedReset,
+    stored_revision::StoredRevision, *,
 };
 
 /// The heavy steps of one processor unit that run on tasks of their own: at most one that needs
-/// the whole unit or a WASM reset's scope, and at most one that changes single branches.
+/// the whole unit or a WASM reset's scope, at most one that changes single branches, and at most
+/// one release of a key at rest.
 ///
-/// A step of each kind runs beside one of the other as long as they hold different branches, so
-/// a claimant's release of a key is answered while a reset of other branches prepares. A step that
-/// needs the whole unit runs alone.
+/// A step of each kind runs beside the others as long as they hold different branches, so
+/// a claimant's release of a key is answered while a reset of other branches prepares, and a
+/// release that input waits for never waits for one that nothing waits for. A step that needs the
+/// whole unit runs alone.
 pub(super) struct UnitSteps {
     unit: Option<RunningStep>,
     branches: Option<RunningStep>,
+    at_rest: Option<RunningStep>,
 }
 
 /// One step on its task, and what it holds while it runs.
@@ -63,8 +64,7 @@ pub(super) enum StepReach {
     /// A checkpoint visits every branch, so nothing else changes the branches while it runs and
     /// the unit takes no input.
     WholeUnit,
-    /// A WASM reset's preparation or the confirmations of its commit own the branches the reset's
-    /// scope selects.
+    /// A WASM reset's preparation owns the branches the reset's scope selects.
     Reset(WasmStateResetScope),
     /// An eviction to the branch limit stops the branches it marked, and the unit takes no input
     /// until they have stopped, as it held its input while it evicted them before.
@@ -88,7 +88,6 @@ impl StepReach {
 pub(super) enum StepDone {
     Checkpointed(Checkpointed),
     Prepared(PreparedReset),
-    Confirmed(ConfirmedReset),
     Released(Released),
     Forgotten(Forgotten),
     Stopped(Stopped),
@@ -111,14 +110,14 @@ pub(super) struct Released {
     pub(super) branch: ChangingBranch,
     /// The domain time the release was asked at, from which a released slot's expiry counts.
     pub(super) asked_at: Timestamp,
-    pub(super) response: oneshot::Sender<Result<PartitionClaimOutcome, RemoteOperationFailure>>,
+    pub(super) response: HolderReply<PartitionClaimOutcome>,
     pub(super) outcome: Result<ReleasedProcessorBranch, RemoteOperationFailure>,
 }
 
 /// A claimant's forget of one key whose branch ran here again.
 pub(super) struct Forgotten {
     pub(super) branch: ChangingBranch,
-    pub(super) response: oneshot::Sender<Result<PartitionClaimOutcome, RemoteOperationFailure>>,
+    pub(super) response: HolderReply<StoredRevision>,
 }
 
 /// The stops of an expiry scan or of an eviction to the branch limit.
@@ -162,12 +161,13 @@ impl UnitSteps {
         Self {
             unit: None,
             branches: None,
+            at_rest: None,
         }
     }
 
     /// Whether no step runs.
     pub(super) fn is_idle(&self) -> bool {
-        self.unit.is_none() && self.branches.is_none()
+        self.unit.is_none() && !self.branch_step_runs()
     }
 
     /// Whether a step that needs the whole unit or a reset's scope runs.
@@ -175,9 +175,20 @@ impl UnitSteps {
         self.unit.is_some()
     }
 
-    /// Whether a step that changes single branches runs.
+    /// Whether a step that changes single branches runs, the release of a key at rest included.
     pub(super) fn branch_step_runs(&self) -> bool {
-        self.branches.is_some()
+        self.branches.is_some() || self.at_rest.is_some()
+    }
+
+    /// Whether a further step that changes single branches can start: a claimant's release or
+    /// forget, an expiry or an eviction.
+    pub(super) fn takes_branch_step(&self) -> bool {
+        self.branches.is_none()
+    }
+
+    /// Whether the release of a further key at rest can start.
+    pub(super) fn takes_release_at_rest(&self) -> bool {
+        self.at_rest.is_none()
     }
 
     /// Whether a running step holds the unit's input back.
@@ -245,38 +256,54 @@ impl UnitSteps {
         self.branches = Some(RunningStep::start(reach, step));
     }
 
+    /// Runs the release of a key at rest on a task of its own. It holds nothing but that key's
+    /// branch.
+    pub(super) fn start_release_at_rest(
+        &mut self,
+        step: impl Future<Output = StepDone> + Send + 'static,
+    ) {
+        debug_assert!(
+            self.at_rest.is_none(),
+            "one key at rest is released at a time"
+        );
+        self.at_rest = Some(RunningStep::start(StepReach::Branches, step));
+    }
+
     /// What the next step to end reports, or nothing once the runtime ended the step's task as it
     /// shut down. Pending while no step runs.
     ///
     /// A panic in a step resumes here, as it would have in the supervisor had it run the step
     /// itself.
     pub(super) async fn next_done(&mut self) -> Option<StepDone> {
-        let Self { unit, branches } = self;
-        // Each lane reports its step once, so a fixed order starves neither and draws no random
+        let Self {
+            unit,
+            branches,
+            at_rest,
+        } = self;
+        // Each lane reports its step once, so a fixed order starves none and draws no random
         // choice.
         let (lane, ended) = nervix_primitives::select! {
             biased;
             ended = RunningStep::ended(unit) => (Lane::Unit, ended),
             ended = RunningStep::ended(branches) => (Lane::Branches, ended),
+            ended = RunningStep::ended(at_rest) => (Lane::AtRest, ended),
         };
         match lane {
             Lane::Unit => *unit = None,
             Lane::Branches => *branches = None,
+            Lane::AtRest => *at_rest = None,
         }
-        match ended {
-            Ok(done) => Some(done),
-            Err(ended) => match ended.try_into_panic() {
-                Ok(panic) => std::panic::resume_unwind(panic),
-                Err(_cancelled) => None,
-            },
-        }
+        // A cancelled step has no outcome; a step's panic never arrives here, since its join
+        // re-raises it.
+        ended.ok()
     }
 }
 
-/// Which of a unit's two step slots a step ran in.
+/// Which of a unit's step slots a step ran in.
 enum Lane {
     Unit,
     Branches,
+    AtRest,
 }
 
 impl RunningStep {
@@ -288,9 +315,7 @@ impl RunningStep {
     }
 
     /// The end of the step in `slot`, pending while the slot is empty.
-    async fn ended(
-        slot: &mut Option<Self>,
-    ) -> Result<StepDone, nervix_primitives::task::JoinError> {
+    async fn ended(slot: &mut Option<Self>) -> Result<StepDone, Cancelled> {
         match slot {
             Some(step) => (&mut step.task).await,
             None => std::future::pending().await,
@@ -341,12 +366,17 @@ async fn visit_for_checkpoint(
     Ok(())
 }
 
-/// Stops `branches` one after another by evicting each, and reports them.
+/// Stops `branches` one after another, because the lifetime of each ended, and reports them.
+///
+/// A branch that owes a result sends it first, and waits for its relay to take it. Nothing waits for
+/// that once `course` says that the whole unit is dropped: the deliveries of the branches this stops
+/// then end where they wait.
 pub(super) async fn stop_branches(
     domain: DomainName,
     processor: ModelName,
     cause: LeaveCause,
     branches: Vec<ChangingBranch>,
+    mut course: watch::Receiver<UnitCourse>,
     wait: TaskStopWait,
 ) -> StepDone {
     for branch in &branches {
@@ -354,7 +384,7 @@ pub(super) async fn stop_branches(
         let Some(task) = branch.slot.live() else {
             continue;
         };
-        nervix_primitives::expect_lint!(
+        let stopping = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "the eviction transition ends its exact retained branch task lifetime",
             stop_processor_branch_task(
@@ -362,11 +392,19 @@ pub(super) async fn stop_branches(
                 processor.clone(),
                 &branch.key,
                 task,
-                ProcessorBranchStopMode::Evict,
+                task.stop_after_removal(),
                 wait
             )
-        )
-        .await;
+        );
+        let mut stopping = std::pin::pin!(stopping);
+        nervix_primitives::select! {
+            biased;
+            () = &mut stopping => {}
+            () = UnitCourse::until_dropped(&mut course) => {
+                task.delivery_lifetime.cancel();
+                stopping.await;
+            }
+        }
     }
     StepDone::Stopped(Stopped { cause, branches })
 }
@@ -412,6 +450,7 @@ fn checkpointed_lifecycle(
     let payload = encode_branch_lru_snapshot(&instances.snapshot_entries())
         .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
     Ok(PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm: instances.version(),
         payload,
     })
@@ -466,14 +505,16 @@ pub(super) fn begin_eviction(
     true
 }
 
-/// Stop exactly the local handles whose lifetime the partition owner removed or replaced.
+/// Stop exactly the local handles whose lifetime the partition owner removed or replaced. Returns
+/// how many of those branches a restore had continued from a copy, without any list of branches
+/// known to have named them since.
 pub(super) fn begin_owner_removals(
     context: &ProcessorRuntimeContext,
     template: &Arc<BranchTemplate>,
     keys: impl IntoIterator<Item = Option<BranchKey>>,
     instances: &mut ProcessorBranches,
     steps: &mut UnitSteps,
-) {
+) -> usize {
     begin_branch_stops(
         context,
         template,
@@ -481,7 +522,7 @@ pub(super) fn begin_owner_removals(
         keys,
         instances,
         steps,
-    );
+    )
 }
 
 /// Whether the unit holds more branches than its limit, counting no branch a step is changing.
@@ -523,7 +564,7 @@ fn begin_branch_stops(
     keys: impl IntoIterator<Item = Option<BranchKey>>,
     instances: &mut ProcessorBranches,
     steps: &mut UnitSteps,
-) {
+) -> usize {
     let mut stopping = Vec::new();
     for key in keys {
         let Some(slot) = instances.get(&key) else {
@@ -543,14 +584,34 @@ fn begin_branch_stops(
             instances.replace_state(&key, ProcessorBranchSlot::Changing);
             stopping.push(ChangingBranch { key, slot });
         } else {
-            // A released slot holds no running branch, so it leaves at once.
+            // A released slot holds no running branch, so it leaves at once, and no task of it ends
+            // here to empty the state it kept for its claimant.
             instances.remove(&key);
+            if let Some(placement) = retained_state_placement(context, template, &key) {
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a released branch leaving its unit withdraws the exact state kept for its \
+                     claimant",
+                    context
+                        .runtime_handle
+                        .withdraw_released_branch_state(&placement)
+                );
+            }
             leave_unit(context, template, cause, &key);
         }
     }
     if stopping.is_empty() {
-        return;
+        return 0;
     }
+    let unlisted_copies = stopping
+        .iter()
+        .filter(|branch| {
+            branch
+                .slot
+                .live()
+                .is_some_and(ProcessorBranchTask::is_an_unlisted_copy)
+        })
+        .count();
     steps.start_branch_step(
         cause.reach(),
         stop_branches(
@@ -558,9 +619,11 @@ fn begin_branch_stops(
             ModelName::from(&template.owner.node.identifier),
             cause,
             stopping,
+            context.course.clone(),
             context.runtime_handle.graceful_task_stop(),
         ),
     );
+    unlisted_copies
 }
 
 /// Applies the stops of an expiry or an eviction: each stopped branch leaves the unit.
@@ -577,6 +640,43 @@ pub(super) fn finish_branch_stops(
     }
 }
 
+/// Where this unit's branch of `key` keeps its published state on this node. Nothing for a processor
+/// that keeps none a departed branch leaves behind, and for one whose state is no longer placed.
+fn retained_state_placement(
+    context: &ProcessorRuntimeContext,
+    template: &BranchTemplate,
+    key: &Option<BranchKey>,
+) -> Option<RuntimeStatePlacement> {
+    let owner = &template.owner;
+    let state = match owner.node.kind {
+        ModelKind::Deduplicator => RuntimeStateKind::Deduplicator,
+        ModelKind::Inferencer => RuntimeStateKind::Inferencer,
+        ModelKind::WasmProcessor => RuntimeStateKind::WasmProcessor,
+        ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,
+        ModelKind::Reorderer => RuntimeStateKind::Reorderer,
+        _ => return None,
+    };
+    // A partitioned processor keeps each branch under the unit that owns it.
+    let placement = context.runtime_handle.owner_state_placement_for_unit(
+        &context.domain,
+        state,
+        owner.node.kind,
+        ModelName::from(&owner.node.identifier),
+        owner.unit,
+        key.clone(),
+    );
+    match placement {
+        Ok(placement) => Some(placement),
+        Err(error) => {
+            warn!(
+                error = %format_args!("{error:#}"),
+                "a departed branch's state is no longer placed"
+            );
+            None
+        }
+    }
+}
+
 /// What a branch leaving the unit by `cause` leaves behind besides its entry.
 fn leave_unit(
     context: &ProcessorRuntimeContext,
@@ -585,19 +685,14 @@ fn leave_unit(
     key: &Option<BranchKey>,
 ) {
     let processor = ModelName::from(&template.owner.node.identifier);
-    if template.owner.node.kind == ModelKind::WindowProcessor
-        && let Err(error) = nervix_primitives::expect_lint!(
+    if let Some(placement) = retained_state_placement(context, template, key) {
+        nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
-            "the branch eviction withdraws its exact retained window placement",
-            context.runtime_handle.release_evicted_window_state(
-                &context.domain,
-                &processor,
-                template.owner.unit,
-                key
-            )
-        )
-    {
-        warn!(error = %format_args!("{error:#}"), "failed to release evicted window state");
+            "a branch leaving its unit withdraws its exact retained state placement",
+            context
+                .runtime_handle
+                .release_departed_branch_state(&placement)
+        );
     }
     match cause {
         LeaveCause::Expired => debug!(
@@ -629,3 +724,11 @@ fn leave_unit(
 )]
 #[path = "processor_unit_steps_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "deduplicator_branch_removal_tests.rs"]
+pub(in crate::runtime) mod deduplicator_branch_removal_tests;

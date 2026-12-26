@@ -372,7 +372,7 @@ async fn wait_for_rotation_reconciliation(
     }
 }
 
-fn report_attempt(completed: Option<Result<RequestAttempt, nervix_primitives::task::JoinError>>) {
+fn report_attempt(completed: Option<Result<RequestAttempt, nervix_primitives::task::Cancelled>>) {
     match completed {
         Some(Ok(RequestAttempt {
             result: Err(error), ..
@@ -384,8 +384,10 @@ fn report_attempt(completed: Option<Result<RequestAttempt, nervix_primitives::ta
                 tracing::warn!(error = %format_args!("{error:#}"), "licensing refresh failed");
             }
         }
-        Some(Err(error)) => {
-            tracing::warn!(error = %error, "licensing refresh task ended unexpectedly")
+        // The attempt's task was cancelled, as the coordinator's stop asks; its panic would have
+        // ended the process.
+        Some(Err(nervix_primitives::task::Cancelled)) => {
+            tracing::debug!("licensing refresh attempt was cancelled before it finished")
         }
         Some(Ok(RequestAttempt { result: Ok(()), .. })) | None => {}
     }
@@ -404,7 +406,7 @@ fn activation_id(mode: &nervix_consensus::LicensingMode) -> Option<Uuid> {
 }
 
 fn restore_failed_hint(
-    completed: &Option<Result<RequestAttempt, nervix_primitives::task::JoinError>>,
+    completed: &Option<Result<RequestAttempt, nervix_primitives::task::Cancelled>>,
     notification_due: &mut Option<RefreshHint>,
     current_binding: impl FnOnce() -> Option<Uuid>,
 ) {
@@ -417,44 +419,6 @@ fn restore_failed_hint(
         _ => None,
     };
     *notification_due = binding.map(RefreshHint::invalidation);
-}
-
-#[cfg(test)]
-mod hint_tests {
-    use super::*;
-
-    #[test]
-    fn a_failed_request_keeps_its_activation_without_replacing_a_newer_hint() {
-        let previous = Uuid::from_u128(1);
-        let current = Uuid::from_u128(2);
-        let completed = Some(Ok(RequestAttempt {
-            activation_id: Some(previous),
-            result: Err(Report::new(LicensingOperationError::Request)),
-        }));
-        let mut hint = Some(RefreshHint::invalidation(current));
-        restore_failed_hint(&completed, &mut hint, || {
-            panic!("the request retained its binding")
-        });
-        assert_eq!(hint, Some(RefreshHint::invalidation(current)));
-        hint = None;
-        restore_failed_hint(&completed, &mut hint, || {
-            panic!("the request retained its binding")
-        });
-        assert_eq!(hint, Some(RefreshHint::invalidation(previous)));
-    }
-
-    #[test]
-    fn success_never_restores_a_completed_notification() {
-        let completed = Some(Ok(RequestAttempt {
-            activation_id: Some(Uuid::from_u128(1)),
-            result: Ok(()),
-        }));
-        let mut hint = None;
-        restore_failed_hint(&completed, &mut hint, || {
-            panic!("a completed request needs no snapshot")
-        });
-        assert_eq!(hint, None);
-    }
 }
 
 #[derive(Debug)]
@@ -512,4 +476,42 @@ fn publish_warning(service: &SessionServiceImpl, state: PolicyState, licensing_t
         nervix_client_wire::NoticeKind::Licensing,
         notice.to_string(),
     );
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_request_keeps_its_activation_without_replacing_a_newer_hint() {
+        let previous = Uuid::from_u128(1);
+        let current = Uuid::from_u128(2);
+        let completed = Some(Ok(RequestAttempt {
+            activation_id: Some(previous),
+            result: Err(Report::new(LicensingOperationError::Request)),
+        }));
+        let mut hint = Some(RefreshHint::invalidation(current));
+        restore_failed_hint(&completed, &mut hint, || {
+            panic!("the request retained its binding")
+        });
+        assert_eq!(hint, Some(RefreshHint::invalidation(current)));
+        hint = None;
+        restore_failed_hint(&completed, &mut hint, || {
+            panic!("the request retained its binding")
+        });
+        assert_eq!(hint, Some(RefreshHint::invalidation(previous)));
+    }
+
+    #[test]
+    fn success_never_restores_a_completed_notification() {
+        let completed = Some(Ok(RequestAttempt {
+            activation_id: Some(Uuid::from_u128(1)),
+            result: Ok(()),
+        }));
+        let mut hint = None;
+        restore_failed_hint(&completed, &mut hint, || {
+            panic!("a completed request needs no snapshot")
+        });
+        assert_eq!(hint, None);
+    }
 }

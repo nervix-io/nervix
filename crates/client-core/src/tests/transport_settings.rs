@@ -97,6 +97,38 @@ async fn channel_to_peer(options: ConnectOptions) -> (Channel, tokio::io::Duplex
 async fn open_call(
     channel: &Channel,
 ) -> AbortOnDropHandle<Result<http::Response<Body>, tonic::transport::Error>> {
+    call_with_body(channel, Body::empty()).await
+}
+
+/// A request body that sends nothing and never ends, so its call stays open after its answer.
+struct OpenBody;
+
+impl http_body::Body for OpenBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _context: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        Poll::Pending
+    }
+}
+
+/// Sends one call on `channel` whose request body stays open, sending nothing, so the call stays
+/// open past its answer until a failure or the test's end.
+async fn open_streaming_call(
+    channel: &Channel,
+) -> AbortOnDropHandle<Result<http::Response<Body>, tonic::transport::Error>> {
+    call_with_body(channel, Body::new(OpenBody)).await
+}
+
+/// Sends one call with `body` on `channel` and keeps it open until its answer, a failure or the
+/// test's end.
+async fn call_with_body(
+    channel: &Channel,
+    body: Body,
+) -> AbortOnDropHandle<Result<http::Response<Body>, tonic::transport::Error>> {
     let mut channel = channel.clone();
     poll_fn(|context| channel.poll_ready(context))
         .await
@@ -106,7 +138,7 @@ async fn open_call(
         .uri(http::Uri::from_static("/nervix.test.Peer/Call"))
         .header(http::header::CONTENT_TYPE, "application/grpc")
         .header(http::header::TE, "trailers")
-        .body(Body::empty())
+        .body(body)
         .assured("a fixed request is valid");
     AbortOnDropHandle::new(spawn(channel.call(request)))
 }
@@ -459,14 +491,29 @@ impl ScriptedPeer {
     /// How many DATA frames of `frame` the client takes on the answered call on `stream` before it
     /// ends the connection, each sent once the client has acknowledged everything before it.
     async fn frames_taken(&mut self, stream: u32, frame: &[u8], most: usize) -> usize {
-        for taken in 0..=most {
+        let sent = most
+            .checked_add(1)
+            .assured("a test sends far fewer frames than a usize counts");
+        let taken = self.frames_served(stream, frame, sent).await;
+        assert!(
+            taken < sent,
+            "the client took more than {most} DATA frames without ending the connection"
+        );
+        taken
+    }
+
+    /// How many of `count` DATA frames of `frame` on the call on `stream` the client takes before
+    /// it ends the connection, each sent once it has acknowledged everything before it: all
+    /// `count` when it keeps serving the connection.
+    async fn frames_served(&mut self, stream: u32, frame: &[u8], count: usize) -> usize {
+        for served in 0..count {
             nervix_primitives::task::consume_budget().await;
             self.write_frame(DATA, 0, stream, frame).await;
             if !self.still_served().await {
-                return taken;
+                return served;
             }
         }
-        panic!("the client took more than {most} DATA frames without ending the connection")
+        count
     }
 
     async fn write_frame(&mut self, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
@@ -971,6 +1018,62 @@ async fn small_unread_data_frames_end_a_connection_beyond_the_declared_share_of_
         frames_an_unread_call_takes(narrow(100, 131_070), b"x").await,
         51
     );
+}
+
+/// One-byte DATA frames the node sends on a call whose frames the client discards: forty times as
+/// many as `discarding_client`'s budget takes when each frame is held unread.
+const DISCARDED_FRAMES: usize = 1_000;
+
+/// A client whose budget for small DATA frames is a tenth of a 65,535-byte connection window, 6,553
+/// bytes, which 25 one-byte frames held unread fit and a 26th exceeds. It remembers a call it
+/// cancelled for longer than any test runs, so a frame for that call is discarded rather than
+/// answered.
+fn discarding_client() -> ConnectOptions {
+    ConnectOptions {
+        connection_window_bytes: NonZeroU32::new(65_535).assured("a positive window"),
+        data_frame_budget_permille: NonZeroU32::new(100).assured("a positive share"),
+        reset_stream_duration: Duration::from_secs(60 * 60),
+        ..ConnectOptions::default()
+    }
+}
+
+/// The client discards DATA frames that arrive for a call its caller cancelled, and they cost
+/// nothing of the small DATA frame budget, which bounds only the frames it holds: however many
+/// arrive, the connection stays open.
+#[nervix_primitives::test]
+async fn small_data_frames_for_a_cancelled_call_never_end_the_connection() {
+    let (channel, mut peer) = channel_to_scripted_peer(discarding_client()).await;
+    let stream = cancelled_call(&channel, &mut peer).await;
+    assert_eq!(
+        peer.frames_served(stream, b"x", DISCARDED_FRAMES).await,
+        DISCARDED_FRAMES,
+        "the client ended the connection over frames it discarded"
+    );
+    drop(channel);
+}
+
+/// The client discards DATA frames for an answer its caller stopped reading while the call's
+/// request still streams, and they cost nothing of the small DATA frame budget: however many
+/// arrive, the connection stays open.
+#[nervix_primitives::test]
+async fn small_data_frames_for_an_answer_nothing_reads_never_end_the_connection() {
+    let (channel, mut peer) = channel_to_scripted_peer(discarding_client()).await;
+    let call = open_streaming_call(&channel).await;
+    let request = peer.next(HEADERS).await;
+    peer.answer(request.stream).await;
+    let answer = call
+        .await
+        .assured("the call task ends")
+        .assured("the answer's head reaches the client");
+    // The caller stops reading the answer; the call stays open for its request.
+    drop(answer);
+    assert_eq!(
+        peer.frames_served(request.stream, b"x", DISCARDED_FRAMES)
+            .await,
+        DISCARDED_FRAMES,
+        "the client ended the connection over frames it discarded"
+    );
+    drop(channel);
 }
 
 /// The node may send each call one empty DATA frame that ends nothing when it opens and again after

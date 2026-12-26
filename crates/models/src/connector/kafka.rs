@@ -32,185 +32,18 @@ use super::{
     external_name::{ExternalNameError, external_names, refuse_control_characters, require_length},
 };
 use crate::{
-    AcknowledgementConfirmation, ClientName, ConnectorKind, DeclaredDelivery, DeclaredQuiesce,
-    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
-    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
-    EnvelopeClauseKind, HeaderLayout, HeaderModel, IngestAcknowledgement, IngestQuiesceMode,
-    IngestStartPosition, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
+    AcknowledgementConfirmation, ChoiceRequirement, ClientName, ConnectorKind, DeclaredDelivery,
+    DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm, EmitterClientReference,
+    EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterReference,
+    EmitterReferenceKind, EnvelopeClauseKind, HeaderLayout, HeaderModel, IngestAcknowledgement,
+    IngestQuiesceMode, IngestStartPosition, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
     IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration,
     IngestorMetadataField, IngestorMetadataType, IngestorReference, IngestorReferenceKind,
     IntakeFlush, LocatorDeclaration, LocatorName, NodeResolverUse, OptionChoice, OptionDeclaration,
     OptionForm, OptionPresence, OptionValue, PositionClass, RetryPolicy,
 };
 
-configured_client!(Kafka: unpooled, config CLIENT_CONFIG, CreateClientKafka => KafkaConfigEntry);
-
-/// The current keys this connector reads, shared by validation, completion and inspection.
-const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{
-        ClientConfigBlock::{Emitter, Ingestor},
-        ClientConfigEntity, ClientConfigKey as K, ClientConfigNamespace, ClientConfigReaders,
-        ClientConfigSchema, ClientConfigValue as V, EmitterEntityKind, IngestorEntityKind,
-    };
-    const CONSUMER: ClientConfigReaders =
-        ClientConfigReaders::Only(&[ClientConfigEntity::Ingestor(IngestorEntityKind::Kafka(
-            KafkaIngestorEntity::Topic,
-        ))]);
-    const PRODUCER: ClientConfigReaders =
-        ClientConfigReaders::Only(&[ClientConfigEntity::Emitter(EmitterEntityKind::Kafka(
-            KafkaEmitterEntity::Topic,
-        ))]);
-    ClientConfigSchema::new(
-        &[
-            K::required("bootstrap.servers", V::String).driver(),
-            K::optional("client.id", V::String).driver(),
-            K::optional("delivery.timeout.ms", V::UnsignedInteger)
-                .driver()
-                .in_block(Emitter, PRODUCER),
-            K::optional("fetch.max.bytes", V::PositiveInteger)
-                .driver()
-                .in_block(Ingestor, CONSUMER),
-            K::optional("fetch.wait.max.ms", V::UnsignedInteger)
-                .driver()
-                .in_block(Ingestor, CONSUMER),
-            K::optional("heartbeat.interval.ms", V::PositiveInteger)
-                .driver()
-                .in_block(Ingestor, CONSUMER),
-            K::optional("linger.ms", V::UnsignedInteger)
-                .driver()
-                .in_block(Emitter, PRODUCER),
-            K::defaulted("max.partition.fetch.bytes", V::PositiveInteger, "1048576")
-                .driver()
-                .in_block(Ingestor, CONSUMER),
-            K::optional("message.max.bytes", V::PositiveInteger).driver(),
-            K::defaulted("queue.buffering.max.kbytes", V::PositiveInteger, "1048576")
-                .driver()
-                .in_block(Emitter, PRODUCER),
-            K::optional("queue.buffering.max.messages", V::UnsignedInteger)
-                .driver()
-                .in_block(Emitter, PRODUCER),
-            K::defaulted("queued.max.messages.kbytes", V::PositiveInteger, "65536")
-                .driver()
-                .in_block(Ingestor, CONSUMER),
-            K::defaulted("queued.min.messages", V::PositiveInteger, "100000")
-                .driver()
-                .in_block(Ingestor, CONSUMER),
-            K::optional("receive.message.max.bytes", V::PositiveInteger).driver(),
-            K::optional("sasl.mechanism", V::String).driver(),
-            K::optional("sasl.oauthbearer.config", V::String)
-                .secret()
-                .driver(),
-            K::optional("sasl.password", V::String).secret().driver(),
-            K::optional("sasl.username", V::String).secret().driver(),
-            K::optional("security.protocol", V::String).driver(),
-            K::optional("session.timeout.ms", V::PositiveInteger)
-                .driver()
-                .in_block(Ingestor, CONSUMER),
-            K::optional("socket.timeout.ms", V::Milliseconds).driver(),
-            K::optional(
-                "ssl.ca.location",
-                V::File(crate::ClientConfigFile::MountedFile),
-            )
-            .driver(),
-            K::optional(
-                "ssl.certificate.location",
-                V::File(crate::ClientConfigFile::MountedFile),
-            )
-            .driver(),
-            K::optional(
-                "ssl.key.location",
-                V::File(crate::ClientConfigFile::MountedFile),
-            )
-            .driver(),
-            K::optional("ssl.key.password", V::String).secret().driver(),
-            K::optional("ssl.key.pem", V::String).secret().driver(),
-        ],
-        &[ClientConfigNamespace::All],
-        &[
-            "auto.offset.reset",
-            "delivery.report.only.error",
-            "enable.auto.commit",
-            "enable.partition.eof",
-            "group.id",
-        ],
-    )
-    .with_statement_keys(&[crate::ClientConfigStatementKey {
-        key: "auto.offset.reset",
-        clause: "START AT on the consumer group of the KAFKA TOPIC ingestor",
-    }])
-    .with_driver_aliases(LIBRDKAFKA_ALIASES, Some(LIBRDKAFKA_TOPIC_PREFIX))
-};
-
-/// The other names librdkafka reads for its properties, each with the name a Kafka client accepts
-/// instead: the Apache Kafka Java client's, which librdkafka reads as an alias. Sorted by the name
-/// refused, as read from the property table of librdkafka 2.12.1, which the Kafka connector links
-/// and whose own name lookup its tests hold these pairs to.
-const LIBRDKAFKA_ALIASES: &[crate::ClientConfigAlias] = {
-    use crate::ClientConfigAlias as A;
-    &[
-        A {
-            alias: "compression.codec",
-            accepted: "compression.type",
-        },
-        A {
-            alias: "fetch.message.max.bytes",
-            accepted: "max.partition.fetch.bytes",
-        },
-        A {
-            alias: "max.in.flight",
-            accepted: "max.in.flight.requests.per.connection",
-        },
-        A {
-            alias: "message.send.max.retries",
-            accepted: "retries",
-        },
-        A {
-            alias: "message.timeout.ms",
-            accepted: "delivery.timeout.ms",
-        },
-        A {
-            alias: "metadata.broker.list",
-            accepted: "bootstrap.servers",
-        },
-        A {
-            alias: "queue.buffering.max.ms",
-            accepted: "linger.ms",
-        },
-        A {
-            alias: "request.required.acks",
-            accepted: "acks",
-        },
-        A {
-            alias: "sasl.mechanisms",
-            accepted: "sasl.mechanism",
-        },
-        A {
-            alias: "sasl.oauthbearer.client.id",
-            accepted: "sasl.oauthbearer.client.credentials.client.id",
-        },
-        A {
-            alias: "sasl.oauthbearer.client.secret",
-            accepted: "sasl.oauthbearer.client.credentials.client.secret",
-        },
-    ]
-};
-
-/// librdkafka reads a key that names none of its global properties as a property of the default
-/// topic configuration, after stripping a leading `topic.`, so that spelling would be a second
-/// name for each default-topic property. Its own global properties whose names begin with the
-/// prefix, as read from librdkafka 2.12.1's property table, stay what they are.
-const LIBRDKAFKA_TOPIC_PREFIX: crate::ClientConfigStrippedPrefix =
-    crate::ClientConfigStrippedPrefix {
-        prefix: "topic.",
-        properties: &[
-            "topic.blacklist",
-            "topic.metadata.propagation.max.ms",
-            "topic.metadata.refresh.fast.cnt",
-            "topic.metadata.refresh.fast.interval.ms",
-            "topic.metadata.refresh.interval.ms",
-            "topic.metadata.refresh.sparse",
-        ],
-    };
+configured_client!(Kafka: unpooled, CreateClientKafka => KafkaConfigEntry);
 
 /// The longest topic Kafka admits, in bytes.
 #[cfg_attr(
@@ -393,6 +226,14 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Fixed(KAFKA_COMMIT_ANSWER_DEADLINE),
         },
         DeclaredWait {
+            wait: "the driver giving up a commit whose deadline passed, or the last commit of a \
+                   consumer it closes in MODE NO ACK",
+            bound: WaitBound::Driver(
+                "session.timeout.ms, 45 s, while it finds no coordinator, and socket.timeout.ms, \
+                 60 s, for each of at most 3 attempts to send the commit and have it answered",
+            ),
+        },
+        DeclaredWait {
             wait: "metadata, partition inspection, offset lookups, watermarks and seeks including \
                    executor admission",
             bound: WaitBound::Driver("socket.timeout.ms, 60 s per control job"),
@@ -424,19 +265,20 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
          retire, so even a subsequent START AT LATEST join cannot skip it; replacing the reader \
          after a topology commit admits the partition.",
         "Connector control execution uses the node's connector semaphore. librdkafka sends a \
-         commit again by itself while the group has no reachable coordinator, and a commit still \
+         commit again by itself once the group has a reachable coordinator, and a commit still \
          unanswered after its caller's 30 s deadline retains its worker and the ingestor's one \
-         in-flight commit until the native call ends. Native subscribe, assign, pause, resume and \
+         in-flight commit until librdkafka ends it. Native subscribe, assign, pause, resume and \
          unsubscribe from explicit control calls have no cancellable deadline; their caller waits \
          socket.timeout.ms at most. A group rebalance yields its poll until the connector worker \
          finishes the native assignment or revocation, with no separate timer and no new fetch in \
          between.",
         "While the host holds the loop, during a read allowance hold or while a payload waits for \
          a data-path permit, a consumer-group ingestor services its group from half of \
-         max.poll.interval.ms after its last poll, the cadence on which the driver's stream wakes \
-         a waiting reader: it pauses fetching and polls through the same control turn. Each job \
-         polls once. The driver can discard its own prefetched copies; the next admitted read \
-         resumes from its unread position. No record buffer is added.",
+         max.poll.interval.ms after it last took a record, the cadence on which the driver's \
+         stream wakes a waiting reader. One job of the same control turn pauses fetching, and the \
+         ingestor then polls the stream as a read does. Each rebalance takes one more job, which \
+         also pauses what the group assigned. The driver can discard its own prefetched copies; \
+         the next admitted read resumes from its unread position. No record buffer is added.",
         "A consumer whose last handle is gone is destroyed by one connector control job, which \
          waits for a place rather than being refused; no Nervix key changes librdkafka's 5 s \
          LeaveGroup timeout.",
@@ -672,13 +514,40 @@ const KAFKA_TOPIC_METADATA: IngestorMetadataDeclaration = IngestorMetadataDeclar
     IngestorMetadataField::new("tombstone", IngestorMetadataType::Bool),
 ]);
 
+/// The keywords that open a `KAFKA TOPIC` ingestor's offset ownership.
+const OFFSET_BY_OPTION: &str = "OFFSET BY";
+
+/// The offsets the domain keeps, which `INSTANCES PER TRANSPORT PARTITION` needs: each instance owns
+/// the offsets of the partitions dealt to its index and commits them through its own unit, while a
+/// consumer group's coordinator deals the partitions among the group's members itself.
+const DOMAIN_OWNED_OFFSETS: &[ChoiceRequirement] = &[ChoiceRequirement {
+    option: OFFSET_BY_OPTION,
+    choices: &[KafkaOffsetMode::DOMAIN_CHOICE],
+}];
+
+impl KafkaTopicIngestor {
+    /// The choice a statement whose offsets `offset_mode` owns makes for the declared option opened
+    /// by `option`: the option a requirement of this entity names.
+    pub fn offsets_choice(offset_mode: &KafkaOffsetMode, option: &str) -> Option<&'static str> {
+        match option {
+            OFFSET_BY_OPTION => Some(offset_mode.choice()),
+            _ => None,
+        }
+    }
+}
+
 impl IngestorDeclaration for KafkaTopicIngestor {
     const EXTERNAL_OUTCOMES: &'static [crate::ExternalOutcomeDeclaration] = KAFKA_INGESTOR_OUTCOMES;
 
     const CAPABILITIES: IngestorEntityCapabilities = IngestorEntityCapabilities {
         external_partitions: crate::IngestorExternalPartitions::Enumerated(PARTITION_METADATA),
         events: crate::DeclaredEvents::NONE,
-        instancing: crate::IngestorInstancingCapability::PerTransportPartition,
+        instancing: crate::IngestorInstancingCapability::PerTransportPartition {
+            requires: DOMAIN_OWNED_OFFSETS,
+            // Under either offset ownership the topic's partitions are dealt among the instances of
+            // a fixed count, so every count fits beside every choice.
+            competing_requires: &[],
+        },
         // A Kafka record carries its headers as a list, in the order written, repeats included.
         headers: Some(
             HeaderModel::exact(HeaderLayout::OrderedRepeats).with_value_reading(
@@ -715,23 +584,23 @@ impl IngestorDeclaration for KafkaTopicIngestor {
         }),
         options: &[
             OptionDeclaration {
-                keywords: "OFFSET BY",
+                keywords: OFFSET_BY_OPTION,
                 presence: OptionPresence::Required,
                 // A consumer group's name comes before its start position, as each example writes
                 // the option in full.
                 form: OptionForm::Choice(&[
                     OptionChoice {
-                        name: "DOMAIN",
+                        name: KafkaOffsetMode::DOMAIN_CHOICE,
                         value: None,
                         example: "OFFSET BY DOMAIN",
                     },
                     OptionChoice {
-                        name: "CONSUMER GROUP START AT EARLIEST",
+                        name: KafkaOffsetMode::GROUP_FROM_EARLIEST_CHOICE,
                         value: Some(OptionValue::Name(KafkaConsumerGroupName::DECLARATION)),
                         example: "OFFSET BY CONSUMER GROUP 'readers' START AT EARLIEST",
                     },
                     OptionChoice {
-                        name: "CONSUMER GROUP START AT LATEST",
+                        name: KafkaOffsetMode::GROUP_FROM_LATEST_CHOICE,
                         value: Some(OptionValue::Name(KafkaConsumerGroupName::DECLARATION)),
                         example: "OFFSET BY CONSUMER GROUP 'readers' START AT LATEST",
                     },
@@ -775,6 +644,15 @@ impl IngestorEntityBody for KafkaTopicIngestor {
     fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
         self.mode.acknowledgement()
     }
+
+    /// Who owns this ingestor's offsets, which writing `INSTANCES PER TRANSPORT PARTITION`
+    /// requires.
+    fn chosen(&self, option: &str) -> Option<&'static str> {
+        match option {
+            "INSTANCES" => Some(self.instances.choice()),
+            _ => Self::offsets_choice(&self.offset_mode, option),
+        }
+    }
 }
 
 #[derive(
@@ -793,6 +671,28 @@ pub enum KafkaOffsetMode {
 }
 
 impl KafkaOffsetMode {
+    /// The `OFFSET BY` choice that leaves the offsets to the domain, as the entity declares it.
+    pub const DOMAIN_CHOICE: &'static str = "DOMAIN";
+    /// The `OFFSET BY` choice of a consumer group that starts at the earliest retained record.
+    pub const GROUP_FROM_EARLIEST_CHOICE: &'static str = "CONSUMER GROUP START AT EARLIEST";
+    /// The `OFFSET BY` choice of a consumer group that starts at the broker's end.
+    pub const GROUP_FROM_LATEST_CHOICE: &'static str = "CONSUMER GROUP START AT LATEST";
+
+    /// The name of the `OFFSET BY` choice this mode makes, as the entity declares it.
+    pub const fn choice(&self) -> &'static str {
+        match self {
+            Self::Domain => Self::DOMAIN_CHOICE,
+            Self::ConsumerGroup {
+                start_at: IngestStartPosition::Earliest,
+                ..
+            } => Self::GROUP_FROM_EARLIEST_CHOICE,
+            Self::ConsumerGroup {
+                start_at: IngestStartPosition::Latest,
+                ..
+            } => Self::GROUP_FROM_LATEST_CHOICE,
+        }
+    }
+
     fn set_start_at(
         &mut self,
         position: IngestStartPosition,
@@ -947,7 +847,6 @@ impl EmitterDeclaration for KafkaTopicEmitter {
             EnvelopeClauseKind::PartitionFromBranch,
             EnvelopeClauseKind::Timestamp,
         ],
-        properties: &[],
         external_code: Some(crate::ExternalCodeDeclaration {
             space: "Kafka broker error, by librdkafka's name",
             form: "upper-case words joined by underscores, as rd_kafka_err2name names the code \

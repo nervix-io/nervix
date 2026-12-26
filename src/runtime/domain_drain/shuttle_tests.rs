@@ -12,18 +12,26 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::collections::BTreeSet;
+
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_interconnect::PausedDrainStep;
 use nervix_model_harness::shuttle::{check_pct, check_random};
-use nervix_models::{DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, Unit};
+use nervix_models::{
+    DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, NodeRef, Unit,
+};
 use nervix_primitives::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
-    watch,
+    mpsc, watch,
 };
 
 use super::{
-    super::{DomainActivityGuard, Runtime, emitter_buffer::EmitterBufferedMessages},
-    DomainAcknowledgements, DomainDrainStatus, DomainQuestion, FlushDemand,
+    super::{
+        DomainActivityGuard, NodeQuiesceCounters, OutputBufferQuiesceGauge, Runtime,
+        emitter_buffer::EmitterBufferedMessages, force_flush::DomainForceFlushParticipant,
+    },
+    DomainAcknowledgements, DomainDrainStatus, DomainQuestion, DrainReach, FlushDemand,
 };
 
 const RANDOM_ITERATIONS: usize = 1_000;
@@ -100,7 +108,7 @@ fn shuttle_a_paused_domain_question_announces_its_part_drained_once_its_last_wor
         shuttle::future::block_on(async {
             let runtime = Runtime::default();
             let domain = domain();
-            runtime.record_applied_runtime_revision(PAUSING_REVISION);
+            runtime.record_applied_runtime_revision(PAUSING_REVISION, []);
             let buffer = emitter_buffer(&runtime, &domain);
             buffer.hold_for_test(HELD_MESSAGES);
             let mut generator =
@@ -112,9 +120,15 @@ fn shuttle_a_paused_domain_question_announces_its_part_drained_once_its_last_wor
             let asked = domain.clone();
             let question = nervix_primitives::task::spawn(async move {
                 asking
-                    .drain_paused_domain(&asked, PAUSING_REVISION, |status| {
-                        announced.send_replace(Some(status));
-                    })
+                    .drain_paused_domain(
+                        &asked,
+                        PAUSING_REVISION,
+                        PausedDrainStep::Release,
+                        &[],
+                        |status| {
+                            announced.send_replace(Some(status));
+                        },
+                    )
                     .await
             });
             let releasing = nervix_primitives::task::spawn(async move {
@@ -142,7 +156,7 @@ fn shuttle_a_paused_domain_question_waits_for_the_pausing_revision() {
         shuttle::future::block_on(async {
             let runtime = Runtime::default();
             let domain = domain();
-            runtime.record_applied_runtime_revision(PAUSING_REVISION - 1);
+            runtime.record_applied_runtime_revision(PAUSING_REVISION - 1, []);
             let applied = Arc::new(AtomicUsize::new(0));
             let (announced, mut readings) = watch::channel(None);
 
@@ -151,22 +165,28 @@ fn shuttle_a_paused_domain_question_waits_for_the_pausing_revision() {
             let observed = applied.clone();
             let question = nervix_primitives::task::spawn(async move {
                 asking
-                    .drain_paused_domain(&asked, PAUSING_REVISION, |status| {
-                        assert_eq!(
-                            observed.load(Ordering::SeqCst),
-                            1,
-                            "the question announced a reading before the node applied the pausing \
-                             revision"
-                        );
-                        announced.send_replace(Some(status));
-                    })
+                    .drain_paused_domain(
+                        &asked,
+                        PAUSING_REVISION,
+                        PausedDrainStep::Release,
+                        &[],
+                        |status| {
+                            assert_eq!(
+                                observed.load(Ordering::SeqCst),
+                                1,
+                                "the question announced a reading before the node applied the \
+                                 pausing revision"
+                            );
+                            announced.send_replace(Some(status));
+                        },
+                    )
                     .await
             });
             let applying = runtime.clone();
             let application = nervix_primitives::task::spawn(async move {
                 nervix_primitives::task::yield_now().await;
                 applied.store(1, Ordering::SeqCst);
-                applying.record_applied_runtime_revision(PAUSING_REVISION);
+                applying.record_applied_runtime_revision(PAUSING_REVISION, []);
             });
             application.await.assured(CHECK_TASK_JOINS);
             wait_for_drained_reading(&mut readings).await;
@@ -183,7 +203,7 @@ fn shuttle_a_cancelled_paused_domain_question_leaves_no_registration() {
         shuttle::future::block_on(async {
             let runtime = Runtime::default();
             let domain = domain();
-            runtime.record_applied_runtime_revision(PAUSING_REVISION);
+            runtime.record_applied_runtime_revision(PAUSING_REVISION, []);
             let buffer = emitter_buffer(&runtime, &domain);
             buffer.hold_for_test(1);
             let tracker = runtime.generator_activity_tracker(&domain);
@@ -192,7 +212,13 @@ fn shuttle_a_cancelled_paused_domain_question_leaves_no_registration() {
             let asked = domain.clone();
             let question = nervix_primitives::task::spawn(async move {
                 asking
-                    .drain_paused_domain(&asked, PAUSING_REVISION, |_| {})
+                    .drain_paused_domain(
+                        &asked,
+                        PAUSING_REVISION,
+                        PausedDrainStep::Release,
+                        &[],
+                        |_| {},
+                    )
                     .await
             });
             nervix_primitives::task::yield_now().await;
@@ -246,7 +272,8 @@ fn shuttle_a_burst_of_releases_costs_one_more_read() {
                     .hold_domain_question(
                         DomainQuestion {
                             domain: &asked,
-                            acknowledgements: DomainAcknowledgements::Every,
+                            reach: DrainReach::Domain,
+                            acknowledgements: Some(DomainAcknowledgements::Every),
                             flush: FlushDemand::None,
                             read: |runtime: &Runtime| {
                                 let status = runtime.domain_drain_status(&asked);
@@ -283,6 +310,140 @@ fn shuttle_a_burst_of_releases_costs_one_more_read() {
                 "a burst of {BURST} releases cost {reads} reads of the state it left"
             );
             drop(buffer);
+        });
+    });
+}
+
+/// Rows that reach the collecting junction one at a time.
+const ARRIVING_ROWS: usize = 3;
+
+fn junction(name: &str) -> NodeRef {
+    NodeRef::new(
+        ModelKind::Junction,
+        ModelName::parse(name).assured("valid junction"),
+    )
+}
+
+/// A junction that would hold every row it takes in for its whole collect time, so only a force
+/// flush makes it deliver one.
+struct CollectingJunction {
+    flushes: DomainForceFlushParticipant,
+    collected: OutputBufferQuiesceGauge,
+    rows: usize,
+}
+
+impl CollectingJunction {
+    fn on(runtime: &Runtime, domain: &DomainName, counters: &Arc<NodeQuiesceCounters>) -> Self {
+        Self {
+            flushes: runtime.force_flush_participant(domain, counters.clone()),
+            collected: OutputBufferQuiesceGauge::new(counters.clone()),
+            rows: 0,
+        }
+    }
+
+    /// Takes rows in and delivers what it collected on each flush, until it delivered `rows`.
+    async fn deliver(mut self, mut arrivals: mpsc::Receiver<()>, rows: usize) {
+        let mut delivered = 0_usize;
+        while delivered < rows {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::select! {
+                Some(()) = arrivals.recv() => {
+                    self.collected.add_batch();
+                    self.rows += 1;
+                }
+                flush = self.flushes.changed() => {
+                    let flush = flush.assured("the coordinator stays open while the check runs");
+                    self.collected.remove_batches(self.rows);
+                    delivered += self.rows;
+                    self.rows = 0;
+                    flush.complete();
+                }
+            }
+        }
+    }
+}
+
+/// A question that names a collecting junction has it deliver every row that reaches it, wherever
+/// the arrival falls against the junction's flush and the question's registration, reads and waits.
+/// Another graph node the question names never finishes its flush, as an emitter retrying a
+/// destination that is down does not, and holds up none of them.
+#[test]
+fn shuttle_a_delivery_question_delivers_every_row_that_arrives_around_its_flushes() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain();
+            let collecting = junction("collecting");
+            let counters = runtime.node_quiesce_counters(&domain, collecting.clone());
+            let stuck = junction("unavailable");
+            let mut unavailable = runtime.force_flush_participant(
+                &domain,
+                runtime.node_quiesce_counters(&domain, stuck.clone()),
+            );
+            runtime.force_flush_domain(&domain);
+            let never_finished = unavailable
+                .pending_completion()
+                .assured("the domain's flush coordinator stays open while the check runs")
+                .assured("the domain's generation asks every participant");
+            let junction = CollectingJunction::on(&runtime, &domain, &counters);
+
+            let asking = runtime.clone();
+            let asked = domain.clone();
+            let question = nervix_primitives::task::spawn(async move {
+                let graph_nodes = BTreeSet::from([collecting, stuck]);
+                asking.deliver_rows_of(&asked, &graph_nodes).await
+            });
+            let (arriving, arrivals) = mpsc::channel(1);
+            let sending = nervix_primitives::task::spawn(async move {
+                for _ in 0..ARRIVING_ROWS {
+                    nervix_primitives::task::consume_budget().await;
+                    arriving
+                        .send(())
+                        .await
+                        .assured("the junction takes rows in until it delivered every one");
+                }
+            });
+
+            // A row no flush is asked for would rest in the junction, and this join would never
+            // return.
+            junction.deliver(arrivals, ARRIVING_ROWS).await;
+            sending.await.assured(CHECK_TASK_JOINS);
+            question.abort();
+            drop(never_finished);
+        });
+    });
+}
+
+/// Dropping a question that names graph nodes, at any point of its wait, leaves no registration
+/// armed on their work counts, so a row costs its junction nothing more afterwards.
+#[test]
+fn shuttle_a_cancelled_delivery_question_leaves_no_registration() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain();
+            let collecting = junction("collecting");
+            let counters = runtime.node_quiesce_counters(&domain, collecting.clone());
+            let mut junction = CollectingJunction::on(&runtime, &domain, &counters);
+
+            let asking = runtime.clone();
+            let asked = domain.clone();
+            let question = nervix_primitives::task::spawn(async move {
+                let graph_nodes = BTreeSet::from([collecting]);
+                asking.deliver_rows_of(&asked, &graph_nodes).await
+            });
+            junction.collected.add_batch();
+            nervix_primitives::task::yield_now().await;
+            question.abort();
+            let withdrawn = question.await;
+            assert!(
+                withdrawn.is_err(),
+                "a standing question ends only when it is withdrawn"
+            );
+            assert!(
+                !counters.admitted_count().is_observed(),
+                "a cancelled question left the junction's work count armed"
+            );
         });
     });
 }

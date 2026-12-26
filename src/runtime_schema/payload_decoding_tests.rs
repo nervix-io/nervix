@@ -594,7 +594,7 @@ async fn a_set_is_charged_for_its_piece_and_every_message_it_holds() {
     let piece: u64 = payload.len().arch_into();
     let mut messages = 0_u64;
     for message in &set.messages {
-        messages += json_held_bytes(&message.value);
+        messages += transformed_held_bytes(&message.value);
     }
     assert!(messages > 0);
     assert!(
@@ -650,7 +650,7 @@ async fn a_piece_after_the_first_takes_the_bytes_its_room_of_messages_took() {
     // Beside its piece, the charge holds the messages and the last value read.
     let mut messages = 0_u64;
     for message in &second.set.messages {
-        messages += json_held_bytes(&message.value);
+        messages += transformed_held_bytes(&message.value);
     }
     let beside_messages = second.charge.bytes() - messages;
     assert!(
@@ -946,8 +946,20 @@ fn a_json_value_holds_the_text_of_its_strings_and_a_node_for_every_member() {
     let node: u64 = size_of::<JsonValue>().arch_into();
     let text = "x".repeat(4_096);
     let value = serde_json::json!({"text": text, "items": [1, 2, 3]});
-    assert!(json_held_bytes(&value) >= 4_096 + 5 * node);
-    assert_eq!(json_held_bytes(&serde_json::json!(null)), node);
+    let wrapper: u64 = size_of::<TransformedValue>().arch_into();
+    assert!(transformed_held_bytes(&TransformedValue::Json(value)) >= 4_096 + 4 * node + wrapper);
+    assert_eq!(
+        transformed_held_bytes(&TransformedValue::Json(JsonValue::Null)),
+        wrapper
+    );
+    let number = "1234567890123456.78";
+    let exact = serde_json::value::RawValue::from_string(number.to_string())
+        .assured("the written amount is a JSON number");
+    let number_bytes: u64 = number.len().arch_into();
+    assert_eq!(
+        transformed_held_bytes(&TransformedValue::Exact(exact)),
+        wrapper + number_bytes,
+    );
 }
 
 #[test]

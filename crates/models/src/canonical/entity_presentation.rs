@@ -30,11 +30,11 @@ use crate::{
     KafkaTopicIngestor, LocatorDeclaration, MongoDbEmitter, MqttEmitter, MqttIngestor,
     MqttTopicIngestor, MySqlEmitter, NatsEmitter, NatsIngestor, NatsStreamIngestor,
     NatsSubjectIngestor, OptionDeclaration, OptionPresence, OtelEmitter, OtelMetric,
-    OtelMetricKind, OtelScope, PostgresEmitter, PrometheusIngestor, PrometheusQueryIngestor,
-    PulsarEmitter, PulsarIngestor, PulsarSubscription, PulsarSubscriptionName,
-    PulsarSubscriptionOwnership, PulsarTopicIngestor, RabbitMqEmitter, RabbitMqIngestor,
-    RabbitMqQueueIngestor, RateLimitHandling, RedisEmitter, RedisIngestor, RedisPubSubIngestor,
-    SentryEmitter, SqsEmitter, SqsIngestor, SqsQueueIngestor, SyslogIngestor,
+    OtelMetricKind, OtelScope, PostgresEmitter, PrometheusEmitter, PrometheusExpositionEmitter,
+    PrometheusIngestor, PrometheusQueryIngestor, PulsarEmitter, PulsarIngestor, PulsarSubscription,
+    PulsarSubscriptionName, PulsarSubscriptionOwnership, PulsarTopicIngestor, RabbitMqEmitter,
+    RabbitMqIngestor, RabbitMqQueueIngestor, RateLimitHandling, RedisEmitter, RedisIngestor,
+    RedisPubSubIngestor, SentryEmitter, SqsEmitter, SqsIngestor, SqsQueueIngestor, SyslogIngestor,
     SyslogListenerIngestor, WebsocketsConnectionIngestor, WebsocketsEndpointIngestor,
     WebsocketsIngestor, WebsocketsUpgradeHeader, ZeroMqIngestor, ZeroMqPullIngestor,
 };
@@ -55,23 +55,26 @@ impl EntityBoundary {
 
     fn locator(self) -> Option<LocatorDeclaration> {
         match self {
-            Self::Ingestor(kind) => kind.capabilities().locator,
-            Self::Emitter(kind) => kind.capabilities().locator,
+            Self::Ingestor(kind) => crate::IngestorEntityCapabilities::of(kind).locator,
+            Self::Emitter(kind) => crate::EmitterEntityCapabilities::of(kind).locator,
         }
     }
 
     /// Every locator the entity declares, its alternatives included.
     fn locators(self) -> Vec<LocatorDeclaration> {
         match self {
-            Self::Ingestor(kind) => kind.locators(),
-            Self::Emitter(kind) => kind.capabilities().locator.into_iter().collect(),
+            Self::Ingestor(kind) => crate::IngestorEntityCapabilities::locators_of(kind),
+            Self::Emitter(kind) => crate::EmitterEntityCapabilities::of(kind)
+                .locator
+                .into_iter()
+                .collect(),
         }
     }
 
     fn options(self) -> &'static [OptionDeclaration] {
         match self {
-            Self::Ingestor(kind) => kind.capabilities().options,
-            Self::Emitter(kind) => kind.capabilities().options,
+            Self::Ingestor(kind) => crate::IngestorEntityCapabilities::of(kind).options,
+            Self::Emitter(kind) => crate::EmitterEntityCapabilities::of(kind).options,
         }
     }
 
@@ -107,17 +110,31 @@ impl PayloadOption {
 
 #[derive(Debug, Clone)]
 enum PresentedOption {
+    /// The value the statement writes after the option's keywords.
     Written(String),
+    /// The option as the statement writes it, its keywords included: one whose value opens with
+    /// clauses of its own before them.
+    WrittenInFull(String),
     Default(&'static str),
     Payload(PayloadOption),
 }
 
 impl PresentedOption {
-    fn value(&self) -> String {
+    /// The option in full, opened by `keywords` where its text does not already hold them.
+    fn text(&self, keywords: &str) -> String {
         match self {
-            Self::Written(value) => value.clone(),
-            Self::Default(value) => (*value).to_owned(),
-            Self::Payload(value) => value.value(),
+            Self::Written(value) => format!("{keywords} {value}"),
+            Self::WrittenInFull(text) => text.clone(),
+            Self::Default(value) => format!("{keywords} {value}"),
+            Self::Payload(value) => format!("{keywords} {}", value.value()),
+        }
+    }
+
+    /// Whether the entity's body writes the option before its mode.
+    fn is_written_in_body(&self) -> bool {
+        match self {
+            Self::Written(_) | Self::WrittenInFull(_) => true,
+            Self::Default(_) | Self::Payload(_) => false,
         }
     }
 }
@@ -132,7 +149,7 @@ pub struct EntityPresentation {
     reference: String,
     locator: Option<String>,
     options: BTreeMap<&'static str, PresentedOption>,
-    mode: String,
+    mode: Option<String>,
     /// The `RATE LIMIT` clauses an ingestor's body writes after its mode, in order. Rendering one
     /// can fail, so a presentation keeps the Models and renders them where it is written out.
     rate_limits: crate::RateLimits,
@@ -153,10 +170,9 @@ impl EntityPresentation {
             reference: entity.reference().name().to_string(),
             locator: None,
             options: BTreeMap::new(),
-            mode: entity.acknowledgement().to_canonical_plexus(),
+            mode: Some(entity.acknowledgement().to_canonical_plexus()),
             rate_limits: entity.rate_limits().clone(),
-            rate_limit_handling: T::KIND
-                .capabilities()
+            rate_limit_handling: crate::IngestorEntityCapabilities::of(T::KIND)
                 .rate_limit
                 .handling(entity.acknowledgement().kind()),
             quiesce: Some(ingest_quiesce_to_plexus(entity.quiesce())),
@@ -201,6 +217,16 @@ impl EntityPresentation {
         let declaration = self.declaration(keywords);
         self.options
             .insert(declaration.keywords, PresentedOption::Written(value));
+    }
+
+    /// The `ON RESPONSE` option of an HTTP request: its arms, after the clauses that say how they
+    /// read a body where one tests it.
+    fn response_arms(&mut self, responses: &crate::HttpResponseRules) {
+        let declaration = self.declaration(crate::HTTP_RESPONSE_ARM_CLAUSE);
+        self.options.insert(
+            declaration.keywords,
+            PresentedOption::WrittenInFull(responses.to_canonical_plexus()),
+        );
     }
 
     fn defaulted_option(&mut self, keywords: &str, value: String) {
@@ -258,7 +284,7 @@ impl EntityPresentation {
         let mut options = Vec::new();
         for declaration in self.boundary.options() {
             if let Some(option) = self.options.get(declaration.keywords) {
-                options.push(format!("{} {}", declaration.keywords, option.value()));
+                options.push(option.text(declaration.keywords));
             }
         }
         if let Some(conflict) = &self.conflict {
@@ -280,7 +306,7 @@ impl EntityPresentation {
                 self.location_to_plexus()
             ),
             format!("options: {options}"),
-            format!("mode: {}", self.mode),
+            format!("mode: {}", self.mode.as_deref().unwrap_or("none")),
         ];
         for clause in self.rate_limits.clauses() {
             let handling = self.rate_limit_handling.assured(
@@ -317,8 +343,10 @@ impl EntityPresentation {
             words.push(locator.clone());
         }
         for declaration in self.boundary.options() {
-            if let Some(PresentedOption::Written(value)) = self.options.get(declaration.keywords) {
-                words.push(format!("{} {value}", declaration.keywords));
+            if let Some(option) = self.options.get(declaration.keywords)
+                && option.is_written_in_body()
+            {
+                words.push(option.text(declaration.keywords));
             }
         }
         words.join(" ")
@@ -327,7 +355,11 @@ impl EntityPresentation {
     pub(super) fn ingestor_body_to_plexus(
         &self,
     ) -> error_stack::Result<String, CanonicalPlexusError> {
-        let mut body = format!("{} MODE {}", self.reference_to_plexus(), self.mode);
+        let mode = self
+            .mode
+            .as_deref()
+            .assured("every ingestor declares a publishing mode");
+        let mut body = format!("{} MODE {mode}", self.reference_to_plexus());
         if !self.rate_limits.is_empty() {
             body.push(' ');
             body.push_str(&self.rate_limits.to_canonical_plexus()?);
@@ -397,10 +429,9 @@ impl IngestorPresentationModel for ClientProducerIngestor {
             reference: format!("SCHEMA {}", self.schema.as_str()),
             locator: None,
             options: BTreeMap::new(),
-            mode: self.mode.to_canonical_plexus(),
+            mode: Some(self.mode.to_canonical_plexus()),
             rate_limits: self.rate_limits.clone(),
-            rate_limit_handling: Self::KIND
-                .capabilities()
+            rate_limit_handling: crate::IngestorEntityCapabilities::of(Self::KIND)
                 .rate_limit
                 .handling(self.mode.kind()),
             quiesce: Some(ingest_quiesce_to_plexus(&IngestQuiesceMode::Suspend)),
@@ -489,6 +520,7 @@ impl IngestorPresentationModel for HttpRequestIngestor {
             "MAX BODY SIZE",
             self.max_body_size.map(|limit| limit.to_string()),
         );
+        presentation.response_arms(&self.responses);
         presentation.written_option("EVERY", duration_literal(self.every.as_nanos()));
         presentation
     }
@@ -653,6 +685,7 @@ impl EmitterEntity {
         let reference = match self.reference() {
             EmitterReference::Client(reference) => reference.client.as_str().to_owned(),
             EmitterReference::StorageClient(client) => client.as_str().to_owned(),
+            EmitterReference::Endpoint(endpoint) => endpoint.as_str().to_owned(),
             EmitterReference::Schema(schema) => format!("SCHEMA {}", schema.as_str()),
         };
         let mut presentation = EntityPresentation {
@@ -660,7 +693,7 @@ impl EmitterEntity {
             reference,
             locator: None,
             options: BTreeMap::new(),
-            mode: self.publishing().to_canonical_plexus(),
+            mode: self.publishing().to_canonical_plexus_opt(),
             rate_limits: crate::RateLimits::NONE,
             rate_limit_handling: None,
             quiesce: None,
@@ -688,6 +721,7 @@ impl EmitterEntity {
                     presentation
                         .written_option("HEADERS", request_headers_to_plexus(&entity.headers));
                 }
+                presentation.response_arms(&entity.responses);
             }
             Self::Kafka(KafkaEmitter::Topic(entity)) => {
                 presentation.external_locator(entity.topic.as_str())
@@ -721,6 +755,9 @@ impl EmitterEntity {
                 presentation.written_option("SEND", entity.send.keyword().to_owned());
             }
             Self::Otel(entity) => presentation.otel_options(entity)?,
+            Self::Prometheus(PrometheusEmitter::Exposition(entity)) => {
+                presentation.prometheus_exposition_options(entity)?;
+            }
             Self::ClickHouse(ClickHouseEmitter::Table(entity)) => {
                 presentation.external_locator(entity.table.as_str())
             }
@@ -783,6 +820,19 @@ impl EntityPresentation {
         }
         if let Some(scope) = &mappings.scope {
             self.payload_option("SCOPE", PayloadOption::Text(scope.value_to_plexus()));
+        }
+        Ok(())
+    }
+
+    fn prometheus_exposition_options(
+        &mut self,
+        entity: &PrometheusExpositionEmitter,
+    ) -> error_stack::Result<(), CanonicalPlexusError> {
+        self.written_option("METRIC", entity.metric.to_canonical_plexus());
+        self.written_option("MAX SERIES", entity.max_series.to_string());
+        if !entity.labels.is_empty() {
+            let items = value_mapping_items(&entity.labels)?;
+            self.payload_option("LABELS", PayloadOption::Mapping(items));
         }
         Ok(())
     }

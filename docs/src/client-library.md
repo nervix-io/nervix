@@ -83,6 +83,11 @@ the request and the reply's kind. The client adopts no subscription, clock attac
 redirect from such a reply. A late reply, whose call stopped waiting, completes nothing and is
 followed as before.
 
+The client never repeats an `UPDATE ... STATE` that a lost session may have received, since the server
+keeps no outcome of it and a second run could change a row twice. Its call reports `UncertainCommand`
+as soon as the session is lost, and returns an answer that leaves the outcome unknown as it is. [Read
+What A State Change Did](#read-what-a-state-change-did) says what to do then.
+
 `ExecutionHandle::with_wait_observer` takes a callback that hears the `WaitingOperation` of a command
 that waits with no time limit, such as a `STOP`, as soon as the wait begins. Its id names the
 operation for `CANCEL '<id>'` and `ENFORCE '<id>'`, which `execute` sends beside the commands the
@@ -133,17 +138,27 @@ and the cause from the frame beneath it. The client decides retries, session rec
 uncertainty from those typed contexts, and a caller needs no text to decide either; `{report:#}`
 renders the whole chain for display.
 
+A panic in a task the client runs for the session, such as its exchange reader, an upload's or a
+restore's feeder, or a follower that restores subscriptions, consumers, producers or a clock,
+poisons the session. Every call waiting on the session, the events waits included, and every later
+call on it fails with `ClientError::Fatal`, which names the task, and `Client::poisoned_by` reports
+it. A producer refuses a new batch with `ProducerError::Fatal`, which has that failure beneath it,
+and still hands out the outcome of each batch it already held. The client never ends the process and
+installs no panic hook; a panic in a call the application itself awaits keeps unwinding into the
+application, as Rust panics do. A fatal failure is never expected, because it is a defect in the
+client: stop the process once one is reported. The [host
+bindings](./client-host-bindings.md#fatal-client-errors) poison a session the same way.
+
 `ConnectOptions` also owns `retry_backoff` and `retry_max_backoff` (100 ms and 1 s by default),
 `restoration_backoff` and `restoration_max_backoff` (1 s and 30 s), positive subscription
 record/frame retention and aggregate retention multipliers, upload, restore and request frame queue
 capacities, and the server notice bounds `notice_capacity` and `notice_bytes`. These are local to
 the client process and never sent to the server. The native client's
 `ClientCapabilities::from_options` validates these values and all derived byte bounds once. Retry
-and restoration delays each double within the selected ceiling; neither base can exceed its
-ceiling. A call that is redirected or waits for an election makes at most as many attempts as its
-budget (`retry_timeout`, or `backup_wait_timeout` for a `BACKUP` command) holds waits of
-`retry_backoff`, 1,200 by default for any call other than a `BACKUP`; every wait lasts at least
-`retry_backoff`, so a shorter backoff schedule never runs out of attempts before the call's deadline.
+and restoration delays each double within the selected ceiling. Retry delays pace reconnection,
+transport failures and outcomes for which the server provides no announcement. A request waiting
+for leadership or write readiness resumes as soon as its session announces it, within
+`retry_timeout` or `backup_wait_timeout` for the `BACKUP` command.
 Subscription defaults retain 32 events and one frame per subscription, with four times those bounds
 in total. Upload and restore each queue eight frames by default, and each session's requests queue
 32 frames. The client retains at most 128 unread server notices and 1 MiB of them by default, each
@@ -186,7 +201,9 @@ beneath the client used before it declared them:
   hold unread, in thousandths of `connection_window_bytes`. HTTP/2 flow control counts the bytes
   DATA frames carry, not the frames, so every nonempty frame shorter than 256 bytes counts its
   shortfall from 256 until the client reads it, larger frames give budget back, and a node that
-  exceeds the budget is disconnected with `ENHANCE_YOUR_CALM`. As a share of the window, it lets
+  exceeds the budget is disconnected with `ENHANCE_YOUR_CALM`. A frame the client discards rather
+  than holds, for a call its caller cancelled or whose answer the caller stopped reading, costs the
+  budget nothing, however many arrive. As a share of the window, it lets
   the node fill any window with frames of the same average size, 256 / (1 + permille / 1000) bytes,
   about 171 bytes at the default: half the window, 2.5 MiB at the default window.
 - `max_empty_data_frames` (100): how many empty DATA frames that end no call the node may send over
@@ -278,20 +295,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 A subscription delivers typed rows against the schema its subscribe reply announced. A cell is a
 `wire::CellView` of its field's exact type: a `DATETIME` is a `Timestamp`, and a `DURATION` a
-`DurationValue`, whose `nanoseconds()` is its signed 64-bit count.
-`SubscriptionRowsEvent::display_lines()` renders each row as one JSON object, prefixed with its
-branch key as `key=<object> payload=<object>` on a parametrized relay. A sensitive field
-reads `"<masked>"`, and a duration uses its literal, such as `"1h 30m"`. The other subscription
-events report rows a dropping subscription could not deliver, rows it skipped, and the end of the
-subscription with its reason. `RelayChanged` means the relay was redefined and the announced schema
-no longer describes its rows. `RelayRemoved` means the relay or its domain no longer exists. The end is the
-last event of that subscription, and the client never opens it again on its own, because a new
-session would not change why it ended. `Client::subscription_lifecycle(&name)` reads it as `Ended`
-from the moment the end arrives until you subscribe again under the same name, which opens a new
-generation that announces the relay's current schema, or unsubscribe, which completes without a
-request and releases the name. An end whose session ended before you read it is still reported,
-once, after the events that session left unread are dropped; a subscription whose events overflowed
-reports the overflow as its last event instead. See [Sessions](sessions.md#subscription-lifecycle).
+`DurationValue`, whose `nanoseconds()` is its signed 64-bit count. A `DECIMAL` is a
+`DecimalCellView`: `unscaled()` counts units of the field's last digit, so `19.90` under scale 2 is
+`1990`, and `value(ty)` reads it under the `DecimalType` its field declares, as a `DecimalValue`
+whose text is canonical. `SubscriptionRowsEvent::display_lines()` renders each row as one JSON
+object, prefixed with its branch key as `key=<object> payload=<object>` on a parametrized relay. A
+sensitive field reads `"<masked>"`, a duration uses its literal, such as `"1h 30m"`, and a decimal
+is text with every digit of its scale, such as `"19.90"`. The other subscription events report rows
+a dropping subscription could not deliver, rows it skipped, and the end of the subscription with its
+reason. `RelayChanged` means the relay was redefined and the announced schema no longer describes
+its rows. `RelayRemoved` means the relay or its domain no longer exists. The end is the last event
+of that subscription, and the client never opens it again on its own, because a new session would
+not change why it ended. `Client::subscription_lifecycle(&name)` reads it as `Ended` from the moment
+the end arrives until you subscribe again under the same name, which opens a new generation that
+announces the relay's current schema, or unsubscribe, which completes without a request and releases
+the name. An end whose session ended before you read it is still reported, once, after the events
+that session left unread are dropped; a subscription whose events overflowed reports the overflow as
+its last event instead. See [Sessions](sessions.md#subscription-lifecycle).
 
 A subscription the server acknowledged, and did not end, outlives its session. When the session
 ends, `next_subscription()` reports `Interrupted`, the gap before the subscription opens again, and
@@ -301,12 +321,26 @@ domain no longer exists, or because the relay was redefined so that it announces
 subscription ends: `next_subscription()` reports `Ended` with `RelayRemoved` or `RelayChanged` and
 the server's message, exactly as when the server ends a generation, and the client never opens it
 again on its own. When the session refuses it for any other reason, `next_subscription()` reports
-`RestorationFailed` with its `SubscriptionRestorationCause`, the server's message and the wait
-before the next attempt: the session holds a transaction, the statement, name or filter was refused,
-the serving node could not open it now, the session rejected the request without serving it, or the
-attempt failed in the client. The client keeps trying on that session, after a wait that starts at
-`restoration_backoff` and doubles up to `restoration_max_backoff` (one second and thirty seconds by
-default), until the subscription opens, the session ends, or the subscription is deleted.
+`RestorationFailed` with its `SubscriptionRestorationCause`, the server's message and the
+`RestorationWait` the next attempt waits for: the session holds a transaction, the statement, name
+or filter was refused, the serving node could not open it now, the session rejected the request
+without serving it, or the attempt failed in the client. The client keeps trying on that session
+until the subscription opens, the session ends, or the subscription is deleted, and it sends each
+attempt again only once what its wait names has happened:
+
+- `Announcement`: the server registered the refusal and announces when its cause has passed.
+- `TransactionEnd`: the session holds a transaction, and the client waits until the transaction it
+  learned its session holds is no longer active; the wait is over at once when it holds none.
+- `RequestAnswered`: the session already had as many requests in flight as it admits, and the
+  client waits until another of its requests on the session has its terminal reply.
+- `Retry { after }`: nothing announces that the cause has passed, and the client sends the attempt
+  again after `after`. Only these declared retries take the backoff, which starts at
+  `restoration_backoff` and doubles with each declared retry up to `restoration_max_backoff` (one
+  second and thirty seconds by default).
+
+An event that arrives between the refusal and the wait still ends the wait, so a wait never misses
+its event; a burst of them costs at most one more attempt. A wait stops at once when the
+subscription is deleted or the session ends.
 `Client::subscription_lifecycle(&name)` reads the state a subscription is in. `subscribe` and
 `unsubscribe` reopen a closed session like every other call. Deleting a
 subscription that no open session holds, because its session ended or the current session refused to
@@ -469,7 +503,7 @@ match client.next_domain_clock_event().await? {
         println!("{}: session lost; the clock is attached again on the next session", gap.domain)
     }
     DomainClockEvent::RestorationFailed(failure) => {
-        println!("{}: {}; retrying in {:?}", failure.domain, failure.message, failure.retry_after)
+        println!("{}: {}; attaching again {}", failure.domain, failure.message, failure.wait)
     }
 }
 ```
@@ -508,10 +542,14 @@ that answers the attach with the domain not found ends the attachment with `Ende
 would. A node that is still starting answers that attach only once it has installed the cluster's
 committed domains, so a restart never ends an attachment. When the new session refuses that attach
 for any other reason, the event is `RestorationFailed` with its `DomainClockRestorationCause`, the
-server's message and the wait before the client sends the attach again on the same session: the
-session holds a transaction, it rejected the request without serving it, or the attempt failed in
-the client. The wait starts at `restoration_backoff` on each new session and doubles up to
-`restoration_max_backoff`, one second and thirty seconds by default. An attach the session leaves
+server's message and the `RestorationWait` before the client sends the attach again on the same
+session: the session holds a transaction, and the attach waits for `TransactionEnd`; it rejected the
+request because the session had as many requests in flight as it admits, and the attach waits for
+`RequestAnswered`; or it rejected the request for another reason or the attempt failed in the
+client, and the attach waits for a declared `Retry`, which starts at `restoration_backoff` on each
+new session and doubles with each declared retry up to `restoration_max_backoff`, one second and
+thirty seconds by default. A clock's attach is never announced. The wait ends at once when the
+client detaches the clock or the session ends. An attach the session leaves
 unanswered past `request_timeout` ends that session, and the next one attaches the clock again. Waiting for the
 next event reopens a closed session when a followed clock waits for it, including a call already
 waiting when the unanswered attach ends its session; a failure to open one is returned while the
@@ -558,6 +596,10 @@ waiting to be restored, and the next read tries again. Only `ClientError::Sessio
 stream: the session ended and the client knows no server to open another on, as happens to a
 client built with `Client::from_channel` that has not been redirected.
 
+A read may be dropped at any time, for example when another branch of a `select!` completes first,
+and so may any other call. A session such a call had already opened is still restored completely:
+the client goes on to open every subscription, clock, producer and consumer it holds there.
+
 ## Producers
 
 `Client::open_ingestor(domain, ingestor, expected_fields, limits)` attaches a producer to a
@@ -596,7 +638,11 @@ let rows = RecordBatch::try_new(
 match producer.send(producer.batch(&rows)?).await? {
     ProducerOutcome::Completed => println!("delivered"),
     ProducerOutcome::NotAdmitted { refusal, .. } => println!("not admitted: {refusal:?}"),
-    ProducerOutcome::ProcessingFailed { failure, .. } => println!("failed: {failure:?}"),
+    ProducerOutcome::Rows(rows) => {
+        for row in &rows.incomplete {
+            println!("submitted row {}: {:?}", row.row, row.result);
+        }
+    }
     ProducerOutcome::OutcomeUnknown { cause, .. } => println!("replay decision: {cause:?}"),
 }
 producer.close().await?;
@@ -607,7 +653,9 @@ batch as the canonical stream the server accepts after checking it against the p
 row limit; `ProducerBatch::from_arrow_ipc` takes a stream the application already wrote.
 `Producer::arrow_schema` names the Arrow type of each field; a `DURATION` is `Duration(Nanosecond)`,
 built as a `DurationNanosecondArray` of signed counts, and a delivery's `record_batch` holds the
-same.
+same. A `DECIMAL<p, s>` is `Decimal128(p, s)` up to 38 digits and `Decimal256(p, s)` above, built as a
+`Decimal128Array` or `Decimal256Array` of unscaled integers that carries those digits; a batch whose
+column has other digits, or a value with more digits than `p`, is refused.
 
 `send` waits for credit, submits the batch, and returns its terminal outcome. `submit` returns once
 the producer holds the batch, and `rejoin` waits for that submission's outcome. A submission keeps
@@ -617,19 +665,36 @@ future never loses the batch or its outcome: `pending_submissions()` lists every
 producer holds with its outcome once it has one, `rejoin` resumes the wait without sending the batch
 again, and `release` lets go of a submission and its credit.
 
-The client sends a batch again only when the server refused it temporarily, as `Suspended` or
-`Busy`, after the ingestor's declared backoff, and it waits while the producer's admission is
-suspended. It never replays a batch that failed or whose outcome is unknown. A batch that was sent
-when the session ended is reported as `OutcomeUnknown` with `SubmissionUncertainty::SessionLost`,
-and one still waiting to be sent as not admitted. `Producer::admission()` tells whether batches are
-admitted now and `Producer::end()` how the producer ended: `Closed`, `Ended` with the server's
-reason, or `ReopenRequired`. The same handle restores an attachment after reconnect only when the
-domain generation, endpoint contract, schema, policy and credit grant still match. `connection()`
-reports active, interrupted, restoring, reopen required or closed. A changed or removed endpoint
-requires the application to open another producer. `close` takes the producer by reference and
-releases its attachment from a task of its own, so a caller that stops waiting still releases it;
-a second close, or a close while the producer waits to be restored, returns at once. Dropping a
-producer closes it without waiting.
+When a submitted batch has both successes and failures, `ProducerOutcome::Rows` gives the original
+row count and an ordered list of the rows that failed or were interrupted. Indices start at zero.
+Every row absent from that list completed. If row 7 of a 20-row batch fails, the list has one entry
+with index 6. A failed row carries its typed cause and a bounded message. An interrupted row has
+an unknown outcome and may already have effects. An entirely successful batch returns
+`ProducerOutcome::Completed`.
+
+The producer keeps a batch until the server admits it. While admission is suspended the batch waits,
+and one the server refused as `Suspended`, `Busy` or `Draining` is sent again after the ingestor's
+declared backoff. When the attachment ends first, because the session was lost, the ingestor moved
+to another node or its node stopped, the producer sends the batch on its next attachment. The client
+restores the session for such a batch by itself, without another call, and this wait has no limit of
+its own. `NotAdmitted` therefore reports a batch the server cannot take as it is, `InvalidBatch` or
+`CreditExceeded`, or a batch whose producer ended before the server took it, `ProducerEnded`: the
+application closed or dropped the producer, it needs a new open, the client knows no server to
+restore the session on, or a fatal failure of the client ended the session, which the outcome's
+message then names. The client never replays a batch that failed or whose outcome is unknown. A
+batch that was sent when the session ended, also through a fatal failure, is reported as
+`OutcomeUnknown` with `SubmissionUncertainty::SessionLost`. `Producer::admission()` tells whether
+batches are admitted now and `Producer::end()` how the producer ended: `Closed`, `Ended` with the
+server's reason, or `ReopenRequired`. The same handle restores an attachment after reconnect only
+when the domain generation, endpoint contract, schema, policy and credit grant still match.
+`connection()` reports active, interrupted, restoring, reopen required or closed. A restoration the
+session refuses for now stays restoring and waits as a subscription's does: for the server's
+announcement when the refusal says one follows, for another of its requests to be answered when the
+session had too many in flight, and otherwise for a declared retry of the restoration backoff;
+closing the producer ends that wait at once. A changed or removed endpoint requires the application
+to open another producer. `close` takes the producer by reference and releases its attachment from a
+task of its own, so a caller that stops waiting still releases it; a second close, or a close while
+the producer waits to be restored, returns at once. Dropping a producer closes it without waiting.
 
 ## Emitter Consumers
 
@@ -677,7 +742,8 @@ stale reference reports `StaleReference`. Reading, receiving, or decoding the ba
 ACK. A server attachment ends with its session or endpoint. Applications using the sample loop
 should handle `ClientError::ConsumerInterrupted` explicitly: the first read after a session loss
 or endpoint relocation returns it, and later reads use a fresh attachment if its generation and
-contract still match. `connection()` reports its current state. A changed or removed endpoint
+contract still match. `connection()` reports its current state; a restoration the session refuses
+for now stays restoring and waits as a producer's does. A changed or removed endpoint
 returns `ClientError::ConsumerReopenRequired` and needs an explicit new open. An old delivery cannot
 ACK through the new attachment; its reference expires,
 and a settlement whose answer was lost returns `ClientError::SettlementUnknown`. The Rust client's
@@ -711,6 +777,13 @@ reasons when a value is undetected. A selector that matches no nodes returns an 
 selector error on an individual node leaves its diagnostic on the outcome. See
 [Selecting nodes](placement.md#selecting-nodes).
 
+## Read The Cluster Status
+
+`CommandOutcome::cluster_status` says, after `SHOW CLUSTER STATUS`, which committed graphs the node
+that answered has loaded. `graphs.loaded_revision` is `None` while it has loaded none since it
+started and runs no graph. `graphs.refused` names a newer revision whose graphs it could not load,
+with the domain that does not build and the reason. The rest of the status is in the message.
+
 ## Read Drop And Stop Reports
 
 `CommandOutcome::drop_report` says what dropping entities discarded, after a `DROP` or the `COMMIT` of
@@ -730,6 +803,34 @@ every other command, and for a `STOP` that was refused or cancelled.
 
 The outcome's message renders the same values, so a program reads the fields and shows the message.
 An outcome recovered under its execution reference keeps both.
+
+## Read What A State Change Did
+
+`CommandOutcome::state_change` says what a `DELETE ... STATE <table>` or `UPDATE ... STATE <table>`
+changed. It is present for every such statement that began, also when it was cancelled or failed on
+part of the table, and `None` for every other command and for a statement refused before it changed
+anything. The `StateChangeReport` names the graph node, the `StateTable` and the
+`StateChangeOperation`, `Delete` or `Update`. Its `partitions` hold one
+`PartitionStateChange` for each `Unit` of the graph node, in their order, with its
+`StateChangeCounts` (branches examined and changed, rows changed, and rows left alone because a
+message that brought them is still in flight) and a `PartitionChangeOutcome`: `Applied`, `Cancelled`
+with its `StateChangeCancellation`, or `Failed` with its `StateChangeFailure`. `failed_branches`
+names the first hundred branches on which the change went wrong, by fingerprint, and
+`FailedBranchChanges::not_shown` counts the others. `is_applied` says whether every partition was
+changed as asked, and `totals` adds the counts up.
+
+The outcome's disposition is `Completed` only when every partition was changed; otherwise it is
+`Failed`, and what the report counts as changed stays changed. Cancelling the call through
+`execute_prepared_with_cancellation` ends the statement on the server, and the call returns the
+outcome with its report rather than `UncertainCommand`.
+
+The server records nothing about either statement, so its execution reference recovers no outcome.
+When the session of a `DELETE` is lost, the client repeats the statement on the next one, where it runs
+again on the rows that match then, and the report counts that run alone. It does not repeat an
+`UPDATE` that the server may have received: run twice, `SET quota = state.quota + 1` would raise a
+quota twice. The call reports `UncertainCommand` instead. A `SHOW` of the table then lists the values
+its rows have, and the application decides whether to execute the statement again. [Changing
+State](state-inspection.md#changing-state) owns what both statements guarantee.
 
 ## Transaction Handles And Attach
 
@@ -788,11 +889,11 @@ from that exact terminal outcome rather than from a coincidental progress count,
 as uncertain if `retry_timeout` passes first. A recovered committed operation returns a successful
 `CommandOutcome` containing the retained aggregate quiesce output. A direct `COMMIT` outcome has no
 per-statement `statements`; its message contains only the maximum quiesce level actually executed.
-If a peer briefly has no leader address while an election converges, the client waits and retries
-within `retry_timeout` instead of returning the transient `NotLeader` outcome. An `OutcomeUnknown`
-outcome means the command may have been admitted and its result is not known yet, for example
-because leadership moved while it applied; the client retries it with the same execution reference
-within the same deadline, which recovers the recorded outcome.
+If an election leaves a peer without a usable leader address, the client sends the command again
+when its session announces a usable leader. A leader that regains confirmation it can accept
+writes announces its readiness on the open session. For an `OutcomeUnknown` after a leadership
+loss, the client uses the same notices and execution reference to recover the recorded outcome.
+These waits use the call's deadline.
 
 An explicit attach by another session takes over the binding. Attach to a retained tombstone
 returns an unsuccessful command outcome whose transaction status names `Committed`, `Failed`,
@@ -858,23 +959,32 @@ rejected read changes no binding or preview.
 
 ## Typed State Reads
 
-Execute `SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 10 FORMAT JSON;`.
-Read `outcome.state`, match `StateInspectionResult::Page` or `Rejected`, then visit units, sections
-and `frame.batch()` using each section's schema. `counts` describe the complete selected cut;
-`continuation` resumes bounded pages. Typed cells preserve sensitivity, integer widths, float bits,
-datetime and duration nanoseconds and bytes. `state.to_json()` and `state.display_text()` render the same value.
-`SHOW DEDUPLICATOR ... STATE`, `SHOW REORDERER ... STATE`, `SHOW CORRELATOR ... STATE` and
-`SHOW WINDOW PROCESSOR ... STATE` fill the same page with their own sections, described in
-[Runtime Nodes](processors.md#inspect-remembered-keys); [State Inspection](state-inspection.md)
-describes how every read is answered.
+Execute `SHOW RELAY events MATERIALIZED STATE record WHERE state.id = 71 LIMIT 10 FORMAT JSON;`.
+Read `outcome.state`, match `StateInspectionResult::Table`, `StateInspectionResult::Page`, or
+`StateInspectionResult::Rejected`. For the six flat state-table statements (materialized relays,
+deduplicators, reorderers, correlators, window processors and inferencers), `StateTablePage`
+exposes the `table` name, scoped `columns` (`Partition`, `Branch`, `State`, on a reorderer's
+`pending` table `OrderingKey`, the fields of the key each held row is ordered by, and on a
+correlator's `left` and `right` tables `CorrelationKey`, the fields of the key each waiting record
+waits under), unparametrized `frames` matching `table.row_schema()`, returned `rows`, and optional
+`continuation`. Read a column by its scope: a key column may share its name with a `State` column.
+Typed cells
+preserve sensitivity, integer widths, float bits, datetime and duration nanoseconds, every
+digit of a decimal, and bytes. Go on with `AFTER` until a reply has no continuation: one can hold
+few rows, or none, and still carry it.
+`state.to_json()` and `state.display_text()` render the same value. Unfiltered totals and resident
+memory remain in `DESCRIBE`. See [Runtime Nodes](processors.md#inspect-remembered-keys) and
+[State Inspection](state-inspection.md).
 
 `SHOW WASM PROCESSOR guest STATE FOR ALL BRANCHES LIMIT 10;` fills the same envelope with typed WASM
 guest-state facts instead of row sections: the page's `wasm_binding` holds the pinned module, and
 each unit's `wasm` holds its `WasmUnitStateInspection` with the default generation, the latest reset
 with its request reference, scope, phase, reason, generation and readiness, the complete counts of
-selected entries, checkpoint stages and recovery outcomes, and the returned `branches` in branch
-order. Each branch entry names its opaque fingerprint, absent for the unparametrized execution, and
-carries its current-lifetime checkpoint, its recorded recovery, or both.
+selected entries, of the branches whose copies lag or whose latest save failed, and of recovery
+outcomes, the newest published and persisted revision with each replica's, and the returned
+`branches` in branch order. Each branch entry names its opaque fingerprint, absent for the
+unparametrized execution, and carries how far the saves and copies of its current lifetime have
+come, its recorded recovery, or both.
 
 Use `Client::execute_with_wasm_state_records` to consume each typed record as it arrives without
 assembling a page. The callback runs on the session reader, so keep it short. A terminal refusal
@@ -891,9 +1001,10 @@ Match `StateInspectionEntity::DomainNode` to access the domain and graph-node re
 materialized-state observation.
 
 `SHOW INFERENCER <name> STATE` uses the same inspection objects. Its `header` section
-identifies each returned branch publication and its persistence/replica progress; `tensor_1`,
-`tensor_2` and subsequent sections carry input/output ports, `VEC<U64>` shape and bit-exact
-`VEC<F32>` values. The whole values cell is redacted when any input or branch-key field is sensitive.
+identifies each returned branch publication and its persistence/replica progress; the `state`
+section carries one row per branch with one column per field of the inferencer's state schema,
+typed as the schema declares it, with bit-exact `F32` values. A field declared sensitive is a
+redacted cell, and every field's cell is redacted when any input or branch-key field is sensitive.
 See [Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
 
 The other libraries read the same envelope through their own typed inspection objects, which

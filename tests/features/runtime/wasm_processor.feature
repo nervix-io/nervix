@@ -964,7 +964,7 @@ Feature: WASM processor runtime behavior
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
 
-      CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics FILTER WHERE input.value != 10 AS I32
+      CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics FILTER WHERE input.value != CAST::< I32 >(10)
         USING RESOURCE wasm_route_timing_filter VERSION 1
         FILE 'processors/filter_even.wasm'
         MAX FUEL 1000000000
@@ -977,7 +977,7 @@ Feature: WASM processor runtime behavior
         SET value = value,
             bucket = bucket,
             bucket = lower(bucket)
-        WHERE value != 4 AS I32;
+        WHERE value != CAST::< I32 >(4);
 
       CREATE SUBSCRIPTION routed_metrics_subscription TO routed_metrics;
       START;
@@ -1039,7 +1039,7 @@ Feature: WASM processor runtime behavior
 
   @execution_resource_plan @slots_2
   Scenario Outline: WASM processor restores guest state after cluster restart
-    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has WASM processor fixture resource directory "wasm_processor"

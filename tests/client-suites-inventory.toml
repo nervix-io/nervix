@@ -52,8 +52,58 @@ identity = "cluster/test_inspection.py::test_node_preview_retains_committed_fact
 tier = "cluster"
 
 [[test]]
+host = "python"
+identity = "cluster/test_inspection.py::test_cluster_status_names_the_node_and_the_graphs_it_loaded"
+tier = "cluster"
+
+[[test]]
+host = "python"
+identity = "cluster/test_inspection.py::test_state_memory_is_the_state_line_of_the_node_that_holds_it"
+tier = "cluster"
+
+[[test]]
+host = "python"
+identity = "cluster/test_inspection.py::test_held_rows_name_the_columns_of_their_ordering_key"
+tier = "cluster"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::InspectionTest#test_held_rows_name_the_columns_of_their_ordering_key"
+tier = "cluster"
+
+[[test]]
+host = "java"
+identity = "io.nervix.client.suite.InspectionTests#heldRowsNameTheColumnsOfTheirOrderingKey"
+tier = "cluster"
+
+[[test]]
+host = "python"
+identity = "cluster/test_inspection.py::test_waiting_records_name_the_columns_of_their_correlation_key"
+tier = "cluster"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::InspectionTest#test_waiting_records_name_the_columns_of_their_correlation_key"
+tier = "cluster"
+
+[[test]]
+host = "java"
+identity = "io.nervix.client.suite.InspectionTests#waitingRecordsNameTheColumnsOfTheirCorrelationKey"
+tier = "cluster"
+
+[[test]]
 host = "ruby"
 identity = "RubySuite::InspectionTest#test_node_preview_retains_committed_facts"
+tier = "cluster"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::InspectionTest#test_cluster_status_names_the_node_and_the_graphs_it_loaded"
+tier = "cluster"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::InspectionTest#test_state_memory_is_the_state_line_of_the_node_that_holds_it"
 tier = "cluster"
 
 [[test]]
@@ -62,13 +112,43 @@ identity = "io.nervix.client.suite.InspectionTests#nodePreviewRetainsCommittedFa
 tier = "cluster"
 
 [[test]]
+host = "java"
+identity = "io.nervix.client.suite.InspectionTests#clusterStatusNamesTheNodeAndTheGraphsItLoaded"
+tier = "cluster"
+
+[[test]]
+host = "java"
+identity = "io.nervix.client.suite.InspectionTests#stateMemoryIsTheStateLineOfTheNodeThatHoldsIt"
+tier = "cluster"
+
+[[test]]
 host = "c"
 identity = "test_node_preview_retains_committed_facts"
 tier = "cluster"
 
 [[test]]
+host = "c"
+identity = "test_cluster_status_names_the_node_and_the_graphs_it_loaded"
+tier = "cluster"
+
+[[test]]
+host = "c"
+identity = "test_state_memory_is_the_state_line_of_the_node_that_holds_it"
+tier = "cluster"
+
+[[test]]
 host = "cpp"
 identity = "test_node_preview_retains_committed_facts"
+tier = "cluster"
+
+[[test]]
+host = "cpp"
+identity = "test_cluster_status_names_the_node_and_the_graphs_it_loaded"
+tier = "cluster"
+
+[[test]]
+host = "cpp"
+identity = "test_state_memory_is_the_state_line_of_the_node_that_holds_it"
 tier = "cluster"
 
 [[test]]
@@ -97,6 +177,16 @@ identity = "test_drop_report_says_what_the_dropped_entity_discarded"
 tier = "cluster"
 
 [[test]]
+host = "c"
+identity = "test_decimal_columns_carry_their_digits_through_a_producer"
+tier = "cluster"
+
+[[test]]
+host = "cpp"
+identity = "test_decimal_columns_carry_their_digits_through_a_producer"
+tier = "cluster"
+
+[[test]]
 host = "python"
 identity = "cluster/test_command_reports.py::test_a_stop_report_says_how_the_stop_ended_and_what_it_cut"
 tier = "cluster"
@@ -119,6 +209,31 @@ tier = "cluster"
 [[test]]
 host = "cpp"
 identity = "test_stop_report_says_how_the_stop_ended_and_what_it_cut"
+tier = "cluster"
+
+[[test]]
+host = "python"
+identity = "cluster/test_command_reports.py::test_a_state_change_report_says_what_each_partition_changed"
+tier = "cluster"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::CommandReportsTest#test_a_state_change_report_says_what_each_partition_changed"
+tier = "cluster"
+
+[[test]]
+host = "java"
+identity = "io.nervix.client.suite.CommandReportTests#aStateChangeReportSaysWhatEachPartitionChanged"
+tier = "cluster"
+
+[[test]]
+host = "c"
+identity = "test_state_change_report_says_what_each_partition_changed"
+tier = "cluster"
+
+[[test]]
+host = "cpp"
+identity = "test_state_change_report_says_what_each_partition_changed"
 tier = "cluster"
 
 [[test]]
@@ -169,6 +284,21 @@ tier = "boundary"
 [[test]]
 host = "python"
 identity = "boundary/test_descriptions.py::test_fields_describe_a_nested_type_one_level_at_a_time"
+tier = "boundary"
+
+[[test]]
+host = "python"
+identity = "boundary/test_descriptions.py::test_a_decimal_level_reads_its_digits_and_every_other_level_has_none"
+tier = "boundary"
+
+[[test]]
+host = "python"
+identity = "boundary/test_descriptions.py::test_fields_describe_a_decimal_by_its_digits_alone_or_as_an_element"
+tier = "boundary"
+
+[[test]]
+host = "python"
+identity = "boundary/test_descriptions.py::test_decimal_digits_no_decimal_declares_are_refused_as_an_invalid_argument"
 tier = "boundary"
 
 [[test]]
@@ -264,6 +394,11 @@ tier = "cluster"
 [[test]]
 host = "python"
 identity = "cluster/test_notices.py::test_a_failed_row_reaches_the_session_as_a_runtime_notice_with_its_class_and_node"
+tier = "cluster"
+
+[[test]]
+host = "python"
+identity = "cluster/test_notices.py::test_a_record_too_large_for_its_destination_is_a_destination_limit_notice"
 tier = "cluster"
 
 [[test]]
@@ -533,6 +668,11 @@ tier = "boundary"
 
 [[test]]
 host = "java"
+identity = "io.nervix.client.BoundaryTests#decimalsAreWrittenAsUnscaledWordsAndReadAsExactBigDecimals"
+tier = "boundary"
+
+[[test]]
+host = "java"
 identity = "io.nervix.client.BoundaryTests#concurrentLeaseCleanup"
 tier = "boundary"
 
@@ -638,7 +778,7 @@ tier = "cluster"
 
 [[test]]
 host = "java"
-identity = "io.nervix.client.suite.ClusterTests#retriesKeepDeliveryIdentityAndRejectsReportProcessingFailure"
+identity = "io.nervix.client.suite.ClusterTests#retriesKeepDeliveryIdentityAndRejectionReportsItsRow"
 tier = "cluster"
 
 [[test]]
@@ -648,7 +788,17 @@ tier = "cluster"
 
 [[test]]
 host = "java"
+identity = "io.nervix.client.suite.ClusterTests#subscriptionsReadDecimalsOfBothWidthsAsExactBigDecimals"
+tier = "cluster"
+
+[[test]]
+host = "java"
 identity = "io.nervix.client.suite.NoticeTests#aLoggedJunctionErrorReachesTheSessionAsARuntimeNoticeWithItsClassAndNode"
+tier = "cluster"
+
+[[test]]
+host = "java"
+identity = "io.nervix.client.suite.NoticeTests#aRecordTooLargeForItsDestinationIsADestinationLimitNotice"
 tier = "cluster"
 
 [[test]]
@@ -739,6 +889,16 @@ tier = "boundary"
 [[test]]
 host = "ruby"
 identity = "RubySuite::ColumnsTest#test_fields_describe_every_level_and_keep_flags_and_order"
+tier = "boundary"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::ColumnsTest#test_fields_describe_a_decimal_by_its_digits_and_a_schema_reads_them_back"
+tier = "boundary"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::ColumnsTest#test_decimal_digits_no_decimal_declares_are_refused_as_an_invalid_argument"
 tier = "boundary"
 
 [[test]]
@@ -868,6 +1028,11 @@ tier = "cluster"
 
 [[test]]
 host = "ruby"
+identity = "RubySuite::NoticesTest#test_a_record_too_large_for_its_destination_is_a_destination_limit_notice"
+tier = "cluster"
+
+[[test]]
+host = "ruby"
 identity = "RubySuite::NoticesTest#test_notice_waits_end_at_their_deadline_or_from_another_thread"
 tier = "cluster"
 
@@ -910,6 +1075,11 @@ tier = "boundary"
 
 [[test]]
 host = "c"
+identity = "test_boundary_decimal_fields_text_and_words"
+tier = "boundary"
+
+[[test]]
+host = "c"
 identity = "test_boundary_public_enumeration_domains"
 tier = "boundary"
 
@@ -1006,6 +1176,11 @@ tier = "cluster"
 [[test]]
 host = "c"
 identity = "test_b17_runtime_notices_report_the_class_and_node_of_a_junction_error"
+tier = "cluster"
+
+[[test]]
+host = "c"
+identity = "test_b17_a_record_too_large_for_its_destination_is_a_destination_limit_notice"
 tier = "cluster"
 
 [[test]]
@@ -1047,6 +1222,11 @@ tier = "boundary"
 
 [[test]]
 host = "cpp"
+identity = "test_boundary_decimal_fields_text_and_words"
+tier = "boundary"
+
+[[test]]
+host = "cpp"
 identity = "test_boundary_public_enumeration_domains"
 tier = "boundary"
 
@@ -1143,6 +1323,11 @@ tier = "cluster"
 [[test]]
 host = "cpp"
 identity = "test_b17_runtime_notices_report_the_class_and_node_of_a_junction_error"
+tier = "cluster"
+
+[[test]]
+host = "cpp"
+identity = "test_b17_a_record_too_large_for_its_destination_is_a_destination_limit_notice"
 tier = "cluster"
 
 [[test]]

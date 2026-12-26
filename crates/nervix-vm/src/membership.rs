@@ -36,7 +36,9 @@ use arrow_array::{
         UInt8Type, UInt16Type, UInt32Type, UInt64Type,
     },
 };
-use arrow_buffer::BooleanBuffer;
+use arrow_buffer::{BooleanBuffer, MutableBuffer, bit_util::apply_bitwise_binary_op};
+use meticulous::OptionExt as _;
+use nervix_models::{DecimalWidth, i256};
 use nervix_primitives::sync::StdArc;
 use sorted_vec::SortedSet;
 
@@ -61,13 +63,19 @@ pub const SMALL_SET_CAPACITY: usize = 8;
 /// tests against the one set that was prepared when the program was compiled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MembershipSet {
-    elements: StdArc<Elements>,
+    prepared: StdArc<PreparedMembers>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PreparedMembers {
+    elements: Elements,
+    includes_null: bool,
 }
 
 /// The distinct elements of a set, held as values of the operand's type.
 #[derive(Debug, PartialEq, Eq)]
 enum Elements {
-    /// A set written without elements, which holds no value, not even a null one.
+    /// A set with no present values to look up.
     Empty,
     UInt8(Members<u8>),
     Int8(Members<i8>),
@@ -87,6 +95,10 @@ enum Elements {
     Datetime(Members<i64>),
     /// Duration elements as signed counts of nanoseconds.
     Duration(Members<i64>),
+    /// Decimal elements of up to 38 digits, as unscaled values in the operand's digits.
+    Decimal128(Members<i128>),
+    /// Decimal elements of 39 to 76 digits, as unscaled values in the operand's digits.
+    Decimal256(Members<i256>),
 }
 
 /// Distinct elements of one type, compared one by one or looked up by key.
@@ -122,17 +134,45 @@ impl<K: Ord + Hash> Members<K> {
         distinct
     }
 
-    fn contains<Q>(&self, key: &Q) -> bool
+    fn evaluate<P, Q>(
+        &self,
+        column: &impl Array,
+        includes_null: bool,
+        key_at: impl Fn(usize) -> Option<P>,
+    ) -> BooleanArray
     where
         K: Borrow<Q>,
+        P: Borrow<Q>,
         Q: Ord + Hash + ?Sized,
     {
-        match self {
+        let lanes = column.len();
+        let mut matches = match self {
             // Construction keeps a set this small only up to SMALL_SET_CAPACITY elements, so a
             // value is compared with at most that many.
-            Self::Few(members) => members.iter().any(|member| member.borrow() == key),
-            Self::Keyed(members) => members.contains(key),
+            Self::Few(members) => MutableBuffer::collect_bool(lanes, |lane| match key_at(lane) {
+                Some(key) => members.iter().any(|member| member.borrow() == key.borrow()),
+                None => false,
+            }),
+            Self::Keyed(members) => MutableBuffer::collect_bool(lanes, |lane| match key_at(lane) {
+                Some(key) => members.contains(key.borrow()),
+                None => false,
+            }),
+        };
+        if let Some(validity) = column.nulls()
+            && validity.null_count() != 0
+        {
+            // Keep the lookups branch-free with respect to validity and edit the result in place.
+            let null_member_bits = if includes_null { u64::MAX } else { 0 };
+            apply_bitwise_binary_op(
+                matches.as_slice_mut(),
+                0,
+                validity.validity(),
+                validity.offset(),
+                lanes,
+                |matches, present| (matches & present) | (null_member_bits & !present),
+            );
         }
+        BooleanArray::new(BooleanBuffer::new(matches.into(), 0, lanes), None)
     }
 }
 
@@ -178,115 +218,143 @@ fn element_values<'a, A: Array + 'static, V>(
 
 impl MembershipSet {
     /// Prepares the set an `IN` test compares an operand of type `operand` with, from its written
-    /// elements evaluated to one-row arrays of that type. `None` when an element is not a non-null
-    /// value of the operand's type, which the compiler rejects before it prepares a set.
-    pub(crate) fn prepare(operand: RegisterType, elements: &[TypedArray]) -> Option<Self> {
+    /// present elements evaluated to one-row arrays of that type and their null membership.
+    /// `None` when a present element does not have the operand's type.
+    pub(crate) fn prepare(
+        operand: RegisterType,
+        elements: &[TypedArray],
+        includes_null: bool,
+    ) -> Option<Self> {
         if elements.is_empty() {
             return Some(Self {
-                elements: StdArc::new(Elements::Empty),
+                prepared: StdArc::new(PreparedMembers {
+                    elements: Elements::Empty,
+                    includes_null,
+                }),
             });
         }
-        let elements = match operand {
-            RegisterType::UInt8
-            | RegisterType::Int8
-            | RegisterType::UInt16
-            | RegisterType::Int16
-            | RegisterType::UInt32
-            | RegisterType::Int32
-            | RegisterType::UInt64
-            | RegisterType::Int64
-            | RegisterType::Datetime
-            | RegisterType::Duration => Elements::native(operand, elements)?,
-            RegisterType::Float32 => {
-                let values = element_values(elements, |array: &Float32Array| array.value(0))?;
-                Elements::Float32(Members::collect(values.into_iter().filter_map(f32_member)))
-            }
-            RegisterType::Float64 => {
-                let values = element_values(elements, |array: &Float64Array| array.value(0))?;
-                Elements::Float64(Members::collect(values.into_iter().filter_map(f64_member)))
-            }
-            RegisterType::Boolean => {
-                let values = element_values(elements, |array: &BooleanArray| array.value(0))?;
-                Elements::Boolean(Members::collect(values))
-            }
-            RegisterType::Utf8 => {
-                let values =
-                    element_values(elements, |array: &StringArray| Box::from(array.value(0)))?;
-                Elements::Utf8(Members::keyed(values))
-            }
-            RegisterType::Binary | RegisterType::Generic => return None,
-        };
+        let elements =
+            match operand {
+                RegisterType::UInt8
+                | RegisterType::Int8
+                | RegisterType::UInt16
+                | RegisterType::Int16
+                | RegisterType::UInt32
+                | RegisterType::Int32
+                | RegisterType::UInt64
+                | RegisterType::Int64
+                | RegisterType::Datetime
+                | RegisterType::Duration => Elements::native(operand, elements)?,
+                RegisterType::Float32 => {
+                    let values = element_values(elements, |array: &Float32Array| array.value(0))?;
+                    Elements::Float32(Members::collect(values.into_iter().filter_map(f32_member)))
+                }
+                RegisterType::Float64 => {
+                    let values = element_values(elements, |array: &Float64Array| array.value(0))?;
+                    Elements::Float64(Members::collect(values.into_iter().filter_map(f64_member)))
+                }
+                RegisterType::Boolean => {
+                    let values = element_values(elements, |array: &BooleanArray| array.value(0))?;
+                    Elements::Boolean(Members::collect(values))
+                }
+                RegisterType::Utf8 => {
+                    let values =
+                        element_values(elements, |array: &StringArray| Box::from(array.value(0)))?;
+                    Elements::Utf8(Members::keyed(values))
+                }
+                RegisterType::Decimal(operand) => {
+                    let members = crate::decimal::members_in(operand, elements)?;
+                    match operand.width() {
+                        DecimalWidth::Bits128 => {
+                            let mut narrow = Vec::with_capacity(members.len());
+                            for member in members {
+                                narrow.push(member.to_i128().verified(
+                                    "a member moved to digits of up to 38 fits 128 bits",
+                                ));
+                            }
+                            Elements::Decimal128(Members::collect(narrow))
+                        }
+                        DecimalWidth::Bits256 => Elements::Decimal256(Members::collect(members)),
+                    }
+                }
+                RegisterType::Binary | RegisterType::Generic => return None,
+            };
         Some(Self {
-            elements: StdArc::new(elements),
+            prepared: StdArc::new(PreparedMembers {
+                elements,
+                includes_null,
+            }),
         })
     }
 
     /// Whether both sets share one prepared set of elements.
     #[cfg(test)]
     pub(crate) fn shares_elements_with(&self, other: &Self) -> bool {
-        StdArc::ptr_eq(&self.elements, &other.elements)
+        StdArc::ptr_eq(&self.prepared, &other.prepared)
     }
 
     /// Whether each row of `operand` is a member of the set.
     ///
-    /// A null operand is not known to be a member, so its row is null, except that no value is a
-    /// member of an empty set, so every row of an empty set is false. `None` when the operand's type
-    /// is not the type the set was prepared for.
+    /// A null operand matches a null member. `None` when the operand's type is not the type the
+    /// set was prepared for.
     pub(crate) fn evaluate(&self, operand: &TypedArray) -> Option<BooleanArray> {
-        match (self.elements.as_ref(), operand) {
-            (Elements::Empty, operand) => Some(BooleanArray::new(
-                BooleanBuffer::new_unset(operand.len()),
-                None,
-            )),
+        let includes_null = self.prepared.includes_null;
+        match (&self.prepared.elements, operand) {
+            (Elements::Empty, operand) => {
+                let values = match (includes_null, operand.as_array().nulls()) {
+                    (true, Some(nulls)) => !nulls.inner(),
+                    _ => BooleanBuffer::new_unset(operand.len()),
+                };
+                Some(BooleanArray::new(values, None))
+            }
             (Elements::UInt8(members), TypedArray::UInt8(values)) => {
-                Some(primitive_membership(members, values, Some))
+                Some(primitive_membership(members, values, Some, includes_null))
             }
             (Elements::Int8(members), TypedArray::Int8(values)) => {
-                Some(primitive_membership(members, values, Some))
+                Some(primitive_membership(members, values, Some, includes_null))
             }
             (Elements::UInt16(members), TypedArray::UInt16(values)) => {
-                Some(primitive_membership(members, values, Some))
+                Some(primitive_membership(members, values, Some, includes_null))
             }
             (Elements::Int16(members), TypedArray::Int16(values)) => {
-                Some(primitive_membership(members, values, Some))
+                Some(primitive_membership(members, values, Some, includes_null))
             }
             (Elements::UInt32(members), TypedArray::UInt32(values)) => {
-                Some(primitive_membership(members, values, Some))
+                Some(primitive_membership(members, values, Some, includes_null))
             }
             (Elements::Int32(members), TypedArray::Int32(values)) => {
-                Some(primitive_membership(members, values, Some))
+                Some(primitive_membership(members, values, Some, includes_null))
             }
             (Elements::UInt64(members), TypedArray::UInt64(values)) => {
-                Some(primitive_membership(members, values, Some))
+                Some(primitive_membership(members, values, Some, includes_null))
             }
             (Elements::Int64(members), TypedArray::Int64(values)) => {
-                Some(primitive_membership(members, values, Some))
+                Some(primitive_membership(members, values, Some, includes_null))
             }
-            (Elements::Float32(members), TypedArray::Float32(values)) => {
-                Some(primitive_membership(members, values, f32_member))
-            }
-            (Elements::Float64(members), TypedArray::Float64(values)) => {
-                Some(primitive_membership(members, values, f64_member))
-            }
+            (Elements::Float32(members), TypedArray::Float32(values)) => Some(
+                primitive_membership(members, values, f32_member, includes_null),
+            ),
+            (Elements::Float64(members), TypedArray::Float64(values)) => Some(
+                primitive_membership(members, values, f64_member, includes_null),
+            ),
             (Elements::Datetime(members), TypedArray::Datetime(values)) => {
-                Some(primitive_membership(members, values, Some))
+                Some(primitive_membership(members, values, Some, includes_null))
             }
             (Elements::Duration(members), TypedArray::Duration(values)) => {
-                Some(primitive_membership(members, values, Some))
+                Some(primitive_membership(members, values, Some, includes_null))
+            }
+            (Elements::Decimal128(members), TypedArray::Decimal128(values)) => {
+                Some(primitive_membership(members, values, Some, includes_null))
+            }
+            (Elements::Decimal256(members), TypedArray::Decimal256(values)) => {
+                Some(primitive_membership(members, values, Some, includes_null))
             }
             (Elements::Boolean(members), TypedArray::Boolean(values)) => {
-                let lanes = values.len();
-                let results = BooleanBuffer::collect_bool(lanes, |lane| {
-                    members.contains(&values.value(lane))
-                });
-                Some(BooleanArray::new(results, values.nulls().cloned()))
+                Some(members.evaluate(values, includes_null, |lane| Some(values.value(lane))))
             }
-            (Elements::Utf8(members), TypedArray::Utf8(values)) => {
-                let lanes = values.len();
-                let results =
-                    BooleanBuffer::collect_bool(lanes, |lane| members.contains(values.value(lane)));
-                Some(BooleanArray::new(results, values.nulls().cloned()))
-            }
+            (Elements::Utf8(members), TypedArray::Utf8(values)) => Some(
+                members.evaluate::<_, str>(values, includes_null, |lane| Some(values.value(lane))),
+            ),
             _ => None,
         }
     }
@@ -316,6 +384,7 @@ impl Elements {
             | RegisterType::Float64
             | RegisterType::Boolean
             | RegisterType::Utf8
+            | RegisterType::Decimal(_)
             | RegisterType::Binary
             | RegisterType::Generic => return None,
         };
@@ -334,23 +403,19 @@ where
 }
 
 /// Tests every lane of a primitive column for membership, keying each value with `member`, which
-/// answers `None` for a value that equals no element. A null lane stays null.
+/// answers `None` for a value that equals no element.
 fn primitive_membership<T, K>(
     members: &Members<K>,
     values: &PrimitiveArray<T>,
     member: impl Fn(T::Native) -> Option<K>,
+    includes_null: bool,
 ) -> BooleanArray
 where
     T: ArrowPrimitiveType,
     K: Ord + Hash,
 {
-    let lanes = values.len();
-    let natives = &values.values()[..lanes];
-    let results = BooleanBuffer::collect_bool(lanes, |lane| match member(natives[lane]) {
-        Some(key) => members.contains(&key),
-        None => false,
-    });
-    BooleanArray::new(results, values.nulls().cloned())
+    let natives = &values.values()[..values.len()];
+    members.evaluate(values, includes_null, |lane| member(natives[lane]))
 }
 
 #[cfg(test)]

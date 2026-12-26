@@ -21,19 +21,20 @@ use arrow_schema::{DataType, Field, Schema};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{CapacityWaits, DataKind, Executor, MemoryClass};
 use nervix_interconnect::{
-    BootstrapExpectation, ConnectionFailureReason, ControlEnvelope, Envelope, InterconnectRequest,
-    JoinTerms, PeerResolver, PeerTarget, PoolClass, ReceivedEnvelope, RelayDelivery, RelayPayload,
-    RemoteOperationFailure, RemoteOperationSubject, RequestError, RequestSubquota, RuntimeState,
-    StateCheckpointAvailable, StatePlacementEnvelope, StateReplicationAck, StateSnapshotEnvelope,
-    StateSyncRequest, StateSyncResponse, TlsConfigBundle, Transport, TransportClock,
-    TransportEntropy, TransportError, TransportIdentity, TransportOptions,
+    BootstrapExpectation, ConnectionFailureReason, ControlEnvelope, Envelope, IncomingEnvelopes,
+    InterconnectRequest, JoinTerms, OfferedCheckpoint, PeerResolver, PeerTarget, PoolClass,
+    RelayDelivery, RelayPayload, RemoteOperationFailure, RemoteOperationSubject, RequestError,
+    RequestSubquota, RuntimeState, StateCheckpointAvailable, StatePlacementEnvelope,
+    StateReplicationAck, StateSnapshotEnvelope, StateSyncRequest, StateSyncResponse,
+    TlsConfigBundle, Transport, TransportClock, TransportEntropy, TransportError,
+    TransportIdentity, TransportOptions,
 };
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, DomainName, ModelKind, ModelName,
     NodeEndpoint, PrerequisiteTimings, RaftLogDurability, RelayName, RemoteAckRegistration,
     SchemaFingerprint, WasmStateGeneration,
 };
-use nervix_primitives::sync::{StdArc, mpsc, watch};
+use nervix_primitives::sync::{StdArc, watch};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
     SanType, date_time_ymd,
@@ -60,10 +61,14 @@ mod relay;
 
 #[path = "capabilities.rs"]
 mod capabilities;
+#[path = "client_endpoints.rs"]
+mod client_endpoints;
 #[path = "connection_replacement.rs"]
 mod connection_replacement;
 #[path = "entity_drop.rs"]
 mod entity_drop;
+#[path = "handoff_releases.rs"]
+mod handoff_releases;
 #[path = "link_state.rs"]
 mod link_state;
 #[path = "local_credentials.rs"]
@@ -78,6 +83,8 @@ mod parameters;
 mod partition_claims;
 #[path = "process_target.rs"]
 mod process_target;
+#[path = "processor_claims.rs"]
+mod processor_claims;
 #[path = "progress.rs"]
 mod progress;
 #[path = "stop.rs"]
@@ -323,7 +330,7 @@ async fn bind_with_incoming(
     name: &'static str,
     credentials: Credentials,
     seed: u64,
-) -> (Transport, mpsc::Receiver<ReceivedEnvelope>) {
+) -> (Transport, IncomingEnvelopes) {
     bind_with_incoming_options(name, credentials, seed, TransportOptions::default()).await
 }
 
@@ -332,7 +339,7 @@ async fn bind_with_incoming_options(
     credentials: Credentials,
     seed: u64,
     options: TransportOptions,
-) -> (Transport, mpsc::Receiver<ReceivedEnvelope>) {
+) -> (Transport, IncomingEnvelopes) {
     bind_with_incoming_on(name, credentials, seed, options, Executor::default()).await
 }
 
@@ -344,7 +351,7 @@ async fn bind_with_incoming_on(
     seed: u64,
     mut options: TransportOptions,
     executor: Executor,
-) -> (Transport, mpsc::Receiver<ReceivedEnvelope>) {
+) -> (Transport, IncomingEnvelopes) {
     let entropy = SimulatedEntropy::new(seed, name);
     options.entropy = TransportEntropy::from_source(move || entropy.next_u64());
     Transport::bind(
@@ -462,13 +469,20 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                     server
                         .register_handler::<StateSyncRequest, _, _>(|context, request| async move {
                             assert_eq!(context.peer_node_id().as_str(), "client");
-                            assert_eq!(request.after_lsm, Some(0));
+                            assert_eq!(
+                                request.after,
+                                Some(nervix_models::CheckpointRevision::new(
+                                    nervix_models::CheckpointLineage::new(0),
+                                    0,
+                                ))
+                            );
                             assert!(
                                 request.placement == state_frame_placement(1)
                                     || request.placement == state_frame_placement(2)
                             );
                             StateSyncResponse {
                                 result: Ok(Some(StateSnapshotEnvelope {
+                                    lineage: nervix_models::CheckpointLineage::new(0),
                                     lsm: 1,
                                     length: 1,
                                     digest: *blake3::hash(&[7]).as_bytes(),
@@ -516,7 +530,7 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                             }
                             Envelope::Control(ControlEnvelope::StateCheckpointAvailable(
                                 checkpoint,
-                            )) => (checkpoint.placement, true, checkpoint.lsm),
+                            )) => (checkpoint.placement, true, checkpoint.checkpoint.lsm()),
                             other => {
                                 panic!("expected a state-replication frame, received {other:?}")
                             }
@@ -610,7 +624,10 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                                 &server,
                                 StateSyncRequest {
                                     placement: placement.clone(),
-                                    after_lsm: Some(0),
+                                    after: Some(nervix_models::CheckpointRevision::new(
+                                        nervix_models::CheckpointLineage::new(0),
+                                        0,
+                                    )),
                                 },
                             )
                             .await
@@ -620,6 +637,7 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                         assert_eq!(
                             snapshot.result,
                             Ok(Some(StateSnapshotEnvelope {
+                                lineage: nervix_models::CheckpointLineage::new(0),
                                 lsm: 1,
                                 length: 1,
                                 digest: *blake3::hash(&[7]).as_bytes(),
@@ -630,6 +648,7 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                                 &server,
                                 Envelope::Control(ControlEnvelope::StateReplicationAck(
                                     StateReplicationAck {
+                                        lineage: nervix_models::CheckpointLineage::new(0),
                                         placement: placement.clone(),
                                         lsm: 1,
                                     },
@@ -641,7 +660,15 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                             .send(
                                 &server,
                                 Envelope::Control(ControlEnvelope::StateCheckpointAvailable(
-                                    StateCheckpointAvailable { placement, lsm: 1 },
+                                    StateCheckpointAvailable {
+                                        placement,
+                                        checkpoint: OfferedCheckpoint::Revision(
+                                            nervix_models::CheckpointRevision::new(
+                                                nervix_models::CheckpointLineage::new(0),
+                                                1,
+                                            ),
+                                        ),
+                                    },
                                 )),
                             )
                             .await

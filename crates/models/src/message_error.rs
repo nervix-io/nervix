@@ -335,8 +335,8 @@ pub enum MessageErrorOperation {
     Reorder,
     /// The admission or the aggregate arguments of a window processor's row.
     Window,
-    /// A correlator's comparison of a record that arrived on one side with the records waiting on
-    /// the other: its `CORRELATE WHERE`.
+    /// A correlator's `CORRELATE BY` key part that cannot be computed for the record that arrived
+    /// on one side.
     Correlate,
     Inherit,
     Set,
@@ -352,11 +352,14 @@ pub enum MessageErrorOperation {
     Decode,
     /// A source payload its ingestor's `RATE LIMIT` can never admit, or whose measure failed.
     RateLimit,
+    /// A paced ingestor's poll whose answer the outside system refused for good, as the
+    /// statement's `ON RESPONSE` arms say.
+    Poll,
 }
 
 impl MessageErrorOperation {
     /// Every operation, in declaration order.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Admit,
         Self::SourceWhere,
         Self::FilterWhere,
@@ -377,6 +380,7 @@ impl MessageErrorOperation {
         Self::Publish,
         Self::Decode,
         Self::RateLimit,
+        Self::Poll,
     ];
 
     /// The position of this operation in [`Self::ALL`].
@@ -402,6 +406,7 @@ impl MessageErrorOperation {
             Self::Publish => 17,
             Self::Decode => 18,
             Self::RateLimit => 19,
+            Self::Poll => 20,
         }
     }
 }

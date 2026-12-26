@@ -1,8 +1,8 @@
 //! Network-free validation of a ZeroMQ client's socket configuration.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Endpoint, Boolean, connection-limit and message-size refusals with their complete
-//!   typed causes.
+//! - **Owns.** Endpoint, Boolean, connection-limit, handshake-deadline and message-size refusals
+//!   with their complete typed causes.
 //! - **Depends on.** The connector contract, configuration entries and the ZeroMQ driver.
 //! - **Must not know.** Models, transaction admission, resource resolution or graph execution.
 
@@ -16,32 +16,32 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_connector::{OfflineClientConfigError, client_config_value};
-use nervix_models::{ClientConfigEntry, ConnectorKind};
+use nervix_connector::{ClientConfigReader, ClientConfigReaderExt as _, OfflineClientConfigError};
+use nervix_connector_zeromq_declarations::{ADDR, MAX_MESSAGE_SIZE, ZeroMqDeclarations};
+use nervix_models::ClientConfigEntry;
 
-use crate::{
-    attachment::ZeroMqAttachment,
-    message_size::{MAX_MESSAGE_SIZE, ZeroMqMessageSize},
-};
+use crate::{attachment::ZeroMqAttachment, message_size::ZeroMqMessageSize};
 
 /// Check the endpoint with the same parser a socket uses, and whether the socket listens, its
-/// connection limit and the message size with the same readers its sockets take them from,
-/// without opening or resolving anything.
+/// connection limit, its peers' handshake deadline and the message size with the same readers its
+/// sockets take them from, without opening or resolving anything.
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    let address = client_config_value(config, "addr", ConnectorKind::ZeroMq)
-        .change_context(OfflineClientConfigError::key("addr"))?;
+    let reader = ClientConfigReader::for_connector::<ZeroMqDeclarations>(config);
+    let address = reader
+        .required_config(&ADDR)
+        .change_context(OfflineClientConfigError::key(ADDR.name))?;
     address
         .parse::<zeromq::Endpoint>()
-        .change_context(OfflineClientConfigError::key("addr"))?;
-    if let Err(refusal) = ZeroMqAttachment::from_config(config) {
+        .change_context(OfflineClientConfigError::key(ADDR.name))?;
+    if let Err(refusal) = ZeroMqAttachment::from_config(reader) {
         let key = refusal.current_context().key();
         return Err(refusal.change_context(OfflineClientConfigError::key(key)));
     }
-    ZeroMqMessageSize::from_config(config)
+    ZeroMqMessageSize::from_config(reader)
         .map(|_| ())
-        .change_context(OfflineClientConfigError::key(MAX_MESSAGE_SIZE))
+        .change_context(OfflineClientConfigError::key(MAX_MESSAGE_SIZE.name))
 }
 
 #[cfg(test)]
@@ -66,7 +66,7 @@ mod tests {
                 value: address.to_string(),
             },
             ClientConfigEntry {
-                key: MAX_MESSAGE_SIZE.to_string(),
+                key: MAX_MESSAGE_SIZE.name.to_string(),
                 value: "1024".to_string(),
             },
         ];
@@ -75,11 +75,16 @@ mod tests {
                 key: "bind".to_string(),
                 value: bind.to_string(),
             });
-            // A listening client states how many connections its socket holds.
+            // A listening client states how many connections its socket holds, and how long
+            // each of its peers has for its handshake.
             if bind.eq_ignore_ascii_case("true") {
                 config.push(ClientConfigEntry {
                     key: "max_connections".to_string(),
                     value: "16".to_string(),
+                });
+                config.push(ClientConfigEntry {
+                    key: "handshake_timeout_ms".to_string(),
+                    value: "5000".to_string(),
                 });
             }
         }
@@ -174,9 +179,43 @@ mod tests {
     }
 
     #[test]
+    fn a_handshake_deadline_a_listening_socket_cannot_take_is_refused_with_its_cause() {
+        let mut missing = entries("tcp://127.0.0.1:5555", Some("true"));
+        missing.retain(|entry| entry.key != "handshake_timeout_ms");
+        let mut zero = entries("tcp://127.0.0.1:5555", Some("true"));
+        for entry in &mut zero {
+            if entry.key == "handshake_timeout_ms" {
+                entry.value = "0".to_string();
+            }
+        }
+        for (config, cause) in [
+            (
+                missing,
+                crate::ZeroMqAttachmentError::MissingHandshakeTimeout,
+            ),
+            (zero, crate::ZeroMqAttachmentError::HandshakeTimeout),
+        ] {
+            let refusal = validate_client_configuration(&config)
+                .expect_err("a listening socket needs a handshake deadline for its peers");
+            assert!(matches!(
+                refusal.current_context(),
+                OfflineClientConfigError::InvalidKey { key } if key == "handshake_timeout_ms"
+            ));
+            assert_eq!(
+                refusal.downcast_ref::<crate::ZeroMqAttachmentError>(),
+                Some(&cause)
+            );
+            assert_eq!(
+                refusal.to_string(),
+                "invalid client config key 'handshake_timeout_ms'"
+            );
+        }
+    }
+
+    #[test]
     fn a_message_size_no_socket_can_take_is_refused_with_its_cause() {
         let mut missing = entries("tcp://127.0.0.1:5555", None);
-        missing.retain(|entry| entry.key != MAX_MESSAGE_SIZE);
+        missing.retain(|entry| entry.key != MAX_MESSAGE_SIZE.name);
         let beyond_one_allocation = isize::MAX
             .cast_unsigned()
             .checked_add(1)
@@ -184,7 +223,7 @@ mod tests {
             .to_string();
         let mut too_large = entries("tcp://127.0.0.1:5555", None);
         for entry in &mut too_large {
-            if entry.key == MAX_MESSAGE_SIZE {
+            if entry.key == MAX_MESSAGE_SIZE.name {
                 entry.value.clone_from(&beyond_one_allocation);
             }
         }
@@ -201,7 +240,7 @@ mod tests {
                 .expect_err("a socket needs a message size it can honor");
             assert!(matches!(
                 refusal.current_context(),
-                OfflineClientConfigError::InvalidKey { key } if key == MAX_MESSAGE_SIZE
+                OfflineClientConfigError::InvalidKey { key } if key == MAX_MESSAGE_SIZE.name
             ));
             assert_eq!(
                 refusal.downcast_ref::<crate::ZeroMqMessageSizeError>(),

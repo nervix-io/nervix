@@ -27,7 +27,7 @@ use ubyte::ByteUnit;
 use super::{Preflight, PreflightError, StagingDirectory};
 use crate::{
     application::{
-        NodeDetection, NodeSettings,
+        NodeDetection, NodeSettings, ShutdownCoordinator,
         client_link_bounds::{ClientLinkBounds, ClientLinkBoundsError},
     },
     capacity::{CapacitySettings, NodeMemory},
@@ -35,11 +35,12 @@ use crate::{
     resource::{ResourceMaxArchiveBytes, ResourceSettings},
 };
 
-/// Properties a test node reports in place of probing its host, so no test loads a native library.
+/// Properties a test node reports in place of probing its host, so no test probes the CPU model or
+/// the GPUs. A node that passes its preflight still loads ONNX Runtime, as every node does.
 fn supplied_properties() -> NodeDetection {
     use nervix_models::{
-        Detected, GpuInventory, NodeProperties, OnnxRuntimeDetection, PropertyText,
-        UndetectedReason,
+        CudaProviderRegistration, Detected, GpuInventory, NodeProperties, OnnxRuntime,
+        PropertyText, UndetectedReason,
     };
 
     NodeDetection::Supplied(NodeProperties {
@@ -47,7 +48,11 @@ fn supplied_properties() -> NodeDetection {
             .assured("a target architecture's name is short printable text"),
         cpu_model: Detected::Undetected(UndetectedReason::NotReported),
         gpus: GpuInventory::Undetected(UndetectedReason::LibraryUnavailable),
-        onnx: OnnxRuntimeDetection::Undetected(UndetectedReason::LibraryUnavailable),
+        onnx: OnnxRuntime {
+            version: Detected::Undetected(UndetectedReason::NotReported),
+            providers: Detected::Undetected(UndetectedReason::NotReported),
+            cuda: CudaProviderRegistration::NotInLibrary,
+        },
     })
 }
 
@@ -67,6 +72,7 @@ async fn refusal(
         cpu_detection: crate::capacity::CpuDetection::Pending,
         memory_detection: crate::capacity::MemoryDetection::Pending,
         detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
     };
     let Err(refusal) = preflight.run(None).await else {
         panic!("the preflight must refuse this node");
@@ -182,6 +188,7 @@ async fn a_quota_beyond_the_database_volume_refuses_the_node_naming_the_setting(
         cpu_detection: crate::capacity::CpuDetection::Pending,
         memory_detection: crate::capacity::MemoryDetection::Pending,
         detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
     }
     .run(None)
     .await
@@ -235,6 +242,7 @@ async fn the_committed_claim_carries_the_database_volume_the_preflight_measured(
         cpu_detection: crate::capacity::CpuDetection::Pending,
         memory_detection: crate::capacity::MemoryDetection::Pending,
         detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
     }
     .run(None)
     .await
@@ -280,6 +288,7 @@ async fn a_node_whose_memory_is_unknown_refuses_to_start_naming_the_memory_limit
         cpu_detection: crate::capacity::CpuDetection::Pending,
         memory_detection: unknown,
         detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
     };
     let Err(refused) = refusing.run(None).await else {
         panic!("Data and the extras are shares of a memory nothing names");
@@ -307,6 +316,7 @@ async fn a_node_whose_memory_is_unknown_refuses_to_start_naming_the_memory_limit
         cpu_detection: crate::capacity::CpuDetection::Pending,
         memory_detection: unknown,
         detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
     }
     .run(None)
     .await
@@ -382,6 +392,7 @@ async fn the_startup_total_is_data_the_four_extras_and_the_database_caches() {
         cpu_detection: crate::capacity::CpuDetection::Pending,
         memory_detection: crate::capacity::MemoryDetection::Pending,
         detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
     }
     .run(None)
     .await
@@ -422,6 +433,7 @@ async fn the_selected_policy_must_leave_this_node_time_for_its_health_probes() {
         cpu_detection: crate::capacity::CpuDetection::Pending,
         memory_detection: crate::capacity::MemoryDetection::Pending,
         detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
     }
     .run(None)
     .await
@@ -584,6 +596,7 @@ async fn a_node_whose_relay_bounds_are_the_smallest_that_carry_a_client_link_fra
         cpu_detection: crate::capacity::CpuDetection::Pending,
         memory_detection: crate::capacity::MemoryDetection::Pending,
         detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
     }
     .run(None)
     .await

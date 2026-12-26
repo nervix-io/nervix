@@ -646,6 +646,8 @@ fn subscription_outcome(
         restore: None,
         drop_report: None,
         stop_report: None,
+        state_change: None,
+        cluster_status: None,
     }
 }
 
@@ -1140,8 +1142,12 @@ impl TestSession {
                     leadership: observed.leadership,
                 });
             }
-            // Producers are driven through the producer session, never through this one.
+            // Producers are driven through the producer session, never through this one, and this
+            // session restores nothing, so an announcement that a refused open may open again
+            // finds no restoration to wake.
             ServerEvent::ProducerAdmissionChanged(_)
+            | ServerEvent::LeaderWriteReady
+            | ServerEvent::RefusedOpenAvailable(_)
             | ServerEvent::ProducerEnded(_)
             | ServerEvent::Domains(_)
             | ServerEvent::DomainSnapshot(_)

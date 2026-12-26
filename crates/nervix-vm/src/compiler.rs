@@ -1,20 +1,22 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     hash::Hash,
     num::NonZeroU64,
 };
 
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
-use arrow_array::{BooleanArray, DurationNanosecondArray, Float64Array, Int64Array, StringArray};
+use arrow_array::{BooleanArray, DurationNanosecondArray, StringArray};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{HeaderValues, ParseAsType};
+use nervix_models::{DecimalTextRefusal, DecimalType, DecimalValue, HeaderValues, ParseAsType};
 use nervix_primitives::sync::StdArc;
 
 use crate::{
     batch::TypedArray,
-    cast::CastTarget,
+    cast::{CastTarget, ConversionKind},
+    conversion::{self, ConversionFailure, Disclosure},
     datetime::UnitLength,
     error::{CompileError, CompileErrorCode, SideErrorReason},
     ip_address::{self, IpNetwork, NetworkSource},
@@ -29,17 +31,18 @@ use crate::{
     program::{
         BinaryOp, CaseArm, CastFailure, DatetimeFunction, Expr, FieldRef, FunctionName,
         InternalFieldNamespace, InternalFieldRef, Literal, Program, Span, SpannedExpr, SpannedNode,
-        UnaryOp, WindowAggregateFunction,
+        UnaryOp, WindowAggregateFunction, WindowAggregateInvocation,
     },
     regexp::{PatternSource, RegexpCall, RegexpFunction},
-    runtime::{cast_constant, unary_constant},
+    runtime::{cast_constant, scalar_to_typed_array, unary_constant},
     semantics::{
         ArmExecution, BitwiseOperation, BuiltinLowering, CaseMapping, FloatClass, IntegerBits as _,
-        binary_descriptor, binary_output_type, builtin_descriptor, builtin_semantics_for_lowering,
-        builtin_signature, cast_descriptor, expr_semantics, is_temporal_arithmetic,
-        unary_descriptor,
+        NullPropagation, binary_descriptor, binary_output_type, builtin_descriptor,
+        builtin_semantics_for_lowering, builtin_signature, cast_descriptor, decimal_operator_type,
+        expr_semantics, holds_decimal, is_temporal_arithmetic, unary_descriptor,
     },
     text_search::ContainsAnyCall,
+    total::{TotalFunction, require_total_result},
     url_component,
     window::FixedWindowCollection,
 };
@@ -49,6 +52,8 @@ struct ColumnBinding {
     data_type: DataType,
     nullable: bool,
     sensitive: bool,
+    /// What a conversion error shows of the field's value.
+    disclosure: Disclosure,
     value: ColumnValue,
 }
 
@@ -94,6 +99,9 @@ pub struct CompileBinding {
     pub sensitivity: SchemaSensitivity,
     pub readable: bool,
     pub writable: bool,
+    /// Whether the binding's caller declared its sensitivity. A conversion error shows no value
+    /// of a binding whose sensitivity was never declared.
+    sensitivity_declared: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -148,6 +156,7 @@ impl CompileBinding {
             sensitivity: SchemaSensitivity::default(),
             readable: true,
             writable: true,
+            sensitivity_declared: false,
         }
     }
 
@@ -158,6 +167,7 @@ impl CompileBinding {
             sensitivity: SchemaSensitivity::default(),
             readable: false,
             writable: true,
+            sensitivity_declared: false,
         }
     }
 
@@ -168,6 +178,7 @@ impl CompileBinding {
             sensitivity: SchemaSensitivity::default(),
             readable: true,
             writable: false,
+            sensitivity_declared: false,
         }
     }
 
@@ -178,12 +189,27 @@ impl CompileBinding {
             sensitivity: SchemaSensitivity::default(),
             readable: true,
             writable: false,
+            sensitivity_declared: false,
         }
     }
 
+    /// The binding with `sensitivity` declared for its fields: every field it names is sensitive
+    /// and every other one is not, so a conversion error shows the value of a field it does not
+    /// name.
     pub fn with_sensitivity(mut self, sensitivity: SchemaSensitivity) -> Self {
         self.sensitivity = sensitivity;
+        self.sensitivity_declared = true;
         self
+    }
+
+    /// What a conversion error shows of `field_name`'s value: nothing for a sensitive field or one
+    /// whose sensitivity the binding's caller never declared.
+    fn disclosure(&self, field_name: &str) -> Disclosure {
+        if self.sensitivity_declared && !self.sensitivity.is_sensitive(field_name) {
+            Disclosure::Shown
+        } else {
+            Disclosure::Withheld
+        }
     }
 }
 
@@ -198,6 +224,8 @@ struct Compiler {
     layouts: RegisterLayouts,
     expr_cache: HashMap<CachedExpr, RegisterRef>,
     expr_cache_generation: usize,
+    /// The exact read of each constant decimal text. Type checking and code generation share it.
+    decimal_constants: RefCell<HashMap<DecimalType, HashMap<Box<str>, DecimalRead>>>,
     current_selection: Option<RegisterRef>,
     /// The scan instruction answering the JSON extractions made so far from each document
     /// register under each selection, so every later extraction from the same documents joins
@@ -210,10 +238,13 @@ struct Compiler {
     injector: Option<nervix_primitives::sync::Arc<Box<dyn crate::runtime::FunctionInjector>>>,
 }
 
+type DecimalRead = Result<DecimalValue, DecimalTextRefusal>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CachedExpr {
     generation: usize,
     expr: ExprKey,
+    expected: Option<DataType>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -233,6 +264,7 @@ enum ExprKey {
     Cast {
         expr: Box<ExprKey>,
         data_type: DataType,
+        kind: ConversionKind,
         on_failure: CastFailure,
     },
     Call {
@@ -289,6 +321,20 @@ enum FoldedValue {
     Null(RegisterType),
 }
 
+impl FoldedValue {
+    fn present(&self) -> Option<&ScalarValue> {
+        match self {
+            Self::NonNull(value) => Some(value),
+            Self::Null(_) => None,
+        }
+    }
+}
+
+/// A constant operand of equality. The occurrence of null carries its own meaning after type
+/// validation, whether it was written directly or came from a typed expression.
+#[derive(Debug, PartialEq)]
+struct FoldedComparisonOperand(Option<ScalarValue>);
+
 /// What constant folding decides about one CASE branch before any row is seen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NodeParametrization {
@@ -303,18 +349,17 @@ enum NodeParametrization {
 impl NodeParametrization {
     /// Decide one `CASE <operand> WHEN <value>` branch, which matches when the WHEN value equals
     /// the operand.
-    fn for_simple_branch(operand: &FoldedValue, folded_when: Option<FoldedValue>) -> Self {
+    fn for_simple_branch(
+        operand: &FoldedComparisonOperand,
+        folded_when: Option<FoldedComparisonOperand>,
+    ) -> Self {
         let Some(folded_when) = folded_when else {
             return Self::RowDependent;
         };
-        let Some(comparison) = fold_binary_expr(BinaryOp::Eq, operand.clone(), folded_when) else {
-            return Self::RowDependent;
-        };
-
-        match comparison {
-            FoldedValue::NonNull(ScalarValue::Boolean(true)) => Self::AlwaysTaken,
-            FoldedValue::NonNull(ScalarValue::Boolean(false)) => Self::NeverTaken,
-            FoldedValue::NonNull(_) | FoldedValue::Null(_) => Self::RowDependent,
+        if operand == &folded_when {
+            Self::AlwaysTaken
+        } else {
+            Self::NeverTaken
         }
     }
 
@@ -465,7 +510,7 @@ impl Compiler {
             }));
         }
         for (index, (argument, parameter)) in args.iter().zip(&signature.arguments).enumerate() {
-            let actual = self.infer_expr_type(argument)?;
+            let actual = self.infer_expr_type_expected(argument, Some(&parameter.data_type))?;
             if actual != parameter.data_type {
                 return Err(Report::new(CompileError {
                     code: CompileErrorCode::TypeMismatch,
@@ -566,7 +611,11 @@ impl Compiler {
         }
     }
 
-    fn injected_window_aggregate_call_type(
+    /// The type of a window aggregate call's first argument, which each aggregate's own typing
+    /// reads, once the call passes the checks every aggregate shares: the arity its function
+    /// expects, and no DECIMAL in any argument, a list element included, since no aggregate takes
+    /// one yet.
+    fn window_aggregate_first_argument_type(
         &self,
         function: WindowAggregateFunction,
         args: &[SpannedExpr],
@@ -585,6 +634,34 @@ impl Compiler {
             }));
         }
         let first_type = self.infer_expr_type(&args[0])?;
+        for (index, argument) in args.iter().enumerate() {
+            let argument_type = if index == 0 {
+                first_type.clone()
+            } else {
+                self.infer_expr_type(argument)?
+            };
+            if holds_decimal(&argument_type) {
+                return Err(Report::new(CompileError {
+                    code: CompileErrorCode::TypeMismatch,
+                    message: format!(
+                        "function '{}' takes no DECIMAL argument, found {argument_type:?}",
+                        function.plexus_name()
+                    ),
+                    span: argument.span,
+                }));
+            }
+        }
+        Ok(first_type)
+    }
+
+    fn injected_window_aggregate_call_type(
+        &self,
+        invocation: &WindowAggregateInvocation,
+        args: &[SpannedExpr],
+        span: Span,
+    ) -> error_stack::Result<DataType, CompileError> {
+        let function = invocation.function;
+        let first_type = self.window_aggregate_first_argument_type(function, args, span)?;
         match function {
             WindowAggregateFunction::CollectArray => {
                 let Some(width) = self.window_message_width else {
@@ -653,16 +730,31 @@ impl Compiler {
                 }
                 Ok(DataType::Boolean)
             }
-            WindowAggregateFunction::Sum => {
+            WindowAggregateFunction::Sum | WindowAggregateFunction::Avg => {
                 if let Some(error) =
                     Self::non_numeric_window_argument(function, &first_type, args[0].span)
                 {
                     return Err(error);
                 }
-                Ok(first_type)
+                let total = if function == WindowAggregateFunction::Sum {
+                    TotalFunction::Sum
+                } else {
+                    TotalFunction::Avg
+                };
+                let result = invocation.result_type.as_ref().verified(
+                    "a window route reads SUM and AVG only from a lowered total, which carries \
+                     the result type it settled on",
+                );
+                require_total_result(
+                    total,
+                    function.plexus_name(),
+                    &first_type,
+                    result,
+                    args[0].span,
+                )?;
+                Ok(result.clone())
             }
             WindowAggregateFunction::ApproxQuantile
-            | WindowAggregateFunction::Avg
             | WindowAggregateFunction::PercentileLinearHistogram
             | WindowAggregateFunction::StddevPop
             | WindowAggregateFunction::StddevSamp
@@ -870,6 +962,7 @@ impl Compiler {
                         data_type: field.data_type().clone(),
                         nullable: field.is_nullable(),
                         sensitive: binding.sensitivity.is_sensitive(field.name()),
+                        disclosure: binding.disclosure(field.name()),
                         value,
                     },
                 );
@@ -900,6 +993,7 @@ impl Compiler {
                 layouts,
                 expr_cache: HashMap::new(),
                 expr_cache_generation: 0,
+                decimal_constants: RefCell::default(),
                 json_scans: HashMap::new(),
                 current_selection: None,
                 allow_header_reads: false,
@@ -1078,6 +1172,9 @@ impl Compiler {
                         data_type: field.data_type().clone(),
                         nullable: true,
                         sensitive: output_sensitivity.is_sensitive(field.name()),
+                        // An uninitialized field holds no value until an assignment gives it one,
+                        // which then carries what its own expression discloses.
+                        disclosure: Disclosure::Withheld,
                         value: ColumnValue::Uninitialized,
                     });
             }
@@ -1258,11 +1355,316 @@ impl Compiler {
         })
     }
 
+    /// A written NULL takes its type from the comparison. A typed expression retains its type
+    /// even if it always evaluates to null.
+    fn infer_comparison_operand(
+        &self,
+        expr: &SpannedExpr,
+        expected: Option<&DataType>,
+    ) -> error_stack::Result<Option<DataType>, CompileError> {
+        if let Expr::Literal(Literal::Null) = expr.inner {
+            return Ok(None);
+        }
+        Ok(Some(self.infer_expr_type_expected(expr, expected)?))
+    }
+
+    fn infer_simple_case_operand(
+        &self,
+        expr: &SpannedExpr,
+        expected: Option<&DataType>,
+    ) -> error_stack::Result<Option<DataType>, CompileError> {
+        let operand_type = self.infer_comparison_operand(expr, expected)?;
+        if let Some(data_type) = &operand_type
+            && !RegisterType::from_data_type(data_type).is_some_and(RegisterType::is_scalar)
+        {
+            return Err(Report::new(CompileError {
+                code: CompileErrorCode::InvalidCase,
+                message: format!(
+                    "simple CASE equality requires a scalar operand, found {data_type:?}"
+                ),
+                span: expr.span,
+            }));
+        }
+        Ok(operand_type)
+    }
+
+    fn simple_case_expected_type(
+        &self,
+        operand: &SpannedExpr,
+        branches: &[CaseArm],
+    ) -> error_stack::Result<Option<DataType>, CompileError> {
+        if !matches!(operand.inner, Expr::Literal(Literal::Null))
+            && unconstrained_numeric(operand).is_none()
+        {
+            return self.infer_simple_case_operand(operand, None);
+        }
+        for branch in branches {
+            if !matches!(branch.when.inner, Expr::Literal(Literal::Null))
+                && unconstrained_numeric(&branch.when).is_none()
+            {
+                return self.infer_simple_case_operand(&branch.when, None);
+            }
+        }
+        Ok(None)
+    }
+
+    fn case_result_expected_type(
+        &self,
+        branches: &[CaseArm],
+        else_result: Option<&SpannedExpr>,
+        outer_expected: Option<&DataType>,
+    ) -> error_stack::Result<Option<DataType>, CompileError> {
+        for branch in branches {
+            if !matches!(branch.result.inner, Expr::Literal(Literal::Null))
+                && unconstrained_numeric(&branch.result).is_none()
+            {
+                return Ok(Some(self.infer_expr_type_expected(&branch.result, None)?));
+            }
+        }
+        if let Some(else_result) = else_result
+            && !matches!(else_result.inner, Expr::Literal(Literal::Null))
+            && unconstrained_numeric(else_result).is_none()
+        {
+            return Ok(Some(self.infer_expr_type_expected(else_result, None)?));
+        }
+        Ok(outer_expected.cloned())
+    }
+
+    fn binary_operand_expected_types(
+        &self,
+        op: BinaryOp,
+        left: &SpannedExpr,
+        right: &SpannedExpr,
+        outer_expected: Option<&DataType>,
+    ) -> error_stack::Result<(Option<DataType>, Option<DataType>), CompileError> {
+        if op.equality().is_some() {
+            match (&left.inner, &right.inner) {
+                (Expr::Literal(Literal::Null), Expr::Literal(Literal::Null)) => {
+                    return Ok((None, None));
+                }
+                (Expr::Literal(Literal::Null), _) => {
+                    let right_type = self.infer_expr_type_expected(right, None)?;
+                    return Ok((Some(right_type), None));
+                }
+                (_, Expr::Literal(Literal::Null)) => {
+                    let left_type = self.infer_expr_type_expected(left, None)?;
+                    return Ok((None, Some(left_type)));
+                }
+                _ => {}
+            }
+        }
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            return Ok((None, None));
+        }
+        let left_unconstrained = unconstrained_numeric(left).is_some();
+        let right_unconstrained = unconstrained_numeric(right).is_some();
+        match (left_unconstrained, right_unconstrained) {
+            (false, true) => {
+                let left_type = self.infer_expr_type_expected(left, None)?;
+                Ok((None, Some(left_type)))
+            }
+            (true, false) => {
+                let right_type = self.infer_expr_type_expected(right, None)?;
+                Ok((Some(right_type), None))
+            }
+            (true, true)
+                if matches!(
+                    op,
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem
+                ) =>
+            {
+                Ok((outer_expected.cloned(), outer_expected.cloned()))
+            }
+            _ => Ok((None, None)),
+        }
+    }
+
+    fn between_expected_type(
+        &self,
+        operand: &SpannedExpr,
+        low: &SpannedExpr,
+        high: &SpannedExpr,
+    ) -> error_stack::Result<Option<DataType>, CompileError> {
+        for candidate in [operand, low, high] {
+            if unconstrained_numeric(candidate).is_none() {
+                return Ok(Some(self.infer_expr_type_expected(candidate, None)?));
+            }
+        }
+        Ok(None)
+    }
+
+    fn builtin_arg_expected_types(
+        &self,
+        function: &FunctionName,
+        args: &[SpannedExpr],
+        outer_expected: Option<&DataType>,
+    ) -> error_stack::Result<Vec<Option<DataType>>, CompileError> {
+        let mut expected = vec![None; args.len()];
+        match function {
+            FunctionName::Coalesce
+            | FunctionName::NullIf
+            | FunctionName::Greatest
+            | FunctionName::Least
+            | FunctionName::Clamp
+            | FunctionName::BitwiseAnd
+            | FunctionName::BitwiseOr
+            | FunctionName::BitwiseXor => {
+                let mut common = None;
+                for arg in args {
+                    if !matches!(arg.inner, Expr::Literal(Literal::Null))
+                        && unconstrained_numeric(arg).is_none()
+                    {
+                        common = Some(self.infer_expr_type_expected(arg, None)?);
+                        break;
+                    }
+                }
+                let common = common.or_else(|| outer_expected.cloned());
+                for slot in &mut expected {
+                    *slot = common.clone();
+                }
+            }
+            FunctionName::BitwiseNot
+            | FunctionName::Abs
+            | FunctionName::Ceil
+            | FunctionName::Floor
+            | FunctionName::Sign
+            | FunctionName::Trunc
+            | FunctionName::Round
+            | FunctionName::RoundHalfEven
+            | FunctionName::ShiftLeft
+            | FunctionName::ShiftRight => {
+                if let Some(first) = expected.first_mut() {
+                    *first = outer_expected.cloned();
+                }
+            }
+            FunctionName::Array | FunctionName::Vec => {
+                let mut element = None;
+                for arg in args {
+                    if !matches!(arg.inner, Expr::Literal(Literal::Null))
+                        && unconstrained_numeric(arg).is_none()
+                    {
+                        element = Some(self.infer_expr_type_expected(arg, None)?);
+                        break;
+                    }
+                }
+                let element = element.or_else(|| match outer_expected {
+                    Some(DataType::List(field) | DataType::FixedSizeList(field, _)) => {
+                        Some(field.data_type().clone())
+                    }
+                    _ => None,
+                });
+                for slot in &mut expected {
+                    *slot = element.clone();
+                }
+            }
+            FunctionName::Contains if args.len() == 2 => {
+                if unconstrained_numeric(&args[0]).is_none()
+                    && let Ok(DataType::List(field) | DataType::FixedSizeList(field, _)) =
+                        self.infer_expr_type_expected(&args[0], None)
+                {
+                    expected[1] = Some(field.data_type().clone());
+                }
+            }
+            _ => {}
+        }
+        Ok(expected)
+    }
+
+    fn infer_membership_type(
+        &self,
+        operand: &SpannedExpr,
+        set: &[SpannedExpr],
+        span: Span,
+    ) -> error_stack::Result<Option<DataType>, CompileError> {
+        let mut expected = if !matches!(operand.inner, Expr::Literal(Literal::Null))
+            && unconstrained_numeric(operand).is_none()
+        {
+            let data_type = self.infer_expr_type_expected(operand, None)?;
+            Self::validate_membership_type(&data_type, span)?;
+            Some(data_type)
+        } else {
+            None
+        };
+        for (index, element) in set.iter().enumerate() {
+            if let Some(defect) = SetElementDefect::of_shape(element) {
+                return Err(defect.into_compile_error(index, element.span));
+            }
+            if expected.is_none()
+                && !matches!(element.inner, Expr::Literal(Literal::Null))
+                && unconstrained_numeric(element).is_none()
+            {
+                let data_type = self.infer_expr_type_expected(element, None)?;
+                Self::validate_membership_type(&data_type, span)?;
+                expected = Some(data_type);
+            }
+        }
+        let mut operand_type = self.infer_comparison_operand(operand, expected.as_ref())?;
+        if let Some(data_type) = &operand_type {
+            Self::validate_membership_type(data_type, span)?;
+        }
+        for (index, element) in set.iter().enumerate() {
+            let target = operand_type.as_ref().or(expected.as_ref());
+            let Some(element_type) = self.infer_comparison_operand(element, target)? else {
+                continue;
+            };
+            if let Some(expected_type) = &operand_type {
+                // Decimals compare by the numbers they hold, so an element may have other digits.
+                let both_decimal = DecimalType::of_arrow(expected_type).is_some()
+                    && DecimalType::of_arrow(&element_type).is_some();
+                if expected_type != &element_type && !both_decimal {
+                    let position = SetElementDefect::position(index);
+                    return Err(Report::new(CompileError {
+                        code: CompileErrorCode::TypeMismatch,
+                        message: format!(
+                            "IN set element {position} has type {element_type:?}, but the operand \
+                             has type {expected_type:?}"
+                        ),
+                        span: element.span,
+                    }));
+                }
+            } else {
+                Self::validate_membership_type(&element_type, span)?;
+                operand_type = Some(element_type);
+            }
+        }
+        Ok(operand_type)
+    }
+
+    fn validate_membership_type(
+        data_type: &DataType,
+        span: Span,
+    ) -> error_stack::Result<(), CompileError> {
+        if let Some(operand) = RegisterType::from_data_type(data_type)
+            && operand.is_scalar()
+            && operand != RegisterType::Binary
+        {
+            return Ok(());
+        }
+        Err(Report::new(CompileError {
+            code: CompileErrorCode::UnsupportedMembership,
+            message: format!("IN is not valid for {data_type:?}"),
+            span,
+        }))
+    }
+
     fn infer_expr_type(&self, expr: &SpannedExpr) -> error_stack::Result<DataType, CompileError> {
+        self.infer_expr_type_expected(expr, None)
+    }
+
+    fn infer_expr_type_expected(
+        &self,
+        expr: &SpannedExpr,
+        expected: Option<&DataType>,
+    ) -> error_stack::Result<DataType, CompileError> {
+        if let Some(literal) = NumericLiteralKind::of_expr(expr) {
+            let resolved = literal.resolve(expected, expr.span)?;
+            return Ok(resolved.register_type().data_type());
+        }
         match &expr.inner {
             Expr::Literal(literal) => Ok(match literal {
-                Literal::Int64(_) => DataType::Int64,
-                Literal::Float64(_) => DataType::Float64,
+                Literal::Int64(_) | Literal::Float64(_) => {
+                    unreachable!("numeric literals were resolved above")
+                }
                 Literal::Bool(_) => DataType::Boolean,
                 Literal::String(_) => DataType::Utf8,
                 Literal::Duration(_) => DataType::Duration(TimeUnit::Nanosecond),
@@ -1283,7 +1685,11 @@ impl Compiler {
                 Ok(binding.data_type.clone())
             }
             Expr::Unary { op, expr: inner } => {
-                let input_type = self.infer_expr_type(inner)?;
+                let inner_expected = match op {
+                    UnaryOp::Neg => expected,
+                    UnaryOp::Not => None,
+                };
+                let input_type = self.infer_expr_type_expected(inner, inner_expected)?;
                 unary_descriptor(*op)
                     .output_type(&input_type)
                     .ok_or_else(|| {
@@ -1295,11 +1701,53 @@ impl Compiler {
                     })
             }
             Expr::Binary { op, left, right } => {
-                let left_type = self.infer_expr_type(left)?;
-                let right_type = self.infer_expr_type(right)?;
+                let (left_expected, right_expected) =
+                    self.binary_operand_expected_types(*op, left, right, expected)?;
+                let (left_type, right_type) = if op.equality().is_some() {
+                    let left_type = self.infer_comparison_operand(left, left_expected.as_ref())?;
+                    let right_type =
+                        self.infer_comparison_operand(right, right_expected.as_ref())?;
+                    match (left_type, right_type) {
+                        (Some(left), Some(right)) => (left, right),
+                        (Some(data_type), None) | (None, Some(data_type)) => {
+                            (data_type.clone(), data_type)
+                        }
+                        (None, None) => return Ok(DataType::Boolean),
+                    }
+                } else {
+                    (
+                        self.infer_expr_type_expected(left, left_expected.as_ref())?,
+                        self.infer_expr_type_expected(right, right_expected.as_ref())?,
+                    )
+                };
 
                 let Some(output_type) = binary_output_type(*op, &left_type, &right_type) else {
-                    let (code, message) = if left_type == right_type {
+                    let decimal_constant = if op.is_comparison() {
+                        decimal_comparison_literal(left, right, &left_type, &right_type)
+                    } else {
+                        None
+                    };
+                    if decimal_constant.is_none()
+                        && let Some(Err(refusal)) =
+                            decimal_operator_type(*op, &left_type, &right_type)
+                    {
+                        return Err(Report::new(refusal.into_compile_error(
+                            *op,
+                            &left_type,
+                            &right_type,
+                            expr.span,
+                        )));
+                    }
+                    let (code, message) = if let Some(decimal) = decimal_constant {
+                        (
+                            CompileErrorCode::TypeMismatch,
+                            format!(
+                                "decimal comparison requires a decimal on both sides. Use \
+                                 PARSE::<{decimal}>('<original digits>') for an exact decimal \
+                                 constant"
+                            ),
+                        )
+                    } else if left_type == right_type {
                         (
                             CompileErrorCode::UnsupportedBinary,
                             format!("operator {op:?} is not valid for {:?}", left_type),
@@ -1335,23 +1783,35 @@ impl Compiler {
             Expr::Cast {
                 expr: inner,
                 data_type,
+                kind,
                 on_failure,
             } => {
-                let input_type = self.infer_expr_type(inner)?;
-                cast_descriptor(*on_failure).validate(&input_type, data_type, expr.span)?;
+                let input_type = self.infer_expr_type_expected(inner, None)?;
+                cast_descriptor(*on_failure).validate(&input_type, data_type, *kind, expr.span)?;
+                if *kind == ConversionKind::Parse
+                    && let Some(decimal) = DecimalType::of_arrow(data_type)
+                {
+                    let _prepared =
+                        self.prepare_decimal_constant(inner, decimal, *on_failure, expr.span)?;
+                }
                 Ok(data_type.clone())
             }
             Expr::Call { function, args } => {
                 if let FunctionName::LeakSensitive = function {
-                    let arg = self.leak_sensitive_arg(args, expr.span)?;
-                    return self.infer_expr_type(arg);
+                    let [arg] = args.as_slice() else {
+                        return Err(Report::new(CompileError {
+                            code: CompileErrorCode::InvalidFunctionArity,
+                            message: format!(
+                                "function 'leak_sensitive' expects exactly 1 argument, found {}",
+                                args.len()
+                            ),
+                            span: expr.span,
+                        }));
+                    };
+                    return self.infer_expr_type_expected(arg, expected);
                 }
                 if let FunctionName::WindowAggregate(invocation) = function {
-                    return self.injected_window_aggregate_call_type(
-                        invocation.function,
-                        args,
-                        expr.span,
-                    );
+                    return self.injected_window_aggregate_call_type(invocation, args, expr.span);
                 }
                 if let FunctionName::ReadHeader | FunctionName::ReadHeaders = function {
                     return self.injected_header_call_type(function, args, expr.span);
@@ -1374,9 +1834,13 @@ impl Compiler {
                 if let FunctionName::Udf(name) = function {
                     return self.udf_call_type(name, args, expr.span);
                 }
+                let expected_args = self.builtin_arg_expected_types(function, args, expected)?;
                 let arg_types = args
                     .iter()
-                    .map(|arg| self.infer_expr_type(arg))
+                    .zip(&expected_args)
+                    .map(|(arg, arg_expected)| {
+                        self.infer_expr_type_expected(arg, arg_expected.as_ref())
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 builtin_signature(function, &arg_types, expr.span)
             }
@@ -1392,33 +1856,41 @@ impl Compiler {
                         span: expr.span,
                     }));
                 }
-                let operand_type = operand
-                    .as_ref()
-                    .map(|operand| self.infer_expr_type(operand))
-                    .transpose()?;
+                let when_expected = match operand {
+                    Some(operand) => self.simple_case_expected_type(operand, branches)?,
+                    None => None,
+                };
+                let mut operand_type = match operand {
+                    Some(operand) => {
+                        self.infer_simple_case_operand(operand, when_expected.as_ref())?
+                    }
+                    None => None,
+                };
+                let result_expected =
+                    self.case_result_expected_type(branches, else_result.as_deref(), expected)?;
                 let mut result_type = None;
                 for branch in branches {
-                    if let Some(operand_type) = &operand_type {
-                        if matches!(branch.when.inner, Expr::Literal(Literal::Null)) {
-                            return Err(Report::new(CompileError {
-                                code: CompileErrorCode::UntypedNull,
-                                message: "simple CASE WHEN values cannot be bare NULL".to_string(),
-                                span: branch.when.span,
-                            }));
-                        }
-                        let when_type = self.infer_expr_type(&branch.when)?;
-                        if &when_type != operand_type {
-                            return Err(Report::new(CompileError {
-                                code: CompileErrorCode::TypeMismatch,
-                                message: format!(
-                                    "simple CASE operand has type {operand_type:?}, but WHEN \
-                                     value has type {when_type:?}"
-                                ),
-                                span: branch.when.span,
-                            }));
+                    if operand.is_some() {
+                        if let Some(when_type) = self.infer_simple_case_operand(
+                            &branch.when,
+                            operand_type.as_ref().or(when_expected.as_ref()),
+                        )? {
+                            if let Some(expected_operand) = &operand_type
+                                && expected_operand != &when_type
+                            {
+                                return Err(Report::new(CompileError {
+                                    code: CompileErrorCode::TypeMismatch,
+                                    message: format!(
+                                        "simple CASE operand has type {expected_operand:?}, but \
+                                         WHEN value has type {when_type:?}"
+                                    ),
+                                    span: branch.when.span,
+                                }));
+                            }
+                            operand_type.get_or_insert(when_type);
                         }
                     } else {
-                        let condition_type = self.infer_expr_type(&branch.when)?;
+                        let condition_type = self.infer_expr_type_expected(&branch.when, None)?;
                         if condition_type != DataType::Boolean {
                             return Err(Report::new(CompileError {
                                 code: CompileErrorCode::InvalidCondition,
@@ -1431,15 +1903,18 @@ impl Compiler {
                         }
                     }
                     if !matches!(branch.result.inner, Expr::Literal(Literal::Null)) {
-                        let branch_type = self.infer_expr_type(&branch.result)?;
-                        if let Some(expected) = &result_type
-                            && expected != &branch_type
+                        let branch_type = self.infer_expr_type_expected(
+                            &branch.result,
+                            result_type.as_ref().or(result_expected.as_ref()),
+                        )?;
+                        if let Some(expected_result) = &result_type
+                            && expected_result != &branch_type
                         {
                             return Err(Report::new(CompileError {
                                 code: CompileErrorCode::TypeMismatch,
                                 message: format!(
-                                    "CASE results must have one exact type, found {expected:?} \
-                                     and {branch_type:?}"
+                                    "CASE results must have one exact type, found \
+                                     {expected_result:?} and {branch_type:?}"
                                 ),
                                 span: branch.result.span,
                             }));
@@ -1450,15 +1925,18 @@ impl Compiler {
                 if let Some(else_result) = else_result
                     && !matches!(else_result.inner, Expr::Literal(Literal::Null))
                 {
-                    let else_type = self.infer_expr_type(else_result)?;
-                    if let Some(expected) = &result_type
-                        && expected != &else_type
+                    let else_type = self.infer_expr_type_expected(
+                        else_result,
+                        result_type.as_ref().or(result_expected.as_ref()),
+                    )?;
+                    if let Some(expected_result) = &result_type
+                        && expected_result != &else_type
                     {
                         return Err(Report::new(CompileError {
                             code: CompileErrorCode::TypeMismatch,
                             message: format!(
-                                "CASE results must have one exact type, found {expected:?} and \
-                                 {else_type:?}"
+                                "CASE results must have one exact type, found {expected_result:?} \
+                                 and {else_type:?}"
                             ),
                             span: else_result.span,
                         }));
@@ -1485,42 +1963,19 @@ impl Compiler {
                 Ok(result_type)
             }
             Expr::Membership { operand, set } => {
-                let operand_type = self.infer_expr_type(operand)?;
-                let operand_is_scalar = match RegisterType::from_data_type(&operand_type) {
-                    Some(operand_register) => operand_register.is_scalar(),
-                    None => false,
-                };
-                if !operand_is_scalar || operand_type == DataType::Binary {
-                    return Err(Report::new(CompileError {
-                        code: CompileErrorCode::UnsupportedMembership,
-                        message: format!("IN is not valid for {operand_type:?}"),
-                        span: expr.span,
-                    }));
-                }
-                for (index, element) in set.iter().enumerate() {
-                    if let Some(defect) = SetElementDefect::of_shape(element) {
-                        return Err(defect.into_compile_error(index, element.span));
-                    }
-                    let element_type = self.infer_expr_type(element)?;
-                    if element_type != operand_type {
-                        let position = SetElementDefect::position(index);
-                        return Err(Report::new(CompileError {
-                            code: CompileErrorCode::TypeMismatch,
-                            message: format!(
-                                "IN set element {position} has type {element_type:?}, but the \
-                                 operand has type {operand_type:?}"
-                            ),
-                            span: element.span,
-                        }));
-                    }
-                }
+                self.infer_membership_type(operand, set, expr.span)?;
                 Ok(DataType::Boolean)
             }
             Expr::Between { operand, low, high } => {
-                let operand_type = self.infer_expr_type(operand)?;
-                let low_type = self.infer_expr_type(low)?;
-                let high_type = self.infer_expr_type(high)?;
-                if low_type != operand_type || high_type != operand_type {
+                let target = self.between_expected_type(operand, low, high)?;
+                let operand_type = self.infer_expr_type_expected(operand, target.as_ref())?;
+                let low_type = self.infer_expr_type_expected(low, target.as_ref())?;
+                let high_type = self.infer_expr_type_expected(high, target.as_ref())?;
+                // Decimals compare by the numbers they hold, so the bounds may have other digits.
+                let all_decimal = [&operand_type, &low_type, &high_type]
+                    .into_iter()
+                    .all(|data_type| DecimalType::of_arrow(data_type).is_some());
+                if !all_decimal && (low_type != operand_type || high_type != operand_type) {
                     return Err(Report::new(CompileError {
                         code: CompileErrorCode::TypeMismatch,
                         message: format!(
@@ -1545,7 +2000,7 @@ impl Compiler {
                 document,
                 extraction,
             } => {
-                let document_type = self.infer_expr_type(document)?;
+                let document_type = self.infer_expr_type_expected(document, None)?;
                 if document_type != DataType::Utf8 {
                     return Err(Report::new(CompileError {
                         code: CompileErrorCode::TypeMismatch,
@@ -1605,7 +2060,7 @@ impl Compiler {
             }));
         }
 
-        self.infer_expr_type(expr)
+        self.infer_expr_type_expected(expr, Some(target_type))
     }
 
     fn expr_may_be_null(&self, expr: &SpannedExpr) -> error_stack::Result<bool, CompileError> {
@@ -1630,18 +2085,12 @@ impl Compiler {
                 CastFailure::Null => Ok(true),
             },
             Expr::Binary { op, left, right } => {
-                if let BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom = op {
+                if binary_descriptor(*op).semantics.null_propagation == NullPropagation::NeverNull {
                     return Ok(false);
                 }
                 Ok(self.expr_may_be_null(left)? || self.expr_may_be_null(right)?)
             }
-            Expr::Membership { operand, set } => {
-                // No value is an element of an empty set, a null one included.
-                if set.is_empty() {
-                    return Ok(false);
-                }
-                self.expr_may_be_null(operand)
-            }
+            Expr::Membership { .. } => Ok(false),
             Expr::Between { operand, low, high } => Ok(self.expr_may_be_null(operand)?
                 || self.expr_may_be_null(low)?
                 || self.expr_may_be_null(high)?),
@@ -1718,10 +2167,9 @@ impl Compiler {
                 if let FunctionName::First
                 | FunctionName::Last
                 | FunctionName::Nth
-                | FunctionName::Sum
+                | FunctionName::Total(_)
                 | FunctionName::Min
                 | FunctionName::Max
-                | FunctionName::Mean
                 | FunctionName::ListStatistic(_) = function
                 {
                     return Ok(true);
@@ -1853,6 +2301,72 @@ impl Compiler {
         }
     }
 
+    /// What a conversion error shows of `expr`'s value: its value is shown only when every field it
+    /// reads discloses its own, or when it leaks its value explicitly.
+    fn expr_disclosure(&self, expr: &SpannedExpr) -> error_stack::Result<Disclosure, CompileError> {
+        match &expr.inner {
+            Expr::Literal(_) => Ok(Disclosure::Shown),
+            Expr::FieldRef(field_ref) => {
+                let binding = self.validate_field_ref(field_ref, expr.span)?;
+                Ok(binding.disclosure)
+            }
+            Expr::InternalFieldRef(field_ref) => {
+                let binding = self.validate_internal_field_ref(field_ref, expr.span)?;
+                Ok(binding.disclosure)
+            }
+            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => self.expr_disclosure(expr),
+            Expr::Binary { left, right, .. } => Ok(self
+                .expr_disclosure(left)?
+                .and(self.expr_disclosure(right)?)),
+            Expr::Call { function, args } => {
+                if let FunctionName::LeakSensitive = function {
+                    self.leak_sensitive_arg(args, expr.span)?;
+                    return Ok(Disclosure::Shown);
+                }
+                self.exprs_disclosure(args)
+            }
+            Expr::Case {
+                operand,
+                branches,
+                else_result,
+            } => {
+                let mut disclosure = Disclosure::Shown;
+                if let Some(operand) = operand {
+                    disclosure = disclosure.and(self.expr_disclosure(operand)?);
+                }
+                for branch in branches {
+                    disclosure = disclosure
+                        .and(self.expr_disclosure(&branch.when)?)
+                        .and(self.expr_disclosure(&branch.result)?);
+                }
+                if let Some(else_result) = else_result {
+                    disclosure = disclosure.and(self.expr_disclosure(else_result)?);
+                }
+                Ok(disclosure)
+            }
+            Expr::Membership { operand, set } => Ok(self
+                .expr_disclosure(operand)?
+                .and(self.exprs_disclosure(set)?)),
+            Expr::Between { operand, low, high } => Ok(self
+                .expr_disclosure(operand)?
+                .and(self.expr_disclosure(low)?)
+                .and(self.expr_disclosure(high)?)),
+            Expr::Json { document, .. } => self.expr_disclosure(document),
+        }
+    }
+
+    /// What a conversion error shows of a value computed from every expression of `exprs`.
+    fn exprs_disclosure(
+        &self,
+        exprs: &[SpannedExpr],
+    ) -> error_stack::Result<Disclosure, CompileError> {
+        let mut disclosure = Disclosure::Shown;
+        for expr in exprs {
+            disclosure = disclosure.and(self.expr_disclosure(expr)?);
+        }
+        Ok(disclosure)
+    }
+
     fn validate_assignment_expr(
         &self,
         field_name: &str,
@@ -1899,6 +2413,30 @@ impl Compiler {
         &mut self,
         expr: &SpannedExpr,
     ) -> error_stack::Result<RegisterRef, CompileError> {
+        self.compile_expr_expected(expr, None)
+    }
+
+    fn compile_expr_expected(
+        &mut self,
+        expr: &SpannedExpr,
+        expected: Option<&DataType>,
+    ) -> error_stack::Result<RegisterRef, CompileError> {
+        if let Some(literal) = NumericLiteralKind::of_expr(expr) {
+            let value = literal.resolve(expected, expr.span)?;
+            let ty = value.register_type();
+            let cache_key = CachedExpr {
+                generation: self.expr_cache_generation,
+                expr: ExprKey::from_expr(expr),
+                expected: Some(ty.data_type()),
+            };
+            if let Some(reg) = self.expr_cache.get(&cache_key) {
+                return Ok(*reg);
+            }
+            let dst = self.alloc_temp(ty);
+            self.emit(InstructionKind::Literal { dst, value }, expr.span);
+            self.expr_cache.insert(cache_key, dst);
+            return Ok(dst);
+        }
         if let Expr::Call {
             function: FunctionName::Udf(name),
             args,
@@ -1919,23 +2457,25 @@ impl Compiler {
                 let cache_key = CachedExpr {
                     generation: self.expr_cache_generation,
                     expr: ExprKey::from_expr(expr),
+                    expected: expected.cloned(),
                 };
                 if let Some(reg) = self.expr_cache.get(&cache_key) {
                     return Ok(*reg);
                 }
-                let reg = self.compile_expr_uncached(expr)?;
+                let reg = self.compile_expr_uncached_expected(expr, expected)?;
                 if self.register_is_reusable(expr) {
                     self.expr_cache.insert(cache_key, reg);
                 }
                 return Ok(reg);
             }
-            return self.compile_expr_uncached(expr);
+            return self.compile_expr_uncached_expected(expr, expected);
         }
         if let Some(semantics) = expr_semantics(expr) {
             let cache_key = if semantics.supports_common_subexpression_elimination() {
                 Some(CachedExpr {
                     generation: self.expr_cache_generation,
                     expr: ExprKey::from_expr(expr),
+                    expected: expected.cloned(),
                 })
             } else {
                 None
@@ -1947,7 +2487,11 @@ impl Compiler {
                 return Ok(*reg);
             }
 
+            let narrows_unconstrained_numeric = expected
+                .is_some_and(|data_type| !matches!(data_type, DataType::Int64 | DataType::Float64))
+                && unconstrained_numeric(expr).is_some();
             if semantics.supports_constant_folding()
+                && !narrows_unconstrained_numeric
                 && let Some(value) = fold_constant_expr(expr)?
                 && let FoldedValue::NonNull(_) = value
             {
@@ -1958,7 +2502,7 @@ impl Compiler {
                 return Ok(reg);
             }
 
-            let reg = self.compile_expr_uncached(expr)?;
+            let reg = self.compile_expr_uncached_expected(expr, expected)?;
             if let Some(cache_key) = cache_key
                 && self.register_is_reusable(expr)
             {
@@ -1967,7 +2511,7 @@ impl Compiler {
             return Ok(reg);
         }
 
-        self.compile_expr_uncached(expr)
+        self.compile_expr_uncached_expected(expr, expected)
     }
 
     fn compile_assignment_expr(
@@ -2007,19 +2551,37 @@ impl Compiler {
             return Ok(dst);
         }
 
-        self.compile_expr(expr)
+        self.compile_expr_expected(expr, Some(target_type))
     }
 
-    fn compile_expr_uncached(
+    fn compile_binary_operand(
+        &mut self,
+        operand: &SpannedExpr,
+        expected: Option<&DataType>,
+    ) -> error_stack::Result<RegisterRef, CompileError> {
+        if let Expr::Literal(Literal::Null) = operand.inner {
+            let data_type = expected.verified("binary NULL comparison resolved peer type");
+            return self.compile_assignment_expr(operand, data_type);
+        }
+        self.compile_expr_expected(operand, expected)
+    }
+
+    fn compile_expr_uncached_expected(
         &mut self,
         expr: &SpannedExpr,
+        expected: Option<&DataType>,
     ) -> error_stack::Result<RegisterRef, CompileError> {
+        if let Some(literal) = NumericLiteralKind::of_expr(expr) {
+            let value = literal.resolve(expected, expr.span)?;
+            let dst = self.alloc_temp(value.register_type());
+            self.emit(InstructionKind::Literal { dst, value }, expr.span);
+            return Ok(dst);
+        }
         match &expr.inner {
             Expr::Literal(literal) => {
                 let (ty, value) = match literal {
-                    Literal::Int64(value) => (RegisterType::Int64, ScalarValue::Int64(*value)),
-                    Literal::Float64(value) => {
-                        (RegisterType::Float64, ScalarValue::Float64(*value))
+                    Literal::Int64(_) | Literal::Float64(_) => {
+                        unreachable!("numeric literals were compiled above")
                     }
                     Literal::Bool(value) => (RegisterType::Boolean, ScalarValue::Boolean(*value)),
                     Literal::String(value) => {
@@ -2084,7 +2646,11 @@ impl Compiler {
                 }
             }
             Expr::Unary { op, expr: inner } => {
-                let input = self.compile_expr(inner)?;
+                let inner_expected = match op {
+                    UnaryOp::Neg => expected,
+                    UnaryOp::Not => None,
+                };
+                let input = self.compile_expr_expected(inner, inner_expected)?;
                 let dst = match op {
                     UnaryOp::Neg => self.alloc_temp(input.ty),
                     UnaryOp::Not => self.alloc_temp(RegisterType::Boolean),
@@ -2100,12 +2666,23 @@ impl Compiler {
                 Ok(dst)
             }
             Expr::Binary { op, left, right } => {
-                let left_reg = self.compile_expr(left)?;
-                let right_reg = self.compile_expr(right)?;
-                let output_type = RegisterType::from_data_type(&self.infer_expr_type(expr)?)
-                    .verified(
-                        "type inference above rejected every data type that has no register type",
-                    );
+                let output_type =
+                    RegisterType::from_data_type(&self.infer_expr_type_expected(expr, expected)?)
+                        .verified(
+                            "type inference above rejected every data type that has no register \
+                             type",
+                        );
+                if let Some(equality) = op.equality()
+                    && let Expr::Literal(Literal::Null) = left.inner
+                    && let Expr::Literal(Literal::Null) = right.inner
+                {
+                    let value = FoldedValue::NonNull(ScalarValue::Boolean(equality.answer(true)));
+                    return Ok(self.emit_folded_value(value, expr.span));
+                }
+                let (left_expected, right_expected) =
+                    self.binary_operand_expected_types(*op, left, right, expected)?;
+                let left_reg = self.compile_binary_operand(left, left_expected.as_ref())?;
+                let right_reg = self.compile_binary_operand(right, right_expected.as_ref())?;
                 let dst = self.alloc_temp(output_type);
                 self.emit(
                     InstructionKind::Binary {
@@ -2121,13 +2698,22 @@ impl Compiler {
             Expr::Cast {
                 expr: inner,
                 data_type,
+                kind,
                 on_failure,
             } => {
-                let input = self.compile_expr(inner)?;
-                let input_type = self.infer_expr_type(inner)?;
-                let target = CastTarget::between(&input_type, data_type).verified(
+                let input_type = self.infer_expr_type_expected(inner, None)?;
+                let target = CastTarget::between(&input_type, data_type, *kind).verified(
                     "type inference above accepted only conversions this pair of types takes",
                 );
+                if *kind == ConversionKind::Parse
+                    && let CastTarget::Scalar(RegisterType::Decimal(decimal)) = &target
+                    && let Some(prepared) =
+                        self.prepare_decimal_constant(inner, *decimal, *on_failure, expr.span)?
+                {
+                    return Ok(self.emit_folded_value(prepared, expr.span));
+                }
+                let input = self.compile_expr_expected(inner, None)?;
+                let disclosure = self.expr_disclosure(inner)?;
                 let dst = self.alloc_temp(target.register_type());
                 self.emit(
                     InstructionKind::Cast {
@@ -2135,6 +2721,7 @@ impl Compiler {
                         input,
                         target,
                         on_failure: *on_failure,
+                        disclosure,
                     },
                     expr.span,
                 );
@@ -2142,8 +2729,17 @@ impl Compiler {
             }
             Expr::Call { function, args } => {
                 if let FunctionName::LeakSensitive = function {
-                    let arg = self.leak_sensitive_arg(args, expr.span)?;
-                    return self.compile_expr(arg);
+                    let [arg] = args.as_slice() else {
+                        return Err(Report::new(CompileError {
+                            code: CompileErrorCode::InvalidFunctionArity,
+                            message: format!(
+                                "function 'leak_sensitive' expects exactly 1 argument, found {}",
+                                args.len()
+                            ),
+                            span: expr.span,
+                        }));
+                    };
+                    return self.compile_expr_expected(arg, expected);
                 }
                 if let FunctionName::Tag = function {
                     let reference = self.node_tag_reference(args, expr.span)?;
@@ -2173,11 +2769,8 @@ impl Compiler {
                     return Ok(dst);
                 }
                 if let FunctionName::WindowAggregate(invocation) = function {
-                    let output_type = self.injected_window_aggregate_call_type(
-                        invocation.function,
-                        args,
-                        expr.span,
-                    )?;
+                    let output_type =
+                        self.injected_window_aggregate_call_type(invocation, args, expr.span)?;
                     let dst = self.alloc_temp(RegisterType::from_data_type(&output_type).verified(
                         "type inference above rejected every data type that has no register type",
                     ));
@@ -2194,9 +2787,20 @@ impl Compiler {
                 }
                 if let FunctionName::Udf(name) = function {
                     let output_type = self.udf_call_type(name, args, expr.span)?;
+                    let parameter_types = self
+                        .udf_signatures
+                        .get(name)
+                        .verified("udf_call_type verified this UDF signature")
+                        .arguments
+                        .iter()
+                        .map(|parameter| parameter.data_type.clone())
+                        .collect::<Vec<_>>();
                     let inputs = args
                         .iter()
-                        .map(|argument| self.compile_expr(argument))
+                        .zip(&parameter_types)
+                        .map(|(argument, parameter_type)| {
+                            self.compile_expr_expected(argument, Some(parameter_type))
+                        })
                         .collect::<Result<Vec<_>, _>>()?;
                     let dst = self.alloc_temp(RegisterType::from_data_type(&output_type).verified(
                         "type inference above rejected every data type that has no register type",
@@ -2212,7 +2816,7 @@ impl Compiler {
                     );
                     return Ok(dst);
                 }
-                let builtin = self.compile_builtin_call(function, args, expr.span)?;
+                let builtin = self.compile_builtin_call(function, args, expected, expr.span)?;
                 let dst = self.alloc_temp(builtin.output_type());
                 self.emit(builtin.into_instruction(dst), expr.span);
                 Ok(dst)
@@ -2222,7 +2826,7 @@ impl Compiler {
                 branches,
                 else_result,
             } => {
-                let result_type = self.infer_expr_type(expr)?;
+                let result_type = self.infer_expr_type_expected(expr, expected)?;
                 self.compile_case(
                     operand.as_deref(),
                     branches,
@@ -2234,19 +2838,30 @@ impl Compiler {
             // The set's elements are constants, evaluated here once for the program, so a batch
             // computes only the operand and tests it against the prepared set.
             Expr::Membership { operand, set } => {
-                self.infer_expr_type(expr)?;
-                let operand_type = RegisterType::from_data_type(&self.infer_expr_type(operand)?)
-                    .verified("type inference above accepted only operands of a scalar type");
+                let data_type = self.infer_membership_type(operand, set, expr.span)?;
                 let mut elements = Vec::with_capacity(set.len());
+                let mut includes_null = false;
                 for (index, element) in set.iter().enumerate() {
-                    let value = evaluate_set_element(element)
+                    let value = evaluate_set_element(self, element, data_type.as_ref())
                         .map_err(|defect| defect.into_compile_error(index, element.span))?;
-                    elements.push(value);
+                    match value {
+                        Some(value) => elements.push(value),
+                        None => includes_null = true,
+                    }
                 }
-                let prepared = MembershipSet::prepare(operand_type, &elements).verified(
-                    "type inference above accepted only non-null elements of the operand's type",
-                );
-                let input = self.compile_expr(operand)?;
+                if let Expr::Literal(Literal::Null) = operand.inner {
+                    let value = FoldedValue::NonNull(ScalarValue::Boolean(includes_null));
+                    return Ok(self.emit_folded_value(value, expr.span));
+                }
+                let data_type = data_type.verified("a typed IN operand determined the set type");
+                let operand_type = RegisterType::from_data_type(&data_type)
+                    .verified("type inference above accepted only supported scalar types");
+                let prepared = MembershipSet::prepare(operand_type, &elements, includes_null)
+                    .verified(
+                        "type inference checked every member, and only present values enter the \
+                         lookup",
+                    );
+                let input = self.compile_expr_expected(operand, Some(&data_type))?;
                 let dst = self.alloc_temp(RegisterType::Boolean);
                 self.emit(
                     InstructionKind::Builtin {
@@ -2261,10 +2876,11 @@ impl Compiler {
             // The operand is computed once and compared with each bound, so a failure while
             // computing it is reported once, as it is for the operand of any other comparison.
             Expr::Between { operand, low, high } => {
-                self.infer_expr_type(expr)?;
-                let operand = self.compile_expr(operand)?;
-                let low = self.compile_expr(low)?;
-                let high = self.compile_expr(high)?;
+                self.infer_expr_type_expected(expr, None)?;
+                let target = self.between_expected_type(operand, low, high)?;
+                let operand = self.compile_expr_expected(operand, target.as_ref())?;
+                let low = self.compile_expr_expected(low, target.as_ref())?;
+                let high = self.compile_expr_expected(high, target.as_ref())?;
                 let at_least_low =
                     self.emit_boolean_binary(BinaryOp::GtEq, operand, low, expr.span);
                 let at_most_high =
@@ -2371,7 +2987,7 @@ impl Compiler {
     ) -> error_stack::Result<RegisterRef, CompileError> {
         let outer_selection = self.current_selection;
         let folded_operand = match operand {
-            Some(operand) => fold_constant_expr(operand)?,
+            Some(operand) => fold_comparison_operand(operand)?,
             None => None,
         };
         let mut row_dependent = Vec::with_capacity(branches.len());
@@ -2386,7 +3002,7 @@ impl Compiler {
             let selection = if operand.is_some() {
                 match &folded_operand {
                     Some(folded_operand) => {
-                        let folded_when = fold_constant_expr(&branch.when)?;
+                        let folded_when = fold_comparison_operand(&branch.when)?;
                         NodeParametrization::for_simple_branch(folded_operand, folded_when)
                     }
                     // A non-constant operand decides nothing, so no WHEN value is folded.
@@ -2416,8 +3032,28 @@ impl Compiler {
             return self.compile_case_result(otherwise_result, result_type, outer_selection, span);
         }
 
-        let operand_reg = match operand {
-            Some(operand) => Some(self.compile_expr(operand)?),
+        let subject = match operand {
+            Some(operand) => {
+                let when_expected = self.simple_case_expected_type(operand, branches)?;
+                let data_type = match self
+                    .infer_comparison_operand(operand, when_expected.as_ref())?
+                {
+                    Some(data_type) => data_type,
+                    None => {
+                        let typed_match = row_dependent
+                            .iter()
+                            .find(|branch| {
+                                !matches!(branch.when.inner, Expr::Literal(Literal::Null))
+                            })
+                            .verified(
+                                "a literal null subject folded every literal null comparison",
+                            );
+                        self.infer_expr_type_expected(&typed_match.when, when_expected.as_ref())?
+                    }
+                };
+                let register = self.compile_assignment_expr(operand, &data_type)?;
+                Some((register, data_type))
+            }
             None => None,
         };
         let mut matched: Option<RegisterRef> = None;
@@ -2432,12 +3068,12 @@ impl Compiler {
                 None => outer_selection,
             };
             let condition = self.with_selection(condition_selection, |compiler| {
-                let when = compiler.compile_expr(&branch.when)?;
-                let Some(operand) = operand_reg else {
-                    return Ok(when);
+                let Some((operand, data_type)) = &subject else {
+                    return compiler.compile_expr(&branch.when);
                 };
+                let when = compiler.compile_assignment_expr(&branch.when, data_type)?;
                 let compared =
-                    compiler.emit_boolean_binary(BinaryOp::Eq, operand, when, branch.when.span);
+                    compiler.emit_boolean_binary(BinaryOp::Eq, *operand, when, branch.when.span);
                 Ok(compared)
             })?;
             // `Select` applies its arms in reverse, so each arm carries the branch's own match and
@@ -2501,7 +3137,7 @@ impl Compiler {
             if let Some(result) = result
                 && !matches!(result.inner, Expr::Literal(Literal::Null))
             {
-                return compiler.compile_expr(result);
+                return compiler.compile_expr_expected(result, Some(result_type));
             }
 
             // An omitted ELSE and a written NULL both produce the same typed null.
@@ -2518,6 +3154,47 @@ impl Compiler {
         })
     }
 
+    fn read_decimal_constant(&self, decimal: DecimalType, text: &str) -> DecimalRead {
+        let mut cached = self.decimal_constants.borrow_mut();
+        let by_text = cached.entry(decimal).or_default();
+        if let Some(answer) = by_text.get(text) {
+            return *answer;
+        }
+        *by_text
+            .entry(text.into())
+            .or_insert_with(|| conversion::read_decimal(text, decimal.digits()))
+    }
+
+    fn prepare_decimal_constant(
+        &self,
+        operand: &SpannedExpr,
+        decimal: DecimalType,
+        on_failure: CastFailure,
+        span: Span,
+    ) -> error_stack::Result<Option<FoldedValue>, CompileError> {
+        let Some(FoldedValue::NonNull(ScalarValue::Utf8(text))) = fold_constant_expr(operand)?
+        else {
+            return Ok(None);
+        };
+        match self.read_decimal_constant(decimal, &text) {
+            Ok(value) => Ok(Some(FoldedValue::NonNull(ScalarValue::Decimal(Box::new(
+                value,
+            ))))),
+            Err(_) if on_failure == CastFailure::Null => {
+                Ok(Some(FoldedValue::Null(RegisterType::Decimal(decimal))))
+            }
+            Err(refusal) => {
+                let disclosure = self.expr_disclosure(operand)?;
+                let failure = ConversionFailure::decimal_text(&text, decimal, refusal, disclosure);
+                Err(Report::new(CompileError {
+                    code: CompileErrorCode::InvalidArgument,
+                    message: failure.to_string(),
+                    span,
+                }))
+            }
+        }
+    }
+
     fn emit_folded_value(&mut self, value: FoldedValue, span: Span) -> RegisterRef {
         match value {
             FoldedValue::NonNull(value) => {
@@ -2526,7 +3203,17 @@ impl Compiler {
                 self.emit(InstructionKind::Literal { dst, value }, span);
                 dst
             }
-            FoldedValue::Null(_) => unreachable!("null-valued constant folding is not emitted yet"),
+            FoldedValue::Null(ty) => {
+                let dst = self.alloc_temp(ty);
+                self.emit(
+                    InstructionKind::NullLiteral {
+                        dst,
+                        data_type: ty.data_type(),
+                    },
+                    span,
+                );
+                dst
+            }
         }
     }
 
@@ -2534,6 +3221,7 @@ impl Compiler {
         &mut self,
         function: &FunctionName,
         args: &[SpannedExpr],
+        expected: Option<&DataType>,
         span: Span,
     ) -> error_stack::Result<BuiltinPlan, CompileError> {
         let Some(mut descriptor) = builtin_descriptor(function) else {
@@ -2547,9 +3235,11 @@ impl Compiler {
                 span,
             }));
         };
+        let expected_args = self.builtin_arg_expected_types(function, args, expected)?;
         let arg_types = args
             .iter()
-            .map(|arg| self.infer_expr_type(arg))
+            .zip(&expected_args)
+            .map(|(arg, arg_expected)| self.infer_expr_type_expected(arg, arg_expected.as_ref()))
             .collect::<Result<Vec<_>, _>>()?;
         let output_type = builtin_signature(function, &arg_types, span)?;
         let output_type = RegisterType::from_data_type(&output_type)
@@ -2621,7 +3311,8 @@ impl Compiler {
         }
         let compiled_args = args
             .iter()
-            .map(|arg| self.compile_expr(arg))
+            .zip(&expected_args)
+            .map(|(arg, arg_expected)| self.compile_expr_expected(arg, arg_expected.as_ref()))
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(BuiltinPlan {
@@ -2812,10 +3503,12 @@ impl ExprKey {
             Expr::Cast {
                 expr,
                 data_type,
+                kind,
                 on_failure,
             } => Self::Cast {
                 expr: Box::new(Self::from_expr(expr.as_ref())),
                 data_type: data_type.clone(),
+                kind: *kind,
                 on_failure: *on_failure,
             },
             Expr::Call { function, args } => Self::Call {
@@ -2879,12 +3572,281 @@ impl LiteralKey {
 impl ScalarValue {
     fn register_type(&self) -> RegisterType {
         match self {
+            ScalarValue::Int8(_) => RegisterType::Int8,
+            ScalarValue::Int16(_) => RegisterType::Int16,
+            ScalarValue::Int32(_) => RegisterType::Int32,
             ScalarValue::Int64(_) => RegisterType::Int64,
+            ScalarValue::UInt8(_) => RegisterType::UInt8,
+            ScalarValue::UInt16(_) => RegisterType::UInt16,
+            ScalarValue::UInt32(_) => RegisterType::UInt32,
+            ScalarValue::UInt64(_) => RegisterType::UInt64,
+            ScalarValue::Float32(_) => RegisterType::Float32,
             ScalarValue::Float64(_) => RegisterType::Float64,
             ScalarValue::Boolean(_) => RegisterType::Boolean,
             ScalarValue::Utf8(_) => RegisterType::Utf8,
             ScalarValue::Duration(_) => RegisterType::Duration,
+            ScalarValue::Decimal(value) => RegisterType::Decimal(DecimalType::from(value.digits())),
         }
+    }
+}
+
+fn is_integer_data_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+    )
+}
+
+fn decimal_comparison_literal(
+    left: &SpannedExpr,
+    right: &SpannedExpr,
+    left_type: &DataType,
+    right_type: &DataType,
+) -> Option<DecimalType> {
+    if NumericLiteralKind::of_expr(right).is_some() {
+        DecimalType::of_arrow(left_type)
+    } else if NumericLiteralKind::of_expr(left).is_some() {
+        DecimalType::of_arrow(right_type)
+    } else {
+        None
+    }
+}
+
+fn is_float_data_type(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Float32 | DataType::Float64)
+}
+
+fn integer_literal_out_of_range(value: i128, target: &DataType, span: Span) -> CompileError {
+    CompileError {
+        code: CompileErrorCode::NumericLiteralOutOfRange,
+        message: format!("integer literal {value} is out of range for {target:?}"),
+        span,
+    }
+}
+
+fn float_literal_out_of_range(value: f64, target: &DataType, span: Span) -> Report<CompileError> {
+    Report::new(CompileError {
+        code: CompileErrorCode::NumericLiteralOutOfRange,
+        message: format!("floating-point literal {value} is out of range for {target:?}"),
+        span,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum NumericLiteralKind {
+    Integer(i128),
+    Float(f64),
+}
+
+impl NumericLiteralKind {
+    fn of_expr(expr: &SpannedExpr) -> Option<Self> {
+        match &expr.inner {
+            Expr::Literal(Literal::Int64(value)) => Some(Self::Integer(i128::from(*value))),
+            Expr::Literal(Literal::Float64(value)) => Some(Self::Float(*value)),
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => match &inner.inner {
+                // Only fold unary minus over a non-negative literal (the form the parser emits
+                // for negative literals like `-128`); keep `-i64::MIN` on the runtime checked path.
+                Expr::Literal(Literal::Int64(value)) if *value >= 0 => {
+                    Some(Self::Integer(-i128::from(*value)))
+                }
+                Expr::Literal(Literal::Float64(value)) => Some(Self::Float(-*value)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn accepts_expected(self, expected: &DataType) -> bool {
+        match self {
+            Self::Integer(_) => is_integer_data_type(expected),
+            Self::Float(_) => is_float_data_type(expected),
+        }
+    }
+
+    fn default_type(self) -> DataType {
+        match self {
+            Self::Integer(_) => DataType::Int64,
+            Self::Float(_) => DataType::Float64,
+        }
+    }
+
+    fn resolve(
+        self,
+        expected: Option<&DataType>,
+        span: Span,
+    ) -> error_stack::Result<ScalarValue, CompileError> {
+        let target = match expected {
+            Some(expected) if self.accepts_expected(expected) => expected.clone(),
+            _ => self.default_type(),
+        };
+        match (self, &target) {
+            (Self::Integer(value), DataType::Int8) => {
+                resolve_integer_literal(value, ScalarValue::Int8, &target, span)
+            }
+            (Self::Integer(value), DataType::Int16) => {
+                resolve_integer_literal(value, ScalarValue::Int16, &target, span)
+            }
+            (Self::Integer(value), DataType::Int32) => {
+                resolve_integer_literal(value, ScalarValue::Int32, &target, span)
+            }
+            (Self::Integer(value), DataType::Int64) => {
+                resolve_integer_literal(value, ScalarValue::Int64, &target, span)
+            }
+            (Self::Integer(value), DataType::UInt8) => {
+                resolve_integer_literal(value, ScalarValue::UInt8, &target, span)
+            }
+            (Self::Integer(value), DataType::UInt16) => {
+                resolve_integer_literal(value, ScalarValue::UInt16, &target, span)
+            }
+            (Self::Integer(value), DataType::UInt32) => {
+                resolve_integer_literal(value, ScalarValue::UInt32, &target, span)
+            }
+            (Self::Integer(value), DataType::UInt64) => {
+                resolve_integer_literal(value, ScalarValue::UInt64, &target, span)
+            }
+            (Self::Float(value), DataType::Float32) => {
+                let Some(narrowed) = conversion::closest_f32(value) else {
+                    return Err(float_literal_out_of_range(value, &target, span));
+                };
+                Ok(ScalarValue::Float32(narrowed))
+            }
+            (Self::Float(value), DataType::Float64) => Ok(ScalarValue::Float64(value)),
+            _ => unreachable!("target was chosen from accepts_expected or default_type"),
+        }
+    }
+}
+
+fn resolve_integer_literal<T: TryFrom<i128, Error = std::num::TryFromIntError>>(
+    value: i128,
+    wrap: fn(T) -> ScalarValue,
+    target: &DataType,
+    span: Span,
+) -> error_stack::Result<ScalarValue, CompileError> {
+    match T::try_from(value) {
+        Ok(converted) => Ok(wrap(converted)),
+        Err(error) => {
+            Err(Report::new(error)
+                .change_context(integer_literal_out_of_range(value, target, span)))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnconstrainedNumeric {
+    Integer,
+    Float,
+}
+
+fn unconstrained_numeric(expr: &SpannedExpr) -> Option<UnconstrainedNumeric> {
+    if let Some(literal) = NumericLiteralKind::of_expr(expr) {
+        return Some(match literal {
+            NumericLiteralKind::Integer(_) => UnconstrainedNumeric::Integer,
+            NumericLiteralKind::Float(_) => UnconstrainedNumeric::Float,
+        });
+    }
+    match &expr.inner {
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => unconstrained_numeric(inner),
+        Expr::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem,
+            left,
+            right,
+        } => {
+            let left_kind = unconstrained_numeric(left)?;
+            let right_kind = unconstrained_numeric(right)?;
+            (left_kind == right_kind).then_some(left_kind)
+        }
+        Expr::Call {
+            function: FunctionName::LeakSensitive,
+            args,
+        } if args.len() == 1 => unconstrained_numeric(&args[0]),
+        Expr::Call {
+            function:
+                FunctionName::Coalesce
+                | FunctionName::NullIf
+                | FunctionName::Greatest
+                | FunctionName::Least
+                | FunctionName::Clamp,
+            args,
+        } if !args.is_empty() => {
+            let first = unconstrained_numeric(&args[0])?;
+            args[1..]
+                .iter()
+                .all(|arg| unconstrained_numeric(arg) == Some(first))
+                .then_some(first)
+        }
+        Expr::Call {
+            function:
+                FunctionName::BitwiseAnd
+                | FunctionName::BitwiseOr
+                | FunctionName::BitwiseXor
+                | FunctionName::BitwiseNot,
+            args,
+        } if !args.is_empty() => args
+            .iter()
+            .all(|arg| unconstrained_numeric(arg) == Some(UnconstrainedNumeric::Integer))
+            .then_some(UnconstrainedNumeric::Integer),
+        Expr::Call {
+            function: FunctionName::ShiftLeft | FunctionName::ShiftRight,
+            args,
+        } if args.len() == 2 => (unconstrained_numeric(&args[0])
+            == Some(UnconstrainedNumeric::Integer))
+        .then_some(UnconstrainedNumeric::Integer),
+        Expr::Call {
+            function:
+                FunctionName::Abs
+                | FunctionName::Ceil
+                | FunctionName::Floor
+                | FunctionName::Sign
+                | FunctionName::Trunc
+                | FunctionName::Round
+                | FunctionName::RoundHalfEven,
+            args,
+        } if !args.is_empty() => unconstrained_numeric(&args[0]),
+        Expr::Case {
+            branches,
+            else_result,
+            ..
+        } if !branches.is_empty() => {
+            let mut kind = None;
+            for branch in branches {
+                if matches!(branch.result.inner, Expr::Literal(Literal::Null)) {
+                    continue;
+                }
+                let branch_kind = unconstrained_numeric(&branch.result)?;
+                if let Some(prev) = kind
+                    && prev != branch_kind
+                {
+                    return None;
+                }
+                kind = Some(branch_kind);
+            }
+            if let Some(else_result) = else_result
+                && !matches!(else_result.inner, Expr::Literal(Literal::Null))
+            {
+                let else_kind = unconstrained_numeric(else_result)?;
+                if let Some(prev) = kind
+                    && prev != else_kind
+                {
+                    return None;
+                }
+                kind = Some(else_kind);
+            }
+            kind
+        }
+        _ => None,
     }
 }
 
@@ -2910,22 +3872,21 @@ impl BuiltinPlan {
 }
 
 /// Why a written `IN` set element cannot be one of the set's values.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 enum SetElementDefect {
     /// The element reads something other than a literal, such as a field or a function call.
     NotConstant,
-    /// The element is `NULL`, which no value equals.
-    Null,
     /// Computing the element fails as it would fail for a row, such as a cast out of range.
     Unevaluable(SideErrorReason),
+    /// A numeric literal falls outside the range of the set's inferred type.
+    OutOfRange(Report<CompileError>),
 }
 
 impl SetElementDefect {
-    /// What the element's shape alone rules out. An element is a literal other than `NULL`,
-    /// optionally negated with `-` or `NOT` and cast with `AS`, any number of times.
+    /// What the element's shape alone rules out. An element is a literal, optionally negated or
+    /// cast any number of times.
     fn of_shape(element: &SpannedExpr) -> Option<Self> {
         match &element.inner {
-            Expr::Literal(Literal::Null) => Some(Self::Null),
             Expr::Literal(_) => None,
             Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => Self::of_shape(expr),
             Expr::FieldRef(_)
@@ -2953,15 +3914,7 @@ impl SetElementDefect {
                 code: CompileErrorCode::NonConstantSetElement,
                 message: format!(
                     "IN set element {position} is not a constant; write a literal, optionally \
-                     negated with '-' or NOT and cast with AS"
-                ),
-                span,
-            }),
-            Self::Null => Report::new(CompileError {
-                code: CompileErrorCode::NullSetElement,
-                message: format!(
-                    "IN set element {position} is NULL, which no value equals; test for null with \
-                     is_null(...)"
+                     negated with '-' or NOT and converted with a written type"
                 ),
                 span,
             }),
@@ -2970,6 +3923,7 @@ impl SetElementDefect {
                 message: format!("IN set element {position} cannot be evaluated: {reason}"),
                 span,
             }),
+            Self::OutOfRange(error) => error,
         }
     }
 }
@@ -2979,52 +3933,75 @@ impl SetElementDefect {
 /// Negation and casts run the kernels execution runs, so the element holds exactly the value the
 /// same expression computes for a row, and an element that would fail for every row fails the
 /// statement instead.
-fn evaluate_set_element(element: &SpannedExpr) -> Result<TypedArray, SetElementDefect> {
-    match &element.inner {
-        Expr::Literal(Literal::Int64(value)) => {
-            Ok(TypedArray::Int64(Int64Array::from_value(*value, 1)))
-        }
-        Expr::Literal(Literal::Float64(value)) => {
-            Ok(TypedArray::Float64(Float64Array::from_value(*value, 1)))
+fn evaluate_set_element(
+    compiler: &Compiler,
+    element: &SpannedExpr,
+    expected: Option<&DataType>,
+) -> Result<Option<TypedArray>, SetElementDefect> {
+    if let Some(literal) = NumericLiteralKind::of_expr(element) {
+        let value = literal
+            .resolve(expected, element.span)
+            .map_err(SetElementDefect::OutOfRange)?;
+        return Ok(Some(scalar_to_typed_array(&value)));
+    }
+    let value = match &element.inner {
+        Expr::Literal(Literal::Int64(_) | Literal::Float64(_)) => {
+            unreachable!("numeric literals were evaluated above")
         }
         Expr::Literal(Literal::Bool(value)) => {
-            Ok(TypedArray::Boolean(BooleanArray::from(vec![*value])))
+            TypedArray::Boolean(BooleanArray::from(vec![*value]))
         }
         Expr::Literal(Literal::String(value)) => {
-            Ok(TypedArray::Utf8(StringArray::from_iter_values([
-                value.as_str()
-            ])))
+            TypedArray::Utf8(StringArray::from_iter_values([value.as_str()]))
         }
-        Expr::Literal(Literal::Duration(value)) => Ok(TypedArray::Duration(
-            DurationNanosecondArray::from_value(*value, 1),
-        )),
-        Expr::Literal(Literal::Null) => Err(SetElementDefect::Null),
+        Expr::Literal(Literal::Duration(value)) => {
+            TypedArray::Duration(DurationNanosecondArray::from_value(*value, 1))
+        }
+        Expr::Literal(Literal::Null) => return Ok(None),
         Expr::Unary { op, expr } => {
-            let value = evaluate_set_element(expr)?;
+            let Some(value) = evaluate_set_element(compiler, expr, None)? else {
+                return Ok(None);
+            };
             unary_constant(*op, &value)
                 .verified("type inference accepted only operators with a kernel for the element")
-                .map_err(SetElementDefect::Unevaluable)
+                .map_err(SetElementDefect::Unevaluable)?
         }
         Expr::Cast {
             expr,
             data_type,
+            kind,
             on_failure,
         } => {
-            let value = evaluate_set_element(expr)?;
-            let target = CastTarget::between(&value.data_type(), data_type)
+            let Some(value) = evaluate_set_element(compiler, expr, None)? else {
+                return Ok(None);
+            };
+            let target = CastTarget::between(&value.data_type(), data_type, *kind)
                 .verified("type inference accepted only conversions this pair of types takes");
             // A list is never a constant element of a set.
             let CastTarget::Scalar(target) = target else {
                 return Err(SetElementDefect::NotConstant);
             };
-            match cast_constant(value, target) {
-                Ok(converted) => Ok(converted),
-                // A tolerant conversion yields a typed null for a value it cannot convert, and no
-                // value equals a null element.
-                Err(reason) => match on_failure {
-                    CastFailure::Error => Err(SetElementDefect::Unevaluable(reason)),
-                    CastFailure::Null => Err(SetElementDefect::Null),
-                },
+            let converted = match (target, value.as_utf8()) {
+                (RegisterType::Decimal(decimal), Some(text)) => {
+                    let text = text.value(0);
+                    match compiler.read_decimal_constant(decimal, text) {
+                        Ok(value) => Ok(conversion::decimal_literal(value)),
+                        Err(refusal) => Err(SideErrorReason::Conversion(
+                            ConversionFailure::decimal_text(
+                                text,
+                                decimal,
+                                refusal,
+                                Disclosure::Shown,
+                            ),
+                        )),
+                    }
+                }
+                _ => cast_constant(value, target),
+            };
+            match converted {
+                Ok(converted) => converted,
+                Err(_) if *on_failure == CastFailure::Null => return Ok(None),
+                Err(reason) => return Err(SetElementDefect::Unevaluable(reason)),
             }
         }
         Expr::FieldRef(_)
@@ -3034,8 +4011,25 @@ fn evaluate_set_element(element: &SpannedExpr) -> Result<TypedArray, SetElementD
         | Expr::Case { .. }
         | Expr::Membership { .. }
         | Expr::Between { .. }
-        | Expr::Json { .. } => Err(SetElementDefect::NotConstant),
+        | Expr::Json { .. } => return Err(SetElementDefect::NotConstant),
+    };
+    Ok(Some(value))
+}
+
+fn fold_comparison_operand(
+    expr: &SpannedExpr,
+) -> error_stack::Result<Option<FoldedComparisonOperand>, CompileError> {
+    if let Expr::Literal(Literal::Null) = expr.inner {
+        return Ok(Some(FoldedComparisonOperand(None)));
     }
+    let Some(value) = fold_constant_expr(expr)? else {
+        return Ok(None);
+    };
+    let value = match value {
+        FoldedValue::NonNull(value) => Some(value),
+        FoldedValue::Null(_) => None,
+    };
+    Ok(Some(FoldedComparisonOperand(value)))
 }
 
 fn fold_constant_expr(
@@ -3058,6 +4052,16 @@ fn fold_constant_expr(
             Ok(fold_unary_expr(*op, value))
         }
         Expr::Binary { op, left, right } => {
+            if let Some(equality) = op.equality() {
+                let Some(left) = fold_comparison_operand(left)? else {
+                    return Ok(None);
+                };
+                let Some(right) = fold_comparison_operand(right)? else {
+                    return Ok(None);
+                };
+                let answer = equality.answer(left == right);
+                return Ok(Some(FoldedValue::NonNull(ScalarValue::Boolean(answer))));
+            }
             let Some(left) = fold_constant_expr(left.as_ref())? else {
                 return Ok(None);
             };
@@ -3082,24 +4086,21 @@ fn fold_constant_expr(
             branches,
             else_result,
         } => {
-            let has_operand = operand.is_some();
-            let operand = operand
-                .as_ref()
-                .map(|operand| fold_constant_expr(operand))
-                .transpose()?
-                .flatten();
-            if has_operand && operand.is_none() {
-                return Ok(None);
-            }
-            for branch in branches {
-                let matches = if let Some(operand) = &operand {
-                    let Some(when) = fold_constant_expr(&branch.when)? else {
+            let operand = match operand {
+                Some(operand) => {
+                    let Some(folded) = fold_comparison_operand(operand)? else {
                         return Ok(None);
                     };
-                    matches!(
-                        fold_binary_expr(BinaryOp::Eq, operand.clone(), when),
-                        Some(FoldedValue::NonNull(ScalarValue::Boolean(true)))
-                    )
+                    Some(folded)
+                }
+                None => None,
+            };
+            for branch in branches {
+                let matches = if let Some(operand) = &operand {
+                    let Some(when) = fold_comparison_operand(&branch.when)? else {
+                        return Ok(None);
+                    };
+                    operand == &when
                 } else {
                     let Some(condition) = fold_constant_expr(&branch.when)? else {
                         return Ok(None);
@@ -3151,46 +4152,6 @@ fn fold_binary_expr(op: BinaryOp, left: FoldedValue, right: FoldedValue) -> Opti
             FoldedValue::NonNull(ScalarValue::Duration(left)),
             FoldedValue::NonNull(ScalarValue::Duration(right)),
         ) => folded_duration(Arithmetic::Sub.integer_lane(left, right)),
-        (
-            BinaryOp::Eq,
-            FoldedValue::NonNull(ScalarValue::Int64(left)),
-            FoldedValue::NonNull(ScalarValue::Int64(right)),
-        ) => Some(FoldedValue::NonNull(ScalarValue::Boolean(left == right))),
-        (
-            BinaryOp::Eq,
-            FoldedValue::NonNull(ScalarValue::Float64(left)),
-            FoldedValue::NonNull(ScalarValue::Float64(right)),
-        ) => Some(FoldedValue::NonNull(ScalarValue::Boolean(left == right))),
-        (
-            BinaryOp::Eq,
-            FoldedValue::NonNull(ScalarValue::Boolean(left)),
-            FoldedValue::NonNull(ScalarValue::Boolean(right)),
-        ) => Some(FoldedValue::NonNull(ScalarValue::Boolean(left == right))),
-        (
-            BinaryOp::Eq,
-            FoldedValue::NonNull(ScalarValue::Utf8(left)),
-            FoldedValue::NonNull(ScalarValue::Utf8(right)),
-        ) => Some(FoldedValue::NonNull(ScalarValue::Boolean(left == right))),
-        (
-            BinaryOp::NotEq,
-            FoldedValue::NonNull(ScalarValue::Int64(left)),
-            FoldedValue::NonNull(ScalarValue::Int64(right)),
-        ) => Some(FoldedValue::NonNull(ScalarValue::Boolean(left != right))),
-        (
-            BinaryOp::NotEq,
-            FoldedValue::NonNull(ScalarValue::Float64(left)),
-            FoldedValue::NonNull(ScalarValue::Float64(right)),
-        ) => Some(FoldedValue::NonNull(ScalarValue::Boolean(left != right))),
-        (
-            BinaryOp::NotEq,
-            FoldedValue::NonNull(ScalarValue::Boolean(left)),
-            FoldedValue::NonNull(ScalarValue::Boolean(right)),
-        ) => Some(FoldedValue::NonNull(ScalarValue::Boolean(left != right))),
-        (
-            BinaryOp::NotEq,
-            FoldedValue::NonNull(ScalarValue::Utf8(left)),
-            FoldedValue::NonNull(ScalarValue::Utf8(right)),
-        ) => Some(FoldedValue::NonNull(ScalarValue::Boolean(left != right))),
         (
             BinaryOp::Gt,
             FoldedValue::NonNull(ScalarValue::Int64(left)),
@@ -3363,49 +4324,14 @@ fn fold_builtin_call(function: &FunctionName, args: &[FoldedValue]) -> Option<Fo
             let [left, right] = args else {
                 return None;
             };
-            match (left, right) {
-                (
-                    FoldedValue::NonNull(ScalarValue::Int64(left)),
-                    FoldedValue::NonNull(ScalarValue::Int64(right)),
-                ) => {
-                    if left == right {
-                        Some(FoldedValue::Null(RegisterType::Int64))
-                    } else {
-                        Some(FoldedValue::NonNull(ScalarValue::Int64(*left)))
-                    }
-                }
-                (
-                    FoldedValue::NonNull(ScalarValue::Float64(left)),
-                    FoldedValue::NonNull(ScalarValue::Float64(right)),
-                ) => {
-                    if left == right {
-                        Some(FoldedValue::Null(RegisterType::Float64))
-                    } else {
-                        Some(FoldedValue::NonNull(ScalarValue::Float64(*left)))
-                    }
-                }
-                (
-                    FoldedValue::NonNull(ScalarValue::Boolean(left)),
-                    FoldedValue::NonNull(ScalarValue::Boolean(right)),
-                ) => {
-                    if left == right {
-                        Some(FoldedValue::Null(RegisterType::Boolean))
-                    } else {
-                        Some(FoldedValue::NonNull(ScalarValue::Boolean(*left)))
-                    }
-                }
-                (
-                    FoldedValue::NonNull(ScalarValue::Utf8(left)),
-                    FoldedValue::NonNull(ScalarValue::Utf8(right)),
-                ) => {
-                    if left == right {
-                        Some(FoldedValue::Null(RegisterType::Utf8))
-                    } else {
-                        Some(FoldedValue::NonNull(ScalarValue::Utf8(left.clone())))
-                    }
-                }
-                _ => None,
+            if left.present() != right.present() {
+                return Some(left.clone());
             }
+            let register_type = match left {
+                FoldedValue::NonNull(value) => value.register_type(),
+                FoldedValue::Null(register_type) => *register_type,
+            };
+            Some(FoldedValue::Null(register_type))
         }
         FunctionName::LeakSensitive => {
             let [value] = args else {
@@ -3514,7 +4440,7 @@ fn fold_builtin_call(function: &FunctionName, args: &[FoldedValue]) -> Option<Fo
         | FunctionName::ILike
         | FunctionName::ContainsAny
         | FunctionName::NormalizeNfc
-        | FunctionName::Sum
+        | FunctionName::Total(_)
         | FunctionName::Last
         | FunctionName::First
         | FunctionName::Count
@@ -3561,6 +4487,7 @@ fn fold_builtin_call(function: &FunctionName, args: &[FoldedValue]) -> Option<Fo
         | FunctionName::Reverse
         | FunctionName::Right
         | FunctionName::Round
+        | FunctionName::RoundHalfEven
         | FunctionName::Rpad
         | FunctionName::SplitPart
         | FunctionName::Sqrt
@@ -3584,10 +4511,9 @@ fn fold_builtin_call(function: &FunctionName, args: &[FoldedValue]) -> Option<Fo
         | FunctionName::Array
         | FunctionName::Vec
         | FunctionName::Overlap
-        | FunctionName::Slice
+        | FunctionName::ListRange
         | FunctionName::Min
         | FunctionName::Max
-        | FunctionName::Mean
         | FunctionName::ListAdd
         | FunctionName::ListSub
         | FunctionName::ListMul
@@ -3763,13 +4689,14 @@ pub fn compile_predicate_with_options_for_bindings(
             span: predicate.span,
         }));
     };
-    let output_schema = primary_binding.schema.clone();
-    let output_sensitivity = primary_binding.sensitivity.clone();
+    let output_schema = StdArc::new(Schema::empty());
+    let output_sensitivity = SchemaSensitivity::default();
 
     // The shared compiler represents filtering as one phase of a construction program and
     // therefore requires an internal output binding. This writable bit never crosses the
-    // predicate API: callers supplied only read-only bindings, and the opaque result exposes only
-    // row selection and predicate errors.
+    // predicate API: callers supplied only read-only bindings, the output schema is empty so no
+    // unreferenced input columns are copied or required to pass through, and the opaque result
+    // exposes only row selection and predicate errors.
     primary_binding.writable = true;
     let program = SpannedNode {
         inner: Program {
@@ -3869,6 +4796,8 @@ pub fn infer_set_expr_types_for_bindings_with_udfs(
                 data_type: data_type.clone(),
                 nullable,
                 sensitive,
+                // Type inference compiles no conversion, so nothing reads this disclosure.
+                disclosure: Disclosure::Withheld,
                 value: ColumnValue::Unsupported,
             },
         );
@@ -3960,6 +4889,14 @@ pub fn compile_program_with_options_for_bindings_with_sensitivity(
             options.allow_sensitive_output,
         )?;
         let nullable = compiler.expr_may_be_null(expr)?;
+        // The field holds exactly the assigned value from here on, so it shows what that value
+        // shows, and nothing at all when it is a sensitive field.
+        let field_disclosure = if field_sensitive {
+            Disclosure::Withheld
+        } else {
+            Disclosure::Shown
+        };
+        let disclosure = field_disclosure.and(compiler.expr_disclosure(expr)?);
         let previous_binding = compiler.validate_field_ref(field_ref, expr.span)?.clone();
         let fallback = match previous_binding.value {
             ColumnValue::Initialized(reg) => AssignmentFallback::Register(reg),
@@ -3992,6 +4929,7 @@ pub fn compile_program_with_options_for_bindings_with_sensitivity(
                 data_type: field.data_type().clone(),
                 nullable,
                 sensitive: field_sensitive,
+                disclosure,
                 value: ColumnValue::Initialized(reg),
             },
         );
@@ -6183,7 +7121,8 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_cast_source_type() {
-        let program = parse_program("SET created = input.created AS INT64").expect("must parse");
+        let program =
+            parse_program("SET created = CAST::<I64>(input.created)").expect("must parse");
         let schema = StdArc::new(Schema::new(vec![Field::new(
             "created",
             DataType::Date32,
@@ -6196,7 +7135,7 @@ mod tests {
 
     #[test]
     fn bytes_and_text_require_explicit_conversion_functions() {
-        let program = parse_program("SET raw = input.text AS BYTES")
+        let program = parse_program("SET raw = CAST::<BYTES>(input.text)")
             .assured("the cast expression uses valid Plexus syntax");
         let input = schema(vec![Field::new("text", DataType::Utf8, false)]);
         let result = compile_program_with_output_fields(
@@ -6384,6 +7323,171 @@ mod tests {
         assert_eq!(pattern.text(), "(");
         assert!(!pattern.is_valid());
         assert_eq!(unclosed.1, 1);
+    }
+
+    #[test]
+    fn numeric_literals_infer_exact_types_from_context_and_check_range() {
+        let input = schema(vec![
+            Field::new("i8_col", DataType::Int8, false),
+            Field::new("i16_col", DataType::Int16, false),
+            Field::new("i32_col", DataType::Int32, false),
+            Field::new("i64_col", DataType::Int64, false),
+            Field::new("u8_col", DataType::UInt8, false),
+            Field::new("u16_col", DataType::UInt16, false),
+            Field::new("u32_col", DataType::UInt32, false),
+            Field::new("u64_col", DataType::UInt64, false),
+            Field::new("f32_col", DataType::Float32, false),
+            Field::new("f64_col", DataType::Float64, false),
+            Field::new("flag", DataType::Boolean, false),
+        ]);
+
+        for filter in [
+            "WHERE input.i8_col = -128 AND input.i8_col <= 127",
+            "WHERE input.i16_col = -32768 AND input.i16_col <= 32767",
+            "WHERE input.i32_col = -2147483648 AND input.i32_col <= 2147483647",
+            "WHERE input.i64_col = 42 AND -1 < input.i64_col",
+            "WHERE input.u8_col = 0 AND input.u8_col = 255",
+            "WHERE input.u16_col = 65535",
+            "WHERE input.u32_col = 3 AND 3 = input.u32_col",
+            "WHERE input.u32_col = 1 + 2 AND input.u32_col + 1 = 4",
+            "WHERE input.u32_col IN (0, 1, 2, 4294967295)",
+            "WHERE input.u32_col BETWEEN 0 AND 10",
+            "WHERE CASE input.u32_col WHEN 0 THEN TRUE WHEN 3 THEN FALSE ELSE TRUE END",
+            "WHERE input.u32_col = CASE WHEN input.flag THEN 1 ELSE 2 END",
+            "WHERE input.u32_col = coalesce(input.u32_col, 7)",
+            "WHERE input.u32_col = greatest(input.u32_col, 5)",
+            "WHERE input.u32_col = clamp(input.u32_col, 0, 10)",
+            "WHERE input.u32_col = nullif(input.u32_col, 7)",
+            "WHERE bitwise_and(input.u16_col, 255) = 0",
+            "WHERE contains([input.u8_col, 0], 1)",
+            "WHERE input.f32_col * 0.5 > 1.0",
+            "WHERE input.u64_col = 9223372036854775807",
+            "WHERE input.f32_col = 1.5 AND input.f32_col > -0.25",
+            "WHERE input.f64_col = 1.5",
+            // Unconstrained literals fall back to I64 / F64.
+            "WHERE 1 + 2 = 3 AND 1.5 < 2.5",
+            // Same literal inferred at two different types keeps distinct CSE entries.
+            "WHERE input.u32_col = 3 AND input.i64_col = 3",
+            // Explicit CAST retains its own inner literal type (I64 -> U32).
+            "WHERE input.u32_col = CAST::<U32>(3)",
+        ] {
+            let parsed = parse_program(filter).unwrap_or_else(|e| panic!("{filter}: {e:?}"));
+            let predicate = parsed
+                .inner
+                .filter
+                .as_ref()
+                .assured("WHERE lowers to a filter");
+            compile_predicate_with_options_for_bindings(
+                predicate,
+                [CompileBinding::readonly("input", input.clone())],
+                PredicateCompileOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{filter} must compile: {e:?}"));
+        }
+
+        // Range checks fail at compile time with numeric_literal_out_of_range.
+        for filter in [
+            "WHERE input.i8_col = 128",
+            "WHERE input.i8_col = -129",
+            "WHERE input.u8_col = -1",
+            "WHERE input.u8_col = 256",
+            "WHERE input.u32_col = -1",
+            "WHERE input.u32_col = 4294967296",
+            "WHERE input.u32_col IN (0, -1)",
+            "WHERE input.u32_col BETWEEN -1 AND 3",
+            "WHERE input.f32_col = 350000000000000000000000000000000000000.0",
+            // A nonzero literal never becomes zero, exactly as a conversion into F32 refuses it.
+            "WHERE input.f32_col = 0.00000000000000000000000000000000000000000000000001",
+            "WHERE input.f32_col = -0.00000000000000000000000000000000000000000000000001",
+        ] {
+            let parsed = parse_program(filter).unwrap_or_else(|e| panic!("{filter}: {e:?}"));
+            let predicate = parsed
+                .inner
+                .filter
+                .as_ref()
+                .assured("WHERE lowers to a filter");
+            let error = compile_predicate_with_options_for_bindings(
+                predicate,
+                [CompileBinding::readonly("input", input.clone())],
+                PredicateCompileOptions::default(),
+            )
+            .expect_err(&format!("{filter} must fail range check"));
+            assert_eq!(
+                error.current_context().code(),
+                "numeric_literal_out_of_range",
+                "{filter}"
+            );
+        }
+
+        // Cross-family literals (int vs float) and typed-vs-typed remain strict TypeMismatch.
+        for filter in [
+            "WHERE input.f32_col = 1",
+            "WHERE input.u32_col = 1.5",
+            "WHERE input.u32_col = input.i64_col",
+            "WHERE input.f32_col = input.f64_col",
+        ] {
+            let parsed = parse_program(filter).unwrap_or_else(|e| panic!("{filter}: {e:?}"));
+            let predicate = parsed
+                .inner
+                .filter
+                .as_ref()
+                .assured("WHERE lowers to a filter");
+            let error = compile_predicate_with_options_for_bindings(
+                predicate,
+                [CompileBinding::readonly("input", input.clone())],
+                PredicateCompileOptions::default(),
+            )
+            .expect_err(&format!("{filter} must fail strict type check"));
+            assert_eq!(error.current_context().code(), "type_mismatch", "{filter}");
+        }
+
+        // SET assignments infer target numeric types directly, a list's elements included.
+        let assign =
+            parse_program("SET out_u32 = 7, out_i8 = -128, out_f32 = 2.5, out_pair = [0.0, -1.5]")
+                .expect("must parse");
+        compile_program_with_output_fields(
+            &assign,
+            input.clone(),
+            vec![
+                Field::new("out_u32", DataType::UInt32, false),
+                Field::new("out_i8", DataType::Int8, false),
+                Field::new("out_f32", DataType::Float32, false),
+                Field::new(
+                    "out_pair",
+                    DataType::FixedSizeList(
+                        StdArc::new(Field::new("item", DataType::Float32, false)),
+                        2,
+                    ),
+                    false,
+                ),
+            ],
+        )
+        .expect("SET numeric literal assignments must infer target types");
+
+        // UDF arguments infer parameter numeric types directly.
+        let mut udf_signatures = UdfSignatures::default();
+        udf_signatures.insert(
+            "takes_u32",
+            UdfSignature {
+                arguments: vec![UdfParameter {
+                    data_type: DataType::UInt32,
+                    optional: false,
+                }],
+                return_type: DataType::Boolean,
+                return_optional: false,
+                volatile: false,
+            },
+        );
+        let udf_call = parse_program("WHERE udf::takes_u32(3)").expect("must parse");
+        compile_predicate_with_options_for_bindings(
+            udf_call.inner.filter.as_ref().assured("WHERE filter"),
+            [CompileBinding::readonly("input", input)],
+            PredicateCompileOptions {
+                udf_signatures,
+                ..PredicateCompileOptions::default()
+            },
+        )
+        .expect("UDF argument must infer U32 literal");
     }
 }
 

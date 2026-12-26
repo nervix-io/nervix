@@ -31,6 +31,7 @@ error-stack = { workspace = true }
 humantime = { workspace = true }
 meticulous = { workspace = true }
 nervix-connector = { workspace = true }
+nervix-connector-kafka-declarations = { workspace = true }
 nervix-execution = { workspace = true }
 nervix-models = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
@@ -51,8 +52,10 @@ tracing = { workspace = true }
 [dev-dependencies]
 bolero = { workspace = true }
 criterion = { workspace = true }
+futures-util = { workspace = true }
 nervix-connector-fake = { workspace = true }
 nervix-model-harness = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [[bench]]
 harness = false

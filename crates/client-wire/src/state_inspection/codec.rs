@@ -20,7 +20,11 @@ wire_enum!(ALL_STATE_INSPECTION_STAGES: StateInspectionStage => wire::StateInspe
 });
 wire_enum!(ALL_STATE_INSPECTION_REJECTIONS: StateInspectionRejection => wire::StateInspectionRejection {
     UnknownEntity, NotMaterialized, InvalidSelection, InvalidLimit, StaleContinuation,
-    OwnerUnavailable, NotReady, Deadline, ReplyTooLarge,
+    OwnerUnavailable, NotReady, Deadline, ReplyTooLarge, UnknownTable, UnknownColumn,
+    InvalidCondition,
+});
+wire_enum!(ALL_STATE_TABLE_COLUMN_SCOPES: StateTableColumnScope => wire::StateTableColumnScope {
+    Partition, Branch, State, OrderingKey, CorrelationKey,
 });
 
 impl StateInspection {
@@ -71,11 +75,24 @@ impl StateInspection {
                 wire::StateInspectionResult::StateInspectionPage,
                 page.encode(encoder)?,
             ),
-            StateInspectionResult::Rejected(reason) => {
+            StateInspectionResult::Table(table) => EncodedUnion::new(
+                wire::StateInspectionResult::StateTablePage,
+                table.encode(encoder)?,
+            ),
+            StateInspectionResult::Rejected(refusal) => {
+                if refusal.detail.as_deref().is_some_and(str::is_empty) {
+                    return Err(Report::new(WireEncodeError::InvalidValue {
+                        field: "StateInspectionRefused.detail",
+                        kind: "non-empty refusal detail",
+                    }));
+                }
+                let detail = encoder
+                    .optional_text("StateInspectionRefused.detail", refusal.detail.as_deref())?;
                 let rejected = wire::StateInspectionRefused::create(
                     encoder.fbb(),
                     &wire::StateInspectionRefusedArgs {
-                        reason: Some((*reason).into()),
+                        reason: Some(refusal.reason.into()),
+                        detail,
                     },
                 );
                 EncodedUnion::new(
@@ -127,13 +144,34 @@ impl StateInspection {
                     decoder, page, backing, limits,
                 )?)
             }
+            wire::StateInspectionResult::StateTablePage => {
+                let table = inspected
+                    .result_as_state_table_page()
+                    .assured("verified union discriminant names the table page");
+                StateInspectionResult::Table(StateTablePage::decode(
+                    decoder, table, backing, limits,
+                )?)
+            }
             wire::StateInspectionResult::StateInspectionRefused => {
                 let refused = inspected
                     .result_as_state_inspection_refused()
                     .assured("verified union discriminant names the refusal");
                 let reason = decoder
                     .required_enumeration("StateInspectionRefused.reason", refused.reason())?;
-                StateInspectionResult::Rejected(reason)
+                let detail = match refused.detail() {
+                    Some(value) => {
+                        let text = decoder.text("StateInspectionRefused.detail", value)?;
+                        if text.is_empty() {
+                            return Err(Report::new(WireDecodeError::InvalidValue {
+                                field: "StateInspectionRefused.detail",
+                                kind: "non-empty refusal detail",
+                            }));
+                        }
+                        Some(text)
+                    }
+                    None => None,
+                };
+                StateInspectionResult::Rejected(StateInspectionRefusal { reason, detail })
             }
             unknown => return Err(decoder.unknown_union("StateInspection.result", unknown.0)),
         };
@@ -427,5 +465,103 @@ impl StateInspectionSection {
             omitted_rows: section.omitted_rows(),
             watermarks,
         })
+    }
+}
+
+impl StateTablePage {
+    fn encode<'fbb>(
+        &self,
+        encoder: &mut Encoder<'fbb>,
+    ) -> Result<WIPOffset<wire::StateTablePage<'fbb>>, Report<WireEncodeError>> {
+        if !self.valid_structure() {
+            return Err(Report::new(WireEncodeError::InvalidValue {
+                field: "StateTablePage",
+                kind: "valid flat state table with matching row count and scoped columns",
+            }));
+        }
+        let schema = self.row_schema();
+        let name = encoder.text("StateTablePage.name", self.table.as_str())?;
+        let columns = encoder.table_vector(
+            "StateTablePage.columns",
+            &self.columns,
+            |column, encoder| {
+                let field = crate::row::encode_field(&column.field, encoder, 7)?;
+                Ok(wire::StateTableColumn::create(
+                    encoder.fbb(),
+                    &wire::StateTableColumnArgs {
+                        scope: Some(column.scope.into()),
+                        field: Some(field),
+                    },
+                ))
+            },
+        )?;
+        let frames =
+            encoder.table_vector("StateTablePage.frames", &self.frames, |frame, encoder| {
+                frame
+                    .conform(&schema)
+                    .change_context(WireEncodeError::InvalidValue {
+                        field: "StateTablePage.frames",
+                        kind: "flat rows conforming to the state table columns",
+                    })?;
+                let data = encoder.bytes("StateRowFrame.data", frame.bytes())?;
+                Ok(wire::StateRowFrame::create(
+                    encoder.fbb(),
+                    &wire::StateRowFrameArgs { data: Some(data) },
+                ))
+            })?;
+        let continuation =
+            encoder.optional_text("StateTablePage.continuation", self.continuation.as_deref())?;
+        Ok(wire::StateTablePage::create(
+            encoder.fbb(),
+            &wire::StateTablePageArgs {
+                name: Some(name),
+                columns: Some(columns),
+                frames: Some(frames),
+                rows: self.rows,
+                continuation,
+            },
+        ))
+    }
+
+    fn decode(
+        decoder: Decoder<'_>,
+        page: wire::StateTablePage<'_>,
+        backing: &Bytes,
+        limits: &SessionLimits,
+    ) -> Result<Self, Report<WireDecodeError>> {
+        let table = decoder.name("StateTablePage.name", page.name())?;
+        let columns = decoder.table_vector("StateTablePage.columns", page.columns(), |column| {
+            let scope = decoder.required_enumeration("StateTableColumn.scope", column.scope())?;
+            let field = crate::row::decode_field(decoder, column.field())?;
+            Ok(StateTableColumn { scope, field })
+        })?;
+        let schema = RowSchema {
+            fields: columns.iter().map(|column| column.field.clone()).collect(),
+            parametrization: None,
+        };
+        let frames = decoder.table_vector("StateTablePage.frames", page.frames(), |table| {
+            let bytes = backing.slice_ref(table.data().bytes());
+            let frame = StateRowFrame::from_bytes(bytes, limits)?;
+            frame.conform(&schema)?;
+            Ok(frame)
+        })?;
+        let continuation = match page.continuation() {
+            Some(value) => Some(decoder.text("StateTablePage.continuation", value)?),
+            None => None,
+        };
+        let decoded = Self {
+            table,
+            columns,
+            frames,
+            rows: page.rows(),
+            continuation,
+        };
+        if !decoded.valid_structure() {
+            return Err(Report::new(WireDecodeError::InvalidValue {
+                field: "StateTablePage",
+                kind: "valid flat state table with matching row count and scoped columns",
+            }));
+        }
+        Ok(decoded)
     }
 }

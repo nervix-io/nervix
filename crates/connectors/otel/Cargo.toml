@@ -30,6 +30,7 @@ hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
 meticulous = { workspace = true }
 nervix-approx-into = { workspace = true }
 nervix-connector = { workspace = true }
+nervix-connector-otel-declarations = { workspace = true }
 nervix-dns = { workspace = true }
 nervix-models = { workspace = true, features = ["arrow"] }
 nervix-primitives = { workspace = true, features = ["native"] }
@@ -39,7 +40,7 @@ opentelemetry-proto = { workspace = true, features = [
   "metrics",
   "trace",
 ] }
-otel-prost = { workspace = true }
+prost = { workspace = true }
 reqwest = { workspace = true, features = [
   "brotli",
   "deflate",

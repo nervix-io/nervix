@@ -1,10 +1,12 @@
-//! Validation of the HTTP REQUEST emitter's fixed request head.
+//! Validation of what an HTTP REQUEST emitter sends and how either HTTP request judges its answers.
 //!
 //! Layer: test harness.
 //!
 //! - **Owns.** Assertions that an HTTP emitter's method, path and declared headers are held, before
 //!   anything opens, to what its body, its client's origin and its client's secrets allow, with
-//!   the typed cause beneath each refusal and no secret value in it.
+//!   the typed cause beneath each refusal and no secret value in it; and that the response arms of
+//!   an emitter and of a polled request are held to ones that can judge every answer, with programs
+//!   that compile.
 //! - **Depends on.** The connector validation and the registry test fixtures.
 //! - **Must not know.** How the HTTP connector opens or sends a request.
 
@@ -14,9 +16,11 @@
 )]
 
 use nervix_models::{
-    ClientConfigEntry, CreateClientHttp, EmitterBody, HttpEmitter, HttpRequestEmitter,
-    HttpRequestFieldError, HttpRequestHeader, HttpRequestHeaderValue as Value,
-    HttpRequestHeadersError, HttpRequestPublishingMode,
+    ClientConfigEntry, CreateClientHttp, EmitterBody, HttpBodyCondition, HttpEmitter,
+    HttpJudgedBody, HttpRequestEmitter, HttpRequestFieldError, HttpRequestHeader,
+    HttpRequestHeaderValue as Value, HttpRequestHeadersError, HttpRequestIngestMode,
+    HttpRequestPublishingMode, HttpResponseArm, HttpResponseFormat, HttpResponseOutcome,
+    HttpResponseRulesError, HttpStatusPattern,
 };
 
 use super::*;
@@ -66,6 +70,9 @@ fn an_http_request_head_is_checked_against_its_body_origin_and_client() {
             method: method.to_string(),
             path: path.to_string(),
             headers,
+            responses: nervix_models::HttpResponseRules::every_status(
+                nervix_models::HttpResponseOutcome::Retry,
+            ),
         }));
         emitter
     };
@@ -173,4 +180,209 @@ fn an_http_request_head_is_checked_against_its_body_origin_and_client() {
         );
         assert!(!format!("{error:?}").contains("Bearer token"));
     }
+}
+
+/// The client every request below sends through: an origin, a timeout and no idle deadline.
+fn client_without_an_idle_deadline() -> CreateClientHttp {
+    let entry = |key: &str, value: &str| ClientConfigEntry {
+        key: key.to_string(),
+        value: value.to_string(),
+    };
+    CreateClientHttp {
+        labels: Default::default(),
+        max_requests: None,
+        name: named("api"),
+        mount: None,
+        config: vec![
+            entry("endpoint", "https://api.example.com"),
+            entry("timeout_ms", "5000"),
+        ]
+        .into(),
+    }
+}
+
+/// Arms that refuse a 200 answer whose body satisfies `matcher`, with the code `code` takes from
+/// it, after an arm that reads no body.
+fn arms_testing(
+    matcher: &str,
+    code: Option<&str>,
+    reader: HttpResponseReader,
+) -> HttpResponseRules {
+    HttpResponseRules {
+        body: Some(HttpJudgedBody {
+            format: HttpResponseFormat::Json,
+            max_size: match reader {
+                HttpResponseReader::Emitter => Some("64KiB".parse().assured("a valid size")),
+                HttpResponseReader::PollingIngestor => None,
+            },
+        }),
+        arms: vec![
+            HttpResponseArm {
+                statuses: vec![HttpStatusPattern::Hundred(5)],
+                condition: None,
+                outcome: HttpResponseOutcome::Retry,
+            },
+            HttpResponseArm {
+                statuses: vec![HttpStatusPattern::Status(200)],
+                condition: Some(HttpBodyCondition {
+                    matcher: matcher.to_string(),
+                    code: code.map(str::to_string),
+                }),
+                outcome: HttpResponseOutcome::Refused,
+            },
+        ],
+        any: HttpResponseOutcome::Ok,
+    }
+}
+
+/// What the registry says of an emitter whose arms are `responses`.
+fn check_emitter(responses: HttpResponseRules) -> Result<(), Report<RegistryError>> {
+    let (domain, identifier) = (named("default"), named("published"));
+    let client = client_without_an_idle_deadline();
+    let origin = super::validate_http_emitter_client(&domain, &identifier, &client)
+        .assured("the client names an origin and a timeout");
+    let Model::Emitter(mut emitter) = emitter("published", "events", "event_codec", "api") else {
+        panic!("the emitter fixture constructs an emitter model");
+    };
+    *emitter.connector = EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter {
+        mode: HttpRequestPublishingMode::Ack {
+            retry_policy: emitter_retry_policy("250ms", "30s", None),
+        },
+        client: named("api"),
+        method: "POST".to_string(),
+        path: "/events".to_string(),
+        headers: Vec::new(),
+        responses,
+    }));
+    super::validate_http_request_head(&domain, &identifier, &origin, &client, &emitter)
+}
+
+/// What the registry says of an ingestor whose arms are `responses` and whose codec can read each
+/// answer value by value.
+fn check_poll(responses: HttpResponseRules) -> Result<(), Report<RegistryError>> {
+    let polled = HttpRequestIngestor {
+        client: named("api"),
+        method: "GET".to_string(),
+        headers: Vec::new(),
+        max_body_size: None,
+        responses,
+        every: "1s".parse().assured("a valid period"),
+        mode: HttpRequestIngestMode::NoAck,
+        quiesce: nervix_models::IngestQuiesceMode::Suspend,
+    };
+    let codec = CreateCodec {
+        labels: Default::default(),
+        name: named("event_codec"),
+        wire_format: nervix_models::CodecWireFormat::JaqNative {
+            format: nervix_models::CodecJaqFormat::Json,
+            transformations: nervix_models::CodecJaqTransformations {
+                on_ingestion: Some(".".to_string()),
+                on_emitting: None,
+                on_emitting_batch: None,
+            },
+        },
+        schema: named("events"),
+        encoding_rules: Vec::new(),
+    };
+    super::ensure_http_poll_is_valid(
+        &named("default"),
+        &named("polled"),
+        &polled,
+        &client_without_an_idle_deadline(),
+        &codec,
+    )
+}
+
+/// The registry compiles every program an arm writes, for either request, and a refusal names the
+/// clause and the arm above the compile error, which quotes nothing but the program.
+#[test]
+fn a_program_that_does_not_compile_is_refused_by_its_clause_and_arm() {
+    let emitter = HttpResponseReader::Emitter;
+    let ingestor = HttpResponseReader::PollingIngestor;
+    check_emitter(arms_testing(".ok == false", Some(".error"), emitter))
+        .assured("both programs compile");
+    check_poll(arms_testing(".ok == false", Some(".error"), ingestor))
+        .assured("both programs compile");
+    for (matcher, code, clause) in [
+        (".ok ==", Some(".error"), "WHERE JAQ"),
+        (".ok", Some(".error | nope"), "CODE JAQ"),
+    ] {
+        for (checked, refused) in [
+            (
+                check_emitter(arms_testing(matcher, code, emitter)),
+                format!(
+                    "emitter 'published' in domain 'default' cannot run the {clause} program of \
+                     its ON RESPONSE arm 2"
+                ),
+            ),
+            (
+                check_poll(arms_testing(matcher, code, ingestor)),
+                format!(
+                    "ingestor 'polled' in domain 'default' cannot run the {clause} program of its \
+                     ON RESPONSE arm 2"
+                ),
+            ),
+        ] {
+            let error = checked.expect_err("the program does not compile");
+            assert_eq!(error.current_context().to_string(), refused);
+            assert!(
+                error
+                    .downcast_ref::<nervix_jaq::JaqProgramError>()
+                    .is_some(),
+                "{error:?}"
+            );
+        }
+    }
+}
+
+/// Each request is held to the arms its own statement can write: an emitter bounds the body its
+/// arms read, and a polled request's `MAX BODY SIZE` already does.
+#[test]
+fn arms_one_request_writes_are_refused_on_the_other() {
+    let emitter = check_emitter(arms_testing(
+        ".ok",
+        None,
+        HttpResponseReader::PollingIngestor,
+    ))
+    .expect_err("nothing bounds what the emitter reads");
+    assert!(matches!(
+        emitter.current_context(),
+        RegistryError::InvalidHttpEmitterResponseArms { .. }
+    ));
+    assert_eq!(
+        emitter.downcast_ref::<HttpResponseRulesError>(),
+        Some(&HttpResponseRulesError::SizeRequired)
+    );
+    let poll = check_poll(arms_testing(".ok", None, HttpResponseReader::Emitter))
+        .expect_err("the poll is bounded twice");
+    assert!(matches!(
+        poll.current_context(),
+        RegistryError::InvalidHttpIngestorResponseArms { .. }
+    ));
+    assert_eq!(
+        poll.downcast_ref::<HttpResponseRulesError>(),
+        Some(&HttpResponseRulesError::SizeRefused)
+    );
+}
+
+/// Arms that test the body have it read whole, so a codec that would read it value by value no
+/// longer needs the client to bound its silences.
+#[test]
+fn a_poll_needs_an_idle_deadline_only_while_its_answers_are_read_value_by_value() {
+    let by_status = HttpResponseRules::every_status(HttpResponseOutcome::Ok);
+    let refused = check_poll(by_status).expect_err("a silent answer would never end");
+    assert!(matches!(
+        refused.current_context(),
+        RegistryError::InvalidHttpRequestAnswers { .. }
+    ));
+    assert!(
+        format!("{refused:#}").contains("does not set idle_timeout_ms"),
+        "{refused:#}"
+    );
+    check_poll(arms_testing(
+        ".ok == false",
+        None,
+        HttpResponseReader::PollingIngestor,
+    ))
+    .assured("the whole answer ends at timeout_ms");
 }

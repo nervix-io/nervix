@@ -18,8 +18,9 @@ use super::*;
 use crate::{
     ClientConfigEntry, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
     ClientConfigSchemaError, ClientConfigValue, ClientPooling, ConnectorOutcome, CreateClientKafka,
-    EmitterEntityKind, EmitterPublishingModeKind, IngestDeliveryKind, IngestQuiesceKind,
-    IngestorEntityKind,
+    EmitterEntityCapabilities, EmitterEntityKind, EmitterPublishingModeKind, IngestDeliveryKind,
+    IngestQuiesceKind, IngestorEntityCapabilities, IngestorEntityKind, KafkaEmitterEntity,
+    KafkaIngestorEntity, defined_names,
 };
 
 /// The keys Nervix sets on every Kafka consumer or producer it runs.
@@ -78,8 +79,9 @@ fn the_kafka_outcome_table_is_its_sections_in_order() {
 
 #[test]
 fn topic_declarations_match_the_replayable_log_and_its_producer() {
-    let ingest = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic).capabilities();
-    let emit = EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic));
 
     assert_eq!(
         ingest.delivery,
@@ -122,8 +124,9 @@ fn topic_declarations_match_the_replayable_log_and_its_producer() {
 
 #[test]
 fn both_topic_directions_share_the_topic_rule_and_the_client() {
-    let ingest = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic).capabilities();
-    let emit = EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic));
     let topic = Some(LocatorDeclaration {
         keywords: "TOPIC",
         name: LocatorName::External(KafkaTopicName::DECLARATION),
@@ -148,8 +151,9 @@ fn both_topic_directions_share_the_topic_rule_and_the_client() {
 
 #[test]
 fn records_carry_ordered_repeated_headers_and_their_log_position() {
-    let ingest = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic).capabilities();
-    let emit = EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic));
     let ordered = HeaderModel::exact(HeaderLayout::OrderedRepeats);
     let read = ingest
         .headers
@@ -185,12 +189,17 @@ fn records_carry_ordered_repeated_headers_and_their_log_position() {
             EnvelopeClauseKind::Timestamp,
         ]
     );
-    assert!(emit.properties.is_empty());
+    assert!(
+        defined_names(ConnectorKind::Kafka)
+            .properties_for(EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic))
+            .is_empty()
+    );
 }
 
 #[test]
 fn offsets_belong_to_the_domain_or_to_a_named_consumer_group() {
-    let ingest = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic));
     let [offsets, instances] = ingest.options else {
         panic!("a Kafka topic ingestor declares its offset ownership and its instances");
     };
@@ -213,17 +222,101 @@ fn offsets_belong_to_the_domain_or_to_a_named_consumer_group() {
     }
 }
 
+/// A topic ingestor of `topic` whose offsets `offset_mode` owns, running as `instances`.
+fn topic_ingestor(
+    offset_mode: KafkaOffsetMode,
+    instances: crate::IngestorInstances,
+) -> KafkaTopicIngestor {
+    KafkaTopicIngestor {
+        client: ClientName::parse("broker").assured("the fixture name is valid"),
+        topic: KafkaTopicName::parse("orders").assured("the fixture name is valid"),
+        offset_mode,
+        instances,
+        mode: KafkaIngestMode::NoAck,
+        rate_limits: crate::RateLimits::NONE,
+        quiesce: IngestQuiesceMode::Suspend,
+    }
+}
+
+/// The offsets a consumer group named `readers` owns, starting at `start_at`.
+fn group_offsets(start_at: IngestStartPosition) -> KafkaOffsetMode {
+    KafkaOffsetMode::ConsumerGroup {
+        group: KafkaConsumerGroupName::parse("readers").assured("the fixture name is valid"),
+        start_at,
+    }
+}
+
+/// Each instance of `INSTANCES PER TRANSPORT PARTITION` owns the offsets of the partitions dealt
+/// to it, so the declaration requires the domain's offsets for that form and nothing for a count.
+/// An ingestor names the `OFFSET BY` choice it makes as the option declares it, and the
+/// vocabulary refuses the form beside every consumer group, naming the choice the statement makes.
+#[rstest]
+#[case::domain(KafkaOffsetMode::Domain, None)]
+#[case::group_from_earliest(
+    group_offsets(IngestStartPosition::Earliest),
+    Some(
+        "KAFKA TOPIC ingestors write INSTANCES PER TRANSPORT PARTITION only with OFFSET BY \
+         DOMAIN; the statement writes OFFSET BY CONSUMER GROUP START AT EARLIEST"
+    )
+)]
+#[case::group_from_latest(
+    group_offsets(IngestStartPosition::Latest),
+    Some(
+        "KAFKA TOPIC ingestors write INSTANCES PER TRANSPORT PARTITION only with OFFSET BY \
+         DOMAIN; the statement writes OFFSET BY CONSUMER GROUP START AT LATEST"
+    )
+)]
+fn transport_partition_instances_require_the_domains_offsets(
+    #[case] offset_mode: KafkaOffsetMode,
+    #[case] refusal: Option<&str>,
+) {
+    let declared = KafkaTopicIngestor::CAPABILITIES;
+    assert_eq!(
+        declared.instancing,
+        crate::IngestorInstancingCapability::PerTransportPartition {
+            requires: &[ChoiceRequirement {
+                option: "OFFSET BY",
+                choices: &["DOMAIN"],
+            }],
+            competing_requires: &[],
+        }
+    );
+    let Some(offsets) = declared.option("OFFSET BY") else {
+        panic!("a Kafka topic ingestor declares its offset ownership");
+    };
+    assert!(offsets.choice(offset_mode.choice()).is_some());
+
+    let counted = topic_ingestor(offset_mode.clone(), crate::IngestorInstances::ONE);
+    assert_eq!(counted.chosen("OFFSET BY"), Some(offset_mode.choice()));
+    assert_eq!(counted.chosen("INSTANCES"), Some("<count>"));
+    assert_eq!(counted.unmet_instancing(), None);
+
+    let following = topic_ingestor(offset_mode, crate::IngestorInstances::PerTransportPartition);
+    assert_eq!(
+        following.chosen("INSTANCES"),
+        Some("PER TRANSPORT PARTITION")
+    );
+    assert_eq!(
+        following
+            .unmet_instancing()
+            .map(|unmet| unmet.to_string())
+            .as_deref(),
+        refusal
+    );
+}
+
 #[test]
 fn batching_is_optional_and_bounded_by_what_the_producer_learns() {
-    let emit = EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic).capabilities();
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic));
 
     assert_eq!(emit.batch, EmitterBatchLegality::Optional { maximum: None });
 }
 
 #[test]
 fn no_client_deadline_key_bounds_a_kafka_wait() {
-    let ingest = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic).capabilities();
-    let emit = EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic));
 
     assert!(ingest.bounds.deadline_keys().is_empty());
     assert!(emit.bounds.deadline_keys().is_empty());

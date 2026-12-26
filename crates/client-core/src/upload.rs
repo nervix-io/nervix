@@ -7,14 +7,17 @@
 //! - **Must not know.** How the server installs a resource.
 
 use std::{
-    io::Read as _,
+    future::Future,
+    io::{Read as _, Write as _},
     num::{NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
 };
 
 use arch_into::ArchInto as _;
+use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
-use meticulous::{OptionExt as _, ResultExt as _};
+use futures_util::{sink, stream};
+use meticulous::ResultExt as _;
 use nervix_client_wire::{
     RequestId, SessionLimits, UploadChunk, UploadDisposition, UploadFrame, UploadReply,
     UploadReplyFrame, UploadStart, VerifiedFrame, WireEncodeError, grpc::UPLOAD_RESOURCE_PATH,
@@ -23,11 +26,9 @@ use nervix_models::{DomainName, ResourceName, ResourceUploadIdentity};
 use nervix_primitives::{stream::wrappers::ReceiverStream, sync::mpsc, time::uuid_v7};
 use nervix_recovery::Reported as _;
 use tempfile::TempPath;
-use tokio::{
-    fs::File,
-    io::{AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
-};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio_tar::{Builder as AsyncTarBuilder, EntryType, Header, HeaderMode};
+use tokio_util::io::{CopyToBytes, SinkWriter, StreamReader};
 use tonic::{Request, Response, Status, codegen::http::uri::PathAndQuery, transport::Channel};
 use tracing::debug;
 
@@ -38,6 +39,7 @@ use crate::{
     connection::GrpcConnector,
     error::{ClientError, RequestKind},
     outcome::{CommandOutcome, ResourceUploadOutcome, Routing},
+    poison::Poison,
 };
 
 /// Archive bytes one upload frame carries.
@@ -118,11 +120,17 @@ impl Client {
             nervix_primitives::time::timeout(self.inner.connector.retry_timeout(), async {
                 // How many calls the upload opened, the one under way included.
                 let mut calls = NonZeroU32::MIN;
+                let mut next_call = Some(calls);
                 let mut next_limits = None;
                 let routing_attempts = self.inner.connector.capabilities().routing_attempts();
-                for attempt in 0..routing_attempts.get() {
+                let mut attempts = 0..routing_attempts.get();
+                while let Some(attempt) = attempts.next() {
                     nervix_primitives::task::consume_budget().await;
-                    calls = Self::upload_calls_opened(attempt);
+                    let Some(opening) = next_call else {
+                        return Err(Report::new(ClientError::RetryDeadline));
+                    };
+                    calls = opening;
+                    next_call = calls.checked_add(1);
                     let start = UploadStart {
                         request_id: UPLOAD_REQUEST_ID,
                         domain: domain.clone(),
@@ -130,12 +138,17 @@ impl Client {
                         upload_identity: upload_identity.clone(),
                         total_bytes: archive.total_bytes,
                     };
-                    let reader = ArchiveReader::open(archive.path.to_path_buf())
+                    let reader = UploadFile::open(archive.path.to_path_buf())
                         .await
                         .change_context(ClientError::BuildUploadArchive)?;
-                    let (channel, session_limits) = {
+                    let (channel, session_limits, mut leadership) = {
                         let exchange = self.inner.exchange.lock().await;
-                        (exchange.channel.clone(), exchange.requests.limits)
+                        let leadership = exchange.observe_leader_retry();
+                        (
+                            exchange.channel.clone(),
+                            exchange.requests.limits,
+                            leadership,
+                        )
                     };
                     let stream = UploadAttempt {
                         channel,
@@ -148,7 +161,11 @@ impl Client {
                         "Bounds the wait by the operation's deadline",
                         nervix_primitives::time::timeout(
                             self.inner.connector.request_timeout(),
-                            stream.send(&self.inner.connector, on_progress.clone()),
+                            stream.send(
+                                &self.inner.connector,
+                                &self.inner.events.emitters.poison,
+                                on_progress.clone(),
+                            ),
                         )
                     )
                     .await;
@@ -213,9 +230,17 @@ impl Client {
                             self.follow_leader(leader, RecoveryDeadline::RetryBudget)
                                 .await?;
                         }
-                        Routing::AwaitElection
-                            if self.await_retry(attempt, routing_attempts).await =>
+                        Routing::AwaitLeader(cause)
+                            if leadership
+                                .resume(
+                                    self,
+                                    RecoveryDeadline::RetryBudget,
+                                    RecoveryMode::IfClosed,
+                                    cause,
+                                )
+                                .await? =>
                         {
+                            attempts.start = attempt;
                             debug!(
                                 upload_identity = %upload_identity,
                                 calls = calls.get(),
@@ -299,14 +324,6 @@ impl Client {
             calls,
         ))
     }
-
-    /// How many calls an upload has opened once it opened the call of its zero-based `attempt`.
-    fn upload_calls_opened(attempt: u32) -> NonZeroU32 {
-        NonZeroU32::MIN.checked_add(attempt).assured(
-            "an upload numbers its attempts below its routing attempts, a `NonZeroU32`, so \
-             counting this one as well stays within u32",
-        )
-    }
 }
 
 /// A directory's deterministic archive, written once to a temporary file and streamed from it on
@@ -325,19 +342,15 @@ impl UploadArchive {
         let path = tempfile::NamedTempFile::new()
             .change_context(ClientError::BuildUploadArchive)?
             .into_temp_path();
-        let file = File::create(&path)
+        let file = UploadFile::create(path.to_path_buf())
             .await
             .change_context(ClientError::BuildUploadArchive)?;
-        Self::write(
-            &directory,
-            BufWriter::with_capacity(ARCHIVE_BUFFER_BYTES, file),
-        )
-        .await
-        .change_context(ClientError::BuildUploadArchive)?;
-        let length = tokio::fs::metadata(&path)
+        Self::write(&directory, file.into_writer())
             .await
-            .change_context(ClientError::BuildUploadArchive)?
-            .len();
+            .change_context(ClientError::BuildUploadArchive)?;
+        let length = UploadFile::length(path.to_path_buf())
+            .await
+            .change_context(ClientError::BuildUploadArchive)?;
         let Some(total_bytes) = NonZeroU64::new(length) else {
             return Err(Report::new(ClientError::BuildUploadArchive));
         };
@@ -382,9 +395,10 @@ impl UploadArchive {
                     header.set_mode(0o644);
                     header.set_entry_type(EntryType::Regular);
                     header.set_cksum();
-                    let file = File::open(&full_path).await?;
-                    let reader = BufReader::with_capacity(ARCHIVE_BUFFER_BYTES, file);
-                    builder.append_data(&mut header, &relative, reader).await?;
+                    let file = UploadFile::open(full_path).await?;
+                    builder
+                        .append_data(&mut header, &relative, file.into_reader(size))
+                        .await?;
                 }
             }
         }
@@ -445,55 +459,142 @@ struct UploadAttempt {
     channel: Channel,
     limits: SessionLimits,
     start: UploadStart,
-    archive: ArchiveReader,
+    archive: UploadFile,
 }
 
-/// One attempt's archive, read from its start to its end.
+/// A file of an upload, used from its start to its end: one the archive takes in, the archive while
+/// it is written, or the archive an attempt streams.
 ///
-/// The client is not a node and has no executor, so it reads on its own process's blocking pool,
-/// one job per chunk, never on an async worker. Each job goes through the primitive boundary rather
-/// than Tokio's file API. Under Turmoil the boundary runs the job on the simulated host, so the read
-/// finishes inside the scheduler step that awaits it. A read that finished on a real thread would
-/// land between the connection's writes at a moment no seed chooses, and so decide how many
-/// simulated TCP segments carry the archive; each segment draws its latency from the seed, so one
-/// more or one fewer moves every later delay of the run.
-struct ArchiveReader {
+/// The client is not a node and has no executor, so it works on files on its own process's blocking
+/// pool, one job per buffer, never on an async worker. Each job goes through the primitive boundary
+/// rather than Tokio's file API. Under Turmoil the boundary runs the job on the simulated host, so
+/// it finishes inside the scheduler step that awaits it. A job that finished on a real thread would
+/// wake the host at a moment no seed chooses. Each packet draws its latency from the seed, so either
+/// of two consequences would move every later delay of the run:
+///
+/// - A read between the connection's writes decides how many simulated TCP segments carry the
+///   archive.
+/// - Each wake-up is one more look of the host's scheduler for work. Once in 31 looks Tokio's takes
+///   a wake-up from outside its runtime before its own tasks, so one look more or fewer can, long
+///   after the upload, let the host read a packet before it sends one instead of after.
+struct UploadFile {
     file: std::fs::File,
 }
 
-/// What one read of an archive returns: the reader and buffer it took, and how many bytes of the
-/// buffer it filled, zero at the end of the archive.
-struct ArchiveRead {
-    reader: ArchiveReader,
+/// What one read of a file returns: the file and buffer it took, and how many bytes of the buffer it
+/// filled, zero at the end of the file.
+struct UploadFileRead {
+    file: UploadFile,
     buffer: Vec<u8>,
     filled: usize,
 }
 
-impl ArchiveReader {
+/// A file's next bytes, at most one archive buffer of them, and the file when more may follow.
+struct UploadFilePiece {
+    bytes: Bytes,
+    rest: Option<UploadFile>,
+}
+
+impl UploadFile {
     async fn open(path: PathBuf) -> std::io::Result<Self> {
-        let opening = nervix_primitives::task::spawn_blocking(move || std::fs::File::open(path));
-        match opening.await {
-            Ok(Ok(file)) => Ok(Self { file }),
-            Ok(Err(error)) => Err(error),
-            Err(error) => Err(std::io::Error::other(error)),
-        }
+        let file = Self::job(move || std::fs::File::open(path)).await?;
+        Ok(Self { file })
     }
 
-    /// Reads the archive's next bytes into `buffer`.
-    async fn read(self, mut buffer: Vec<u8>) -> std::io::Result<ArchiveRead> {
-        let reading =
-            nervix_primitives::task::spawn_blocking(move || -> std::io::Result<ArchiveRead> {
-                let Self { mut file } = self;
-                let filled = file.read(&mut buffer)?;
-                Ok(ArchiveRead {
-                    reader: Self { file },
-                    buffer,
-                    filled,
-                })
-            });
-        match reading.await {
-            Ok(read) => read,
-            Err(error) => Err(std::io::Error::other(error)),
+    async fn create(path: PathBuf) -> std::io::Result<Self> {
+        let file = Self::job(move || std::fs::File::create(path)).await?;
+        Ok(Self { file })
+    }
+
+    async fn length(path: PathBuf) -> std::io::Result<u64> {
+        let metadata = Self::job(move || std::fs::metadata(path)).await?;
+        Ok(metadata.len())
+    }
+
+    /// Reads the file's next bytes into `buffer`.
+    async fn read(self, mut buffer: Vec<u8>) -> std::io::Result<UploadFileRead> {
+        Self::job(move || {
+            let Self { mut file } = self;
+            let filled = file.read(&mut buffer)?;
+            Ok(UploadFileRead {
+                file: Self { file },
+                buffer,
+                filled,
+            })
+        })
+        .await
+    }
+
+    /// Writes `piece` after what the file already holds.
+    fn append(self, piece: Bytes) -> impl Future<Output = std::io::Result<Self>> {
+        Self::job(move || {
+            let Self { mut file } = self;
+            file.write_all(&piece)?;
+            Ok(Self { file })
+        })
+    }
+
+    /// Reads the file's next archive buffer into an allocation that starts at `capacity` bytes. A
+    /// read that leaves the buffer short met the file's end, so no further job has to find it.
+    async fn read_piece(self, capacity: usize) -> std::io::Result<UploadFilePiece> {
+        Self::job(move || {
+            let Self { mut file } = self;
+            let mut bytes = Vec::with_capacity(capacity);
+            (&mut file)
+                .take(ARCHIVE_BUFFER_BYTES.arch_into())
+                .read_to_end(&mut bytes)?;
+            let mut rest = None;
+            if bytes.len() == ARCHIVE_BUFFER_BYTES {
+                rest = Some(Self { file });
+            }
+            Ok(UploadFilePiece {
+                bytes: Bytes::from(bytes),
+                rest,
+            })
+        })
+        .await
+    }
+
+    /// The file from here to its end, read one archive buffer at a time. The `listed` size only
+    /// sizes the buffers: a file that has changed since its directory was listed is read as it is.
+    fn into_reader(self, listed: u64) -> impl AsyncRead + Unpin + Send + Sync {
+        let capacity = match usize::try_from(listed) {
+            Ok(listed) => listed.min(ARCHIVE_BUFFER_BYTES),
+            Err(_) => ARCHIVE_BUFFER_BYTES,
+        };
+        let pieces = stream::try_unfold(Some(self), move |rest| async move {
+            let Some(file) = rest else {
+                return Ok::<_, std::io::Error>(None);
+            };
+            let piece = file.read_piece(capacity).await?;
+            Ok(Some((piece.bytes, piece.rest)))
+        });
+        StreamReader::new(Box::pin(pieces))
+    }
+
+    /// Writes to the end of the file, one buffer at a time. The next buffer fills while the one
+    /// before it is written, and only the shutdown waits for the last.
+    fn into_writer(self) -> impl AsyncWrite + Unpin + Send + Sync {
+        let pieces = sink::unfold(self, Self::append);
+        BufWriter::with_capacity(
+            ARCHIVE_BUFFER_BYTES,
+            SinkWriter::new(CopyToBytes::new(Box::pin(pieces))),
+        )
+    }
+
+    /// Runs `work` on the blocking pool, from this call on rather than once its result is awaited.
+    fn job<T>(
+        work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+    ) -> impl Future<Output = std::io::Result<T>>
+    where
+        T: Send + 'static,
+    {
+        let running = nervix_primitives::task::spawn_blocking(work);
+        async move {
+            match running.await {
+                Ok(done) => done,
+                Err(cancelled) => Err(std::io::Error::other(cancelled)),
+            }
         }
     }
 }
@@ -509,6 +610,7 @@ impl UploadAttempt {
     async fn send(
         self,
         connector: &GrpcConnector,
+        poison: &Poison,
         on_progress: impl Fn(u64) + Send + Sync + 'static,
     ) -> Result<Response<VerifiedFrame<UploadReplyFrame>>, UploadSendFailure> {
         let Self {
@@ -528,7 +630,7 @@ impl UploadAttempt {
         let mut request = Request::new(ReceiverStream::new(outbound));
         connector.authorize(&mut request);
         let start = start.encode(&limits).map_err(UploadSendFailure::Encode)?;
-        nervix_primitives::task::spawn(async move {
+        poison.spawn("a resource upload's feeder", async move {
             if frames.send(start).await.is_err() {
                 // The call ended before it took the start frame, and its status says why.
                 return;
@@ -545,7 +647,7 @@ impl UploadAttempt {
                         return;
                     }
                 };
-                archive = read.reader;
+                archive = read.file;
                 buffer = read.buffer;
                 if read.filled == 0 {
                     break;

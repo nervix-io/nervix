@@ -13,19 +13,26 @@
     )
 )]
 
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, time::Duration};
 
-#[cfg(feature = "shuttle")]
 use meticulous::ResultExt as _;
 use nervix_models::{
     InferencerTensorElementType, InferencerTensorRepresentation, InferencerTensorSchema,
 };
+use nervix_primitives::time::{sleep, timeout};
 
 use super::*;
-use crate::registry::InferencerStatePortPlan;
+use crate::{
+    registry::InferencerStatePortPlan,
+    runtime::{
+        PersistedRuntimeStateEntry, Runtime, RuntimeState, RuntimeStatePlacement,
+        ScheduledStateAssignment, ScheduledStateIdentity,
+        published_generation::PublishedGenerations, state_replication::routing::ReplicatedState,
+        test_fixtures::string_branch_key,
+    },
+};
 
-/// The metrics a carried state of the Shuttle checks tracks its bytes in.
-#[cfg(feature = "shuttle")]
+/// The metrics a carried state of these tests tracks its bytes in.
 fn state_metrics() -> crate::metrics::InferencerStateMetrics {
     let metrics = crate::metrics::RuntimeMetrics::default();
     let domain = "inference_tests"
@@ -55,13 +62,10 @@ fn schema(dimensions: &[u32]) -> InferencerTensorSchema {
 #[cfg(feature = "shuttle")]
 #[test]
 fn shuttle_a_forced_inferencer_publication_holds_every_row_acknowledged_before_the_cut() {
-    use meticulous::{OptionExt as _, ResultExt as _};
+    use meticulous::OptionExt as _;
     use nervix_primitives::sync::{mpsc, oneshot, watch};
 
-    use crate::runtime::{
-        CapturedInferencer, RuntimeState, RuntimeStatePlacement,
-        inferencer_state::ReplicatedInferencerState, published_generation::PublishedGenerations,
-    };
+    use crate::runtime::{CapturedInferencer, inferencer_state::ReplicatedInferencerState};
 
     let tensors = [vec![1.0, 10.0], vec![3.0, 30.0]].map(|values| {
         Arc::new(NativeGeneration::from_successors(vec![
@@ -74,6 +78,7 @@ fn shuttle_a_forced_inferencer_publication_holds_every_row_acknowledged_before_t
         let tensors = tensors.clone();
         shuttle::future::block_on(async move {
             let placement = RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 domain: nervix_models::DomainName::parse("inference").assured("a valid domain"),
                 state: RuntimeState::Inferencer {
                     schema: nervix_models::SchemaFingerprint::from_digest([7; 32]),
@@ -237,6 +242,8 @@ fn bolero_native_snapshot_projection_preserves_tensor_shapes_and_float_bits() {
                 bytes_per_branch: u64::try_from(values.len() * size_of::<f32>())
                     .expect("the bounded tensor fits"),
                 bindings: vec![InferencerStatePortPlan {
+                    field: nervix_models::FieldName::parse("total").expect("a fixture field"),
+                    sensitive: false,
                     input: "state_in".into(),
                     output: "state_out".into(),
                     schema: tensor_schema,
@@ -298,6 +305,7 @@ fn shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_
         let second = second.clone();
         shuttle::future::block_on(async move {
             let placement = RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 domain: nervix_models::DomainName::parse("inference").expect("valid domain"),
                 state: RuntimeState::Inferencer {
                     schema: SchemaFingerprint::from_digest([7; 32]),
@@ -401,6 +409,402 @@ fn shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_
             branch.await.expect("the modeled branch finishes");
         });
     });
+}
+
+/// The lifetime whose tensors `saved` restores, or nothing when the copy says that none is left.
+async fn restored_lifetime(
+    saved: PersistedRuntimeStateEntry,
+    placement: &RuntimeStatePlacement,
+    plan: &InferencerStatePlan,
+    executor: &Executor,
+) -> Option<u64> {
+    let reservation = executor
+        .reserve(MemoryClass::Bulk, 64 * 1024)
+        .await
+        .expect("a copy of two values fits its grant");
+    let restored = ReplicatedInferencerState::new(
+        placement.clone(),
+        Some((saved, reservation)),
+        plan,
+        executor,
+    )
+    .await
+    .expect("the saved copy restores");
+    let published = restored.generations.load();
+    published.value.as_ref().map(|carried| carried.incarnation)
+}
+
+/// A key's claimant had acme's branch released, and the branch's partition then removed it. The
+/// branch's task ended at its release, so its former unit empties the tensors it kept for the
+/// claimant: they leave the node's replication route and its state store, and beta keeps its own.
+#[nervix_primitives::test]
+async fn a_released_branch_its_partition_removes_leaves_no_tensors() {
+    const LIFETIME: u64 = 3;
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let database = fjall::Database::builder(directory.path())
+        .open()
+        .expect("a new state directory opens");
+    let runtime = Runtime::with_persistence(Some(database), Duration::from_secs(3_600))
+        .expect("a runtime opens an empty state store");
+    let store = runtime
+        .inner
+        .state_store
+        .clone()
+        .expect("the runtime has a state store");
+    let plan = InferencerStatePlan {
+        bytes_per_branch: 8,
+        bindings: vec![InferencerStatePortPlan {
+            field: nervix_models::FieldName::parse("total").expect("a fixture field"),
+            sensitive: false,
+            input: "state_in".into(),
+            output: "state_out".into(),
+            schema: schema(&[2]),
+            elements: 2,
+            initial: InferencerStateInitial::Zeros,
+        }],
+    };
+    let domain = nervix_models::DomainName::parse("inference").expect("a valid domain");
+    let processor = nervix_models::ModelName::parse("running").expect("a valid model name");
+    let unit = nervix_models::Unit::partition(3);
+    let schema = nervix_models::SchemaFingerprint::from_digest([7; 32]);
+    let model = nervix_models::InferencerModelFingerprint::from_digest([9; 32]);
+    // A route is installed only for a unit whose state assignment this node holds.
+    runtime.publish_unit_state_assignment(
+        nervix_models::DomainNodeUnitRef::new(
+            nervix_models::DomainNodeRef::node_in(
+                domain.clone(),
+                nervix_models::ModelKind::Inferencer,
+                processor.clone(),
+            ),
+            unit,
+        ),
+        ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+            identity: ScheduledStateIdentity {
+                schema_fingerprint: schema,
+                inferencer_model: Some(model),
+                wasm_state_generations: None,
+            },
+            checkpoint_owners: None,
+        },
+    );
+    let placed = |key: &str| RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+        domain: domain.clone(),
+        state: RuntimeState::Inferencer { schema, model },
+        kind: nervix_models::ModelKind::Inferencer,
+        identifier: processor.clone(),
+        unit,
+        branch_key: string_branch_key("tenant", key),
+    };
+    let released = placed("acme");
+    let living = placed("beta");
+    for placement in [&released, &living] {
+        let tensors = NativeGeneration::from_successors(vec![
+            Tensor::<f32>::from_array(([2], vec![1.0, 10.0]))
+                .expect("the bounded native tensor builds")
+                .into_dyn(),
+        ]);
+        let state = Arc::new(ReplicatedInferencerState::from_generations(
+            placement.clone(),
+            PublishedGenerations::restored(0, None),
+        ));
+        state.publish(Some(InferencerGeneration::new(
+            LIFETIME,
+            Arc::new(tensors),
+            plan.snapshot_bytes()
+                .expect("the bounded plan has a snapshot size"),
+        )));
+        state
+            .persist_published(&store, runtime.executor(), &runtime.inner.snapshot_staging)
+            .await
+            .expect("a branch saves its tensors");
+        runtime.publish_state_replication_route(placement, ReplicatedState::Inferencer(state));
+    }
+    let saved = |placement: &RuntimeStatePlacement| {
+        store
+            .latest_snapshot(placement)
+            .expect("the store reads its own copy")
+            .expect("every branch of the test saved a copy")
+    };
+    let kept = saved(&released);
+    let kept_revision = kept.lsm;
+    assert_eq!(
+        restored_lifetime(kept, &released, &plan, runtime.executor()).await,
+        Some(LIFETIME)
+    );
+
+    let routing = &runtime.inner.state_replication_routing;
+    assert!(
+        routing.inferencer(&released).is_some() && routing.inferencer(&living).is_some(),
+        "both branches' tensors are routed before the removal"
+    );
+
+    runtime.withdraw_released_branch_state(&released);
+
+    assert!(
+        routing.inferencer(&released).is_none(),
+        "the node still answers for a removed branch's tensors"
+    );
+    assert!(routing.inferencer(&living).is_some());
+    let left = timeout(Duration::from_secs(30), async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let left = saved(&released);
+            if left.lsm > kept_revision {
+                return left;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the empty copy follows the removal");
+    assert_eq!(
+        restored_lifetime(left, &released, &plan, runtime.executor()).await,
+        None,
+        "the state store keeps a removed branch's tensors"
+    );
+    assert_eq!(
+        restored_lifetime(saved(&living), &living, &plan, runtime.executor()).await,
+        Some(LIFETIME),
+        "a branch that lives on keeps its tensors"
+    );
+}
+
+/// The plan of one carried field `total` of two values, which starts at zeros.
+fn running_total_plan() -> InferencerStatePlan {
+    InferencerStatePlan {
+        bytes_per_branch: 8,
+        bindings: vec![InferencerStatePortPlan {
+            field: nervix_models::FieldName::parse("total").expect("a fixture field"),
+            sensitive: false,
+            input: "state_in".into(),
+            output: "state_out".into(),
+            schema: schema(&[2]),
+            elements: 2,
+            initial: InferencerStateInitial::Zeros,
+        }],
+    }
+}
+
+/// `plan` prepared as an inferencer prepares its `STATE`, with its zeros held on `line`.
+fn prepared_state(plan: InferencerStatePlan, line: &HeldLine) -> PreparedState {
+    let zeros = Tensor::<f32>::from_array(([2], vec![0.0, 0.0]))
+        .expect("the bounded native tensor builds")
+        .into_dyn();
+    PreparedState {
+        initial: Arc::new(PreparedInitial::new(
+            vec![zeros],
+            line,
+            plan.bytes_per_branch,
+        )),
+        plan,
+    }
+}
+
+/// Where the branch of `key` keeps the tensors of the test inferencer.
+fn carried_placement(key: &str) -> RuntimeStatePlacement {
+    RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+        domain: nervix_models::DomainName::parse("inference").expect("a valid domain"),
+        state: RuntimeState::Inferencer {
+            schema: nervix_models::SchemaFingerprint::from_digest([7; 32]),
+            model: nervix_models::InferencerModelFingerprint::from_digest([9; 32]),
+        },
+        kind: nervix_models::ModelKind::Inferencer,
+        identifier: nervix_models::ModelName::parse("running").expect("a valid model name"),
+        unit: nervix_models::Unit::SINGLE,
+        branch_key: string_branch_key("tenant", key),
+    }
+}
+
+/// The tensors a branch of the lifetime `incarnation` carries, every value `value`.
+fn carried_by(incarnation: u64, value: f32, plan: &InferencerStatePlan) -> InferencerGeneration {
+    let tensor = Tensor::<f32>::from_array(([2], vec![value; 2]))
+        .expect("the bounded native tensor builds")
+        .into_dyn();
+    InferencerGeneration::new(
+        incarnation,
+        Arc::new(NativeGeneration::from_successors(vec![tensor])),
+        plan.snapshot_bytes()
+            .expect("the bounded plan has a snapshot size"),
+    )
+}
+
+/// The lifetime and the values of the tensors `publication` holds, or nothing when it holds none.
+fn published_tensors(publication: &ReplicatedInferencerState) -> Option<(u64, Vec<f32>)> {
+    let published = publication.generations.load();
+    let carried = published.value.as_ref()?;
+    let (_, values) = carried
+        .generation
+        .tensor(0)
+        .expect("a carried generation holds its one tensor");
+    Some((carried.incarnation, values.to_vec()))
+}
+
+/// A crash can leave a unit's branch list older than the tensors acme's present lifetime saved, so
+/// the unit restores the lifetime that the present one replaced. Opening that former lifetime, a
+/// checkpoint of it and its removal all leave the present lifetime's tensors as they are, and
+/// acme's present branch continues from them.
+#[test]
+fn a_stale_lifetime_leaves_the_present_lifetimes_tensors_alone() {
+    const REPLACED: u64 = 4;
+    const PRESENT: u64 = 5;
+    let executor = Executor::default();
+    let line = executor
+        .held_memory()
+        .line(nervix_models::HeldMemoryHolder::State);
+    let plan = running_total_plan();
+    let snapshot_bytes = plan
+        .snapshot_bytes()
+        .expect("the bounded plan has a snapshot size");
+    let prepared = prepared_state(plan, &line);
+    let publication = Arc::new(ReplicatedInferencerState::from_generations(
+        carried_placement("acme"),
+        PublishedGenerations::restored(0, None),
+    ));
+    publication.publish(Some(carried_by(PRESENT, 7.0, &prepared.plan)));
+    let saved = publication.generations.load().revision;
+
+    let stale = CarriedState::restore(
+        publication.clone(),
+        &prepared,
+        REPLACED,
+        snapshot_bytes,
+        state_metrics(),
+    );
+    stale.checkpoint();
+    stale.evict();
+
+    assert_eq!(
+        publication.generations.load().revision,
+        saved,
+        "the former lifetime published over the present lifetime's tensors"
+    );
+    assert_eq!(
+        published_tensors(&publication),
+        Some((PRESENT, vec![7.0, 7.0]))
+    );
+    let present = CarriedState::restore(
+        publication,
+        &prepared,
+        PRESENT,
+        snapshot_bytes,
+        state_metrics(),
+    );
+    let generation = present.generation();
+    let (_, values) = generation
+        .tensor(0)
+        .expect("a carried generation holds its one tensor");
+    assert_eq!(
+        values,
+        &[7.0, 7.0],
+        "acme's present branch started over instead of continuing"
+    );
+}
+
+/// A branch never reads the tensors an earlier lifetime of its key left: it withdraws them as it
+/// opens its state. And a branch the partition removes takes its own tensors with it.
+#[test]
+fn an_earlier_lifetimes_tensors_are_withdrawn_and_a_removed_branch_takes_its_own() {
+    const EARLIER: u64 = 3;
+    const LIFETIME: u64 = 5;
+    let executor = Executor::default();
+    let line = executor
+        .held_memory()
+        .line(nervix_models::HeldMemoryHolder::State);
+    let plan = running_total_plan();
+    let snapshot_bytes = plan
+        .snapshot_bytes()
+        .expect("the bounded plan has a snapshot size");
+    let prepared = prepared_state(plan, &line);
+    let publication = Arc::new(ReplicatedInferencerState::from_generations(
+        carried_placement("acme"),
+        PublishedGenerations::restored(0, None),
+    ));
+    publication.publish(Some(carried_by(EARLIER, 3.0, &prepared.plan)));
+
+    let branch = CarriedState::restore(
+        publication.clone(),
+        &prepared,
+        LIFETIME,
+        snapshot_bytes,
+        state_metrics(),
+    );
+    assert_eq!(
+        published_tensors(&publication),
+        None,
+        "the earlier lifetime's tensors are still published"
+    );
+    branch.publish();
+    assert_eq!(
+        published_tensors(&publication),
+        Some((LIFETIME, vec![0.0, 0.0]))
+    );
+    branch.evict();
+    assert_eq!(
+        published_tensors(&publication),
+        None,
+        "a removed branch's tensors outlive it"
+    );
+}
+
+/// A partition that lost its list of branches numbers them anew, so a branch built for a key
+/// withdraws the tensors any other lifetime of the key published, a later number included. It
+/// keeps what its own lifetime published, as acme's present branch does when a unit restored from
+/// a stale list builds it again.
+#[test]
+fn a_branch_built_for_a_key_withdraws_every_other_lifetimes_tensors_and_keeps_its_own() {
+    const RENUMBERED: u64 = 4;
+    const ENDED: u64 = 7;
+    const PRESENT: u64 = 5;
+    let executor = Executor::default();
+    let line = executor
+        .held_memory()
+        .line(nervix_models::HeldMemoryHolder::State);
+    let plan = running_total_plan();
+    let snapshot_bytes = plan
+        .snapshot_bytes()
+        .expect("the bounded plan has a snapshot size");
+    let prepared = prepared_state(plan, &line);
+    let publication = Arc::new(ReplicatedInferencerState::from_generations(
+        carried_placement("acme"),
+        PublishedGenerations::restored(0, None),
+    ));
+    publication.publish(Some(carried_by(ENDED, 7.0, &prepared.plan)));
+
+    let created = CarriedState::restore(
+        publication.clone(),
+        &prepared,
+        RENUMBERED,
+        snapshot_bytes,
+        state_metrics(),
+    );
+    assert_eq!(
+        published_tensors(&publication),
+        Some((ENDED, vec![7.0, 7.0]))
+    );
+    created.begin();
+    assert_eq!(
+        published_tensors(&publication),
+        None,
+        "a created branch left the tensors of a lifetime that has ended"
+    );
+
+    publication.publish(Some(carried_by(PRESENT, 5.0, &prepared.plan)));
+    let present = CarriedState::restore(
+        publication.clone(),
+        &prepared,
+        PRESENT,
+        snapshot_bytes,
+        state_metrics(),
+    );
+    present.begin();
+    assert_eq!(
+        published_tensors(&publication),
+        Some((PRESENT, vec![5.0, 5.0])),
+        "a branch built again withdrew the tensors its own lifetime saved"
+    );
 }
 
 #[test]

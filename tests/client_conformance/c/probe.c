@@ -92,6 +92,7 @@ static const char *type_name(nx_type type) {
     case NX_TYPE_FIXED_LIST: return "FIXED_LIST";
     case NX_TYPE_LIST: return "LIST";
     case NX_TYPE_DURATION: return "DURATION";
+    case NX_TYPE_DECIMAL: return "DECIMAL";
     }
     fail("unknown type");
     return NULL;
@@ -167,6 +168,17 @@ static const char *restoration_cause_name(nx_restoration_cause cause) {
     return NULL;
 }
 
+static const char *restoration_wait_name(nx_restoration_wait wait) {
+    switch (wait) {
+    case NX_RESTORATION_WAIT_ANNOUNCEMENT: return "announcement";
+    case NX_RESTORATION_WAIT_TRANSACTION_END: return "transaction_end";
+    case NX_RESTORATION_WAIT_REQUEST_ANSWERED: return "request_answered";
+    case NX_RESTORATION_WAIT_RETRY: return "retry";
+    }
+    fail("the binding reported an unknown restoration wait");
+    return NULL;
+}
+
 static const char *end_reason_name(nx_end_reason reason) {
     switch (reason) {
     case NX_END_RELAY_REMOVED: return "relay_removed";
@@ -208,17 +220,23 @@ static int run_restoration(nx_session *session) {
         printf("ENDED reason=%s\n", end_reason_name(reason));
     } else if (kind == NX_EVENT_RESTORATION_FAILED) {
         nx_restoration_cause cause = 0;
+        nx_restoration_wait wait = 0;
         const uint8_t *message = NULL;
         size_t message_len = 0;
         uint64_t wait_nanos = 0;
         check(nx_event_restoration_cause(event, &cause), "restoration cause");
         check(nx_event_restoration_message(event, &message, &message_len), "restoration message");
-        check(nx_event_restoration_retry_after(event, &wait_nanos), "restoration wait");
-        if (wait_nanos == 0) {
-            fail("the restoration retry wait was zero");
+        check(nx_event_restoration_wait(event, &wait), "restoration wait");
+        printf("RESTORATION cause=%s message=%.*s wait=%s", restoration_cause_name(cause),
+               (int)message_len, (const char *)message, restoration_wait_name(wait));
+        if (wait == NX_RESTORATION_WAIT_RETRY) {
+            check(nx_event_restoration_retry_after(event, &wait_nanos), "restoration retry");
+            if (wait_nanos == 0) {
+                fail("the restoration retry wait was zero");
+            }
+            printf(" after=positive");
         }
-        printf("RESTORATION cause=%s message=%.*s wait=positive\n", restoration_cause_name(cause),
-               (int)message_len, (const char *)message);
+        printf("\n");
     } else {
         fail("the reopening was neither refused nor ended");
     }
@@ -232,6 +250,9 @@ typedef struct field {
     const uint8_t *name;
     size_t name_len;
     nx_type type;
+    /* The digits of a DECIMAL field, zero for every other field. */
+    uint8_t precision;
+    uint8_t scale;
     bool nullable;
     bool sensitive;
 } field;
@@ -250,11 +271,22 @@ static fields read_fields(const nx_schema *schema, nx_part part) {
         check(nx_schema_field(schema, part, index, &item->name, &item->name_len, &item->type,
                               &item->nullable, &item->sensitive),
               "field");
+        if (item->type == NX_TYPE_DECIMAL) {
+            check(nx_schema_field_level_decimal(schema, part, index, 0, &item->precision,
+                                                &item->scale),
+                  "decimal digits");
+        }
     }
     return result;
 }
 
 static void print_field(const char *prefix, const field *item) {
+    if (item->type == NX_TYPE_DECIMAL) {
+        printf("%s %.*s DECIMAL<%u,%u> %s %s\n", prefix, (int)item->name_len,
+               (const char *)item->name, (unsigned)item->precision, (unsigned)item->scale,
+               item->nullable ? "nullable" : "required", item->sensitive ? "sensitive" : "public");
+        return;
+    }
     printf("%s %.*s %s %s %s\n", prefix, (int)item->name_len, (const char *)item->name,
            type_name(item->type), item->nullable ? "nullable" : "required",
            item->sensitive ? "sensitive" : "public");
@@ -286,13 +318,38 @@ static void append_hex(line *target, const uint8_t *bytes, size_t len) {
     }
 }
 
+/* The bytes of one unscaled DECIMAL value: 16 for a precision up to 38, 32 above it. */
+static size_t decimal_width(uint8_t precision) { return precision <= 38 ? 16 : 32; }
+
+/* Appends a decimal as the report spells it, the hex of its unscaled integer from the least
+   significant byte, once its canonical text has read back to the same words. */
+static void append_decimal(line *target, const uint8_t *words, uint8_t precision, uint8_t scale) {
+    size_t width = decimal_width(precision);
+    uint8_t text[96];
+    size_t text_len = 0;
+    check(nx_decimal_text(words, width, precision, scale, text, sizeof text, &text_len),
+          "decimal text");
+    uint8_t again[32];
+    check(nx_decimal_words(text, text_len, precision, scale, again, width), "decimal words");
+    if (memcmp(again, words, width) != 0) {
+        fail("a decimal's canonical text reads back to other words");
+    }
+    static const uint16_t byte_order = 1;
+    bool little = *(const uint8_t *)&byte_order == 1;
+    append(target, "decimal:");
+    for (size_t index = 0; index < width; index++) {
+        append(target, "%02x", words[little ? index : width - 1 - index]);
+    }
+}
+
 static void render(const nx_event *event, nx_part part, const fields *columns, size_t cells,
                    line *lines) {
     for (size_t column = 0; column < columns->count; column++) {
         const field *item = &columns->items[column];
         uint8_t *states = malloc(cells);
         check(nx_event_column_states(event, part, column, states, cells), "states");
-        size_t width = fixed_width(item->type);
+        size_t width = item->type == NX_TYPE_DECIMAL ? decimal_width(item->precision)
+                                                     : fixed_width(item->type);
         uint8_t *values = NULL;
         uint64_t *offsets = NULL;
         uint8_t *data = NULL;
@@ -341,6 +398,7 @@ static void render(const nx_event *event, nx_part part, const fields *columns, s
             case NX_TYPE_BOOL: append(target, "bool:%s", *cell != 0 ? "true" : "false"); break;
             case NX_TYPE_DATETIME: { int64_t v; memcpy(&v, cell, 8); append(target, "datetime:%" PRId64, v); break; }
             case NX_TYPE_DURATION: { int64_t v; memcpy(&v, cell, 8); append(target, "duration:%" PRId64, v); break; }
+            case NX_TYPE_DECIMAL: append_decimal(target, cell, item->precision, item->scale); break;
             case NX_TYPE_STRING:
             case NX_TYPE_BYTES: {
                 const uint8_t *copied = data + offsets[row];
@@ -944,6 +1002,9 @@ static int run_clock(nx_session *session, const char *domain) {
 typedef struct level_spec {
     nx_type type;
     uint32_t length;
+    /* The digits of a DECIMAL level, zero for every other level. */
+    uint8_t precision;
+    uint8_t scale;
 } level_spec;
 
 /* One field the probe expects an endpoint to have. */
@@ -955,26 +1016,28 @@ typedef struct field_spec {
     bool sensitive;
 } field_spec;
 
-static const level_spec LEVELS_U32[] = {{NX_TYPE_U32, 0}};
-static const level_spec LEVELS_STRING[] = {{NX_TYPE_STRING, 0}};
-static const level_spec LEVELS_U8[] = {{NX_TYPE_U8, 0}};
-static const level_spec LEVELS_I8[] = {{NX_TYPE_I8, 0}};
-static const level_spec LEVELS_U16[] = {{NX_TYPE_U16, 0}};
-static const level_spec LEVELS_I16[] = {{NX_TYPE_I16, 0}};
-static const level_spec LEVELS_I32[] = {{NX_TYPE_I32, 0}};
-static const level_spec LEVELS_U64[] = {{NX_TYPE_U64, 0}};
-static const level_spec LEVELS_I64[] = {{NX_TYPE_I64, 0}};
-static const level_spec LEVELS_F32[] = {{NX_TYPE_F32, 0}};
-static const level_spec LEVELS_F64[] = {{NX_TYPE_F64, 0}};
-static const level_spec LEVELS_BOOL[] = {{NX_TYPE_BOOL, 0}};
-static const level_spec LEVELS_BYTES[] = {{NX_TYPE_BYTES, 0}};
-static const level_spec LEVELS_DATETIME[] = {{NX_TYPE_DATETIME, 0}};
-static const level_spec LEVELS_DURATION[] = {{NX_TYPE_DURATION, 0}};
-static const level_spec LEVELS_TAGS[] = {{NX_TYPE_LIST, 0}, {NX_TYPE_STRING, 0}};
-static const level_spec LEVELS_GRID[] = {{NX_TYPE_FIXED_LIST, 2}, {NX_TYPE_FIXED_LIST, 2},
-                                         {NX_TYPE_I16, 0}};
-static const level_spec LEVELS_SPANS[] = {{NX_TYPE_LIST, 0}, {NX_TYPE_FIXED_LIST, 2},
-                                          {NX_TYPE_DATETIME, 0}};
+static const level_spec LEVELS_U32[] = {{NX_TYPE_U32, 0, 0, 0}};
+static const level_spec LEVELS_STRING[] = {{NX_TYPE_STRING, 0, 0, 0}};
+static const level_spec LEVELS_U8[] = {{NX_TYPE_U8, 0, 0, 0}};
+static const level_spec LEVELS_I8[] = {{NX_TYPE_I8, 0, 0, 0}};
+static const level_spec LEVELS_U16[] = {{NX_TYPE_U16, 0, 0, 0}};
+static const level_spec LEVELS_I16[] = {{NX_TYPE_I16, 0, 0, 0}};
+static const level_spec LEVELS_I32[] = {{NX_TYPE_I32, 0, 0, 0}};
+static const level_spec LEVELS_U64[] = {{NX_TYPE_U64, 0, 0, 0}};
+static const level_spec LEVELS_I64[] = {{NX_TYPE_I64, 0, 0, 0}};
+static const level_spec LEVELS_F32[] = {{NX_TYPE_F32, 0, 0, 0}};
+static const level_spec LEVELS_F64[] = {{NX_TYPE_F64, 0, 0, 0}};
+static const level_spec LEVELS_BOOL[] = {{NX_TYPE_BOOL, 0, 0, 0}};
+static const level_spec LEVELS_BYTES[] = {{NX_TYPE_BYTES, 0, 0, 0}};
+static const level_spec LEVELS_DATETIME[] = {{NX_TYPE_DATETIME, 0, 0, 0}};
+static const level_spec LEVELS_DURATION[] = {{NX_TYPE_DURATION, 0, 0, 0}};
+static const level_spec LEVELS_PRICE[] = {{NX_TYPE_DECIMAL, 0, 10, 2}};
+static const level_spec LEVELS_NOTIONAL[] = {{NX_TYPE_DECIMAL, 0, 40, 4}};
+static const level_spec LEVELS_TAGS[] = {{NX_TYPE_LIST, 0, 0, 0}, {NX_TYPE_STRING, 0, 0, 0}};
+static const level_spec LEVELS_GRID[] = {{NX_TYPE_FIXED_LIST, 2, 0, 0}, {NX_TYPE_FIXED_LIST, 2, 0, 0},
+                                         {NX_TYPE_I16, 0, 0, 0}};
+static const level_spec LEVELS_SPANS[] = {{NX_TYPE_LIST, 0, 0, 0}, {NX_TYPE_FIXED_LIST, 2, 0, 0},
+                                          {NX_TYPE_DATETIME, 0, 0, 0}};
 
 #define FIELD(name, levels, nullable, sensitive)                                                  \
     { name, levels, sizeof levels / sizeof levels[0], nullable, sensitive }
@@ -1003,6 +1066,8 @@ static const field_spec INPUT_FIELDS[] = {
     FIELD("spans", LEVELS_SPANS, true, false),
     FIELD("secret", LEVELS_STRING, false, true),
     FIELD("wait", LEVELS_DURATION, false, false),
+    FIELD("price", LEVELS_PRICE, false, false),
+    FIELD("notional", LEVELS_NOTIONAL, true, false),
 };
 #define INPUT_FIELD_COUNT (sizeof INPUT_FIELDS / sizeof INPUT_FIELDS[0])
 
@@ -1050,6 +1115,10 @@ typedef struct row {
     size_t span_count;
     const char *secret;
     int64_t wait;
+    /* A DECIMAL<10, 2> in its canonical text, which the binding reads into unscaled words. */
+    const char *price;
+    /* A DECIMAL<40, 4> in its canonical text, or NULL for a row without one. */
+    const char *notional;
 } row;
 
 static const char *const FIRST_TAGS[] = {"a", "", "h\xc3\xa9llo"};
@@ -1062,13 +1131,15 @@ static row typed_rows[3] = {
      INT64_MAX, 0x7f7fffffu, 0x7fefffffffffffffull, true,
      PRESENT("h\xc3\xa9llo \xe4\xb8\x96\xe7\x95\x8c \xf0\x9f\x9a\x80"),
      PRESENT("\x00\xff\xfe\x80\x00"), INT64_MAX, false, 0, FIRST_TAGS, 3,
-     {{1, -2}, {INT16_MAX, INT16_MIN}}, true, FIRST_SPANS, 1, "s1", INT64_MAX},
+     {{1, -2}, {INT16_MAX, INT16_MIN}}, true, FIRST_SPANS, 1, "s1", INT64_MAX, "99999999.99",
+     "999999999999999999999999999999999999.9999"},
     {2, "acme", 0, INT8_MIN, 0, INT16_MIN, 0, INT32_MIN, 0, INT64_MIN, 0x80000000u,
      0x0000000000000001ull, false, PRESENT("a\x00" "b"), PRESENT(""), INT64_MIN, true, 0, NULL, 0,
-     {{0, 0}, {0, 0}}, false, NULL, 0, "s2", INT64_MIN},
+     {{0, 0}, {0, 0}}, false, NULL, 0, "s2", INT64_MIN, "-99999999.99",
+     "-999999999999999999999999999999999999.9999"},
     {3, "acme", 1, -1, 1, -1, 1, -1, 9007199254740993ull, -9007199254740993ll, 0x3fc00000u,
      0x3fb999999999999aull, true, ABSENT, ABSENT, 1, true, 9007199254740992ll, THIRD_TAGS, 1,
-     {{-1, 1}, {2, -2}}, true, NULL, 0, "s3", 1},
+     {{-1, 1}, {2, -2}}, true, NULL, 0, "s3", 1, "19.99", NULL},
 };
 
 /* A row of `tenant` whose every other value is the zero of its type. */
@@ -1078,6 +1149,7 @@ static row plain_row(uint32_t id, const char *tenant) {
     plain.id = id;
     plain.tenant = tenant;
     plain.secret = "s";
+    plain.price = "0.00";
     return plain;
 }
 
@@ -1129,6 +1201,18 @@ static void add_varlen(host_column *column, const void *data, size_t len) {
 static void add_state(host_column *column, bool present) {
     uint8_t state = present ? NX_CELL_VALUE : NX_CELL_NULL;
     push(&column->states, &state, 1);
+}
+
+/* Appends the unscaled words the binding reads from a decimal's text, or zeros for none. */
+static void add_decimal(host_column *column, const char *value, uint8_t precision, uint8_t scale) {
+    uint8_t words[32];
+    memset(words, 0, sizeof words);
+    size_t width = decimal_width(precision);
+    if (value != NULL) {
+        check(nx_decimal_words(text(value), strlen(value), precision, scale, words, width),
+              "decimal words");
+    }
+    push(&column->values, words, width);
 }
 
 /* The column `name` of `rows`, as a host lays it out. */
@@ -1208,6 +1292,12 @@ static host_column column_of(const char *name, const row *rows, size_t count) {
         } else if (strcmp(name, "secret") == 0) {
             column.varlen = true;
             add_varlen(&column, item->secret, strlen(item->secret));
+        } else if (strcmp(name, "price") == 0) {
+            add_decimal(&column, item->price, 10, 2);
+        } else if (strcmp(name, "notional") == 0) {
+            column.has_states = true;
+            add_state(&column, item->notional != NULL);
+            add_decimal(&column, item->notional, 40, 4);
         } else {
             fail("the probe holds no column of that name");
         }
@@ -1229,12 +1319,25 @@ static nx_fields *fields_of(const field_spec *const *specs, size_t count) {
     nx_fields *fields = nx_fields_new();
     for (size_t index = 0; index < count; index++) {
         const field_spec *spec = specs[index];
-        check(nx_fields_add(fields, text(spec->name), strlen(spec->name), spec->levels[0].type,
-                            spec->levels[0].length, spec->nullable, spec->sensitive),
-              "add field");
+        const level_spec *first = &spec->levels[0];
+        if (first->type == NX_TYPE_DECIMAL) {
+            check(nx_fields_add_decimal(fields, text(spec->name), strlen(spec->name),
+                                        first->precision, first->scale, spec->nullable,
+                                        spec->sensitive),
+                  "add decimal field");
+        } else {
+            check(nx_fields_add(fields, text(spec->name), strlen(spec->name), first->type,
+                                first->length, spec->nullable, spec->sensitive),
+                  "add field");
+        }
         for (size_t level = 1; level < spec->level_count; level++) {
-            check(nx_fields_element(fields, spec->levels[level].type, spec->levels[level].length),
-                  "add element");
+            const level_spec *element = &spec->levels[level];
+            if (element->type == NX_TYPE_DECIMAL) {
+                check(nx_fields_element_decimal(fields, element->precision, element->scale),
+                      "add decimal element");
+            } else {
+                check(nx_fields_element(fields, element->type, element->length), "add element");
+            }
         }
     }
     return fields;
@@ -1273,9 +1376,15 @@ static reported_fields reported_fields_of(const nx_schema *schema) {
             fail("a field nests deeper than the probe reads");
         }
         for (size_t level = 0; level < item->level_count; level++) {
-            check(nx_schema_field_level(schema, NX_PART_ROWS, index, level,
-                                        &item->levels[level].type, &item->levels[level].length),
+            level_spec *reported = &item->levels[level];
+            check(nx_schema_field_level(schema, NX_PART_ROWS, index, level, &reported->type,
+                                        &reported->length),
                   "level");
+            if (reported->type == NX_TYPE_DECIMAL) {
+                check(nx_schema_field_level_decimal(schema, NX_PART_ROWS, index, level,
+                                                    &reported->precision, &reported->scale),
+                      "decimal digits");
+            }
         }
         if (item->levels[0].type != type) {
             fail("a field's first level differs from its type");
@@ -1303,6 +1412,10 @@ static void append_type(line *target, const level_spec *levels, size_t count) {
             append(target, ", %" PRIu32, levels[index].length);
         }
         append(target, ">");
+        return;
+    }
+    if (levels[0].type == NX_TYPE_DECIMAL) {
+        append(target, "DECIMAL<%u,%u>", (unsigned)levels[0].precision, (unsigned)levels[0].scale);
         return;
     }
     append(target, "%s", type_name(levels[0].type));
@@ -1373,6 +1486,9 @@ typedef struct column_view {
     uint32_t list_lengths[3];
     size_t list_count;
     nx_type leaf_type;
+    /* The digits of a DECIMAL leaf, zero for every other leaf. */
+    uint8_t leaf_precision;
+    uint8_t leaf_scale;
     uint8_t *values;
     uint64_t *value_offsets;
 } column_view;
@@ -1403,6 +1519,8 @@ static column_view read_column(const nx_batch *batch, size_t index, const report
         }
     }
     view.leaf_type = field->levels[innermost].type;
+    view.leaf_precision = field->levels[innermost].precision;
+    view.leaf_scale = field->levels[innermost].scale;
     size_t cells = batch_cells(batch, index, innermost);
     if (view.leaf_type == NX_TYPE_STRING || view.leaf_type == NX_TYPE_BYTES) {
         view.value_offsets = malloc((cells + 1) * sizeof(uint64_t));
@@ -1415,7 +1533,9 @@ static column_view read_column(const nx_batch *batch, size_t index, const report
                               data_len, &data_len),
               "varlen");
     } else {
-        size_t len = cells * fixed_width(view.leaf_type);
+        size_t width = view.leaf_type == NX_TYPE_DECIMAL ? decimal_width(view.leaf_precision)
+                                                         : fixed_width(view.leaf_type);
+        size_t len = cells * width;
         view.values = malloc(len + 1);
         check(nx_batch_fixed(batch, index, innermost, view.values, len), "fixed");
     }
@@ -1437,6 +1557,11 @@ static void render_leaf(line *target, const column_view *view, size_t index) {
         uint64_t end = view->value_offsets[index + 1];
         append(target, "%s:", view->leaf_type == NX_TYPE_STRING ? "str" : "bytes");
         append_hex(target, view->values + start, (size_t)(end - start));
+        return;
+    }
+    if (view->leaf_type == NX_TYPE_DECIMAL) {
+        const uint8_t *words = view->values + index * decimal_width(view->leaf_precision);
+        append_decimal(target, words, view->leaf_precision, view->leaf_scale);
         return;
     }
     const uint8_t *cell = view->values + index * fixed_width(view->leaf_type);
@@ -1592,20 +1717,23 @@ static void print_outcome(const nx_producer *producer, uint64_t submission) {
         printf("\n");
         break;
     }
-    case NX_SUBMISSION_PROCESSING_FAILED: {
-        nx_processing_failure failure = NX_FAILURE_ACK_TIMED_OUT;
-        check(nx_submission_outcome_failure(outcome, &failure), "failure");
-        printf("OUTCOME processing_failed %s\n",
-               failure == NX_FAILURE_REJECTED ? "rejected" : "ack_timed_out");
+    case NX_SUBMISSION_ROW_OUTCOMES: {
+        static const char *const names[] = {"", "ack_timed_out", "rejected", "interrupted"};
+        printf("OUTCOME row_outcomes rows=%" PRIu32, nx_submission_outcome_row_count(outcome));
+        for (size_t i = 0; i < nx_submission_outcome_incomplete_count(outcome); ++i) {
+            uint32_t row = 0;
+            nx_submission_row_result result = NX_SUBMISSION_ROW_ACK_TIMED_OUT;
+            check(nx_submission_outcome_row(outcome, i, &row, &result, NULL, NULL), "row outcome");
+            printf(" %" PRIu32 ":%s", row, names[result]);
+        }
+        printf("\n");
         break;
     }
     case NX_SUBMISSION_OUTCOME_UNKNOWN: {
-        nx_submission_uncertainty cause = NX_UNCERTAINTY_INTERRUPTED;
+        nx_submission_uncertainty cause = NX_UNCERTAINTY_OWNER_LOST;
         check(nx_submission_outcome_uncertainty(outcome, &cause), "uncertainty");
         printf("OUTCOME outcome_unknown %s\n",
-               cause == NX_UNCERTAINTY_SESSION_LOST ? "session_lost"
-               : cause == NX_UNCERTAINTY_OWNER_LOST ? "owner_lost"
-                                                    : "interrupted");
+               cause == NX_UNCERTAINTY_SESSION_LOST ? "session_lost" : "owner_lost");
         break;
     }
     }
@@ -1949,20 +2077,33 @@ static int run_endpoints(nx_session *session, const char *domain) {
     nx_batch_release(retained_batch);
     print_outcome(producer, first);
 
-    /* An application rejection finishes the batch through the emitter's error arms. */
-    row second_row = plain_row(10, "beta");
-    nx_batch *second_batch = build_batch(input_schema, &second_row, 1);
+    /* Settle each branch separately and check the result of their shared submission. */
+    row second_rows[2] = {plain_row(11, "acme"), plain_row(10, "beta")};
+    nx_batch *second_batch = build_batch(input_schema, second_rows, 2);
     uint64_t second = submit(producer, second_batch);
     nx_batch_release(second_batch);
     printf("SUBMITTED second\n");
-    nx_delivery *rejected = next_delivery(consumer);
-    const char *reason = "application refused";
-    deadline = deadline_after(WAIT_MILLIS);
-    check(nx_delivery_reject(rejected, text(reason), strlen(reason), deadline, &settlement),
-          "reject");
-    nx_cancel_free(deadline);
-    printf("REJECT %s\n", settlement_name(settlement));
-    nx_delivery_release(rejected);
+    const uint32_t accepted_id = 11, rejected_id = 10;
+    const char *accepted_result = NULL, *rejected_result = NULL;
+    for (size_t i = 0; i < 2; ++i) {
+        nx_delivery *delivery = next_delivery(consumer);
+        nx_batch *batch = delivery_batch(delivery);
+        if (has_ids(batch, &output, &accepted_id, 1)) {
+            accepted_result = ack(delivery);
+        } else if (has_ids(batch, &output, &rejected_id, 1)) {
+            const char *reason = "application refused";
+            deadline = deadline_after(WAIT_MILLIS);
+            check(nx_delivery_reject(delivery, text(reason), strlen(reason), deadline, &settlement),
+                  "reject");
+            nx_cancel_free(deadline);
+            rejected_result = settlement_name(settlement);
+        }
+        nx_batch_release(batch);
+        nx_delivery_release(delivery);
+    }
+    checks = checks && accepted_result != NULL && rejected_result != NULL;
+    printf("ACK %s\n", accepted_result ? accepted_result : "missing");
+    printf("REJECT %s\n", rejected_result ? rejected_result : "missing");
     print_outcome(producer, second);
 
     /* Two outstanding batches use up the producer's credit, so a third waits for an outcome. */

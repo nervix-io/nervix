@@ -28,6 +28,11 @@ const PAUSE_WAITING_BYTES: &str = "nervix_ingestor_endpoint_pause_waiting_bytes"
 const PAUSE_REFUSALS: &str = "nervix_ingestor_endpoint_pause_refusals_total";
 
 impl IngestorQuiesceMetrics {
+    /// The entity of the ingestor whose quiesce these series count.
+    pub(crate) fn entity(&self) -> IngestorEntityKind {
+        self.series.entity
+    }
+
     pub(crate) fn endpoint(&self) -> Option<&IngestorEndpointMetrics> {
         self.series.endpoint.as_ref()
     }
@@ -136,7 +141,10 @@ impl EndpointRequestFamily {
     /// Whether the units of `kind` answer endpoint requests: an entity whose body names an
     /// endpoint does, and no other.
     fn answers_requests(kind: IngestorEntityKind) -> bool {
-        kind.capabilities().reference.endpoint_type().is_some()
+        nervix_models::IngestorEntityCapabilities::of(kind)
+            .reference
+            .endpoint_type()
+            .is_some()
     }
 
     /// Resolves at zero every outcome child of a unit of `kind`, with `identity` its identity label
@@ -492,7 +500,7 @@ mod tests {
             "an ingestor that reads no endpoint describes no request lines"
         );
 
-        metrics.remove_ingestor_metrics(&domain, &http, Some(&node));
+        metrics.remove_ingestor_metrics(&domain, &http, Some(&node), &BTreeMap::new());
         let children = gathered(&metrics);
         assert_eq!(
             children.len(),

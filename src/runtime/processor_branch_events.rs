@@ -2,9 +2,11 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** The commands a branch task answers beside the event it is running — an inspection,
-//!   from what the branch held as the event began, and a checkpoint its processor needs no live
-//!   state for — the commands it keeps for the event's end, the drop that ends the event where it
-//!   waits, and taking the branch's one processor out for each event and back.
+//!   from what the branch held as the event began, a checkpoint its processor needs no live state
+//!   for, and a handoff at rest, which it declines — the commands and the statement's change it
+//!   keeps for the event's end, the drop that ends the event where it waits, the end of the branch's
+//!   deliveries once its lifetime ended, and taking the branch's one processor out for each event
+//!   and back.
 //! - **Depends on.** The branch task's command channel, the branch's runtime and the held-rows view
 //!   of its processor.
 //! - **Must not know.** What an event does, a processor's live state or the unit that sends the
@@ -30,6 +32,7 @@ use super::{
         ProcessorBranchCommand, ProcessorBranchRunIdentity, ProcessorBranchStopMode,
         ProcessorRuntimeContext,
     },
+    state_change::branch::BranchStateChange,
     *,
 };
 
@@ -60,9 +63,16 @@ impl CheckpointsWithoutLiveState {
         use nervix_models::ModelKind;
         match kind {
             // These publish nothing for a checkpoint of either purpose.
-            ModelKind::Junction | ModelKind::Reorderer | ModelKind::Correlator => Self {
+            ModelKind::Junction | ModelKind::Correlator => Self {
                 backup_cut: true,
                 ownership_handoff: true,
+            },
+            // An archive leaves out the rows a reorderer holds, so a backup's cut needs nothing of
+            // them. A handoff publishes that the branch holds nothing more, which has to follow
+            // everything the running event publishes.
+            ModelKind::Reorderer => Self {
+                backup_cut: true,
+                ownership_handoff: false,
             },
             // An inferencer can emit a result before publishing the updated carried state.
             // A backup cut must wait for that event to finish so it saves the state that
@@ -71,7 +81,8 @@ impl CheckpointsWithoutLiveState {
                 backup_cut: false,
                 ownership_handoff: false,
             },
-            // A checkpoint after a WASM callback already holds its guest state.
+            // A WASM guest saves after every callback, so the newest save holds what each finished
+            // callback did.
             ModelKind::WasmProcessor => Self {
                 backup_cut: true,
                 ownership_handoff: false,
@@ -93,11 +104,9 @@ impl CheckpointsWithoutLiveState {
     }
 }
 
-/// What a branch task answers its commands with while one event runs: what it held, and the events
-/// it had handled, as the event began.
+/// What a branch task answers its commands with while one event runs: what it held as the event
+/// began.
 pub(super) struct EventBoundary {
-    pub(super) incarnation: u64,
-    pub(super) events: HandledEvents,
     pub(super) held: HeldRowsView,
     pub(super) checkpoints: CheckpointsWithoutLiveState,
 }
@@ -113,18 +122,32 @@ pub(super) enum DeferredCommand {
     Closed,
 }
 
-/// The commands a branch task keeps for the end of its event, in the order they arrived.
+/// The commands a branch task keeps for the end of its event, in the order they arrived, and beside
+/// them the one change of the branch's state a statement waits for.
 pub(super) struct DeferredCommands {
     queue: VecDeque<DeferredCommand>,
+    /// The change the branch applies once it has taken up every command above. The unit hands its
+    /// branches the changes of one statement's page at a time, and the page waits for each or
+    /// withdraws it, so a change that arrives while one is kept replaces a withdrawn one.
+    change: Option<Box<BranchStateChange>>,
     /// Whether the command channel closed, which leaves nothing more to take from it.
     closed: bool,
+    /// Ends the branch's deliveries, wherever one of them waits.
+    deliveries: CancellationToken,
+    /// Whether the branch can owe a result, which it sends before an eviction ends its deliveries.
+    owed: OwedResults,
 }
 
 impl DeferredCommands {
-    pub(super) fn new() -> Self {
+    /// Keeps the commands of a branch that has only just started and whose deliveries end with
+    /// `deliveries`.
+    pub(super) fn new(deliveries: CancellationToken) -> Self {
         Self {
             queue: VecDeque::new(),
+            change: None,
             closed: false,
+            deliveries,
+            owed: OwedResults::of_a_new_branch(),
         }
     }
 
@@ -133,13 +156,42 @@ impl DeferredCommands {
         self.queue.push_back(command);
     }
 
+    /// Keeps the stop in `mode` for the end of the event. A stop that ends the branch's lifetime
+    /// also ends its deliveries, so an event that waits at a relay holds nothing up. Only an
+    /// eviction waits for the event if the branch can owe a result, which the event may be sending.
+    fn keep_stop(&mut self, mode: ProcessorBranchStopMode) {
+        let ends_deliveries = match &mode {
+            ProcessorBranchStopMode::Evict => self.owed == OwedResults::Nothing,
+            ProcessorBranchStopMode::Forget => true,
+            ProcessorBranchStopMode::Detach
+            | ProcessorBranchStopMode::Handoff(_)
+            | ProcessorBranchStopMode::Reset(_)
+            | ProcessorBranchStopMode::Discard(_) => false,
+        };
+        if ends_deliveries {
+            self.deliveries.cancel();
+        }
+        self.keep(DeferredCommand::Stop(mode));
+    }
+
+    /// Keeps a statement's change of the branch's state for the end of the event.
+    pub(super) fn keep_change(&mut self, change: Box<BranchStateChange>) {
+        self.change = Some(change);
+    }
+
     /// The command kept longest, which the branch takes up before any other.
     pub(super) fn next(&mut self) -> Option<DeferredCommand> {
         self.queue.pop_front()
     }
 
+    /// The change kept beside the commands, which the branch applies once it has taken up each of
+    /// them. A branch that stops instead drops the change, which tells the statement so.
+    pub(super) fn take_change(&mut self) -> Option<Box<BranchStateChange>> {
+        self.change.take()
+    }
+
     fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        self.queue.is_empty() && self.change.is_none()
     }
 
     fn takes_commands(&self) -> bool {
@@ -164,11 +216,11 @@ pub(super) enum EventEnd<T> {
 /// Runs `event` to its end while answering the branch's commands beside it.
 ///
 /// An inspection is answered at once from what the branch held as the event began, and a
-/// checkpoint its processor needs no live state for is answered at once. Every other checkpoint,
-/// every other stop and the end of the channel are kept for the event's end, in the order they
-/// arrived: a planned stop still lets the event finish the work in hand. The drop that destroys the
-/// processor waits for nothing: the event is dropped where it waits, and what it was doing is
-/// thrown away.
+/// checkpoint its processor needs no live state for is answered at once. A handoff at rest is
+/// declined at once, because the branch is at work. Every other checkpoint, every other stop and the
+/// end of the channel are kept for the event's end, in the order they arrived: a planned stop still
+/// lets the event finish the work in hand. The drop that destroys the processor waits for nothing:
+/// the event is dropped where it waits, and what it was doing is thrown away.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -196,12 +248,9 @@ pub(super) async fn run_beside_commands<F: Future>(
         };
         nervix_primitives::task::consume_budget().await;
         match command {
-            Some(ProcessorBranchCommand::Inspect { response }) => answer_branch_state(
-                response,
-                boundary.incarnation,
-                boundary.events,
-                boundary.held.clone(),
-            ),
+            Some(ProcessorBranchCommand::Inspect { response }) => {
+                answer_branch_state(response, boundary.held.clone());
+            }
             Some(ProcessorBranchCommand::Checkpoint { purpose, response }) => {
                 if boundary.checkpoints.answer(purpose) {
                     response
@@ -211,12 +260,13 @@ pub(super) async fn run_beside_commands<F: Future>(
                     deferred.keep(DeferredCommand::Checkpoint { purpose, response });
                 }
             }
+            // The branch runs this event, so it is not at rest: dropping the answer declines.
+            Some(ProcessorBranchCommand::HandOffAtRest(declined)) => drop(declined),
+            Some(ProcessorBranchCommand::ChangeState(change)) => deferred.keep_change(change),
             Some(ProcessorBranchCommand::Stop(ProcessorBranchStopMode::Discard(response))) => {
                 return EventEnd::Dropped(response);
             }
-            Some(ProcessorBranchCommand::Stop(mode)) => {
-                deferred.keep(DeferredCommand::Stop(mode));
-            }
+            Some(ProcessorBranchCommand::Stop(mode)) => deferred.keep_stop(mode),
             None => deferred.close(),
         }
         step = std::future::poll_fn(|context| {
@@ -260,8 +310,7 @@ fn step_beside_commands<F: Future>(
 }
 
 /// Runs one event of a branch task beside the branch's commands, and evaluates to the event's output,
-/// or to `None` once the drop that destroys the processor threw the event away. The branch counts
-/// the event among those it handled.
+/// or to `None` once the drop that destroys the processor threw the event away.
 ///
 /// `$event` builds the event's future over `$node`: the branch's one processor, or `None` when the
 /// branch holds none, which [`BranchCommands::take_processor`] takes out of the branch for the event
@@ -270,10 +319,10 @@ fn step_beside_commands<F: Future>(
 /// awaiting it would. A function that took the future, or a closure building it, would move it into
 /// the function's own future, once more for every layer, on every event.
 macro_rules! beside_commands {
-    ($commands:ident, $branch:ident, $events:ident, $now:expr, |$node:ident| $event:expr) => {{
+    ($commands:ident, $branch:ident, $now:expr, |$node:ident| $event:expr) => {{
         let mut taken = $commands.take_processor(&mut $branch);
         let now = $now;
-        let boundary = $commands.begin(taken.as_mut(), &mut $events, now);
+        let boundary = $commands.boundary(taken.as_mut(), now);
         let output = {
             let $node = taken.as_mut();
             $commands.beside(::std::pin::pin!($event), &boundary).await
@@ -295,7 +344,6 @@ pub(super) struct BranchCommands {
     runtime: Runtime,
     domain: DomainName,
     processor: ModelName,
-    incarnation: u64,
     state_memory: Option<PendingStateMemory>,
 }
 
@@ -370,22 +418,23 @@ impl BranchStop {
 }
 
 impl BranchCommands {
-    /// The commands `receiver` brings to the branch of `identity`, whose one processor is `branch`'s.
+    /// The commands `receiver` brings to the branch of `identity`, whose one processor is `branch`'s
+    /// and whose deliveries end with `deliveries`.
     pub(super) fn new(
         context: &ProcessorRuntimeContext,
         identity: &ProcessorBranchRunIdentity,
         branch: &BranchRuntime,
         receiver: mpsc::Receiver<ProcessorBranchCommand>,
+        deliveries: CancellationToken,
     ) -> Self {
         Self {
             receiver,
-            deferred: DeferredCommands::new(),
+            deferred: DeferredCommands::new(deliveries),
             dropped: None,
             checkpoints: CheckpointsWithoutLiveState::of(branch.owner.node.kind),
             runtime: context.runtime_handle.clone(),
             domain: context.domain.clone(),
             processor: identity.processor.clone(),
-            incarnation: identity.incarnation,
             state_memory: matches!(
                 branch.owner.node.kind,
                 ModelKind::Reorderer | ModelKind::Correlator
@@ -408,6 +457,33 @@ impl BranchCommands {
         self.receiver.recv().await
     }
 
+    /// Takes note that the branch acts on `course` from now on, and hands the course back.
+    #[inline]
+    pub(super) fn acts_on(&mut self, course: UnitCourse) -> UnitCourse {
+        self.deferred.owed = self.deferred.owed.acting_on(course);
+        course
+    }
+
+    /// Takes note that no timer of the branch is due on `course`, or that its unit is `frozen` and
+    /// runs none.
+    #[inline]
+    pub(super) fn has_no_due_timer(&mut self, course: UnitCourse, frozen: bool) {
+        self.deferred.owed = OwedResults::without_a_due_timer(course, frozen);
+    }
+
+    /// Whether the branch can owe a result as it stands now.
+    pub(super) fn owed_results(&self) -> OwedResults {
+        self.deferred.owed
+    }
+
+    /// Ends the deliveries of a branch that stops in `mode`, if its lifetime ended with it. What it
+    /// still holds then goes nowhere.
+    pub(super) fn end_deliveries(&self, mode: &Option<ProcessorBranchStopMode>) {
+        if let Some(ProcessorBranchStopMode::Evict | ProcessorBranchStopMode::Forget) = mode {
+            self.deferred.deliveries.cancel();
+        }
+    }
+
     /// Keeps a checkpoint taken between events for the loop's next turn, which runs its work
     /// beside further commands.
     pub(super) fn keep_checkpoint(
@@ -419,6 +495,12 @@ impl BranchCommands {
             .keep(DeferredCommand::Checkpoint { purpose, response });
     }
 
+    /// Keeps a statement's change of the branch's state, taken between events, for the loop's next
+    /// turn, which applies it beside further commands.
+    pub(super) fn keep_change(&mut self, change: Box<BranchStateChange>) {
+        self.deferred.keep_change(change);
+    }
+
     /// What the branch's processor holds now, for an inspection the branch answers until its next
     /// event ends.
     pub(super) fn held(&self, branch: &mut BranchRuntime, now: Timestamp) -> HeldRowsView {
@@ -428,10 +510,11 @@ impl BranchCommands {
         }
     }
 
-    /// How the branch stops once it takes `mode`. A handoff captures the domain time it finalizes
-    /// at now, and a branch that lost its clock detaches instead of handing off.
+    /// How the branch stops once it takes `mode`. A branch that hands over, to a reset too,
+    /// captures the domain time it finalizes at now, and one that lost its clock detaches instead.
     pub(super) fn stop(&self, branch: &BranchRuntime, mode: ProcessorBranchStopMode) -> BranchStop {
-        let ProcessorBranchStopMode::Handoff(_) = &mode else {
+        let (ProcessorBranchStopMode::Handoff(_) | ProcessorBranchStopMode::Reset(_)) = &mode
+        else {
             return BranchStop::ending(mode);
         };
         match branch.domain_clock.snapshot() {
@@ -456,20 +539,6 @@ impl BranchCommands {
     #[inline]
     pub(super) fn take_processor(&self, branch: &mut BranchRuntime) -> Option<RelayProcessorNode> {
         branch.processors.remove(&self.processor)
-    }
-
-    /// What the branch answers its commands with while its next event runs over `node`: what the
-    /// processor held at `now`, as the event began. The branch counts the event among those it
-    /// handled.
-    pub(super) fn begin(
-        &self,
-        node: Option<&mut RelayProcessorNode>,
-        events: &mut HandledEvents,
-        now: Timestamp,
-    ) -> EventBoundary {
-        let began = *events;
-        events.record();
-        self.boundary(node, began, now)
     }
 
     /// Drives `event`, which runs over the processor [`Self::take_processor`] took, to its end
@@ -516,8 +585,9 @@ impl BranchCommands {
 
     /// Takes up the commands kept for the end of the last event, in the order they arrived, and
     /// returns how the branch stops if one of them, or the drop that threw the event away, stops it.
-    /// A checkpoint's own work, a WASM guest's save included, runs beside further commands like any
-    /// event.
+    /// A statement's change of the branch's state follows them, unless the branch stops. A
+    /// checkpoint's own work, a WASM guest's save included, and a change run beside further commands
+    /// like any event.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -525,29 +595,34 @@ impl BranchCommands {
             reason = "the retained processor branch takes up its kept commands between its events"
         )
     )]
-    pub(super) async fn answer_kept(
-        &mut self,
-        branch: &mut BranchRuntime,
-        events: HandledEvents,
-    ) -> Option<BranchStop> {
+    pub(super) async fn answer_kept(&mut self, branch: &mut BranchRuntime) -> Option<BranchStop> {
         loop {
             if let Some(response) = self.dropped.take() {
                 let mode = ProcessorBranchStopMode::Discard(response);
-                return Some(BranchStop::ending(mode));
+                return self.end_without_change(BranchStop::ending(mode));
             }
             // A branch takes this turn between every two events and almost never keeps a command:
-            // only a kept command costs budget, and only a checkpoint's work, boxed so that the
-            // turn that finds nothing kept moves no room for it, is awaited.
-            let command = self.deferred.next()?;
+            // only a kept command costs budget, and only the work of a checkpoint or a change,
+            // boxed so that the turn that finds nothing kept moves no room for it, is awaited.
+            let Some(command) = self.deferred.next() else {
+                let change = self.deferred.take_change()?;
+                nervix_primitives::task::consume_budget().await;
+                Box::pin(self.change_state(branch, change)).await;
+                continue;
+            };
             nervix_primitives::task::consume_budget().await;
             let (purpose, response) = match command {
                 DeferredCommand::Checkpoint { purpose, response } => (purpose, response),
-                DeferredCommand::Stop(mode) => return Some(self.stop(branch, mode)),
+                DeferredCommand::Stop(mode) => {
+                    let stop = self.stop(branch, mode);
+                    return self.end_without_change(stop);
+                }
                 DeferredCommand::Closed => {
-                    return Some(BranchStop::ending(ProcessorBranchStopMode::Detach));
+                    let mode = ProcessorBranchStopMode::Detach;
+                    return self.end_without_change(BranchStop::ending(mode));
                 }
             };
-            let Some(result) = Box::pin(self.checkpoint(branch, events, purpose)).await else {
+            let Some(result) = Box::pin(self.checkpoint(branch, purpose)).await else {
                 // A drop threw the checkpoint away: the branch's end answers its requester, and
                 // the next turn takes the drop.
                 continue;
@@ -558,12 +633,18 @@ impl BranchCommands {
         }
     }
 
+    /// Lets go of a statement's change kept beside the commands, for a branch that stops as `stop`
+    /// says. The statement learns at once that the branch did not begin the change.
+    fn end_without_change(&mut self, stop: BranchStop) -> Option<BranchStop> {
+        drop(self.deferred.take_change());
+        Some(stop)
+    }
+
     /// Runs a checkpoint of `purpose` as an event beside the branch's commands, or returns `None`
     /// once the drop that destroys the processor threw it away, which the branch keeps.
     async fn checkpoint(
         &mut self,
         branch: &mut BranchRuntime,
-        events: HandledEvents,
         purpose: ProcessorCheckpointPurpose,
     ) -> Option<OwnershipHandoffResult<()>> {
         let clock = match branch.domain_clock.snapshot() {
@@ -578,8 +659,7 @@ impl BranchCommands {
         };
         let now = clock.now();
         let mut node = self.take_processor(branch);
-        // A checkpoint is not one of the events the branch counts.
-        let boundary = self.boundary(node.as_mut(), events, now);
+        let boundary = self.boundary(node.as_mut(), now);
         let result = {
             let checkpointed = node.as_mut();
             let running = &mut *branch;
@@ -595,12 +675,35 @@ impl BranchCommands {
         result
     }
 
-    /// What the branch answers its commands with while an event runs over `node`: what the
-    /// processor held at `now`, once the branch had handled `events`.
-    fn boundary(
+    /// Applies a statement's change of the branch's state as one of the branch's events, beside its
+    /// commands. A branch that lost its clock lets go of the change, which tells the statement that
+    /// it changed nothing; the loop's next turn reports the loss and ends the branch.
+    async fn change_state(&mut self, branch: &mut BranchRuntime, change: Box<BranchStateChange>) {
+        let Ok(clock) = branch.domain_clock.snapshot() else {
+            return;
+        };
+        let now = clock.now();
+        let mut node = self.take_processor(branch);
+        let boundary = self.boundary(node.as_mut(), now);
+        {
+            let changed = node.as_mut();
+            let change = std::pin::pin!(async move {
+                if let Some(node) = changed {
+                    node.change_state(now, *change).await;
+                }
+            });
+            // A drop that throws the change away also takes the state it changed, and the loop's
+            // next turn takes the drop.
+            self.beside(change, &boundary).await;
+        }
+        self.put_back(branch, node, now);
+    }
+
+    /// What the branch answers its commands with while its next event runs over `node`: what the
+    /// processor held at `now`, as the event began.
+    pub(super) fn boundary(
         &self,
         node: Option<&mut RelayProcessorNode>,
-        events: HandledEvents,
         now: Timestamp,
     ) -> EventBoundary {
         let held = match node {
@@ -616,8 +719,6 @@ impl BranchCommands {
             None => HeldRowsView::Unsupported,
         };
         EventBoundary {
-            incarnation: self.incarnation,
-            events,
             held,
             checkpoints: self.checkpoints,
         }

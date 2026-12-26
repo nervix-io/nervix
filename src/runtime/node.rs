@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** The `Runtime` handle and the single `Arc` of node state behind it.
+//! - **Owns.** The `Runtime` handle, the single `Arc` of node state behind it, and the weak handle
+//!   an owner inside that state keeps instead of a `Runtime`.
 //! - **Depends on.** Every subsystem whose state the node holds.
 //! - **Must not know.** How any of that state is used; the subsystems own their own behaviour.
 
@@ -11,16 +12,43 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use nervix_primitives::sync::StdWeak;
+
 use super::*;
 
 pub const DEFAULT_TEMP_DIR: &str = "/tmp";
 
 /// The handle every task, ingestor, emitter, and connector carries. It is one `Arc` over the
 /// node's state, so passing the runtime into a spawned task costs a single refcount rather than
-/// one per piece of state the node owns.
+/// one per piece of state the node owns. It is the standard `Arc` because an owner the node's state
+/// itself holds refers back to it weakly, through a [`WeakRuntime`].
 #[derive(Clone)]
 pub struct Runtime {
-    pub(in crate::runtime) inner: Arc<RuntimeInner>,
+    pub(in crate::runtime) inner: StdArc<RuntimeInner>,
+}
+
+impl Runtime {
+    /// A handle to this runtime that does not keep the node's state alive.
+    pub(in crate::runtime) fn downgrade(&self) -> WeakRuntime {
+        WeakRuntime {
+            inner: StdArc::downgrade(&self.inner),
+        }
+    }
+}
+
+/// A runtime handle that does not keep the node's state alive. An owner the node's state holds, such
+/// as the holdings publication of a partition owner in transition, keeps one instead of a `Runtime`:
+/// a strong handle there would be a cycle, and the node's state, its database included, would
+/// outlive the node.
+pub(in crate::runtime) struct WeakRuntime {
+    inner: StdWeak<RuntimeInner>,
+}
+
+impl WeakRuntime {
+    /// The runtime, unless the node's state has ended.
+    pub(in crate::runtime) fn upgrade(&self) -> Option<Runtime> {
+        self.inner.upgrade().map(|inner| Runtime { inner })
+    }
 }
 
 /// Everything one Nervix node owns for as long as it runs. These fields are reached only through
@@ -28,8 +56,9 @@ pub struct Runtime {
 /// their own have a second owner that outlives the handle's borrow, and each names that owner.
 pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) data_plane: nervix_models::DataPlaneSettings,
-    /// Process-local lifetimes of materialized state, allocated once at construction.
-    pub(in crate::runtime) inspection_instances: AtomicU64,
+    /// How many materialized states this run constructed. Each takes the next number as its
+    /// instance.
+    pub(in crate::runtime) materialized_state_instances: AtomicU64,
     pub(in crate::runtime) inspection_settings: StateInspectionSettings,
     pub(in crate::runtime) state_memory: state_memory::StateMemoryObservations,
     /// Installed at node startup and shared by each connector that opens an HTTP connection.
@@ -96,10 +125,11 @@ pub(in crate::runtime) struct RuntimeInner {
     /// so that restoring a processor's guests never waits for a compilation.
     pub(in crate::runtime) compiled_wasm_modules:
         DashMap<WasmModuleFile, WasmCompiledBranchProcessor, RandomState>,
-    /// Serializes schedule application on this node, and holds what it has applied. Ingestor
-    /// starts and persisted ownership-handoff activation take the same lock so they observe a
-    /// schedule that is not half applied.
-    pub(in crate::runtime) schedule_application: Mutex<ScheduleApplication>,
+    /// Serializes schedule application on this node, and holds which revision it installed and
+    /// whether hostnames of that revision still wait for their next owners. Ingestor starts, the end
+    /// of an ingestor that ran on for such a hostname and persisted ownership-handoff activation take
+    /// the same lock so they observe a schedule that is not half applied.
+    pub(in crate::runtime) schedule_application: Mutex<RevisionInstallation>,
     /// The committed schedule each domain's execution runs, as the test-only application paths
     /// record it in place of the control plane.
     #[cfg(test)]
@@ -116,8 +146,9 @@ pub(in crate::runtime) struct RuntimeInner {
     /// Every unit held by the node's local drain, which closes its intake for good.
     pub(in crate::runtime) local_drain_quiesce:
         nervix_primitives::sync::blocking::OnceLock<Vec<nervix_execution::QuiesceEngagement>>,
-    /// Whether this node still serves, or saves what it holds to stop. A stopping node marks it
-    /// once, and every domain clock the node holds, or creates afterwards, reads as stopping.
+    /// Whether this node still serves, or saves what it holds to stop, and then which domains go on
+    /// elsewhere. Once a stopping node marks it, every domain clock the node holds, or creates
+    /// afterwards, reads as stopping.
     pub(in crate::runtime) node_save: watch::Sender<NodeSave>,
     pub(in crate::runtime) in_flight_by_domain:
         DashMap<DomainName, Arc<AckRootTracker>, RandomState>,
@@ -129,6 +160,9 @@ pub(in crate::runtime) struct RuntimeInner {
     /// it or the domain starts again.
     pub(in crate::runtime) stop_ledgers:
         DashMap<DomainName, domain_stop::StopLedgerEntry, RandomState>,
+    /// Announces every change of `stop_ledgers`, so a node that owes its stop's owner a report
+    /// answers as soon as its teardown ended.
+    pub(in crate::runtime) stop_ledgers_changed: Notify,
     /// What this node discarded for each domain when it destroyed the entities a revision
     /// dropped, kept until the change's coordinator collects it or the domain's execution ends.
     pub(in crate::runtime) drop_ledgers:
@@ -157,6 +191,10 @@ pub(in crate::runtime) struct RuntimeInner {
     /// its lease expires.
     pub(in crate::runtime) frozen_ownership_handoff_entities:
         Arc<DashMap<DomainNodeUnitRef, Arc<OwnershipHandoffFreezeState>, RandomState>>,
+    /// What this node did that can end a wait for a planned move, counted for whoever waits, here
+    /// or on another node: it released a hold of one, or changed `parametrizer_partitions`. Also
+    /// held by the entity gate's deadline task, alongside the freezes a release lifts.
+    pub(in crate::runtime) handoff_releases: Arc<handoff_releases::HandoffReleases>,
     /// Owns the tasks that finish entity-gate engagements and releases and end each lease, so
     /// teardown can end every lease this node holds once its domains have stopped and wait for
     /// them, rather than leave one to a deadline past the node's stop.
@@ -165,6 +203,10 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) active_domain_alters: entity_gate::DomainAlterations,
     pub(in crate::runtime) state_identities:
         DashMap<DomainNodeUnitRef, SharedStateAssignment, RandomState>,
+    /// Checkpoint histories projected from one admitted Raft state before schedule installation:
+    /// for each scheduled unit, that of its committed owner and that of this node's own run of it.
+    pub(in crate::runtime) checkpoint_lineages:
+        DashMap<DomainNodeUnitRef, state_replication::UnitLineages, RandomState>,
     /// Immutable routes retain the state installed for each replication relationship. Frames and
     /// announcers share those handles with the executing tasks until cold teardown retires them.
     pub(in crate::runtime) state_replication_routing:
@@ -176,6 +218,10 @@ pub(in crate::runtime) struct RuntimeInner {
     /// Volatile consumers and assignments for each client emitter executing on this node.
     pub(in crate::runtime) client_emitters:
         DashMap<DomainNodeRef, Arc<client_emitter::ClientEmitterEndpoint>, RandomState>,
+    /// Changes each time a client ingestor or a client emitter starts executing on this node, so
+    /// that an open refused because this node did not execute its endpoint learns when it might.
+    /// It carries no value: a waiter subscribes, then reads the registries above.
+    pub(in crate::runtime) client_endpoint_starts: watch::Sender<()>,
     /// Endpoint definitions and bound source lifetimes share one immutable publication.
     pub(in crate::runtime) endpoint_intake_routes: EndpointIntakeRoutes<EndpointIngestBinding>,
     pub(in crate::runtime) relay_boundary_fanouts: RelayBoundaryFanoutMap,
@@ -185,6 +231,14 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) fault_injection: ConfiguredFaultInjection,
     /// Published once during startup. The session service holds the same store.
     pub(in crate::runtime) resource_store: ArcSwapOption<ResourceStore>,
+    /// The one copy of each model this node's inference sessions run.
+    pub(in crate::runtime) loaded_models: inferencer::LoadedModels,
+    /// What the live guests of each WASM processor unit this node runs hold, kept while one of
+    /// them lives.
+    pub(in crate::runtime) wasm_guests: shared_loads::SharedLoads<
+        wasm_processor::WasmGuestUnit,
+        StdArc<nervix_wasm::GuestMemoryTally>,
+    >,
     /// Published once, when this node has joined its cluster, and never replaced. It carries the
     /// node's identity and incarnation, and every relay boundary built afterwards holds it too.
     pub(in crate::runtime) remote_dispatcher: ArcSwapOption<RemoteDispatcher>,
@@ -256,15 +310,6 @@ pub(in crate::runtime) struct RuntimeInner {
     )]
     pub(in crate::runtime) prepared_runtime_state_snapshots:
         DashMap<RuntimeStatePlacement, PreparedRuntimeStateSnapshot, RandomState>,
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
-        )
-    )]
-    pub(in crate::runtime) relay_branch_presences:
-        DashMap<RuntimeStatePlacement, RelayBranchPresence, RandomState>,
     /// The holdings every unit of a branch-keyed entity this node owns publishes while its
     /// parametrizer's partition count changes. Each unit's owner registers its publication when it
     /// starts and withdraws it when it ends; claimants and observers read it. No record path
@@ -311,7 +356,16 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) restored_materialized_stream_states:
         DashMap<RuntimeStatePlacement, Arc<ReplicatedMaterializedRelayState>, RandomState>,
     pub(in crate::runtime) relay_state_epochs: DashMap<DomainName, Arc<AtomicU64>, RandomState>,
-    pub(in crate::runtime) materialized_state_changed: Notify,
+    /// The units of materialized relays other nodes own that this node's parked `REQUIRED WAIT`
+    /// reads wait on, each owner asked once for all of them.
+    pub(in crate::runtime) materialized_unit_watches: super::remote_unit_watch::RemoteUnitWatches<
+        super::materialized_unit_watch::MaterializedUnitQuestion,
+    >,
+    /// The holding units of partition transitions other nodes own that this node's claim steps
+    /// wait on, each owner asked once for all of them.
+    pub(in crate::runtime) partition_holdings_watches: super::remote_unit_watch::RemoteUnitWatches<
+        super::partition_holdings::PartitionHoldingsQuestion,
+    >,
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -347,6 +401,10 @@ pub(in crate::runtime) struct RuntimeInner {
         DashMap<RuntimeStatePlacement, Arc<ReplicatedBranchAggregatedState>, RandomState>,
     pub(in crate::runtime) wasm_runtime: WasmRuntime,
     pub(in crate::runtime) connector_host: super::ConnectorHostSettings,
+    /// The pause a listener of this node takes after an accept failed for a reason of its own,
+    /// which a connector's listening socket takes too.
+    pub(in crate::runtime) listener_accept_retry_delay:
+        nervix_models::Setting<nervix_interconnect::AcceptRetryDelay>,
     pub(in crate::runtime) vm_settings: nervix_vm::VmSettings,
     /// The UDF settings every domain's compiled UDFs keep on this node.
     pub(in crate::runtime) udf_settings: nervix_roto::UdfSettings,
@@ -361,11 +419,21 @@ pub(in crate::runtime) struct RuntimeInner {
         nervix_primitives::sync::blocking::OnceLock<nervix_models::ClusterParameterRecord>,
     pub(in crate::runtime) outward_tls: nervix_tls::OutwardTlsPolicy,
     pub(in crate::runtime) cluster_parameters: ArcSwap<nervix_models::ClusterParameterValues>,
-    pub(in crate::runtime) state_replication_poll_interval: Duration,
-    pub(in crate::runtime) checkpoint_announcement_retry:
-        nervix_models::Setting<nervix_models::RuntimeCheckpointAnnouncementRetry>,
-    pub(in crate::runtime) replica_confirmation_recheck:
-        nervix_models::Setting<nervix_models::RuntimeReplicaConfirmationRecheck>,
+    /// Announces every installation of the cluster parameters to the tasks whose timing follows
+    /// them, such as the checkpoint writers' snapshot interval. Each install raises the count.
+    pub(in crate::runtime) cluster_parameter_installs: watch::Sender<u64>,
+    /// Announces every change of the state assignment this node published for any unit: a
+    /// replaced replica, a new owner or an identity it dropped. Each change raises the count.
+    pub(in crate::runtime) state_assignment_publications: watch::Sender<u64>,
+    /// Announces every branch lifecycle that becomes readable on this node: one its owner
+    /// publishes, a replica installs, a transfer leaves or a replacement's copy stores. A restore
+    /// of handed-over branches whose lifecycle had not arrived waits for it.
+    pub(in crate::runtime) branch_lifecycle_installs: watch::Sender<u64>,
+    /// How often a changed runtime state's newest version reaches its replicas.
+    pub(in crate::runtime) state_publication_interval:
+        nervix_models::Setting<nervix_models::RuntimeStatePublicationInterval>,
+    /// The owners this node told, as a replica, that it cannot take their offers yet.
+    pub(in crate::runtime) replica_readiness: super::state_replication::ReplicaReadinessLedger,
     /// How long a graceful stop waits for a task before it reports, once, that the task is still
     /// finishing the work in its hands. It never ends the stop.
     pub(in crate::runtime) stop_report_after:

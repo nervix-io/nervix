@@ -58,6 +58,7 @@ use crate::{
     runtime::OwnershipHandoffError,
 };
 
+mod domains_elsewhere;
 mod settings;
 pub use settings::{ReplicaCount, SchedulingSettings};
 
@@ -703,7 +704,13 @@ impl SessionServiceImpl {
             }
         }
 
-        for (domain, graph) in self.inner.registry.active_graphs() {
+        for (domain, graph) in self.committed_graphs().await {
+            let graph = match graph {
+                Ok(graph) => graph,
+                Err(error) => {
+                    return command_error(format!("cannot resolve domain '{domain}': {error:#}"));
+                }
+            };
             let inputs = self.inner.consensus.domain_planning_inputs(&domain).await;
             let Some(_) = inputs.state() else {
                 continue;
@@ -933,10 +940,22 @@ impl SessionServiceImpl {
         'drain: loop {
             let mut handled_this_iteration = false;
 
-            for (domain, graph) in self.inner.registry.active_graphs() {
+            for (domain, graph) in self.committed_graphs().await {
                 if failed_domains.contains(&domain) {
                     continue;
                 }
+                let graph = match graph {
+                    Ok(graph) => graph,
+                    Err(error) => {
+                        unmoved.record(StoppingNodeUnmoved::CouldHaveMoved);
+                        failed_domains.insert(domain.clone());
+                        outcomes.push(format!(
+                            "- domain={} owner={node_id} failed: {error:#}",
+                            domain.as_str()
+                        ));
+                        continue;
+                    }
+                };
                 let Some(_alter_guard) = self.inner.runtime.try_begin_domain_alter(&domain) else {
                     unmoved.record(StoppingNodeUnmoved::CouldHaveMoved);
                     failed_domains.insert(domain.clone());
@@ -1414,17 +1433,27 @@ impl SessionServiceImpl {
     }
 
     /// Moves this stopping node's scheduled work to other nodes within `deadline`, saves what did
-    /// not move, and releases the cordon the moves set, then reports what the moves came to.
+    /// not move, and releases the cordon the moves set. Then it tells the nodes that asked for
+    /// changes of state rows how far each one came, and reports what the moves came to.
     pub(in crate::application) async fn move_local_node_for_shutdown(
         &self,
         save: ShutdownSave,
         deadline: ShutdownDeadline,
     ) -> ShutdownMoveOutcome {
-        let local_node_id = self.inner.consensus.local_node_id().clone();
-        let ShutdownSave::MovesFirst = save else {
-            return ShutdownOwnershipMove::NoReplacement
-                .outcome(&local_node_id, deadline.timeout());
+        let ownership_move = match save {
+            ShutdownSave::MovesFirst => self.move_local_units_for_shutdown(deadline).await,
+            ShutdownSave::Saved => ShutdownOwnershipMove::NoReplacement,
         };
+        // Each unit has moved or is saved here, so none of its rows changes any more.
+        self.end_asked_state_changes(deadline).await;
+        ownership_move.outcome(self.inner.consensus.local_node_id(), deadline.timeout())
+    }
+
+    async fn move_local_units_for_shutdown(
+        &self,
+        deadline: ShutdownDeadline,
+    ) -> ShutdownOwnershipMove {
+        let local_node_id = self.inner.consensus.local_node_id().clone();
         info!(
             node_id = %local_node_id,
             shutdown_timeout = %humantime::format_duration(deadline.timeout()),
@@ -1454,23 +1483,19 @@ impl SessionServiceImpl {
             self.settle_shutdown_drain_cordon(&local_node_id, drain_cordon, &budget, &mut requests);
         let remainder = self.save_local_node_for_shutdown();
         futures_util::future::join(cordon_settlement, remainder).await;
-        ownership_move.outcome(&local_node_id, deadline.timeout())
+        ownership_move
     }
 
     /// Saves everything this stopping node holds, and reports what the save cut.
     ///
-    /// The save holds this node's installation turn while it runs. An installation of the
-    /// committed state would install or restart units while the save stops this node's
-    /// executions, so the save waits for the one under way, and none begins until the save ends;
-    /// terminal teardown then ends the wait of any that asked meanwhile.
+    /// The node goes on installing the committed state until everything it holds rests, because a
+    /// record can wait for an installation: one whose partition moved goes on only once this node
+    /// installed the partition's next owner, and one a hold keeps back only once this node runs
+    /// what the move committed. An installation would install or restart units while the save stops
+    /// this node's executions, so installations end for good before it stops any; terminal
+    /// teardown ends the wait of any application that asks for the turn meanwhile.
     async fn save_local_node_for_shutdown(&self) {
-        let installation_turn = self
-            .inner
-            .runtime_admission
-            .begin_installation(&self.inner.drain_support_shutdown)
-            .await;
-        let report = self.inner.runtime.save_local_node().await;
-        drop(installation_turn);
+        let report = self.save_beside_other_nodes().await;
         for (domain, cuts) in &report.cuts {
             for cut in cuts.list() {
                 Self::report_shutdown_cut(domain, &cut);
@@ -1498,6 +1523,9 @@ impl SessionServiceImpl {
                 "graceful shutdown ended an ingestor's session and cut the payloads its pause \
                  retained"
             ),
+            // A save waits for work in motion. It cuts only what began after its last look: an
+            // attempt of a retry whose destination gave no answer in time, or a relay that took a
+            // batch as the executions were told to stop.
             StopCutReason::Enforcement => warn!(
                 domain = domain.as_str(),
                 entity_kind = %cut.entity.kind.as_ref(),
@@ -2293,7 +2321,7 @@ impl SessionServiceImpl {
         let stateful_units = current_nodes
             .iter()
             .zip(&current_units)
-            .filter(|(node, _)| !node.ownership_state_components().is_empty())
+            .filter(|(node, _)| node.keeps_replicated_state())
             .map(|(_, unit)| *unit)
             .collect::<Vec<_>>();
         let replicated = if stateful_units.is_empty() {

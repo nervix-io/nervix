@@ -1,8 +1,9 @@
 Feature: List conversions
-  # A Scenario Outline reads every <name> as an Examples column, so each list type is written in
-  # the Examples tables below.
+  # A Scenario Outline reads <name> as an Examples column. Spaces inside the outer brackets
+  # keep the brackets literal in commands. The expected canonical text takes its brackets from
+  # the Examples table.
 
-  Scenario Outline: AS and TRY_CAST convert the elements and the containers of a list
+  Scenario Outline: CAST and PARSE convert the elements and containers of a list
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -26,6 +27,7 @@ Feature: List conversions
         triple <i64_triple> OPTIONAL,
         triple_converted BOOL,
         numbers <i64_vec> OPTIONAL,
+        numbers_inferred <i64_vec> OPTIONAL,
         numbers_converted BOOL
       );
       CREATE SCHEMA strict_list (
@@ -33,7 +35,8 @@ Feature: List conversions
         route STRING,
         triple <i64_triple> OPTIONAL,
         triple_converted BOOL,
-        numbers <i64_vec> OPTIONAL
+        numbers <i64_vec> OPTIONAL,
+        numbers_explicit <i64_vec> OPTIONAL
       );
       CREATE SCHEMA list_error (
         input_id STRING,
@@ -60,21 +63,23 @@ Feature: List conversions
         UNPARAMETRIZED
         TO tolerant_lists
           SET id = input.id,
-              counts = input.counts AS <f32_vec>,
+              counts = CAST(input.counts),
               counts_converted = NOT is_null(output.counts),
-              grid = input.grid AS <f64_grid>,
-              grid_rows = input.grid AS <i64_rows>,
-              triple = TRY_CAST(input.counts AS <i64_triple>),
+              grid = CAST::< <f64_grid> >(input.grid),
+              grid_rows = CAST::< <i64_rows> >(input.grid),
+              triple = TRY_CAST(input.counts),
               triple_converted = NOT is_null(output.triple),
-              numbers = TRY_CAST(input.texts AS <i64_vec>),
-              numbers_converted = NOT is_null(output.numbers)
+              numbers = TRY_PARSE::< <i64_vec> >(input.texts),
+              numbers_inferred = TRY_PARSE(input.texts),
+              numbers_converted = NOT is_null(output.numbers) AND NOT is_null(output.numbers_inferred)
           FLUSH IMMEDIATE
         TO strict_lists
           SET id = input.id,
               route = 'strict',
-              triple = input.counts AS <i64_triple>,
+              triple = CAST(input.counts),
               triple_converted = NOT is_null(output.triple),
-              numbers = input.texts AS <i64_vec>
+              numbers = PARSE(input.texts),
+              numbers_explicit = PARSE::< <i64_vec> >(input.texts)
           FLUSH IMMEDIATE
           ON ANY ERROR SEND TO list_errors
           SET input_id = input.id,
@@ -90,14 +95,14 @@ Feature: List conversions
       """
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      "id":"fits" | "counts":[1.0,2.0,3.0] | "counts_converted":true | "grid":[[1.0,2.0],[3.0,4.0]] | "grid_rows":[[1,2],[3,4]] | "triple":[1,2,3] | "triple_converted":true | "numbers":[7,8] | "numbers_converted":true
-      "id":"short" | "counts":[1.0,2.0] | "counts_converted":true | "grid":[[5.0,6.0],[7.0,8.0]] | "grid_rows":[[5,6],[7,8]] | "triple_converted":false | "numbers":[9] | "numbers_converted":true
-      "id":"missing" | "counts_converted":false | "grid":[[0.0,-1.0],[-2.0,0.0]] | "grid_rows":[[0,-1],[-2,0]] | "triple_converted":false | "numbers":[] | "numbers_converted":true
+      "id":"fits" | "counts":[1.0,2.0,3.0] | "counts_converted":true | "grid":[[1.0,2.0],[3.0,4.0]] | "grid_rows":[[1,2],[3,4]] | "triple":[1,2,3] | "triple_converted":true | "numbers":[7,8] | "numbers_inferred":[7,8] | "numbers_converted":true
+      "id":"short" | "counts":[1.0,2.0] | "counts_converted":true | "grid":[[5.0,6.0],[7.0,8.0]] | "grid_rows":[[5,6],[7,8]] | "triple_converted":false | "numbers":[9] | "numbers_inferred":[9] | "numbers_converted":true
+      "id":"missing" | "counts_converted":false | "grid":[[0.0,-1.0],[-2.0,0.0]] | "grid_rows":[[0,-1],[-2,0]] | "triple_converted":false | "numbers":[] | "numbers_inferred":[] | "numbers_converted":true
       "id":"malformed" | "counts":[4.0,5.0,6.0] | "counts_converted":true | "grid":[[1.0,1.0],[1.0,1.0]] | "grid_rows":[[1,1],[1,1]] | "triple":[4,5,6] | "triple_converted":true | "numbers_converted":false
-      "id":"fits" | "route":"strict" | "triple":[1,2,3] | "triple_converted":true | "numbers":[7,8]
-      "id":"missing" | "route":"strict" | "triple_converted":false | "numbers":[]
-      "input_id":"short" | cast_failed: cannot cast a list of length 2 to an ARRAY of length 3
-      "input_id":"malformed" | cast_failed: cannot cast list element to Int64
+      "id":"fits" | "route":"strict" | "triple":[1,2,3] | "triple_converted":true | "numbers":[7,8] | "numbers_explicit":[7,8]
+      "id":"missing" | "route":"strict" | "triple_converted":false | "numbers":[] | "numbers_explicit":[]
+      "input_id":"short" | cast_failed: CAST list of length 2 does not fit an ARRAY of length 3
+      "input_id":"malformed" | cast_failed: PARSE list element: text 'x' is not an integer
       """
     When these Plexus commands are executed on the leader node
       """
@@ -105,29 +110,29 @@ Feature: List conversions
       """
     Then the last command output contains
       """
-      counts = input.counts AS <f32_vec>,
+      counts = CAST(input.counts),
       """
     And the last command output contains
       """
-      grid = input.grid AS <f64_grid>,
+      grid = CAST::<f64_grid_argument>(input.grid),
       """
     And the last command output contains
       """
-      grid_rows = input.grid AS <i64_rows>,
+      grid_rows = CAST::<i64_rows_argument>(input.grid),
       """
     And the last command output contains
       """
-      triple = TRY_CAST(input.counts AS <i64_triple>),
+      triple = TRY_CAST(input.counts),
       """
     And the last command output contains
       """
-      numbers = TRY_CAST(input.texts AS <i64_vec>)
+      numbers = TRY_PARSE::<i64_vec_argument>(input.texts)
       """
 
     Examples:
-      | cluster_size | replica_count | i64_vec  | text_vec    | f32_vec  | i64_grid         | f64_grid         | i64_rows      | i64_triple    |
-      | 1            | 0             | VEC<I64> | VEC<STRING> | VEC<F32> | ARRAY<I64, 2, 2> | ARRAY<F64, 2, 2> | VEC<VEC<I64>> | ARRAY<I64, 3> |
-      | 3            | 0             | VEC<I64> | VEC<STRING> | VEC<F32> | ARRAY<I64, 2, 2> | ARRAY<F64, 2, 2> | VEC<VEC<I64>> | ARRAY<I64, 3> |
+      | cluster_size | replica_count | i64_vec  | text_vec    | f32_vec  | i64_grid         | f64_grid         | i64_rows      | i64_triple    | f64_grid_argument  | i64_rows_argument | i64_vec_argument |
+      | 1            | 0             | VEC<I64> | VEC<STRING> | VEC<F32> | ARRAY<I64, 2, 2> | ARRAY<F64, 2, 2> | VEC<VEC<I64>> | ARRAY<I64, 3> | <ARRAY<F64, 2, 2>> | <VEC<VEC<I64>>>   | <VEC<I64>>       |
+      | 3            | 0             | VEC<I64> | VEC<STRING> | VEC<F32> | ARRAY<I64, 2, 2> | ARRAY<F64, 2, 2> | VEC<VEC<I64>> | ARRAY<I64, 3> | <ARRAY<F64, 2, 2>> | <VEC<VEC<I64>>>   | <VEC<I64>>       |
 
   # A CASE selects only scalar results, so each arm reduces the list it converts.
   Scenario Outline: A conditional arm converts a list only for the messages that select it
@@ -174,8 +179,8 @@ Feature: List conversions
         TO routed_totals
           SET id = input.id,
               total = CASE
-                WHEN input.kind = 'tolerant' THEN sum(TRY_CAST(input.counts AS <i64_triple>))
-                WHEN input.kind = 'strict' THEN sum(input.counts AS <i64_triple>)
+                WHEN input.kind = 'tolerant' THEN sum(TRY_CAST::< <i64_triple> >(input.counts))
+                WHEN input.kind = 'strict' THEN sum(CAST::< <i64_triple> >(input.counts))
                 ELSE -1
               END,
               converted = NOT is_null(output.total)
@@ -196,7 +201,7 @@ Feature: List conversions
       "id":"tolerant-valid" | "total":6 | "converted":true
       "id":"tolerant-invalid" | "converted":false
       "id":"strict-valid" | "total":15 | "converted":true
-      "input_id":"strict-invalid" | cast_failed: cannot cast a list of length 1 to an ARRAY of length 3
+      "input_id":"strict-invalid" | cast_failed: CAST list of length 1 does not fit an ARRAY of length 3
       "id":"unselected" | "total":-1 | "converted":true
       """
 
@@ -244,7 +249,7 @@ Feature: List conversions
       CREATE INFERENCER transform_grid FROM integer_grids
         USING RESOURCE inference VERSION 1
         FILE 'models/matrix_identity.onnx' WORKING MEMORY RELEASED
-        INPUTS { "matrix" <tensor_type>[2, 3] = input.rows AS <f32_grid> }
+        INPUTS { "matrix" <tensor_type>[2, 3] = CAST::< <f32_grid> >(input.rows) }
         OUTPUT SCHEMA { "transformed" <tensor_type>[2, 3] }
         UNPARAMETRIZED
         TO transformed_grids
@@ -298,55 +303,55 @@ Feature: List conversions
     And these Plexus commands fail with "an ARRAY or VEC value converts only to an ARRAY or VEC type"
       """
       CREATE JUNCTION list_to_text FROM list_sources UNPARAMETRIZED
-        TO converted_values SET id = input.id, text = <open>input.counts AS STRING<close>
+        TO converted_values SET id = input.id, text = <function>(input.counts)
         FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "an ARRAY or VEC value converts only to an ARRAY or VEC type"
       """
       CREATE JUNCTION array_to_number FROM list_sources UNPARAMETRIZED
-        TO converted_values SET id = input.id, number = <open>input.pair AS I64<close>
+        TO converted_values SET id = input.id, number = <function>(input.pair)
         FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "only an ARRAY or VEC value converts to an ARRAY or VEC type"
       """
       CREATE JUNCTION text_to_list FROM list_sources UNPARAMETRIZED
-        TO converted_values SET id = input.id, texts = <open>input.id AS <text_vec><close>
+        TO converted_values SET id = input.id, texts = <function>(input.id)
         FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "an ARRAY or VEC value nested 1 deep converts only to a type nested 1 deep, found one nested 2 deep"
       """
       CREATE JUNCTION deeper_list FROM list_sources UNPARAMETRIZED
-        TO converted_values SET id = input.id, nested = <open>input.counts AS <i64_rows><close>
+        TO converted_values SET id = input.id, nested = <function>(input.counts)
         FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "an ARRAY of length 2 never converts to an ARRAY of length 3"
       """
       CREATE JUNCTION longer_array FROM list_sources UNPARAMETRIZED
-        TO converted_values SET id = input.id, triple = <open>input.pair AS <i64_triple><close>
+        TO converted_values SET id = input.id, triple = <function>(input.pair)
         FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "an ARRAY of length 3 never converts to an ARRAY of length 4"
       """
       CREATE JUNCTION wider_grid FROM list_sources UNPARAMETRIZED
-        TO converted_values SET id = input.id, wide_grid = <open>input.grid AS <i64_wide_grid><close>
+        TO converted_values SET id = input.id, wide_grid = <function>(input.grid)
         FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "BYTES conversions require bytes_from_utf8, bytes_to_utf8, base64 or hex functions"
       """
       CREATE JUNCTION bytes_to_text FROM list_sources UNPARAMETRIZED
-        TO converted_values SET id = input.id, texts = <open>input.chunks AS <text_vec><close>
+        TO converted_values SET id = input.id, texts = <function>(input.chunks)
         FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "BYTES conversions require bytes_from_utf8, bytes_to_utf8, base64 or hex functions"
       """
       CREATE JUNCTION numbers_to_bytes FROM list_sources UNPARAMETRIZED
-        TO converted_values SET id = input.id, payloads = <open>input.counts AS <bytes_vec><close>
+        TO converted_values SET id = input.id, payloads = <function>(input.counts)
         FLUSH IMMEDIATE;
       """
 
     Examples:
-      | cluster_size | open      | close | i64_vec  | i64_pair      | i64_grid         | bytes_vec  | text_vec    | i64_rows      | i64_triple    | i64_wide_grid    |
-      | 1            |           |       | VEC<I64> | ARRAY<I64, 2> | ARRAY<I64, 2, 3> | VEC<BYTES> | VEC<STRING> | VEC<VEC<I64>> | ARRAY<I64, 3> | ARRAY<I64, 2, 4> |
-      | 3            |           |       | VEC<I64> | ARRAY<I64, 2> | ARRAY<I64, 2, 3> | VEC<BYTES> | VEC<STRING> | VEC<VEC<I64>> | ARRAY<I64, 3> | ARRAY<I64, 2, 4> |
-      | 1            | TRY_CAST( | )     | VEC<I64> | ARRAY<I64, 2> | ARRAY<I64, 2, 3> | VEC<BYTES> | VEC<STRING> | VEC<VEC<I64>> | ARRAY<I64, 3> | ARRAY<I64, 2, 4> |
-      | 3            | TRY_CAST( | )     | VEC<I64> | ARRAY<I64, 2> | ARRAY<I64, 2, 3> | VEC<BYTES> | VEC<STRING> | VEC<VEC<I64>> | ARRAY<I64, 3> | ARRAY<I64, 2, 4> |
+      | cluster_size | function | i64_vec  | i64_pair      | i64_grid         | bytes_vec  | text_vec    | i64_rows      | i64_triple    | i64_wide_grid    |
+      | 1            | CAST     | VEC<I64> | ARRAY<I64, 2> | ARRAY<I64, 2, 3> | VEC<BYTES> | VEC<STRING> | VEC<VEC<I64>> | ARRAY<I64, 3> | ARRAY<I64, 2, 4> |
+      | 3            | CAST     | VEC<I64> | ARRAY<I64, 2> | ARRAY<I64, 2, 3> | VEC<BYTES> | VEC<STRING> | VEC<VEC<I64>> | ARRAY<I64, 3> | ARRAY<I64, 2, 4> |
+      | 1            | TRY_CAST | VEC<I64> | ARRAY<I64, 2> | ARRAY<I64, 2, 3> | VEC<BYTES> | VEC<STRING> | VEC<VEC<I64>> | ARRAY<I64, 3> | ARRAY<I64, 2, 4> |
+      | 3            | TRY_CAST | VEC<I64> | ARRAY<I64, 2> | ARRAY<I64, 2, 3> | VEC<BYTES> | VEC<STRING> | VEC<VEC<I64>> | ARRAY<I64, 3> | ARRAY<I64, 2, 4> |

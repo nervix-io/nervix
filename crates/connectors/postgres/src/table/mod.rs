@@ -9,8 +9,8 @@
 //!   insert every write becomes under the emitter's `BATCH` limits and the size of one protocol
 //!   message, its parameters and their exact encoded size, the `ON CONFLICT` clause of a conflict
 //!   action, statement deadlines and the classification of every answer by its declared SQLSTATE.
-//! - **Depends on.** The connector contract, vocabulary values, Arrow arrays, `error-stack`, Tokio
-//!   and the `sqlx` driver.
+//! - **Depends on.** The connector contract, vocabulary values, Arrow arrays, the node's bounded
+//!   executor, `error-stack`, Tokio and the `sqlx` driver.
 //! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
 //!   connector implementation.
 
@@ -28,10 +28,12 @@
 #![cfg_attr(
     nervix_lint,
     nervix::host_services(
+        executor,
         metrics,
         pool,
-        reason = "the Postgres table emitter writes through the pool its host leased for it and \
-                  records the inserts it prepares"
+        reason = "the Postgres table emitter writes through the pool its host leased for it, \
+                  which looks at refused TLS files on the node's bounded executor, and records \
+                  the inserts it prepares"
     )
 )]
 
@@ -41,19 +43,23 @@ use async_trait::async_trait;
 use error_stack::{Context, Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    ClientConfigError, ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
-    EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
-    EmitterWriteError, EmitterWriteResult, EntityVerification, EntityVerificationError,
-    MappedEmitterMember, MappedEmitterRows, MeasuredRequest, MissingExternalEntity,
-    PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease, RejectedEmitterMember,
-    RowEmitter, RowRequest, RowRequestLimits, client_tls_paths, optional_bool_client_config_value,
-    optional_client_config_value,
+    ClientConfigError, ClientConfigKey, ClientConfigReader, ClientConfigReaderExt as _,
+    ClientPlaces, ConfiguredDeadline, ConnectorDeclarations, ConnectorDefinedNames, EmitterFinish,
+    EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecordPosition,
+    EmitterStartResult, EmitterWriteError, EmitterWriteResult, EntityVerification,
+    EntityVerificationError, MappedEmitterMember, MappedEmitterRows, MappedSqlDecimal,
+    MeasuredRequest, MissingExternalEntity, PerRecordOutcome, PooledClient, PooledClientHost,
+    PooledClientLease, RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits,
+    SqlDecimalDigits, SqlDecimalShape, client_tls_paths,
 };
+use nervix_connector_postgres_declarations::{
+    self as postgres_decl, POSTGRES_DRIVER_URL, PostgresDeclarations, PostgresSslMode,
+};
+use nervix_execution::Executor;
 use nervix_models::{
     ClientConfigEntry, ClientConfigSchemaError, ClientDeadline, ClientPoolBounds, ConnectorKind,
     ConnectorOutcome, EmitterBatchPolicy, ExternalErrorCode, ExternalResponseCode, FieldPath,
-    POSTGRES_ADDRESS_KEY, POSTGRES_DRIVER_URL, POSTGRES_MESSAGE_SIZE_MAXIMUM,
-    POSTGRES_SQLSTATE_CODES, PostgresSslMode, PostgresTableName, Timestamp,
+    POSTGRES_MESSAGE_SIZE_MAXIMUM, POSTGRES_SQLSTATE_CODES, PostgresTableName, Timestamp,
 };
 use nervix_primitives::{sync::OwnedSemaphorePermit, time::Instant};
 use sqlx::{
@@ -65,10 +71,14 @@ use tracing::{debug, trace};
 use url::Url;
 
 mod bindings;
+mod decimals;
 mod statement_deadline;
+mod tls_files;
 
 use bindings::{Bindings, BindingsSql, add_bytes, count};
+use decimals::{NumericColumn, NumericColumnRequired};
 use statement_deadline::PostgresStatementDeadline;
+use tls_files::PostgresTlsFiles;
 
 const POSTGRES: ConnectorKind = PostgresPool::CONNECTOR;
 
@@ -103,6 +113,8 @@ pub struct PostgresPool {
     /// The deadline each checkout keeps, which one that runs out of it names.
     checkout: ConfiguredDeadline,
     statement: Option<PostgresStatementDeadline>,
+    /// The TLS files the driver reads for every connection it opens.
+    tls_files: PostgresTlsFiles,
 }
 
 /// One connection borrowed from the shared pool, returned to it when this is dropped.
@@ -151,6 +163,10 @@ impl ConnectionCheckout for PooledClientLease<PostgresPool> {
     }
 }
 
+impl ConnectorDeclarations for PostgresPool {
+    const DEFINED_NAMES: ConnectorDefinedNames = PostgresDeclarations::DEFINED_NAMES;
+}
+
 /// The node's shared pool is the pooled client of a Postgres `CLIENT`, which the host opens once
 /// and leases to every local emitter of that client.
 #[async_trait]
@@ -159,13 +175,14 @@ impl PooledClient for PostgresPool {
 
     type OpenError = EmitterOpenError;
 
-    /// The driver resolves and dials the server itself, so the pool takes nothing from its node.
+    /// The driver resolves and dials the server itself, so the pool takes from its node only the
+    /// executor that looks at the TLS files the driver refused.
     async fn open(
         config: &[ClientConfigEntry],
         bounds: ClientPoolBounds,
-        _host: &PooledClientHost,
+        host: &PooledClientHost,
     ) -> EmitterStartResult<Self> {
-        Self::open(config, bounds).await
+        Self::open(config, bounds, host.executor()).await
     }
 }
 
@@ -177,6 +194,7 @@ pub struct PostgresTableEmitterConfig {
     pub table: PostgresTableName,
     /// The columns the emitter's `VALUES` maps, in the order every write carries their values.
     pub columns: Vec<String>,
+    pub decimals: Vec<MappedSqlDecimal>,
     pub conflict_action: PostgresConflictAction,
     /// The emitter's `BATCH` limits, which bound the rows and the measured bytes of every insert.
     pub batch: EmitterBatchPolicy,
@@ -197,6 +215,7 @@ pub struct PostgresTableEmitter {
     table: PostgresTableName,
     /// The columns the emitter's `VALUES` maps, in the order every write carries their values.
     columns: Vec<String>,
+    decimals: Vec<MappedSqlDecimal>,
     /// The declared type of each mapped column, in the order of `columns`, as the emitter last read
     /// them from its table, or nothing until it reads them again: when it opens, and after an
     /// answer that says the table, a mapped column or a type its insert names is gone.
@@ -299,11 +318,31 @@ const COLUMN: &str = "column";
 /// through this one query, so an insert compares exactly what verification kept.
 macro_rules! column_types_sql {
     () => {
-        "SELECT array_agg(a.atttypid::regtype::text ORDER BY c.number), \
-         array_agg(COALESCE(t.typcategory = 'A' OR t.typndims > 0, false) ORDER BY c.number) FROM \
-         unnest($2::text[]) WITH ORDINALITY AS c(name, number) LEFT JOIN pg_catalog.pg_attribute a \
-         ON a.attrelid = to_regclass($1) AND a.attname = c.name AND a.attnum > 0 AND NOT \
-         a.attisdropped LEFT JOIN pg_catalog.pg_type t ON t.oid = a.atttypid"
+        column_types_sql!("a.atttypid::regtype::text")
+    };
+    ($name:literal) => {
+        concat!(
+            "SELECT array_agg(",
+            $name,
+            " ORDER BY c.number), ",
+            "array_agg(COALESCE(t.typcategory = 'A' OR t.typndims > 0, false) ORDER BY c.number) \
+             FROM unnest($2::text[]) WITH ORDINALITY AS c(name, number) LEFT JOIN \
+             pg_catalog.pg_attribute a ON a.attrelid = to_regclass($1) AND a.attname = c.name AND \
+             a.attnum > 0 AND NOT a.attisdropped LEFT JOIN pg_catalog.pg_type t ON t.oid = \
+             a.atttypid"
+        )
+    };
+}
+
+/// A decimal emitter's guard also compares numeric precision and scale. Other destination types
+/// keep their usual casts, and an emitter with no decimals keeps its original catalog query.
+macro_rules! decimal_column_types_sql {
+    () => {
+        column_types_sql!(
+            "CASE WHEN a.atttypid IN ('pg_catalog.numeric'::regtype, \
+             'pg_catalog.numeric[]'::regtype) THEN pg_catalog.format_type(a.atttypid, \
+             a.atttypmod) ELSE a.atttypid::regtype::text END"
+        )
     };
 }
 
@@ -312,6 +351,12 @@ macro_rules! column_types_sql {
 const TABLE_LOOKUP_SQL: &str = concat!(
     "WITH \"column types\"(types, arrays) AS (",
     column_types_sql!(),
+    ") SELECT to_regclass($1) IS NOT NULL, types, arrays FROM \"column types\""
+);
+
+const DECIMAL_TABLE_LOOKUP_SQL: &str = concat!(
+    "WITH \"column types\"(types, arrays) AS (",
+    decimal_column_types_sql!(),
     ") SELECT to_regclass($1) IS NOT NULL, types, arrays FROM \"column types\""
 );
 
@@ -521,27 +566,22 @@ struct PostgresPoolPolicy {
 }
 
 impl PostgresPoolPolicy {
-    /// The policy `config` declares, each value held to its rule again before the pool opens.
-    fn read(config: &[ClientConfigEntry]) -> EmitterStartResult<Self> {
+    /// The policy `reader` reads, each value held to its rule again before the pool opens.
+    fn read(reader: ClientConfigReader<'_>) -> EmitterStartResult<Self> {
         let invalid = || EmitterOpenError::InvalidConfiguration {
             connector: POSTGRES.keyword(),
         };
-        let effective = ConnectorKind::Postgres
-            .client()
-            .assured("the Postgres connector declares a configured client")
-            .config
-            .effective_entries(config);
-        let checkout = ConfiguredDeadline::pool_acquire(&effective)
+        let checkout = ConfiguredDeadline::pool_acquire(reader)
             .change_context_lazy(invalid)?
-            .assured("the effective configuration supplies every defaulted key");
-        let test_before_acquire =
-            optional_bool_client_config_value(&effective, "pool_test_before_acquire")
-                .change_context_lazy(invalid)?
-                .assured("the effective configuration supplies every defaulted key");
-        let idle =
-            Self::lifetime(&effective, "pool_idle_timeout_ms").change_context_lazy(invalid)?;
-        let maximum =
-            Self::lifetime(&effective, "pool_max_lifetime_ms").change_context_lazy(invalid)?;
+            .assured("the schema supplies every defaulted key");
+        let test_before_acquire = reader
+            .optional_bool_config(&postgres_decl::POOL_TEST_BEFORE_ACQUIRE)
+            .change_context_lazy(invalid)?
+            .assured("the schema supplies every defaulted key");
+        let idle = Self::lifetime(reader, &postgres_decl::POOL_IDLE_TIMEOUT)
+            .change_context_lazy(invalid)?;
+        let maximum = Self::lifetime(reader, &postgres_decl::POOL_MAX_LIFETIME)
+            .change_context_lazy(invalid)?;
         Ok(Self {
             checkout,
             idle,
@@ -550,15 +590,14 @@ impl PostgresPoolPolicy {
         })
     }
 
-    /// The lifetime the declared key `name` sets in `effective`, held to the rule of its value.
+    /// The lifetime the declared `key` sets in `reader`, held to the rule of its value.
     fn lifetime(
-        effective: &[ClientConfigEntry],
-        name: &'static str,
+        reader: ClientConfigReader<'_>,
+        key: &ClientConfigKey,
     ) -> Result<Duration, Report<ClientConfigError>> {
-        let value = optional_client_config_value(effective, name)
-            .assured("the effective configuration supplies every defaulted key");
+        let value = reader.defaulted(key);
         let lifetime = ClientDeadline::parse(value)
-            .change_context(ClientConfigError::InvalidDeadline { key: name })?;
+            .change_context(ClientConfigError::InvalidDeadline { key: key.name })?;
         Ok(lifetime.duration())
     }
 
@@ -578,14 +617,17 @@ impl PostgresPool {
     /// Open the node's shared Postgres pool for one named client, sized by its declared bounds.
     ///
     /// SQLx's own pool enforces the ceiling and treats its connections as [`PostgresPoolPolicy`]
-    /// describes, retiring them within the same maximum.
+    /// describes, retiring them within the same maximum. When the driver refuses the client's TLS
+    /// files, `executor` looks at them.
     pub async fn open(
         config: &[ClientConfigEntry],
         bounds: ClientPoolBounds,
+        executor: &Executor,
     ) -> EmitterStartResult<Self> {
-        let Some(addr) = optional_client_config_value(config, POSTGRES_ADDRESS_KEY) else {
+        let reader = ClientConfigReader::for_connector::<PostgresDeclarations>(config);
+        let Some(addr) = reader.optional(&postgres_decl::ADDR) else {
             let cause = ClientConfigSchemaError::MissingRequired {
-                key: POSTGRES_ADDRESS_KEY,
+                key: postgres_decl::ADDR.name,
             };
             return Err(Report::new(cause.clone())
                 .change_context(EmitterOpenError::InvalidConfiguration {
@@ -593,8 +635,9 @@ impl PostgresPool {
                 })
                 .attach_printable(cause));
         };
-        let PostgresConnectionOptions { driver, statement } = connect_options(addr, config)?;
-        let policy = PostgresPoolPolicy::read(config)?;
+        let PostgresConnectionOptions { driver, statement } = connect_options(addr, reader)?;
+        let policy = PostgresPoolPolicy::read(reader)?;
+        let tls_files = PostgresTlsFiles::new(&driver, executor.clone());
         let opened = policy.pool_options(bounds).connect_with(driver).await;
         match opened {
             Ok(connections) => Ok(Self {
@@ -602,6 +645,7 @@ impl PostgresPool {
                 places: ClientPlaces::new(bounds.maximum()),
                 checkout: policy.checkout,
                 statement,
+                tls_files,
             }),
             Err(source) => {
                 let failed = if refuses_setup(&source) {
@@ -613,7 +657,10 @@ impl PostgresPool {
                         connector: POSTGRES.keyword(),
                     }
                 };
-                Err(checkout_failure(source, policy.checkout, failed))
+                match tls_files.refusal(&source).await {
+                    Some(refusal) => Err(refusal.change_context(failed)),
+                    None => Err(checkout_failure(source, policy.checkout, failed)),
+                }
             }
         }
     }
@@ -638,7 +685,10 @@ impl PostgresPool {
                         connector: POSTGRES.keyword(),
                     }
                 };
-                Err(checkout_failure(source, self.checkout, failed))
+                match self.tls_files.refusal(&source).await {
+                    Some(refusal) => Err(refusal.change_context(failed)),
+                    None => Err(checkout_failure(source, self.checkout, failed)),
+                }
             }
         }
     }
@@ -684,7 +734,7 @@ fn checkout_failure<C: Context>(
 /// encrypted connection without peer verification are both refused rather than silently allowed.
 pub(crate) fn connect_options(
     addr: &str,
-    config: &[ClientConfigEntry],
+    reader: ClientConfigReader<'_>,
 ) -> EmitterStartResult<PostgresConnectionOptions> {
     let invalid = || EmitterOpenError::InvalidConfiguration {
         connector: POSTGRES.keyword(),
@@ -697,7 +747,7 @@ pub(crate) fn connect_options(
                 .attach_printable(PostgresConfigurationError::Address(cause)));
         }
     };
-    if let Err(report) = POSTGRES_DRIVER_URL.validate_scheme(POSTGRES_ADDRESS_KEY, &url) {
+    if let Err(report) = POSTGRES_DRIVER_URL.validate_scheme(postgres_decl::ADDR.name, &url) {
         let description = report.current_context().clone();
         return Err(report
             .change_context(invalid())
@@ -714,7 +764,7 @@ pub(crate) fn connect_options(
     };
     options = options.ssl_mode(driver_mode);
 
-    let tls = client_tls_paths(config);
+    let tls = client_tls_paths(reader);
     if !tls.is_empty() && !verify_full {
         let cause = PostgresConfigurationError::TlsFilesRequireVerification;
         return Err(Report::new(cause)
@@ -735,7 +785,7 @@ pub(crate) fn connect_options(
     if let Some(ca_file) = &tls.ca_file {
         options = options.ssl_root_cert(ca_file);
     }
-    let statement = PostgresStatementDeadline::read(config).change_context_lazy(invalid)?;
+    let statement = PostgresStatementDeadline::read(reader).change_context_lazy(invalid)?;
     if let Some(deadline) = statement {
         options = deadline.configure(options);
     }
@@ -756,6 +806,7 @@ impl PostgresTableEmitter {
         let PostgresTableEmitterConfig {
             table,
             columns,
+            decimals,
             conflict_action,
             batch,
         } = config;
@@ -768,6 +819,7 @@ impl PostgresTableEmitter {
             connections: Box::new(pool),
             table,
             columns,
+            decimals,
             column_types: None,
             conflict_action,
             limits: RowRequestLimits::from(batch)
@@ -820,7 +872,12 @@ impl PostgresTableEmitter {
             Err(failure) => return Err(self.undecided_lookup(failure)),
         };
         let statement = connection.statement;
-        let reading = sqlx::query(TABLE_LOOKUP_SQL)
+        let lookup = if self.decimals.is_empty() {
+            TABLE_LOOKUP_SQL
+        } else {
+            DECIMAL_TABLE_LOOKUP_SQL
+        };
+        let reading = sqlx::query(lookup)
             .bind(self.table_sql())
             .bind(self.columns.as_slice())
             .fetch_one(&mut *connection.connection);
@@ -862,6 +919,35 @@ impl PostgresTableEmitter {
         TableLookup { exists, catalog }.column_types(&self.table, &self.columns)
     }
 
+    fn decimal_digits(
+        &self,
+        columns: &[ColumnType],
+    ) -> Result<Vec<Option<SqlDecimalDigits>>, Report<EntityVerificationError>> {
+        let mut digits = vec![None; self.columns.len()];
+        for mapped in &self.decimals {
+            let Some(numeric) = columns[mapped.index].numeric(mapped.shape) else {
+                let required = match mapped.shape {
+                    SqlDecimalShape::Scalar => "a PostgreSQL numeric column for a DECIMAL",
+                    SqlDecimalShape::List => "a PostgreSQL numeric array column for a decimal list",
+                };
+                let detail = NumericColumnRequired {
+                    column: self.columns[mapped.index].clone(),
+                    required,
+                };
+                return Err(Report::new(detail).change_context(
+                    EntityVerificationError::Incompatible {
+                        kind: TABLE,
+                        name: self.table.as_str().to_string(),
+                    },
+                ));
+            };
+            if let NumericColumn::Constrained(constraint) = numeric {
+                digits[mapped.index] = Some(constraint);
+            }
+        }
+        Ok(digits)
+    }
+
     /// What a lookup that gave no answer it can keep means for the table's verification: a refused
     /// access where the server refused the client as it is configured, and an undecided lookup
     /// otherwise, with `failure` beneath either.
@@ -899,7 +985,11 @@ impl PostgresTableEmitter {
              t({unnest_columns}) WHERE (SELECT types FROM \"column types\") IS NOT DISTINCT FROM \
              $3::text[] AND (SELECT arrays FROM \"column types\") IS NOT DISTINCT FROM \
              $4::boolean[]{conflict_clause}) SELECT types, arrays FROM \"column types\"",
-            column_types_sql!(),
+            if self.decimals.is_empty() {
+                column_types_sql!()
+            } else {
+                decimal_column_types_sql!()
+            },
             self.table_sql(),
         ))
     }
@@ -1158,6 +1248,9 @@ impl EmitterLifecycle for PostgresTableEmitter {
         }
         Some(Box::pin(async move {
             let column_types = self.look_up_table().await?;
+            if !self.decimals.is_empty() {
+                self.decimal_digits(&column_types)?;
+            }
             self.column_types = Some(column_types);
             Ok(())
         }))
@@ -1186,38 +1279,36 @@ impl RowEmitter for PostgresTableEmitter {
         rows: MappedEmitterRows<'_>,
     ) -> PerRecordOutcome<EmitterRecordPosition> {
         let mut outcome = PerRecordOutcome::with_capacity(rows.member_count());
-        let Some(column_types) = self.column_types.clone() else {
-            let unverified = Report::new(PostgresWriteError::Unverified);
-            outcome.fail(PostgresWriteError::into_report(unverified, &self.table));
-            return outcome;
-        };
-        let bindings = match Bindings::new(&rows, &mut outcome) {
-            Ok(bindings) => bindings,
+        let PreparedWrite {
+            mut column_types,
+            mut bindings,
+        } = match self.prepare_write(&rows, &mut outcome).await {
+            Ok(write) => write,
             Err(error) => {
-                outcome.fail(error.change_context(EmitterWriteError::Publish {
-                    connector: POSTGRES.keyword(),
-                }));
+                outcome.fail(error);
                 return outcome;
             }
         };
+        let with_decimals = !self.decimals.is_empty();
         if bindings.members.is_empty() {
             return outcome;
         }
-        let mut column_types = column_types;
         // The first row of the write with no answer yet, from which a write the table's changed
         // column types interrupted is divided again.
         let mut first = 0;
         let mut retyped = false;
         'write: while first < bindings.members.len() {
             nervix_primitives::task::consume_budget().await;
-            column_types = match self.check_array_columns(column_types, &bindings).await {
-                Ok(types) => types,
-                Err(error) => {
-                    self.column_types = None;
-                    outcome.fail(error);
-                    return outcome;
-                }
-            };
+            if !with_decimals {
+                column_types = match self.check_array_columns(column_types, &bindings).await {
+                    Ok(types) => types,
+                    Err(error) => {
+                        self.column_types = None;
+                        outcome.fail(error);
+                        return outcome;
+                    }
+                };
+            }
             if let Some(index) = bindings
                 .array_columns()
                 .find(|index| !column_types[*index].is_array)
@@ -1330,7 +1421,25 @@ impl RowEmitter for PostgresTableEmitter {
                              types"
                         );
                         column_types = current;
-                        first = unanswered;
+                        if with_decimals {
+                            let remaining = bindings.members[unanswered..].iter().copied();
+                            bindings = match self.bind_decimals(
+                                &rows,
+                                &mut outcome,
+                                remaining,
+                                &column_types,
+                            ) {
+                                Ok(bindings) => bindings,
+                                Err(error) => {
+                                    self.column_types = None;
+                                    outcome.fail(error);
+                                    return outcome;
+                                }
+                            };
+                            first = 0;
+                        } else {
+                            first = unanswered;
+                        }
                         continue 'write;
                     }
                     Err(error) => {
@@ -1350,6 +1459,83 @@ impl RowEmitter for PostgresTableEmitter {
             "emitter published postgres rows"
         );
         outcome
+    }
+}
+
+struct PreparedWrite<'a> {
+    column_types: Vec<ColumnType>,
+    bindings: Bindings<'a>,
+}
+
+impl PostgresTableEmitter {
+    async fn prepare_write<'a>(
+        &mut self,
+        rows: &MappedEmitterRows<'a>,
+        outcome: &mut PerRecordOutcome<EmitterRecordPosition>,
+    ) -> EmitterWriteResult<PreparedWrite<'a>> {
+        let Some(verified) = &self.column_types else {
+            let unverified = Report::new(PostgresWriteError::Unverified);
+            return Err(PostgresWriteError::into_report(unverified, &self.table));
+        };
+        if self.decimals.is_empty() {
+            let bindings =
+                Bindings::new(rows, outcome).change_context(EmitterWriteError::Publish {
+                    connector: POSTGRES.keyword(),
+                })?;
+            return Ok(PreparedWrite {
+                column_types: verified.clone(),
+                bindings,
+            });
+        }
+
+        // Read before rejecting any rows. A wider column could take a row that the cached
+        // catalog would refuse, and the insert's guard catches a change after this read.
+        let column_types = match self.look_up_table().await {
+            Ok(columns) => columns,
+            Err(error) => {
+                self.column_types = None;
+                let context = match error.current_context().outcome() {
+                    ConnectorOutcome::Misconfiguration => EmitterWriteError::Misconfigured {
+                        connector: POSTGRES.keyword(),
+                    },
+                    _ => EmitterWriteError::Publish {
+                        connector: POSTGRES.keyword(),
+                    },
+                };
+                return Err(error.change_context(context));
+            }
+        };
+        let bindings = match self.bind_decimals(rows, outcome, rows.members(), &column_types) {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                self.column_types = None;
+                return Err(error);
+            }
+        };
+        self.column_types = Some(column_types.clone());
+        Ok(PreparedWrite {
+            column_types,
+            bindings,
+        })
+    }
+
+    fn bind_decimals<'a>(
+        &self,
+        rows: &MappedEmitterRows<'a>,
+        outcome: &mut PerRecordOutcome<EmitterRecordPosition>,
+        members: impl IntoIterator<Item = MappedEmitterMember>,
+        columns: &[ColumnType],
+    ) -> EmitterWriteResult<Bindings<'a>> {
+        let digits =
+            self.decimal_digits(columns)
+                .change_context(EmitterWriteError::Misconfigured {
+                    connector: POSTGRES.keyword(),
+                })?;
+        Bindings::for_members(rows, outcome, members, &digits).change_context(
+            EmitterWriteError::Publish {
+                connector: POSTGRES.keyword(),
+            },
+        )
     }
 }
 
@@ -1556,6 +1742,10 @@ impl UnnestInserts<'_> {
         let framed = add_bytes(statement, self.statement.header_bytes);
         add_bytes(framed, self.bindings.element_bytes(members))
     }
+}
+
+impl ConnectorDeclarations for PostgresTableEmitter {
+    const DEFINED_NAMES: ConnectorDefinedNames = PostgresDeclarations::DEFINED_NAMES;
 }
 
 impl nervix_connector::EmitterConnector for PostgresTableEmitter {

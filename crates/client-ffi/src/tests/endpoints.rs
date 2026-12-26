@@ -25,12 +25,13 @@ use nervix_client_core::{
         OpenIngestorDisposition, OpenIngestorOutcome, ProducerCreditDisposition,
         ProducerCreditOutcome, ProducerOpened, ReadEmitterBatchOutcome, ReadEmitterDisposition,
         Reply, ReplyBody, RequestId, SettleEmitterBatchOutcome,
-        SubmissionOutcome as WireSubmissionOutcome,
+        SubmissionOutcome as WireSubmissionOutcome, SubmissionRowsPart,
     },
 };
 use nervix_models::{
     ClientBatchDefect, ClientConsumerLimits, ClientOutcomeUncertainty, ClientProcessingFailure,
-    ClientSubmissionOutcome, ClientSubmissionRefusal, ParseAsType, RelayName, SchemaField,
+    ClientRowOutcome, ClientRowResult, ClientSubmissionOutcome, ClientSubmissionRefusal,
+    ParseAsType, RelayName, SchemaField,
 };
 use nervix_primitives::thread;
 use uuid::Uuid;
@@ -42,8 +43,8 @@ use super::{
 };
 use crate::{
     Admission, BatchDefect, Cancel, Consumer, Delivery, EndpointState, FailureKind, Fields,
-    OpenRefusal, Part, ProcessingFailure, Producer, Reopen, ReopenReason, Schema, Settlement,
-    SubmissionOutcome, SubmissionRefusal, SubmissionResult, Uncertainty, WindowKind,
+    OpenRefusal, Part, Producer, Reopen, ReopenReason, Schema, Settlement, SubmissionOutcome,
+    SubmissionRefusal, SubmissionResult, SubmissionRowResult, Uncertainty, WindowKind,
     nx_cancel_free, nx_cancel_with_deadline, nx_consumer_close, nx_consumer_contract,
     nx_consumer_free, nx_consumer_generation, nx_consumer_grant, nx_consumer_next,
     nx_consumer_policy, nx_consumer_reopen_reason, nx_consumer_schema, nx_consumer_state,
@@ -56,9 +57,10 @@ use crate::{
     nx_producer_grant, nx_producer_pending, nx_producer_policy, nx_producer_rejoin,
     nx_producer_release, nx_producer_reopen_reason, nx_producer_schema, nx_producer_state,
     nx_producer_submit, nx_producer_submit_ipc, nx_schema_free, nx_session_open_ingestor,
-    nx_session_subscribe_emitter, nx_submission_outcome_defect, nx_submission_outcome_failure,
-    nx_submission_outcome_free, nx_submission_outcome_message, nx_submission_outcome_refusal,
-    nx_submission_outcome_result, nx_submission_outcome_uncertainty,
+    nx_session_subscribe_emitter, nx_submission_outcome_defect, nx_submission_outcome_free,
+    nx_submission_outcome_incomplete_count, nx_submission_outcome_message,
+    nx_submission_outcome_refusal, nx_submission_outcome_result, nx_submission_outcome_row,
+    nx_submission_outcome_row_count, nx_submission_outcome_uncertainty,
 };
 
 /// The type codes the header gives the types these tests name.
@@ -706,7 +708,8 @@ fn a_producer_reports_its_description_and_takes_every_outcome_class() {
     );
     let refused = producer.rejoin(second);
     let mut defect = BatchDefect::Malformed;
-    let mut failure = ProcessingFailure::AckTimedOut;
+    let mut row = u32::MAX;
+    let mut result = SubmissionRowResult::AckTimedOut;
     // SAFETY: the outcome is live and the out-parameters are writable.
     unsafe {
         assert_eq!(refused.result(), SubmissionResult::NotAdmitted);
@@ -716,19 +719,39 @@ fn a_producer_reports_its_description_and_takes_every_outcome_class() {
         assert_eq!(defect, BatchDefect::SchemaMismatch);
         assert_eq!(refused.message(), "another schema");
         assert_eq!(
-            failure_kind(nx_submission_outcome_failure(refused.0, &mut failure)),
+            failure_kind(nx_submission_outcome_row(
+                refused.0,
+                0,
+                &mut row,
+                &mut result,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )),
             FailureKind::Type
         );
     }
 
-    // A processing failure and an unknown outcome carry their typed causes.
-    for (outcome, expected) in [
+    // A row failure and an unknown batch outcome carry their typed causes.
+    for (body, expected) in [
         (
-            ClientSubmissionOutcome::ProcessingFailed(ClientProcessingFailure::Rejected),
-            SubmissionResult::ProcessingFailed,
+            ReplyBody::SubmissionRowsPart(Box::new(SubmissionRowsPart {
+                row_count: NonZeroU32::new(2).assured("the fixture submitted two rows"),
+                total_results: NonZeroU32::MIN,
+                offset: 0,
+                incomplete: vec![ClientRowOutcome {
+                    row: 1,
+                    result: ClientRowResult::failed(ClientProcessingFailure::Rejected),
+                }],
+            })),
+            SubmissionResult::RowOutcomes,
         ),
         (
-            ClientSubmissionOutcome::OutcomeUnknown(ClientOutcomeUncertainty::OwnerLost),
+            ReplyBody::Submission(WireSubmissionOutcome {
+                outcome: ClientSubmissionOutcome::OutcomeUnknown(
+                    ClientOutcomeUncertainty::OwnerLost,
+                ),
+                message: String::new(),
+            }),
             SubmissionResult::OutcomeUnknown,
         ),
     ] {
@@ -741,23 +764,25 @@ fn a_producer_reports_its_description_and_takes_every_outcome_class() {
             .join()
             .assured("the submitting thread returns")
             .assured("a batch within the credit is submitted");
-        exchange.answer(
-            &server,
-            request_id,
-            ReplyBody::Submission(WireSubmissionOutcome {
-                outcome,
-                message: String::new(),
-            }),
-        );
+        exchange.answer(&server, request_id, body);
         let taken = producer.rejoin(submission);
         assert_eq!(taken.result(), expected);
-        let mut uncertainty = Uncertainty::Interrupted;
+        let mut uncertainty = Uncertainty::SessionLost;
         // SAFETY: the outcome is live and the out-parameters are writable.
         unsafe {
             match expected {
-                SubmissionResult::ProcessingFailed => {
-                    succeeded(nx_submission_outcome_failure(taken.0, &mut failure));
-                    assert_eq!(failure, ProcessingFailure::Rejected);
+                SubmissionResult::RowOutcomes => {
+                    assert_eq!(nx_submission_outcome_row_count(taken.0), 2);
+                    assert_eq!(nx_submission_outcome_incomplete_count(taken.0), 1);
+                    succeeded(nx_submission_outcome_row(
+                        taken.0,
+                        0,
+                        &mut row,
+                        &mut result,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    ));
+                    assert_eq!((row, result), (1, SubmissionRowResult::Rejected));
                 }
                 _ => {
                     succeeded(nx_submission_outcome_uncertainty(taken.0, &mut uncertainty));
@@ -836,6 +861,49 @@ fn a_producer_reports_its_description_and_takes_every_outcome_class() {
     unsafe { nx_producer_free(ptr::null_mut()) };
 }
 
+#[test]
+fn a_malformed_row_sequence_preserves_a_whole_batch_uncertainty_at_the_c_abi() {
+    let mut server = TestServer::start();
+    let session = SharedSession::connect(server.address);
+    let mut exchange = server.next_exchange();
+    let producer = open_producer(&server, &mut exchange, session);
+    let submitting = thread::spawn(move || {
+        let batch = build(&endpoint_schema(), 2, &endpoint_columns(&[1, 2]));
+        producer.submit(&batch)
+    });
+    let (request_id, request) = next(&server, &mut exchange);
+    assert!(matches!(request, ClientRequest::SubmitBatch(_)));
+    let id = submitting
+        .join()
+        .assured("the host's submit returns")
+        .assured("the producer took the batch");
+    let two = NonZeroU32::new(2).assured("the fixture submitted two rows");
+    exchange.answer(
+        &server,
+        request_id,
+        ReplyBody::SubmissionRowsPart(Box::new(SubmissionRowsPart {
+            row_count: two,
+            total_results: two,
+            offset: 1,
+            incomplete: vec![ClientRowOutcome {
+                row: 1,
+                result: ClientRowResult::Interrupted,
+            }],
+        })),
+    );
+    let result = producer.rejoin(id);
+    assert_eq!(result.result(), SubmissionResult::OutcomeUnknown);
+    let mut cause = Uncertainty::OwnerLost;
+    // SAFETY: the outcome is live and the cause pointer is writable.
+    unsafe {
+        succeeded(nx_submission_outcome_uncertainty(result.0, &mut cause));
+        assert_eq!(nx_submission_outcome_incomplete_count(result.0), 0);
+    }
+    assert_eq!(cause, Uncertainty::SessionLost);
+    producer.free();
+    session.free();
+}
+
 /// The kind of a returned failure, or `None` on success.
 fn failure_kind_or_success(failure: *mut crate::Failure) -> Option<FailureKind> {
     if failure.is_null() {
@@ -877,7 +945,10 @@ fn a_refused_open_names_its_refusal_and_a_host_argument_is_checked_first() {
         &server,
         request_id,
         ReplyBody::OpenIngestor(OpenIngestorOutcome {
-            disposition: OpenIngestorDisposition::Refused(ClientProducerRefusal::SchemaMismatch),
+            disposition: OpenIngestorDisposition::Refused {
+                refusal: ClientProducerRefusal::SchemaMismatch,
+                recovery: nervix_client_core::wire::RefusalRecovery::Retry,
+            },
             message: "the fields differ".to_string(),
         }),
     );
@@ -899,7 +970,10 @@ fn a_refused_open_names_its_refusal_and_a_host_argument_is_checked_first() {
         &server,
         request_id,
         ReplyBody::OpenEmitter(OpenEmitterOutcome {
-            disposition: OpenEmitterDisposition::Refused(EmitterOpenRefusal::TooManyConsumers),
+            disposition: OpenEmitterDisposition::Refused {
+                refusal: EmitterOpenRefusal::TooManyConsumers,
+                recovery: nervix_client_core::wire::RefusalRecovery::Announced,
+            },
             message: String::new(),
         }),
     );

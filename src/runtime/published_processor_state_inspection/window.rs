@@ -2,63 +2,94 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Window deadlines, accumulator facts and the production state charge.
-//! - **Depends on.** Published processor snapshots, typed execution plans and bulk admission.
+//! - **Depends on.** Published windows, typed execution plans and bulk admission.
 //! - **Must not know.** Models, Plexus, sessions or presentation formats.
 
 use super::*;
 
 impl WindowBranch<'_> {
-    pub(super) fn append_metadata(
+    /// The state charge of the window, counted as its branch counts it, or nothing when its reader
+    /// goes without the memory counting takes. A window whose rows or structures belong to another
+    /// branch or plan is refused.
+    pub(super) fn charge(
         self,
-        page: &mut PublishedPage,
+        charging: Charging,
+        memory: &mut Reservation,
+        cancellation: &Cancellation,
+    ) -> ReadResult<Option<u64>> {
+        use std::collections::hash_map::Entry;
+        let Self {
+            key,
+            snapshot,
+            plan,
+            ..
+        } = self;
+        if snapshot.accumulators.len() != plan.demands().len() {
+            return Err(Report::new(ProcessorStatePageError::Columns));
+        }
+        let mut arguments = ahash::HashMap::default();
+        let mut charge = WindowStateCharge::new(plan);
+        for entry in &snapshot.entries {
+            cancellation
+                .check()
+                .change_context(ProcessorStatePageError::Admission)?;
+            if entry.key != *key {
+                return Err(Report::new(ProcessorStatePageError::Columns));
+            }
+            if !charging.grow(memory, 160)? {
+                return Ok(None);
+            }
+            let batch = Arc::as_ptr(entry.arguments.batch());
+            let columns = match arguments.entry(batch) {
+                Entry::Occupied(entry) => Arc::clone(entry.get()),
+                Entry::Vacant(slot) => {
+                    let columns = u64::try_from(entry.arguments.batch().batch().num_columns())
+                        .assured("an argument column count fits u64");
+                    let decoding = columns
+                        .checked_mul(256)
+                        .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+                    let slot_bytes = page_memory::slots::<WindowArgumentColumns>(1)?;
+                    if !charging.grow(memory, add_bytes(slot_bytes, decoding)?)? {
+                        return Ok(None);
+                    }
+                    let decoded =
+                        WindowArgumentColumns::from_snapshot_batch(plan, entry.arguments.batch())
+                            .change_context(ProcessorStatePageError::Columns)?;
+                    let decoded = Arc::new(decoded);
+                    slot.insert(decoded.clone());
+                    decoded
+                }
+            };
+            charge.admit(&entry.key, &entry.record, &columns);
+        }
+        let bytes = charge
+            .finish()
+            .change_context(ProcessorStatePageError::Columns)?;
+        let bytes = u64::try_from(bytes).map_err(|error| {
+            Report::new(error).change_context(ProcessorStatePageError::Admission)
+        })?;
+        Ok(Some(bytes))
+    }
+
+    pub(super) fn build_header_and_accumulators(
+        self,
         bytes: u64,
         cancellation: &Cancellation,
-    ) -> ReadResult<()> {
+    ) -> ReadResult<(HeaderRow, Vec<StructureRow>)> {
         let Self {
-            key: branch,
             revision,
             snapshot,
             width,
             ..
         } = self;
         let rows = u64::try_from(snapshot.entries.len()).assured("a retained row count fits u64");
-        let due = match (snapshot.entries.first(), width) {
+        let mut due = match (snapshot.entries.first(), width) {
             (Some(first), Some(width)) => {
                 Some(checked_add_duration_to_timestamp(first.timestamp, width))
             }
             _ => None,
         };
-        let due = self.append_accumulators(page, due, cancellation)?;
-        let first = page.headers.is_empty();
-        let values = page_memory::slots::<u64>(7)?;
-        let nulls = page_memory::bitmap(1, first)?
-            .checked_mul(3)
-            .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
-        let columns = add_bytes(page_memory::fixed_columns(values, 7, first)?, nulls)?;
-        // Three nullable counters carry their validity bits along with their values.
-        let validity = page_memory::slots::<u8>(3)?;
-        page.reserve_metadata(columns, add_bytes(values, validity)?, first)?;
-        page.reserve_run(ProcessorStateSection::Header, branch)?;
-        page_memory::VecGrowth::reserve(&mut page.memory, &mut page.headers)?;
-        page.headers.push(HeaderRow {
-            revision,
-            rows,
-            first: snapshot.entries.first().map(|entry| entry.sequence),
-            next: snapshot.next_sequence,
-            incarnation: snapshot.incarnation,
-            due,
-            bytes,
-        });
-        Ok(())
-    }
-
-    /// Admit each accumulator's facts and find the earliest pending removal for the header.
-    fn append_accumulators(
-        &self,
-        page: &mut PublishedPage,
-        mut due: Option<Timestamp>,
-        cancellation: &Cancellation,
-    ) -> ReadResult<Option<Timestamp>> {
+        let mut structures = Vec::with_capacity(self.plan.demands().len());
         let mut slot = 0_usize;
         for (index, (demand, state)) in self
             .plan
@@ -92,16 +123,7 @@ impl WindowBranch<'_> {
                     });
                 }
             }
-            let first = page.structures.is_empty();
-            let fixed = add_bytes(page_memory::slots::<u32>(1)?, page_memory::slots::<u64>(1)?)?;
-            let text = page_memory::slots::<u8>(demand.storage.as_ref().len())?;
-            let text = add_bytes(text, page_memory::offset_slots(1, first)?)?;
-            let body = add_bytes(fixed, text)?;
-            let columns = add_bytes(page_memory::fixed_columns(fixed, 2, first)?, text)?;
-            page.reserve_metadata(columns, body, first)?;
-            page.reserve_run(ProcessorStateSection::Accumulators, self.key)?;
-            page_memory::VecGrowth::reserve(&mut page.memory, &mut page.structures)?;
-            page.structures.push(StructureRow {
+            structures.push(StructureRow {
                 index: u32::try_from(index)
                     .map_err(|_| Report::new(ProcessorStatePageError::Columns))?,
                 kind: demand.storage,
@@ -111,7 +133,16 @@ impl WindowBranch<'_> {
                 .checked_add(arity)
                 .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
         }
-        Ok(due)
+        let header = HeaderRow {
+            revision,
+            rows,
+            first: snapshot.entries.first().map(|entry| entry.sequence),
+            next: snapshot.next_sequence,
+            incarnation: snapshot.incarnation,
+            due,
+            bytes,
+        };
+        Ok((header, structures))
     }
 
     /// Count retained rows with present arguments, including every row for a counter.
@@ -150,44 +181,33 @@ impl WindowBranch<'_> {
     }
 }
 
-pub(super) fn snapshot_charge(
-    snapshot: &WindowProcessorStateSnapshot,
-    plan: &WindowAccumulatorPlan,
-    memory: &mut Reservation,
-    cancellation: &Cancellation,
-) -> ReadResult<u64> {
-    use std::collections::hash_map::Entry;
-    let mut arguments = ahash::HashMap::default();
-    let mut charge = WindowStateCharge::new(plan);
-    for entry in &snapshot.entries {
-        cancellation
-            .check()
-            .change_context(ProcessorStatePageError::Admission)?;
-        reserve_bytes(memory, 160)?;
-        let key = Arc::as_ptr(entry.arguments.batch());
-        let columns = match arguments.entry(key) {
-            Entry::Occupied(entry) => Arc::clone(entry.get()),
-            Entry::Vacant(slot) => {
-                reserve_bytes(memory, page_memory::slots::<WindowArgumentColumns>(1)?)?;
-                let columns = u64::try_from(entry.arguments.batch().batch().num_columns())
-                    .assured("an argument column count fits u64");
-                let bytes = columns
-                    .checked_mul(256)
-                    .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
-                reserve_bytes(memory, bytes)?;
-                let decoded =
-                    WindowArgumentColumns::from_snapshot_batch(plan, entry.arguments.batch())
-                        .change_context(ProcessorStatePageError::Columns)?;
-                let decoded = Arc::new(decoded);
-                slot.insert(decoded.clone());
-                decoded
-            }
-        };
-        charge.admit(&entry.key, &entry.record, &columns);
-    }
-    let bytes = charge
-        .finish()
-        .change_context(ProcessorStatePageError::Columns)?;
-    u64::try_from(bytes)
-        .map_err(|error| Report::new(error).change_context(ProcessorStatePageError::Admission))
+pub(super) fn header_row_charge(first: bool) -> ReadResult<MetadataRowCharge> {
+    let values = page_memory::slots::<u64>(7)?;
+    let nulls = page_memory::bitmap(1, first)?
+        .checked_mul(3)
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+    let columns = add_bytes(page_memory::fixed_columns(values, 7, first)?, nulls)?;
+    let validity = page_memory::slots::<u8>(3)?;
+    let body = add_bytes(values, validity)?;
+    Ok(MetadataRowCharge {
+        logical: body,
+        columns,
+        body,
+    })
+}
+
+pub(super) fn structure_row_charge(
+    kind: WindowAggregateStorageKind,
+    first: bool,
+) -> ReadResult<MetadataRowCharge> {
+    let fixed = add_bytes(page_memory::slots::<u32>(1)?, page_memory::slots::<u64>(1)?)?;
+    let text = page_memory::slots::<u8>(kind.as_ref().len())?;
+    let text = add_bytes(text, page_memory::offset_slots(1, first)?)?;
+    let body = add_bytes(fixed, text)?;
+    let columns = add_bytes(page_memory::fixed_columns(fixed, 2, first)?, text)?;
+    Ok(MetadataRowCharge {
+        logical: body,
+        columns,
+        body,
+    })
 }

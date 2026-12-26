@@ -293,6 +293,88 @@ Feature: Entity-pause model alterations
       | 1            |
       | 3            |
 
+  # `staying` carries the rows of `shared` on into `late`, and the transaction gates both relays.
+  # Once `late` is gated, `staying` soon takes nothing more in, so `shared` has to empty before that.
+  # A busy generator keeps `shared` full all the time. The test reads its subscription only within its
+  # steps, so the subscription drops what finds no room: a blocking one would hold the busy graph back
+  # while the transaction waits for it. `staying` runs beside the relays it writes into, and the
+  # altered junctions on other servers. The generator runs beside its relays too, or on a server that
+  # sends every batch over the interconnect to their owner. That server's part of the hold closes
+  # before the owner's: a batch the generator sends could otherwise wait at the owner's closed relay
+  # while the generator's server waits for that batch.
+  @entity_pause_reader_between_gated_relays
+  Scenario Outline: A transaction alters two junctions while a third one carries rows from one gated relay into the other, the altered junctions on <one> and <two>, the generator on <busy>
+    Given the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading ( k STRING, v I64 );
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( k string, v integer );
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE VHOST edge http-{{test_id}}-between-gates.example.com;
+      CREATE HTTP ENDPOINT reading_ingress ON edge PATH '/readings';
+      CREATE RELAY seed SCHEMA reading UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY shared SCHEMA reading UNPARAMETRIZED CAPACITY 16;
+      CREATE RELAY late SCHEMA reading UNPARAMETRIZED CAPACITY 16;
+      CREATE RELAY spare SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY result_one SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY result_two SCHEMA reading UNPARAMETRIZED;
+      CREATE HTTP ENDPOINT INGESTOR source FROM reading_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO seed INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE GENERATOR busy USING MATERIALIZED STATE seed EACH 50ms UNPARAMETRIZED
+        TO shared SET k = relay_state.seed.k, v = relay_state.seed.v FLUSH IMMEDIATE;
+      CREATE JUNCTION one FROM shared UNPARAMETRIZED TO result_one INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION staying FROM shared UNPARAMETRIZED TO late INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION two FROM late UNPARAMETRIZED TO result_two INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE JUNCTION staying, RELAY seed, RELAY shared, RELAY late, RELAY spare, RELAY result_one, RELAY result_two ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE GENERATOR busy ONTO NODE <busy> IGNORE PREFERENCES;
+      RELOCATE JUNCTION one ONTO NODE <one> IGNORE PREFERENCES;
+      RELOCATE JUNCTION two ONTO NODE <two> IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION observed TO result_two DROPPING;
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}-between-gates.example.com" path "/readings"
+      """
+      {"k":"first","v":1}
+      """
+    Then within "90s" the relay subscription receives payloads
+      """
+      "k":"first","v":1
+      """
+    Given relay owner fan-out for domain "{{domain}}" waits "300ms" before each batch
+    When physical time passes for "5s"
+    And these Plexus commands are executed on the leader node
+      """
+      BEGIN;
+      ALTER JUNCTION one ADD FROM spare;
+      ALTER JUNCTION two ADD FROM spare;
+      COMMIT;
+      """
+    Then the last command output contains
+      """
+      quiesce level: ENTITY_PAUSE
+      """
+    When http payload is posted to node "node-1" with host "http-{{test_id}}-between-gates.example.com" path "/readings"
+      """
+      {"k":"second","v":2}
+      """
+    Then within "90s" the relay subscription receives payloads
+      """
+      "k":"second","v":2
+      """
+
+    Examples:
+      | cluster_size | one    | two    | busy   |
+      | 1            | node-1 | node-1 | node-1 |
+      | 3            | node-2 | node-3 | node-1 |
+      | 3            | node-2 | node-3 | node-3 |
+
   @entity_gate_waits_for_parked_required_wait @slots_2
   Scenario Outline: An entity gate waits for the message its junction parked on required materialized state
     Given entity gate deadline is configured as "5s"
@@ -391,6 +473,74 @@ Feature: Entity-pause model alterations
     Then the last command output contains
       """
       quiesce level: ENTITY_PAUSE
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: Altering a generator together with the sole writer of its sampled relay succeeds
+    Given entity gate deadline is configured as "10s"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64, label STRING OPTIONAL );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer, label string OPTIONAL );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY sampled SCHEMA event UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY results SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge http-{{test_id}}-alter-gen.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE JUNCTION feeder FROM incoming UNPARAMETRIZED
+        TO sampled INHERIT ALL SET label = 'v1' FLUSH IMMEDIATE;
+      CREATE GENERATOR sampler USING MATERIALIZED STATE sampled EACH 200ms UNPARAMETRIZED
+        TO results SET tenant = relay_state.sampled.tenant, seq = relay_state.sampled.seq, label = relay_state.sampled.label
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observed TO results;
+      START;
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}-alter-gen.example.com" path "/events"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then within "10s" the relay subscription receives payloads containing all fragments
+      """
+      "tenant":"acme" | "seq":1 | "label":"v1"
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      BEGIN;
+      ALTER JUNCTION feeder
+        REPLACE ROUTE TO sampled INHERIT ALL SET label = 'v2' FLUSH IMMEDIATE;
+      ALTER GENERATOR sampler
+        SET EACH 250ms,
+        REPLACE ROUTE TO results
+          SET tenant = relay_state.sampled.tenant, seq = relay_state.sampled.seq + 100, label = relay_state.sampled.label
+          FLUSH IMMEDIATE;
+      COMMIT;
+      """
+    Then the last command output contains
+      """
+      quiesce level: ENTITY_PAUSE
+      """
+    When http payload is posted to node "node-1" with host "http-{{test_id}}-alter-gen.example.com" path "/events"
+      """
+      {"tenant":"acme","seq":2}
+      """
+    Then within "10s" the relay subscription receives payloads containing all fragments
+      """
+      "tenant":"acme" | "seq":102 | "label":"v2"
       """
 
     Examples:

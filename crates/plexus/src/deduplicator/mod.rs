@@ -14,25 +14,65 @@ use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{
     AlterDeduplicator, AlterDeduplicatorOperation, CreateDeduplicator, CreateStatement,
+    KeyedProcessor, ProcessorKey, SemanticReference,
 };
 
 use crate::{
     lexer::{Identifier, Token},
     parser_support::{
-        LexedInput, ParseError, ParseFromSourceError, ack_mode, alter_expression_list,
+        LexedInput, ParseError, ParseFromSourceError, ProcessorKeyCompletion, ack_mode,
         alter_op_separator, alter_processor_operation, completion_context, completion_tokens,
-        deduplicator_name, deduplicator_ref, duration_lit, error_arms, expression_list,
-        filter_where_clause, flushed_processor_outputs, from_relay_clauses, if_not_exists_clause,
-        into_parse_error, kw, kw_phrase2, lex_input, materialized_state_dependencies,
-        node_parametrization, suggest_from, suggestions_from_errors, tok,
+        deduplicator_name, deduplicator_ref, duration_lit, error_arms, filter_where_clause,
+        flushed_processor_outputs, from_relay_clauses, if_not_exists_clause, into_parse_error, kw,
+        kw_phrase2, kw_phrase3, lex_input, materialized_state_dependencies, node_parametrization,
+        processor_key, processor_key_completion, relay_ref, suggest_from, suggestions_from_errors,
+        tok,
     },
 };
 
-fn deduplicate_on_exprs<'src>()
--> impl Parser<'src, &'src [Token], Vec<nervix_models::Expression>, extra::Err<ParseError<'src>>> + Clone
-{
-    kw_phrase2(Identifier::Deduplicate, Identifier::On)
-        .ignore_then(expression_list("deduplicate_on"))
+fn deduplicate_on<'src>(
+    inside_alter: bool,
+) -> impl Parser<'src, &'src [Token], ProcessorKey, extra::Err<ParseError<'src>>> + Clone {
+    kw_phrase3(Identifier::Deduplicate, Identifier::On, Identifier::Schema)
+        .ignore_then(processor_key(inside_alter))
+}
+
+/// The key schema and input of the construction at the cursor, when the cursor is inside the key of
+/// a `CREATE DEDUPLICATOR` or `ALTER DEDUPLICATOR`.
+pub(crate) fn key_completion(tokens: &[Token]) -> Option<ProcessorKeyCompletion> {
+    let first = tokens.first()?;
+    let (input, head_len, inside_alter) = if first.is_keyword(Identifier::Alter) {
+        let (name, head_len) = kw(Identifier::Alter)
+            .ignore_then(kw(Identifier::Deduplicator))
+            .ignore_then(deduplicator_ref())
+            .map_with(|name, extra| (name, extra.span().end))
+            .lazy()
+            .parse(tokens)
+            .into_output()?;
+        (
+            SemanticReference::KeyInputField(KeyedProcessor::Deduplicator(name)),
+            head_len,
+            true,
+        )
+    } else {
+        let (relay, head_len) = kw(Identifier::Create)
+            .ignore_then(if_not_exists_clause())
+            .ignore_then(kw(Identifier::Deduplicator))
+            .ignore_then(deduplicator_name())
+            .ignore_then(kw(Identifier::From))
+            .ignore_then(relay_ref())
+            .map_with(|relay, extra| (relay, extra.span().end))
+            .lazy()
+            .parse(tokens)
+            .into_output()?;
+        (SemanticReference::RelayField(relay), head_len, false)
+    };
+    processor_key_completion(
+        tokens.get(head_len..)?,
+        &[Identifier::Deduplicate, Identifier::On, Identifier::Schema],
+        inside_alter,
+        input,
+    )
 }
 
 pub fn create_deduplicator_parser<'src>()
@@ -48,7 +88,7 @@ pub fn create_deduplicator_parser<'src>()
             .then(ack_mode().or_not())
             .then(filter_where_clause().or_not())
             .boxed()
-            .then(deduplicate_on_exprs())
+            .then(deduplicate_on(false))
             .then_ignore(kw(Identifier::Max))
             .then_ignore(kw(Identifier::Time))
             .then(duration_lit())
@@ -98,9 +138,8 @@ pub fn create_deduplicator_parser<'src>()
 pub fn alter_deduplicator_parser<'src>()
 -> impl Parser<'src, &'src [Token], AlterDeduplicator, extra::Err<ParseError<'src>>> + Clone {
     let set_deduplicate_on = kw(Identifier::Set)
-        .ignore_then(kw_phrase2(Identifier::Deduplicate, Identifier::On))
-        .ignore_then(alter_expression_list("deduplicate_on"))
-        .map(|expressions| AlterDeduplicatorOperation::SetDeduplicateOn { expressions });
+        .ignore_then(deduplicate_on(true))
+        .map(|key| AlterDeduplicatorOperation::SetDeduplicateOn { key });
     let set_max_time = kw(Identifier::Set)
         .ignore_then(kw_phrase2(Identifier::Max, Identifier::Time))
         .ignore_then(duration_lit())
@@ -211,12 +250,12 @@ mod tests {
     fn input_acknowledgement_clause() {
         crate::conformance_support::assert_input_acknowledgement_clause(
             "CREATE DEDUPLICATOR tested FROM incoming",
-            "DEDUPLICATE ON input.value MAX TIME 1m UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH \
-             IMMEDIATE",
+            "DEDUPLICATE ON SCHEMA remembered INHERIT value MAX TIME 1m UNPARAMETRIZED TO \
+             outgoing INHERIT ALL FLUSH IMMEDIATE",
         );
         crate::conformance_support::assert_offers_exactly(
             "CREATE DEDUPLICATOR tested FROM incoming DETACHED ",
-            &["FILTER WHERE", "DEDUPLICATE ON"],
+            &["FILTER WHERE", "DEDUPLICATE ON SCHEMA"],
         );
     }
 
@@ -233,7 +272,7 @@ mod tests {
         let input = r#"
             CREATE DEDUPLICATOR dedup_txns
                 FROM ss1
-                DEDUPLICATE ON input.transaction_id
+                DEDUPLICATE ON SCHEMA remembered INHERIT transaction_id
                 MAX TIME 10m
                 PARAMETRIZED BY tenant
                 TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -254,36 +293,43 @@ mod tests {
             "ss2"
         );
         assert_eq!(
-            parsed.deduplicate_on,
-            vec![crate::parse_expression("input.transaction_id").expect("valid expression")]
+            parsed.deduplicate_on.inherit,
+            Some(nervix_models::Inheritance::Fields(vec![
+                nervix_models::InheritedField {
+                    field: nervix_models::FieldName::parse("transaction_id").expect("field name"),
+                    leak_sensitive: false,
+                }
+            ]))
         );
+        assert_eq!(parsed.deduplicate_on.schema.as_str(), "remembered");
         assert_eq!(parsed.max_time, "10m");
         assert_eq!(parsed.mode, AckMode::Attached);
     }
 
     #[test]
-    fn parses_alter_deduplicator_operations_and_expression_commas() {
+    fn parses_alter_deduplicator_operations_and_assignment_commas() {
         let parsed = parse_alter_deduplicator(
-            "ALTER DEDUPLICATOR dedup_txns SET DEDUPLICATE ON concat(input.source, ','), \
-             input.transaction_id, SET MAX TIME 20m, SET FILTER WHERE concat(input.source, ',') \
-             != '', ADD FROM ss2 WHERE input.active, ADD ROUTE TO ss3 INHERIT ALL FLUSH IMMEDIATE;",
+            "ALTER DEDUPLICATOR dedup_txns SET DEDUPLICATE ON SCHEMA remembered SET source = \
+             concat(input.source, ','), id = input.transaction_id, SET MAX TIME 20m, SET FILTER \
+             WHERE concat(input.source, ',') != '', ADD FROM ss2 WHERE input.active, ADD ROUTE TO \
+             ss3 INHERIT ALL FLUSH IMMEDIATE;",
         )
         .expect("ALTER DEDUPLICATOR should parse");
 
         assert_eq!(parsed.operations.len(), 5);
-        let AlterDeduplicatorOperation::SetDeduplicateOn { expressions } = &parsed.operations[0]
-        else {
+        let AlterDeduplicatorOperation::SetDeduplicateOn { key } = &parsed.operations[0] else {
             panic!("first operation should set the deduplication key");
         };
-        assert_eq!(expressions.len(), 2);
+        assert_eq!(key.assignments.len(), 2);
     }
 
     #[test]
     fn a_max_call_stays_in_the_key_before_max_time() {
         let parsed = parse_create_deduplicator(
             "CREATE DEDUPLICATOR distinct_peaks FROM readings FILTER WHERE max(input.readings) > \
-             output.total DEDUPLICATE ON max(input.readings), input.id MAX TIME 10m \
-             UNPARAMETRIZED TO distinct_readings INHERIT ALL FLUSH IMMEDIATE;",
+             output.total DEDUPLICATE ON SCHEMA remembered SET peak = max(input.readings), id = \
+             input.id MAX TIME 10m UNPARAMETRIZED TO distinct_readings INHERIT ALL FLUSH \
+             IMMEDIATE;",
         )
         .expect("a call to max must stay in the filter and the key");
 
@@ -294,40 +340,54 @@ mod tests {
                     .expect("valid expression")
             )
         );
+        assert_eq!(parsed.deduplicate_on.assignments.len(), 2);
         assert_eq!(
-            parsed.deduplicate_on,
-            vec![
-                crate::parse_expression("max(input.readings)").expect("valid expression"),
-                crate::parse_expression("input.id").expect("valid expression"),
-            ]
+            parsed.deduplicate_on.assignments[0].value,
+            crate::parse_expression("max(input.readings)").expect("valid expression")
         );
         assert_eq!(parsed.max_time, "10m");
     }
 
     #[test]
-    fn a_bare_max_after_a_comma_is_a_key_and_the_next_max_begins_max_time() {
+    fn a_field_named_max_can_be_inherited_before_max_time() {
         let parsed = parse_create_deduplicator(
-            "CREATE DEDUPLICATOR distinct_peaks FROM readings DEDUPLICATE ON input.id, max MAX \
-             TIME 10m UNPARAMETRIZED TO distinct_readings INHERIT ALL FLUSH IMMEDIATE;",
+            "CREATE DEDUPLICATOR distinct_peaks FROM readings DEDUPLICATE ON SCHEMA remembered \
+             INHERIT id, max MAX TIME 10m UNPARAMETRIZED TO distinct_readings INHERIT ALL FLUSH \
+             IMMEDIATE;",
         )
         .expect("a key is due after the comma, so the bare max is a field");
 
         assert_eq!(
-            parsed.deduplicate_on,
-            crate::parse_expression_list("input.id, max").expect("valid expressions")
+            parsed.deduplicate_on.inherit,
+            Some(nervix_models::Inheritance::Fields(
+                ["id", "max"]
+                    .into_iter()
+                    .map(|field| nervix_models::InheritedField {
+                        field: nervix_models::FieldName::parse(field).expect("field name"),
+                        leak_sensitive: false
+                    })
+                    .collect(),
+            ))
         );
         assert_eq!(parsed.max_time, "10m");
     }
 
     #[test]
     fn completion_after_a_keyword_named_key_offers_max() {
-        let input =
-            "CREATE DEDUPLICATOR distinct_peaks FROM readings DEDUPLICATE ON input.id, max ";
+        let input = "CREATE DEDUPLICATOR distinct_peaks FROM readings DEDUPLICATE ON SCHEMA \
+                     remembered INHERIT id, max ";
         let suggestions = suggest_create_deduplicator(input, input.len());
         assert!(suggestions.contains(&"MAX".to_string()), "{suggestions:?}");
-        let input = "CREATE DEDUPLICATOR distinct_peaks FROM readings DEDUPLICATE ON ";
+        let input = "CREATE DEDUPLICATOR distinct_peaks FROM readings DEDUPLICATE ON SCHEMA ";
         let suggestions = suggest_create_deduplicator(input, input.len());
-        assert_eq!(suggestions, vec!["deduplicate_on".to_string()]);
+        assert_eq!(suggestions, vec!["ref:schema".to_string()]);
+    }
+
+    #[test]
+    fn rejects_empty_key_construction() {
+        let source = "CREATE DEDUPLICATOR checked FROM incoming DEDUPLICATE ON SCHEMA remembered \
+                      MAX TIME 1m UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH IMMEDIATE;";
+        assert!(parse_create_deduplicator(source).is_err(), "{source}");
     }
 
     #[test]
@@ -345,7 +405,7 @@ mod tests {
     fn alter_deduplicator_completion_exposes_specific_and_shared_operations() {
         let input = "ALTER DEDUPLICATOR dedup_txns SET ";
         let suggestions = suggest_alter_deduplicator(input, input.len());
-        assert!(suggestions.contains(&"DEDUPLICATE ON".to_string()));
+        assert!(suggestions.contains(&"DEDUPLICATE ON SCHEMA".to_string()));
         assert!(suggestions.contains(&"MAX TIME".to_string()));
         assert!(suggestions.contains(&"FILTER".to_string()));
         assert!(suggestions.contains(&"ATTACHED".to_string()));
@@ -355,9 +415,9 @@ mod tests {
     #[test]
     fn parses_source_where_after_from_relay() {
         let tokens = to_tokens(
-            "CREATE DEDUPLICATOR dedup_txns FROM ss1 WHERE input.value = 1 DEDUPLICATE ON \
-             input.transaction_id MAX TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH \
-             EACH 100ms MAX BATCH SIZE 1MiB;",
+            "CREATE DEDUPLICATOR dedup_txns FROM ss1 WHERE input.value = 1 DEDUPLICATE ON SCHEMA \
+             remembered INHERIT transaction_id MAX TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT \
+             ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         );
         let parsed = parse_create_deduplicator_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.from.from[0].as_str(), "ss1");
@@ -373,8 +433,8 @@ mod tests {
     fn parses_multiple_from_relays_with_source_where() {
         let tokens = to_tokens(
             "CREATE DEDUPLICATOR dedup_txns FROM ss1 WHERE input.value = 1, ss2 WHERE input.value \
-             != 2 DEDUPLICATE ON input.transaction_id MAX TIME 10m PARAMETRIZED BY tenant TO ss3 \
-             INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+             != 2 DEDUPLICATE ON SCHEMA remembered INHERIT transaction_id MAX TIME 10m \
+             PARAMETRIZED BY tenant TO ss3 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         );
         let parsed = parse_create_deduplicator_tokens(&tokens).expect("parse should succeed");
         assert_eq!(
@@ -400,23 +460,23 @@ mod tests {
     }
 
     #[test]
-    fn parses_deduplicator_expression_list() {
+    fn parses_ordered_deduplicator_assignments() {
         let tokens = to_tokens(
-            "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON \
-             concat(lower(input.transaction_id), '-', trim(input.source)), abs(input.amount) MAX \
-             TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE \
-             1MiB;",
+            "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON SCHEMA remembered INHERIT ALL \
+             EXCEPT amount SET transaction_id = concat(lower(input.transaction_id), '-', \
+             trim(input.source)), amount = abs(input.amount) MAX TIME 10m PARAMETRIZED BY tenant \
+             TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         );
         let parsed = parse_create_deduplicator_tokens(&tokens).expect("parse should succeed");
-        assert_eq!(parsed.deduplicate_on.len(), 2);
+        assert_eq!(parsed.deduplicate_on.assignments.len(), 2);
     }
 
     #[test]
     fn parses_create_detached_deduplicator() {
         let tokens = to_tokens(
-            "CREATE DEDUPLICATOR dedup_txns FROM ss1 DETACHED DEDUPLICATE ON input.transaction_id \
-             MAX TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH \
-             SIZE 1MiB;",
+            "CREATE DEDUPLICATOR dedup_txns FROM ss1 DETACHED DEDUPLICATE ON SCHEMA remembered \
+             INHERIT transaction_id MAX TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH \
+             EACH 100ms MAX BATCH SIZE 1MiB;",
         );
         let parsed = parse_create_deduplicator_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.mode, AckMode::Detached);
@@ -425,8 +485,9 @@ mod tests {
     #[test]
     fn parses_deduplicator_flush_each() {
         let tokens = to_tokens(
-            "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.transaction_id MAX TIME \
-             10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+            "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON SCHEMA remembered INHERIT \
+             transaction_id MAX TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH \
+             100ms MAX BATCH SIZE 1MiB;",
         );
         let parsed = parse_create_deduplicator_tokens(&tokens).expect("parse should succeed");
         assert_eq!(
@@ -444,8 +505,8 @@ mod tests {
     #[test]
     fn rejects_missing_time_keyword() {
         let tokens = to_tokens(
-            "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.transaction_id MAX 100 \
-             PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH IMMEDIATE;",
+            "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON SCHEMA remembered INHERIT \
+             transaction_id MAX 100 PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH IMMEDIATE;",
         );
         let errors = parse_create_deduplicator_tokens(&tokens).expect_err("parse must fail");
         let debug = format!("{errors:?}");
@@ -455,9 +516,9 @@ mod tests {
     #[test]
     fn rejects_empty_source_where() {
         let tokens = to_tokens(
-            "CREATE DEDUPLICATOR dedup_txns FROM ss1 WHERE DEDUPLICATE ON input.transaction_id \
-             MAX TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH \
-             SIZE 1MiB;",
+            "CREATE DEDUPLICATOR dedup_txns FROM ss1 WHERE DEDUPLICATE ON SCHEMA remembered \
+             INHERIT transaction_id MAX TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH \
+             EACH 100ms MAX BATCH SIZE 1MiB;",
         );
         let errors = parse_create_deduplicator_tokens(&tokens).expect_err("parse must fail");
         assert!(!errors.is_empty());
@@ -468,7 +529,7 @@ mod tests {
         let input = "CREATE DEDUPLICATOR dedup_txns FROM ss1 ";
         let suggestions = suggest_create_deduplicator(input, input.len());
         assert!(suggestions.contains(&"WHERE".to_string()));
-        assert!(suggestions.contains(&"DEDUPLICATE ON".to_string()));
+        assert!(suggestions.contains(&"DEDUPLICATE ON SCHEMA".to_string()));
     }
 
     #[test]
@@ -484,7 +545,7 @@ mod tests {
     fn suggests_to_after_source_where_without_cross_branch_leakage() {
         let input = "CREATE DEDUPLICATOR dedup_txns FROM ss1 WHERE input.active ";
         let suggestions = suggest_create_deduplicator(input, input.len());
-        assert!(suggestions.contains(&"DEDUPLICATE ON".to_string()));
+        assert!(suggestions.contains(&"DEDUPLICATE ON SCHEMA".to_string()));
         assert!(!suggestions.contains(&"JSON".to_string()));
         assert!(!suggestions.contains(&"AVRO".to_string()));
     }
@@ -493,21 +554,21 @@ mod tests {
     fn suggests_deduplicate_on_as_compound_keyword() {
         let input = "CREATE DEDUPLICATOR dedup_txns FROM ss1 ";
         let suggestions = suggest_create_deduplicator(input, input.len());
-        assert!(suggestions.contains(&"DEDUPLICATE ON".to_string()));
+        assert!(suggestions.contains(&"DEDUPLICATE ON SCHEMA".to_string()));
     }
 
     #[test]
-    fn suggests_field_name_after_deduplicate_on() {
-        let input = "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON ";
+    fn suggests_schema_after_deduplicate_on_schema() {
+        let input = "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON SCHEMA ";
         let suggestions = suggest_create_deduplicator(input, input.len());
-        assert!(suggestions.contains(&"deduplicate_on".to_string()));
+        assert!(suggestions.contains(&"ref:schema".to_string()));
         assert!(!suggestions.contains(&"ref:input_relay".to_string()));
     }
 
     #[test]
     fn suggests_time_after_max_without_schema_leakage() {
-        let input =
-            "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.transaction_id MAX ";
+        let input = "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON SCHEMA remembered \
+                     INHERIT transaction_id MAX ";
         let suggestions = suggest_create_deduplicator(input, input.len());
         assert!(suggestions.contains(&"TIME".to_string()));
         assert!(!suggestions.contains(&"JSON".to_string()));
@@ -516,8 +577,8 @@ mod tests {
 
     #[test]
     fn suggests_flush_on_output_without_cross_branch_leakage() {
-        let input = "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.id MAX TIME 10m \
-                     UNPARAMETRIZED TO ss2 FL";
+        let input = "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON SCHEMA remembered \
+                     INHERIT id MAX TIME 10m UNPARAMETRIZED TO ss2 FL";
         let suggestions = suggest_create_deduplicator(input, input.len());
         assert!(suggestions.contains(&"FLUSH EACH".to_string()));
         assert!(!suggestions.contains(&"JSON".to_string()));

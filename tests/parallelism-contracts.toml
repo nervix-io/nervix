@@ -1,0 +1,234 @@
+# Fixed counts that are part of a test's existing contract.
+# Match one file, item, setting and value. An extra or missing occurrence fails validation.
+
+[[contract]]
+control = "--concurrency"
+file = "justfile"
+item = "bench-inferencer-state-cluster"
+reason = "Each measured model case has the test cluster and host to itself."
+value = "1"
+
+[[contract]]
+control = "--concurrency"
+file = "justfile"
+item = "bench-wasm-state-cluster"
+reason = "Each measured guest case has the test cluster and host to itself."
+value = "1"
+
+[[contract]]
+control = "--concurrency"
+file = "justfile"
+item = "client-wire-binding-host-cost"
+reason = "The binding probe measures host work and garbage collection for one case at a time."
+value = "1"
+
+[[contract]]
+control = "--concurrency"
+file = "justfile"
+item = "client-wire-tls-cost"
+reason = "The TLS probe reads one client's CPU use from its process counters."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "justfile"
+item = "test-consensus-shuttle"
+reason = "Shuttle controls the simulated threads of one selected model per process."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "justfile"
+item = "test-interconnect-shuttle"
+reason = "Shuttle controls the simulated threads of one selected model per process."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "justfile"
+item = "test-runtime-shuttle"
+reason = "Shuttle controls the simulated threads of one selected model per process."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "justfile"
+item = "test-syslog-shuttle"
+reason = "Shuttle controls the simulated threads of one selected model per process."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "justfile"
+item = "test-websockets-shuttle"
+reason = "Shuttle controls the simulated threads of one selected model per process."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "justfile"
+item = "test-runtime-loom"
+reason = "Loom controls the modeled threads of one selected model per process."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "justfile"
+item = "test-turmoil"
+occurrences = 5
+reason = "Each of the five libtest commands runs one simulation at a time, with its own virtual host and network."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "justfile"
+item = "test-turmoil-replay"
+reason = "One simulation consumes the selected schedule record during replay."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "justfile"
+item = "test-turmoil-replay-check.check_replay"
+reason = "One simulation owns the injected record and its replay verdict."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "justfile"
+item = "test-turmoil-simulation"
+reason = "One simulation at a time owns the schedule captured for replay."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "justfile"
+item = "test-turmoil-sweep"
+reason = "Each sweep runs one simulation at a time and records its own schedule."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "scripts/bolero.py"
+item = "run_instrumented"
+reason = "The instrumented process runs one selected fuzz target with its own engine arguments and corpus."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "scripts/bolero_coverage.py"
+item = "TargetCoverage.execute"
+reason = "The child measures one registered target for the matching build fingerprint and coverage record."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "scripts/deloxide_lane.py"
+item = "Lane.run_tests"
+reason = "Each owner test runs in its own process with the selected detector evidence directory."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "scripts/deloxide_lane.py"
+item = "qualify"
+reason = "One workload owns its detector qualification process and expected result."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "scripts/loom_models.py"
+item = "model_command"
+reason = "Loom controls the modeled threads of one selected model per process."
+value = "1"
+
+[[contract]]
+control = "--test-threads"
+file = "scripts/shuttle_checks.py"
+item = "check_command"
+reason = "Shuttle controls the simulated threads of one selected model per process."
+value = "1"
+
+[[contract]]
+control = "concurrency"
+file = "tests/deloxide-inventory.toml"
+item = "cluster-parameters"
+reason = "The diagnostic parameter scenarios run serially while applying cluster settings."
+value = "1"
+
+[[contract]]
+control = "concurrency"
+file = "tests/deloxide-inventory.toml"
+item = "entity-label-publication"
+reason = "One diagnostic scenario at a time exercises label commits, retained state and restore."
+value = "1"
+
+[[contract]]
+control = "concurrency"
+file = "tests/deloxide-inventory.toml"
+item = "paced-simulation"
+reason = "The paced scenarios put a fixed four-scenario load on the diagnostic driver."
+value = "4"
+
+[[contract]]
+control = "concurrency"
+file = "tests/deloxide-inventory.toml"
+item = "pool-wait"
+reason = "One scenario at a time measures connector pool contention with its own load."
+value = "1"
+
+[[contract]]
+control = "concurrency"
+file = "tests/deloxide-inventory.toml"
+item = "scenarios"
+reason = "Four concurrent scenarios put the same load on diagnostic nodes on local and CI machines."
+value = "4"
+
+[[contract]]
+control = "concurrency"
+file = "tests/deloxide-inventory.toml"
+item = "stress-endpoint-acknowledgement"
+reason = "The endpoint acknowledgement examples own a bounded serial phase and teardown."
+value = "1"
+
+[[contract]]
+control = "concurrency"
+file = "tests/deloxide-inventory.toml"
+item = "stress-entity-label-publication"
+reason = "One label or restore scenario at a time exercises the stressed diagnostic build."
+value = "1"
+
+[[contract]]
+control = "concurrency"
+file = "tests/deloxide-inventory.toml"
+item = "stress-paced-simulation"
+reason = "One scenario at a time exercises the paced driver under scheduling disturbance."
+value = "1"
+
+[[contract]]
+control = "concurrency"
+file = "tests/deloxide-inventory.toml"
+item = "stress-pool-wait"
+reason = "One pool wait scenario at a time exercises the stressed diagnostic build."
+value = "1"
+
+[[contract]]
+control = "concurrency"
+file = "tests/deloxide-inventory.toml"
+item = "stress-restore-scenarios"
+reason = "One restore scenario at a time runs against the diagnostic capture and checkpoint workloads."
+value = "1"
+
+[[contract]]
+control = "concurrency"
+file = "tests/deloxide-inventory.toml"
+item = "stress-scenarios"
+reason = "Serial scenarios avoid unrelated contention in Deloxide's process-wide detector."
+value = "1"
+
+[[contract]]
+control = "concurrency"
+file = "tests/deloxide-inventory.toml"
+item = "stress-transaction-retention"
+reason = "The transaction retention examples own a bounded serial phase and teardown."
+value = "1"

@@ -3,7 +3,7 @@
 *Plexus, the Nervix graph definition language.*
 
 Every Plexus expression runs through one expression VM. That covers a route's `SET`, `WHERE`, and
-`INVOKE`, a source or processor filter, a key or ordering expression, an emitter mapping, and a
+`INVOKE`, a source or processor filter, a processor key assignment, an emitter mapping, and a
 window aggregate's arguments. This chapter is the implementation reference for that VM and its
 function catalog. It covers:
 
@@ -60,7 +60,7 @@ reports with their semantic `CompileError` or `RuntimeError` context. A compile 
 typed code, its existing stable code spelling through `code()`, the operation span, and a safe
 message. Registry validation adds the owning model and route while retaining the VM report.
 Runtime plan binding likewise adds its operation above the original VM report: a
-`RuntimeVmCompileError` names the program and its node, such as a filter, a FILTER-MAP route, an
+`RuntimeVmCompileError` names the program and its node, such as a filter, a FILTER-MAP route, a
 route parametrization or a generator output, and its caller names the domain above that. A
 lowering, `LOOKUP_HASH_MAP` or materialized-state binding failure stays beneath the same program
 context instead of being rendered into its text. Roto UDF setup
@@ -126,6 +126,7 @@ lowering fixes the scopes a bare field name reads and writes:
 | `lower_set_only_route` | Set-only constructions, such as a set-only processor route or a materialized-state `DEFAULT` | write `output` only |
 | `lower_generated_route` | Generator routes | read `generated`, write `output` |
 | `lower_parametrization` | `PARAMETRIZED BY ... SET` | read and write `branch` |
+| `lower_state_row_update` | The `SET` list of `UPDATE ... STATE` | write the row's `state` columns; reads name `state` or `branch` |
 | `lower_finalized_output_filter` | A route `WHERE` over finalized output | read `output` only |
 | `lower_route_construction` | A construction under a scope policy its caller chooses, such as a correlator route, an emitter `VALUES` mapping, or an error record | set by the caller |
 | `lower_expression` | One standalone expression, such as a subscription `WHERE` | set by the caller |
@@ -135,13 +136,16 @@ Window routes have their own lowering in `window.rs`, described under
 
 `SemanticScopePolicy` decides what a bare read or write means. A scope the route kind does not
 expose is a typed `FrontendError`, never a fabricated name that later fails name resolution.
-Lowering also removes surface forms the compiler does not need to know about:
+Lowering settles the result type of every call whose author chooses it, by [one
+rule](#where-a-result-type-comes-from) for conversions, JSON reads and totals. It also translates
+these surface forms.
 
 | Surface form | Lowered to |
 | --- | --- |
 | `IF` | `CASE` |
 | `NOT IN`, `NOT BETWEEN` | negated membership and range tests |
-| `TRY_CAST` | a cast whose failure yields a typed null |
+| `CAST`, `PARSE` and their `TRY_` forms | a typed conversion with the cast or parse operation and its failure policy |
+| `SUM`, `AVG`, `sum`, `mean` | `FunctionName::Total`, carrying the result type the call settled on |
 | `INHERIT` | plain assignments; a field inherited with `LEAK SENSITIVE` is wrapped in `leak_sensitive` |
 | `udf::name(...)` | `FunctionName::Udf` |
 
@@ -213,8 +217,8 @@ value the contract defines. This is what keeps `upper('grüßen')` and `upper(in
 
 The compiler in `compiler.rs` infers every expression's type from its input bindings and the
 catalog. Argument types match by Arrow `DataType` equality. No numeric widening, parsing,
-stringification, or datetime–text interchange happens unless the program spells it out as a cast,
-`TRY_CAST`, or `JSON_VALUE`. Messages name types by their Arrow names, which the
+stringification, or datetime–text interchange happens unless a conversion or a declared
+JSON extraction requests it. Messages name types by their Arrow names, which the
 [reference](./filter-map-functions.md#errors) maps back to Plexus names. A result is optional when
 any argument is, unless the catalog or `expr_may_be_null` records an exception. The exceptions are
 listed in [Function Properties](./filter-map-functions.md#function-properties).
@@ -237,6 +241,8 @@ Sensitivity is a compile-time property:
   never leaves Nervix. A predicate always compiles with it off.
 - **Unbound sensitivity.** A binding compiled without its sensitive fields enforces nothing. A
   caller whose output can leave Nervix must bind the sensitivity of every input it reads.
+- **Conversion errors.** Each compiled conversion records whether its reason may show the value,
+  as [What An Error May Show](#what-an-error-may-show) describes.
 
 For direct emitter `VALUES`, the registry lowers each mapping through the same route frontend and
 infers its type and sensitivity against the declared input schema. The inference result retains
@@ -277,8 +283,10 @@ constant that fails. The folder is deliberately small. It folds only:
 - among binary operators, comparisons, `AND`, `OR`, and `+` and `-` over two `DURATION` values
 - among unary operators, `NOT` and `-` over a `DURATION`
 
-Casts, numeric arithmetic, membership, ranges, JSON, and every other builtin are never folded. No
-`DATETIME` is a literal, so no other temporal form meets two folded values.
+Casts, numeric arithmetic, ranges, JSON, and every other builtin are left to execution. Membership
+prepares its constant elements at compilation and can answer a literal null probe from the set's
+null membership. Equality folding compares literal and typed nulls by the same rule as execution.
+A `DATETIME` value reaches a constant expression through a conversion.
 
 Folding applies the catalog's value contracts rather than calling the runtime kernels, so a folded
 call and an executed call agree by construction. The duration operators fold through
@@ -302,7 +310,7 @@ spans. An expression is shared only when all of these hold:
 
 - it has no side effects and cannot fail
 - it is not volatile
-- inside a conditional arm, it contains no injected call, `TRY_CAST`, or JSON extraction, because
+- inside a conditional arm, it contains no injected call, tolerant conversion, or JSON extraction, because
   those answer only the rows the arm selects and leave nulls on the others
 
 A failing expression is compiled at each occurrence, so each occurrence reports its own error. A
@@ -340,6 +348,8 @@ Registers are typed. The types are:
 - the fourteen scalar types: eight integer widths, two float widths, `Boolean`, `Utf8`, `Binary`,
   and `Duration`, a signed count of nanoseconds
 - `Datetime`, a nanosecond UTC timestamp
+- `Decimal`, with the precision and scale of its type, held in 128 bits up to 38 digits and in 256
+  above
 - `Generic`, for lists
 
 The register spaces are `Input`, `Temp`, `Condition`, and `Output`. An `Instruction` carries its
@@ -381,7 +391,7 @@ revision and its publication.
 | Program | Compiled for execution |
 | --- | --- |
 | Routes of junctions, deduplicators, reorderers, inferencers, correlators, window processors and WASM processors, and processor `FROM ... WHERE` and `FILTER WHERE` | Once when the installed typed processor revision is bound, before its domain routing snapshot is published. Every branch shares the plan's programs and prepared artifacts. A valid route that needs no VM program records that prepared absence and uses direct Arrow projection. |
-| `DEDUPLICATE ON`, reorderer `BY`, and `CORRELATE WHERE` | Once when the installed typed processor revision is bound, then shared by every branch |
+| `DEDUPLICATE ON`, reorderer `BY`, and both sides of `CORRELATE BY` | Once when the installed typed processor revision is bound, then shared by every branch |
 | Ingestor `FILTER WHERE`, routes, and `PARAMETRIZED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound when the ingestor starts, before its connector opens. Each ingestor unit binds its programs once; that unit's ingest groups share the bound programs. |
 | Reingestor `FROM ... WHERE`, `FILTER WHERE`, routes, and `PARAMETRIZED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound for each input relay before that input's task starts |
 | Emitter `FROM ... WHERE`, routes, computed envelope values, SQS `FIFO GROUP`, `VALUES`, and OpenTelemetry mappings | Lowered once into the domain's typed emitter execution plans, then bound against installed schemas and UDFs when the task starts or swaps. Reconnects reuse the bound programs. |
@@ -463,13 +473,17 @@ All paths are relative to the repository root.
 | --- | --- |
 | `crates/nervix-vm/src/lib.rs` | The public surface and the `with_typed_registers!` expansion over the scalar register types |
 | `crates/nervix-vm/src/frontend.rs` | Lowering Models into programs, scope policies, and frontend errors |
+| `crates/nervix-vm/src/frontend/conversion.rs` | The one rule that settles the result type of a conversion, a JSON read or a total |
 | `crates/nervix-vm/src/program.rs` | `Program`, `Expr`, `FunctionName`, and resolved datetime calls |
 | `crates/nervix-vm/src/semantics.rs` | The semantic catalog: lowerings, semantics, signatures, arm execution, and shared value contracts |
 | `crates/nervix-vm/src/semantics/catalog.rs` | Exhaustive builtin registration, preserving the root descriptor API |
 | `crates/nervix-vm/src/semantics/temporal.rs` | `TemporalArithmetic`, the six binary forms of `DURATION` and `DATETIME` arithmetic that typing and dispatch both classify through |
+| `crates/nervix-vm/src/semantics/numeric.rs`, `semantics/decimal.rs` | The argument and result types of the numeric builtins; the operators a `DECIMAL` takes, the type of each result, and why one refuses its operands |
 | `crates/nervix-vm/src/compiler.rs` | Type and sensitivity checking, folding, sharing, register allocation, instruction emission, and optimization |
 | `crates/nervix-vm/src/ir.rs` | `CompiledProgram`, `CompiledPredicate`, instructions, registers, and bindings |
-| `crates/nervix-vm/src/runtime.rs` | Execution, register banks, scalar sharing, conditional arms, the builtin dispatch, and the list, cast, and most string kernels |
+| `crates/nervix-vm/src/runtime.rs` | Execution, register banks, scalar sharing, conditional arms, the builtin dispatch, and the list and most string kernels |
+| `crates/nervix-vm/src/conversion.rs` and `conversion/` | Every `CAST` and `PARSE` rule: the accepted text, the ranges, the kernels for scalars, list elements and constants, and the reasons a value does not convert, with or without its value |
+| `crates/nervix-vm/src/cast.rs` | Which pairs of types convert, and the list conversion plan and kernel |
 | `crates/nervix-vm/src/batch.rs`, `operand.rs` | Typed batches and arrays; column versus scalar operands and broadcasting |
 | `crates/nervix-vm/src/error.rs` | `CompileError`, `RuntimeError`, `SideError`, error codes, and sparse `RowErrors` |
 | `crates/nervix-vm/src/numeric.rs` and `numeric/` | Checked numeric lanes, comparisons, math, bit operations, and decimal rounding |
@@ -477,6 +491,8 @@ All paths are relative to the repository root.
 | `crates/simd-kernels/src/checked.rs`, `benches/checked_lanes.rs` | Checked integer addition, subtraction and multiplication in vector registers at the selected SIMD level, returning each lane's value together with the failure words, and their measurement beside the lane loop they replaced |
 | `crates/simd-kernels/src/division.rs`, `division/lanes.rs`, `benches/constant_division.rs` | Constant integer divisors prepared once per call, exact reciprocal quotient and remainder kernels, and comparisons with scalar reciprocal and checked division loops |
 | `crates/nervix-vm/src/datetime.rs` and `datetime/` | Fixed-unit datetime kernels, calendar arithmetic, time zones, formats, and the `DURATION` operators and conversions in `datetime/duration.rs` |
+| `crates/nervix-vm/src/decimal.rs` and `decimal/`, `runtime/decimal_arithmetic.rs` | The kernels over `DECIMAL` operands of any digits and either width: comparison, arithmetic, and the functions that keep the type of their argument; the members of an `IN` set moved to the digits of its operand; the dispatch of those kernels and the row error of each failed lane |
+| `crates/decimal/src/lib.rs`, `arithmetic.rs`, `rounding.rs`, `unscaled.rs` | A decimal's digits, its value, canonical text and stored bytes; how two values of any digits compare; the digits and the value of a sum, difference, product, quotient and remainder; rounding, a change of digits, exact or rounded, and the sign; the 128-, 256- and 512-bit integers all of it calculates in |
 | `crates/nervix-vm/src/text_column.rs` | The bounded builder for `STRING` and `BYTES` values whose length an argument chooses |
 | `crates/nervix-vm/src/text_search.rs`, `regexp.rs` | Splitting, joining, `LIKE`, `contains_any`, NFC normalization, and regular expressions with their caches |
 | `crates/nervix-vm/src/membership.rs`, `extremum.rs`, `count.rs` | `IN` sets, `greatest`, `least`, and `clamp`, and integer counts read without narrowing |
@@ -602,6 +618,8 @@ is reported before the probe takes its nonscalar fallback.
 A `TypedArray` has one variant per scalar register type, plus these:
 
 - `Datetime`, a nanosecond UTC timestamp array
+- `Decimal128` and `Decimal256`, the two widths a decimal is stored in, each array carrying its
+  precision and scale
 - `Generic`, for lists
 - `Uninitialized`, for an output no assignment has written yet
 
@@ -616,6 +634,7 @@ Each Plexus type has one Arrow representation, and the VM executes over all of t
 | `BYTES` | `Binary`. Its values may be empty or hold any octets, and are never read as UTF-8 without an explicit conversion. |
 | `DATETIME` | `Timestamp(Nanosecond, "+00:00")`. RFC 3339 is only a wire representation of it. |
 | `DURATION` | `Duration(Nanosecond)`: signed nanoseconds. The literal form `1h 30m` is only how text shows it. |
+| `DECIMAL<p, s>` | `Decimal128(p, s)` up to 38 digits and `Decimal256(p, s)` above: the unscaled integer. Two pairs of digits are two types. |
 | `ARRAY<T, n>`, `VEC<T>` | `FixedSizeList` and `List` of the element type |
 
 Execution checks the schema once and then works through these steps:
@@ -721,8 +740,10 @@ actually failed. `RowErrors` is sparse. A batch without failures allocates nothi
 `push_failures` builds reasons only for the set bits of a kernel's failure bitmap. Reasons name the
 operation, the target type, or a position or length, never the value.
 
-There are two exceptions:
+There are three exceptions:
 
+- A `CAST` or `PARSE` reason shows the value that did not convert when its operand [discloses
+  it](#what-an-error-may-show).
 - A regular-expression syntax error carries the regex crate's message, which quotes the pattern.
   A pattern read from a field can therefore appear in `error.message`, as
   [Regular Expressions](./filter-map-functions.md#regular-expressions) states.
@@ -825,8 +846,8 @@ permit the same way, within their own limit (a statement's deadline, a request's
 lifetime); `RuntimeError::ExecutionNotAdmitted` answers one only when the executor admits no more
 work or its charge is larger than its whole memory class. Permits go to the jobs that asked first,
 so a waiting accepted job takes a freed permit ahead of a later request. An admitted job's
-panic still returns `RuntimeError::ExecutionPanicked`; actual cancellation and evaluation failures
-keep the planned step's existing handling.
+panic ends the process; actual cancellation and evaluation failures keep the planned step's existing
+handling.
 
 The compiling node resolves these admission and cache capabilities once and carries them in the
 compiled program. Set `--vm-inline-row-limit 0` to run every nonempty batch behind the data-path
@@ -838,7 +859,7 @@ An inline execution never yields and has no cancellation point: it runs every in
 its batch to completion, and the batch's size and the limits above bound that work. An admitted
 execution checks between its instructions whether its caller stopped waiting, and returns
 `RuntimeError::ExecutionCancelled` at the next instruction if it did, so it costs at most the
-instruction already running. It keeps its relay charge until it actually exits. Stopping a node
+instruction already running. It keeps its completion charge until it actually exits. Stopping a node
 or a processor otherwise takes effect between batches. Host loops call `consume_budget` once per
 batch iteration, not the VM. A UDF adds its own watchdog, described
 [below](#extension-boundaries).
@@ -856,29 +877,34 @@ about vector instructions it supports.
 
 | Class | Examples | Claim |
 | --- | --- | --- |
-| Arrow compute kernel | Boolean logic, `STRING`/`BYTES`/`DATETIME`/`DURATION` comparisons, `LIKE`/`ILIKE`, `contains`/`starts_with`/`ends_with`, casts, `CASE`/`coalesce`/`nullif` selection, filter/take/zip/interleave, UTC `date_part`, `bitwise_and`/`or`/`xor`, list `sum` per row | Whatever Arrow 58.4's kernels do; Nervix adds none of its own |
+| Arrow compute kernel | Boolean logic, `STRING`/`BYTES`/`DATETIME`/`DURATION` comparisons, `LIKE`/`ILIKE`, `contains`/`starts_with`/`ends_with`, `CASE`/`coalesce`/`nullif` selection, filter/take/zip/interleave, UTC `date_part`, `bitwise_and`/`or`/`xor`, list `sum` of floats in their own type per row | Whatever Arrow 58.4's kernels do; Nervix adds none of its own |
 | Explicit SIMD lanes | Checked `+` and `-` over `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, and `U64`, and through the `I64` lanes over `DURATION` and `DATETIME`, checked `*` below 64 bits, integer column-by-scalar `/` and `%` below 64 bits, and `I64` column-by-scalar `/` | `nervix-simd-kernels` selects the vector instructions once per process, with a scalar fallback, and every level computes the same lanes; the [SIMD kernels 07 report](https://app.clickup.com/t/86bc85vc3) and [08 report](https://app.clickup.com/t/86bc85vcf) inspect the generated code |
-| One pass over value buffers | Integer division by a column, `U64` column-by-scalar `/` and `%` and `I64` column-by-scalar `%` with a prepared reciprocal, checked `*` over `I64` and `U64`, checked float arithmetic, numeric comparisons, fixed-width `IN`, `abs`/`sign`/negation, `ceil`/`floor`/`round`/`trunc`, `sqrt`, shifts, classification, fixed-unit `date_trunc`/`date_bin`/`date_add`/`date_diff`, `to_unix`/`from_unix`, `DURATION` negation, `duration_floor`/`duration_ceil`/`duration_round`/`to_duration`, `length`/`octet_length`/`bit_length`, ASCII `lower`/`upper`, list `count` | Written so LLVM may auto-vectorize the loop for the target CPU; no claim that it does |
+| One pass over value buffers | Conversions between numbers, `BOOL` and `DATETIME`, integer division by a column, `U64` column-by-scalar `/` and `%` and `I64` column-by-scalar `%` with a prepared reciprocal, checked `*` over `I64` and `U64`, checked float arithmetic, numeric comparisons, fixed-width `IN`, `DECIMAL` comparisons, arithmetic, and rounding, `abs`/`sign`/negation, `ceil`/`floor`/`round`/`round_half_even`/`trunc`, `sqrt`, shifts, classification, fixed-unit `date_trunc`/`date_bin`/`date_add`/`date_diff`, `to_unix`/`from_unix`, `DURATION` negation, `duration_floor`/`duration_ceil`/`duration_round`/`to_duration`, `length`/`octet_length`/`bit_length`, ASCII `lower`/`upper`, list `count` | Written so LLVM may auto-vectorize the loop for the target CPU; no claim that it does |
 | Library with runtime SIMD dispatch | JSON structure (simd-json), base64 (base64-simd), hexadecimal (faster-hex), `sha256` (AWS-LC through the [cryptography boundary](cryptography.md#digests-and-randomness), with CPU instruction detection) | The library selects instructions at run time; `xxh3_64` selects them when the binary is built |
-| Irregular, per row | Transcendental math, `round(value, digits)`, zoned and calendar datetimes, datetime formatting and parsing, Unicode case mapping and NFC, regular expressions, Aho-Corasick, substring and padding functions, `md5`, IP and URL parsing, JSON path walk and conversion, most list functions, UUIDs | Batch API with optimized substeps; scalar work per row |
+| Irregular, per row | Transcendental math, `round(value, digits)` and `round_half_even(value, digits)` over floats and integers, zoned and calendar datetimes, datetime formatting and parsing, conversions that read or write text, Unicode case mapping and NFC, regular expressions, Aho-Corasick, substring and padding functions, `md5`, IP and URL parsing, JSON path walk and conversion, most list functions, UUIDs | Batch API with optimized substeps; scalar work per row |
 
 ### Arrow Kernel Reuse
 
-The VM reuses Arrow kernels from `arrow-arith`, `arrow-ord`, `arrow-select`, `arrow-string`, and
-`arrow-cast` wherever their semantics are exactly Plexus's. It deliberately avoids them in these
+The VM reuses Arrow kernels from `arrow-arith`, `arrow-ord`, `arrow-select`, and `arrow-string`
+wherever their semantics are exactly Plexus's. It deliberately avoids them in these
 cases:
 
 - **Numeric comparisons.** Arrow's comparison kernels order floats by the IEEE 754 total order.
   Plexus comparison is IEEE 754 equality and ordering, in which NaN equals nothing and the two zeros
   are equal. `numeric::Comparison` evaluates every numeric comparison, integers included, over the
-  value buffers. `IS DISTINCT FROM`, `nullif`, list `contains`, `IN`, `greatest`, `least`, and
-  `clamp` apply the same float rules.
+  value buffers. All four equality spellings share the numeric equality result. Simple `CASE`,
+  `nullif`, and membership use the same equality rule. List `contains` uses IEEE equality for
+  present values. `greatest`, `least`, and `clamp` follow the ordering contracts in the
+  [expression reference](filter-map-functions.md#extrema).
 - **Arithmetic.** Arrow's wrapping or erroring arithmetic cannot report which rows failed. The
   checked lanes described below compute arithmetic instead.
 - **List `sum` and fixed-width float `dot`.** These keep ordered accumulation, checked integer
-  overflow, and a finiteness check, rather than Arrow's wrapping sum.
-- **Three casts.** A float-to-`STRING` cast uses Rust formatting. A `STRING`-to-`DATETIME` cast
-  parses RFC 3339 through chrono. `BOOL`–`DATETIME` casts always yield null.
+  overflow, and a finiteness check, rather than Arrow's wrapping sum. An integer `sum` adds each
+  row's elements exactly in 128 bits and checks the total against the type its call chose; a float
+  `sum` across `F32` and `F64` adds in `F64` and rounds once.
+- **Conversions.** No conversion calls Arrow's cast. [One module](#one-owner-for-every-rule) owns
+  the rules and the kernels. Its numeric kernels reuse the checked lanes, and it writes text
+  through the bounded column builder.
 - **UTC `date_part`.** It reads the column as a zoneless timestamp, so Arrow does not convert every
   lane through an offset.
 
@@ -948,8 +974,9 @@ validity one 64-lane word at a time: a word without a valid lane computes nothin
 lane, a fully valid word runs the ordinary lane loop over its 64 lanes, and any other word computes
 its valid lanes alone with the failure bytes of its null lanes cleared. The words' failure bytes
 fill the same blocks the other kernels pack, so a null lane never fails, no lane writes a failure
-word, and a word with few valid lanes pays for no packing call of its own. `round(value, digits)` rounds exactly in integer arithmetic
-on the value's significand, and a digit count beyond ±400 rounds as ±400 does. A shift reads its
+word, and a word with few valid lanes pays for no packing call of its own. `round(value, digits)` and
+`round_half_even(value, digits)` round exactly in integer arithmetic on the value's significand, and a
+digit count beyond ±400 rounds as ±400 does. A shift reads its
 count from any integer type and fails a negative one. A count at or beyond the value's width moves
 every bit out, and the lanes stay branch-free.
 
@@ -1004,17 +1031,19 @@ records the generated instructions and interleaved Criterion rounds of the expli
 
 ### Nulls, NaN, Overflow, And Unicode
 
-- **Nulls.** A strict kernel's result is null wherever any operand is null. Membership
-  and length results reuse the input's null buffer as it is. `IS [NOT] DISTINCT FROM` combines both
-  validity bitmaps into a never-null result.
-- **Cast failures.** A strict cast runs Arrow's safe cast, which nulls a value it cannot convert. It
-  then reports the rows that became null without being null in the input, and skips that check
-  when the null counts are equal. `TRY_CAST` keeps those nulls silently.
+- **Nulls.** A strict kernel's result is null wherever any operand is null. Length reuses the
+  input's validity. Equality uses the operands' validity and the comparison of present values to
+  produce a required Boolean for each lane. A prepared membership set records whether it includes
+  null. The kernel selects the lookup strategy once per batch and adjusts the result bitmap in
+  place for missing values.
+- **Conversion failures.** A row whose value does not convert is null, as [How A Failed Row Is
+  Held](#how-a-failed-row-is-held) describes.
 - **NaN.** Comparisons are IEEE 754 everywhere except list `min` and `max`. An `IN` set stores
   floats by bit pattern after canonicalizing `-0.0`, and never matches NaN.
 - **Overflow.** Integer overflow, division by zero, and `MIN / -1` fail their lane. Datetime results
   outside the nanosecond range fail their lane. A window's integer `SUM` accumulates in i128 and is
-  checked only when the window emits.
+  checked against its chosen type only when the window emits, and a list's integer `sum` is checked
+  against its chosen type once per row.
 - **Unicode.** `STRING` values are valid UTF-8 by Arrow's contract. Case mapping is full Unicode
   without a locale. `length` counts code points by skipping continuation bytes. `STRING` ordering
   is bytewise, which for UTF-8 equals code-point order. Nervix has no collation.
@@ -1039,16 +1068,123 @@ and leaves the irregular remainder per row, still inside one batch call:
 | IP addresses and URLs | Constant networks parse once. A containment test is one mask and compare on fixed-width integers. A scalar URL parses once per batch. | Address text and URLs parse per row under the URL Standard. |
 | Roto UDFs | One vectorized call per batch or selection, with column methods over Arrow arrays. | Whatever the UDF body does. Its `get` and builder methods are an explicit per-row path. |
 
+## Conversions And Result Types
+
+`CAST` converts a typed value and `PARSE` reads text. Their `TRY_` forms give a typed null where
+that conversion itself fails. Every other operation takes its operands' types as they are. The
+reference says [what converts to what](./filter-map-functions.md#conversions). This section says
+who decides it, and what a new type, function or connector has to follow.
+
+### One Owner For Every Rule
+
+`conversion.rs` owns every rule: the values each type converts to every other type, the text each
+type reads and writes, the range each type holds, and the reason a value does not convert. A
+column, a list element, a constant element of an `IN` set, and a float literal that takes `F32`
+from its place all follow it, so one value gets one answer anywhere in an expression. A decision
+that reads a constant without running its expression asks the module too, through `read_decimal`,
+`read_datetime` and `closest_f32`. A state read does so when it goes straight to the branches its
+condition names.
+
+Conversions preserve values exactly except for conversions into floats and casts from floats to
+decimals. A conversion into a float gives the closest value the type holds. It fails for a finite
+number too large for that type or a nonzero number that would become zero. A cast from a float to
+a decimal rounds the float's shortest round-tripping text, with halves away from zero.
+
+- **Which types convert.** `CastTarget::between` in `cast.rs` answers it for one pair of types and
+  one operation. Validation, compilation and constant set elements all ask it, so a pair that
+  never converts is one `CastRefusal` with one message.
+- **Arrow holds columns and decides nothing.** No conversion calls Arrow's cast, and no kernel or
+  builtin converts a value by a rule of its own. A conversion the module does not have yet is added
+  to the module.
+- **Libraries read and write the digits.** The standard library reads integers and writes floats,
+  `lexical-core` turns digits into the closest float, `itoa` writes integers, and chrono reads and
+  writes RFC 3339 instants. The module decides which text each of them is given, and checks the
+  range of what comes back.
+
+Two neighbours are not conversions and keep contracts of their own. A JSON read takes a value out
+of a document by the rules of [Declared Types](./filter-map-functions.md#declared-types), in
+`json.rs`. A function that reads or writes a named format, such as `parse_datetime`, `hex_decode`
+or `from_unix`, follows its own description.
+
+### How A Failed Row Is Held
+
+A kernel checks each value before it builds the column. A row whose value does not convert is null
+above the default value of its type, and the kernel returns the failed rows as a bitmap, so a batch
+whose values all convert allocates none. No reason is built while a column converts. `CAST` and
+`PARSE` build one for each failed row by reading that row's value again. `TRY_CAST` and `TRY_PARSE`
+keep the nulls and report nothing. A list is null as a whole, for the reason of its first element
+that failed.
+
+### What An Error May Show
+
+A conversion's reason may show the value that failed, and only when the operand allows it. Each
+compiled conversion records its operand's `Disclosure`, which `expr_disclosure` decides from every
+field the operand reads:
+
+- **`Shown`**, when each of those fields comes from a binding that declared its sensitivity with
+  `CompileBinding::with_sensitivity` and is not sensitive there, or when the operand is wrapped in
+  `leak_sensitive(...)`.
+- **`Withheld`**, in every other case. The reason then names the failure without the value.
+
+A field the program assigns takes the disclosure of the expression assigned to it, so a sensitive
+value written where leak checks are off is never shown. A binding that never declared its
+sensitivity discloses nothing, so a forgotten declaration hides a value rather than leaking it. The
+result of `LOOKUP_HASH_MAP` arrives through such a binding. A caller that knows which fields are
+sensitive declares them, or its authors lose the value that explains their error.
+
+[Conversion Errors](./filter-map-functions.md#conversion-errors) in the reference describes how a
+value is written. [Row Errors And Batch Errors](#row-errors-and-batch-errors) names the only other
+reasons that can hold text of a message.
+
+### Where A Result Type Comes From
+
+Most functions have one result type for their arguments. The author chooses it for the four
+conversions, for `JSON_VALUE` and `TRY_JSON_VALUE`, and for the totals `SUM`, `AVG`, `sum` and
+`mean`. One rule in `frontend/conversion.rs` settles it for all of them while the call is lowered:
+
+1. A type written after the name, as in `CAST::<I64>(...)`, is the result type.
+2. Without one, the call takes the type of the declared field it fills. It has to be the whole
+   assigned value, or the whole result of an `IF` or `CASE` arm in that position.
+3. Anywhere else, a call without a type is refused when the statement is applied, and the refusal
+   shows the form to write.
+
+No argument ever names a type, and a type written on any other builtin is refused. The declared
+field travels down the expression as a `DeclaredResult`, whose type is read only when a call asks
+for it. Conditions, operands and arguments receive none. Window routes and state inspection apply
+the same rule to the output schema captured for their graph. A JSON read takes the field's type
+through the vocabulary's one inverse of `ParseAsType::arrow_data_type`, so a field it cannot fill,
+such as a `DATETIME` one, is refused exactly as the same written type is.
+
+The Model keeps what the author wrote. `SHOW CREATE` prints a type only where one was written, and
+a field whose type changes gives its new type to every assignment that relied on it.
+
+An integer or float literal takes a type from its place too, but it is checked rather than
+converted. The compiler hands down the type of the assigned field, of the other operand, of the
+other elements of a set, range, list or conditional, or of a UDF's parameter. An integer literal
+takes any integer type that holds it, and a float literal either float type, as the closest value.
+A literal its type cannot hold refuses the statement. Without a type from its place, a literal is
+`I64` or `F64`. That is also so where a caller infers a program's types before it has an output
+schema: emitter `VALUES`, window aggregate arguments, and an inferencer's `INPUTS` and `INITIALIZE`.
+[Types Of Number Literals](./filter-map-functions.md#types-of-number-literals) lists every place.
+Two typed values are never converted to match each other. Two decimals of different digits need no
+conversion either, because a comparison reads the numbers they hold.
+
+A value that is compiled when its statement is applied and again when it runs, such as a
+materialized-state default, is compiled against its declared field both times. Inferring its type
+the second time would give a literal another type than the one the statement was accepted with.
+
 ## Function Families
 
 The reference owns each family's contract. These notes describe its implementation.
 
 - **Numeric.** Checked lanes cover arithmetic, comparison, `abs`, `sign`, and rounding.
-  - `round(value, digits)` rounds exactly, with halves away from zero, using integer arithmetic on
-    the significand. Its unchanged-value shortcut checks the distance to both neighbors: a normal
-    power of two has a neighbor toward zero only half a unit away. A decimal step near that gap
-    uses the exact decimal expansion, for positive and negative digit counts alike. Integer
-    rounding to negative digits computes in 128 bits.
+  - `round` and `round_half_even` share every kernel. A call carries its rule for an exact half,
+    `Halves`, which only the lanes that hold one consult.
+  - With `digits` they round exactly, using integer arithmetic on the significand. The unchanged-value
+    shortcut checks the distance to both neighbors: a normal power of two has a neighbor toward zero
+    only half a unit away. A decimal step near that gap uses the exact decimal expansion, for
+    positive and negative digit counts alike. Integer rounding to negative digits computes in 128
+    bits.
   - Bit operations reuse Arrow's `binary` and `unary` for `and`, `or`, `xor`, and `not`, and
     branch-free lanes for shifts.
   - Classification never fails.
@@ -1083,6 +1219,43 @@ The reference owns each family's contract. These notes describe its implementati
     alone or as a list element, a `JSON_VALUE` target, and every numeric function and aggregate.
   - A folded operator or conversion applies the lane contract of its kernel, as [Folding, Sharing,
     And Scalar Values](#folding-sharing-and-scalar-values) describes.
+- **Decimals.** A `DECIMAL<p, s>` is an unscaled integer in an Arrow `Decimal128(p, s)` or
+  `Decimal256(p, s)` array, with a scalar register type that carries its digits.
+  - `=`, `!=`, the four orderings, `BETWEEN` and `IS [NOT] DISTINCT FROM` take two decimals of any
+    digits and compare their numbers. Arrow's comparison kernels refuse two different pairs of
+    digits, so the VM has one of its own. It resolves once per batch which operand moves to the
+    other's scale and by which power of ten. A row then costs one integer comparison, after one
+    multiplication where the scales differ. A product that overflows 256 bits lies beyond every
+    number the other side holds, so its sign decides and no comparison fails.
+  - `+`, `-`, `*`, `/` and `%` take two decimals of any digits. `nervix-decimal` names the digits of
+    the result, which the compiler gives the result register and the kernel gives its column, so
+    the two cannot differ. Arrow's kernels give the same digits, but there one overflow or zero
+    divisor fails the whole batch and a result of one digit more than 38 passes unseen, so the VM
+    has kernels of its own. They run the checked lanes: a lane whose result has more digits than
+    its type, or whose divisor is zero, is null and fails its own row.
+  - Two operands of at most 38 digits calculate in 128 bits, and an operand of more in 256. Bringing
+    two scales together, and the product or dividend of large values, can leave that width while the
+    result still fits it. Such a lane alone repeats its calculation in 256 or 512 bits, so a lane
+    fails only where its exact result does not fit. Whatever follows from the digits, such as powers
+    of ten and the largest result, is prepared once per batch.
+  - `ceil`, `floor`, `trunc`, `round` and `round_half_even` round to a multiple of a power of ten
+    prepared once per batch, or once per lane where `digits` is a column. They, `abs`, `sign` and
+    unary `-` keep the type of their argument.
+  - A function that returns `F64` reads a decimal through the conversion owner, so it calculates on
+    the value `CAST::<F64>` gives. An `F64` holds every integer up to 2^53 and every power of ten up
+    to the 22nd. While the unscaled integer and ten to the scale are among them, dividing one by the
+    other gives the closest float in a single rounding. Any other value is read from its text.
+  - No claim is made that a decimal lane vectorizes: x86-64 has no vector multiplication or division
+    of 128-bit integers.
+  - An `IN` set moves each member to the operand's digits when it is prepared. A member the operand's
+    digits cannot hold equals no value of it and is left out.
+  - `CASE`, `IF`, `coalesce`, `nullif`, `greatest`, `least`, `clamp` and the list functions of any
+    element type take one exact decimal type, whose unscaled integers order as its numbers do.
+  - The compiler refuses a decimal beside a number of another kind, naming the `CAST` and `PARSE`
+    that convert it, a product whose digits after the point no decimal holds, and a decimal argument
+    of a bit function, `to_hex`, a floating-point classification, a list arithmetic function, an
+    aggregate or a sketch. Arrow counts a decimal as a number, so each of those rules decides it by
+    name before it asks `DataType::is_numeric`.
 - **Strings.**
   - `length`, `bit_length`, `octet_length`, and `trim` read or copy contiguous slices.
   - `LIKE` and `ILIKE` are Arrow kernels behind a pattern-length bound.
@@ -1090,7 +1263,7 @@ The reference owns each family's contract. These notes describe its implementati
   - Search, capture, and normalization are described [above](#operations-that-do-not-reduce-to-simd).
   - Only NFC normalization exists.
 - **Arrays and vectors.** `ListColumn` reads a variable list's offsets or a fixed list's width.
-  - Construction and `concat` use Arrow `interleave`. `slice` builds indices for one `take`.
+  - Construction and `concat` use Arrow `interleave`. `list_range` builds indices for one `take`.
   - `ListElements` in the catalog decides, when the call is compiled, which functions reject
     nested elements, so no batch reaches a kernel with an element type it cannot read.
   - `list_reshape` resolves positive literal dimensions at lowering and validates their product
@@ -1136,16 +1309,17 @@ The reference owns each family's contract. These notes describe its implementati
   integer.
   - A network is a network and mask pair, so containment is one mask and compare.
   - URLs parse with the `url` crate, and the functions never resolve a host or fetch anything.
-- **Conversions.** `AS` and `TRY_CAST` share one cast path through Arrow's safe cast. A `STRING`
-  read as a number follows Arrow's parser.
-  - `CastTarget::between` alone decides which pairs of types convert. Validation, compilation and
-    constant set elements read it, so a refused pair has one `CastRefusal` with one message.
+- **Conversions.** All four functions share the kernels of the module that [owns their
+  rules](#conversions-and-result-types). `CAST` selects value conversion and `PARSE` selects text
+  reading during validation, and the operand's type names the operation at run time, since only
+  `PARSE` reads `STRING`.
   - A list cast compiles to a `ListCast` plan prepared once from the validated pair. The plan holds
     each level's container change and the item field it converts to, and the element conversion.
-  - The kernel converts the innermost child values with the scalar conversion. It then rebuilds
-    each level from the input's offsets and validity, reusing the element values when their type
-    is unchanged. It gathers by index only when a row fails or a null row's layout is one the
-    target cannot keep, such as a `VEC` hiding elements that do not convert.
+  - The kernel converts the innermost child values with the scalar conversion, and marks a reason
+    as a list element's. It then rebuilds each level from the input's offsets and validity, reusing
+    the element values when their type is unchanged. It gathers by index only when a row fails or a
+    null row's layout is one the target cannot keep, such as a `VEC` hiding elements that do not
+    convert.
   - A list cast whose elements read or write text runs over an arm's selected rows only, as a
     scalar text cast does. Every other list cast converts the whole batch.
 
@@ -1217,10 +1391,11 @@ The injectors:
 - **UDFs.** `nervix-roto`'s `UdfExecutor` answers UDF calls:
   - It receives one call per batch or selection, and masks rows whose required arguments are null
     or already failed.
-  - Every execution that calls a UDF runs behind the node's data-path semaphore, and a panic there
-    is a batch error.
-  - It reports per-row errors as side errors, and fails the batch for a trap, a wrong type or row
-    count, an unexplained null, or a call that returns after its 5-second watchdog.
+  - Every execution that calls a UDF runs behind the node's data-path semaphore. A panic there, in
+    a native function the UDF calls or in the Roto runtime, is a defect of the node and ends its
+    process ([Panics End The Process](./errors-and-diagnostics.md#panics-end-the-process)).
+  - It reports per-row errors as side errors, and fails the batch for a bridge failure, a wrong
+    type or row count, an unexplained null, or a call that returns after its 5-second watchdog.
   - The watchdog is checked only after the call returns. It cannot reclaim a permit from native
     code that never returns, as [User-Defined Functions](./udfs.md) explains.
 
@@ -1253,7 +1428,10 @@ and diagnostics.
 - **Demands.** It rewrites each aggregate call into a demand. A demand names its function, its
   shared storage kind, and its per-row arguments. Two demands merge when their storage, arguments,
   histogram configuration, and sketch configuration all match. That merging is what lets `AVG` and
-  `STDDEV_POP` of one argument share one `moments` structure.
+  `STDDEV_POP` of one argument share one `moments` structure. A `SUM` or `AVG` invocation carries
+  the result type its call settled on, so two totals of one argument with different result types
+  share one structure and each reads it in its own type. Only a lowered total is read as `SUM` or
+  `AVG`, so every such invocation has its type.
 
 `window/route.rs` then compiles two kinds of program for each route:
 
@@ -1319,9 +1497,9 @@ Tumbling and sliding windows use this same path, with different `WIDTH` and `STE
 | --- | --- | --- | --- |
 | `counter` | `COUNT` | Exact 64-bit count | Subtract |
 | `truth_counter` | `COUNT_IF`, `BOOL_AND`, `BOOL_OR` | Exact true and false counts | Subtract |
-| `sum` over integers | `SUM` | Exact 128-bit sum from high and low 32-bit SIMD halves, checked against the argument type at emission | Subtract the same run kernel's result |
-| `sum` over floats | `SUM` | Per-lane Knuth two-sum in a two-stack window; `F32` accumulates in `F64` | Refold typed surviving runs, never subtract |
-| `moments` | `AVG`, variances, standard deviations | Two-pass centered count, mean, and M2 with one Chan merge per run, in a two-stack window | Refold typed surviving runs |
+| `sum` over integers | `SUM` | Exact 128-bit sum from high and low 32-bit SIMD halves, checked against each call's chosen integer type at emission | Subtract the same run kernel's result |
+| `sum` over floats | `SUM` | Per-lane Knuth two-sum in a two-stack window, accumulated in `F64` and rounded to each call's chosen `F32` or `F64` | Refold typed surviving runs, never subtract |
+| `moments` | `AVG`, variances, standard deviations | Two-pass centered count, mean, and M2 with one Chan merge per run, in a two-stack window; `AVG` rounds the mean to its chosen `F32` or `F64` | Refold typed surviving runs |
 | `co_moments` | Covariances, `CORR` | Two-pass centered co-moments with one Chan merge per run; `CORR` clamped to `[-1, 1]` | Refold typed surviving runs |
 | `extremes`, `sequence`, `arg_extremes` | `MIN`/`MAX`, `FIRST`/`LAST`, `ARG_MIN`/`ARG_MAX` | Monotonic candidate deque ordered by value, arrival, or key; ties keep the earliest row | Drop front candidates older than the first survivor |
 | `sequence` | `COLLECT_VEC`, `COLLECT_ARRAY` | Gather every retained argument in ingestion-low-watermark/admission order, sharing the argument and endpoint structure with `FIRST`/`LAST` | Read only the surviving rows; no extra retained state |
@@ -1468,7 +1646,8 @@ Histogram buckets are not charged, as the reference
 A branch task marks its window dirty after every admission and every emission that changes it. It
 publishes an immutable generation through an `ArcSwap` on these occasions:
 
-- at each replication poll, while the window is dirty
+- when it first changes after a publication, no sooner than one `--runtime-state-publication-interval`
+  after the previous publication request
 - before an ownership-handoff checkpoint
 - when the branch stops
 
@@ -1488,7 +1667,10 @@ unrecognized frame fails validation, and stored state outside the current namesp
 recreated. The count contract is defined in [Archived Counts](./typed-states.md#archived-counts).
 
 A snapshot from an earlier incarnation of the branch restores an empty window and marks it for
-publication, so a late checkpoint of a previous lifetime cannot restore its panes. Otherwise,
+publication, so a late checkpoint of a previous lifetime cannot restore its panes. A snapshot from a
+later incarnation also restores an empty window, but stays published for the branch it belongs to;
+[The lifetimes of a branch key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key) states
+when each happens. Its header alone names its incarnation, so neither opens its sections. Otherwise,
 restoring checks that the snapshot's sequences are consecutive, that its input schema matches, and
 that every row belongs to this branch. It then re-admits every row in order. That rebuilds every
 exact structure and every sketch pane from the rows themselves, then reapplies any delayed
@@ -1514,7 +1696,7 @@ How each ending treats the window:
 
 | Ending | Effect on the window |
 | --- | --- |
-| Handoff or detach | Flushes a window whose width is met, then publishes what remains. |
+| Handoff or detach | Leaves a window whose width is met to [whoever goes on from its state](./data-plane-concurrency.md#ownership-handoff-drain-before-freeze), and sends its result only when nobody does. Then publishes what remains. |
 | Eviction | Resets the window first, so its final publication is empty and a later branch with the same key starts fresh. |
 | Stop | Publishes a final copy, even when nothing changed since the window's last publication. |
 | Quiesced backup cut | Publishes any change since the window's last publication when the cut's lifecycle checkpoint asks. The retained rows hold no acknowledgement, so they do not hold the cut open; the archive records the cut's window as a final copy. |
@@ -1526,7 +1708,8 @@ flush at shutdown follow [Shutdown And Recovery](./shutdown.md#saving-what-the-n
 
 A result that does not fit its type fails that result when the window emits:
 
-- a `SUM` outside its argument type
+- a `SUM` outside its chosen result type
+- an `AVG` outside its chosen `F32`
 - a statistic that overflows `F64`
 - a sketch estimate outside `I64`
 
@@ -1543,20 +1726,27 @@ expiry of a branch, and a window whose routes are all gone, clear rows the windo
 
 An internal type reaches every layer that lists the types, and a statement Nervix accepts must not
 fail later in a corner that forgot it. Treat this as the checklist for a new internal type, the
-way `DURATION` was added. Every step lands in the same change, except that a boundary may first
-refuse the type and carry it in a later change, as the codecs, WASM guests and UDFs did.
+way `DURATION` and `DECIMAL` were added. Every step lands in the same change, except that a
+boundary may first refuse the type and carry it in a later change, as the codecs, WASM guests and
+UDFs did for `DURATION` and do for `DECIMAL`.
 
-1. **Vocabulary.** Add the `ParseAsType` variant, its place in `scalar_variants()`, its `Display`
-   and canonical spelling, and its one Arrow data type in `arrow_data_type()`. A value of the type
-   that crosses layers as a scalar, such as a literal, a branch key field or a binding, is one
-   semantic vocabulary type, as `DurationValue` is, never a raw integer.
+1. **Vocabulary.** Add the `ParseAsType` variant, its `ScalarKind`, its `Display` and canonical
+   spelling, and its one Arrow data type in `arrow_data_type()`. A value of the type that crosses
+   layers as a scalar, such as a literal, a branch key field or a binding, is one semantic
+   vocabulary type, as `DurationValue` and `DecimalValue` are, never a raw integer. A type with
+   parameters, as `DECIMAL<p, s>` is, holds them checked in the variant, so no Model holds digits
+   outside its bounds, and its `ScalarKind` names the kind apart from the parameters: an editor
+   offers the kind and asks for the parameters, a generator draws them, and a list of every type
+   without parameters is `ScalarKind::parameterless`. Two parameterizations are two types, and the
+   reverse Arrow mapping reads the parameters back and refuses an Arrow type no parameterization
+   is.
 2. **Language.** Add the type keyword to the shared token definition, the schema type parser and the
    types an expression may declare in a cast or a JSON read. A literal for the type is one shared
    grammar primitive, read by expressions, relay bindings and the branch selection of a state read
    alike, with positive, negative and completion-context tests and a clean `just
    plexus-completion-walk`.
 3. **Stored shapes and the interconnect.** A new `ParseAsType` or `Literal` variant changes the
-   registry's Model archive header, the consensus keyspace namespace (its [stored-shape
+   consensus keyspace namespace (its [stored-shape
    marker](./consensus-storage-and-replication.md#keyspace-names-and-the-stored-shape-marker)), the
    consensus `ClusterState` metadata encoding and the interconnect's `WIRE_CONTRACT` fingerprint in
    the same change. Every other archived enum the type reaches either changes its own marker, as
@@ -1565,15 +1755,40 @@ refuse the type and carry it in a later change, as the codecs, WASM guests and U
    archive of an earlier variant is read as the new one.
 4. **The VM.** Add its register type and `TypedArray` variant through `with_typed_registers!`, its
    comparisons, its place in the ordered types if it orders, its set elements, list item
-   selection and extremes, window ordering, and the conversions it performs or refuses. Decide
-   every catch-all arm the type would otherwise fall into in silence: a generic array, the cast
-   kernel, a JSON target.
+   selection and extremes, and window ordering. Decide every catch-all arm the type would otherwise
+   fall into in silence: a generic array, a conversion kernel, a JSON target, a total's result. A
+   register type with parameters carries them, and a register bank that stores two Arrow widths, as
+   a decimal's 128 and 256 bits do, admits each array by the width its parameters choose. A bank for
+   such a type exists only in the programs that hold a value of it, as `DecimalBank` does, because
+   every run of a program sets up and drops the banks it has. Arrow counts a decimal as a number, so
+   every rule that asks `DataType::is_numeric` decides decimals explicitly before it.
+
+   Decide `CAST` and `PARSE` for the type in the same change, by the [rules every conversion
+   follows](#conversions-and-result-types). An identity cast alone is an answer, as it is for
+   `BYTES` and `DURATION`.
+   - Which types it converts to and from, and what each refused pair says. `CastTarget::between`
+     answers for scalars and list elements alike, and the `CastRefusal` names what to write instead.
+   - Which values convert exactly, and what fails. Conversions into floats and casts from floats
+     to decimals use the rounding rules in the conversion owner.
+   - Which text `CAST::<STRING>` writes and `PARSE` reads. `PARSE` must read every written text
+     back as the same value.
+   - What each failure's reason says, how it writes a value the operand discloses, and what it says
+     when the value is withheld.
+   - Its evidence: unit tests of every rule, a registered property against an independent
+     reference, a Kani proof where one full-width boundary decides whether a value changes, a
+     benchmark case, and a public scenario.
 5. **Runtime values.** Add the `RuntimeValue` variant with its remote, serializable, backup and
    key-text forms, its retained size, the reverse Arrow mapping, the IPC field layouts a peer's
    stream is held to, the client Row encoder, deduplication and reorder key parts, and window
-   argument values. Add it to the projection of runtime values into a program's input columns, which
-   is how a program reads it from materialized state, a branch key or a lookup: a type missing there
-   compiles and then fails every message.
+   argument values. A payload wider than every existing variant is boxed, as a decimal's is, so no
+   existing type's value, key or message grows. Every measure that sizes a key group, a page or the
+   room of a restore counts the width of the type's column and the box beside it: a measure that
+   falls back to the eight bytes of the other scalars lets a group outgrow its bound. When Arrow
+   builds the type's column without checking its values, as it does a decimal's digits, every
+   decoder of a stream the node did not write checks them before any owner reads one. Add it to the
+   projection of runtime values into a program's input columns, which is how a program reads it from
+   materialized state, a branch key or a lookup: a type missing there compiles and then fails every
+   message.
 6. **Decisions.** Every boundary either carries the type in a representation it declares or refuses
    it when the statement is created, with a typed error naming the field: codecs and their wire
    bindings, WASM guest schemas, UDF signatures, inferencer tensors, header writes and envelope
@@ -1590,9 +1805,11 @@ refuse the type and carry it in a later change, as the codecs, WASM guests and U
      operations that mean something for the type and their per-row errors.
 8. **Clients.** Add the session cell to `session.fbs`, its row views and its text and JSON
    renderings, the host `FieldType`, every binding with its typed stub and the C header, every
-   conformance probe and host suite, the conformance ledger and the client-wire corpus. The web
-   console's schema and UDF editors list `scalar_variants()`; check the forms that offer a choice by
-   type.
+   conformance probe and host suite, the conformance ledger and the client-wire corpus. A type
+   with parameters names them in the field type, not in each cell, so a cell never contradicts its
+   schema, and a host declares such a field with its parameters. The web console's schema and UDF
+   editors list `ScalarKind::ALL`, asking for the parameters of a kind that has them; check the
+   forms that offer a choice by type.
 9. **Generators and properties.** Add the type to every generator in `nervix-arbitrary` and to the
    generators and oracles that enumerate the value variants themselves (interconnect, backup,
    runtime-state, generated-batch and client properties), keep it out of the domains of the
@@ -1615,13 +1832,15 @@ Treat this as the checklist for a new builtin, or for a new family.
 
 1. **Decide the contract first.** Write down these, and check that the function respects the
    reference's [Function Properties](./filter-map-functions.md#function-properties):
-   - exact argument and result types, and which results are optional
+   - exact argument and result types, and which results are optional. A result type the author has
+     to choose comes from the assigned field or from `::<TYPE>`, by the [one
+     rule](#where-a-result-type-comes-from), and never from an argument
    - null handling, and every error kind and message
    - volatility and dependency scope
    - sensitivity and eligible contexts
 
-   A new type shape, such as a general decimal or a map payload, is a product change that needs
-   its own contract, not a scalar function name.
+   A new type shape, such as a map payload, is a product change that needs its own contract, not a
+   scalar function name.
 2. **Register it.** Add the following:
    - a `FunctionName` variant with its `parse` and `as_str` arms, plus aliases only when they are
      part of the contract
@@ -1651,8 +1870,9 @@ Treat this as the checklist for a new builtin, or for a new family.
 6. **Choose arm execution.** Use `SelectedRows` for work costing well above a few nanoseconds per
    row, and for any text sized by an argument. Use `WholeBatch` for vectorized kernels.
 7. **Keep errors typed.** Add a `SideErrorReason` variant with typed fields and its `ErrorCode`.
-   Format nothing per row, and never include an argument's value in a reason. A failure of the
-   batch as a whole extends `RuntimeError` and propagates through `error-stack`.
+   Format nothing per row, and never include an argument's value in a reason; only a conversion's
+   reason shows a value, and only one its operand [discloses](#what-an-error-may-show). A failure of
+   the batch as a whole extends `RuntimeError` and propagates through `error-stack`.
 8. **Preserve the invariants.**
    - no implicit conversion
    - sensitivity from every operand

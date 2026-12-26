@@ -7,6 +7,10 @@
 //! and drive another generation after retry; the control token does not own retry policy. Dropping
 //! the participant clears its outstanding obligation, while dropping an unhandled completion
 //! makes the same generation deliverable again.
+//!
+//! A generation asks every participant of the domain, or only those of the units a drain names. Each
+//! named participant is asked on its own: one that is still flushing flushes once more when it
+//! finishes, and neither it nor a participant the drain does not name holds up the others.
 
 #![cfg_attr(
     nervix_lint,
@@ -17,11 +21,12 @@
     )
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nervix_primitives::sync::{Arc, atomic::AtomicU8, blocking::Mutex, watch};
 
 use super::*;
+use crate::runtime_ack::older_roots::OlderRootsWaits;
 
 #[derive(Debug)]
 struct ForceFlushParticipantState {
@@ -33,6 +38,14 @@ struct ForceFlushParticipantState {
     /// The participant's unit held for the flush it owes, so the work the flush moves may go on
     /// into the Quiesce Extra; present exactly while an obligation is pending.
     quiesce: Option<nervix_execution::QuiesceEngagement>,
+    /// Whether a drain of its unit asked for a flush while this participant was finishing the one it
+    /// owes, which can have passed by what the unit took in since. It owes another once it finishes.
+    flushes_again: bool,
+    /// The newest generation requested as this participant began the flush it is finishing. That
+    /// flush covers what the participant held when any generation up to it was requested.
+    began_through: u64,
+    /// The newest generation covered by a flush this participant finished.
+    flushed_through: u64,
 }
 
 /// An independent polling hint. The coordinator mutex remains the authority for generation and
@@ -86,6 +99,7 @@ impl ForceFlushReadiness {
 #[derive(Debug)]
 struct DomainForceFlushState {
     generation: u64,
+    /// The newest generation that asked every participant, until none owes it.
     active_generation: Option<u64>,
     next_participant: u64,
     sender: Option<watch::Sender<u64>>,
@@ -93,6 +107,50 @@ struct DomainForceFlushState {
     completion_observers: usize,
     /// Participant-ID order keeps publication reproducible across executions and model replays.
     participants: BTreeMap<u64, ForceFlushParticipantState>,
+}
+
+impl ForceFlushParticipantState {
+    /// Records that the participant owes the flush of `generation`, which takes the place of any it
+    /// owed before.
+    fn owe(&mut self, generation: u64) {
+        if self.pending_generation.is_none()
+            && let Some(counters) = &self.counters
+        {
+            counters.begin_force_flush_obligation();
+            self.quiesce = Some(counters.engage_quiesce());
+        }
+        self.pending_generation = Some(generation);
+        self.claimed_generation = None;
+        self.flushes_again = false;
+        self.readiness.publish(ForceFlushAvailability::Available);
+    }
+}
+
+impl DomainForceFlushState {
+    fn next_generation(&mut self) -> u64 {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .assured("a domain cannot run 2^64 force flushes");
+        self.generation
+    }
+
+    /// Wakes every participant to look at what it owes, once `generation` is recorded.
+    fn publish(&self, generation: u64) {
+        if let Some(sender) = &self.sender {
+            sender.send_replace(generation);
+        }
+    }
+}
+
+/// A flush asked of the participants of some units, by the participants asked.
+///
+/// It is finished once each of them has finished a flush that began after the request, or has ended.
+/// A participant can owe a newer flush by then, so its obligation alone does not tell.
+#[derive(Debug)]
+pub(super) struct UnitFlush {
+    asked: Vec<u64>,
+    generation: u64,
 }
 
 /// Coordinates force-flush generations for one runtime domain.
@@ -165,6 +223,9 @@ impl DomainForceFlush {
                 pending_generation,
                 claimed_generation: None,
                 quiesce,
+                flushes_again: false,
+                began_through: 0,
+                flushed_through: 0,
             },
         );
         let receiver = if let Some(sender) = &state.sender {
@@ -187,15 +248,93 @@ impl DomainForceFlush {
         self.request_inner(false).0
     }
 
-    /// Requests a generation only when every participant finished the previous one.
-    pub(super) fn request_if_idle(&self) -> u64 {
-        self.request_inner(true).0
-    }
-
     /// Requests a generation for a drain when every participant finished the previous one, and
     /// answers whether this call started one.
     pub(super) fn request_for_drain(&self) -> bool {
         self.request_inner(true).1
+    }
+
+    /// Has every participant of the units `units` counts flush what it holds now, for a drain of those
+    /// units.
+    ///
+    /// No other participant is asked, so its buffers keep their cadence. A named participant that has
+    /// not begun the flush it owes covers this one with it, and one that is flushing flushes once more
+    /// when it finishes. None waits for another: an emitter whose destination is down keeps its own
+    /// flush open and no one else's.
+    ///
+    /// Returns the flush, for a caller that waits until everyone it asked has finished it.
+    pub(super) fn request_for_units(&self, units: &[Arc<NodeQuiesceCounters>]) -> UnitFlush {
+        let units = units.iter().map(Arc::as_ptr).collect::<BTreeSet<_>>();
+        let mut state = self.state.lock();
+        // A generation of its own, also when nobody is idle: only a flush that begins from here on
+        // covers it.
+        let generation = state.next_generation();
+        let mut asked = Vec::new();
+        if state.sender.is_none() {
+            return UnitFlush { asked, generation };
+        }
+        let mut idle = Vec::new();
+        for (identity, participant) in &mut state.participants {
+            let Some(counters) = &participant.counters else {
+                continue;
+            };
+            if !units.contains(&Arc::as_ptr(counters)) {
+                continue;
+            }
+            asked.push(*identity);
+            if participant.pending_generation.is_none() {
+                idle.push(*identity);
+            } else if participant.claimed_generation.is_some() {
+                participant.flushes_again = true;
+            }
+        }
+        if idle.is_empty() {
+            return UnitFlush { asked, generation };
+        }
+        for identity in idle {
+            state
+                .participants
+                .get_mut(&identity)
+                .verified("the same locked state named this participant above")
+                .owe(generation);
+        }
+        state.publish(generation);
+        UnitFlush { asked, generation }
+    }
+
+    /// Has every participant of the units `units` counts flush what it holds now, and resolves once
+    /// each of them has finished a flush that began after this call, or has ended.
+    ///
+    /// The units keep taking rows in meanwhile, and none of those holds this up.
+    pub(super) async fn flush_units(&self, units: &[Arc<NodeQuiesceCounters>]) {
+        // Registered before the request, so every completion after it is announced.
+        let completions = self.observe_completions();
+        let flush = self.request_for_units(units);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let completed = completions.signal().notified();
+            if self.has_finished(&flush) {
+                return;
+            }
+            completed.await;
+        }
+    }
+
+    /// Whether every participant `flush` asked has finished a flush that began after the request, or
+    /// has ended.
+    fn has_finished(&self, flush: &UnitFlush) -> bool {
+        let state = self.state.lock();
+        if state.sender.is_none() {
+            return true;
+        }
+        for identity in &flush.asked {
+            if let Some(participant) = state.participants.get(identity)
+                && participant.flushed_through < flush.generation
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Registers a drain for every participant's completion until the observer drops.
@@ -218,31 +357,15 @@ impl DomainForceFlush {
         if only_if_idle && let Some(generation) = state.active_generation {
             return (generation, false);
         }
-        state.generation = state
-            .generation
-            .checked_add(1)
-            .assured("a domain cannot run 2^64 force flushes");
-        let generation = state.generation;
+        let generation = state.next_generation();
         state.active_generation = Some(generation);
         for participant in state.participants.values_mut() {
-            if participant.pending_generation.is_none()
-                && let Some(counters) = &participant.counters
-            {
-                counters.begin_force_flush_obligation();
-                participant.quiesce = Some(counters.engage_quiesce());
-            }
-            participant.pending_generation = Some(generation);
-            participant.claimed_generation = None;
-            participant
-                .readiness
-                .publish(ForceFlushAvailability::Available);
+            participant.owe(generation);
         }
         if state.participants.is_empty() {
             state.active_generation = None;
         }
-        if let Some(sender) = &state.sender {
-            sender.send_replace(generation);
-        }
+        state.publish(generation);
         (generation, true)
     }
 
@@ -284,6 +407,7 @@ impl DomainForceFlush {
         if state.sender.is_none() {
             return Err(());
         }
+        let requested = state.generation;
         let Some(participant_state) = state.participants.get_mut(&participant) else {
             return Err(());
         };
@@ -294,6 +418,7 @@ impl DomainForceFlush {
             return Ok(None);
         }
         participant_state.claimed_generation = Some(generation);
+        participant_state.began_through = requested;
         participant_state
             .readiness
             .publish(ForceFlushAvailability::Idle);
@@ -305,9 +430,9 @@ impl DomainForceFlush {
         }))
     }
 
-    fn complete(&self, participant: u64, generation: u64) -> bool {
+    fn complete(&self, identity: u64, generation: u64) -> bool {
         let mut state = self.state.lock();
-        let Some(participant) = state.participants.get_mut(&participant) else {
+        let Some(participant) = state.participants.get_mut(&identity) else {
             return false;
         };
         if participant.pending_generation != Some(generation) {
@@ -316,8 +441,19 @@ impl DomainForceFlush {
         if participant.claimed_generation != Some(generation) {
             return false;
         }
+        let flushes_again = participant.flushes_again;
+        participant.flushed_through = participant.began_through;
         Self::clear_participant_pending(participant);
         Self::settle_if_finished(&mut state);
+        if flushes_again {
+            let generation = state.next_generation();
+            state
+                .participants
+                .get_mut(&identity)
+                .verified("the same locked state completed this participant's flush above")
+                .owe(generation);
+            state.publish(generation);
+        }
         self.publish_completion(&state);
         true
     }
@@ -347,20 +483,26 @@ impl DomainForceFlush {
         }
     }
 
+    /// Ends the domain's generation once no participant owes it. One that finished it and owes a
+    /// newer flush of its own unit does not hold it open, however long that unit keeps taking rows in.
     fn settle_if_finished(state: &mut DomainForceFlushState) {
-        if state.active_generation.is_some()
-            && state
-                .participants
-                .values()
-                .all(|participant| participant.pending_generation.is_none())
-        {
-            state.active_generation = None;
+        let Some(active) = state.active_generation else {
+            return;
+        };
+        for participant in state.participants.values() {
+            if let Some(owed) = participant.pending_generation
+                && owed <= active
+            {
+                return;
+            }
         }
+        state.active_generation = None;
     }
 
     fn clear_participant_pending(participant: &mut ForceFlushParticipantState) {
         participant.readiness.publish(ForceFlushAvailability::Idle);
         participant.claimed_generation = None;
+        participant.flushes_again = false;
         if participant.pending_generation.take().is_some()
             && let Some(counters) = &participant.counters
         {
@@ -417,12 +559,19 @@ impl DomainForceFlushParticipant {
         Ok(completion)
     }
 
+    /// Waits until this participant owes a flush. A generation that asks other participants alone
+    /// wakes it too, and it waits on.
     pub(super) async fn changed(&mut self) -> Result<DomainForceFlushCompletion, ()> {
         if let Some(completion) = self.pending_completion()? {
             return Ok(completion);
         }
-        self.receiver.changed().await.map_err(|_| ())?;
-        self.pending_completion()?.ok_or(())
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            self.receiver.changed().await.map_err(|_| ())?;
+            if let Some(completion) = self.pending_completion()? {
+                return Ok(completion);
+            }
+        }
     }
 }
 
@@ -465,7 +614,7 @@ impl Drop for DomainForceFlushCompletion {
 
 /// The two independently owned counters every ingestor-created ACK root updates.
 ///
-/// An ingestor resolves this pair once and holds it, so cloning it is two refcount bumps and
+/// An ingestor resolves this pair once and holds it, so cloning it is three refcount bumps and
 /// never a lookup in the shared in-flight maps.
 #[derive(Clone)]
 #[cfg_attr(
@@ -479,26 +628,43 @@ impl Drop for DomainForceFlushCompletion {
 pub(in crate::runtime) struct IngestorAckRootTrackers {
     domain: Arc<AckRootTracker>,
     ingestor: Arc<AckRootTracker>,
+    /// The ingestor tracker's own registration of waits for its older roots, held here too because
+    /// every root reads it, away from the counts that every root writes.
+    older_roots: Arc<OlderRootsWaits>,
 }
 
 impl IngestorAckRootTrackers {
+    fn new(domain: Arc<AckRootTracker>, ingestor: Arc<AckRootTracker>) -> Self {
+        let older_roots = ingestor.older_roots();
+        Self {
+            domain,
+            ingestor,
+            older_roots,
+        }
+    }
+
+    /// Where a root that begins now counts.
+    fn counts(&self) -> RootCounts {
+        RootCounts::of_ingestor(&self.domain, &self.ingestor, &self.older_roots)
+    }
+
     pub(in crate::runtime) fn tracked_root(&self) -> (AckSet, AckCompletion) {
-        AckSet::tracked_roots(vec![self.domain.clone(), self.ingestor.clone()])
+        AckSet::tracked_roots(self.counts())
     }
 
     /// A root of a message whose source confirms it on its transport. The root keeps counting
     /// against both trackers after it resolves, until its completion drops.
     pub(in crate::runtime) fn confirmed_root(&self) -> (AckSet, AckCompletion) {
-        AckSet::confirmed_roots(vec![self.domain.clone(), self.ingestor.clone()])
+        AckSet::confirmed_roots(self.counts())
     }
 
-    /// Trackers of one ingestor that no runtime shares, for a check that drives its roots alone.
-    #[cfg(test)]
+    /// Trackers of one ingestor that no runtime shares, for tests and benchmarks of its roots.
+    #[cfg(any(test, feature = "benchmarks"))]
     pub(in crate::runtime) fn detached() -> Self {
-        Self {
-            domain: Arc::new(AckRootTracker::default()),
-            ingestor: Arc::new(AckRootTracker::default()),
-        }
+        Self::new(
+            Arc::new(AckRootTracker::default()),
+            Arc::new(AckRootTracker::default()),
+        )
     }
 
     /// The roots of this ingestor a drain still waits for.
@@ -565,10 +731,7 @@ impl Runtime {
                 .or_insert_with(|| Arc::new(AckRootTracker::default()))
                 .clone(),
         };
-        IngestorAckRootTrackers {
-            domain: domain_tracker,
-            ingestor: ingestor_tracker,
-        }
+        IngestorAckRootTrackers::new(domain_tracker, ingestor_tracker)
     }
 
     pub(in crate::runtime) fn domain_outstanding_work(&self, domain: &DomainName) -> usize {
@@ -591,29 +754,21 @@ impl Runtime {
         domain: &DomainName,
         counters: Arc<NodeQuiesceCounters>,
     ) -> DomainForceFlushParticipant {
-        let coordinator = self
-            .inner
+        DomainForceFlush::subscribe(&self.domain_flushes(domain), Some(counters))
+    }
+
+    /// The flushes of `domain`, which everyone who holds rows of it here takes part in, also
+    /// whoever starts to later.
+    pub(in crate::runtime) fn domain_flushes(&self, domain: &DomainName) -> Arc<DomainForceFlush> {
+        self.inner
             .force_flush_by_domain
             .entry(domain.clone())
             .or_insert_with(DomainForceFlush::new)
-            .clone();
-        DomainForceFlush::subscribe(&coordinator, Some(counters))
+            .clone()
     }
 
     pub(crate) fn force_flush_domain(&self, domain: &DomainName) -> u64 {
-        self.inner
-            .force_flush_by_domain
-            .entry(domain.clone())
-            .or_insert_with(DomainForceFlush::new)
-            .request()
-    }
-
-    pub(crate) fn force_flush_domain_if_idle(&self, domain: &DomainName) -> u64 {
-        self.inner
-            .force_flush_by_domain
-            .entry(domain.clone())
-            .or_insert_with(DomainForceFlush::new)
-            .request_if_idle()
+        self.domain_flushes(domain).request()
     }
 }
 
@@ -723,33 +878,290 @@ mod tests {
         assert_eq!(coordinator.pending(), 2, "delivery is not completion");
     }
 
+    /// The completion `participant` owes now.
+    fn owed(participant: &mut DomainForceFlushParticipant) -> Option<DomainForceFlushCompletion> {
+        participant
+            .pending_completion()
+            .assured("the coordinator stays open while the test holds it")
+    }
+
     #[test]
-    fn idle_request_does_not_supersede_in_flight_work() {
+    fn a_flush_of_named_units_asks_their_participants_alone() {
+        let coordinator = DomainForceFlush::new();
+        let (named, beside) = (counters(), counters());
+        let mut first = DomainForceFlush::subscribe(&coordinator, Some(named.clone()));
+        let mut second = DomainForceFlush::subscribe(&coordinator, Some(named.clone()));
+        let mut other = DomainForceFlush::subscribe(&coordinator, Some(beside.clone()));
+        let mut uncounted = DomainForceFlush::subscribe(&coordinator, None);
+
+        coordinator.request_for_units(std::slice::from_ref(&named));
+
+        assert_eq!(named.force_flush_obligations(), 2);
+        assert_eq!(beside.force_flush_obligations(), 0);
+        assert!(
+            owed(&mut other).is_none(),
+            "the other unit keeps its cadence"
+        );
+        assert!(owed(&mut uncounted).is_none());
+        for participant in [&mut first, &mut second] {
+            let flush = owed(participant).assured("both owe the named unit's flush");
+            assert!(flush.complete());
+            assert!(
+                owed(participant).is_none(),
+                "one request asks for one flush"
+            );
+        }
+        assert_eq!(named.force_flush_obligations(), 0);
+    }
+
+    /// What a unit takes in while one of its participants is flushing can have passed that flush by.
+    #[test]
+    fn a_participant_asked_while_it_flushes_flushes_once_more_when_it_finishes() {
+        let coordinator = DomainForceFlush::new();
+        let named = counters();
+        let mut participant = DomainForceFlush::subscribe(&coordinator, Some(named.clone()));
+        let units = std::slice::from_ref(&named);
+        coordinator.request_for_units(units);
+        coordinator.request_for_units(units);
+        let flushing = owed(&mut participant).assured("the requests ask for one flush");
+        assert!(flushing.complete());
+        assert!(
+            owed(&mut participant).is_none(),
+            "a flush that had not begun covers every request before it"
+        );
+
+        coordinator.request_for_units(units);
+        let flushing = owed(&mut participant).assured("the request asks for a flush");
+        coordinator.request_for_units(units);
+        coordinator.request_for_units(units);
+        assert!(
+            owed(&mut participant).is_none(),
+            "the flush under way goes on"
+        );
+        assert!(flushing.complete());
+
+        let again = owed(&mut participant).assured("the flush under way may have missed a row");
+        assert_eq!(named.force_flush_obligations(), 1);
+        assert!(again.complete());
+        assert!(owed(&mut participant).is_none());
+        assert_eq!(named.force_flush_obligations(), 0);
+    }
+
+    /// An emitter whose destination is down, or a unit a move froze, keeps its flush open for as long
+    /// as that lasts, and with it the domain's generation.
+    #[test]
+    fn a_flush_of_named_units_waits_for_no_participant_that_cannot_finish_its_own() {
+        let coordinator = DomainForceFlush::new();
+        let (collecting, unavailable) = (counters(), counters());
+        let mut collector = DomainForceFlush::subscribe(&coordinator, Some(collecting.clone()));
+        let mut emitter = DomainForceFlush::subscribe(&coordinator, Some(unavailable.clone()));
+        coordinator.request();
+        let retrying = owed(&mut emitter).assured("the domain's generation asks everyone");
+        let flush = owed(&mut collector).assured("the domain's generation asks everyone");
+        assert!(flush.complete());
+        assert!(!coordinator.request_for_drain(), "one still owes its flush");
+
+        let units = [collecting.clone(), unavailable.clone()];
+        for _ in 0..2 {
+            coordinator.request_for_units(&units);
+            let flush = owed(&mut collector).assured("the collector is asked on its own");
+            assert!(flush.complete());
+        }
+
+        coordinator.request_for_units(&units);
+        assert!(retrying.complete(), "the emitter still owes the same flush");
+        assert_eq!(collecting.force_flush_obligations(), 1);
+        assert_eq!(unavailable.force_flush_obligations(), 1);
+        assert!(
+            coordinator.request_for_drain(),
+            "the domain's generation ends although both units owe a newer flush of their own"
+        );
+    }
+
+    #[test]
+    fn a_domain_generation_takes_the_place_of_a_flush_of_named_units() {
+        let coordinator = DomainForceFlush::new();
+        let named = counters();
+        let mut participant = DomainForceFlush::subscribe(&coordinator, Some(named.clone()));
+        coordinator.request_for_units(std::slice::from_ref(&named));
+        let replaced = owed(&mut participant).assured("the named unit owes its flush");
+        coordinator.request_for_units(std::slice::from_ref(&named));
+
+        let generation = coordinator.request();
+
+        assert!(!replaced.complete(), "a newer generation asks for more");
+        assert_eq!(named.force_flush_obligations(), 1);
+        let completion = owed(&mut participant).assured("the newer generation is owed");
+        assert_eq!(completion.generation(), generation);
+        assert!(completion.complete());
+        assert!(
+            owed(&mut participant).is_none(),
+            "the domain's generation covers what the units' drain asked for"
+        );
+        assert_eq!(named.force_flush_obligations(), 0);
+    }
+
+    #[test]
+    fn a_flush_of_units_without_a_participant_starts_nothing() {
+        let coordinator = DomainForceFlush::new();
+        let (named, beside) = (counters(), counters());
+        let mut other = DomainForceFlush::subscribe(&coordinator, Some(beside));
+
+        coordinator.request_for_units(std::slice::from_ref(&named));
+        coordinator.request_for_units(&[]);
+        assert!(owed(&mut other).is_none());
+
+        let participant = DomainForceFlush::subscribe(&coordinator, Some(named.clone()));
+        coordinator.close();
+        coordinator.request_for_units(std::slice::from_ref(&named));
+        assert_eq!(named.force_flush_obligations(), 0);
+        drop(participant);
+    }
+
+    /// Every participant waits on one watch, so a flush that asks others wakes this one as well.
+    #[nervix_primitives::test]
+    async fn a_participant_waits_on_through_a_flush_that_asks_others_alone() {
+        let coordinator = DomainForceFlush::new();
+        let (named, beside) = (counters(), counters());
+        let _named = DomainForceFlush::subscribe(&coordinator, Some(named.clone()));
+        let mut other = DomainForceFlush::subscribe(&coordinator, Some(beside));
+        let mut waiting = std::pin::pin!(other.changed());
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+
+        coordinator.request_for_units(&[named]);
+        assert!(
+            futures_util::poll!(waiting.as_mut()).is_pending(),
+            "a flush of other units is none of this participant's"
+        );
+
+        let generation = coordinator.request();
+        let completion = waiting
+            .await
+            .assured("the coordinator stays open while the test holds it");
+        assert_eq!(completion.generation(), generation);
+    }
+
+    /// A caller that waits for what a unit held needs a flush that began after it asked. The one
+    /// under way may have passed the newest of those rows by.
+    #[nervix_primitives::test]
+    async fn a_flush_waited_for_is_one_that_begins_after_the_request() {
+        let coordinator = DomainForceFlush::new();
+        let (named, beside) = (counters(), counters());
+        let mut participant = DomainForceFlush::subscribe(&coordinator, Some(named.clone()));
+        let mut other = DomainForceFlush::subscribe(&coordinator, Some(beside));
+        coordinator.request();
+        let under_way = owed(&mut participant).assured("the domain's generation asks everyone");
+        let _unfinished = owed(&mut other).assured("the domain's generation asks everyone");
+        let units = std::slice::from_ref(&named);
+        let mut waiting = std::pin::pin!(coordinator.flush_units(units));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+
+        assert!(under_way.complete());
+        assert!(
+            futures_util::poll!(waiting.as_mut()).is_pending(),
+            "the flush under way began before the request"
+        );
+
+        let asked = owed(&mut participant).assured("the request asks for a flush of its own");
+        coordinator.request_for_units(units);
+        assert!(asked.complete());
+        waiting.await;
+        assert_eq!(
+            named.force_flush_obligations(),
+            1,
+            "a request made after the wait is still owed and does not hold it up"
+        );
+    }
+
+    /// A flush of the whole domain takes the place of the one a unit owes, and of its claim. What the
+    /// unit then flushes covers the wait as well.
+    #[nervix_primitives::test]
+    async fn a_domain_generation_in_between_covers_a_flush_waited_for() {
+        let coordinator = DomainForceFlush::new();
+        let named = counters();
+        let mut participant = DomainForceFlush::subscribe(&coordinator, Some(named.clone()));
+        let units = std::slice::from_ref(&named);
+        coordinator.request_for_units(units);
+        let under_way = owed(&mut participant).assured("the request asks for a flush");
+        let mut waiting = std::pin::pin!(coordinator.flush_units(units));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+
+        coordinator.request();
+        assert!(!under_way.complete(), "a newer generation asks for more");
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+
+        let flush = owed(&mut participant).assured("the newer generation is owed");
+        assert!(flush.complete());
+        waiting.await;
+    }
+
+    /// A participant that ended holds nothing any more, and neither does a domain that stopped.
+    #[nervix_primitives::test]
+    async fn a_flush_waited_for_ends_with_the_participants_it_asked() {
+        let coordinator = DomainForceFlush::new();
+        let named = counters();
+        let units = std::slice::from_ref(&named);
+        coordinator.flush_units(units).await;
+
+        let mut first = DomainForceFlush::subscribe(&coordinator, Some(named.clone()));
+        let second = DomainForceFlush::subscribe(&coordinator, Some(named.clone()));
+        let mut waiting = std::pin::pin!(coordinator.flush_units(units));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        let _not_asked = DomainForceFlush::subscribe(&coordinator, Some(named.clone()));
+        let flush = owed(&mut first).assured("the request asks both");
+        assert!(flush.complete());
+        assert!(
+            futures_util::poll!(waiting.as_mut()).is_pending(),
+            "the other participant still owes its flush"
+        );
+        drop(second);
+        waiting.await;
+
+        let mut waiting = std::pin::pin!(coordinator.flush_units(units));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        coordinator.close();
+        waiting.await;
+    }
+
+    #[test]
+    fn a_drain_request_does_not_supersede_in_flight_work() {
         let coordinator = DomainForceFlush::new();
         let mut participant = DomainForceFlush::subscribe(&coordinator, None);
-        let first = coordinator.request_if_idle();
-        let same = coordinator.request_if_idle();
-        assert_eq!(same, first);
-
         assert!(
-            participant
-                .pending_completion()
-                .expect("participant must remain open")
-                .expect("completion must be ready")
-                .complete()
+            coordinator.request_for_drain(),
+            "an idle domain starts a generation"
         );
-        let second = coordinator.request_if_idle();
-        assert_ne!(second, first);
+        assert!(
+            !coordinator.request_for_drain(),
+            "a drain leaves the generation in flight alone"
+        );
+
+        let first = participant
+            .pending_completion()
+            .expect("participant must remain open")
+            .expect("completion must be ready");
+        let first_generation = first.generation();
+        assert!(first.complete());
+        assert!(
+            coordinator.request_for_drain(),
+            "once every participant completed, a drain starts the next generation"
+        );
+        let second = participant
+            .pending_completion()
+            .expect("participant must remain open")
+            .expect("completion must be ready");
+        assert_ne!(second.generation(), first_generation);
     }
 
     #[test]
     fn request_without_participants_completes_immediately() {
         let coordinator = DomainForceFlush::new();
 
-        let first = coordinator.request_if_idle();
-        let second = coordinator.request_if_idle();
-
-        assert_ne!(second, first);
+        assert!(coordinator.request_for_drain());
+        assert!(
+            coordinator.request_for_drain(),
+            "a generation no participant owes completes as it starts"
+        );
         assert_eq!(coordinator.pending(), 0);
     }
 
@@ -944,7 +1356,10 @@ mod shuttle_tests {
 
             assert_eq!(coordinator.pending(), 1);
             assert_eq!(counters.force_flush_obligations(), 1);
-            assert_eq!(coordinator.request_if_idle(), generation);
+            assert!(
+                !coordinator.request_for_drain(),
+                "a drain leaves the redelivered generation alone"
+            );
 
             release_second
                 .send(())
@@ -955,7 +1370,10 @@ mod shuttle_tests {
             assert_eq!(second_generation, generation);
             assert_eq!(coordinator.pending(), 0);
             assert_eq!(counters.force_flush_obligations(), 0);
-            assert_ne!(coordinator.request_if_idle(), generation);
+            assert!(
+                coordinator.request_for_drain(),
+                "once every obligation resolved, a drain starts the next generation"
+            );
         });
     }
 
@@ -1099,6 +1517,52 @@ mod shuttle_tests {
         check_random(waiting_participant_invariant, RANDOM_ITERATIONS);
     }
 
+    /// Rows a unit takes in, each before a drain asks for the unit's flush.
+    const TAKEN_IN: usize = 3;
+
+    /// A request for a unit's flush is covered by a flush that begins after it, wherever it falls
+    /// against the flush under way, so a row the unit took in before the request is always flushed.
+    fn unit_requests_invariant() {
+        shuttle::future::block_on(async {
+            let coordinator = DomainForceFlush::new();
+            let counters = counters();
+            let mut participant = DomainForceFlush::subscribe(&coordinator, Some(counters.clone()));
+            let taken_in = Arc::new(AtomicUsize::new(0));
+            let draining = {
+                let taken_in = taken_in.clone();
+                nervix_primitives::task::spawn(async move {
+                    for _ in 0..TAKEN_IN {
+                        nervix_primitives::task::consume_budget().await;
+                        taken_in.fetch_add(1, Ordering::AcqRel);
+                        coordinator.request_for_units(std::slice::from_ref(&counters));
+                        nervix_primitives::task::yield_now().await;
+                    }
+                    coordinator
+                })
+            };
+
+            let mut flushed = 0;
+            while flushed < TAKEN_IN {
+                nervix_primitives::task::consume_budget().await;
+                // A request no later flush covers leaves this wait without an end.
+                let flush = participant
+                    .changed()
+                    .await
+                    .assured("the draining task keeps the coordinator open until it is joined");
+                flushed = taken_in.load(Ordering::Acquire);
+                nervix_primitives::task::yield_now().await;
+                assert!(flush.complete(), "no generation of the domain replaces it");
+            }
+            drop(draining.await.assured("the draining task does not panic"));
+        });
+    }
+
+    #[test]
+    fn shuttle_a_request_for_a_unit_is_covered_by_a_flush_that_begins_after_it() {
+        check_random(unit_requests_invariant, RANDOM_ITERATIONS);
+        check_pct(unit_requests_invariant, PCT_ITERATIONS, PCT_DEPTH);
+    }
+
     fn participant_lifecycle_invariant() {
         shuttle::future::block_on(async {
             let coordinator = DomainForceFlush::new();
@@ -1181,7 +1645,7 @@ mod shuttle_tests {
             };
             let idle_request = {
                 let coordinator = coordinator.clone();
-                nervix_primitives::task::spawn(async move { coordinator.request_if_idle() })
+                nervix_primitives::task::spawn(async move { coordinator.request_for_drain() })
             };
             let anchor_task = nervix_primitives::task::spawn(async move {
                 let completed = anchor_completion.complete();
@@ -1234,7 +1698,7 @@ mod shuttle_tests {
             };
             let closing_idle_request = {
                 let coordinator = coordinator.clone();
-                nervix_primitives::task::spawn(async move { coordinator.request_if_idle() })
+                nervix_primitives::task::spawn(async move { coordinator.request_for_drain() })
             };
             let close = {
                 let coordinator = coordinator.clone();

@@ -2,9 +2,11 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Coverage of which coordinator may keep a hold here, of a release that waits for its
-//!   settled revision and for the committed placement, of the reconciliation that ends the holds of
-//!   former coordinators, and of a dropped coordinator that settles its proposed move first.
+//! - **Owns.** Coverage of which coordinator may keep a hold here and how long another waits for it,
+//!   of a release that waits for its settled revision and for the committed placement, on a
+//!   stopping node too, of the reconciliation that ends the holds of former coordinators, of a
+//!   dropped coordinator that settles its proposed move first, and of the end of the leadership a
+//!   move is coordinated under.
 //! - **Depends on.** The hold's control plane, the entity gate of a running domain and the server
 //!   test fixture.
 //! - **Must not know.** Connector implementations or how a move's state travels.
@@ -18,6 +20,7 @@ use std::{path::PathBuf, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::CommandRequest;
+use nervix_consensus::{LeaderTenure, LeadershipObservation};
 use nervix_interconnect::{
     EntityGatePurpose, EntityGateRequest, ReconcileOwnershipHandoffPreparationsRequest,
     RemoteOperationFailure,
@@ -38,7 +41,10 @@ use super::super::{
     subscription::SessionSubscriptions,
     test_fixtures::{TestService, build_test_service, named, test_execution_reference},
 };
-use crate::{registry::Registry, runtime::EntityGateLease};
+use crate::{
+    registry::{EntityGateEngagementOrder, RecordCarriers, Registry},
+    runtime::EntityGateLease,
+};
 
 /// How long a test waits for a step the service takes on its own, on a loaded machine.
 const SERVICE_STEP: Duration = Duration::from_secs(60);
@@ -340,6 +346,41 @@ async fn a_settled_release_waits_until_this_node_runs_the_committed_placement() 
     fixture.remove();
 }
 
+/// A stopping node saves what it holds once its service work has ended. A record the hold keeps
+/// back is part of that, and moves on only when the hold ends.
+#[nervix_primitives::test]
+async fn a_settled_release_ends_the_hold_of_a_stopping_node_that_runs_the_committed_placement() {
+    let fixture = HeldJunction::build().await;
+    let coordination = fixture.local_coordination();
+    fixture.engage(&coordination).await;
+    fixture
+        .take_up(&coordination)
+        .assured("the leader reads the drain of its own hold");
+    let elsewhere: ClusterNodeName = named("elsewhere");
+    let settled_at = fixture.commit_move_to(&elsewhere).await;
+    fixture.service.inner.service_tasks.stop();
+    fixture.service.inner.service_tasks.wait_stopped().await;
+
+    fixture
+        .service
+        .release_local_entity_gate(&coordination, &fixture.domain, Some(settled_at))
+        .await
+        .assured("the node takes the release");
+    fixture.let_waits_look_again().await;
+    assert!(
+        fixture.is_held(&coordination),
+        "the source stays held until this node runs the move its state was captured for"
+    );
+
+    fixture
+        .service
+        .apply_current_cluster_state()
+        .await
+        .assured("this node applies the committed move");
+    fixture.wait_until_ended(&coordination).await;
+    fixture.remove();
+}
+
 #[nervix_primitives::test]
 async fn a_settled_release_ends_the_hold_of_a_move_that_was_not_recorded_at_once() {
     let fixture = HeldJunction::build().await;
@@ -438,15 +479,22 @@ async fn only_the_leader_engages_and_takes_up_the_hold_of_a_planned_move() {
         deadline_millis: 60_000,
         reason: "a planned move of a node that does not lead".to_string(),
     };
-    let lease = || EntityGateLease {
-        deadline: Instant::now() + SERVICE_STEP,
+    let lease = |lasting: Duration| EntityGateLease {
+        deadline: Instant::now() + lasting,
         reason: "a planned move of a node that does not lead",
     };
+    // The asking node may lead without this node having learned of it, so the request waits for as
+    // long as the hold could last. It is refused then, and nothing was held meanwhile.
+    let asked = Instant::now();
     let refused = fixture
         .service
-        .engage_requested_entity_gate(&request, lease())
+        .engage_requested_entity_gate(&request, lease(STILL_WAITING))
         .await
         .expect_err("a node that does not lead coordinates no planned move");
+    assert!(
+        asked.elapsed() >= STILL_WAITING,
+        "the request of a node this node does not see leading waits before it is refused"
+    );
     assert!(
         refused
             .to_string()
@@ -477,7 +525,7 @@ async fn only_the_leader_engages_and_takes_up_the_hold_of_a_planned_move() {
                 purpose: EntityGatePurpose::ModelAlteration,
                 ..request
             },
-            lease(),
+            lease(SERVICE_STEP),
         )
         .await
         .assured("an alteration's hold does not depend on who this node sees leading");
@@ -505,6 +553,8 @@ async fn a_dropped_coordinator_settles_its_proposed_move_before_it_releases_the_
                 participants: EntityGateParticipants::AvailableAmong(
                     &std::collections::BTreeSet::from([local]),
                 ),
+                carriers: &RecordCarriers::default(),
+                engagement_order: &EntityGateEngagementOrder::default(),
             },
             Instant::now() + SERVICE_STEP,
             None,
@@ -565,6 +615,8 @@ async fn a_gate_whose_move_may_be_recorded_is_released_only_once_that_is_settled
                 participants: EntityGateParticipants::AvailableAmong(
                     &std::collections::BTreeSet::from([local]),
                 ),
+                carriers: &RecordCarriers::default(),
+                engagement_order: &EntityGateEngagementOrder::default(),
             },
             Instant::now() + SERVICE_STEP,
             None,
@@ -590,9 +642,83 @@ async fn a_gate_whose_move_may_be_recorded_is_released_only_once_that_is_settled
     fixture.remove();
 }
 
+/// A preparation for the leader's move waits while a hold that a former process of a coordinator
+/// keeps owns its unit here, and goes on once that hold ends. The leader's own hold never holds it
+/// up, and nothing does when no hold owns the unit.
+#[nervix_primitives::test]
+async fn a_preparation_waits_only_for_the_hold_a_former_coordinator_left_over_its_unit() {
+    let fixture = HeldJunction::build().await;
+    let current = fixture.local_coordination();
+    let former = fixture.former_coordination(1);
+    let member = NodeUnitRef::new(
+        NodeRef::new(ModelKind::Junction, named::<ModelName>("moving_route")),
+        Unit::SINGLE,
+    );
+    let runtime = &fixture.service.inner.runtime;
+    let preparation =
+        || runtime.wait_for_other_ownership_holds_to_end(&current, &fixture.domain, &member);
+    timeout(SERVICE_STEP, preparation())
+        .await
+        .assured("no hold owns the unit, so nothing holds the preparation up");
+
+    fixture.engage(&current).await;
+    fixture
+        .take_up(&current)
+        .assured("the leader reads the drain of its own hold");
+    timeout(SERVICE_STEP, preparation())
+        .await
+        .assured("the leader's own hold does not hold its preparation up");
+
+    fixture.engage(&former).await;
+    fixture
+        .take_up(&former)
+        .assured("the former process of this node took its hold up while it led");
+    assert!(
+        timeout(STILL_WAITING, preparation()).await.is_err(),
+        "a hold a former coordinator left over the unit holds the preparation up"
+    );
+    runtime
+        .release_entity_gate_operation(&former, &fixture.domain)
+        .await
+        .assured("this node ends the former coordinator's hold");
+    timeout(SERVICE_STEP, preparation())
+        .await
+        .assured("the end of the former coordinator's hold lets the preparation go on");
+    fixture.remove();
+}
+
+/// The leadership a planned move is coordinated under ends once another follows it, also when the
+/// same node leads again, and lasts while this node leads under it.
+#[nervix_primitives::test]
+async fn a_coordinators_leadership_ends_with_its_own_term() {
+    let fixture = HeldJunction::build().await;
+    let service = &fixture.service;
+    let leading = service
+        .inner
+        .consensus
+        .current_leader_tenure()
+        .verified("the fixture's node leads");
+    let preceding_term = leading
+        .term()
+        .checked_sub(1)
+        .assured("the fixture's node was elected, so it leads a term after the initial one");
+    let preceding = LeaderTenure::new(leading.leader_id().clone(), preceding_term);
+    timeout(SERVICE_STEP, service.leadership_ended(&preceding))
+        .await
+        .assured("an earlier term of this node has ended");
+    assert!(
+        timeout(STILL_WAITING, service.leadership_ended(&leading))
+            .await
+            .is_err(),
+        "the term this node leads under has not ended"
+    );
+    fixture.remove();
+}
+
 /// A question only the leader may ask waits for this node to observe its asker leading instead of
 /// being refused: the leader itself is answered at once, and another node's question keeps waiting
-/// while this node observes no such leadership.
+/// while this node observes no such leadership. The node that asks learns the same way that another
+/// one leads, so that it stops asking.
 #[nervix_primitives::test]
 async fn a_leader_only_question_waits_until_its_asker_is_seen_leading() {
     let TestService {
@@ -618,6 +744,18 @@ async fn a_leader_only_question_waits_until_its_asker_is_seen_leading() {
         .await
         .is_err(),
         "a question from a node this node does not see leading waits"
+    );
+    assert_eq!(
+        timeout(SERVICE_STEP, service.wait_for_successor_of(&other))
+            .await
+            .assured("this node sees itself leading in the place of the other one"),
+        LeadershipObservation::Leader(local.clone())
+    );
+    assert!(
+        timeout(STILL_WAITING, service.wait_for_successor_of(&local))
+            .await
+            .is_err(),
+        "nobody succeeds the node that leads"
     );
     drop(service);
     drop(registry);

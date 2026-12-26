@@ -31,7 +31,8 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE REORDERER counted FROM readings BY input.value MAX TIME 1h
+      CREATE SCHEMA counted_key ( value I64 );
+      CREATE REORDERER counted FROM readings BY SCHEMA counted_key INHERIT value MAX TIME 1h
         PARAMETRIZED BY by_tenant TO summaries INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
@@ -119,7 +120,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
       CREATE RELAY unique_events SCHEMA event UNPARAMETRIZED;
       CREATE DEDUPLICATOR dedup_events FROM incoming
-        DEDUPLICATE ON input.id MAX TIME 10m UNPARAMETRIZED
+        DEDUPLICATE ON SCHEMA event INHERIT ALL MAX TIME 10m UNPARAMETRIZED
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
@@ -286,7 +287,8 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE REORDERER order_rows FROM readings BY input.value MAX TIME 1h
+      CREATE SCHEMA order_rows_key ( value I64 );
+      CREATE REORDERER order_rows FROM readings BY SCHEMA order_rows_key INHERIT value MAX TIME 1h
         PARAMETRIZED BY by_tenant TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
@@ -385,6 +387,11 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
         TO stuck_api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE;
       START;
@@ -469,6 +476,11 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
         TO api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE;
@@ -536,6 +548,11 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
         TO api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE;

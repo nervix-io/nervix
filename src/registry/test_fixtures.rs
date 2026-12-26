@@ -8,48 +8,38 @@
 //! Fixtures the registry's unit tests share.
 //!
 //! A fixture lives here only when tests in more than one registry module build the
-//! same value: the Models a batch is assembled from, the schemas they reference, and
-//! the temporary store a test opens. A fixture used by one module belongs in that
-//! module's own test module instead.
+//! same value: the Models a batch is assembled from and the schemas they reference. A
+//! fixture used by one module belongs in that module's own test module instead.
 
-use std::{fs, num::NonZeroU64, path::PathBuf};
+use std::num::NonZeroU64;
 
 use nervix_models::{
     AckMode, Assignment, AssignmentTarget, AssignmentTargetScope, ClientConfigEntry, ClientName,
     CodecEncoding, CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations, CodecName,
     CodecProtobufConfig, CodecWireFormat, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
     CorrelatorMatchPolicy, CreateClientKafka, CreateClientSyslog, CreateCodec, CreateCorrelator,
-    CreateDeduplicator, CreateEmitter, CreateIngestor, CreateJunction, CreateParametrizer,
-    CreatePlacement, CreateReingestor, CreateRelay, CreateSchema, CreateSignalingProtocol,
-    CreateVhost, CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema, DeduplicatorName,
-    DomainName, EmitterEntity, EmitterName, EndpointName, ErrorArms, Expression, FieldName,
+    CreateDeduplicator, CreateEmitter, CreateInferencer, CreateIngestor, CreateJunction,
+    CreateParametrizer, CreatePlacement, CreateReingestor, CreateRelay, CreateSchema,
+    CreateSignalingProtocol, CreateVhost, CreateWasmProcessor, CreateWindowProcessor,
+    CreateWireSchema, DeduplicatorName, DomainName, EmitterEntity, EmitterName, EndpointName,
+    ErrorArm, ErrorArmAction, ErrorArmBody, ErrorArms, ErrorClassSelector, Expression, FieldName,
     FieldReference, FieldScope, FlushPolicy, IngestorEntity, Inheritance, JsonType, JunctionName,
     KafkaConfigEntry, KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode, KafkaIngestor,
     KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, KafkaTopicName, MaterializedRelayState,
     Model, ModelIndex, ModelKind, ModelName, NodeParametrization, NodePlacement, NodeRef,
-    NodeSchedule, ParametrizerName, ParseAsType, PlacementPolicy, ProcessorInputs,
+    NodeSchedule, NodeUnitRef, ParametrizerName, ParseAsType, PlacementPolicy, ProcessorInputs,
     ProcessorOutputs, ReingestorName, RelayName, RelayParametrization, ResolvedParametrization,
     RetryPolicy, RouteParametrization, ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName,
-    SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep, SignalingWireFormat, VhostName,
-    WindowBound, WindowProcessorName, WireSchemaField, WireSchemaName,
+    SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep, SignalingWireFormat, Unit,
+    VhostName, WindowBound, WindowProcessorName, WireSchemaField, WireSchemaName,
 };
 use nonzero_ext::nonzero;
 
-use crate::registry::{
-    DomainActivationPlan, EntrypointPlanError, EntrypointPlans, storage::Registry,
-};
+use crate::registry::{DomainActivationPlan, EntrypointPlanError, EntrypointPlans, view::Registry};
 
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
 /// a duration holds, and fractions of exactly one more second.
 pub(in crate::registry) const TOO_LONG_DURATION_TEXT: &str = "18446744073709551615s 1000000000ns";
-
-pub(in crate::registry) fn temp_db_path() -> PathBuf {
-    tempfile::Builder::new()
-        .prefix("nervix-server-registry-test-")
-        .tempdir()
-        .expect("temporary registry directory should be created")
-        .keep()
-}
 
 pub(in crate::registry) fn sample_transport_model(name: &str) -> Model {
     Model::ClientKafka(CreateClientKafka {
@@ -64,10 +54,17 @@ pub(in crate::registry) fn sample_transport_model(name: &str) -> Model {
     })
 }
 
-/// Schedules `models` unplaced, resolving each relay's parametrization against the branch and
-/// schema Models among them as registry validation would.
 /// The domain `sales` of `models`, its units placed on no node.
 pub(in crate::registry) fn unplaced_schedule(models: Vec<Model>) -> ScheduledDomain {
+    unplaced_domain(named("sales"), models)
+}
+
+/// Schedules `models` unplaced as `domain`, resolving each relay's parametrization against the
+/// branch and schema Models among them as registry validation would.
+pub(in crate::registry) fn unplaced_domain(
+    domain: DomainName,
+    models: Vec<Model>,
+) -> ScheduledDomain {
     let index = models.iter().cloned().collect::<ModelIndex>();
     let mut nodes = Vec::new();
     for model in models {
@@ -96,7 +93,7 @@ pub(in crate::registry) fn unplaced_schedule(models: Vec<Model>) -> ScheduledDom
             .with_resolved_parametrization(parametrization);
         nodes.push(node);
     }
-    ScheduledDomain::new(named("sales"), nodes, Vec::new())
+    ScheduledDomain::new(domain, nodes, Vec::new())
 }
 
 /// Plans the ingestors and reingestors of `models` as the installed schedule would.
@@ -128,6 +125,7 @@ pub(in crate::registry) fn unlowerable_predicate() -> Expression {
             Expression::Literal(nervix_models::Literal::String("year".to_string())),
             Expression::Field(FieldReference::scoped(FieldScope::Input, named("value"))),
         ],
+        result_type: None,
     }
 }
 
@@ -288,6 +286,32 @@ pub(in crate::registry) fn branch_schema_with_types(
     })
 }
 
+/// The inferencer the Plexus statement `text` declares, pinned to resource version 1 as a committed
+/// statement is.
+pub(crate) fn inferencer_from_plexus(text: &str) -> CreateInferencer {
+    let parsed = nervix_plexus::inferencer::parse_create_inferencer(text)
+        .expect("the fixture inferencer parses")
+        .body;
+    CreateInferencer {
+        labels: parsed.labels,
+        name: parsed.name,
+        from: parsed.from,
+        output_routes: parsed.output_routes,
+        parametrized_by: parsed.parametrized_by,
+        resource: parsed.resource,
+        resource_version: 1,
+        file: parsed.file,
+        working_memory: parsed.working_memory,
+        inputs: parsed.inputs,
+        state: parsed.state,
+        output_schema: parsed.output_schema,
+        mode: parsed.mode,
+        filter_where: parsed.filter_where,
+        materialized_state: parsed.materialized_state,
+        error_arms: parsed.error_arms,
+    }
+}
+
 pub(in crate::registry) fn schema(name: &str) -> Model {
     Model::Schema(CreateSchema {
         labels: Default::default(),
@@ -375,6 +399,7 @@ pub(in crate::registry) fn endpoint(
             nervix_models::EndpointType::Websockets => nervix_models::EndpointKind::Websockets {
                 signaling_protocol: None,
             },
+            nervix_models::EndpointType::Prometheus => nervix_models::EndpointKind::Prometheus,
         },
     })
 }
@@ -591,6 +616,21 @@ pub(in crate::registry) fn relay(name: &str, schema: &str) -> Model {
     })
 }
 
+/// Error arms that send every error to `relay`.
+pub(in crate::registry) fn arms_sending_to(relay: &str) -> ErrorArms {
+    ErrorArms::new(vec![ErrorArm {
+        class: ErrorClassSelector::Any,
+        where_clause: None,
+        body: ErrorArmBody::Handle(
+            ErrorArmAction::SendTo {
+                relay: named(relay),
+                assignments: Vec::new(),
+            }
+            .into(),
+        ),
+    }])
+}
+
 pub(in crate::registry) fn relay_parametrized_by(
     name: &str,
     schema: &str,
@@ -699,6 +739,25 @@ pub(in crate::registry) fn wasm_processor_parametrized_by(
     Model::WasmProcessor(processor)
 }
 
+/// The key the correlator fixtures pair by: both sides inherit `value` into the schema
+/// `event_schema`, which every [`schema`] fixture declares with that field.
+pub(in crate::registry) fn value_correlation_key() -> nervix_models::CorrelationKey {
+    let side = || nervix_models::KeyConstruction {
+        inherit: Some(nervix_models::Inheritance::Fields(vec![
+            nervix_models::InheritedField {
+                field: FieldName::parse("value").expect("valid identifier"),
+                leak_sensitive: false,
+            },
+        ])),
+        assignments: Vec::new(),
+    };
+    nervix_models::CorrelationKey {
+        schema: SchemaName::parse("event_schema").expect("valid identifier"),
+        left: side(),
+        right: side(),
+    }
+}
+
 pub(in crate::registry) fn unparametrized_correlator(
     name: &str,
     left_relay: &str,
@@ -720,8 +779,7 @@ pub(in crate::registry) fn unparametrized_correlator(
         right: ProcessorInputs::single(named(right_relay)),
         output_routes,
         parametrized_by: NodeParametrization::unparametrized(),
-        correlate_where: nervix_plexus::parse_expression("left.value = right.value")
-            .expect("correlator expression must parse"),
+        correlate_by: value_correlation_key(),
         match_policy: CorrelatorMatchPolicy::Earliest,
         max_time: "5s".to_string(),
         timeout_policy: CorrelationTimeoutPolicy {
@@ -820,10 +878,17 @@ pub(in crate::registry) fn deduplicator(
         parametrized_by: NodeParametrization::parametrized_by(parametrizer_name_for_relay(
             from_relay,
         )),
-        deduplicate_on: vec![
-            nervix_plexus::parse_expression(&field.replace(&format!("{from_relay}."), "input."))
-                .expect("deduplicate expression must parse"),
-        ],
+        deduplicate_on: nervix_models::ProcessorKey {
+            schema: named("value_branch"),
+            inherit: None,
+            assignments: vec![nervix_models::Assignment {
+                target: nervix_models::AssignmentTarget::bare(named("value")),
+                value: nervix_plexus::parse_expression(
+                    &field.replace(&format!("{from_relay}."), "input."),
+                )
+                .expect("deduplicate assignment value must parse"),
+            }],
+        },
         max_time: max_time.to_string(),
         mode: AckMode::Attached,
         filter_where: None,
@@ -1065,6 +1130,14 @@ pub(in crate::registry) fn error_arms(text: &str) -> ErrorArms {
     junction.output_routes.routes[0].error_arms.clone()
 }
 
+/// The single unit of each of `nodes`.
+pub(in crate::registry) fn single_units(nodes: &[NodeRef]) -> Vec<NodeUnitRef> {
+    nodes
+        .iter()
+        .map(|node| NodeUnitRef::new(node.clone(), Unit::SINGLE))
+        .collect()
+}
+
 /// A parsed fixture model with the resource versions its source names. Registry fixtures build
 /// graphs without a resource catalog, so a source that writes `VERSION LATEST` is a fixture defect.
 pub(in crate::registry) fn pinned_test_model(
@@ -1084,11 +1157,8 @@ pub(in crate::registry) fn pinned_test_model(
 
 pub(in crate::registry) fn assert_example_graph_validates(name: &str, source: &str) {
     let (domain, models) = example_graph_models(name, source);
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     registry
         .apply_batch(&domain, models)
         .unwrap_or_else(|error| panic!("{name} example graph should validate: {error:?}"));
-
-    let _ = fs::remove_dir_all(path);
 }

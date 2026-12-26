@@ -43,10 +43,13 @@
 mod arrow;
 mod batch;
 mod batch_builder;
+mod boundary;
 mod cancel;
 mod clock_event;
+mod cluster_status;
 mod command_reports;
 mod consumer;
+mod decimal;
 mod delivery;
 mod domain_clock;
 mod endpoint;
@@ -57,6 +60,7 @@ mod fields;
 mod inspection;
 mod node_inspection;
 mod notice;
+pub use cluster_status::ClusterStatus;
 pub use command_reports::{
     DiscardedWork, DiscardedWorkKind, DropReport, DroppedEntity, StopCut, StopCutKind,
     StopCutReason, StopEnding, StopNode, StopReport,
@@ -67,21 +71,26 @@ mod outcome;
 mod producer;
 mod schema;
 mod session;
+mod state_change;
 mod submission;
 mod suggestions;
 
 pub use arrow::ExportedArray;
 pub use batch::Batch;
 pub use batch_builder::BatchBuilder;
+pub use boundary::{SessionBoundary, enter, enter_infallible};
 pub use cancel::Cancel;
 pub use clock_event::{ClockEndReason, ClockEvent, ClockEventKind, ClockState};
 pub use consumer::Consumer;
+pub use decimal::HostDecimal;
 pub use delivery::{Delivery, Settlement};
 pub use domain_clock::DomainClock;
 pub use endpoint::{
     EndpointState, OpenRefusal, Reopen, ReopenReason, Window, WindowKind, credit, nanos,
 };
-pub use event::{CellState, EndReason, Event, EventKind, RestorationCause};
+pub use event::{
+    CellState, EndReason, Event, EventKind, RestorationCause, RestorationWaitKind, declared_retry,
+};
 pub use failure::{Failure, FailureKind};
 pub use fields::Fields;
 pub use notice::{Notice, NoticeKind, NoticeLevel};
@@ -89,9 +98,13 @@ pub use outcome::{Disposition, Outcome, RestoreSummary, UploadFailure};
 pub use producer::{Admission, Producer};
 pub use schema::{FieldType, Part, Schema, TypeKind, TypeLevels};
 pub use session::{Execution, Session};
+pub use state_change::{
+    FailedBranchChange, PartitionChangeOutcome, PartitionStateChange, StateChangeCancellation,
+    StateChangeFailure, StateChangeOperation, StateChangeReport,
+};
 pub use submission::{
-    BatchDefect, ProcessingFailure, SubmissionOutcome, SubmissionRefusal, SubmissionResult,
-    Uncertainty,
+    BatchDefect, SubmissionOutcome, SubmissionRefusal, SubmissionResult, SubmissionRow,
+    SubmissionRowResult, Uncertainty,
 };
 pub use suggestions::{CompletionKind, CompletionStatus, Suggestions};
 
@@ -99,5 +112,6 @@ pub use suggestions::{CompletionKind, CompletionStatus, Suggestions};
 mod tests;
 
 pub use inspection::{
-    Inspection, InspectionFrame, InspectionRejection, InspectionStage, InspectionUnitKind,
+    Inspection, InspectionColumnScope, InspectionFrame, InspectionRejection, InspectionStage,
+    InspectionUnitKind,
 };

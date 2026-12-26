@@ -19,9 +19,10 @@
     )
 )]
 
-use error_stack::{Report, Result};
+use error_stack::{Report, Result, ResultExt as _};
 use flatbuffers::{Allocator, FlatBufferBuilder, WIPOffset};
 use meticulous::{OptionExt as _, ResultExt as _};
+pub use nervix_decimal::{DecimalDigits, DecimalWidth};
 use thiserror::Error;
 
 #[allow(
@@ -120,14 +121,14 @@ impl SavedStateRejection {
 /// return code. An accepted request is scheduled for after the callback returns and is scoped to
 /// the calling branch and the state generation it runs in; a guest cannot name another processor,
 /// domain, branch, or generation. Acceptance says the host took the request, never that the new
-/// lifetime is durable: the guest learns that only by being asked to initialize again.
+/// lifetime began: the guest learns that only by being asked to initialize again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StateResetRequestAnswer {
     /// The host took the request and replaces the lifetime once the callback returns.
     Accepted,
     /// The guest operation in progress cannot carry a request, so nothing was scheduled. Only the
-    /// callbacks that the host completes with a checkpoint — processing a batch, a timeout, and a
-    /// quiesce flush — have uncommitted effects a reset can discard.
+    /// callbacks that the host completes by saving the guest's state — processing a batch, a
+    /// timeout, and a quiesce flush — have uncommitted effects a reset can discard.
     Refused,
 }
 
@@ -168,6 +169,8 @@ pub enum ProtocolError {
     UnknownEnum { kind: &'static str, value: u8 },
     #[error("WASM processor type '{kind}' is missing its element type")]
     MissingElementType { kind: &'static str },
+    #[error("WASM decimal type declares invalid precision {precision} and scale {scale}")]
+    InvalidDecimalDigits { precision: u8, scale: u8 },
     #[error("WASM uninitialized output column must use column index 0, found {column_index}")]
     InvalidUninitializedColumnIndex { column_index: u32 },
 }
@@ -211,6 +214,8 @@ pub enum ProcessorType {
     /// A `DURATION`: Arrow `Duration(Nanosecond)` values, each a signed 64-bit count of
     /// nanoseconds.
     Duration,
+    /// An exact decimal whose precision also determines its Arrow storage width.
+    Decimal(DecimalDigits),
     F32,
     F64,
     Array {
@@ -740,92 +745,37 @@ fn build_processor_type<'a, A: Allocator + 'a>(
     builder: &mut FlatBufferBuilder<'a, A>,
     ty: &ProcessorType,
 ) -> WIPOffset<wire::ProcessorType<'a>> {
-    let args = match ty {
-        ProcessorType::U8 => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::U8,
-            element: None,
-            array_len: 0,
-        },
-        ProcessorType::I8 => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::I8,
-            element: None,
-            array_len: 0,
-        },
-        ProcessorType::U16 => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::U16,
-            element: None,
-            array_len: 0,
-        },
-        ProcessorType::I16 => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::I16,
-            element: None,
-            array_len: 0,
-        },
-        ProcessorType::U32 => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::U32,
-            element: None,
-            array_len: 0,
-        },
-        ProcessorType::I32 => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::I32,
-            element: None,
-            array_len: 0,
-        },
-        ProcessorType::U64 => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::U64,
-            element: None,
-            array_len: 0,
-        },
-        ProcessorType::I64 => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::I64,
-            element: None,
-            array_len: 0,
-        },
-        ProcessorType::Bool => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::Bool,
-            element: None,
-            array_len: 0,
-        },
-        ProcessorType::String => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::String,
-            element: None,
-            array_len: 0,
-        },
-        ProcessorType::Bytes => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::Bytes,
-            element: None,
-            array_len: 0,
-        },
-        ProcessorType::Datetime => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::Datetime,
-            element: None,
-            array_len: 0,
-        },
-        ProcessorType::Duration => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::Duration,
-            element: None,
-            array_len: 0,
-        },
-        ProcessorType::F32 => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::F32,
-            element: None,
-            array_len: 0,
-        },
-        ProcessorType::F64 => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::F64,
-            element: None,
-            array_len: 0,
-        },
-        ProcessorType::Array { element, len } => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::Array,
-            element: Some(build_processor_type(builder, element)),
-            array_len: *len,
-        },
-        ProcessorType::Vec { element } => wire::ProcessorTypeArgs {
-            kind: wire::ProcessorTypeKind::Vec,
-            element: Some(build_processor_type(builder, element)),
-            array_len: 0,
-        },
+    let mut args = wire::ProcessorTypeArgs::default();
+    args.kind = match ty {
+        ProcessorType::U8 => wire::ProcessorTypeKind::U8,
+        ProcessorType::I8 => wire::ProcessorTypeKind::I8,
+        ProcessorType::U16 => wire::ProcessorTypeKind::U16,
+        ProcessorType::I16 => wire::ProcessorTypeKind::I16,
+        ProcessorType::U32 => wire::ProcessorTypeKind::U32,
+        ProcessorType::I32 => wire::ProcessorTypeKind::I32,
+        ProcessorType::U64 => wire::ProcessorTypeKind::U64,
+        ProcessorType::I64 => wire::ProcessorTypeKind::I64,
+        ProcessorType::Bool => wire::ProcessorTypeKind::Bool,
+        ProcessorType::String => wire::ProcessorTypeKind::String,
+        ProcessorType::Bytes => wire::ProcessorTypeKind::Bytes,
+        ProcessorType::Datetime => wire::ProcessorTypeKind::Datetime,
+        ProcessorType::Duration => wire::ProcessorTypeKind::Duration,
+        ProcessorType::F32 => wire::ProcessorTypeKind::F32,
+        ProcessorType::F64 => wire::ProcessorTypeKind::F64,
+        ProcessorType::Decimal(digits) => {
+            args.decimal_precision = digits.precision();
+            args.decimal_scale = digits.scale();
+            wire::ProcessorTypeKind::Decimal
+        }
+        ProcessorType::Array { element, len } => {
+            args.element = Some(build_processor_type(builder, element));
+            args.array_len = *len;
+            wire::ProcessorTypeKind::Array
+        }
+        ProcessorType::Vec { element } => {
+            args.element = Some(build_processor_type(builder, element));
+            wire::ProcessorTypeKind::Vec
+        }
     };
     wire::ProcessorType::create(builder, &args)
 }
@@ -997,6 +947,14 @@ fn decode_processor_type(ty: wire::ProcessorType<'_>) -> Result<ProcessorType, P
         wire::ProcessorTypeKind::Bytes => ProcessorType::Bytes,
         wire::ProcessorTypeKind::Datetime => ProcessorType::Datetime,
         wire::ProcessorTypeKind::Duration => ProcessorType::Duration,
+        wire::ProcessorTypeKind::Decimal => {
+            let precision = ty.decimal_precision();
+            let scale = ty.decimal_scale();
+            let digits = DecimalDigits::new(u64::from(precision), u64::from(scale))
+                .map_err(Report::new)
+                .change_context(ProtocolError::InvalidDecimalDigits { precision, scale })?;
+            ProcessorType::Decimal(digits)
+        }
         wire::ProcessorTypeKind::F32 => ProcessorType::F32,
         wire::ProcessorTypeKind::F64 => ProcessorType::F64,
         wire::ProcessorTypeKind::Array => {

@@ -26,11 +26,10 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CreateWasmProcessor, DomainName, DomainNodeRef, IngestorEntity, IngestorName, KafkaIngestor,
-    KafkaOffsetMode, Model, ModelKind, ModelName, NodePlacement, NodeRef, OwnershipStateComponent,
-    ParametrizerName, ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition,
-    ResolvedParametrization, ScheduledDomain, SchemaFingerprint, SourcePartitionObservation,
-    UniquelyKindedModel, Unit,
+    CreateWasmProcessor, DomainName, DomainNodeRef, IngestorName, Model, ModelKind, ModelName,
+    NodePlacement, NodeRef, OwnershipStateComponent, ParametrizerName, ParametrizerPartitionEpoch,
+    PartitionEpochNumber, PartitionTransition, ResolvedParametrization, ScheduledDomain,
+    SchemaFingerprint, SourcePartitionObservation, UniquelyKindedModel, Unit,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -204,6 +203,14 @@ impl DomainSchedule {
     ) -> Self {
         self.partition_epochs = epochs;
         self
+    }
+
+    /// The Models this schedule commits, one for each of its nodes.
+    pub fn models(&self) -> crate::ModelIndex {
+        self.nodes
+            .values()
+            .map(|node| node.config.as_ref().clone())
+            .collect()
     }
 
     /// Installs the source observations and shared grouping this schedule commits.
@@ -447,9 +454,8 @@ impl ScheduledNode {
         )
     }
 
-    /// Whether this node keeps durable state per branch key, which a change of its parametrizer's
-    /// partition count moves between its units: a deduplicator, window or WASM processor, an
-    /// inferencer that declares state, or a materialized relay.
+    /// Whether this node keeps durable state per branch key that a change of its parametrizer's
+    /// partition count moves between its units, as [`Model::keeps_state_per_key`] says.
     pub fn keeps_state_per_key(&self) -> bool {
         Model::keeps_state_per_key(self.config.as_ref())
     }
@@ -515,48 +521,28 @@ impl ScheduledNode {
             .is_some_and(|transition| transition.previous.is_inherited())
     }
 
+    /// Every state this node keeps: each its kind declares that its configuration keeps, in
+    /// component order.
     pub fn ownership_state_components(&self) -> Vec<OwnershipStateComponent> {
-        let mut components = Vec::new();
-        if !matches!(self.kind(), ModelKind::Relay | ModelKind::Parametrizer) {
-            components.push(OwnershipStateComponent::BranchAggregated);
-        }
-        if let Model::Relay(relay) = self.config.as_ref()
-            && relay.materialized_state.is_some()
-        {
-            components.push(OwnershipStateComponent::MaterializedRelay);
-        }
-        if let Model::Ingestor(ingestor) = self.config.as_ref()
-            && let crate::IngestorInput::Transport(input) = &ingestor.input
-            && let IngestorEntity::Kafka(KafkaIngestor::Topic(topic)) = &input.source
-            && topic.offset_mode == KafkaOffsetMode::Domain
-        {
-            components.push(OwnershipStateComponent::KafkaOffsets);
-        }
-        if self.kind().is_processor()
-            || self.kind() == ModelKind::Parametrizer
-            || matches!(self.kind(), ModelKind::Ingestor | ModelKind::Reingestor)
-        {
-            components.push(OwnershipStateComponent::BranchLifecycle);
-        }
-        match self.kind() {
-            ModelKind::Deduplicator => {
-                components.push(OwnershipStateComponent::Deduplicator);
+        let config = self.config.as_ref();
+        let mut kept = Vec::new();
+        for component in self.kind().kept_states() {
+            if component.is_kept_by(config) {
+                kept.push(*component);
             }
-            ModelKind::WasmProcessor => {
-                components.push(OwnershipStateComponent::WasmProcessor);
-            }
-            ModelKind::WindowProcessor => {
-                components.push(OwnershipStateComponent::WindowProcessor);
-            }
-            _ => {}
         }
-        if let Model::Inferencer(model) = self.config.as_ref()
-            && !model.state.is_empty()
-        {
-            components.push(OwnershipStateComponent::Inferencer);
+        kept
+    }
+
+    /// Whether a replica keeps a copy of any state this node keeps, which makes a replica of it a
+    /// candidate to take it over.
+    pub fn keeps_replicated_state(&self) -> bool {
+        for component in self.ownership_state_components() {
+            if component.replication().is_replicated() {
+                return true;
+            }
         }
-        components.sort();
-        components
+        false
     }
 
     /// The runtime node this scheduled entry configures. Kind and identifier together name a node

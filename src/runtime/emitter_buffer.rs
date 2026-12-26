@@ -25,7 +25,6 @@ use nervix_connector::{RecordEnvelope, physical_time::PhysicalDeadline};
 
 use super::{
     emitter_envelope::BatchEnvelope,
-    emitter_task::branch_retention::EmitterBranchRetirements,
     internal_batch::{
         BatchRole, GiveUpClock, InternalBatchHost, RetainedBatchPayloads, RetryCarrier,
     },
@@ -44,9 +43,15 @@ use crate::{
 #[derive(Debug, Default)]
 pub(in crate::runtime) struct EmitterHeldMessages {
     /// The total of what the unit's buffers publish, which wakes a drain registered with it when it
-    /// falls.
+    /// falls, and when a buffer takes messages a force flush releases.
     held: DrainCount,
     undelivered: AtomicUsize,
+    /// How often a buffer of the unit took messages while a drain observed `held`, which only
+    /// rises. A drain that releases work with force flushes compares it across its flushes:
+    /// messages a buffer took after the emitter ran the flush wait for another one, even when
+    /// every count stayed where it was. Messages a buffer took before the drain registered are in
+    /// what its first reading holds.
+    admissions: AtomicU64,
 }
 
 impl EmitterHeldMessages {
@@ -62,9 +67,15 @@ impl EmitterHeldMessages {
         self.held.load(Ordering::Acquire)
     }
 
-    /// The count of `held`, which a drain registers with to wake when the emitter lets messages go.
+    /// The count of `held`, which a drain registers with to wake when the emitter lets messages go
+    /// or a buffer takes messages.
     pub(in crate::runtime) fn drain_count(&self) -> &DrainCount {
         &self.held
+    }
+
+    /// How often a buffer of the unit took messages while a drain observed `held`.
+    pub(in crate::runtime) fn admissions(&self) -> u64 {
+        self.admissions.load(Ordering::Relaxed)
     }
 
     /// What a stop reports: the messages the emitter holds that are neither delivered nor
@@ -82,6 +93,7 @@ impl EmitterHeldMessages {
         let counts = Self {
             held: DrainCount::default(),
             undelivered: AtomicUsize::new(undelivered),
+            admissions: AtomicU64::new(0),
         };
         counts.held.add(held);
         counts
@@ -215,7 +227,9 @@ impl EmitterBufferedMessages {
         let previous = self.contribution.load(Ordering::Relaxed);
         self.contribution.store(held, Ordering::Relaxed);
         if held > previous {
-            self.published.held.add(held - previous);
+            self.published
+                .held
+                .add_announced(held - previous, &self.published.admissions);
         } else if previous > held {
             self.published.held.subtract(previous - held);
         }
@@ -589,6 +603,8 @@ fn value_bytes(value: &RuntimeValue) -> u64 {
         | RuntimeValue::F64(_)
         | RuntimeValue::Datetime(_)
         | RuntimeValue::Duration(_) => 8,
+        // A decimal column stores 16 bytes a value up to 38 digits and 32 above.
+        RuntimeValue::Decimal(value) => value.digits().width().bytes().arch_into(),
     }
 }
 
@@ -676,35 +692,24 @@ impl EmitterPublishBatch {
         Ok(self)
     }
 
-    /// This batch with the envelope `envelope` evaluates for each of its rows, reading `input` as
+    /// Gives each row of this batch the envelope `envelope` evaluates for it, reading `input` as
     /// the source records of its rows.
     ///
     /// Fails only when the envelope cannot be evaluated over the batch at all. A row whose own
     /// envelope cannot be evaluated keeps its reason, and the emitter rejects it when it publishes.
-    pub(super) async fn with_evaluated_envelopes(
-        mut self,
+    /// The batch keeps every acknowledgement it holds, whatever the evaluation ends with.
+    pub(super) async fn evaluate_envelopes(
+        &mut self,
         envelope: &CompiledEnvelope,
-        executor: &Executor,
-        ack_timing: &SharedRemoteAckTiming,
+        run: ProgramRun<'_>,
         input: EnvelopeInput<'_>,
         side_inputs: &HashMap<String, RuntimeValue>,
-        execution_now: Timestamp,
-    ) -> Result<Self, PlannedGeneralFailure> {
+    ) -> PlannedGeneralResult<()> {
         let envelopes = envelope
-            .evaluate(
-                ProgramRun {
-                    executor,
-                    now: execution_now,
-                    ack_timing,
-                },
-                &self.source_relay,
-                &mut self.batch,
-                input,
-                side_inputs,
-            )
+            .evaluate(run, &self.source_relay, &self.batch, input, side_inputs)
             .await?;
         self.envelopes = Some(envelopes);
-        Ok(self)
+        Ok(())
     }
 
     /// This batch with `envelopes` as the envelope of each of its rows.
@@ -1009,7 +1014,7 @@ impl EmitterPublishBatch {
         self.batch.message_count()
     }
 
-    fn unresolved_messages(&self) -> u64 {
+    pub(super) fn unresolved_messages(&self) -> u64 {
         let mut messages = 0;
         for row in &self.rows {
             if !row.is_resolved() {
@@ -1036,7 +1041,7 @@ impl EmitterPublishBatch {
     /// Releases every row the emitter has not resolved as done, as the drop that destroys the
     /// emitter does, and answers how many they were. Staged rows belong to the connector, which
     /// releases them itself.
-    fn release_unresolved_as_done(&self) -> u64 {
+    pub(super) fn release_unresolved_as_done(&self) -> u64 {
         let mut released = 0_u64;
         for (row, state) in self.rows.iter().enumerate() {
             if state.is_resolved() {
@@ -1067,7 +1072,7 @@ impl EmitterPublishBatch {
     /// Fails every acknowledgement this batch still owes with `reason`, because nothing will
     /// answer it otherwise: the emitter's task ends with the batch, or the batch's source branch
     /// retired.
-    fn fail_owed(&self, reason: &str) {
+    pub(super) fn fail_owed(&self, reason: &str) {
         for (row, acks) in self.batch.acks.iter().enumerate() {
             if BufferedRow::owes(&self.rows, row) {
                 acks.no_ack(reason);
@@ -1495,6 +1500,8 @@ impl EmitterBatchBuffer {
         self.cadence.deadline()
     }
 
+    /// Takes `batch` in and answers whether the buffer has reached its size boundary. A failure
+    /// takes nothing in, so the caller still owns the batch it passed and handles it once.
     pub(super) fn push(
         &mut self,
         context: &EmitterConnectorContext,
@@ -1503,8 +1510,8 @@ impl EmitterBatchBuffer {
         let Some(flush_policy) = self.flush_policy else {
             return Err(Report::new(EmitterRuntimeError::FlushPolicyNotInitialized));
         };
-        self.retain(batch);
         self.arm_cadence(context, flush_policy)?;
+        self.retain(batch);
         // What the batches keep for their error routes has an allowance of its own, so a buffer
         // holds at most about twice the bound, and batching changes only where the kept rows
         // outweigh the records the emitter publishes.
@@ -1622,109 +1629,6 @@ impl EmitterBatchBuffer {
         self.retained_bytes = 0;
         self.cadence.clear();
         self.update_buffered_messages();
-    }
-
-    /// Ends only the named source branches. Stable in-place compaction keeps carrier order and
-    /// remaps every prepared store before publishing the reduced buffer depth. The task owns
-    /// this operation exclusively; yielding between carriers lets terminal teardown cancel it.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "the task supplies a synchronous observer of rows already \
-                                   delivered; local observer bodies retain their \
-                                   recurring-execution checks")
-    )]
-    pub(super) async fn retire_branches(
-        &mut self,
-        retired: &EmitterBranchRetirements,
-        observe_sent: &mut impl FnMut(&PublishReport),
-    ) {
-        if retired.is_empty() {
-            return;
-        }
-        let Some(first) = self
-            .host
-            .pending
-            .iter()
-            .position(|batch| retired.contains(batch.source_relay(), &batch.relay_batch().key))
-        else {
-            return;
-        };
-        let Self {
-            flush_policy: _,
-            host,
-            pending_messages,
-            pending_bytes,
-            retained_bytes,
-            cadence,
-            buffered_messages,
-            observations,
-            held: _,
-        } = self;
-        let InternalBatchHost { pending, payloads } = host;
-        let mut positions = (0..first).map(Some).collect::<Vec<_>>();
-        positions.reserve(
-            pending
-                .len()
-                .checked_sub(first)
-                .verified("first is an index returned by this pending sequence"),
-        );
-        let mut next = first;
-        for index in first..pending.len() {
-            nervix_primitives::task::consume_budget().await;
-            let batch = &pending[index];
-            if retired.contains(batch.source_relay(), &batch.relay_batch().key) {
-                if let Some(report) = batch.delivered_report() {
-                    observe_sent(&report);
-                }
-                batch.fail_owed("emitter source branch retired");
-                buffered_messages.remove_unresolved(batch.unresolved_messages().arch_into());
-                *pending_messages = pending_messages
-                    .checked_sub(batch.message_count())
-                    .assured("retired messages were included when their batch entered this buffer");
-                *pending_bytes = pending_bytes
-                    .checked_sub(batch.estimated_bytes())
-                    .assured("retired bytes were included when their batch entered this buffer");
-                *retained_bytes = retained_bytes
-                    .checked_sub(batch.retained_bytes())
-                    .assured("retired bytes were included when their batch entered this buffer");
-                positions.push(None);
-            } else {
-                positions.push(Some(next));
-                pending.swap(index, next);
-                next = next
-                    .checked_add(1)
-                    .assured("surviving carriers fit in the buffer already allocated");
-            }
-        }
-        pending.truncate(next);
-        payloads.remap_batches(&positions).await;
-        if pending.is_empty() {
-            cadence.clear();
-        }
-        buffered_messages.set_buffered((*pending_messages).arch_into());
-        if let Some(work) = observations {
-            work.set(EmitterWorkKind::Buffered, *pending_messages);
-        }
-    }
-
-    /// Moves from `retired` into `kept` every branch this buffer still holds an unresolved row of:
-    /// the emitter holds that branch's work, so the branch stays.
-    pub(super) fn keep_branches_with_held_work(
-        &self,
-        retired: &mut EmitterBranchRetirements,
-        kept: &mut EmitterBranchRetirements,
-    ) {
-        for batch in &self.host.pending {
-            if batch.unresolved_messages() == 0 {
-                continue;
-            }
-            let key = &batch.relay_batch().key;
-            if retired.remove(batch.source_relay(), key)
-                && let Some(key) = key
-            {
-                kept.insert(batch.source_relay().clone(), [key.clone()]);
-            }
-        }
     }
 
     pub(super) fn start_give_up_clocks(&mut self, clock: GiveUpClock) {

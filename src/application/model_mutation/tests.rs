@@ -145,7 +145,6 @@ async fn process_command_create_if_not_exists_returns_already_existed_for_models
             &DomainName::parse("default").expect("valid domain"),
             named::<ModelName>("notification"),
         )
-        .expect("registry get should succeed")
         .expect("schema should exist");
     assert_eq!(schema.fields.len(), 1);
     assert_eq!(schema.fields[0].name.as_str(), "user_id");
@@ -223,7 +222,6 @@ async fn process_command_rejects_implicit_semicolon_batch() {
                 &DomainName::parse("prod").expect("valid domain"),
                 named::<ModelName>("notification"),
             )
-            .expect("registry get should succeed")
             .is_none(),
         "implicit batch must not create later models"
     );
@@ -266,7 +264,6 @@ async fn process_command_batch_returns_prior_successes_before_error() {
                 &DomainName::parse("prod").expect("valid domain"),
                 named::<ModelName>("duplicated"),
             )
-            .expect("registry get should succeed")
             .is_none(),
         "queue preflight failure must not execute the admitted prefix"
     );
@@ -314,13 +311,9 @@ async fn process_command_model_create_batch_is_atomic_on_registry_failure() {
     ));
 
     let domain = DomainName::parse("prod").expect("valid domain");
-    let relay = registry
-        .get::<CreateRelay>(&domain, named::<ModelName>("notifications"))
-        .expect("registry get should succeed");
+    let relay = registry.get::<CreateRelay>(&domain, named::<ModelName>("notifications"));
     assert!(relay.is_none(), "failed model batch must not persist relay");
-    let schema = registry
-        .get::<CreateSchema>(&domain, named::<ModelName>("notification"))
-        .expect("registry get should succeed");
+    let schema = registry.get::<CreateSchema>(&domain, named::<ModelName>("notification"));
     assert!(
         schema.is_none(),
         "failed model batch must not persist schema"
@@ -350,9 +343,9 @@ async fn process_command_preserves_detached_deduplicator_and_emitter_modes() {
          OFFSET BY CONSUMER GROUP 'notifications_group' START AT EARLIEST MODE NO ACK ON QUIESCE \
          SUSPEND DECODE USING notification_codec TIMESTAMP NOW TO notifications INHERIT ALL \
          UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
-        "CREATE DEDUPLICATOR passthrough FROM notifications DETACHED DEDUPLICATE ON input.user_id \
-         MAX TIME 10m UNPARAMETRIZED TO forwarded_notifications INHERIT ALL FLUSH EACH 100ms MAX \
-         BATCH SIZE 1MiB;",
+        "CREATE DEDUPLICATOR passthrough FROM notifications DETACHED DEDUPLICATE ON SCHEMA \
+         notification INHERIT ALL MAX TIME 10m UNPARAMETRIZED TO forwarded_notifications INHERIT \
+         ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         "CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications DETACHED TO kafka_main TOPIC \
          'notifications_out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING \
          notification_codec INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
@@ -375,14 +368,12 @@ async fn process_command_preserves_detached_deduplicator_and_emitter_modes() {
             &DomainName::parse("default").expect("valid domain"),
             ModelName::parse("passthrough").expect("valid model name"),
         )
-        .expect("registry get should succeed")
         .expect("deduplicator should exist");
     let emitter = registry
         .get::<CreateEmitter>(
             &DomainName::parse("default").expect("valid domain"),
             ModelName::parse("kafka_forward").expect("valid model name"),
         )
-        .expect("registry get should succeed")
         .expect("emitter should exist");
 
     assert_eq!(deduplicator.mode, AckMode::Detached);
@@ -436,7 +427,6 @@ async fn process_command_creates_junction_model() {
             &DomainName::parse("default").expect("valid domain"),
             ModelName::parse("join_streams").expect("valid model name"),
         )
-        .expect("registry get should succeed")
         .expect("junction should exist");
     assert_eq!(junction.from.relays().len(), 2);
     assert_eq!(
@@ -463,6 +453,7 @@ async fn process_command_creates_deduplicator_model() {
     let mut subscriptions = SessionSubscriptions::new();
     for command in [
         "CREATE SCHEMA transaction ( transaction_id STRING, amount I64 );",
+        "CREATE SCHEMA transaction_key (transaction_id STRING);",
         "CREATE WIRE JSON SCHEMA transaction_wire MODE STRICT ( transaction_id string, amount \
          integer );",
         "CREATE WIRE JSON CODEC transaction_codec FROM WIRE SCHEMA transaction_wire TO SCHEMA \
@@ -474,8 +465,9 @@ async fn process_command_creates_deduplicator_model() {
          CONSUMER GROUP 'inbound_group' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND DECODE \
          USING transaction_codec TIMESTAMP NOW TO inbound INHERIT ALL UNPARAMETRIZED FLUSH EACH \
          100ms MAX BATCH SIZE 1MiB;",
-        "CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON input.transaction_id MAX TIME \
-         10m UNPARAMETRIZED TO deduped INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+        "CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON SCHEMA transaction_key \
+         INHERIT transaction_id MAX TIME 10m UNPARAMETRIZED TO deduped INHERIT ALL FLUSH EACH \
+         100ms MAX BATCH SIZE 1MiB;",
     ] {
         nervix_primitives::task::consume_budget().await;
         let result = service
@@ -493,7 +485,6 @@ async fn process_command_creates_deduplicator_model() {
             &DomainName::parse("default").expect("valid domain"),
             ModelName::parse("dedup_txns").expect("valid model name"),
         )
-        .expect("registry get should succeed")
         .expect("deduplicator should exist");
     assert_eq!(
         deduplicator
@@ -513,8 +504,17 @@ async fn process_command_creates_deduplicator_model() {
         "deduped"
     );
     assert_eq!(
-        deduplicator.deduplicate_on,
-        vec![nervix_plexus::parse_expression("input.transaction_id").expect("valid expression")]
+        deduplicator.deduplicate_on.schema.as_str(),
+        "transaction_key"
+    );
+    assert_eq!(
+        deduplicator.deduplicate_on.inherit,
+        Some(nervix_models::Inheritance::Fields(vec![
+            nervix_models::InheritedField {
+                field: nervix_models::FieldName::parse("transaction_id").expect("valid name"),
+                leak_sensitive: false,
+            }
+        ]))
     );
     assert_eq!(deduplicator.max_time, "10m");
     assert_eq!(deduplicator.mode, nervix_models::AckMode::Attached);
@@ -539,8 +539,8 @@ fn parse_server_statement_accepts_junction_from_application_crate() {
 #[test]
 fn parse_server_statement_accepts_deduplicator_from_application_crate() {
     let parsed = nervix_plexus::server_statement::parse_server_statement(
-        "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.transaction_id MAX TIME 10m \
-         UNPARAMETRIZED TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+        "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON SCHEMA transaction INHERIT ALL \
+         MAX TIME 10m UNPARAMETRIZED TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
     )
     .expect("deduplicator statement should parse");
     let Statement::Create(model) = parsed else {

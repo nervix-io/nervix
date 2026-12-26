@@ -25,8 +25,9 @@ pub enum ClientReceiveLimitExceeded {
         required: u128,
         maximum: usize,
     },
-    /// When a connection opened, the peer announced a larger maximum message size than the
-    /// client's own, so the client refused the connection before any message arrived.
+    /// The peer announced a larger maximum message size than the client's own, when a connection
+    /// opened or later on an open connection, so the client refused it before reading another
+    /// message.
     #[error(
         "client receive limit exceeded: the peer announced a maximum message size of {announced} \
          bytes, configured maximum is {maximum} bytes"

@@ -22,8 +22,7 @@ permissions:
   issues: write
 
 env:
-  # Boat machines set en_US.UTF-8, whose collation orders `sort` output differently. Keep the
-  # C.UTF-8 locale of GitHub's runner image, which the scripts and their tests expect.
+  # Keep the C.UTF-8 locale that the scripts and their tests expect.
   LC_ALL: C.UTF-8
   # scripts/kache_remote.py lets each job's local store hold a quarter of its cache volume, so a
   # runner's disk still sets the store's budget.
@@ -93,8 +92,8 @@ jobs:
     name: build-${{ matrix.image }}-${{ matrix.arch }}
     needs: meta
     # On a 4-vCPU, 16 GB machine the amd64 build lost its runner 36 minutes in, so every image
-    # build takes the 32 GB machine.
-    runs-on: boat-xlarge
+    # build takes the 16-vCPU, 64 GB tier.
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     # Run 39534273321's amd64 build took 65 minutes. Reserve another half plus upload headroom.
     timeout-minutes: 120
     strategy:
@@ -123,7 +122,7 @@ jobs:
         with:
           fetch-depth: 2
 
-      # A Boat machine can start Docker a few seconds after the job begins.
+      # Docker must answer before Buildx and the build-volume setup.
       - name: Wait for Docker
         run: |
           timeout 120 bash -c 'until docker info >/dev/null 2>&1; do sleep 1; done' || {
@@ -164,11 +163,11 @@ jobs:
 
       - name: Build and push arch image
         env:
-          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_BUCKET: ${{ vars.KACHE_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
-          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
-          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
-          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+          KACHE_S3_ENDPOINT: ${{ vars.KACHE_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_BUCKET_SECRET_ACCESS_KEY }}
         run: |
           image_repo="ghcr.io/nervix-io/nervix"
           tag="${image_repo}:${{ needs.meta.outputs.build_id }}-${{ matrix.image }}-${{ matrix.arch }}"
@@ -223,11 +222,11 @@ jobs:
       - name: Build and push CUDA image
         if: matrix.arch == 'amd64' && matrix.image == 'al2023'
         env:
-          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_BUCKET: ${{ vars.KACHE_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
-          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
-          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
-          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+          KACHE_S3_ENDPOINT: ${{ vars.KACHE_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_BUCKET_SECRET_ACCESS_KEY }}
         run: |
           push_image="true"
           if [[ "${{ github.event_name }}" == "pull_request" \
@@ -248,11 +247,11 @@ jobs:
           (github.event_name != 'pull_request' ||
             github.event.pull_request.head.repo.full_name == github.repository)
         env:
-          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_BUCKET: ${{ vars.KACHE_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
-          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
-          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
-          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+          KACHE_S3_ENDPOINT: ${{ vars.KACHE_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_BUCKET_SECRET_ACCESS_KEY }}
         run: |
           just docker-build-chaos-client "${{ matrix.llvm }}" \
             "ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-chaos-client-amd64" true
@@ -276,8 +275,8 @@ jobs:
     # Temporary CI policy: re-enabling execution requires an explicit user decision.
     if: ${{ false }}
     # The diagnostic server's workspace crates compile with the detector's features, which the
-    # release image's cache does not hold. Like the release builds, it takes the 32 GB machine.
-    runs-on: boat-xlarge
+    # release image's cache does not hold. Like the release builds, it takes the 64 GB tier.
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 80
     steps:
       - name: Checkout
@@ -285,7 +284,7 @@ jobs:
         with:
           fetch-depth: 2
 
-      # A Boat machine can start Docker a few seconds after the job begins.
+      # Docker must answer before Buildx and the build-volume setup.
       - name: Wait for Docker
         run: |
           timeout 120 bash -c 'until docker info >/dev/null 2>&1; do sleep 1; done' || {
@@ -325,11 +324,11 @@ jobs:
 
       - name: Build and push the diagnostic image
         env:
-          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_BUCKET: ${{ vars.KACHE_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
-          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
-          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
-          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+          KACHE_S3_ENDPOINT: ${{ vars.KACHE_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_BUCKET_SECRET_ACCESS_KEY }}
         run: |
           just docker-build-diagnostic deloxide-order 23 \
             "ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-al2023-amd64-deloxide-order" \
@@ -354,7 +353,7 @@ jobs:
       github.event_name == 'pull_request' &&
       contains(github.event.pull_request.labels.*.name, 'benchmark') &&
       github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: boat-xlarge
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 120
     permissions:
       contents: read
@@ -371,7 +370,7 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
-      # A Boat machine can start Docker a few seconds after the job begins.
+      # Docker must answer before the benchmark image is pulled.
       - name: Wait for Docker
         run: |
           timeout 120 bash -c 'until docker info >/dev/null 2>&1; do sleep 1; done' || {
@@ -400,7 +399,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100"
+          toolchain: "1.101"
           targets: wasm32-unknown-unknown
 
       - name: Install cargo tools
@@ -420,7 +419,7 @@ jobs:
 
       - name: Configure cargo
         run: |
-          # A machine whose rustup is installed system-wide, as on Boat, has no Cargo home yet.
+          # A machine with system-wide rustup may have no Cargo home yet.
           mkdir -p ~/.cargo
           tee <<EOF > ~/.cargo/config.toml
           [target.x86_64-unknown-linux-gnu]
@@ -452,11 +451,11 @@ jobs:
       - name: Start kache remote
         env:
           KACHE_MANIFEST_KEY: ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}
-          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_BUCKET: ${{ vars.KACHE_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
-          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
-          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
-          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+          KACHE_S3_ENDPOINT: ${{ vars.KACHE_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_BUCKET_SECRET_ACCESS_KEY }}
         run: python3 scripts/kache_remote.py start
 
       - name: Runner diagnostics before Run benchmarks
@@ -732,7 +731,7 @@ jobs:
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 50
     permissions:
       contents: read
       packages: read
@@ -941,7 +940,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100"
+          toolchain: "1.101"
           targets: wasm32-unknown-unknown
 
       - name: Install cargo tools

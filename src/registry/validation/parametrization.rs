@@ -31,6 +31,7 @@ use petgraph::{graph::DiGraph, prelude::NodeIndex};
 use sorted_vec::SortedSet;
 
 use crate::registry::{
+    domain_state::in_node_order,
     error::RegistryError,
     graph::{ActiveNode, EdgeKind, expect_kind},
     validation::{
@@ -525,7 +526,7 @@ pub(in crate::registry) fn validate_processing_parametrizations(
     // relay parametrization. Only REINGESTOR may change parametrization and
     // only EMITTER may fan in across branches, so every processor source checked
     // here must already have an inferred parametrization.
-    for (key, model) in models {
+    for (key, model) in in_node_order(models) {
         match model {
             Model::Generator(generator) => {
                 let check = ProcessorParametrizationCheck {
@@ -1156,7 +1157,6 @@ pub(in crate::registry) fn add_route_parametrizer_edges(
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::fs;
 
     use meticulous::ResultExt as _;
     use nervix_models::{
@@ -1171,15 +1171,15 @@ mod tests {
 
     use super::*;
     use crate::registry::{
-        storage::Registry,
         test_fixtures::{
             TOO_LONG_DURATION_TEXT, branch_schema, branch_schema_with_types, client_model, codec,
             deduplicator, ingestor_with_params, junction, named, parametrized_by, parametrizer,
             parametrizer_for_relay, parametrizer_name_for_relay, processor, reingestor, relay,
             relay_parametrized_by, relay_parametrized_by_relay_parametrizer,
-            relay_parametrized_like, schema, temp_db_path, unparametrized_ingestor, wire_schema,
+            relay_parametrized_like, schema, unparametrized_ingestor, wire_schema,
             with_inherit_all, with_output_parametrization, with_processor_parametrization,
         },
+        view::Registry,
     };
 
     #[test]
@@ -1341,6 +1341,7 @@ mod tests {
         let relay_index = graph.add_node(ActiveNode {
             ingestor_units: None,
             emitter_units: None,
+            declared_units: crate::registry::unit_placement::DeclaredUnits::One,
             identifier: named("events"),
             kind: ModelKind::Relay,
             config: Arc::new(relay("events", "event_schema")),
@@ -1424,8 +1425,7 @@ mod tests {
 
     #[test]
     fn apply_batch_accepts_unparametrized_ingestor_without_branch_schema() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1452,14 +1452,11 @@ mod tests {
             relay.resolved_parametrization,
             Some(ResolvedParametrization::unparametrized())
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_parametrization_value_type_mismatch() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let err = registry
@@ -1518,14 +1515,11 @@ mod tests {
             cause.message,
             "SET field 'value' has expression type Utf8, expected declared output type UInt32"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_parametrized_by_fields_missing_from_schema() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let err = registry
@@ -1567,14 +1561,11 @@ mod tests {
                 field: named("missing_key")
             },
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_incomplete_ingestor_parametrization() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let err = registry
@@ -1712,14 +1703,11 @@ mod tests {
             format!("{err:#}").contains("required branch field 'tenant' remains uninitialized"),
             "unexpected error: {err:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_ingestor_branch_name_mismatch_with_same_schema() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         let Model::Ingestor(mut ingestor) = ingestor_with_params(
             "ing",
@@ -1764,14 +1752,11 @@ mod tests {
             format!("{err}").contains("must use its exact parametrizer 'branch_a'"),
             "unexpected error: {err}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_processor_crossing_same_schema_parametrizer_names() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         let Model::Deduplicator(mut processor) = processor("project", "input", "output") else {
             unreachable!("processor helper must build a deduplicator model")
@@ -1803,14 +1788,11 @@ mod tests {
             ),
             "unexpected error: {err}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_generator_crossing_same_schema_parametrizer_names() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         let Model::Relay(mut input) = relay_parametrized_by("input", "event_schema", "branch_a")
         else {
@@ -1862,14 +1844,11 @@ mod tests {
             ),
             "unexpected error: {err}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_infers_stream_parametrization_through_deduplicator_chain() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1926,6 +1905,7 @@ mod tests {
                     client_model("broker_in"),
                     relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
                     relay_parametrized_like("projected", "event_schema", "notifications"),
+                    branch_schema("value_branch", &["value"]),
                     branch_schema_with_types(
                         "tenant_user_id_branch",
                         &[
@@ -1970,14 +1950,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["tenant", "user_id"]
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_infers_stream_parametrization_through_reingestor_outputs() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -2122,14 +2099,11 @@ mod tests {
                 vec!["tenant", "user_id"]
             );
         }
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_deduplicator_without_explicit_upstream_parametrization_alias() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let err = registry
@@ -2156,14 +2130,11 @@ mod tests {
             ),
             "unexpected error: {err}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_infers_stream_parametrization_through_deduplicators() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let changes = registry
@@ -2209,6 +2180,7 @@ mod tests {
                     client_model("broker_in"),
                     relay_parametrized_by_relay_parametrizer("notifications", "notification"),
                     relay_parametrized_like("deduped", "notification", "notifications"),
+                    branch_schema("value_branch", &["value"]),
                     branch_schema("tenant_branch", &["tenant"]),
                     parametrizer_for_relay("notifications", "tenant_branch"),
                     ingestor_with_params(
@@ -2256,14 +2228,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["tenant"]
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_deduplicator_without_explicit_upstream_parametrization() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let err = registry
@@ -2296,14 +2265,11 @@ mod tests {
             ),
             "unexpected error: {err}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_constructs_reingestor_target_parametrization() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -2446,14 +2412,11 @@ mod tests {
             parametrizations.get("relay:tenant_notifications"),
             Some(&Some(("by_tenant_notifications", "tenant_branch")))
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_accepts_reingestor_from_unparametrized_source_to_parametrized_target() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -2527,14 +2490,11 @@ mod tests {
                 .map(|schema| schema.name.as_str()),
             Some("tenant_branch")
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_junction_without_explicit_upstream_parametrization() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let err = registry
@@ -2561,14 +2521,11 @@ mod tests {
                 .contains("junction 'join_streams' requires relay 'left' to have branch fields"),
             "unexpected error: {err}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_incompatible_branches_for_one_relay() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let err = registry
@@ -2627,6 +2584,7 @@ mod tests {
                     relay_parametrized_by_relay_parametrizer("left", "event_schema"),
                     relay_parametrized_by_relay_parametrizer("right", "event_schema"),
                     relay_parametrized_like("merged", "event_schema", "left"),
+                    branch_schema("value_branch", &["value"]),
                     branch_schema("tenant_branch", &["tenant"]),
                     parametrizer_for_relay("left", "tenant_branch"),
                     ingestor_with_params(
@@ -2659,7 +2617,5 @@ mod tests {
             format!("{err}").contains("conflicting branch fields"),
             "unexpected error: {err}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 }

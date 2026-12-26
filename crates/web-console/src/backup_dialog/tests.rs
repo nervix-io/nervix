@@ -125,6 +125,8 @@ fn outcome(disposition: CommandDisposition) -> CommandOutcome {
         restore: None,
         drop_report: None,
         stop_report: None,
+        state_change: None,
+        cluster_status: None,
     }
 }
 
@@ -1115,8 +1117,8 @@ fn terminal_texts(backups: super::BackupSignals) -> Vec<String> {
 
 fn console_handles() -> super::ConsoleHandles {
     super::ConsoleHandles {
-        base_url: leptos::prelude::RwSignal::new(None),
-        auth_token: leptos::prelude::RwSignal::new(None),
+        leader: crate::leader_watch::LeaderWatch::new(None),
+        auth_token: leptos::prelude::RwSignal::new(None).read_only(),
         terminal_lines: leptos::prelude::RwSignal::new(crate::TermLineHistory::default()),
         transaction_status: leptos::prelude::RwSignal::new(None),
         pacing: leptos::prelude::RwSignal::new(crate::pacing::ConsolePacing::default()),

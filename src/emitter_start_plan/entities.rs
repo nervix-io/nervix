@@ -42,11 +42,13 @@ macro_rules! single_client_emitter_plan {
 
 single_client_emitter_plan! {
     /// An HTTP emitter: the head its statement fixes for every request, the method, the target on
-    /// its client's origin and the declared headers, and how many requests its client takes at once.
+    /// its client's origin and the declared headers, the arms that say what each answer means, and
+    /// how many requests its client takes at once.
     HttpRequestEmitterPlan {
         method: HttpMethod,
         target: HttpTarget,
         headers: Vec<HttpRequestHeader>,
+        responses: nervix_models::HttpResponseRules,
         max_requests: Option<std::num::NonZeroU32>,
     }
 }
@@ -311,4 +313,21 @@ single_client_emitter_plan! {
 pub(crate) struct IcebergCommitPlan {
     pub(crate) interval: Duration,
     pub(crate) max_size: std::num::NonZeroU64,
+}
+
+/// A Prometheus exposition emitter: the domain endpoint it registers on, the metric family
+/// metadata, the series bound, the projected `'value'` and label expressions (column 0 is
+/// `'value'`, columns `1..=k` are labels in `label_names` order).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PrometheusExpositionStartPlan {
+    pub(crate) endpoint: nervix_models::EndpointName,
+    pub(crate) metric: nervix_models::PrometheusExpositionMetric,
+    pub(crate) max_series: std::num::NonZeroU64,
+    pub(crate) label_names: Vec<nervix_models::PrometheusLabelName>,
+    pub(crate) mapping: MappedValuesPlan,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PrometheusEmitterPlan {
+    Exposition(PrometheusExpositionStartPlan),
 }

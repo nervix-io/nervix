@@ -209,6 +209,12 @@ waits for the selected guest-state generation to be durable and its replacement 
 Retrying an admitted reference resumes or reads the original outcome; an expired reference cannot
 start another destructive reset. See [Coordinated Reset](./wasm-state.md#coordinated-reset).
 
+`DELETE ... STATE` and `UPDATE ... STATE` are no part of a transaction and record no outcome. A
+statement that is sent again runs again, on the rows that match then. A client that lost the reply to
+a `DELETE` with its session sends it again. It does not send an `UPDATE` again and reports its
+outcome as unknown instead, because a second `SET quota = state.quota + 1` would raise a quota twice.
+See [Ending A Change Early](./state-inspection.md#ending-a-change-early).
+
 ## Application progress
 
 Each node owns one record bound to its full process incarnation. Its four phases record the newest
@@ -231,6 +237,19 @@ later one. The runtime applicator records it when applying a revision fails, for
 [entity swap](./execution-plans.md#incremental-changes-and-rebuilds) cannot complete, and the
 incarnation keeps retrying on its reconciliation cadence. A failure of an earlier revision never
 replaces a later one, and the reason names domains and entities, never the records they carry.
+
+The record also keeps the latest installation of the incarnation's HTTPS listener: the runtime
+revision it was made for, and whether it installed or failed, with the reason the incarnation
+rendered. The listener installs a revision's certificates just before its incarnation reports that
+revision prepared, so the runtime applicator records the installation in the same change as the
+revision prepared, or as the failure to prepare it, and one report carries both. An installation of
+a later revision replaces the one held, and a new incarnation starts with none.
+
+Until the incarnation prepares its first revision, the record also keeps the newest runtime revision
+whose graphs it could not build. Such an incarnation [runs no
+graph](./control-plane.md#a-node-that-runs-no-graph). The runtime applicator records it when the
+build is refused. An incarnation that has prepared a revision keeps running its graphs when it
+refuses a later one, so its record never says this again.
 
 The local owner publishes advances through a watch. A node pushes its newest record to its
 observed leader, which retains reports by full incarnation and merges late reports monotonically.
@@ -273,24 +292,66 @@ follows the record of every required incarnation it still waits for, other than 
 the leader's view carries, through one request per node, shared the same way, which the node
 answers once its record advances or records a failure, so a participant completes through
 whichever of its report and its own answer arrives first.
+If transport membership temporarily withdraws a peer, a view, record or report that still follows
+it waits for its return to that membership before sending again. A returned record is still checked
+against the followed incarnation, and a returned leader view is checked against the observed tenure.
 While nothing changes, a waiting barrier sends nothing. A barrier that knows no leader, or whose
 leader changes while it waits, wakes on the election and moves to the new leader's view. Its
-deadline is its only timer. Every wake still checks the current leader tenure, required process
-incarnations, fixed revision and deadline. [Application
+deadline is the only timer for a bounded request. Every wake checks the current leader tenure,
+required process incarnations and fixed revision. [Application
 Progress](./interconnect.md#application-progress) describes the exchanges and the progress slots
 they hold.
 
 A required incarnation whose record, held report or query reply shows that it failed to prepare the
 barrier's runtime revision, or a later one, and has not prepared it since, ends a prepared or ready
 barrier at once with that node and its reason, instead of leaving it to the deadline. The command
-answers with them; the node keeps retrying, and a later success replaces the failure in its record.
-An authoritative barrier reads no runtime failure.
+answers with them, and a later success of the node replaces the failure in its record.
+An authoritative barrier reads no runtime failure. The HTTPS listener barrier of a VHOST change reads
+each incarnation's latest listener installation instead: one made for the barrier's revision, or a
+later one, completes the incarnation when it installed and ends the barrier at once with that node
+and its reason when it failed, and an earlier one, or none, leaves the incarnation pending.
+
+A required incarnation that runs no graph, because it could not build the graphs of the barrier's
+runtime revision or of a later one, has nothing to do for that revision, and never runs it. It
+completes a prepared, a ready and an HTTPS listener barrier, so it holds up no change of the nodes
+that run graphs. A revision it has not refused may give it graphs, so a barrier of a later revision
+waits for it until it prepares that revision or refuses it. It applies the authoritative revision
+like any other node, and an authoritative barrier waits for that.
+
+A subscription refused for incomplete runtime readiness uses the same barrier to watch for
+readiness of the revision it checked. A reported failure keeps that node pending until it reaches
+readiness or leaves the live set. The watch follows progress and membership events. It ends when
+the notice is sent, the registration is replaced, the subscription opens, or the session ends. See
+[Refused Opens And Their Announcements](client-session-protocol.md#refused-opens-and-their-announcements).
+
+A `DESCRIBE` that asks a node for the counts of a unit the node has yet to install uses it as well.
+It waits for the nodes it asked, and no others, to prepare the revision its counts were planned by,
+and then asks again. The wait has no deadline. It ends early when one of those nodes failed to
+prepare the revision, waits no longer for one that left the live set, and ends with the command when
+that is cancelled or its session ends. See [Summaries In
+DESCRIBE](state-inspection.md#summaries-in-describe).
 
 Runtime activation has two explicit phases. First, every required node applies the authoritative
 models, schedules, clocks, resource bindings, and stopped or running lifecycle state and reports
 `prepared` for that revision. Only after the preparation barrier may running-domain ingestors and
 listeners start. Each node then reports `ready`, and success waits for the readiness barrier. This
-prevents an ingestor from publishing into a peer that still has the preceding graph.
+prevents an ingestor from publishing into a peer that still has the preceding graph. A hostname that
+the revision passes from one domain to another stays with its previous owner through the first phase.
+Each node hands it over at the start of the second, once the next owner's ingestors run there
+([Hostnames That Pass Between Domains](./execution-plans.md#hostnames-that-pass-between-domains)).
+
+A command whose committed change waits for every live node waits in rounds: `START`, the applying
+step of a committed transaction and the visibility of the transaction's finished outcome. Each
+round's barriers wait until their deadline, the node-unavailability timeout followed by the
+cluster's readiness propagation bound. A round whose barrier reached its deadline with a required
+incarnation still short of the revision is followed at once by the next one. `START` and a model
+step apply the committed state again first, and the next round's barriers wait again, woken by what
+they wait for. No pause runs between two rounds, so a node that catches up while the leader is
+between two rounds is seen by the next one. The leader reads its leadership before each round; once
+it no longer leads, `START` answers with a redirect and a commit with `LeadershipLost`, and the
+leader that resumes the change waits for it. An election does not cut a round short: its barrier
+follows the new leader's view until it completes or reaches its deadline. A barrier whose deadline
+cannot be represented as an instant fails the command instead of beginning another round.
 
 These barriers belong to commands. The ownership move a stopping node asks for during graceful
 shutdown is not a command, and the stopping node's shutdown timeout bounds it. Each unit it moves
@@ -334,6 +395,26 @@ sequenceDiagram
 The barrier targets the command's authoritative revision and required effect. Later changes in an
 unrelated domain do not move that target. Local observations never repair state as a side effect;
 recovery and application owners perform repair before declaring readiness.
+
+### Waiting for another node's part
+
+Every node also applies each committed revision in the background, and that application waits at the
+same two barriers. Suppose one of three nodes cannot swap a processor. The other two have prepared
+the revision, and their preparation barrier ends with the first node's failure. They did their part,
+so starting over would change nothing.
+
+Such a node waits instead, with no deadline and no retry timer. It follows the same records through
+every failure they report, and goes on with the revision once all live nodes prepared it, or made it
+ready if this node already did. It waits the same way after a barrier that ended at its deadline. An
+election or a change of the live nodes makes the wait look again, and ends it only when nothing is
+left to wait for. A newer commit ends the wait too, because the node then applies the newer
+revision. The node that failed keeps retrying on its own reconciliation cadence, so the change
+completes on every node as soon as one of its attempts succeeds.
+
+A node that cannot build the revision's Models into a graph retries nothing, because only [the next
+change](./control-plane.md#the-registry-view) can help it, and that change ends the others' wait as
+well. If it runs no graph at all, it [has no part](#all-live-node-barriers) of the revision, and no
+node waits for it.
 
 ## Transactions
 
@@ -448,7 +529,9 @@ tasks at once; one whose `CANCEL AFTER` acts fails with the cancelled answer. Se
 Domain](./domains-and-time.md#stopping-a-domain).
 A `DROP` of an entity that runs on nodes, alone or in a committed transaction, waits for the
 revision that drops it to be applied on the live nodes, then collects what each live node
-discarded as it destroyed the entity. The answer names a node as not reporting if it missed the
+discarded as it destroyed the entity. A node that still answers a hostname through a dropped
+ingestor, until another domain's ingestors take the hostname over, has not applied the drop yet. The
+answer names a node as not reporting if it missed the
 domain drain deadline, left or restarted, or replaced the earlier collected report during a later
 drop. For each dropped entity, the text and typed drop report say what was discarded and that its
 state was removed. The durable command record keeps both. A step that drops an entity and creates
@@ -459,8 +542,9 @@ already finished. Nodes may include the drop in a later installation. The collec
 transaction's completion revision so a later command's discards cannot enter this report.
 Paced-domain clock authority is part of the same revision. TLS-changing model effects wait for
 every affected listener to install the configuration. Each node installs the TLS VHOSTs of a
-runtime revision before it reports that revision prepared, and the command then confirms the
-installation on every live process incarnation. A failed installation fails the command. A batch
+runtime revision before it reports that revision prepared, records the installation with it, and
+the command then confirms the installation on every live process incarnation through a barrier over
+their progress records. A failed installation fails the command. A batch
 that did not pause is rolled back by the same record that stores the failure, and the command waits
 until every listener presents the restored certificates; a paused batch keeps its committed models
 like any other activation failure. See

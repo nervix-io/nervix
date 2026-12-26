@@ -10,10 +10,10 @@ use nervix_primitives::{publication::ArcSwapOption, sync::Arc};
 use super::*;
 use crate::{
     runtime::{
-        BranchKey, CorrelatorBranchState, CorrelatorPendingMessage, CorrelatorSide, HeldRowsView,
-        RelayMessage, ReplicatedWindowProcessorState, Runtime, RuntimeState, RuntimeStatePlacement,
-        WindowAccumulatorPlan, WindowAdmission, WindowArgumentColumns, WindowCopy,
-        WindowProcessorState, window_state::WindowSavePace,
+        BranchKey, CorrelationKeyValue, CorrelatorBranchState, CorrelatorPendingMessage,
+        CorrelatorSide, HeldRowsView, RelayMessage, ReorderKeyPart, ReplicatedWindowProcessorState,
+        Runtime, RuntimeState, RuntimeStatePlacement, WindowAccumulatorPlan, WindowAdmission,
+        WindowArgumentColumns, WindowCopy, WindowProcessorState, window_state::WindowSavePace,
     },
     runtime_ack::AckSet,
     runtime_schema::{HeldArrowPool, RuntimeRecordMetadata, RuntimeRow, RuntimeValue},
@@ -68,6 +68,7 @@ fn observe_waiting(
 ) {
     publication.store(Some(StdArc::new(HeldRowsView::correlator(
         correlator,
+        None,
         Duration::from_nanos(1),
     ))));
 }
@@ -113,6 +114,7 @@ fn resident_state_counts_a_shared_backing_until_its_last_owner_or_snapshot_relea
             let key = branch(tenant);
             let owner = ReplicatedWindowProcessorState::counted(
                 RuntimeStatePlacement {
+                    checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                     domain: domain.clone(),
                     state: RuntimeState::WindowProcessor {
                         schema: SchemaFingerprint::from_digest([3; 32]),
@@ -169,6 +171,9 @@ fn resident_state_counts_a_shared_backing_until_its_last_owner_or_snapshot_relea
             };
             waiting.wait_on(
                 side,
+                CorrelationKeyValue::new(vec![ReorderKeyPart::UInt64(
+                    u64::try_from(index).assured("a fixture index fits u64"),
+                )]),
                 CorrelatorPendingMessage::arriving(
                     at(0),
                     RelayMessage {
@@ -235,9 +240,10 @@ fn correlator_side_inputs_stay_charged_once_while_rows_from_the_batch_wait() {
             inputs.clone(),
         )
     };
-    waiting.wait_on(CorrelatorSide::Left, pending(0, at(0)));
+    let key = || CorrelationKeyValue::new(vec![ReorderKeyPart::Utf8("order".to_owned())]);
+    waiting.wait_on(CorrelatorSide::Left, key(), pending(0, at(0)));
     let one = waiting.retained_side_input_bytes();
-    waiting.wait_on(CorrelatorSide::Left, pending(1, at(1)));
+    waiting.wait_on(CorrelatorSide::Left, key(), pending(1, at(1)));
     let two = waiting.retained_side_input_bytes();
     assert_eq!(one, side_input_bytes);
     assert_eq!(two, side_input_bytes);
@@ -263,6 +269,7 @@ fn deduplicator_key_and_index_memory_follows_both_branches_and_held_publications
     let node = DomainNodeRef::node_in(domain.clone(), ModelKind::Deduplicator, name("seen"));
     let mut branches = ["east", "west"].map(|tenant| {
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::Deduplicator {
                 schema: SchemaFingerprint::from_digest([2; 32]),
@@ -276,7 +283,7 @@ fn deduplicator_key_and_index_memory_follows_both_branches_and_held_publications
             ReplicatedDeduplicatorState::counted(placement, None, &runtime)
                 .assured("the fixture starts with an empty keyspace"),
         );
-        let keys = ReplicatedDeduplicatorState::keyspace(&state);
+        let keys = ReplicatedDeduplicatorState::keyspace(&state, 1);
         (state, keys)
     });
     let horizon = Duration::from_nanos(10);

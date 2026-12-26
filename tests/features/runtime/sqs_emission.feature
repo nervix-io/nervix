@@ -292,7 +292,7 @@ Feature: SQS emission
       FROM orders
       TO sqs_main QUEUE 'fifo_orders_{{test_id}}.fifo'
       FIFO GROUP CASE
-        WHEN now() < ('2001-01-01T00:00:00Z' AS DATETIME) THEN input.tenant
+        WHEN now() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z')) THEN input.tenant
         ELSE ''
       END
       SEND BATCH MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -380,7 +380,7 @@ Feature: SQS emission
       SEND BATCH MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
       ENCODE USING order_codec
       INHERIT ALL
-      WHERE input.sequence != (2 AS I64)
+      WHERE input.sequence != (CAST::< I64 >(2))
       FLUSH EACH 1s MAX BATCH SIZE 1MiB;
       START;
       """
@@ -463,13 +463,13 @@ Feature: SQS emission
       FROM orders
       TO sqs_main QUEUE 'fifo_failed_{{test_id}}.fifo'
       FIFO GROUP CASE
-        WHEN input.sequence = (2 AS I64) THEN (input.sequence / (input.sequence - (2 AS I64))) AS STRING
+        WHEN input.sequence = (CAST::< I64 >(2)) THEN CAST::< STRING >(input.sequence / (input.sequence - CAST::< I64 >(2)))
         ELSE input.tenant
       END
       SEND BATCH MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
       ENCODE USING order_codec
       INHERIT ALL
-      WHERE input.sequence != (3 AS I64)
+      WHERE input.sequence != (CAST::< I64 >(3))
       FLUSH EACH 1s MAX BATCH SIZE 1MiB
       ON ANY ERROR SEND TO rejected_orders
         SET tenant = input.tenant,

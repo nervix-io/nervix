@@ -31,6 +31,15 @@ struct ReservedAttempt {
     grant: RelayGrant,
 }
 
+/// What an application holds of the granted delivery `record` describes, none of whose rows asks
+/// for its acknowledgement.
+fn intake_of(record: StdArc<RelayAdmissionRecord>) -> RelayAdmission {
+    RelayAdmission {
+        record,
+        ack_watches: None,
+    }
+}
+
 #[test]
 fn a_continued_channel_on_a_fresh_receiver_is_definitely_unopened() {
     let fixture = PeerFixture::new(2);
@@ -290,6 +299,7 @@ impl PeerFixture {
                 .executor
                 .try_reserve(nervix_execution::DataKind::Arriving, 1)
                 .assured("one fixture byte fits"),
+            ack_watches: None,
             admission: record.clone(),
             _expiry: CancelOnDrop::new(CancellationToken::new()),
         };
@@ -361,10 +371,7 @@ impl PeerFixture {
             .assured("the delivery's body claims its exact grant");
         assert!(record.mark_body_received());
         assert_eq!(
-            RelayAdmission {
-                record: record.clone()
-            }
-            .admit(),
+            intake_of(record.clone()).admit(),
             RelayAdmissionDecision::Admitted
         );
         drop(claimed);
@@ -478,11 +485,11 @@ fn ending_a_peer_releases_capacity_even_when_an_intake_keeps_the_record() {
     assert_eq!(fixture.owner.snapshot().attempts, 0);
     assert_eq!(fixture.executor.snapshot().data.total_bytes, 512);
     assert_eq!(
-        RelayAdmission { record: admitted }.admit(),
+        intake_of(admitted).admit(),
         RelayAdmissionDecision::Admitted
     );
     assert_eq!(
-        RelayAdmission { record: pending }.admit(),
+        intake_of(pending).admit(),
         RelayAdmissionDecision::Cancelled
     );
     assert!(!fixture.owner.bind_epoch(202, 2, true));
@@ -497,12 +504,8 @@ fn a_held_intake_observes_the_cancellation_of_its_attempt() {
 
     let fixture = PeerFixture::new(2);
     let withdrawn = fixture.register(1, 1);
-    let held = RelayAdmission {
-        record: fixture.register(2, 2),
-    };
-    let withdrawn_intake = RelayAdmission {
-        record: withdrawn.clone(),
-    };
+    let held = intake_of(fixture.register(2, 2));
+    let withdrawn_intake = intake_of(withdrawn.clone());
     assert!(withdrawn_intake.cancelled().now_or_never().is_none());
     assert!(held.cancelled().now_or_never().is_none());
 
@@ -542,10 +545,7 @@ fn remote_relay_frame_cost_with_another_peers_guard_held() {
                 .assured("the exact frame claims its grant");
             assert!(record.mark_body_received());
             assert_eq!(
-                RelayAdmission {
-                    record: record.clone()
-                }
-                .admit(),
+                intake_of(record.clone()).admit(),
                 RelayAdmissionDecision::Admitted
             );
             fixture
@@ -582,14 +582,56 @@ fn remote_relay_frame_cost_with_another_peers_guard_held() {
     drop(guard);
 }
 
+/// A subscription to the peer runs starts with every republication seen and is woken by the
+/// republication of a connection binding and of a membership retirement after it marked them seen.
+#[test]
+fn a_peer_run_subscription_sees_each_republication_after_the_ones_it_marked_seen() {
+    let runs = PeerRuns::default();
+    let owners = ArcSwap::from_pointee(RelayOwnersPublication::default());
+    let mut subscription = runs.subscribe();
+    assert!(
+        !subscription
+            .has_changed()
+            .assured("the peer runs keep their sender"),
+        "a new subscription starts with every republication seen"
+    );
+
+    let node = ClusterNodeName::parse("receiver").assured("the fixture node name is valid");
+    let owner = StdArc::new(RelayPeerOwner::new(RelayPeerCapacity { attempts: 1 }));
+    assert!(owner.bind_epoch(101, 1, true));
+    owners.store(StdArc::new(RelayOwnersPublication {
+        owners: BTreeMap::from([(node.clone(), owner)]),
+        live_nodes: None,
+    }));
+    runs.republish(&owners);
+    assert!(
+        subscription
+            .has_changed()
+            .assured("the peer runs keep their sender"),
+        "a binding's republication wakes the subscription"
+    );
+    assert_eq!(runs.run(&node), Some(101));
+
+    subscription.mark_unchanged();
+    owners.store(StdArc::new(RelayOwnersPublication::default()));
+    runs.republish(&owners);
+    assert!(
+        subscription
+            .has_changed()
+            .assured("the peer runs keep their sender"),
+        "a membership retirement's republication wakes it too"
+    );
+    assert_eq!(runs.run(&node), None);
+}
+
 #[test]
 fn a_late_connection_binding_cannot_restore_a_previous_peer_epoch() {
     let fixture = PeerFixture::new(1);
     let record = fixture.register(1, 1);
     assert!(fixture.owner.bind_epoch(102, 3, true));
     assert!(!fixture.owner.bind_epoch(101, 2, true));
-    assert!(fixture.owner.accepts_epoch(102));
-    assert!(!fixture.owner.accepts_epoch(101));
+    assert_eq!(fixture.owner.standing(102), PeerRunStanding::Live);
+    assert_eq!(fixture.owner.standing(101), PeerRunStanding::Ended);
     assert_eq!(record.status(), RelayAdmissionStatus::Cancelled);
     assert_eq!(fixture.items.available_permits(), 1);
     assert!(fixture.owner.bind_epoch(102, 1, true));
@@ -854,14 +896,16 @@ fn grant_expiry_and_idle_reconciliation_reclaim_every_protocol_collection() {
 fn discovery_can_bind_before_membership_but_relay_work_waits_for_the_live_run() {
     let capacity = RelayPeerCapacity { attempts: 1 };
     let owner = RelayPeerOwner::new(capacity);
+    assert_eq!(owner.standing(101), PeerRunStanding::Ended);
     assert!(owner.bind_epoch(101, 1, false));
-    assert!(!owner.accepts_epoch(101));
+    assert_eq!(owner.standing(101), PeerRunStanding::AwaitingMembership);
+    assert_eq!(owner.standing(100), PeerRunStanding::Ended);
     assert!(owner.awaiting_membership());
     owner.activate();
-    assert!(owner.accepts_epoch(101));
+    assert_eq!(owner.standing(101), PeerRunStanding::Live);
     owner.end();
     owner.activate();
-    assert!(!owner.accepts_epoch(101));
+    assert_eq!(owner.standing(101), PeerRunStanding::Ended);
 
     // An owner still awaiting membership ends once the committed retention has passed since it
     // was created, the committed retention whatever it is.
@@ -881,6 +925,115 @@ fn discovery_can_bind_before_membership_but_relay_work_waits_for_the_live_run() 
     unobserved.sweep(expiry, committed);
     assert!(unobserved.closed.is_cancelled());
     assert!(!unobserved.bind_epoch(102, 3, true));
+}
+
+/// How the standing of a peer run that awaits live membership is decided.
+#[derive(Clone, Copy)]
+enum Settlement {
+    /// Membership lists the peer, as applying a live membership does.
+    Listed,
+    /// A connection binds a newer run of the peer, which membership does not list either.
+    NewerRunBound,
+    /// The owner ends, as the sweep ends one that awaited membership for its whole retention. That
+    /// republishes nothing.
+    OwnerEnded,
+}
+
+impl Settlement {
+    /// Decide the standing of the run `owner` is bound to, and republish the peer runs of `owners`
+    /// where the transport does.
+    fn apply(
+        self,
+        owner: &RelayPeerOwner,
+        runs: &PeerRuns,
+        owners: &ArcSwap<RelayOwnersPublication>,
+    ) {
+        match self {
+            Self::Listed => owner.activate(),
+            Self::NewerRunBound => assert!(
+                owner.bind_epoch(UnlistedPeer::NEXT_RUN, 3, false),
+                "a later binding replaces the run"
+            ),
+            Self::OwnerEnded => {
+                owner.end();
+                return;
+            }
+        }
+        runs.republish(owners);
+    }
+
+    /// How the run stands once this has decided it.
+    fn standing(self) -> PeerRunStanding {
+        match self {
+            Self::Listed => PeerRunStanding::Live,
+            Self::NewerRunBound | Self::OwnerEnded => PeerRunStanding::Ended,
+        }
+    }
+}
+
+/// A peer whose run a connection bound before live membership lists the peer, with the published
+/// runs a grant of that run waits on.
+struct UnlistedPeer {
+    owner: StdArc<RelayPeerOwner>,
+    owners: ArcSwap<RelayOwnersPublication>,
+    runs: PeerRuns,
+}
+
+impl UnlistedPeer {
+    /// The run that asks for a grant.
+    const RUN: u64 = 101;
+    /// The peer's next run, which a later connection binds.
+    const NEXT_RUN: u64 = 202;
+
+    fn bound() -> Self {
+        let peer = ClusterNodeName::parse("node-a")
+            .assured("the test node name follows the public node-name grammar");
+        let owner = StdArc::new(RelayPeerOwner::new(RelayPeerCapacity { attempts: 1 }));
+        assert!(
+            owner.bind_epoch(Self::RUN, 1, false),
+            "a new owner accepts its first run"
+        );
+        let mut publication = RelayOwnersPublication::default();
+        publication.owners.insert(peer, StdArc::clone(&owner));
+        let owners = ArcSwap::from_pointee(publication);
+        let runs = PeerRuns::default();
+        runs.republish(&owners);
+        Self {
+            owner,
+            owners,
+            runs,
+        }
+    }
+
+    /// Another pooled connection binds the same run while membership still does not list the peer.
+    fn bind_again(&self) {
+        assert!(
+            self.owner.bind_epoch(Self::RUN, 2, false),
+            "a second connection binds the same run"
+        );
+        self.runs.republish(&self.owners);
+    }
+}
+
+/// A grant of a run that awaits membership waits until the run's standing is decided. Another
+/// connection of the same run republishes the peer runs and decides nothing.
+#[nervix_primitives::test]
+async fn a_wait_for_membership_ends_only_once_the_runs_standing_is_decided() {
+    for settlement in [
+        Settlement::Listed,
+        Settlement::NewerRunBound,
+        Settlement::OwnerEnded,
+    ] {
+        let peer = UnlistedPeer::bound();
+        let settled = peer.runs.settled(&peer.owner, UnlistedPeer::RUN);
+        tokio::pin!(settled);
+        assert!(futures_util::poll!(settled.as_mut()).is_pending());
+        peer.bind_again();
+        assert!(futures_util::poll!(settled.as_mut()).is_pending());
+
+        settlement.apply(&peer.owner, &peer.runs, &peer.owners);
+        assert_eq!(settled.await, settlement.standing());
+    }
 }
 
 #[test]
@@ -1038,7 +1191,7 @@ fn shuttle_a_claimed_body_racing_cancellation_keeps_one_reconcilable_verdict() {
             if let Some(grant) = claiming.claim_grant(1, 101, 201, claim_at)
                 && intake.mark_body_received()
             {
-                let decision = RelayAdmission { record: intake }.admit();
+                let decision = intake_of(intake).admit();
                 drop(grant);
                 return Some(decision);
             }
@@ -1234,9 +1387,7 @@ fn shuttle_peer_retirement_racing_runtime_admission_releases_the_exact_intake() 
     check_interleavings(|| {
         let fixture = PeerFixture::new(1);
         let record = fixture.register(1, 1);
-        let intake = RelayAdmission {
-            record: record.clone(),
-        };
+        let intake = intake_of(record.clone());
         let admit = thread::spawn(move || intake.admit());
         let owner = fixture.owner.clone();
         let end = thread::spawn(move || owner.end());
@@ -1356,12 +1507,59 @@ fn shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_pee
     });
 }
 
+/// A grant waits for the standing of its sender's run while another connection binds that run,
+/// which wakes the wait and decides nothing, and `settlement` then decides it. A decision that
+/// lands between the waiter's read of the standing and its registration for the next republication
+/// must still end the wait: lost, the grant would wait for its whole bound, and Shuttle, whose
+/// timers never fire, would report the deadlock.
+#[cfg(feature = "shuttle")]
+fn a_decision_after_a_waiters_read_ends_its_wait(settlement: Settlement) {
+    const MODEL_TASK_JOINS: &str =
+        "Shuttle fails the whole execution when a model task panics, so no join observes one";
+
+    shuttle::future::block_on(async move {
+        let peer = Arc::new(UnlistedPeer::bound());
+        let waiter = nervix_primitives::task::spawn({
+            let peer = Arc::clone(&peer);
+            async move {
+                assert_eq!(
+                    peer.runs.settled(&peer.owner, UnlistedPeer::RUN).await,
+                    settlement.standing(),
+                    "a wait for the run's standing ends with the decision"
+                );
+            }
+        });
+        let transport = nervix_primitives::task::spawn(async move {
+            peer.bind_again();
+            settlement.apply(&peer.owner, &peer.runs, &peer.owners);
+        });
+        transport.await.assured(MODEL_TASK_JOINS);
+        waiter.await.assured(MODEL_TASK_JOINS);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn shuttle_a_grants_wait_for_membership_is_never_missed_when_its_sender_is_listed() {
+    use nervix_model_harness::shuttle::check_interleavings;
+    check_interleavings(|| a_decision_after_a_waiters_read_ends_its_wait(Settlement::Listed));
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn shuttle_a_grants_wait_for_membership_is_never_missed_when_its_owner_ends() {
+    use nervix_model_harness::shuttle::check_interleavings;
+    check_interleavings(|| a_decision_after_a_waiters_read_ends_its_wait(Settlement::OwnerEnded));
+}
+
 /// A retained binding wakes once a relay needs a fresh binding and membership lists the peer
 /// again, whichever comes first, even while its socket remains open.
 #[cfg(feature = "shuttle")]
 #[test]
 fn shuttle_a_requested_relay_rebind_waits_for_the_peer_to_return() {
     use nervix_model_harness::shuttle::check_interleavings;
+
+    use crate::connection::outbound_end::OutboundConnectionEnd;
 
     check_interleavings(|| {
         shuttle::future::block_on(async {
@@ -1376,14 +1574,17 @@ fn shuttle_a_requested_relay_rebind_waits_for_the_peer_to_return() {
                 let slot_retired = CancellationToken::new();
                 let admission_closed = CancellationToken::new();
                 let connection_closed = CancellationToken::new();
-                wait_for_outbound_connection_end(
+                let streams_refused = CancellationToken::new();
+                let end = wait_for_outbound_connection_end(
                     &binding_request,
                     observed_return.cancelled(),
                     &slot_retired,
                     &admission_closed,
                     &connection_closed,
+                    &streams_refused,
                 )
                 .await;
+                assert_eq!(end, OutboundConnectionEnd::Retired);
                 assert!(
                     binding_request.is_cancelled() && observed_return.is_cancelled(),
                     "the outbound wait ended before a rebind request and the peer's return"
@@ -1609,6 +1810,46 @@ fn a_forgotten_channel_is_answered_retired_and_never_admitted_again() {
     fixture.deliver(4, 0, 7);
     assert_eq!(fixture.owner.snapshot().attempts, 0);
     fixture.assert_watermarks_charged();
+}
+
+/// A sweep reads its instant before it takes the owner's state, so an attempt can record progress
+/// after that instant. An inbound attempt registered after it is not idle: the sweep keeps it.
+#[test]
+fn a_sweep_keeps_an_attempt_registered_after_its_instant() {
+    let fixture = PeerFixture::new(2);
+    // The sweep read its instant when the owner was created; the attempt registers later.
+    let instant = fixture.owner.created_at;
+    fixture.register(1, 1);
+    fixture.sweep(instant);
+    assert_eq!(fixture.owner.snapshot().attempts, 1);
+}
+
+/// An outgoing delivery that records progress after a sweep read its instant is not idle: the
+/// sweep keeps its correlation.
+#[test]
+fn a_sweep_keeps_an_outbound_attempt_that_progressed_after_its_instant() {
+    let fixture = PeerFixture::new(2);
+    let record = fixture.register(1, 1);
+    let key = OutboundRelayKey {
+        peer_node_id: record.admission_key.peer_node_id.clone(),
+        delivery: record.attempt.delivery(),
+    };
+    fixture
+        .owner
+        .register_outbound(
+            &key,
+            101,
+            &record.admission_key,
+            nervix_models::RemoteAckTiming::default(),
+        )
+        .assured("the fixture has outbound room");
+    // The sweep reads its instant, then the delivery records progress before the sweep takes
+    // the owner's state.
+    let instant = Instant::now();
+    assert_eq!(fixture.owner.outbound_epoch(&key), Some(101));
+    fixture.sweep(instant);
+    assert_eq!(fixture.owner.snapshot().attempts, 1);
+    assert_eq!(fixture.owner.outbound_epoch(&key), Some(101));
 }
 
 /// Each watermark keeps the longest retention among the deliveries it recorded. The sweep forgets

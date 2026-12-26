@@ -1,529 +1,617 @@
-//! The checks a coordinator applies to a processor page an owner sent: to its descriptor before it
-//! takes any body, and to every body before any row is used.
+//! A page of a state table on its way from the owner of a unit to the node a read asked.
 //!
-//! Layer: test harness.
-//! - **Owns.** The descriptor contracts of a received processor page: its returned rows start at
-//!   the read's resume offset and stay within its row limit, its continuation flag and offset agree
-//!   with its complete counts, it names exactly the committed kind's sections a
-//!   row-returning read expects, and its runs name sections the page carries, return at least one
-//!   row each and add up to the rows its offset advanced. The body contracts: a section returns no
-//!   more rows than it holds and names a body exactly when it returns rows, so a count-only read
-//!   takes a page with no body; a named body is the next bytes of the stream, within the read's
-//!   byte bound and with the digest its descriptor names; it decodes with exactly the section's
-//!   declared fields, which begin with the payload fields the read expects, and holds exactly the
-//!   rows the runs return; nothing follows the last body; and an owner's typed refusal arrives as
-//!   that refusal, with no body. A page that breaks any of them is refused, never presented as
-//!   rows.
-//! - **Depends on.** The production descriptor and body checks, the interconnect page messages and
-//!   their rkyv reply codec, the native Arrow section codec and the body identity owners stream.
-//! - **Must not know.** Interconnect transport streams, sessions or Row frames.
+//! Layer: test harness, outside the product layer order.
+//! - **Owns.** What a page keeps on its way: its branches, the positions of its rows, how far it
+//!   came and every row in order, also when its rows outgrow one snapshot section. What a reader
+//!   refuses: a descriptor that disagrees with itself, with the read or with how the rows of the
+//!   table stand in their branches, and a body with other columns, rows, bytes or another length
+//!   than the table and the descriptor name. And what the two nodes wait for: memory while they
+//!   hold none of the page's, and a control permit, but never the data work.
+//! - **Depends on.** The page stream and its receiver, the page reader's fixtures and a loopback
+//!   connection.
+//! - **Must not know.** Which units a read asks, or how pages become a reply.
 
 #![cfg_attr(
     nervix_lint,
-    nervix::layer(harness, reason = "test module remains outside product execution")
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use arrow_array::{
-    ArrayRef, Int64Array, StringArray, UInt32Array, cast::AsArray as _, types::Int64Type,
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    pin::{Pin, pin},
 };
-use futures_util::FutureExt as _;
-use nervix_execution::CpuSemaphore;
-use nervix_interconnect::ProcessorStateRunTransfer;
+
+use arrow_array::{StringArray, UInt64Array};
+use arrow_schema::Schema;
+use nervix_execution::{ExecutionConfig, OperationLimits};
+use nervix_interconnect::{
+    ReadStateTablePage, StateTableCopies, StateTablePageDescriptor, StateTablePageRefusal,
+    StateTablePageReply, StateTableRunTransfer, Transport,
+};
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeIncarnation, FieldName, ModelKind, ModelName, NodeRef,
-    ParseAsType, SchemaFingerprint, StateInspectionBranchSelection, StateInspectionCounts,
-    StateInspectionOrigin, StateInspectionStage, Unit,
+    BranchKeyPosition, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
+    HeldRowPosition, ModelKind, ModelName, NodeRef, ParseAsType, PartitionEpochNumber,
+    ProcessorStateSection, RemoteBranchKey, ResolvedParametrizerPartitions, SchemaField,
+    SchemaFingerprint, SeenKeyDigest, SeenKeyPosition, StatePartitioning, StateTableBranchPosition,
+    StateTableBranchRows, StateTableReach, StateTableRef, StateTableRowPosition,
+    StateTableRowPositions, Timestamp, Unit,
 };
+use nervix_primitives::{
+    sync::{Arc, blocking::Mutex},
+    time::{Instant, timeout},
+};
+use ubyte::ByteUnit;
 
 use super::*;
-use crate::runtime::{
-    FilledCpuPlace, MaterializedGeneration, PageReply, named, single_worker_executor,
+use crate::{
+    application::test_fixtures::{test_interconnect, test_teardown_ceiling},
+    runtime::{
+        BranchKey, FilledCpuPlace, Runtime, domain, named, single_worker_executor,
+        state_table_read::{
+            StateTablePage, StateTableReply,
+            fixtures::{
+                PATIENCE, RecordedRelay, column, hold_all_but, layout, row_tenants, tenant,
+                text_columns, until_it_waits_for_the_permit, wide_columns,
+            },
+        },
+        test_fixtures::small_bulk_executor,
+    },
 };
 
-fn owner() -> ClusterNodeIdentity {
-    ClusterNodeIdentity::new(named("node-1"), ClusterNodeIncarnation::new(1))
+/// The bytes one snapshot section holds on a node whose pages outgrow one.
+const NARROW_SECTION: u64 = 64 * 1024;
+
+/// An executor whose snapshot sections hold a few rows.
+fn narrow_sections() -> Executor {
+    Executor::new(ExecutionConfig {
+        limits: OperationLimits {
+            snapshot_section_bytes: ByteUnit::Byte(NARROW_SECTION),
+            snapshot_header_bytes: ByteUnit::Kibibyte(16),
+            ..OperationLimits::default()
+        },
+        ..ExecutionConfig::default()
+    })
+    .assured("the default budgets hold narrower sections than the default ones")
 }
 
-/// A first read of a reorderer's held rows that returns at most `max_rows` of them.
-fn read(max_rows: u64) -> ReadProcessorStatePage {
-    ReadProcessorStatePage {
-        domain: named("orders"),
-        processor: NodeRef::new(
-            ModelKind::Reorderer,
-            named::<ModelName>("held_notifications"),
-        ),
+/// The committed state the reads of these tests are planned by.
+const PLANNED_REVISION: u64 = 7;
+
+/// The read the pages of these tests answer: the first ten rows of a relay, from its first branch.
+fn first_rows() -> ReadStateTablePage {
+    ReadStateTablePage {
+        domain: domain("inspected"),
+        table: StateTableRef::Relay(named("events")),
         unit: Unit::SINGLE,
-        control_revision: 1,
+        control_revision: PLANNED_REVISION,
         schema: SchemaFingerprint::from_digest([7; 32]),
-        selection: StateInspectionBranchSelection::All,
-        partition_exclusions: None,
+        partitioning: StatePartitioning::Partitions {
+            epoch: PartitionEpochNumber::FIRST,
+            count: ResolvedParametrizerPartitions::ONE,
+        },
+        copies: StateTableCopies::Held,
+        names_every_branch: false,
+        where_clause: None,
         after: None,
-        max_rows,
-        max_bytes: 1 << 20,
-        preferred_body_bytes: 1 << 20,
-        remaining: None,
-        target: owner(),
+        until: None,
+        max_rows: NonZeroU64::new(10).assured("ten is not zero"),
+        max_bytes: u32::MAX,
+        preferred_body_bytes: u32::MAX,
+        examines_for: PATIENCE,
+        target: ClusterNodeIdentity::new(named("node-1"), ClusterNodeIncarnation::new(1)),
     }
 }
 
-fn section(section: ProcessorStateSection, rows: u64) -> ProcessorStateSectionTransfer {
-    ProcessorStateSectionTransfer {
+/// The table `section` of a processor of `kind`.
+fn section_of(kind: ModelKind, section: ProcessorStateSection) -> StateTableRef {
+    StateTableRef::Processor {
+        processor: NodeRef::new(kind, named::<ModelName>("summary")),
         section,
-        rows,
-        fields: Vec::new(),
-        bodies: Vec::new(),
     }
 }
 
-fn run(section: ProcessorStateSection, rows: u64) -> ProcessorStateRunTransfer {
-    ProcessorStateRunTransfer {
-        section,
-        branch: nervix_models::RemoteBranchKey::Unparametrized,
-        rows,
+/// The same read of the rows a window retains, of which a branch can have several.
+fn first_retained_rows() -> ReadStateTablePage {
+    ReadStateTablePage {
+        table: section_of(ModelKind::WindowProcessor, ProcessorStateSection::Rows),
+        ..first_rows()
     }
 }
 
-/// A page of a reorderer holding five rows that returns the first three of them in two runs.
-fn pending_page() -> ProcessorStatePageDescriptor {
-    ProcessorStatePageDescriptor {
-        partition_catalog: nervix_models::StateInspectionKeyCatalog::Unrequested,
-        origin: StateInspectionOrigin {
-            node: owner(),
-            fingerprint: [1; 32],
-            generation: 1,
-            revision: 1,
-            stage: StateInspectionStage::Live,
+/// What a reader makes of a page stream: a page, the owner's refusal, or a stream it cannot use.
+type Received =
+    Result<Result<StateTablePage, StateTablePageRefusal>, Report<StatePageExchangeError>>;
+
+/// What the owner of a unit answers one read with.
+struct OwnerAnswer {
+    /// Where the memory of the answer comes from.
+    executor: Executor,
+    page: Result<StateTablePage, StateTablePageRefusal>,
+}
+
+/// A node that asks itself for pages over the interconnect, as a reader asks the owner of a unit on
+/// another node.
+struct Connection {
+    transport: Transport,
+    node: ClusterNodeName,
+    /// What the owner answers the next read with.
+    answer: Arc<Mutex<Option<OwnerAnswer>>>,
+}
+
+impl Connection {
+    async fn open() -> Self {
+        let node = named::<ClusterNodeName>("node-1");
+        let transport = test_interconnect("test", &node).await;
+        transport.register_outbound_target(node.clone(), transport.local_addr().into());
+        let answer = Arc::new(Mutex::new(None::<OwnerAnswer>));
+        let owner = answer.clone();
+        transport
+            .register_stream_handler::<ReadStateTablePage, _, _>(move |_context, request| {
+                let answer = owner.lock().take();
+                async move {
+                    let OwnerAnswer { executor, page } =
+                        answer.assured("a test gives the owner its answer before it asks");
+                    stream_state_table_page(&executor, page, u64::from(request.max_bytes)).await
+                }
+            })
+            .assured("the connection registers its one handler once");
+        Self {
+            transport,
+            node,
+            answer,
+        }
+    }
+
+    /// Asks for `request`, which the owner answers with `answer`, and receives what it sends as a
+    /// node whose memory is `reader`.
+    async fn carry(
+        &self,
+        request: &ReadStateTablePage,
+        answer: OwnerAnswer,
+        reader: &Executor,
+        layout: &StdArc<Schema>,
+    ) -> Result<StateTablePage, StateTablePageRefusal> {
+        *self.answer.lock() = Some(answer);
+        let carried = async {
+            let stream = self
+                .transport
+                .request_stream(&self.node, request.clone())
+                .await
+                .assured("a node reaches itself");
+            receive_state_table_page(reader, stream, request, layout, PATIENCE).await
+        };
+        timeout(PATIENCE, carried)
+            .await
+            .assured("a page travels at once between nodes that have room for it")
+            .assured("a reader understands what a unit's owner sends")
+    }
+}
+
+/// A relay on the node that owns it, and the connection its pages travel over to a reader.
+struct CarriedRelay {
+    relay: RecordedRelay,
+    connection: Connection,
+    reader: Executor,
+    layout: StdArc<Schema>,
+}
+
+impl CarriedRelay {
+    /// A relay on a node whose memory is `owner`, with a text of `bytes` bytes for each of
+    /// `tenants`, that a node whose memory is `reader` reads.
+    async fn of_texts<'a>(
+        owner: Executor,
+        reader: Executor,
+        tenants: impl IntoIterator<Item = &'a str> + Clone,
+        bytes: usize,
+    ) -> Self {
+        let runtime = Runtime::with_executor(owner);
+        let relay = RecordedRelay::of_texts(runtime, tenants, bytes).await;
+        Self::over(relay, reader, layout(&text_columns())).await
+    }
+
+    /// The pages of `relay`, whose table has the columns of `layout`, read by a node whose memory
+    /// is `reader`.
+    async fn over(relay: RecordedRelay, reader: Executor, layout: StdArc<Schema>) -> Self {
+        Self {
+            relay,
+            connection: Connection::open().await,
+            reader,
+            layout,
+        }
+    }
+
+    fn owner(&self) -> &Executor {
+        self.relay.node.runtime.inspection_executor()
+    }
+
+    /// The page the owner answers `request` with, of the rows that meet `condition`.
+    async fn page(&self, request: &ReadStateTablePage, condition: Option<&str>) -> StateTablePage {
+        let node = &self.relay.node;
+        let mut read = node.read(&self.relay.table, &self.layout);
+        read.names_every_branch = request.names_every_branch;
+        read.after = request.after.clone();
+        read.condition = condition.map(|condition| node.condition(condition, &text_columns()));
+        read.bounds.rows =
+            NonZeroUsize::try_from(request.max_rows).assured("a test asks for a few rows");
+        let reply = RemoteStateTableReply::new(request.preferred_body_bytes, request.max_bytes);
+        read.bounds.reply = StateTableReply::Remote(reply);
+        node.page(self.owner(), &read).await
+    }
+
+    /// Sends `answer` to the reader that asked for `request`.
+    async fn carry(
+        &self,
+        request: &ReadStateTablePage,
+        page: Result<StateTablePage, StateTablePageRefusal>,
+    ) -> Result<StateTablePage, StateTablePageRefusal> {
+        let answer = OwnerAnswer {
+            executor: self.owner().clone(),
+            page,
+        };
+        self.connection
+            .carry(request, answer, &self.reader, &self.layout)
+            .await
+    }
+
+    async fn close(self) {
+        self.connection
+            .transport
+            .shutdown(test_teardown_ceiling())
+            .await;
+    }
+}
+
+/// A reader gets the branches, how far the page came and the rows as the owner read them, page
+/// after page. The rows keep their charge on the reader until it drops them, and nothing of the
+/// page is left on either node after that.
+#[nervix_primitives::test]
+async fn a_page_arrives_as_its_owner_read_it() {
+    let tenants = ["acme", "beta", "zeta"];
+    let owner = Executor::default();
+    let carried = CarriedRelay::of_texts(owner.clone(), Executor::default(), tenants, 100).await;
+    let idle = owner.memory(MemoryClass::Bulk).available_bytes();
+    let mut request = first_rows();
+    request.max_rows = NonZeroU64::new(2).assured("two is not zero");
+
+    let page = carried.page(&request, None).await;
+    let rows = page.batches.clone();
+    let reached = page.reached.clone();
+    let arrived = carried
+        .carry(&request, Ok(page))
+        .await
+        .assured("the owner answered with rows");
+    assert_eq!(row_tenants(&arrived), ["acme", "beta"]);
+    assert_eq!(arrived.positions, StateTableRowPositions::OnePerBranch);
+    assert_eq!(arrived.reached, reached);
+    assert_eq!(arrived.batches, rows);
+    let held = carried.reader.memory(MemoryClass::Bulk).reserved_bytes;
+    assert!(
+        held > 0,
+        "the rows stay charged while the reader holds them"
+    );
+    drop(arrived);
+    let held = carried.reader.memory(MemoryClass::Bulk).reserved_bytes;
+    assert_eq!(held, 0, "the reader gives back all the page took");
+
+    let StateTableReach::Branch(reached) = reached else {
+        panic!("a page of two rows leaves the third tenant's behind it");
+    };
+    request.after = Some(reached);
+    let page = carried.page(&request, None).await;
+    let arrived = carried
+        .carry(&request, Ok(page))
+        .await
+        .assured("the owner answered with rows");
+    assert_eq!(row_tenants(&arrived), ["zeta"]);
+    assert_eq!(arrived.reached, StateTableReach::End);
+
+    // The owner's side of the stream ends a moment after the reader has read all of it.
+    timeout(PATIENCE, owner.reserve(MemoryClass::Bulk, idle))
+        .await
+        .assured("a sent page frees the owner's memory")
+        .assured("the class had that much room before");
+    carried.close().await;
+}
+
+/// A page without rows says how far it came, and names the branches it passed over when the reader
+/// asked for them. It arrives without a body and without a charge.
+#[nervix_primitives::test]
+async fn a_page_without_rows_arrives_without_a_body() {
+    let tenants = ["acme", "beta"];
+    let carried =
+        CarriedRelay::of_texts(Executor::default(), Executor::default(), tenants, 100).await;
+    let mut request = first_rows();
+
+    let no_record = Some("state.payload = 'q'");
+    let page = carried.page(&request, no_record).await;
+    let arrived = carried
+        .carry(&request, Ok(page))
+        .await
+        .assured("a page that found nothing is no refusal");
+    assert_eq!(arrived.reached, StateTableReach::End);
+    assert!(arrived.runs.is_empty());
+
+    request.names_every_branch = true;
+    let page = carried.page(&request, no_record).await;
+    let arrived = carried
+        .carry(&request, Ok(page))
+        .await
+        .assured("a page that found nothing is no refusal");
+    assert_eq!(arrived.reached, StateTableReach::End);
+    let mut named = Vec::new();
+    for run in &arrived.runs {
+        assert_eq!(run.rows, 0);
+        named.push(run.branch.clone());
+    }
+    assert_eq!(named, [Some(tenant("acme")), Some(tenant("beta"))]);
+    assert!(arrived.batches.is_empty());
+    let held = carried.reader.memory(MemoryClass::Bulk).reserved_bytes;
+    assert_eq!(held, 0, "a page without rows holds nothing");
+    carried.close().await;
+}
+
+/// The reader learns why an owner answers no page, and which later state outdates its plan.
+#[nervix_primitives::test]
+async fn an_owners_refusal_arrives_as_that_refusal() {
+    let carried =
+        CarriedRelay::of_texts(Executor::default(), Executor::default(), ["acme"], 100).await;
+    for refusal in [
+        StateInspectionRejection::NotReady.into(),
+        StateInspectionRejection::OwnerUnavailable.into(),
+        StateInspectionRejection::ReplyTooLarge.into(),
+        StateTablePageRefusal::Superseded {
+            revision: PLANNED_REVISION + 1,
         },
-        counts: StateInspectionCounts {
-            branches: 2,
-            rows: 5,
-            bytes: 50,
-            resident_memory: None,
-        },
-        offset: 3,
-        last_branch: None,
-        more: true,
-        runs: vec![
-            run(ProcessorStateSection::Pending, 2),
-            run(ProcessorStateSection::Pending, 1),
-        ],
-        sections: vec![section(ProcessorStateSection::Pending, 5)],
+    ] {
+        let arrived = carried.carry(&first_rows(), Err(refusal)).await;
+        assert_eq!(arrived.err(), Some(refusal));
     }
+    carried.close().await;
 }
 
-/// The one section a reorderer read expects, with the payload fields its committed schema gives it.
-fn pending_payload() -> Vec<(ProcessorStateSection, Vec<SchemaField>)> {
-    vec![(ProcessorStateSection::Pending, Vec::new())]
-}
-
-#[test]
-fn tensor_sections_use_the_declared_layout_and_bound_their_indices_without_a_scan() {
-    let mut request = read(6);
-    request.processor.kind = ModelKind::Inferencer;
-    let mut descriptor = pending_page();
-    descriptor.offset = 6;
-    descriptor.counts.rows = 6;
-    descriptor.more = false;
-    descriptor.sections = vec![section(ProcessorStateSection::Header, 1)];
-    descriptor.runs = vec![run(ProcessorStateSection::Header, 1)];
-    for index in 0..6 {
-        descriptor
-            .sections
-            .push(section(ProcessorStateSection::Tensor(index), 1));
-        descriptor
-            .runs
-            .push(run(ProcessorStateSection::Tensor(index), 1));
-    }
-    let payload = descriptor
-        .sections
-        .iter()
-        .map(|section| (section.section, Vec::new()))
+/// Rows that outgrow one snapshot section travel in several bodies, each within the section bound
+/// of both nodes, and arrive whole and in order.
+#[nervix_primitives::test]
+async fn rows_beyond_one_snapshot_section_arrive_whole() {
+    let tenants = (0..48)
+        .map(|number| format!("tenant-{number:02}"))
         .collect::<Vec<_>>();
+    let names = tenants.iter().map(String::as_str);
+    // 48 rows of 4 KiB are three times what one section holds.
+    let carried =
+        CarriedRelay::of_texts(narrow_sections(), narrow_sections(), names, 4 * 1024).await;
+    let mut request = first_rows();
+    request.max_rows = NonZeroU64::new(48).assured("48 is not zero");
+    let page = carried.page(&request, None).await;
+    let sent = page.batches.clone();
+    let arrived = carried
+        .carry(&request, Ok(page))
+        .await
+        .assured("the owner divides its rows instead of refusing them");
+    assert_eq!(row_tenants(&arrived), tenants);
+    assert!(arrived.batches.len() > 1, "the rows outgrow one body");
+    let together = arrow_select::concat::concat_batches(&carried.layout, &arrived.batches)
+        .assured("every body has the columns of the table");
+    assert_eq!(vec![together], sent);
+    carried.close().await;
+}
+
+/// One row cannot be divided, so a row that outgrows a snapshot section is refused.
+#[nervix_primitives::test]
+async fn a_row_beyond_one_snapshot_section_is_refused_as_too_large() {
+    let carried =
+        CarriedRelay::of_texts(narrow_sections(), narrow_sections(), ["acme"], 128 * 1024).await;
+    let request = first_rows();
+    let page = carried.page(&request, None).await;
+    let arrived = carried.carry(&request, Ok(page)).await;
     assert_eq!(
-        processor_page_rows(&descriptor, &request, &payload)
-            .assured("all committed tensor sections are accepted"),
-        vec![1; 7]
+        arrived.err(),
+        Some(StateInspectionRejection::ReplyTooLarge.into())
     );
-    descriptor.runs[1].section = ProcessorStateSection::Tensor(u32::MAX);
-    assert!(processor_page_rows(&descriptor, &request, &payload).is_err());
+    carried.close().await;
 }
 
-#[track_caller]
-fn assert_refused(
-    descriptor: &ProcessorStatePageDescriptor,
-    request: &ReadProcessorStatePage,
-    payload: &[(ProcessorStateSection, Vec<SchemaField>)],
-) {
-    let error = processor_page_rows(descriptor, request, payload)
-        .err()
-        .assured("the descriptor disagrees with the read that asked for it or with itself");
-    assert!(matches!(
-        error.current_context(),
-        StatePageExchangeError::Framing
-    ));
-}
-
-#[test]
-fn a_page_returns_its_rows_per_section_in_runs_that_add_up_to_the_offset_it_advanced() {
-    let rows = processor_page_rows(&pending_page(), &read(10), &pending_payload())
-        .assured("the page agrees with its read");
-    assert_eq!(rows, vec![3]);
-
-    // A correlator page splits its returned rows by side, however its runs interleave the sides.
-    let mut correlator = pending_page();
-    correlator.counts.rows = 4;
-    correlator.offset = 4;
-    correlator.more = false;
-    correlator.sections = vec![
-        section(ProcessorStateSection::Left, 2),
-        section(ProcessorStateSection::Right, 2),
-    ];
-    correlator.runs = vec![
-        run(ProcessorStateSection::Left, 1),
-        run(ProcessorStateSection::Right, 2),
-        run(ProcessorStateSection::Left, 1),
-    ];
-    let sides: Vec<(ProcessorStateSection, Vec<SchemaField>)> = vec![
-        (ProcessorStateSection::Left, Vec::new()),
-        (ProcessorStateSection::Right, Vec::new()),
-    ];
-    let rows = processor_page_rows(&correlator, &read(10), &sides)
-        .assured("the correlator page agrees with its read");
-    assert_eq!(rows, vec![2, 2]);
-
-    // A continuation returns only the rows after its resume offset.
-    let mut continued = read(10);
-    continued.after = Some((None, 1));
-    let mut rest = pending_page();
-    rest.runs = vec![run(ProcessorStateSection::Pending, 2)];
-    let rows = processor_page_rows(&rest, &continued, &pending_payload())
-        .assured("the continued page agrees with its read");
-    assert_eq!(rows, vec![2]);
-
-    // A count-only read expects no section and accepts a page that returns no row.
-    let mut counted = pending_page();
-    counted.offset = 0;
-    counted.runs = Vec::new();
-    let rows =
-        processor_page_rows(&counted, &read(0), &[]).assured("a count-only page returns no row");
-    assert_eq!(rows, vec![0]);
-}
-
-#[test]
-fn a_partition_catalog_agrees_with_its_request_and_filtered_branch_count() {
-    let moved = nervix_models::BranchKeyFingerprint::new([1; 32]);
-    let retained = nervix_models::BranchKeyFingerprint::new([2; 32]);
-    let mut request = read(10);
-    request.processor.kind = ModelKind::Deduplicator;
-    request.partition_exclusions = Some(std::collections::BTreeSet::from([moved]));
-    let mut page = pending_page();
-    page.counts.branches = 1;
-    page.partition_catalog =
-        nervix_models::StateInspectionKeyCatalog::Direct(std::collections::BTreeSet::from([
-            moved, retained,
-        ]));
-    processor_page_rows(&page, &request, &pending_payload())
-        .assured("the complete catalog accounts for the omitted copy");
-    page.counts.branches = 2;
-    assert!(processor_page_rows(&page, &request, &pending_payload()).is_err());
-    page.counts.branches = 1;
-    page.partition_catalog = nervix_models::StateInspectionKeyCatalog::Unrequested;
-    assert!(processor_page_rows(&page, &request, &pending_payload()).is_err());
-    page.partition_catalog =
-        nervix_models::StateInspectionKeyCatalog::Direct(std::collections::BTreeSet::from([
-            moved, retained,
-        ]));
-    request.selection = StateInspectionBranchSelection::Branch(retained);
-    assert!(
-        processor_page_rows(&page, &request, &pending_payload()).is_err(),
-        "a single-branch catalog cannot name another branch"
+/// Bodies longer than the reader takes are refused. The refusal is encoded within the memory the
+/// page gave back, so it needs no other room on a node that has none.
+#[nervix_primitives::test]
+async fn rows_beyond_the_bytes_of_the_read_are_refused_as_too_large() {
+    let owner = Executor::default();
+    let carried = CarriedRelay::of_texts(owner.clone(), Executor::default(), ["acme"], 100).await;
+    let mut request = first_rows();
+    let page = carried.page(&request, None).await;
+    let _held = hold_all_but(&owner, MemoryClass::Bulk, 0);
+    request.max_bytes = 10;
+    let arrived = carried.carry(&request, Ok(page)).await;
+    assert_eq!(
+        arrived.err(),
+        Some(StateInspectionRejection::ReplyTooLarge.into())
     );
-    request.partition_exclusions = None;
-    assert!(
-        processor_page_rows(&page, &request, &pending_payload()).is_err(),
-        "an ordinary page cannot supply unsolicited partition metadata"
+    carried.close().await;
+}
+
+/// A body names, measures and aligns every column of its table, and nothing bounds how many a
+/// table has. The owner counts what the columns of this one take, so a page that ends because its
+/// reader takes no more is never longer than what the reader takes.
+#[nervix_primitives::test]
+async fn a_full_page_of_a_wide_table_is_within_what_its_reader_takes() {
+    const FIELDS: usize = 400;
+    let runtime = Runtime::default();
+    let relay = RecordedRelay::of_wide_records(runtime, ["acme", "beta"], FIELDS, 1_000).await;
+    let columns = layout(&wide_columns(FIELDS));
+    let framing = RuntimeRecordBatch::snapshot_section_framing(&columns)
+        .assured("the columns of the table are ones a page carries")
+        .section;
+    let carried = CarriedRelay::over(relay, Executor::default(), columns).await;
+    let mut request = first_rows();
+    let both = carried.page(&request, None).await;
+    let [rows] = &both.batches[..] else {
+        panic!("a page gathers its rows into one batch");
+    };
+    let two_rows = batch_payload_bytes(rows);
+    for (spare, expected) in [
+        (0, 1),
+        (framing / 5, 1),
+        (framing / 5 * 3, 1),
+        (framing - 1, 1),
+        (framing, 2),
+    ] {
+        let taken = two_rows
+            .checked_add(spare)
+            .assured("the lengths of a test's rows are far below 64 bits");
+        request.max_bytes = u32::try_from(taken).assured("the test's rows fit a request");
+        let page = carried.page(&request, None).await;
+        let arrived = carried.carry(&request, Ok(page)).await;
+        let arrived = match arrived {
+            Ok(arrived) => arrived,
+            Err(refusal) => panic!("{spare} bytes beside the rows of the page: {refusal:?}"),
+        };
+        assert_eq!(row_tenants(&arrived).len(), expected, "{spare} spare bytes");
+    }
+    carried.close().await;
+}
+
+/// A body that finds nothing left of what its page set aside is drawn through the page's
+/// allowance. A share without room for it runs the reply again within a larger one, and waits for
+/// that one while it holds nothing.
+#[nervix_primitives::test]
+async fn bodies_beyond_what_a_page_set_aside_wait_for_a_larger_share() {
+    let executor = narrow_sections();
+    let numbers = (0..48).collect::<Vec<_>>();
+    // 48 rows of 4 KiB travel in four bodies.
+    let rows = numbered(&numbers, 4 * 1024);
+    // Room for the first body, but not for a second one beside it.
+    let room = NARROW_SECTION
+        .checked_add(NARROW_SECTION / 2)
+        .assured("a section and a half fit u64");
+    let held = hold_all_but(&executor, MemoryClass::Bulk, room);
+    let rows = &rows;
+    let mut replying = pin!(
+        executor.within_allowance(MemoryClass::Bulk, 1, |share| async move {
+            let mut charges = BodyCharges {
+                remaining: None,
+                framing: share.limits().snapshot_header_bytes.as_u64(),
+            };
+            section_bodies(&share, vec![rows.clone()], &mut charges).await
+        })
     );
-}
-
-#[test]
-fn window_metadata_counts_as_section_rows_without_advancing_the_retained_row_offset() {
-    let mut request = read(1);
-    request.processor.kind = ModelKind::WindowProcessor;
-    let mut window = pending_page();
-    window.offset = 1;
-    window.sections = vec![
-        section(ProcessorStateSection::Rows, 5),
-        section(ProcessorStateSection::Header, 2),
-        section(ProcessorStateSection::Accumulators, 6),
-    ];
-    window.runs = vec![
-        run(ProcessorStateSection::Header, 2),
-        run(ProcessorStateSection::Accumulators, 6),
-        run(ProcessorStateSection::Rows, 1),
-    ];
-    let payload = vec![
-        (ProcessorStateSection::Rows, Vec::new()),
-        (
-            ProcessorStateSection::Header,
-            ProcessorStateSection::Header.metadata_fields(),
-        ),
-        (
-            ProcessorStateSection::Accumulators,
-            ProcessorStateSection::Accumulators.metadata_fields(),
-        ),
-    ];
-    let returned = processor_page_rows(&window, &request, &payload)
-        .expect("one retained row and bounded metadata");
-    assert_eq!(returned, vec![1, 2, 6]);
-    let mut counts_only = window.clone();
-    counts_only.offset = 0;
-    counts_only.runs = vec![run(ProcessorStateSection::Header, 2)];
-    assert_refused(&counts_only, &read(0), &[]);
-    window.offset = 2;
-    assert_refused(&window, &request, &payload);
-}
-
-#[test]
-fn a_page_that_disagrees_with_its_read_or_with_its_own_counts_is_refused() {
-    let payload = pending_payload();
-
-    // Its offset falls before the read's resume offset.
-    let mut resumed = read(10);
-    resumed.after = Some((None, 4));
-    assert_refused(&pending_page(), &resumed, &payload);
-
-    // It returns more rows than the read allows.
-    assert_refused(&pending_page(), &read(2), &payload);
-
-    // Its continuation flag, or its offset, contradicts its complete counts.
-    let mut finished = pending_page();
-    finished.more = false;
-    assert_refused(&finished, &read(10), &payload);
-    let mut beyond = pending_page();
-    beyond.counts.rows = 2;
-    beyond.more = false;
-    assert_refused(&beyond, &read(10), &payload);
-
-    // It names more sections than a fixed-layout processor holds.
-    let mut excessive = pending_page();
-    excessive.sections = vec![
-        section(ProcessorStateSection::Pending, 5),
-        section(ProcessorStateSection::Left, 0),
-        section(ProcessorStateSection::Right, 0),
-        section(ProcessorStateSection::Keys, 0),
-    ];
-    let excessive_sections: Vec<(ProcessorStateSection, Vec<SchemaField>)> = vec![
-        (ProcessorStateSection::Pending, Vec::new()),
-        (ProcessorStateSection::Left, Vec::new()),
-        (ProcessorStateSection::Right, Vec::new()),
-        (ProcessorStateSection::Keys, Vec::new()),
-    ];
-    assert_refused(&excessive, &read(10), &excessive_sections);
-
-    // A count-only read accepts no returned row, and a row-returning read expects exactly the
-    // sections the page names.
-    assert_refused(&pending_page(), &read(10), &[]);
-    let sides: Vec<(ProcessorStateSection, Vec<SchemaField>)> = vec![
-        (ProcessorStateSection::Left, Vec::new()),
-        (ProcessorStateSection::Right, Vec::new()),
-    ];
-    assert_refused(&pending_page(), &read(10), &sides);
-
-    // A run names a section the page does not carry, returns no row, or the runs do not add up to
-    // the rows the offset advanced, including by overflowing.
-    let mut foreign = pending_page();
-    foreign.runs = vec![
-        run(ProcessorStateSection::Pending, 2),
-        run(ProcessorStateSection::Left, 1),
-    ];
-    assert_refused(&foreign, &read(10), &payload);
-    let mut empty_run = pending_page();
-    empty_run.runs = vec![
-        run(ProcessorStateSection::Pending, 3),
-        run(ProcessorStateSection::Pending, 0),
-    ];
-    assert_refused(&empty_run, &read(10), &payload);
-    let mut short = pending_page();
-    short.runs = vec![run(ProcessorStateSection::Pending, 2)];
-    assert_refused(&short, &read(10), &payload);
-    let mut overflowing = pending_page();
-    overflowing.runs = vec![
-        run(ProcessorStateSection::Pending, u64::MAX),
-        run(ProcessorStateSection::Pending, 4),
-    ];
-    assert_refused(&overflowing, &read(10), &payload);
-}
-
-fn field(name: &str, ty: ParseAsType) -> SchemaField {
-    SchemaField {
-        name: named::<FieldName>(name),
-        ty,
-        optional: false,
-        sensitive: false,
+    until_it_waits_for_memory(&executor, replying.as_mut()).await;
+    drop(held);
+    let bodies = timeout(PATIENCE, replying)
+        .await
+        .assured("the reply goes on once the node has room")
+        .assured("the class holds four bodies")
+        .assured("the rows are encoded")
+        .assured("no row outgrows a section");
+    assert_eq!(bodies.len(), 4);
+    for body in &bodies {
+        let length = u64::try_from(body.len()).assured("a body in memory fits u64");
+        assert!(length <= NARROW_SECTION, "{length} bytes in one section");
     }
 }
 
-/// The payload fields a reorderer's committed input schema gives its held rows, which a read
-/// expects every row-returning section to declare first.
-fn committed_payload() -> Vec<SchemaField> {
-    vec![
-        field("region", ParseAsType::String),
-        field("sequence", ParseAsType::I64),
+/// Every row a page takes for another node sets aside what its reply needs. Rows that come without
+/// it are a fault of the owner, which it reports instead of sending them.
+#[nervix_primitives::test]
+async fn rows_without_memory_for_their_reply_are_not_sent() {
+    let relay = RecordedRelay::of_texts(Runtime::default(), ["acme"], 100).await;
+    let executor = relay.node.runtime.inspection_executor();
+    let read = relay.node.read(&relay.table, &layout(&text_columns()));
+    let page = relay.node.page(executor, &read).await;
+    let error = stream_state_table_page(executor, Ok(page), u64::MAX)
+        .await
+        .err()
+        .assured("a page for this node itself sets nothing aside for a reply");
+    let cause = error.downcast_ref::<StatePageExchangeError>();
+    assert!(
+        matches!(cause, Some(StatePageExchangeError::Framing)),
+        "{error:?}"
+    );
+}
+
+/// The columns of the rows a test sends without an owner.
+fn numbered_columns() -> [SchemaField; 2] {
+    [
+        column("number", ParseAsType::U64),
+        column("note", ParseAsType::String),
     ]
 }
 
-/// The fields a reorderer owner declares for its held rows: the committed payload fields, then a
-/// column it appends.
-fn declared_fields() -> Vec<SchemaField> {
-    let mut fields = committed_payload();
-    fields.push(field("output", ParseAsType::U32));
-    fields
+/// One row for each of `numbers`, with a text of `bytes` bytes.
+fn numbered(numbers: &[u64], bytes: usize) -> RecordBatch {
+    let notes = numbers.iter().map(|_| "n".repeat(bytes));
+    RecordBatch::try_new(
+        layout(&numbered_columns()),
+        vec![
+            StdArc::new(UInt64Array::from_iter_values(numbers.iter().copied())),
+            StdArc::new(StringArray::from_iter_values(notes)),
+        ],
+    )
+    .assured("the columns are the declared ones")
 }
 
-/// The read's expectation: one held-row section with the committed payload fields.
-fn expected_sections() -> Vec<(ProcessorStateSection, Vec<SchemaField>)> {
-    vec![(ProcessorStateSection::Pending, committed_payload())]
+/// Where the branch of the tenant `name` stands. A reader only compares positions, so any bytes in
+/// the order of the names do.
+fn at(name: &str) -> BranchKeyPosition {
+    BranchKeyPosition::new(name.as_bytes().to_vec())
 }
 
-/// One row of `fields` per sequence, each column in the type its field declares.
-fn held_rows(fields: &[SchemaField], sequences: &[i64]) -> RecordBatch {
-    let mut columns = Vec::<ArrayRef>::with_capacity(fields.len());
-    for field in fields {
-        let column: ArrayRef = match &field.ty {
-            ParseAsType::String => StdArc::new(StringArray::from_iter_values(
-                sequences.iter().map(|sequence| format!("row-{sequence}")),
-            )),
-            ParseAsType::I64 => {
-                StdArc::new(Int64Array::from_iter_values(sequences.iter().copied()))
-            }
-            ParseAsType::U32 => StdArc::new(UInt32Array::from_iter_values(
-                sequences.iter().map(|_| 0_u32),
-            )),
-            other => panic!("the fixture builds no {other:?} column"),
-        };
-        columns.push(column);
+/// The position after the row `sequence` of the tenant `name`.
+fn through(name: &str, sequence: u64) -> StateTableBranchPosition {
+    StateTableBranchPosition {
+        branch: Some(at(name)),
+        rows: StateTableBranchRows::Through(StateTableRowPosition::Sequence(sequence)),
     }
-    RecordBatch::try_new(StdArc::new(SchemaField::arrow_schema(fields)), columns)
-        .assured("every fixture column matches its declared field")
 }
 
-/// The native Arrow body an owner streams for `rows`, with the identity it names it by.
-async fn owner_body(executor: &Executor, rows: RecordBatch) -> (StatePageBody, ChargedBytes) {
-    let rows = RuntimeRecordBatch::from_record_batch(rows.schema(), rows)
-        .assured("the fixture rows are a runtime batch");
-    let body = rows
-        .encode_arrow_snapshot_section(executor)
-        .await
-        .assured("a bounded section encodes");
-    let job = executor
-        .try_reserve(MemoryClass::Bulk, PageReply::DIGEST_JOB_BYTES)
-        .assured("an idle pool admits the digest job");
-    let IdentifiedBody { identity, body, .. } = identified_body(body, job)
-        .await
-        .assured("a resident body is identified");
-    (identity, body)
-}
-
-/// The first page of a reorderer holding five rows that returns `returned` of them in one run,
-/// with its held-row section declaring `fields` and naming `body`.
-fn returning_page(
-    returned: u64,
-    fields: Vec<SchemaField>,
-    body: Option<StatePageBody>,
-) -> ProcessorStatePageDescriptor {
-    let mut page = pending_page();
-    page.offset = returned;
-    page.more = returned < page.counts.rows;
-    page.runs = if returned == 0 {
-        Vec::new()
-    } else {
-        vec![run(ProcessorStateSection::Pending, returned)]
-    };
-    page.sections = vec![ProcessorStateSectionTransfer {
-        section: ProcessorStateSection::Pending,
-        rows: 5,
-        fields,
-        bodies: body.into_iter().collect(),
-    }];
-    page
-}
-
-/// The bytes of the page stream an owner sends for `reply`, as `stream_processor_page` frames it.
-async fn sent_page(
-    executor: &Executor,
-    reply: ProcessorStatePageReply,
-    bodies: &[&[u8]],
-) -> ChargedBytes {
-    sent_reply(executor, reply, bodies).await
-}
-
-/// The bytes of the page stream an owner sends for `reply`, as `stream_processor_page` and
-/// `stream_materialized_page` frame it: the reply's eight-byte little-endian length, its bounded
-/// rkyv bytes, then `bodies` in order.
-async fn sent_reply<R: RkyvMessage>(
-    executor: &Executor,
-    reply: R,
-    bodies: &[&[u8]],
-) -> ChargedBytes {
-    let (header, _header_charge) = reply
-        .encode_rkyv(
-            executor.clone(),
-            PoolClass::Bulk,
-            PoolClass::Bulk.payload_limit(executor),
-        )
-        .await
-        .assured("a bounded reply encodes");
-    let length = u64::try_from(header.len()).assured("a bounded reply length fits u64");
-    let mut stream = length.to_le_bytes().to_vec();
-    stream.extend_from_slice(&header);
-    for body in bodies {
-        stream.extend_from_slice(body);
+/// `rows` rows of the tenant `name`.
+fn run(name: &str, rows: u64) -> StateTableRunTransfer {
+    StateTableRunTransfer {
+        branch: BranchKey::to_remote_key(&Some(tenant(name))),
+        rows,
     }
-    let charge = executor
-        .try_reserve(
-            MemoryClass::Bulk,
-            u64::try_from(stream.len()).assured("a fixture stream length fits u64"),
-        )
-        .assured("the fixture executor admits one small page");
-    ChargedBytes::from_owned(stream, charge)
 }
 
-/// The length of every chunk a test stream delivers: small and uneven, so the reader's reads cross
-/// chunk ends everywhere.
-const TEST_CHUNK: usize = 1000;
-
-/// A page stream as an interconnect stream delivers it: the bytes a sent page holds, in chunks of
-/// [`TEST_CHUNK`] bytes, read in exact lengths across them.
-struct SentChunks {
-    chunks: std::collections::VecDeque<ChargedBytes>,
-    /// The chunk being read, and how much of it was read.
-    current: Option<(ChargedBytes, usize)>,
-    length: u64,
+/// One encoded body, with the identity a descriptor names it by.
+#[derive(Clone)]
+struct SentBody {
+    identity: StatePageBody,
+    bytes: Vec<u8>,
 }
 
-impl SentChunks {
-    fn of(sent: &ChargedBytes) -> Self {
-        let mut chunks = std::collections::VecDeque::new();
-        let mut start = 0;
-        while start < sent.len() {
-            let end = (start + TEST_CHUNK).min(sent.len());
-            chunks.push_back(
-                sent.slice(start, end)
-                    .assured("a chunk lies within its stream"),
-            );
-            start = end;
-        }
+impl SentBody {
+    async fn of(executor: &Executor, rows: RecordBatch) -> Self {
+        let body = RuntimeRecordBatch::from_record_batch(rows.schema(), rows)
+            .assured("the rows have columns a state table can have")
+            .encode_arrow_snapshot_section(executor)
+            .await
+            .assured("a few rows fit one section");
+        let job = executor.charge_nothing(MemoryClass::Bulk);
+        let IdentifiedBody { identity, body, .. } = identified_body(body, job)
+            .await
+            .assured("a body in memory has a digest");
         Self {
-            chunks,
-            current: None,
-            length: u64::try_from(sent.len()).assured("a fixture stream length fits u64"),
+            identity,
+            bytes: body.to_vec(),
         }
     }
 }
 
-impl PageStream for SentChunks {
+/// The bytes of one page stream.
+#[derive(Clone)]
+struct SentBytes {
+    bytes: Vec<u8>,
+    read: usize,
+}
+
+impl SentBytes {
+    fn of(bytes: Vec<u8>) -> Self {
+        Self { bytes, read: 0 }
+    }
+}
+
+impl PageStream for SentBytes {
     fn content_length(&self) -> u64 {
-        self.length
+        u64::try_from(self.bytes.len()).assured("bytes in memory are counted by u64")
     }
 
     async fn read_into(
@@ -531,1360 +619,617 @@ impl PageStream for SentChunks {
         buffer: &mut BudgetedBuffer,
         length: usize,
     ) -> Result<(), Report<StatePageExchangeError>> {
-        let mut left = length;
-        while left > 0 {
-            let (chunk, read) = match self.current.take() {
-                Some(current) => current,
-                None => match self.chunks.pop_front() {
-                    Some(chunk) => (chunk, 0),
-                    None => return Err(Report::new(StatePageExchangeError::Receive)),
-                },
-            };
-            let piece = (chunk.len() - read).min(left);
-            buffer
-                .try_extend_from_slice(&chunk[read..read + piece])
-                .change_context(StatePageExchangeError::Admission)?;
-            left -= piece;
-            if read + piece < chunk.len() {
-                self.current = Some((chunk, read + piece));
-            }
-        }
+        let end = self
+            .read
+            .checked_add(length)
+            .assured("a reader asks for no more than the stream declares");
+        let Some(next) = self.bytes.get(self.read..end) else {
+            return Err(Report::new(StatePageExchangeError::Receive));
+        };
+        buffer
+            .try_extend_from_slice(next)
+            .change_context(StatePageExchangeError::Admission)?;
+        self.read = end;
         Ok(())
     }
 
     async fn ends(&mut self) -> Result<bool, Report<StatePageExchangeError>> {
-        Ok(self.current.is_none() && self.chunks.is_empty())
+        Ok(self.read == self.bytes.len())
     }
 }
 
-/// A read deadline far beyond what any test takes.
-fn far_deadline() -> Instant {
-    Instant::now()
-        .checked_add(std::time::Duration::from_secs(30))
-        .assured("a test deadline is a few seconds away")
+/// A page of a window's rows that a test sends itself: three rows, two of the tenant `acme` and one
+/// of `beta`, until the test changes what the descriptor says or what follows it.
+#[derive(Clone)]
+struct SentPage {
+    descriptor: StateTablePageDescriptor,
+    bodies: Vec<Vec<u8>>,
 }
 
-/// Receives the page stream `sent` holds as a coordinator does, within a far deadline.
-async fn receive_sent(
-    executor: &Executor,
-    sent: &ChargedBytes,
-    request: &ReadProcessorStatePage,
-    payload: &[(ProcessorStateSection, Vec<SchemaField>)],
-) -> Result<Result<ReceivedProcessorPage, StateInspectionRejection>, Report<StatePageExchangeError>>
-{
-    receive_processor_page(
-        executor,
-        SentChunks::of(sent),
+impl SentPage {
+    /// The page, each of its rows with a text of `bytes` bytes.
+    async fn of(executor: &Executor, bytes: usize) -> Self {
+        let body = SentBody::of(executor, numbered(&[4, 9, 1], bytes)).await;
+        Self {
+            descriptor: StateTablePageDescriptor {
+                runs: vec![run("acme", 2), run("beta", 1)],
+                positions: StateTableRowPositions::Sequences(vec![4, 9, 1]),
+                reached: StateTableReach::Branch(through("beta", 1)),
+                bodies: vec![body.identity],
+            },
+            bodies: vec![body.bytes],
+        }
+    }
+
+    /// Lets the page carry `bodies` instead of its own.
+    fn carry(&mut self, bodies: impl IntoIterator<Item = SentBody>) {
+        self.descriptor.bodies.clear();
+        self.bodies.clear();
+        for SentBody { identity, bytes } in bodies {
+            self.descriptor.bodies.push(identity);
+            self.bodies.push(bytes);
+        }
+    }
+
+    /// The identity of the page's one body.
+    fn identity(&mut self) -> &mut StatePageBody {
+        self.descriptor
+            .bodies
+            .first_mut()
+            .assured("a page is made with one body")
+    }
+
+    /// The page as its stream carries it.
+    async fn stream(&self, executor: &Executor) -> SentBytes {
+        framed(executor, Ok(self.descriptor.clone()), &self.bodies).await
+    }
+}
+
+/// A page stream as an owner frames it: the length of the descriptor in eight little-endian bytes,
+/// the descriptor, then the bodies in order.
+async fn framed(executor: &Executor, reply: StateTablePageReply, bodies: &[Vec<u8>]) -> SentBytes {
+    let limit = PoolClass::Bulk.payload_limit(executor);
+    let (descriptor, _charge) = reply
+        .encode_rkyv(executor.clone(), PoolClass::Bulk, limit)
+        .await
+        .assured("the descriptor of a few rows is short");
+    let length = u64::try_from(descriptor.len()).assured("bytes in memory are counted by u64");
+    let mut bytes = length.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&descriptor);
+    for body in bodies {
+        bytes.extend_from_slice(body);
+    }
+    SentBytes::of(bytes)
+}
+
+/// What a node whose memory is `reader` makes of `stream` as the answer to `request`, when it waits
+/// for memory as long as `waits_for`.
+async fn received_by(
+    reader: &Executor,
+    stream: SentBytes,
+    request: &ReadStateTablePage,
+    waits_for: Duration,
+) -> Received {
+    receive_state_table_page(
+        reader,
+        stream,
         request,
-        payload,
-        Some(far_deadline()),
+        &layout(&numbered_columns()),
+        waits_for,
     )
     .await
 }
 
-/// Why the coordinator refused a received page. A page it presents, or reads as an owner's typed
-/// refusal, fails the check.
-#[track_caller]
-fn refusal(
-    received: Result<
-        Result<ReceivedProcessorPage, StateInspectionRejection>,
-        Report<StatePageExchangeError>,
-    >,
-) -> Report<StatePageExchangeError> {
-    match received {
-        Err(error) => error,
-        Ok(Ok(page)) => panic!(
-            "a malformed page was presented with {} returned sections",
-            page.sections.len()
-        ),
-        Ok(Err(reason)) => panic!("a malformed page was read as the owner's refusal {reason:?}"),
-    }
-}
-
-#[nervix_primitives::test]
-async fn a_page_whose_bodies_agree_with_their_descriptor_and_the_read_presents_their_rows() {
-    let executor = Executor::default();
-    let (identity, body) = owner_body(&executor, held_rows(&declared_fields(), &[1, 2, 3])).await;
-    let stream = sent_page(
-        &executor,
-        Ok(returning_page(3, declared_fields(), Some(identity))),
-        &[&body[..]],
-    )
-    .await;
-    let received = receive_sent(&executor, &stream, &read(10), &expected_sections())
-        .await
-        .assured("the page agrees with its descriptor and the read");
-    let Ok(page) = received else {
-        panic!("an owner that returned rows did not refuse the read");
-    };
-    let [section] = page.sections.as_slice() else {
-        panic!("a reorderer page carries its one held-row section");
-    };
-    assert_eq!(
-        (section.section, section.rows, &section.fields),
-        (ProcessorStateSection::Pending, 5, &declared_fields()),
-        "the section keeps its complete count and its declared fields"
-    );
-    let [rows] = section.batches.as_slice() else {
-        panic!("a section that returned rows carries them in its one body");
-    };
-    assert_eq!(
-        rows.column(1).as_primitive::<Int64Type>().values().to_vec(),
-        vec![1, 2, 3],
-        "the rows are the body's rows in the order the owner returned them"
-    );
-
-    // A count-only read, as DESCRIBE makes, expects no section and takes a page that returns no row
-    // with every section's complete count.
-    let counted = sent_page(
-        &executor,
-        Ok(returning_page(0, declared_fields(), None)),
-        &[],
-    )
-    .await;
-    let received = receive_sent(&executor, &counted, &read(0), &[])
-        .await
-        .assured("a page that returns no row agrees with a count-only read");
-    let Ok(page) = received else {
-        panic!("an owner that counted its rows did not refuse the read");
-    };
-    let [section] = page.sections.as_slice() else {
-        panic!("a reorderer page carries its one held-row section");
-    };
-    assert_eq!(
-        (section.rows, section.batches.is_empty()),
-        (5, true),
-        "a count-only page carries the section's complete count and none of its rows"
-    );
-
-    // An owner's typed refusal arrives as that refusal, and carries no body.
-    let refused = sent_page(&executor, Err(StateInspectionRejection::NotReady), &[]).await;
-    let received = receive_sent(&executor, &refused, &read(10), &expected_sections())
-        .await
-        .assured("a refusal is a complete reply");
-    assert!(
-        matches!(received, Err(StateInspectionRejection::NotReady)),
-        "the coordinator reports the owner's refusal as the owner typed it"
-    );
-    let trailing = sent_page(
-        &executor,
-        Err(StateInspectionRejection::NotReady),
-        &[&body[..]],
-    )
-    .await;
-    let error = refusal(receive_sent(&executor, &trailing, &read(10), &expected_sections()).await);
-    assert!(matches!(
-        error.current_context(),
-        StatePageExchangeError::Framing
-    ));
-}
-
-/// A body whose columns or column types disagree with the fields its section declares is refused as
-/// undecodable columns, whatever the descriptor says it returns.
-#[nervix_primitives::test]
-async fn a_body_whose_columns_or_types_disagree_with_its_declared_fields_is_refused() {
-    let executor = Executor::default();
-    let missing_column = committed_payload();
-    let mut wrong_type = declared_fields();
-    wrong_type[1] = field("sequence", ParseAsType::String);
-    let mut extra_column = declared_fields();
-    extra_column.push(field("note", ParseAsType::String));
-    for body_fields in [missing_column, wrong_type, extra_column] {
-        let (identity, body) = owner_body(&executor, held_rows(&body_fields, &[1, 2, 3])).await;
-        let stream = sent_page(
-            &executor,
-            Ok(returning_page(3, declared_fields(), Some(identity))),
-            &[&body[..]],
-        )
-        .await;
-        let error =
-            refusal(receive_sent(&executor, &stream, &read(10), &expected_sections()).await);
-        assert!(
-            matches!(error.current_context(), StatePageExchangeError::Columns),
-            "a body of {body_fields:?} under the declared fields is undecodable, found {error:?}"
+/// The rows of `page`, which arrived in one body.
+fn arrived_rows(page: &StateTablePage) -> &RecordBatch {
+    let [rows] = page.batches.as_slice() else {
+        panic!(
+            "a page of one body arrives in one batch, not {}",
+            page.batches.len()
         );
+    };
+    rows
+}
+
+/// A reader learns where each row stands in its branch, whatever kind of row it is.
+#[nervix_primitives::test]
+async fn every_kind_of_row_arrives_with_its_position() {
+    let executor = Executor::default();
+    let page = SentPage::of(&executor, 1).await;
+    let seen = |digest| SeenKeyPosition {
+        seen_at: Timestamp::from_unix_nanos(7),
+        key: SeenKeyDigest::new([digest; SeenKeyDigest::BYTES]),
+    };
+    let held = |arrival| HeldRowPosition { route: 1, arrival };
+    for (table, positions) in [
+        (
+            section_of(ModelKind::WindowProcessor, ProcessorStateSection::Rows),
+            StateTableRowPositions::Sequences(vec![4, 9, 1]),
+        ),
+        (
+            section_of(
+                ModelKind::WindowProcessor,
+                ProcessorStateSection::Accumulators,
+            ),
+            StateTableRowPositions::Accumulators(vec![0, 1, 0]),
+        ),
+        (
+            section_of(ModelKind::Correlator, ProcessorStateSection::Left),
+            StateTableRowPositions::HeldRecords(vec![3, 8, 2]),
+        ),
+        (
+            section_of(ModelKind::Reorderer, ProcessorStateSection::Pending),
+            StateTableRowPositions::HeldRows(vec![held(5), held(6), held(1)]),
+        ),
+        (
+            section_of(ModelKind::Deduplicator, ProcessorStateSection::Keys),
+            StateTableRowPositions::SeenKeys(vec![seen(0), seen(1), seen(0)]),
+        ),
+    ] {
+        let mut page = page.clone();
+        page.descriptor.positions = positions.clone();
+        let stream = page.stream(&executor).await;
+        let request = ReadStateTablePage {
+            table,
+            ..first_rows()
+        };
+        let arrived = received_by(&executor, stream, &request, PATIENCE)
+            .await
+            .assured("the page agrees with itself and with the read")
+            .assured("the page is no refusal");
+        assert_eq!(row_tenants(&arrived), ["acme", "acme", "beta"]);
+        assert_eq!(arrived.positions, positions);
+        assert_eq!(arrived.reached, page.descriptor.reached);
+        assert_eq!(arrived_rows(&arrived), &numbered(&[4, 9, 1], 1));
     }
 }
 
-/// A body whose rows, identity or bytes disagree with the descriptor, or with the read, is refused
-/// as a framing violation, as is a section that declares fields the read does not expect first.
-#[nervix_primitives::test]
-async fn a_body_whose_rows_identity_or_bounds_disagree_with_the_descriptor_or_the_read_is_refused()
-{
-    let executor = Executor::default();
-    let expected = expected_sections();
-    let (identity, body) = owner_body(&executor, held_rows(&declared_fields(), &[1, 2, 3])).await;
-    let (other_identity, other_body) =
-        owner_body(&executor, held_rows(&declared_fields(), &[4, 5, 6])).await;
-    assert_eq!(
-        body.len(),
-        other_body.len(),
-        "two bodies of the same shape have one length"
-    );
-    let full = || returning_page(3, declared_fields(), Some(identity.clone()));
+/// One way in which a page breaks its contract with the reader.
+struct Breach {
+    name: &'static str,
+    page: SentPage,
+    request: ReadStateTablePage,
+}
 
-    let mut cases = Vec::new();
-    // The body holds fewer, or more, rows than the runs return.
-    cases.push((
-        "fewer rows",
-        sent_page(
-            &executor,
-            Ok(returning_page(4, declared_fields(), Some(identity.clone()))),
-            &[&body[..]],
-        )
-        .await,
-        read(10),
-    ));
-    cases.push((
-        "more rows",
-        sent_page(
-            &executor,
-            Ok(returning_page(2, declared_fields(), Some(identity.clone()))),
-            &[&body[..]],
-        )
-        .await,
-        read(10),
-    ));
-    // The runs return more of the section's rows than the section holds.
-    let mut overdrawn = returning_page(3, declared_fields(), Some(identity.clone()));
-    overdrawn.sections[0].rows = 2;
-    cases.push((
-        "more returned rows than the section holds",
-        sent_page(&executor, Ok(overdrawn), &[&body[..]]).await,
-        read(10),
-    ));
-    // The stream carries other bytes than the digest names.
-    cases.push((
-        "another body's digest",
-        sent_page(
-            &executor,
-            Ok(returning_page(
-                3,
-                declared_fields(),
-                Some(other_identity.clone()),
-            )),
-            &[&body[..]],
-        )
-        .await,
-        read(10),
-    ));
-    // The descriptor names a body longer than the stream holds, or shorter than the body sent.
-    let mut overlong = identity.clone();
-    overlong.bytes += 1;
-    cases.push((
-        "a body beyond the stream",
-        sent_page(
-            &executor,
-            Ok(returning_page(3, declared_fields(), Some(overlong))),
-            &[&body[..]],
-        )
-        .await,
-        read(10),
-    ));
-    let mut short = identity.clone();
-    short.bytes -= 1;
-    cases.push((
-        "a body cut short",
-        sent_page(
-            &executor,
-            Ok(returning_page(3, declared_fields(), Some(short))),
-            &[&body[..]],
-        )
-        .await,
-        read(10),
-    ));
-    // Bytes follow the last body.
-    cases.push((
-        "bytes after the last body",
-        sent_page(&executor, Ok(full()), &[&body[..], &other_body[..]]).await,
-        read(10),
-    ));
-    // The body exceeds the bytes the read allows.
-    let mut bounded = read(10);
-    bounded.max_bytes = u32::try_from(identity.bytes - 1).assured("the fixture body fits u32");
-    cases.push((
-        "a body beyond the read's bytes",
-        sent_page(&executor, Ok(full()), &[&body[..]]).await,
-        bounded,
-    ));
-    // A section that returns rows names no body, or one that returns none names a body.
-    cases.push((
-        "returned rows without a body",
-        sent_page(
-            &executor,
-            Ok(returning_page(3, declared_fields(), None)),
-            &[],
-        )
-        .await,
-        read(10),
-    ));
-    cases.push((
-        "a body without returned rows",
-        sent_page(
-            &executor,
-            Ok(returning_page(0, declared_fields(), Some(identity.clone()))),
-            &[&body[..]],
-        )
-        .await,
-        read(10),
-    ));
-    // The section's bodies hold more rows than its runs return.
-    let mut doubled = full();
-    doubled.sections[0].bodies.push(other_identity.clone());
-    cases.push((
-        "bodies holding more rows than the runs return",
-        sent_page(&executor, Ok(doubled), &[&body[..], &other_body[..]]).await,
-        read(10),
-    ));
-    // The section names more bodies than it returns rows, which every body holds one of at least.
-    let mut crowded = returning_page(1, declared_fields(), Some(identity.clone()));
-    crowded.sections[0].bodies.push(other_identity.clone());
-    cases.push((
-        "more bodies than returned rows",
-        sent_page(&executor, Ok(crowded), &[&body[..], &other_body[..]]).await,
-        read(10),
-    ));
-    // The section's declared fields, with a body that decodes under them, do not begin with the
-    // payload fields the read expects.
-    let mut reordered = declared_fields();
-    reordered.swap(0, 1);
-    let (reordered_identity, reordered_body) =
-        owner_body(&executor, held_rows(&reordered, &[1, 2, 3])).await;
-    cases.push((
-        "fields the read does not expect",
-        sent_page(
-            &executor,
-            Ok(returning_page(3, reordered, Some(reordered_identity))),
-            &[&reordered_body[..]],
-        )
-        .await,
-        read(10),
-    ));
+impl Breach {
+    fn of(name: &'static str, page: &SentPage, change: impl FnOnce(&mut Self)) -> Self {
+        let mut breach = Self {
+            name,
+            page: page.clone(),
+            request: first_retained_rows(),
+        };
+        change(&mut breach);
+        breach
+    }
 
-    for (case, stream, request) in cases {
-        let error = refusal(receive_sent(&executor, &stream, &request, &expected).await);
+    /// Why a reader cannot use the page. It holds nothing of it afterwards.
+    async fn refusal(&self) -> Report<StatePageExchangeError> {
+        let reader = Executor::default();
+        let stream = self.page.stream(&reader).await;
+        let name = self.name;
+        let error = match received_by(&reader, stream, &self.request, PATIENCE).await {
+            Err(error) => error,
+            Ok(Ok(_)) => panic!("{name}: presented as a page"),
+            Ok(Err(reason)) => panic!("{name}: read as the refusal {reason:?} of the owner"),
+        };
+        let held = reader.memory(MemoryClass::Bulk).reserved_bytes;
+        assert_eq!(held, 0, "{name}: a refused page gives its memory back");
+        error
+    }
+
+    async fn assert_framing(self) {
+        let error = self.refusal().await;
         assert!(
             matches!(error.current_context(), StatePageExchangeError::Framing),
-            "{case} is a framing violation, found {error:?}"
+            "{}: {error:?}",
+            self.name
         );
     }
 }
 
-/// The node's bound on one snapshot section, narrowed so a fixture page outgrows it.
-const NARROW_SECTION_BYTES: u64 = 64 * 1024;
-
-/// An executor whose snapshot sections hold at most [`NARROW_SECTION_BYTES`], as a node with a
-/// narrower section bound than the default.
-fn narrow_sections() -> Executor {
-    Executor::new(nervix_execution::ExecutionConfig {
-        limits: nervix_execution::OperationLimits {
-            snapshot_section_bytes: ubyte::ByteUnit::Byte(NARROW_SECTION_BYTES),
-            ..nervix_execution::OperationLimits::default()
-        },
-        ..nervix_execution::ExecutionConfig::default()
-    })
-    .assured("a narrow section bound within the default budgets is valid")
-}
-
-/// One row of `fields` per sequence, like [`held_rows`], whose text columns carry `width` bytes.
-fn wide_rows(fields: &[SchemaField], sequences: &[i64], width: usize) -> RecordBatch {
-    let mut columns = Vec::<ArrayRef>::with_capacity(fields.len());
-    for field in fields {
-        let column: ArrayRef = match &field.ty {
-            ParseAsType::String => StdArc::new(StringArray::from_iter_values(
-                sequences
-                    .iter()
-                    .map(|sequence| format!("{sequence:08}{}", "w".repeat(width))),
-            )),
-            ParseAsType::I64 => {
-                StdArc::new(Int64Array::from_iter_values(sequences.iter().copied()))
+/// A reader uses no page whose descriptor contradicts itself or names more, or other, rows than the
+/// read asked for. A page that comes no further than the read already is would never end it.
+#[nervix_primitives::test]
+async fn a_descriptor_that_disagrees_with_itself_or_the_read_is_refused() {
+    let page = &SentPage::of(&Executor::default(), 1).await;
+    let breaches = [
+        Breach::of("more rows than the read takes", page, |breach| {
+            breach.request.max_rows = NonZeroU64::new(2).assured("two is not zero");
+        }),
+        Breach::of("a branch without rows", page, |breach| {
+            breach.page.descriptor.runs.push(run("zeta", 0));
+        }),
+        Breach::of("two rows of a branch that keeps one", page, |breach| {
+            breach.request.table = first_rows().table;
+            breach.page.descriptor.positions = StateTableRowPositions::OnePerBranch;
+        }),
+        Breach::of("rows of another kind of state", page, |breach| {
+            breach.page.descriptor.positions = StateTableRowPositions::HeldRecords(vec![4, 9, 1]);
+        }),
+        Breach::of("a branch whose rows turn back", page, |breach| {
+            breach.page.descriptor.positions = StateTableRowPositions::Sequences(vec![9, 4, 1]);
+        }),
+        Breach::of("a branch with one row twice", page, |breach| {
+            breach.page.descriptor.positions = StateTableRowPositions::Sequences(vec![4, 4, 1]);
+        }),
+        Breach::of("a row without a position", page, |breach| {
+            breach.page.descriptor.positions = StateTableRowPositions::Sequences(vec![4, 9]);
+        }),
+        Breach::of("a position without a row", page, |breach| {
+            breach.page.descriptor.positions = StateTableRowPositions::Sequences(vec![4, 9, 1, 2]);
+        }),
+        Breach::of("more rows than u64 counts", page, |breach| {
+            breach.request.max_rows = NonZeroU64::MAX;
+            breach.page.descriptor.runs = vec![run("acme", u64::MAX), run("beta", 1)];
+        }),
+        Breach::of("the position the read is at", page, |breach| {
+            breach.request.after = Some(through("beta", 1));
+        }),
+        Breach::of("a position before the read's", page, |breach| {
+            breach.request.after = Some(through("zeta", 0));
+        }),
+        Breach::of(
+            "a position past the last branch asked for",
+            page,
+            |breach| {
+                breach.request.until = Some(at("acme"));
+            },
+        ),
+        Breach::of("a key without a field", page, |breach| {
+            for run in &mut breach.page.descriptor.runs {
+                run.branch = RemoteBranchKey::Direct(Box::default());
             }
-            ParseAsType::U32 => StdArc::new(UInt32Array::from_iter_values(
-                sequences.iter().map(|_| 0_u32),
-            )),
-            other => panic!("the fixture builds no {other:?} column"),
-        };
-        columns.push(column);
+        }),
+    ];
+    for breach in breaches {
+        breach.assert_framing().await;
     }
-    RecordBatch::try_new(StdArc::new(SchemaField::arrow_schema(fields)), columns)
-        .assured("every fixture column matches its declared field")
 }
 
-/// The first and only page of a reorderer holding `held` rows, returning all of them in one run.
-fn whole_page(held: u64) -> ProcessorStatePageDescriptor {
-    let mut page = pending_page();
-    page.counts.rows = held;
-    page.offset = held;
-    page.more = false;
-    page.runs = vec![run(ProcessorStateSection::Pending, held)];
-    page.sections = vec![ProcessorStateSectionTransfer {
-        section: ProcessorStateSection::Pending,
-        rows: held,
-        fields: declared_fields(),
-        bodies: Vec::new(),
-    }];
-    page
-}
-
-/// A section whose rows outgrow one snapshot section reaches the coordinator whole. The owner
-/// carries it in bodies that each stay within the section bound, and the coordinator presents
-/// every row, in the order the owner returned them.
+/// A reader uses no rows but those of the bodies the descriptor names, whole and unchanged, and
+/// takes no more bytes than it asked for.
 #[nervix_primitives::test]
-async fn a_section_beyond_one_snapshot_section_reaches_the_coordinator_whole() {
-    let executor = narrow_sections();
-    let sequences = (1..=48).collect::<Vec<i64>>();
-    let held = u64::try_from(sequences.len()).assured("a fixture row count fits u64");
-    // 48 rows of 4 KiB text are about three times the section bound.
-    let rows = wide_rows(&declared_fields(), &sequences, 4096);
-    let request = read(held);
-    let parts = processor_page_reply(
-        &executor,
-        Ok((
-            whole_page(held),
-            vec![ProcessorPageSection {
-                batches: vec![rows],
-            }],
-        )),
-        u64::from(request.max_bytes),
-        None,
-    )
-    .await
-    .assured("an owner carries a section beyond one snapshot section instead of failing");
-    let PageReplyParts { reply, bodies, .. } = parts;
-    assert!(
-        reply.is_ok(),
-        "an owner refused a page it can carry: {reply:?}"
+async fn bodies_that_disagree_with_their_descriptor_or_the_read_are_refused() {
+    let executor = &Executor::default();
+    let page = &SentPage::of(executor, 1).await;
+    let three = SentBody::of(executor, numbered(&[4, 9, 1], 1)).await;
+    let others = SentBody::of(executor, numbered(&[5, 6, 7], 1)).await;
+    let two = SentBody::of(executor, numbered(&[4, 9], 1)).await;
+    let four = SentBody::of(executor, numbered(&[4, 9, 1, 2], 1)).await;
+    let none = SentBody::of(executor, numbered(&[], 1)).await;
+    assert_eq!(
+        three.bytes.len(),
+        others.bytes.len(),
+        "only the digest tells them apart"
     );
-    assert!(bodies.len() > 1, "the section outgrows one body");
-    for body in &bodies {
-        let length = u64::try_from(body.len()).assured("a bounded body fits u64");
+    let breaches = [
+        Breach::of("fewer rows than the branches have", page, |breach| {
+            breach.page.carry([two.clone()]);
+        }),
+        Breach::of("more rows than the branches have", page, |breach| {
+            breach.page.carry([four]);
+        }),
+        Breach::of("a body without rows", page, |breach| {
+            breach.page.carry([three.clone(), none.clone()]);
+        }),
+        Breach::of("rows without a body", page, |breach| breach.page.carry([])),
+        Breach::of("a body for no rows", page, |breach| {
+            breach.page.carry([none]);
+            breach.page.descriptor.runs.clear();
+            breach.page.descriptor.positions = StateTableRowPositions::Sequences(Vec::new());
+        }),
+        Breach::of("more bodies than rows", page, |breach| {
+            breach.page.carry([two.clone(), two.clone()]);
+            breach.page.descriptor.runs = vec![run("acme", 1)];
+            breach.page.descriptor.positions = StateTableRowPositions::Sequences(vec![4]);
+        }),
+        Breach::of("the digest of other rows", page, |breach| {
+            *breach.page.identity() = others.identity.clone();
+        }),
+        Breach::of("a body longer than what follows", page, |breach| {
+            let identity = breach.page.identity();
+            identity.bytes = identity.bytes.checked_add(1).assured("a body is short");
+        }),
+        Breach::of("a body shorter than what follows", page, |breach| {
+            let identity = breach.page.identity();
+            identity.bytes = identity.bytes.checked_sub(1).assured("a body has bytes");
+        }),
+        Breach::of("a body longer than u64 counts", page, |breach| {
+            breach.page.carry([three.clone(), others.clone()]);
+            breach.page.identity().bytes = u64::MAX;
+        }),
+        Breach::of("bytes after the last body", page, |breach| {
+            breach.page.bodies.push(others.bytes.clone());
+        }),
+        Breach::of("more bytes than the read takes", page, |breach| {
+            let bytes = breach.page.identity().bytes;
+            let fewer = bytes.checked_sub(1).assured("a body has bytes");
+            breach.request.max_bytes = u32::try_from(fewer).assured("a body is short");
+        }),
+    ];
+    for breach in breaches {
+        breach.assert_framing().await;
+    }
+}
+
+/// The rows of a page have exactly the columns this node's own schedule gives the table.
+#[nervix_primitives::test]
+async fn a_body_with_other_columns_than_the_table_is_refused() {
+    let executor = &Executor::default();
+    let page = &SentPage::of(executor, 1).await;
+    let rows = numbered(&[4, 9, 1], 1);
+    let [number, note] = numbered_columns();
+    let fewer = rows.project(&[0]).assured("the rows have a first column");
+    let more = RecordBatch::try_new(
+        layout(&[
+            number.clone(),
+            note.clone(),
+            column("more", ParseAsType::U64),
+        ]),
+        vec![
+            rows.column(0).clone(),
+            rows.column(1).clone(),
+            rows.column(0).clone(),
+        ],
+    )
+    .assured("the columns are the declared ones");
+    let swapped = RecordBatch::try_new(
+        layout(&[
+            column("number", ParseAsType::String),
+            column("note", ParseAsType::U64),
+        ]),
+        vec![rows.column(1).clone(), rows.column(0).clone()],
+    )
+    .assured("the columns are the declared ones");
+    let renamed = RecordBatch::try_new(
+        layout(&[column("other", ParseAsType::U64), note]),
+        rows.columns().to_vec(),
+    )
+    .assured("the columns are the declared ones");
+    for (name, rows) in [
+        ("a missing column", fewer),
+        ("a column too many", more),
+        ("columns of other types", swapped),
+        ("a column of another name", renamed),
+    ] {
+        let body = SentBody::of(executor, rows).await;
+        let breach = Breach::of(name, page, |breach| breach.page.carry([body]));
+        let error = breach.refusal().await;
         assert!(
-            length <= NARROW_SECTION_BYTES,
-            "a body of {length} bytes exceeds the {NARROW_SECTION_BYTES}-byte section bound"
+            matches!(error.current_context(), StatePageExchangeError::Columns),
+            "{name}: {error:?}"
         );
     }
-    let sent = bodies.iter().map(|body| &body[..]).collect::<Vec<_>>();
-    let stream = sent_page(&executor, reply, &sent).await;
-    let received = receive_sent(&executor, &stream, &request, &expected_sections())
-        .await
-        .assured("the coordinator accepts the bodies the owner sent");
-    let Ok(page) = received else {
-        panic!("an owner that returned rows did not refuse the read");
-    };
-    let [section] = page.sections.as_slice() else {
-        panic!("a reorderer page carries its one held-row section");
-    };
-    assert!(
-        section.batches.len() > 1,
-        "the section arrives in the batches its bodies carried"
-    );
-    let mut returned = Vec::new();
-    for batch in &section.batches {
-        returned.extend_from_slice(batch.column(1).as_primitive::<Int64Type>().values());
-    }
-    assert_eq!(
-        returned, sequences,
-        "every row arrives once, in the order the owner returned them"
-    );
 }
 
-/// A row whose own body would exceed the section bound cannot travel, and the owner refuses the
-/// page as too large instead of failing its stream.
+/// Nothing follows an owner's refusal, and a stream that is not framed as a page is no page.
 #[nervix_primitives::test]
-async fn a_row_beyond_one_snapshot_section_is_refused_as_too_large() {
-    let executor = narrow_sections();
-    // One row of twice the section bound.
-    let rows = wide_rows(&declared_fields(), &[1], 128 * 1024);
-    let request = read(1);
-    let PageReplyParts { reply, bodies, .. } = processor_page_reply(
-        &executor,
-        Ok((
-            whole_page(1),
-            vec![ProcessorPageSection {
-                batches: vec![rows],
-            }],
-        )),
-        u64::from(request.max_bytes),
-        None,
-    )
-    .await
-    .assured("an owner answers a row it cannot carry with a typed refusal");
-    assert!(
-        matches!(reply, Err(StateInspectionRejection::ReplyTooLarge)),
-        "a row beyond the section bound is refused as too large, found {reply:?}"
-    );
-    assert!(bodies.is_empty(), "a refused page names no body");
-}
-
-/// A page whose own memory leaves the bulk pool less room than its reply takes is still answered.
-/// Its owner encodes the bodies and the descriptor from what the page set aside for them while
-/// admitting its rows, and never waits for room in the pool, which only that page could free.
-#[nervix_primitives::test]
-async fn a_page_holding_most_of_the_pool_is_answered_without_waiting_for_room() {
-    let executor = Executor::default();
-    let capacity = executor.snapshot().bulk_memory.capacity_bytes;
-    let left = 1024 * 1024;
-    // The page's own memory: all of the bulk pool but one MiB.
-    let held_memory = executor
-        .try_reserve(
-            MemoryClass::Bulk,
-            capacity
-                .checked_sub(left)
-                .assured("the bulk pool holds more than one MiB"),
-        )
-        .assured("an idle pool admits the page's memory");
-    let sequences = (1..=4).collect::<Vec<i64>>();
-    let held = u64::try_from(sequences.len()).assured("a fixture row count fits u64");
-    // Four rows of 1 MiB text: more than the pool has left.
-    let rows = wide_rows(&declared_fields(), &sequences, 1024 * 1024);
-    let PageReply::Remote {
-        descriptor,
-        framing,
-        ..
-    } = PageReply::remote(&executor, u32::MAX)
-    else {
-        panic!("a reply to another node sets memory aside");
-    };
-    // What the page set aside while admitting its rows: the descriptor, and its one section's
-    // rows with their body's framing.
-    let bodies = batch_payload_bytes(&rows)
-        .checked_add(framing)
-        .assured("a fixture page fits u64");
-    let (descriptor_memory, rest) = held_memory
-        .split(descriptor)
-        .assured("the page holds its descriptor's memory");
-    let (body_memory, rest) = rest
-        .split(bodies)
-        .assured("the page holds its bodies' memory");
-    let memory = ProcessorStatePageMemory {
-        _reservation: rest,
-        _windows: Vec::new(),
-        reply: Some(ReplyMemory {
-            descriptor: descriptor_memory,
-            bodies: body_memory,
-            framing,
-        }),
-    };
-    let mut request = read(held);
-    request.max_bytes = 16 * 1024 * 1024;
-    nervix_primitives::time::timeout(
-        std::time::Duration::from_secs(30),
-        stream_processor_page(
-            &executor,
-            Ok((
-                whole_page(held),
-                vec![ProcessorPageSection {
-                    batches: vec![rows],
-                }],
-            )),
-            u64::from(request.max_bytes),
-            Some(memory),
-        ),
-    )
-    .await
-    .assured("the owner answers without waiting for room in the pool")
-    .assured("the page's reply is framed");
-}
-
-/// A page that set nothing aside for its reply draws each body through the page's allowance. A
-/// further body of a split section the share has no room for runs the reply again within a larger
-/// share, which it waits for holding nothing: it never waits while it holds the section's earlier
-/// bodies, never refuses the read, and frames every body once the pool has room.
-#[nervix_primitives::test]
-async fn a_split_section_of_a_page_without_reply_memory_runs_again_within_a_share_that_holds_it() {
-    let executor = narrow_sections();
-    let capacity = executor.snapshot().bulk_memory.capacity_bytes;
-    // Room for the first body, at most one section bound, but not for a second as well.
-    let left = NARROW_SECTION_BYTES + NARROW_SECTION_BYTES / 2;
-    let held_memory = executor
-        .try_reserve(
-            MemoryClass::Bulk,
-            capacity
-                .checked_sub(left)
-                .assured("the bulk pool holds more than a section and a half"),
-        )
-        .assured("an idle pool admits the held memory");
-    let sequences = (1..=48).collect::<Vec<i64>>();
-    let held = u64::try_from(sequences.len()).assured("a fixture row count fits u64");
-    // 48 rows of 4 KiB text travel in four bodies under a 64 KiB section bound.
-    let rows = wide_rows(&declared_fields(), &sequences, 4096);
-    let request = read(held);
-    let rows = &rows;
-    let mut replying =
-        std::pin::pin!(
-            executor.within_allowance(MemoryClass::Bulk, 1, |share| async move {
-                processor_page_reply(
-                    &share,
-                    Ok((
-                        whole_page(held),
-                        vec![ProcessorPageSection {
-                            batches: vec![rows.clone()],
-                        }],
-                    )),
-                    u64::from(request.max_bytes),
-                    None,
-                )
-                .await
-            })
-        );
-    assert!(
-        nervix_primitives::time::timeout(std::time::Duration::from_millis(200), replying.as_mut())
-            .await
-            .is_err(),
-        "the reply waits, holding nothing, for a share that holds its bodies"
-    );
-    drop(held_memory);
-    let PageReplyParts { reply, bodies, .. } =
-        nervix_primitives::time::timeout(std::time::Duration::from_secs(30), replying)
-            .await
-            .assured("the reply is framed once the pool has room")
-            .assured("the pool grants the share")
-            .assured("the owner answers");
-    assert!(reply.is_ok(), "the page is framed, found {reply:?}");
-    assert_eq!(bodies.len(), 4, "the section travels in its four bodies");
-}
-
-/// A page that set nothing aside for its reply never waits for room while it holds a body it
-/// already encoded: the next section's body draws through the page's allowance, and a share
-/// without room for it runs the reply again within a larger share, which it waits for holding
-/// nothing. The page is framed once the pool has room, and the read is never refused.
-#[nervix_primitives::test]
-async fn a_page_without_reply_memory_runs_again_within_a_share_that_holds_its_bodies() {
-    let executor = Executor::default();
-    let capacity = executor.snapshot().bulk_memory.capacity_bytes;
-    // Room for the first section's body, its 1 MiB row and its framing, but not for the second's.
-    let left = 3 * 1024 * 1024 / 2;
-    let held_memory = executor
-        .try_reserve(
-            MemoryClass::Bulk,
-            capacity
-                .checked_sub(left)
-                .assured("the bulk pool holds more than one and a half MiB"),
-        )
-        .assured("an idle pool admits the held memory");
-    let first = wide_rows(&declared_fields(), &[1], 1024 * 1024);
-    let second = wide_rows(&declared_fields(), &[2], 1024 * 1024);
-    // A correlator page returning one row on each side, each side its own section.
-    let mut page = whole_page(2);
-    page.runs = vec![
-        run(ProcessorStateSection::Left, 1),
-        run(ProcessorStateSection::Right, 1),
-    ];
-    page.sections = vec![
-        ProcessorStateSectionTransfer {
-            section: ProcessorStateSection::Left,
-            rows: 1,
-            fields: declared_fields(),
-            bodies: Vec::new(),
-        },
-        ProcessorStateSectionTransfer {
-            section: ProcessorStateSection::Right,
-            rows: 1,
-            fields: declared_fields(),
-            bodies: Vec::new(),
-        },
-    ];
-    let mut request = read(2);
-    // A reply bound that holds both bodies, so only the memory decides.
-    request.max_bytes = 16 * 1024 * 1024;
-    let page = &page;
-    let first = &first;
-    let second = &second;
-    let mut replying =
-        std::pin::pin!(
-            executor.within_allowance(MemoryClass::Bulk, 1, |share| async move {
-                processor_page_reply(
-                    &share,
-                    Ok((
-                        page.clone(),
-                        vec![
-                            ProcessorPageSection {
-                                batches: vec![first.clone()],
-                            },
-                            ProcessorPageSection {
-                                batches: vec![second.clone()],
-                            },
-                        ],
-                    )),
-                    u64::from(request.max_bytes),
-                    None,
-                )
-                .await
-            })
-        );
-    assert!(
-        nervix_primitives::time::timeout(std::time::Duration::from_millis(200), replying.as_mut())
-            .await
-            .is_err(),
-        "the reply waits, holding nothing, for a share that holds both bodies"
-    );
-    drop(held_memory);
-    let PageReplyParts { reply, bodies, .. } =
-        nervix_primitives::time::timeout(std::time::Duration::from_secs(30), replying)
-            .await
-            .assured("the reply is framed once the pool has room")
-            .assured("the pool grants the share")
-            .assured("the owner answers");
-    assert!(reply.is_ok(), "the page is framed, found {reply:?}");
-    assert_eq!(bodies.len(), 2, "each section travels in its body");
-}
-
-/// A page is the owner's answer to a read it has already served, so an owner whose control permit
-/// is held holds the encoding of the page's rows back instead of refusing the read, and frames the
-/// page once the permit frees.
-#[nervix_primitives::test]
-async fn an_owner_frames_a_page_once_the_control_permit_frees_instead_of_refusing_it() {
-    let executor = single_worker_executor();
-    let full = FilledCpuPlace::fill(&executor, CpuSemaphore::Control).await;
-    let mut framing = std::pin::pin!(stream_processor_page(
-        &executor,
-        Ok((
-            returning_page(3, declared_fields(), None),
-            vec![ProcessorPageSection {
-                batches: vec![wide_rows(&declared_fields(), &[1, 2, 3], 256 * 1024)],
-            }],
-        )),
-        u64::MAX,
-        None,
-    ));
-    assert!(
-        framing.as_mut().now_or_never().is_none(),
-        "a held control permit holds the page back"
-    );
-    full.release().await;
-    let framed = framing.await;
-    assert!(
-        framed.is_ok(),
-        "the page is framed once the permit frees: {:?}",
-        framed.err()
-    );
-}
-
-/// A received page carries rows its owner already read, so a coordinator whose control permit is
-/// held holds the decoding of its rows back instead of refusing them, and presents the page once
-/// the permit frees.
-#[nervix_primitives::test]
-async fn a_coordinator_presents_a_received_page_once_the_control_permit_frees_instead_of_refusing_it()
- {
-    let owner = Executor::default();
-    let (stream, request) = wide_page_stream(&owner).await;
-    let coordinator = single_worker_executor();
-    let full = FilledCpuPlace::fill(&coordinator, CpuSemaphore::Control).await;
-    let expected = expected_sections();
-    let mut decoding = std::pin::pin!(receive_sent(&coordinator, &stream, &request, &expected,));
-    assert!(
-        decoding.as_mut().now_or_never().is_none(),
-        "a held control permit holds the received page back"
-    );
-    full.release().await;
-    let received = decoding
-        .await
-        .assured("the page is decoded once the permit frees");
-    let Ok(page) = received else {
-        panic!("an owner that returned rows did not refuse the read");
-    };
-    let [section] = page.sections.as_slice() else {
-        panic!("a reorderer page carries its one held-row section");
-    };
-    let [rows] = section.batches.as_slice() else {
-        panic!("a section of three rows travels in one body");
-    };
-    assert_eq!(
-        rows.column(1).as_primitive::<Int64Type>().values().to_vec(),
-        vec![1, 2, 3],
-        "the rows are the body's rows in the order the owner returned them"
-    );
-}
-
-/// An inspection answers a statement, so it never waits behind the data work whose state it reads:
-/// with every data-path permit held, an owner frames a page of rows larger than an inline job, and
-/// a coordinator presents a received one.
-#[nervix_primitives::test]
-async fn a_page_is_framed_and_presented_while_every_data_path_permit_is_held() {
-    let owner = single_worker_executor();
-    let owner_full = FilledCpuPlace::fill(&owner, CpuSemaphore::DataPath).await;
-    let framed = nervix_primitives::time::timeout(
-        std::time::Duration::from_secs(30),
-        stream_processor_page(
-            &owner,
-            Ok((
-                returning_page(3, declared_fields(), None),
-                vec![ProcessorPageSection {
-                    batches: vec![wide_rows(&declared_fields(), &[1, 2, 3], 256 * 1024)],
-                }],
-            )),
-            u64::MAX,
-            None,
-        ),
-    )
-    .await
-    .assured("the owner frames its page beside held data-path permits");
-    assert!(
-        framed.is_ok(),
-        "the page is framed while every data-path permit is held: {:?}",
-        framed.err()
-    );
-    let (stream, request) = wide_page_stream(&Executor::default()).await;
-    let coordinator = single_worker_executor();
-    let coordinator_full = FilledCpuPlace::fill(&coordinator, CpuSemaphore::DataPath).await;
-    let expected = expected_sections();
-    let received = nervix_primitives::time::timeout(
-        std::time::Duration::from_secs(30),
-        receive_sent(&coordinator, &stream, &request, &expected),
-    )
-    .await
-    .assured("the coordinator decodes the page beside held data-path permits")
-    .assured("the page is decoded");
-    let Ok(page) = received else {
-        panic!("an owner that returned rows did not refuse the read");
-    };
-    let [section] = page.sections.as_slice() else {
-        panic!("a reorderer page carries its one held-row section");
-    };
-    let [rows] = section.batches.as_slice() else {
-        panic!("a section of three rows travels in one body");
-    };
-    assert_eq!(
-        rows.column(1).as_primitive::<Int64Type>().values().to_vec(),
-        vec![1, 2, 3],
-        "the rows are the body's rows in the order the owner returned them"
-    );
-    owner_full.release().await;
-    coordinator_full.release().await;
-}
-
-/// A page of three rows of 256 KiB text as its owner sends it, with the read that asked for it.
-async fn wide_page_stream(owner: &Executor) -> (ChargedBytes, ReadProcessorStatePage) {
-    let rows = wide_rows(&declared_fields(), &[1, 2, 3], 256 * 1024);
-    let (identity, body) = owner_body(owner, rows).await;
-    let stream = sent_page(
-        owner,
-        Ok(returning_page(3, declared_fields(), Some(identity))),
-        &[&body[..]],
-    )
-    .await;
-    let mut request = read(10);
-    request.max_bytes = 16 * 1024 * 1024;
-    (stream, request)
-}
-
-/// A reader holds nothing while it waits for the memory its page takes, so a reader whose bulk
-/// memory is taken waits for room instead of refusing the page, and presents the page once room
-/// frees, with the decoded rows still charged.
-#[nervix_primitives::test]
-async fn a_received_page_waits_for_room_and_is_presented_once_memory_frees() {
-    let owner = Executor::default();
-    let (stream, request) = wide_page_stream(&owner).await;
-    let coordinator = Executor::default();
-    let capacity = coordinator.snapshot().bulk_memory.capacity_bytes;
-    // Every byte of the reader's bulk memory but one KiB, as other reads would hold it.
-    let held = coordinator
-        .try_reserve(
-            MemoryClass::Bulk,
-            capacity
-                .checked_sub(1024)
-                .assured("the bulk pool holds more than one KiB"),
-        )
-        .assured("an idle pool admits the hold");
-    let expected = expected_sections();
-    let mut receiving = std::pin::pin!(receive_sent(&coordinator, &stream, &request, &expected));
-    assert!(
-        receiving.as_mut().now_or_never().is_none(),
-        "a reader without room waits for it instead of refusing the page"
-    );
-    drop(held);
-    let received = receiving
-        .await
-        .assured("the reader receives the page once its memory frees");
-    let Ok(page) = received else {
-        panic!("an owner that returned rows did not refuse the read");
-    };
-    let [section] = page.sections.as_slice() else {
-        panic!("a reorderer page carries its one held-row section");
-    };
-    let [rows] = section.batches.as_slice() else {
-        panic!("three rows of 256 KiB travel in one body");
-    };
-    assert_eq!(
-        rows.column(1).as_primitive::<Int64Type>().values().to_vec(),
-        vec![1, 2, 3],
-        "the rows are the body's rows in the order the owner returned them"
-    );
-    assert!(
-        page.memory.is_some(),
-        "the decoded rows keep their charge until they are presented"
-    );
-}
-
-/// A reader that finds no room for its page before the read's deadline goes without the page with
-/// the typed deadline refusal.
-#[nervix_primitives::test]
-async fn a_received_page_without_room_before_its_deadline_is_refused_as_deadline() {
-    let owner = Executor::default();
-    let (stream, request) = wide_page_stream(&owner).await;
-    let coordinator = Executor::default();
-    let capacity = coordinator.snapshot().bulk_memory.capacity_bytes;
-    let held = coordinator
-        .try_reserve(
-            MemoryClass::Bulk,
-            capacity
-                .checked_sub(1024)
-                .assured("the bulk pool holds more than one KiB"),
-        )
-        .assured("an idle pool admits the hold");
-    let deadline = Instant::now()
-        .checked_add(std::time::Duration::from_millis(100))
-        .assured("a test deadline is a moment away");
-    let received = receive_processor_page(
-        &coordinator,
-        SentChunks::of(&stream),
-        &request,
-        &expected_sections(),
-        Some(deadline),
-    )
-    .await
-    .assured("the reader answers once its deadline passes");
-    assert!(
-        matches!(received, Err(StateInspectionRejection::Deadline)),
-        "a reader without room by its deadline refuses the page as a deadline, found {:?}",
-        received.err()
-    );
-    drop(held);
-}
-
-/// A page whose bodies and their decoding together exceed what the reader's whole bulk class could
-/// ever hold is refused at once as too large, instead of waiting for room that can never exist.
-#[nervix_primitives::test]
-async fn a_received_page_the_reader_could_never_hold_is_refused_at_once_as_too_large() {
-    let owner = narrow_sections();
-    let sequences = (1..=128).collect::<Vec<i64>>();
-    let held = u64::try_from(sequences.len()).assured("a fixture row count fits u64");
-    // 128 rows of 4 KiB text, about 512 KiB in bodies within a 64 KiB section bound.
-    let rows = wide_rows(&declared_fields(), &sequences, 4096);
-    let mut request = read(held);
-    request.max_bytes = 16 * 1024 * 1024;
-    let PageReplyParts { reply, bodies, .. } = processor_page_reply(
-        &owner,
-        Ok((
-            whole_page(held),
-            vec![ProcessorPageSection {
-                batches: vec![rows],
-            }],
-        )),
-        u64::from(request.max_bytes),
-        None,
-    )
-    .await
-    .assured("the owner carries the rows in bounded bodies");
-    let sent = bodies.iter().map(|body| &body[..]).collect::<Vec<_>>();
-    let stream = sent_page(&owner, reply, &sent).await;
-    // A reader whose whole bulk class is the least an executor with the same section bound
-    // accepts: one section and the chunk it moves.
-    let limits = nervix_execution::OperationLimits {
-        snapshot_section_bytes: ubyte::ByteUnit::Byte(NARROW_SECTION_BYTES),
-        ..nervix_execution::OperationLimits::default()
-    };
-    let bulk = limits
-        .snapshot_section_operation_bytes()
-        .assured("a narrow section's operation fits u64");
-    let defaults = nervix_execution::ExecutionConfig::default();
-    let coordinator = Executor::new(nervix_execution::ExecutionConfig {
-        limits,
-        budgets: nervix_execution::MemoryBudgets {
-            bulk: ubyte::ByteUnit::Byte(bulk),
-            ..defaults.budgets
-        },
-        ..defaults
-    })
-    .assured("the least bulk class the section bound admits is valid");
-    let schema = SchemaField::arrow_schema(&declared_fields());
-    let mut need = 0_u64;
-    for body in &bodies {
-        let encoded = u64::try_from(body.len()).assured("a body length fits u64");
-        let decoding = RuntimeRecordBatch::snapshot_section_decoding(&schema, encoded)
-            .assured("a fixture body's decoding is counted");
-        need += encoded
-            + decoding
-                .total()
-                .assured("a fixture body's decoding fits u64");
-    }
-    assert!(
-        need > bulk,
-        "the fixture page takes {need} bytes, which the {bulk}-byte class could hold"
-    );
-    let refused = nervix_primitives::time::timeout(
-        std::time::Duration::from_secs(30),
-        receive_sent(&coordinator, &stream, &request, &expected_sections()),
-    )
-    .await
-    .assured("the reader refuses at once instead of waiting")
-    .assured("the reader answers");
-    assert!(
-        matches!(refused, Err(StateInspectionRejection::ReplyTooLarge)),
-        "a page no reader of this size could hold is too large, found {:?}",
-        refused.err()
-    );
-}
-
-/// A materialized relay generation with one record in each tenant's branch, in order, each record
-/// a sequence and `payload` bytes of text.
-fn tenant_generation(tenants: &[&str], payload: usize) -> MaterializedGeneration {
-    let mut records = Vec::with_capacity(tenants.len());
-    for (index, tenant) in tenants.iter().enumerate() {
-        let sequence = i64::try_from(index).assured("a fixture holds few records");
-        let row = crate::runtime_schema::test_runtime_row([
-            (
-                "seq".to_string(),
-                crate::runtime_schema::RuntimeValue::I64(sequence),
-            ),
-            (
-                "payload".to_string(),
-                crate::runtime_schema::RuntimeValue::String("p".repeat(payload)),
-            ),
-        ]);
-        let branch = crate::runtime::BranchKey::from_fields([(
-            FieldName::try_from("tenant".to_string()).assured("a fixture field name is valid"),
-            crate::runtime_schema::RuntimeValue::String((*tenant).to_string()),
-        )])
-        .assured("a one-field branch key is well formed");
-        records.push(MaterializedGenerationRecord {
-            _identity: None,
-            branch: Some(branch),
-            row,
-        });
-    }
-    let schema = records[0].row.arrow_schema();
-    MaterializedGeneration::new(7, 3, 5, schema, records)
-}
-
-/// The schema a materialized page of `generation` decodes against.
-fn generation_schema(generation: &MaterializedGeneration) -> StdArc<arrow_schema::Schema> {
-    generation.records()[0].row.arrow_schema()
-}
-
-/// A materialized relay page that returns every one of `generation`'s records, as its owner
-/// describes it.
-fn materialized_descriptor(generation: &MaterializedGeneration) -> MaterializedStatePageDescriptor {
-    let records =
-        u64::try_from(generation.records().len()).assured("a fixture record count fits u64");
-    let last_branch = match generation.records().last() {
-        Some(record) => record.branch.as_ref().map(|branch| branch.fingerprint()),
-        None => None,
-    };
-    MaterializedStatePageDescriptor {
-        origin: StateInspectionOrigin {
-            node: owner(),
-            fingerprint: [1; 32],
-            generation: generation.branch_generation(),
-            revision: generation.revision(),
-            stage: StateInspectionStage::Live,
-        },
-        fence: generation.fence(),
-        counts: StateInspectionCounts {
-            branches: records,
-            rows: records,
-            bytes: 64,
-            resident_memory: None,
-        },
-        offset: records,
-        last_branch,
-        more: false,
-    }
-}
-
-/// A first read of a materialized relay that returns up to `max_rows` of its records.
-fn materialized_read(max_rows: u64) -> ReadMaterializedStatePage {
-    ReadMaterializedStatePage {
-        domain: named("orders"),
-        relay: named("events"),
-        unit: Unit::SINGLE,
-        control_revision: 1,
-        schema: SchemaFingerprint::from_digest([7; 32]),
-        selection: StateInspectionBranchSelection::All,
-        after: None,
-        max_rows,
-        max_bytes: 16 * 1024 * 1024,
-        remaining: None,
-        target: owner(),
-    }
-}
-
-/// A materialized page as its owner sends it, with the read that asked for it and the layout of
-/// the container it carries.
-struct SentMaterializedPage {
-    stream: ChargedBytes,
-    request: ReadMaterializedStatePage,
-    layout: SealedContainerLayout,
-    /// The length of the container the page carries.
-    container: u64,
-}
-
-/// The page stream an owner sends for a first page returning every record of `generation`, with
-/// `declare` applied to the layout its descriptor names.
-async fn materialized_stream_declaring(
-    owner: &Executor,
-    generation: &MaterializedGeneration,
-    declare: impl FnOnce(&mut Vec<MaterializedStatePageGroup>),
-) -> SentMaterializedPage {
-    let container = generation
-        .encode_resident_container(owner)
-        .await
-        .assured("a bounded generation encodes");
-    let layout = container.layout;
-    let mut groups = layout
-        .groups
-        .iter()
-        .map(MaterializedStatePageGroup::from)
-        .collect::<Vec<_>>();
-    declare(&mut groups);
-    let job = owner
-        .try_reserve(MemoryClass::Bulk, PageReply::DIGEST_JOB_BYTES)
-        .assured("an idle pool admits the digest job");
-    let IdentifiedBody { identity, body, .. } = identified_body(container.bytes, job)
-        .await
-        .assured("a resident container is identified");
-    let reply: MaterializedStatePageReply = Ok(MaterializedStatePageTransfer {
-        page: materialized_descriptor(generation),
-        body: Some(MaterializedStatePageBody {
-            identity,
-            records: layout.records,
-            groups,
-        }),
+async fn a_stream_that_is_no_page_is_refused() {
+    let executor = &Executor::default();
+    let mut request = first_retained_rows();
+    request.max_bytes = 1024;
+    let mut cut_short = SentPage::of(executor, 1).await.stream(executor).await.bytes;
+    cut_short.truncate(16);
+    let refused = Err(StateInspectionRejection::NotReady.into());
+    let refusal_with_a_body = framed(executor, refused, &[vec![1]]).await.bytes;
+    // The read was planned by that very state, so it cannot be the one that outdates the plan.
+    let outdated_by_its_own_state = Err(StateTablePageRefusal::Superseded {
+        revision: request.control_revision,
     });
-    let container = u64::try_from(body.len()).assured("a fixture container's length fits u64");
-    let stream = sent_reply(owner, reply, &[&body[..]]).await;
-    SentMaterializedPage {
-        stream,
-        request: materialized_read(layout.records),
-        layout,
-        container,
-    }
-}
+    let superseded_by_its_own_state = framed(executor, outdated_by_its_own_state, &[]).await.bytes;
 
-/// The page stream an owner sends for a first page returning every record of `generation`.
-async fn materialized_stream(
-    owner: &Executor,
-    generation: &MaterializedGeneration,
-) -> SentMaterializedPage {
-    materialized_stream_declaring(owner, generation, |_| {}).await
-}
+    let bound = PoolClass::Bulk.payload_limit(executor);
+    let past_bound = bound
+        .checked_add(1)
+        .assured("the bound of a message is far below u64");
+    let bound = usize::try_from(bound).assured("the bound of a message fits memory");
+    let mut long_descriptor = past_bound.to_le_bytes().to_vec();
+    let framed_length = bound
+        .checked_add(9)
+        .assured("the bound of a message fits memory");
+    long_descriptor.resize(framed_length, 0);
+    let too_many = framed_length
+        .checked_add(1024)
+        .assured("the bound of a message fits memory");
 
-/// Every byte of `executor`'s bulk memory but one KiB, as other reads would hold it: room for a
-/// page's descriptor, not for opening its container.
-fn hold_all_but_a_kibibyte(executor: &Executor) -> Reservation {
-    let capacity = executor.snapshot().bulk_memory.capacity_bytes;
-    executor
-        .try_reserve(
-            MemoryClass::Bulk,
-            capacity
-                .checked_sub(1024)
-                .assured("the bulk pool holds more than one KiB"),
-        )
-        .assured("an idle pool admits the hold")
-}
-
-/// A materialized page's reader holds nothing while it waits for the memory the page takes, so a
-/// reader whose bulk memory is taken waits for room instead of refusing the page, and presents the
-/// page once room frees. The opened rows keep their share of the read's memory until they are
-/// presented, and nothing else stays charged.
-#[nervix_primitives::test]
-async fn a_received_materialized_page_waits_for_room_and_is_presented_once_memory_frees() {
-    let owner = Executor::default();
-    let generation = tenant_generation(&["alpha", "beta"], 1024);
-    let schema = generation_schema(&generation);
-    let sent = materialized_stream(&owner, &generation).await;
-    let coordinator = Executor::default();
-    let held = hold_all_but_a_kibibyte(&coordinator);
-    let mut receiving = std::pin::pin!(receive_materialized_page(
-        &coordinator,
-        SentChunks::of(&sent.stream),
-        &schema,
-        &sent.request,
-        Some(far_deadline()),
-    ));
-    let early =
-        nervix_primitives::time::timeout(std::time::Duration::from_millis(200), receiving.as_mut())
-            .await;
-    assert!(
-        early.is_err(),
-        "a reader without room waits for it instead of answering"
-    );
-    drop(held);
-    let received = receiving
-        .await
-        .assured("the reader receives the page once its memory frees");
-    let Ok(page) = received else {
-        panic!("an owner that returned rows did not refuse the read");
-    };
-    assert_eq!(page.len(), generation.records().len());
-    for (index, expected) in generation.records().iter().enumerate() {
-        let record = page
-            .record(index)
-            .assured("the page holds every returned record");
-        assert_eq!(
-            record.branch, expected.branch,
-            "record {index} keeps its branch"
-        );
-        assert_eq!(
-            record.row.value_at(0).assured("the sequence loads"),
-            expected.row.value_at(0).assured("the sequence loads"),
-            "record {index} keeps its sequence"
-        );
-    }
-    assert!(
-        coordinator.snapshot().bulk_memory.reserved_bytes > 0,
-        "the opened rows keep their share of the read's memory until they are presented"
-    );
-    drop(page);
-    assert_eq!(
-        coordinator.snapshot().bulk_memory.reserved_bytes,
-        0,
-        "presenting the rows gives back everything the read admitted"
-    );
-}
-
-/// A reader that finds no room for a materialized page before the read's deadline goes without
-/// the page with the typed deadline refusal.
-#[nervix_primitives::test]
-async fn a_received_materialized_page_without_room_before_its_deadline_is_refused_as_deadline() {
-    let owner = Executor::default();
-    let generation = tenant_generation(&["alpha", "beta"], 1024);
-    let schema = generation_schema(&generation);
-    let sent = materialized_stream(&owner, &generation).await;
-    let coordinator = Executor::default();
-    let held = hold_all_but_a_kibibyte(&coordinator);
-    let deadline = Instant::now()
-        .checked_add(std::time::Duration::from_millis(100))
-        .assured("a test deadline is a moment away");
-    let received = receive_materialized_page(
-        &coordinator,
-        SentChunks::of(&sent.stream),
-        &schema,
-        &sent.request,
-        Some(deadline),
-    )
-    .await
-    .assured("the reader answers once its deadline passes");
-    assert!(
-        matches!(received, Err(StateInspectionRejection::Deadline)),
-        "a reader without room by its deadline refuses the page as a deadline, found {:?}",
-        received.err()
-    );
-    drop(held);
-    assert_eq!(
-        coordinator.snapshot().bulk_memory.reserved_bytes,
-        0,
-        "a refused read holds nothing"
-    );
-}
-
-/// Operation limits whose sections and identity records hold at most `bytes`.
-fn sections_of(bytes: u64) -> nervix_execution::OperationLimits {
-    nervix_execution::OperationLimits {
-        snapshot_section_bytes: ubyte::ByteUnit::Byte(bytes),
-        snapshot_record_bytes: ubyte::ByteUnit::Byte(bytes),
-        ..nervix_execution::OperationLimits::default()
-    }
-}
-
-/// A materialized page whose container and its opening together exceed what the reader's whole
-/// bulk class could ever hold is refused at once as too large, instead of waiting for room that
-/// can never exist.
-#[nervix_primitives::test]
-async fn a_received_materialized_page_the_reader_could_never_hold_is_refused_at_once_as_too_large()
-{
-    // The owner seals in sections of half the reader's bound, so every section it writes is one
-    // the reader may open.
-    let owner = Executor::new(nervix_execution::ExecutionConfig {
-        limits: sections_of(NARROW_SECTION_BYTES / 2),
-        ..nervix_execution::ExecutionConfig::default()
-    })
-    .assured("narrow sections within the default budgets are valid");
-    // A reader whose whole bulk class is the least its section bound accepts: one section and the
-    // chunk it moves.
-    let limits = sections_of(NARROW_SECTION_BYTES);
-    let bulk = limits
-        .snapshot_section_operation_bytes()
-        .assured("a narrow section's operation fits u64");
-    let defaults = nervix_execution::ExecutionConfig::default();
-    let coordinator = Executor::new(nervix_execution::ExecutionConfig {
-        limits,
-        budgets: nervix_execution::MemoryBudgets {
-            bulk: ubyte::ByteUnit::Byte(bulk),
-            ..defaults.budgets
-        },
-        ..defaults
-    })
-    .assured("the least bulk class the section bound admits is valid");
-    // Sixteen records of 16 KiB text: about 256 KiB of columns in narrow groups.
-    let tenants = [
-        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
-    ];
-    let generation = tenant_generation(&tenants, 16 * 1024);
-    let schema = generation_schema(&generation);
-    let sent = materialized_stream(&owner, &generation).await;
-    let container = sent.container;
-    let opening = sent
-        .layout
-        .relay_opening(&coordinator, &schema)
-        .assured("every section the owner wrote fits the reader's bounds")
-        .need()
-        .assured("the opening's parts add up within u64");
-    assert!(
-        container + opening > bulk,
-        "the fixture page takes {} bytes, which the {bulk}-byte class could hold",
-        container + opening
-    );
-    let refused = nervix_primitives::time::timeout(
-        std::time::Duration::from_secs(30),
-        receive_materialized_page(
-            &coordinator,
-            SentChunks::of(&sent.stream),
-            &schema,
-            &sent.request,
-            Some(far_deadline()),
+    for (name, bytes) in [
+        ("fewer bytes than a length", vec![0; 7]),
+        ("a descriptor cut short", cut_short),
+        ("a descriptor longer than a message", long_descriptor),
+        (
+            "more bytes than a descriptor and the bodies asked for",
+            vec![0; too_many],
         ),
-    )
-    .await
-    .assured("the reader refuses at once instead of waiting")
-    .assured("the reader answers");
+        ("a refusal with a body", refusal_with_a_body),
+        (
+            "a plan outdated by the state it was made by",
+            superseded_by_its_own_state,
+        ),
+    ] {
+        let error = received_by(executor, SentBytes::of(bytes), &request, PATIENCE)
+            .await
+            .err()
+            .assured("the stream holds no page");
+        assert!(
+            matches!(error.current_context(), StatePageExchangeError::Framing),
+            "{name}: {error:?}"
+        );
+    }
+
+    let mut noise = 16_u64.to_le_bytes().to_vec();
+    noise.extend_from_slice(&[0xff; 16]);
+    let error = received_by(executor, SentBytes::of(noise), &request, PATIENCE)
+        .await
+        .err()
+        .assured("the stream holds no page");
     assert!(
-        matches!(refused, Err(StateInspectionRejection::ReplyTooLarge)),
-        "a page no reader of this size could hold is too large, found {:?}",
-        refused.err()
+        matches!(error.current_context(), StatePageExchangeError::Descriptor),
+        "{error:?}"
     );
 }
 
-/// A container that differs from the layout its descriptor names is refused before any row is
-/// presented, even when it has the declared length and digest, and the refused read holds nothing.
+/// Runs `work` until it waits for room in the bulk memory of `executor`. The first in line takes
+/// whatever is free while it waits.
+async fn until_it_waits_for_memory(executor: &Executor, mut work: Pin<&mut impl Future>) {
+    for _ in 0..1024 {
+        nervix_primitives::task::consume_budget().await;
+        let polled = futures_util::poll!(work.as_mut());
+        assert!(
+            polled.is_pending(),
+            "the work ended without the memory it needs"
+        );
+        if executor.memory(MemoryClass::Bulk).available_bytes() == 0 {
+            return;
+        }
+        nervix_primitives::task::yield_now().await;
+    }
+    panic!("the work never came to wait for memory");
+}
+
+/// The bytes of a text that make a page larger than what a task encodes or decodes itself.
+const LONG_TEXT: usize = 256 * 1024;
+
+/// Room for the descriptor of a few rows, but not for a page of long texts.
+const DESCRIPTOR_ROOM: u64 = 64 * 1024;
+
+/// A page is the answer to a read its owner has already served, so a busy control permit holds the
+/// page back and refuses nothing.
 #[nervix_primitives::test]
-async fn a_materialized_page_whose_container_differs_from_its_declared_layout_is_refused() {
-    let owner = Executor::default();
-    let generation = tenant_generation(&["alpha", "beta"], 1024);
-    let schema = generation_schema(&generation);
-    // One byte moves from the group's columns to its identities: the same length, another layout.
-    let sent = materialized_stream_declaring(&owner, &generation, |groups| {
-        let group = groups.first_mut().assured("a page container holds a group");
-        group.identities += 1;
-        group.columns -= 1;
-    })
-    .await;
-    let coordinator = Executor::default();
-    let refused = receive_materialized_page(
-        &coordinator,
-        SentChunks::of(&sent.stream),
-        &schema,
-        &sent.request,
-        Some(far_deadline()),
-    )
-    .await;
+async fn an_owner_waits_for_the_control_permit_to_send_a_page() {
+    let owner = single_worker_executor();
+    let reader = Executor::default();
+    let carried = CarriedRelay::of_texts(owner.clone(), reader, ["acme", "beta"], LONG_TEXT).await;
+    let page = carried.page(&first_rows(), None).await;
+    let full = FilledCpuPlace::fill(&owner, CpuSemaphore::Control).await;
+    let mut sending = pin!(stream_state_table_page(&owner, Ok(page), u64::MAX));
+    until_it_waits_for_the_permit(&owner, sending.as_mut()).await;
+    full.release().await;
+    let sent = timeout(PATIENCE, sending)
+        .await
+        .assured("the page is sent once the permit is free");
+    assert!(sent.is_ok(), "the owner refuses no page it has read");
+    carried.close().await;
+}
+
+/// The rows of a received page were already read, so a busy control permit holds them back and
+/// refuses nothing.
+#[nervix_primitives::test]
+async fn a_reader_waits_for_the_control_permit_to_decode_a_page() {
+    let page = SentPage::of(&Executor::default(), LONG_TEXT).await;
+    let reader = single_worker_executor();
+    let stream = page.stream(&reader).await;
+    let request = first_retained_rows();
+    let full = FilledCpuPlace::fill(&reader, CpuSemaphore::Control).await;
+    // The answer is there, so the reader waits for the permit even when it waits for no memory.
+    let mut receiving = pin!(received_by(&reader, stream, &request, Duration::ZERO));
+    until_it_waits_for_the_permit(&reader, receiving.as_mut()).await;
+    full.release().await;
+    let arrived = timeout(PATIENCE, receiving)
+        .await
+        .assured("the page is decoded once the permit is free")
+        .assured("the page agrees with the read")
+        .assured("the page is no refusal");
+    assert_eq!(arrived_rows(&arrived), &numbered(&[4, 9, 1], LONG_TEXT));
+}
+
+/// A read answers a statement. It never waits behind the data work whose state it reads.
+#[nervix_primitives::test]
+async fn a_page_is_read_sent_and_received_while_every_data_path_permit_is_held() {
+    let owner = single_worker_executor();
+    let reader = single_worker_executor();
+    let tenants = ["acme", "beta"];
+    let carried = CarriedRelay::of_texts(owner.clone(), reader.clone(), tenants, LONG_TEXT).await;
+    let busy_owner = FilledCpuPlace::fill(&owner, CpuSemaphore::DataPath).await;
+    let busy_reader = FilledCpuPlace::fill(&reader, CpuSemaphore::DataPath).await;
+    let request = first_rows();
+    let page = timeout(PATIENCE, carried.page(&request, None))
+        .await
+        .assured("a page is read beside held data-path permits");
+    let arrived = carried
+        .carry(&request, Ok(page))
+        .await
+        .assured("the page is no refusal");
+    assert_eq!(row_tenants(&arrived), tenants);
+    busy_owner.release().await;
+    busy_reader.release().await;
+    carried.close().await;
+}
+
+/// A reader without room for a page waits for it. It holds nothing meanwhile, so whatever frees the
+/// memory can always go on.
+#[nervix_primitives::test]
+async fn a_reader_without_room_waits_and_then_presents_the_page() {
+    let page = SentPage::of(&Executor::default(), LONG_TEXT).await;
+    let reader = Executor::default();
+    let stream = page.stream(&reader).await;
+    let request = first_retained_rows();
+    let held = hold_all_but(&reader, MemoryClass::Bulk, DESCRIPTOR_ROOM);
+    let mut receiving = pin!(received_by(&reader, stream, &request, PATIENCE));
+    until_it_waits_for_memory(&reader, receiving.as_mut()).await;
+    drop(held);
+    let arrived = timeout(PATIENCE, receiving)
+        .await
+        .assured("the page is received once the reader has room")
+        .assured("the page agrees with the read")
+        .assured("the page is no refusal");
+    assert_eq!(arrived_rows(&arrived), &numbered(&[4, 9, 1], LONG_TEXT));
     assert!(
-        matches!(&refused, Err(error) if matches!(error.current_context(), StatePageExchangeError::Columns)),
-        "a container that differs from its declared layout is refused as unreadable"
+        arrived.memory.is_some(),
+        "the rows stay charged until they are presented"
     );
+}
+
+/// A reader waits for memory as long as its read allows and no longer, for the descriptor and again
+/// for the bodies. The time begins with the wait: the owner may have looked for rows until the
+/// reader's own time was over, and what it found would be lost for memory that others hold only for
+/// a moment.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_reader_waits_for_memory_as_long_as_its_read_allows() {
+    const ALLOWED: Duration = Duration::from_secs(10);
+    let page = SentPage::of(&Executor::default(), LONG_TEXT).await;
+    let reader = Executor::default();
+    let stream = page.stream(&reader).await;
+    let request = first_retained_rows();
+    for room in [0, DESCRIPTOR_ROOM] {
+        let held = hold_all_but(&reader, MemoryClass::Bulk, room);
+        let asked_at = Instant::now();
+        let refused = received_by(&reader, stream.clone(), &request, ALLOWED)
+            .await
+            .assured("the page agrees with the read");
+        assert_eq!(
+            refused.err(),
+            Some(StateInspectionRejection::Deadline.into())
+        );
+        assert_eq!(asked_at.elapsed(), ALLOWED);
+        let free = reader.memory(MemoryClass::Bulk).available_bytes();
+        assert_eq!(
+            free, room,
+            "a read that goes without its page holds nothing"
+        );
+        drop(held);
+    }
+    let arrived = received_by(&reader, stream, &request, Duration::ZERO)
+        .await
+        .assured("the page agrees with the read")
+        .assured("a page that finds its room at once needs no time to wait");
+    assert_eq!(row_tenants(&arrived), ["acme", "acme", "beta"]);
+}
+
+/// A page that takes more than all the memory a reader could ever have is refused at once, also
+/// while other reads hold some of it.
+#[nervix_primitives::test]
+async fn a_page_the_reader_could_never_hold_is_refused_at_once() {
+    let page = SentPage::of(&Executor::default(), LONG_TEXT).await;
+    let reader = small_bulk_executor();
+    let stream = page.stream(&reader).await;
+    let _held = hold_all_but(&reader, MemoryClass::Bulk, DESCRIPTOR_ROOM);
+    let request = first_retained_rows();
+    let refused = timeout(PATIENCE, received_by(&reader, stream, &request, PATIENCE))
+        .await
+        .assured("the reader does not wait for room it never has")
+        .assured("the page agrees with the read");
     assert_eq!(
-        coordinator.snapshot().bulk_memory.reserved_bytes,
-        0,
-        "a refused read holds nothing"
+        refused.err(),
+        Some(StateInspectionRejection::ReplyTooLarge.into())
     );
 }

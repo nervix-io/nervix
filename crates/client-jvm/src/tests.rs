@@ -15,7 +15,9 @@ static VM: OnceLock<JavaVM> = OnceLock::new();
 #[path = "../../../tests/common/native_inspection.rs"]
 mod inspection_fixture;
 
+mod cluster_status;
 mod command_reports;
+mod state_change;
 
 fn inspection_object<'local>(
     env: &mut Env<'local>,
@@ -29,6 +31,64 @@ fn inspection_object<'local>(
         jni_sig!("(J)V"),
         &[JValue::Long(handle)],
     )
+}
+
+#[test]
+fn a_wire_row_result_reaches_the_jvm_as_a_typed_submission() {
+    use nervix_client_core::{
+        ProducerOutcome,
+        wire::{
+            Reply, ReplyBody, ServerMessage, SessionLimits, SubmissionRowsAssembly, VerifiedFrame,
+        },
+    };
+    use nervix_client_host::SubmissionOutcome;
+    use nervix_primitives::sync::Arc;
+
+    let frame = VerifiedFrame::verify(
+        bytes::Bytes::from_static(include_bytes!(
+            "../../client-wire/conformance/server_submission_rows.nxsm"
+        )),
+        &SessionLimits::DEFAULT,
+    )
+    .assured("the current corpus contains a verified producer reply");
+    let ServerMessage::Reply(Reply {
+        body: ReplyBody::SubmissionRowsPart(part),
+        ..
+    }) = ServerMessage::decode(&frame).assured("the producer reply decodes")
+    else {
+        panic!("the fixture contains a typed row result part");
+    };
+    let row_count = part.row_count;
+    let mut malformed = (*part).clone();
+    malformed.incomplete[1].row = malformed.incomplete[0].row;
+    assert!(SubmissionRowsAssembly::start(malformed, row_count).is_err());
+    let rows = SubmissionRowsAssembly::start(*part, row_count)
+        .assured("the ordered part is valid")
+        .finish()
+        .assured("the fixture supplies every entry");
+    let outcome = SubmissionOutcome::new(ProducerOutcome::Rows(Box::new(rows)));
+
+    vm().attach_current_thread(|env| -> jni::errors::Result<()> {
+        let handle = crate::handles::Value::Submission(Arc::new(outcome)).into_handle();
+        let object = env.new_object(
+            jni_str!("io/nervix/client/Nervix$Submission"),
+            jni_sig!("(J)V"),
+            &[JValue::Long(handle)],
+        )?;
+        let checked = env.call_static_method(
+            jni_str!("io/nervix/client/Properties"),
+            jni_str!("submissionRows"),
+            jni_sig!("(Lio/nervix/client/Nervix$Submission;)V"),
+            &[JValue::Object(object.as_ref())],
+        );
+        if checked.is_err() {
+            env.exception_describe();
+            env.exception_clear();
+        }
+        checked?;
+        Ok(())
+    })
+    .assured("the JVM reads the complete typed row results");
 }
 
 #[test]
@@ -67,7 +127,7 @@ fn inspection_metadata_and_frames_outlive_their_java_parents() {
         }
         result?;
         for (index, reason) in inspection_fixture::REJECTIONS.into_iter().enumerate() {
-            let state = inspection_fixture::refused(reason);
+            let state = inspection_fixture::refused_with_detail(reason, "offered tables: record");
             let json = env.new_string(state.to_json())?;
             let object = inspection_object(env, Inspection::new(state))?;
             let result = env.call_static_method(
@@ -77,7 +137,7 @@ fn inspection_metadata_and_frames_outlive_their_java_parents() {
                 &[
                     JValue::Object(object.as_ref()),
                     JValue::Object(json.as_ref()),
-                    JValue::Int(i32::try_from(index + 1).assured("nine refusal codes fit i32")),
+                    JValue::Int(i32::try_from(index + 1).assured("twelve refusal codes fit i32")),
                 ],
             );
             if result.is_err() {
@@ -86,6 +146,28 @@ fn inspection_metadata_and_frames_outlive_their_java_parents() {
             }
             result?;
         }
+        let table_state = inspection_fixture::table(true, 99);
+        let table_json = env.new_string(table_state.to_json())?;
+        let StateInspectionResult::Table(table_page) = &table_state.result else {
+            panic!("the fixture is a state table");
+        };
+        let table_frame = env.byte_array_from_slice(table_page.frames[0].bytes())?;
+        let table_object = inspection_object(env, Inspection::new(table_state))?;
+        let table_result = env.call_static_method(
+            jni_str!("io/nervix/client/Properties"),
+            jni_str!("inspectionTable"),
+            jni_sig!("(Lio/nervix/client/Nervix$Inspection;Ljava/lang/String;[B)V"),
+            &[
+                JValue::Object(table_object.as_ref()),
+                JValue::Object(table_json.as_ref()),
+                JValue::Object(table_frame.as_ref()),
+            ],
+        );
+        if table_result.is_err() {
+            env.exception_describe();
+            env.exception_clear();
+        }
+        table_result?;
         Ok(())
     })
     .assured(
@@ -143,6 +225,7 @@ fn vm() -> &'static JavaVM {
                 crate::METHODS,
                 crate::batches::METHODS,
                 crate::clocks::METHODS,
+                crate::cluster_status::METHODS,
                 crate::command_reports::METHODS,
                 crate::completion::METHODS,
                 crate::endpoints::METHODS,
@@ -151,7 +234,9 @@ fn vm() -> &'static JavaVM {
                 crate::entity_labels::METHODS,
                 crate::inspection::UNIT_METHODS,
                 crate::inspection::SECTION_METHODS,
+                crate::inspection::TABLE_METHODS,
                 crate::sessions::METHODS,
+                crate::state_change::METHODS,
             ] {
                 // SAFETY: Every descriptor comes from native_method!'s checked static export,
                 // with JClass as its second argument. Registering this harness's implementations
@@ -226,7 +311,7 @@ fn check_failure(env: &mut Env<'_>, kind: FailureKind, index: usize) -> jni::err
         .i()?;
     assert_eq!(
         code,
-        i32::try_from(index + 1).assured("thirteen failure kinds fit i32")
+        i32::try_from(index + 1).assured("fourteen failure kinds fit i32")
     );
     let text = exception.get_message(env)?;
     assert_eq!(text.to_string(), message);
@@ -249,6 +334,7 @@ fn every_failure_kind_keeps_its_classification_and_message() {
         FailureKind::Closed,
         FailureKind::Interrupted,
         FailureKind::ReopenRequired,
+        FailureKind::Fatal,
     ];
     vm().attach_current_thread(|env| -> jni::errors::Result<()> {
         for (index, kind) in kinds.into_iter().enumerate() {
@@ -257,6 +343,22 @@ fn every_failure_kind_keeps_its_classification_and_message() {
         Ok(())
     })
     .assured("every host failure projects to its Java class");
+}
+
+#[test]
+fn a_panic_in_a_native_call_becomes_the_fatal_failure() {
+    let guarded = crate::error::guarded(None, || -> Result<(), crate::error::Error> {
+        panic!("injected panic in a native call")
+    });
+    let Err(crate::error::Error::Host(failure)) = guarded else {
+        panic!("a panic in a native call ends it with a host failure");
+    };
+    assert_eq!(failure.kind(), FailureKind::Fatal);
+    assert_eq!(
+        failure.message(),
+        "a defect in the Nervix client ended this session in a call of the Java binding; the \
+         session cannot be used again, and the process should stop"
+    );
 }
 
 /// A test-owned allocation is an independent native lease for the duration of its JNI call.
@@ -300,9 +402,29 @@ fn restoration(
         "restore refused: precise cause"
     );
     let wait = env
-        .call_method(&restored, jni_str!("waitNanos"), jni_sig!("()J"), &[])?
+        .call_method(
+            &restored,
+            jni_str!("restorationWait"),
+            jni_sig!("()Lio/nervix/client/Nervix$RestorationWait;"),
+            &[],
+        )?
+        .l()?;
+    assert_eq!(
+        JavaConstant::read(env, &wait)?,
+        JavaConstant::expected(4, "RETRY")
+    );
+    let retry_after = env
+        .call_method(
+            &restored,
+            jni_str!("retryAfterNanos"),
+            jni_sig!("()Ljava/lang/Long;"),
+            &[],
+        )?
+        .l()?;
+    let retry_after = env
+        .call_method(&retry_after, jni_str!("longValue"), jni_sig!("()J"), &[])?
         .j()?;
-    assert_eq!(wait, 7_000_000_009);
+    assert_eq!(retry_after, 7_000_000_009);
     let restored_cause = env
         .call_method(
             &restored,
@@ -333,7 +455,9 @@ fn restoration_events_keep_the_complete_message_and_physical_wait() {
             domain: "example".try_into().assured("the domain name is valid"),
             cause: nervix_client_core::DomainClockRestorationCause::InTransaction,
             message: "restore refused: precise cause".into(),
-            retry_after: std::time::Duration::from_nanos(7_000_000_009),
+            wait: nervix_client_core::RestorationWait::Retry {
+                after: std::time::Duration::from_nanos(7_000_000_009),
+            },
         });
         restoration(
             env,
@@ -351,7 +475,9 @@ fn restoration_events_keep_the_complete_message_and_physical_wait() {
             },
             cause: nervix_client_core::SubscriptionRestorationCause::Unavailable,
             message: "restore refused: precise cause".into(),
-            retry_after: std::time::Duration::from_nanos(7_000_000_009),
+            wait: nervix_client_core::RestorationWait::Retry {
+                after: std::time::Duration::from_nanos(7_000_000_009),
+            },
         });
         let event =
             nervix_client_host::Event::new(event).assured("the restoration event needs no rows");

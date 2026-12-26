@@ -64,14 +64,19 @@ use tikv_jemalloc_ctl::{epoch, epoch_mib, stats};
 mod command_execution;
 mod inferencer;
 mod message_errors;
-pub(crate) use inferencer::{InferencerBranchBytes, InferencerStateMetrics};
+pub(crate) use inferencer::{
+    InferencerBranchBytes, InferencerSessionCount, InferencerSessionTotals, InferencerSessionUse,
+    InferencerStateMetrics,
+};
 pub(crate) use message_errors::NodeMessageErrors;
 mod connector;
 mod control_plane;
 mod interconnection;
 mod maintenance;
+mod node_loss;
 mod restore_staging;
 mod session;
+mod state_changes;
 mod storage_keys;
 use command_execution::CommandExecutionMetrics;
 use connector::ConnectorInteractionMetrics;
@@ -85,9 +90,12 @@ pub use interconnection::NodeObservations;
 use interconnection::{InterconnectionCollector, InterconnectionCollectorHandle};
 pub(crate) use maintenance::MaintenanceLoop;
 use maintenance::MaintenanceMetrics;
+use node_loss::NodeLossMetrics;
+pub(crate) use node_loss::{NodeLossProposalOutcome, NodeLossRuling};
 use restore_staging::RestoreStagingMetrics;
 pub(crate) use restore_staging::RestoreStagingObservation;
 pub(crate) use session::ClientTrafficMetrics;
+pub(crate) use state_changes::{ChangedRows, ChangedRowsOutcome, NodeStateChanges};
 pub(crate) use storage_keys::StorageKeyObservations;
 
 /// Why withdrawing a label set discards its outcome. See [`PrometheusMetrics::remove`].
@@ -107,6 +115,7 @@ const PLACEMENT_WAITING_UNITS: &str = "placement_waiting_units";
 const PLACEMENT_UNIT_LABELS: &[&str] = &["domain"];
 const BRANCH_EVICTIONS_TOTAL: &str = "branch_evictions_total";
 const WINDOW_STATE_RECOVERIES_TOTAL: &str = "window_state_recoveries_total";
+const WINDOW_LOST_BRANCHES_TOTAL: &str = "window_lost_branches_total";
 const PARAMETRIZER_PARTITION_EPOCH: &str = "parametrizer_partition_epoch";
 const PARAMETRIZER_PARTITION_KEYS_PENDING: &str = "parametrizer_partition_keys_pending";
 const PARAMETRIZER_PARTITION_KEYS_CLAIMED_TOTAL: &str = "parametrizer_partition_keys_claimed_total";
@@ -1859,6 +1868,7 @@ impl RuntimeMetrics {
 struct MetricSeries {
     inferencer: Arc<inferencer::InferencerStateMetricSeries>,
     message_errors: Arc<message_errors::MessageErrorMetrics>,
+    state_changes: Arc<state_changes::StateChangeMetrics>,
     connector: ConnectorInteractionMetrics,
     counters: DashMap<MetricKey, Arc<CounterSeries>>,
     histograms: DashMap<MetricKey, Arc<HistogramSeries>>,
@@ -1866,7 +1876,7 @@ struct MetricSeries {
         nervix_lint,
         expect(
             nervix::branch_inversion,
-            reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
+            reason = "the node's metric store keeps series per branch; move each branch's series into its parts in https://app.clickup.com/t/1k5v1m77bnr"
         )
     )]
     branch_counters: DashMap<BranchMetricKey, Arc<CounterSeries>>,
@@ -1874,7 +1884,7 @@ struct MetricSeries {
         nervix_lint,
         expect(
             nervix::branch_inversion,
-            reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
+            reason = "the node's metric store keeps series per branch; move each branch's series into its parts in https://app.clickup.com/t/1k5v1m77bnr"
         )
     )]
     branch_histograms: DashMap<BranchMetricKey, Arc<HistogramSeries>>,
@@ -1882,7 +1892,7 @@ struct MetricSeries {
         nervix_lint,
         expect(
             nervix::branch_inversion,
-            reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
+            reason = "the node's metric store keeps series per branch; move each branch's series into its parts in https://app.clickup.com/t/1k5v1m77bnr"
         )
     )]
     branch_references: DashMap<LiveBranchMetricKey, BranchReferences>,
@@ -1916,6 +1926,7 @@ struct PrometheusMetrics {
     command_execution: CommandExecutionMetrics,
     restore_staging: RestoreStagingMetrics,
     maintenance: MaintenanceMetrics,
+    node_loss: NodeLossMetrics,
     client_traffic: ClientTrafficMetrics,
     /// Registered empty and filled in once the node's transport, executor and consensus observer
     /// exist. See [`RuntimeMetrics::install_node_observations`].
@@ -1931,6 +1942,7 @@ struct PrometheusMetrics {
     placement_waiting_units: IntGaugeVec,
     branch_evictions_total: IntCounterVec,
     window_state_recoveries_total: IntCounterVec,
+    window_lost_branches_total: IntCounterVec,
     parametrizer_partition_epoch: IntGaugeVec,
     parametrizer_partition_keys_pending: IntGaugeVec,
     parametrizer_partition_keys_claimed_total: IntCounterVec,
@@ -1975,6 +1987,8 @@ pub(crate) struct IngestorQuiesceMetrics {
 
 #[derive(Debug)]
 struct IngestorQuiesceSeries {
+    /// The entity the series name, whose quiesce they count.
+    entity: nervix_models::IngestorEntityKind,
     buffered_records: IntGauge,
     buffered_bytes: IntGauge,
     dropped: IntCounter,
@@ -2005,10 +2019,12 @@ impl Default for RuntimeMetrics {
         let connector = ConnectorInteractionMetrics::register(&prometheus.registry);
         let inferencer = inferencer::InferencerStateMetricSeries::register(&prometheus.registry);
         let message_errors = message_errors::MessageErrorMetrics::register(&prometheus.registry);
+        let state_changes = state_changes::StateChangeMetrics::register(&prometheus.registry);
         Self {
             series: Arc::new(MetricSeries {
                 inferencer,
                 message_errors,
+                state_changes,
                 connector,
                 counters: DashMap::new(),
                 histograms: DashMap::new(),
@@ -2186,6 +2202,20 @@ impl PrometheusMetrics {
                 "Total restores of a window processor on this node in which branches continued \
                  from a copy published while they ran, losing the rows the window confirmed after \
                  it.",
+            )
+            .namespace("nervix"),
+            WINDOW_STATE_RECOVERY_PROMETHEUS_LABELS,
+        )
+        .assured(
+            "the metric name, help text and label names are constants that satisfy Prometheus \
+             naming rules",
+        );
+        let window_lost_branches_total = IntCounterVec::new(
+            Opts::new(
+                WINDOW_LOST_BRANCHES_TOTAL,
+                "Total window branches a restore on this node brought back that ended because \
+                 their parametrizer's list of branches does not name them, losing every row their \
+                 copies held.",
             )
             .namespace("nervix"),
             WINDOW_STATE_RECOVERY_PROMETHEUS_LABELS,
@@ -2445,6 +2475,12 @@ impl PrometheusMetrics {
             );
         registry
             .register(Box::new(window_state_recoveries_total.clone()))
+            .assured(
+                "this registry is built here and each metric is registered once under a distinct \
+                 name",
+            );
+        registry
+            .register(Box::new(window_lost_branches_total.clone()))
             .assured(
                 "this registry is built here and each metric is registered once under a distinct \
                  name",
@@ -2737,12 +2773,14 @@ impl PrometheusMetrics {
         let command_execution = CommandExecutionMetrics::register(&registry);
         let restore_staging = RestoreStagingMetrics::register(&registry);
         let maintenance = MaintenanceMetrics::register(&registry);
+        let node_loss = NodeLossMetrics::register(&registry);
         let client_traffic = ClientTrafficMetrics::register(&registry);
         Self {
             registry,
             command_execution,
             restore_staging,
             maintenance,
+            node_loss,
             client_traffic,
             interconnection,
             messages_total,
@@ -2756,6 +2794,7 @@ impl PrometheusMetrics {
             placement_waiting_units,
             branch_evictions_total,
             window_state_recoveries_total,
+            window_lost_branches_total,
             parametrizer_partition_epoch,
             parametrizer_partition_keys_pending,
             parametrizer_partition_keys_claimed_total,
@@ -4030,6 +4069,7 @@ impl RuntimeMetrics {
         ];
         let prometheus = &self.series.prometheus;
         let series = IngestorQuiesceSeries {
+            entity: kind,
             buffered_records: prometheus
                 .ingestor_quiesce_buffered_records
                 .with_label_values(&values),
@@ -4370,6 +4410,26 @@ impl RuntimeMetrics {
             .inc();
     }
 
+    /// Counts `branches` branches of `window` that ended on `physical_node_id` after a restore
+    /// brought them back, because their parametrizer's list of branches does not name them.
+    pub(crate) fn record_lost_window_branches(
+        &self,
+        domain: &DomainName,
+        window: &ModelName,
+        physical_node_id: Option<&ClusterNodeName>,
+        branches: usize,
+    ) {
+        self.series
+            .prometheus
+            .window_lost_branches_total
+            .with_label_values(&[
+                domain.as_str(),
+                window.as_str(),
+                physical_node_label(physical_node_id),
+            ])
+            .inc_by(branches.arch_into());
+    }
+
     pub(crate) fn register_parametrizer(
         &self,
         domain: &DomainName,
@@ -4435,12 +4495,13 @@ impl RuntimeMetrics {
             .add(delta);
     }
 
-    /// Counts one key of `parametrizer` a unit on this node claimed.
-    pub(crate) fn observe_parametrizer_partition_key_claimed(
+    /// Counts `keys` of `parametrizer` a unit on this node claimed.
+    pub(crate) fn observe_parametrizer_partition_keys_claimed(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
         physical_node_id: Option<&ClusterNodeName>,
+        keys: u64,
     ) {
         self.series
             .prometheus
@@ -4450,7 +4511,7 @@ impl RuntimeMetrics {
                 parametrizer.as_str(),
                 physical_node_label(physical_node_id),
             ])
-            .inc();
+            .inc_by(keys);
     }
 
     #[cfg_attr(
@@ -4701,12 +4762,17 @@ impl RuntimeMetrics {
 
     /// End one intake's metric lifetime after its final checkpoint has selected its bytes.
     /// Siblings keep both their retained series and their pre-resolved handles.
+    ///
+    /// `quiesce` is the entity of the quiesce the unit still has on this node. It outlasts the
+    /// unit's copies and writes its series through the children it resolved once, so these stay
+    /// until [`Self::remove_ingestor_quiesce`], or a later end of the unit, withdraws them.
     pub(crate) fn remove_ingestor_unit(
         &self,
         domain: &DomainName,
         ingestor: &IngestorName,
         unit: Unit,
         physical_node: Option<&ClusterNodeName>,
+        quiesce: Option<nervix_models::IngestorEntityKind>,
     ) {
         let target = ModelName::from(ingestor);
         let belongs = |key: &MetricKey| key_matches_unit(key, domain, "INGESTOR", &target, unit);
@@ -4742,6 +4808,13 @@ impl RuntimeMetrics {
             DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor),
             unit,
         );
+        // The registration below names the unit's entity, and an earlier withdrawal can have taken
+        // it while the quiesce went on. So a quiesce's series are looked for under every entity.
+        for kind in nervix_models::IngestorEntityKind::all() {
+            if quiesce != Some(kind) {
+                self.remove_ingestor_quiesce(domain, ingestor, unit, physical_node, kind);
+            }
+        }
         for kind in self.remove_ingestor_read_metrics(&entity, physical_node) {
             let connector = kind.connector().to_string();
             let instance = instance_label(unit);
@@ -4754,17 +4827,7 @@ impl RuntimeMetrics {
                 kind.entity_keyword(),
             ];
             let prometheus = &self.series.prometheus;
-            for gauge in [
-                &prometheus.ingestor_quiesce_buffered_records,
-                &prometheus.ingestor_quiesce_buffered_bytes,
-            ] {
-                gauge
-                    .remove_label_values(&labels)
-                    .discarded(WITHDRAWN_SERIES_MAY_NOT_EXIST);
-            }
             for counter in [
-                &prometheus.ingestor_quiesce_dropped_total,
-                &prometheus.ingestor_quiesce_rejected_total,
                 &prometheus.ingestor_unfolding_refused_total,
                 &prometheus.ingestor_transport_redeliveries_total,
                 &prometheus.ingestor_decode_rejections_total,
@@ -4786,12 +4849,53 @@ impl RuntimeMetrics {
         }
     }
 
+    /// Withdraw the series of one unit's quiesce of `kind` once that quiesce has ended for good.
+    pub(crate) fn remove_ingestor_quiesce(
+        &self,
+        domain: &DomainName,
+        ingestor: &IngestorName,
+        unit: Unit,
+        physical_node: Option<&ClusterNodeName>,
+        kind: nervix_models::IngestorEntityKind,
+    ) {
+        let connector = kind.connector().to_string();
+        let instance = instance_label(unit);
+        let labels = [
+            domain.as_str(),
+            ingestor.as_str(),
+            physical_node_label(physical_node),
+            instance.as_ref(),
+            connector.as_str(),
+            kind.entity_keyword(),
+        ];
+        let prometheus = &self.series.prometheus;
+        for gauge in [
+            &prometheus.ingestor_quiesce_buffered_records,
+            &prometheus.ingestor_quiesce_buffered_bytes,
+        ] {
+            gauge
+                .remove_label_values(&labels)
+                .discarded(WITHDRAWN_SERIES_MAY_NOT_EXIST);
+        }
+        for counter in [
+            &prometheus.ingestor_quiesce_dropped_total,
+            &prometheus.ingestor_quiesce_rejected_total,
+        ] {
+            counter
+                .remove_label_values(&labels)
+                .discarded(WITHDRAWN_SERIES_MAY_NOT_EXIST);
+        }
+    }
+
     /// Withdraw a frozen layout before its disjoint prepared unit checkpoints are installed.
+    /// `quiesces` holds the entity of the quiesce of each unit that still has one on this node,
+    /// whose series stay as [`Self::remove_ingestor_unit`] leaves them.
     pub(crate) fn remove_ingestor_metrics(
         &self,
         domain: &DomainName,
         ingestor: &IngestorName,
         physical_node: Option<&ClusterNodeName>,
+        quiesces: &BTreeMap<Unit, nervix_models::IngestorEntityKind>,
     ) {
         let target = ModelName::from(ingestor);
         let units = self
@@ -4810,7 +4914,8 @@ impl RuntimeMetrics {
             .chain(self.ingestor_read_units(domain, ingestor, physical_node))
             .collect::<BTreeSet<_>>();
         for unit in units {
-            self.remove_ingestor_unit(domain, ingestor, unit, physical_node);
+            let quiesce = quiesces.get(&unit).copied();
+            self.remove_ingestor_unit(domain, ingestor, unit, physical_node, quiesce);
         }
     }
 
@@ -4833,6 +4938,16 @@ impl RuntimeMetrics {
     /// One pass of a control-plane maintenance loop.
     pub(crate) fn record_maintenance_pass(&self, maintenance: MaintenanceLoop) {
         self.series.prometheus.maintenance.record_pass(maintenance);
+    }
+
+    /// One change to the recorded node loss verdicts that this node's loss judge proposed, and
+    /// how consensus answered it.
+    pub(crate) fn record_node_loss_proposal(
+        &self,
+        ruling: NodeLossRuling,
+        outcome: NodeLossProposalOutcome,
+    ) {
+        self.series.prometheus.node_loss.record(ruling, outcome);
     }
 
     /// Bytes restore staging maintenance reclaimed outside a whole sweep.
@@ -5443,7 +5558,7 @@ impl RuntimeMetrics {
             nervix_lint,
             expect(
                 nervix::branch_inversion,
-                reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
+                reason = "the node's metric store keeps series per branch; move each branch's series into its parts in https://app.clickup.com/t/1k5v1m77bnr"
             )
         )]
         let mut branches = BTreeMap::<BranchKeyFingerprint, DataflowStatistics>::new();
@@ -6357,6 +6472,25 @@ struct ClientSubmissionMetricKey {
 
 impl From<&nervix_models::ClientSubmissionOutcome> for ClientSubmissionMetricKey {
     fn from(outcome: &nervix_models::ClientSubmissionOutcome) -> Self {
+        use nervix_models::{ClientRowResult, ClientSubmissionOutcome};
+        if let ClientSubmissionOutcome::Rows(rows) = outcome {
+            // This counter continues to count batches. A failed row gives the batch its
+            // processing failure label. A batch with only interrupted rows is uncertain.
+            let failure = rows.incomplete.iter().find_map(|row| match row.result {
+                ClientRowResult::Failed { failure, .. } => Some(failure),
+                ClientRowResult::Interrupted => None,
+            });
+            return match failure {
+                Some(failure) => Self {
+                    class: "processing_failed",
+                    cause: (&failure).into(),
+                },
+                None => Self {
+                    class: "outcome_unknown",
+                    cause: "interrupted",
+                },
+            };
+        }
         Self {
             class: outcome.class_label(),
             cause: outcome.cause_label(),
@@ -6393,21 +6527,31 @@ impl ClientSubmissionCounters {
         ] {
             outcomes.push(ClientSubmissionOutcome::NotAdmitted(refusal));
         }
-        for failure in ClientProcessingFailure::iter() {
-            outcomes.push(ClientSubmissionOutcome::ProcessingFailed(failure));
-        }
         for uncertainty in ClientOutcomeUncertainty::iter() {
             outcomes.push(ClientSubmissionOutcome::OutcomeUnknown(uncertainty));
         }
         let mut children = ahash::HashMap::default();
-        for outcome in outcomes {
+        let keys = outcomes
+            .iter()
+            .map(ClientSubmissionMetricKey::from)
+            .chain(
+                ClientProcessingFailure::iter().map(|failure| ClientSubmissionMetricKey {
+                    class: "processing_failed",
+                    cause: (&failure).into(),
+                }),
+            )
+            .chain(std::iter::once(ClientSubmissionMetricKey {
+                class: "outcome_unknown",
+                cause: "interrupted",
+            }));
+        for key in keys {
             let child = vector.with_label_values(&[
                 domain.as_str(),
                 ingestor.as_str(),
-                outcome.class_label(),
-                outcome.cause_label(),
+                key.class,
+                key.cause,
             ]);
-            children.insert(ClientSubmissionMetricKey::from(&outcome), child);
+            children.insert(key, child);
         }
         Self { children }
     }
@@ -6654,9 +6798,18 @@ mod tests {
         ] {
             outcomes.push(ClientSubmissionOutcome::NotAdmitted(refusal));
         }
-        for failure in ClientProcessingFailure::iter() {
-            outcomes.push(ClientSubmissionOutcome::ProcessingFailed(failure));
-        }
+        use nervix_models::{ClientRowOutcome, ClientRowResult, ClientSubmissionRows};
+        let single_row = |result| {
+            ClientSubmissionOutcome::Rows(Box::new(ClientSubmissionRows {
+                row_count: std::num::NonZeroU32::MIN,
+                incomplete: vec![ClientRowOutcome { row: 0, result }],
+            }))
+        };
+        outcomes.extend(
+            ClientProcessingFailure::iter()
+                .map(|failure| single_row(ClientRowResult::failed(failure))),
+        );
+        outcomes.push(single_row(ClientRowResult::Interrupted));
         for uncertainty in ClientOutcomeUncertainty::iter() {
             outcomes.push(ClientSubmissionOutcome::OutcomeUnknown(uncertainty));
         }
@@ -7324,20 +7477,14 @@ mod tests {
         let target = ModelName::from(&source);
         let relay = RelayName::parse("events").expect("valid relay");
         let physical = ClusterNodeName::parse("node-1").expect("valid node");
+        let quiesce =
+            nervix_models::IngestorEntityKind::Http(nervix_models::HttpIngestorEntity::Endpoint);
         let children = [
             Unit::FIRST_INSTANCE,
             Unit::try_instance(1).assured("the fixture index fits the execution-unit range"),
         ]
         .map(|unit| {
-            metrics.register_ingestor_quiesce(
-                &domain,
-                &source,
-                unit,
-                Some(&physical),
-                nervix_models::IngestorEntityKind::Http(
-                    nervix_models::HttpIngestorEntity::Endpoint,
-                ),
-            );
+            metrics.register_ingestor_quiesce(&domain, &source, unit, Some(&physical), quiesce);
             metrics.resolve_node_batch_metrics(NodeBatchMetricsSpec {
                 domain: &domain,
                 kind: ModelKind::Ingestor,
@@ -7367,12 +7514,9 @@ mod tests {
             assert!(messages[0].contains(&format!("instance={index}")));
             assert!(messages[0].contains(&format!("total={expected}")));
         }
-        metrics.remove_ingestor_unit(
-            &domain,
-            &source,
-            Unit::try_instance(1).assured("the fixture index fits the execution-unit range"),
-            Some(&physical),
-        );
+        let ended =
+            Unit::try_instance(1).assured("the fixture index fits the execution-unit range");
+        metrics.remove_ingestor_unit(&domain, &source, ended, Some(&physical), Some(quiesce));
         children[0].observe(5, 50, None);
         let retained = metrics.snapshot_global_unit(
             &domain,
@@ -7389,13 +7533,27 @@ mod tests {
                 .value,
             7
         );
-        let text = metrics.prometheus_text();
-        let samples = text
-            .lines()
-            .filter(|line| line.starts_with("nervix_ingestor_quiesce_buffered_records{"))
-            .collect::<Vec<_>>();
-        assert_eq!(samples.len(), 1);
-        assert!(samples[0].contains("instance=\"0\""));
+        let paused_instances = || {
+            let mut instances = Vec::new();
+            for line in metrics.prometheus_text().lines() {
+                if line.starts_with("nervix_ingestor_quiesce_buffered_records{") {
+                    instances.push(line.contains("instance=\"1\""));
+                }
+            }
+            instances.sort_unstable();
+            instances
+        };
+        assert_eq!(
+            paused_instances(),
+            [false, true],
+            "the quiesce the ended unit still has keeps its series"
+        );
+        metrics.remove_ingestor_unit(&domain, &source, ended, Some(&physical), None);
+        assert_eq!(
+            paused_instances(),
+            [false],
+            "they leave with the unit, whose sibling keeps its own"
+        );
     }
 
     #[test]

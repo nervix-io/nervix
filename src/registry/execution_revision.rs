@@ -16,11 +16,12 @@ use error_stack::{Report, ResultExt as _};
 use indexmap::IndexMap;
 use meticulous::ResultExt as _;
 use nervix_models::{
-    ClusterNodeName, ClusterSchedule, DomainName, DynamicModelUpdate, EntityGateTargets,
-    FlushPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef, OwnershipStateComponent,
-    OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerName,
+    ClusterNodeName, ClusterSchedule, DomainName, DomainNodeRef, DomainNodeUnitRef, DomainState,
+    DynamicModelUpdate, EntityGateTargets, FlushPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef,
+    OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerName,
     ParametrizerPartitionEpoch, PlacedNode, ResolvedParametrization, ScheduledDomain,
-    ScheduledNode, SchemaFingerprint, StatePurge, Unit, WasmStateGenerations, WasmStateReset,
+    ScheduledNode, ScheduledUnit, SchemaFingerprint, StatePurge, Unit, WasmStateGenerations,
+    WasmStateReset,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
@@ -28,8 +29,10 @@ use thiserror::Error;
 #[cfg(test)]
 use super::ActiveGraph;
 use super::{
-    DomainActivationPlan, EntrypointPlans, ErrorArmsSpecs, OwnedModels, ResourceExecutionPlans,
-    ScheduleDelta, SwapStopOrder, entity_pause_relays_for_schedule,
+    DomainActivationPlan, EntrypointPlans, ErrorArmsSpecs, HostnameTransfers, OwnedModels,
+    ResourceExecutionPlans, ScheduleDelta, ServedHostnames, StateLeftBehind, SwapStopOrder,
+    entity_pause_relays_for_schedule,
+    hostname_transfer::HostnameTransferQuestion,
     ownership_fingerprint::{UnitOwnership, owns_units_together},
     processor_plan::{ParametrizedNodeSpecs, parametrized_node_specs_from_scheduled_nodes},
 };
@@ -68,6 +71,18 @@ pub(crate) struct ExecutionUnit {
     pub(crate) wasm_state_reset: Option<nervix_models::WasmStateReset>,
 }
 
+impl From<&ScheduledUnit> for ExecutionUnit {
+    fn from(committed: &ScheduledUnit) -> Self {
+        Self {
+            primary_node: committed.primary_node.clone(),
+            assigned_nodes: committed.assigned_nodes.clone(),
+            ownership_transition: committed.ownership_transition.clone(),
+            wasm_state_generations: committed.wasm_state_generations.clone(),
+            wasm_state_reset: committed.wasm_state_reset.clone(),
+        }
+    }
+}
+
 impl ExecutionUnit {
     pub(crate) fn execution_node(&self) -> Option<&ClusterNodeName> {
         self.primary_node
@@ -83,6 +98,14 @@ impl ExecutionUnit {
             .iter()
             .filter(|node| Some(*node) != self.primary_node.as_ref())
             .collect()
+    }
+
+    /// Whether the unit is where `committed` has it, and came there by the same move. Every move has
+    /// an identity of its own, so a unit that left a node and came back is not taken for one that
+    /// stayed.
+    pub(crate) fn is_placed_as(&self, committed: &ScheduledUnit) -> bool {
+        self.execution_node() == committed.execution_node()
+            && self.ownership_transition == committed.ownership_transition
     }
 
     fn is_assigned_to(&self, node: &ClusterNodeName) -> bool {
@@ -154,23 +177,31 @@ impl NodePartitionTransition {
     }
 }
 
-/// The complete pinned model and ordered STATE declaration define one tensor-state lifetime.
+/// The complete pinned model, the state declaration and the model inputs that read state define one
+/// carried-state lifetime. The state schema's own layout is part of the node's schema fingerprint.
 pub(crate) fn inferencer_model_fingerprint(
     node: &ScheduledNode,
 ) -> Option<nervix_models::InferencerModelFingerprint> {
     let nervix_models::Model::Inferencer(model) = node.config.as_ref() else {
         return None;
     };
-    if model.state.is_empty() {
-        return None;
-    }
+    let state = model.state.as_ref()?;
+    let state_inputs = model
+        .inputs
+        .iter()
+        .filter(|input| input.state_field().is_some())
+        .collect::<Vec<_>>();
     let bytes = serde_json::to_vec(&(
         &model.resource,
         model.resource_version,
         &model.file,
-        &model.state,
+        state,
+        state_inputs,
     ))
-    .assured("model names, pinned versions and bit-preserving STATE expressions serialize");
+    .assured(
+        "model names, pinned versions, bit-preserving INITIALIZE expressions and port bindings \
+         serialize",
+    );
     Some(nervix_models::InferencerModelFingerprint::from_digest(
         nervix_crypto::digest::sha256(&bytes),
     ))
@@ -197,18 +228,7 @@ impl ExecutionNode {
             units: placement
                 .units
                 .iter()
-                .map(|(unit, placed)| {
-                    (
-                        *unit,
-                        ExecutionUnit {
-                            primary_node: placed.primary_node.clone(),
-                            assigned_nodes: placed.assigned_nodes.clone(),
-                            ownership_transition: placed.ownership_transition.clone(),
-                            wasm_state_generations: placed.wasm_state_generations.clone(),
-                            wasm_state_reset: placed.wasm_state_reset.clone(),
-                        },
-                    )
-                })
+                .map(|(unit, placed)| (*unit, ExecutionUnit::from(placed)))
                 .collect(),
             materialized_relay,
             parametrizer,
@@ -292,6 +312,24 @@ impl ExecutionNode {
         self.ownership_state_components.clone()
     }
 
+    /// Whether this node keeps `component`. A node keeps each state at most once, of the handful
+    /// its kind declares, so the lookup scans a short list.
+    pub(crate) fn keeps(&self, component: OwnershipStateComponent) -> bool {
+        self.ownership_state_components.contains(&component)
+    }
+
+    /// The states this node keeps that no replica keeps a copy of, in component order: a failover
+    /// cannot continue them.
+    pub(crate) fn unreplicated_states(&self) -> Vec<OwnershipStateComponent> {
+        let mut unreplicated = Vec::new();
+        for component in &self.ownership_state_components {
+            if !component.replication().is_replicated() {
+                unreplicated.push(*component);
+            }
+        }
+        unreplicated
+    }
+
     /// Whether any unit of this node is assigned to `node`, as its primary or a replica.
     pub(crate) fn is_assigned_to(&self, node: &ClusterNodeName) -> bool {
         self.units.values().any(|unit| unit.is_assigned_to(node))
@@ -345,6 +383,10 @@ impl ExecutionNode {
 /// A complete, in-memory revision; every plan and assignment comes from the same schedule.
 pub(crate) struct ExecutionRevision {
     pub(crate) domain: DomainName,
+    /// The committed runtime revision this was planned from, which every node numbers alike. It is
+    /// absent for a schedule no committed revision carries, as one planned ahead of its commit, and
+    /// no part of the schedule's identity: a later revision can leave this domain as it is.
+    pub(crate) runtime_revision: Option<u64>,
     pub(crate) source_digest: [u8; 32],
     pub(crate) nodes: IndexMap<NodeRef, ExecutionNode>,
     pub(crate) activation: DomainActivationPlan,
@@ -353,6 +395,10 @@ pub(crate) struct ExecutionRevision {
     pub(crate) emitters: EmitterExecutionPlans,
     pub(crate) processors: ParametrizedNodeSpecs,
     pub(crate) message_errors: ErrorArmsSpecs,
+    /// The ingestors of `nodes` that the committed revision dropped. Each runs on until the
+    /// hostnames it answers pass to their next owners, and does not start again once it ended. The
+    /// plans of a committed schedule have none.
+    pub(crate) released_ingestors: BTreeSet<DomainNodeRef>,
     owned_models: OwnedModels,
     /// The partition epoch of every parametrizer whose count changed since it was created; a
     /// parametrizer absent here is in its first epoch, with every key in its partition.
@@ -406,9 +452,55 @@ impl ExecutionRevision {
         Self::from_scheduled(&scheduled)
     }
 
-    /// Plans the domain's Models with each of its units where its committed record places it.
+    #[cfg(test)]
     pub(crate) fn from_scheduled(
         scheduled: &ScheduledDomain,
+    ) -> error_stack::Result<Arc<Self>, ExecutionRevisionError> {
+        Self::from_scheduled_at(scheduled, None)
+    }
+
+    /// Plans the domain's Models with each of its units where its committed record places it.
+    /// `runtime_revision` is the committed runtime revision that carries `scheduled`, when one
+    /// does.
+    fn from_scheduled_at(
+        scheduled: &ScheduledDomain,
+        runtime_revision: Option<u64>,
+    ) -> error_stack::Result<Arc<Self>, ExecutionRevisionError> {
+        Self::planned(
+            scheduled,
+            OwnedModels::of(&scheduled.schedule)?,
+            BTreeSet::new(),
+            runtime_revision,
+        )
+    }
+
+    /// Plans what one node runs of a domain while it goes on answering for a hostname that the
+    /// domain's `committed` revision gave up. The cluster plans every move of a unit from what is
+    /// committed, so the units keep the ownership fingerprints of the committed Models.
+    pub(in crate::registry) fn held(
+        scheduled: &ScheduledDomain,
+        committed: &Self,
+    ) -> error_stack::Result<Arc<Self>, ExecutionRevisionError> {
+        let mut released_ingestors = BTreeSet::new();
+        for node in scheduled.schedule.nodes.keys() {
+            if node.kind == ModelKind::Ingestor && !committed.nodes.contains_key(node) {
+                released_ingestors
+                    .insert(DomainNodeRef::new(scheduled.domain().clone(), node.clone()));
+            }
+        }
+        Self::planned(
+            scheduled,
+            committed.owned_models.clone(),
+            released_ingestors,
+            committed.runtime_revision,
+        )
+    }
+
+    fn planned(
+        scheduled: &ScheduledDomain,
+        owned_models: OwnedModels,
+        released_ingestors: BTreeSet<DomainNodeRef>,
+        runtime_revision: Option<u64>,
     ) -> error_stack::Result<Arc<Self>, ExecutionRevisionError> {
         let ScheduledDomain {
             schedule,
@@ -458,8 +550,7 @@ impl ExecutionRevision {
                 .change_context_lazy(|| ExecutionRevisionError::MessageErrors {
                     domain: domain.clone(),
                 })?;
-        let owned_models = OwnedModels::of(schedule)?;
-        let source_digest = Self::source_digest(scheduled)?;
+        let source_digest = Self::source_digest(scheduled, &owned_models)?;
         let nodes = scheduled
             .nodes()
             .map(|placed| {
@@ -471,6 +562,7 @@ impl ExecutionRevision {
             .collect();
         Ok(Arc::new(Self {
             domain: domain.clone(),
+            runtime_revision,
             source_digest,
             nodes,
             activation,
@@ -479,6 +571,7 @@ impl ExecutionRevision {
             emitters,
             processors,
             message_errors,
+            released_ingestors,
             owned_models,
             partition_epochs: schedule.partition_epochs.clone(),
             partition_topology: schedule.partition_topology.clone(),
@@ -499,6 +592,27 @@ impl ExecutionRevision {
             .target(&unit.node, &self.owned_units(unit))
     }
 
+    /// Whether the owner this revision gives `unit` goes on from the state the unit keeps under
+    /// `installed`: both revisions key that state by the same identity. A commit that alters the
+    /// unit's node beside moving it keys the state anew, so the next owner finds no copy that was
+    /// taken before the commit, and a unit this revision doesn't have goes on nowhere.
+    pub(crate) fn continues_unit_state(&self, installed: &Self, unit: &NodeUnitRef) -> bool {
+        let (Some(node), Some(installed_node)) =
+            (self.nodes.get(&unit.node), installed.nodes.get(&unit.node))
+        else {
+            return false;
+        };
+        let (Some(placed), Some(installed_unit)) = (
+            node.units.get(&unit.unit),
+            installed_node.units.get(&unit.unit),
+        ) else {
+            return false;
+        };
+        node.schema_fingerprint == installed_node.schema_fingerprint
+            && node.inferencer_model == installed_node.inferencer_model
+            && placed.wasm_state_generations == installed_unit.wasm_state_generations
+    }
+
     fn owned_units(&self, unit: &NodeUnitRef) -> Vec<UnitOwnership<'_>> {
         let mut owned = Vec::new();
         if let Some(node) = self.nodes.get(&unit.node) {
@@ -511,9 +625,12 @@ impl ExecutionRevision {
         owned
     }
 
-    /// Non-security BLAKE3: identifies the trusted schedule used to construct one execution revision.
+    /// Non-security BLAKE3: identifies the trusted schedule used to construct one execution revision
+    /// and the committed Models its units are owned under. A domain that goes on answering for a
+    /// hostname it gave up can keep its schedule while the committed Models change.
     fn source_digest(
         scheduled: &ScheduledDomain,
+        owned_models: &OwnedModels,
     ) -> error_stack::Result<[u8; 32], ExecutionRevisionError> {
         // JSON object keys cannot encode NodeRef or numbered Unit values. Preserve the complete
         // ordered schedule as pairs at both map boundaries.
@@ -557,6 +674,7 @@ impl ExecutionRevision {
         })?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"nervix/execution-revision/source-schedule");
+        hasher.update(owned_models.whole());
         hasher.update(&encoded);
         Ok(*hasher.finalize().as_bytes())
     }
@@ -570,34 +688,66 @@ pub(crate) struct PlannedDomainChange {
 
 pub(crate) struct PlannedClusterRevision {
     pub(crate) domains: BTreeMap<DomainName, PlannedDomainChange>,
+    /// The hostnames whose previous owners go on answering on this node. The change of a domain
+    /// that gives one of them up leads to what the domain runs meanwhile.
+    pub(crate) transfers: HostnameTransfers,
 }
 
 impl PlannedClusterRevision {
-    pub(crate) fn between(
-        existing: Option<&ClusterSchedule>,
+    /// The plans of `desired` for a node that runs none of its domains.
+    pub(crate) fn of(
         desired: &ClusterSchedule,
     ) -> error_stack::Result<Self, ExecutionRevisionError> {
-        let mut domains = BTreeMap::new();
-        for (domain, scheduled) in &desired.domains {
-            let previous = existing.and_then(|schedule| schedule.domain(domain));
-            let revision = ExecutionRevision::from_scheduled(scheduled)?;
-            let predecessor_digest = previous.map(ExecutionRevision::source_digest).transpose()?;
-            let delta = ExecutionDelta::between(previous, Some(scheduled));
-            domains.insert(
-                domain.clone(),
-                PlannedDomainChange {
-                    revision,
-                    predecessor_digest,
-                    delta,
-                },
-            );
+        InstalledSchedule::default().changes(desired, None)
+    }
+
+    /// The schedule `domain`'s execution runs once it runs its change of this plan of `desired`.
+    fn schedule_of<'a>(
+        &'a self,
+        domain: &DomainName,
+        desired: &'a ClusterSchedule,
+    ) -> Option<&'a ScheduledDomain> {
+        match self.transfers.givers.get(domain) {
+            Some(giver) => Some(&giver.schedule),
+            None => desired.domain(domain),
         }
-        Ok(Self { domains })
+    }
+
+    /// Whether `unit` executes on `node` once this revision is applied.
+    pub(crate) fn executes_on(&self, unit: &DomainNodeUnitRef, node: &ClusterNodeName) -> bool {
+        let Some(domain) = self.domains.get(&unit.entity.domain) else {
+            return false;
+        };
+        let Some(entity) = domain.revision.nodes.get(&unit.entity.node) else {
+            return false;
+        };
+        entity.unit_executes_on(unit.unit, node)
     }
 }
 
-/// The committed schedule this node's runtime runs, domain by domain: for each domain with an
-/// installed execution, the committed schedule that execution was built from.
+/// A committed revision as one node plans it: the whole schedule and the state of every domain,
+/// beside what the node serves now.
+#[derive(Clone, Copy)]
+pub(crate) struct CommittedRevision<'a> {
+    /// The number every node knows the revision by. It is absent for a schedule no committed
+    /// revision carries, which only a test applies.
+    pub(crate) runtime_revision: Option<u64>,
+    pub(crate) schedule: &'a ClusterSchedule,
+    pub(crate) domains: &'a BTreeMap<DomainName, DomainState>,
+}
+
+/// What one domain's execution on this node runs.
+#[derive(Debug)]
+struct InstalledDomain {
+    /// The schedule the execution was built from.
+    schedule: ScheduledDomain,
+    /// The source digest of the execution's revision.
+    digest: [u8; 32],
+}
+
+/// The schedule this node's runtime runs, domain by domain: for each domain with an installed
+/// execution, the schedule that execution was built from. It is the committed one, except for a
+/// domain that goes on answering for a hostname the committed one takes from it.
 ///
 /// A node applies a cluster revision one domain after another and records the revision as applied
 /// only once every domain took it. An attempt that fails part way leaves the domains it already
@@ -606,7 +756,7 @@ impl PlannedClusterRevision {
 /// reaches a domain a failed attempt moved forward in place, as it reaches every other domain.
 #[derive(Debug, Default)]
 pub(crate) struct InstalledSchedule {
-    domains: ClusterSchedule,
+    domains: BTreeMap<DomainName, InstalledDomain>,
 }
 
 /// What one attempt to apply a planned revision left installed.
@@ -621,12 +771,86 @@ pub(crate) struct InstalledAttempt {
 }
 
 impl InstalledSchedule {
-    /// Plans `desired` against the schedule each domain's execution runs.
-    pub(crate) fn plan(
+    /// The schedule the execution of `domain` on this node was built from.
+    pub(in crate::registry) fn domain(&self, domain: &DomainName) -> Option<&ScheduledDomain> {
+        let installed = self.domains.get(domain)?;
+        Some(&installed.schedule)
+    }
+
+    /// The change that brings each domain of `desired` to it from what its execution runs.
+    /// `runtime_revision` is the committed runtime revision that carries `desired`, when one does.
+    fn changes(
         &self,
         desired: &ClusterSchedule,
+        runtime_revision: Option<u64>,
     ) -> error_stack::Result<PlannedClusterRevision, ExecutionRevisionError> {
-        PlannedClusterRevision::between(Some(&self.domains), desired)
+        let mut domains = BTreeMap::new();
+        for (domain, scheduled) in &desired.domains {
+            let revision = ExecutionRevision::from_scheduled_at(scheduled, runtime_revision)?;
+            domains.insert(domain.clone(), self.change(domain, scheduled, revision));
+        }
+        Ok(PlannedClusterRevision {
+            domains,
+            transfers: HostnameTransfers::default(),
+        })
+    }
+
+    /// The change that brings `domain` to `revision`, which was built from `scheduled`.
+    fn change(
+        &self,
+        domain: &DomainName,
+        scheduled: &ScheduledDomain,
+        revision: Arc<ExecutionRevision>,
+    ) -> PlannedDomainChange {
+        let Some(installed) = self.domains.get(domain) else {
+            return PlannedDomainChange {
+                revision,
+                predecessor_digest: None,
+                delta: ExecutionDelta::between(None, Some(scheduled)),
+            };
+        };
+        let delta = if installed.digest == revision.source_digest {
+            ExecutionDelta::Unchanged
+        } else {
+            match ExecutionDelta::between(Some(&installed.schedule), Some(scheduled)) {
+                // The committed Models changed beside a schedule that stays, so the execution
+                // takes the revision, whose units they own, in place.
+                ExecutionDelta::Unchanged => ExecutionDelta::Dynamic(Vec::new()),
+                delta => delta,
+            }
+        };
+        PlannedDomainChange {
+            revision,
+            predecessor_digest: Some(installed.digest),
+            delta,
+        }
+    }
+
+    /// Plans `committed` on `node` against the schedule each domain's execution runs. A hostname the
+    /// revision hands to another domain keeps the owners `served` names until the next ones answer,
+    /// and the domains that give it up are planned to what they run meanwhile.
+    pub(crate) fn plan(
+        &self,
+        node: &ClusterNodeName,
+        committed: CommittedRevision<'_>,
+        served: &ServedHostnames,
+    ) -> error_stack::Result<PlannedClusterRevision, ExecutionRevisionError> {
+        let mut planned = self.changes(committed.schedule, committed.runtime_revision)?;
+        let transfers = HostnameTransferQuestion {
+            node,
+            served,
+            installed: self,
+            desired: committed.schedule,
+            domains: committed.domains,
+            revisions: &planned.domains,
+        }
+        .decide();
+        for (domain, giver) in &transfers.givers {
+            let change = self.change(domain, &giver.schedule, giver.revision.clone());
+            planned.domains.insert(domain.clone(), change);
+        }
+        planned.transfers = transfers;
+        Ok(planned)
     }
 
     /// Records the schedule each domain's execution runs once an attempt to apply `planned` has
@@ -634,8 +858,8 @@ impl InstalledSchedule {
     /// returned for `desired`, and `installed` holds the source digest of every domain execution
     /// the runtime holds now.
     ///
-    /// A domain whose execution runs the planned revision records `desired`'s schedule, and one
-    /// whose execution still runs its predecessor keeps the schedule it had, as does a domain
+    /// A domain whose execution runs the planned revision records the schedule it was planned to,
+    /// and one whose execution still runs its predecessor keeps the schedule it had, as does a domain
     /// `desired` no longer holds while its execution still runs. A domain without an execution
     /// records nothing, and neither does one whose execution runs a revision neither schedule
     /// produced.
@@ -645,7 +869,7 @@ impl InstalledSchedule {
         desired: &ClusterSchedule,
         installed: &BTreeMap<DomainName, [u8; 32]>,
     ) -> InstalledAttempt {
-        let mut domains = BTreeMap::new();
+        let mut before = std::mem::take(&mut self.domains);
         let mut attempt = InstalledAttempt::default();
         for (domain, digest) in installed {
             let runs = match planned.domains.get(domain) {
@@ -653,23 +877,25 @@ impl InstalledSchedule {
                     if change.predecessor_digest != Some(*digest) {
                         attempt.advanced.push(domain.clone());
                     }
-                    desired.domain(domain)
+                    planned
+                        .schedule_of(domain, desired)
+                        .map(|schedule| InstalledDomain {
+                            schedule: schedule.clone(),
+                            digest: *digest,
+                        })
                 }
-                Some(change) if change.predecessor_digest == Some(*digest) => {
-                    self.domains.domain(domain)
-                }
+                Some(change) if change.predecessor_digest == Some(*digest) => before.remove(domain),
                 Some(_) => {
                     attempt.unplanned.push(domain.clone());
                     None
                 }
                 // A domain the desired schedule no longer holds runs until its removal succeeds.
-                None => self.domains.domain(domain),
+                None => before.remove(domain),
             };
-            if let Some(schedule) = runs {
-                domains.insert(domain.clone(), schedule.clone());
+            if let Some(runs) = runs {
+                self.domains.insert(domain.clone(), runs);
             }
         }
-        self.domains = ClusterSchedule { domains };
         attempt
     }
 }
@@ -679,7 +905,7 @@ impl InstalledSchedule {
 pub(crate) enum ExecutionDelta {
     Unchanged,
     Dynamic(Vec<DynamicExecutionUpdate>),
-    EntitySwap(EntitySwapExecution),
+    EntitySwap(Box<EntitySwapExecution>),
     Rebuild,
 }
 
@@ -691,8 +917,12 @@ pub(crate) struct EntitySwapExecution {
     pub(crate) gate_relays: Vec<nervix_models::RelayName>,
     /// Input routes whose preceding delivery generation must end before the local swap fence.
     pub(crate) forced_recovery_relays: Vec<nervix_models::RelayName>,
-    /// The order in which the swap stops the parts it replaces, upstream first.
+    /// The order in which the swap holds relays and stops the parts it replaces, upstream first.
     pub(crate) stop_order: SwapStopOrder,
+    /// What the units that the change takes from a node which still runs them have to know there:
+    /// whose confirmation of a row would be lost with their state, and whose due results another
+    /// node sends.
+    pub(crate) state_left_behind: StateLeftBehind,
 }
 
 pub(crate) enum DynamicExecutionUpdate {
@@ -819,7 +1049,13 @@ impl ExecutionDelta {
                     }
                     None => SwapStopOrder::default(),
                 };
-                Self::EntitySwap(EntitySwapExecution {
+                let state_left_behind = match (existing, desired) {
+                    (Some(existing), Some(desired)) => {
+                        StateLeftBehind::between(existing, desired, &reassignments)
+                    }
+                    _ => StateLeftBehind::default(),
+                };
+                Self::EntitySwap(Box::new(EntitySwapExecution {
                     entities,
                     reassignments,
                     dynamic_updates: dynamic_updates.into_iter().map(Into::into).collect(),
@@ -827,7 +1063,8 @@ impl ExecutionDelta {
                     gate_relays,
                     forced_recovery_relays,
                     stop_order,
-                })
+                    state_left_behind,
+                }))
             }
             ScheduleDelta::Rebuild => Self::Rebuild,
         }
@@ -915,7 +1152,8 @@ mod tests {
     #[test]
     fn inferencer_model_identity_covers_every_pinned_model_and_state_field() {
         use nervix_models::{
-            AckMode, CreateInferencer, InferencerStateBinding, InferencerStateInitial,
+            AckMode, CreateInferencer, InferencerInputSource, InferencerStateDeclaration,
+            InferencerStateInitial, InferencerStateInitialization, InferencerStateSave,
             InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorElementType,
             InferencerTensorMapping, InferencerTensorRepresentation, InferencerTensorSchema,
             NodeParametrization, ProcessorInputs, ProcessorOutputs,
@@ -937,18 +1175,34 @@ mod tests {
             resource_version: 17,
             file: "models/running_sum.onnx".into(),
             working_memory: nervix_models::InferencerWorkingMemory::Released,
-            inputs: vec![InferencerTensorMapping {
-                tensor: "features".into(),
-                schema: schema(2),
-                expression: nervix_plexus::parse_expression("input.vector")
-                    .expect("current mapping"),
-            }],
-            state: vec![InferencerStateBinding {
-                input: "state_in".into(),
-                output: "state_out".into(),
-                schema: schema(2),
-                initial: InferencerStateInitial::Zeros,
-            }],
+            inputs: vec![
+                InferencerTensorMapping {
+                    tensor: "features".into(),
+                    schema: schema(2),
+                    source: InferencerInputSource::Expression(
+                        nervix_plexus::parse_expression("input.vector").expect("current mapping"),
+                    ),
+                },
+                InferencerTensorMapping {
+                    tensor: "state_in".into(),
+                    schema: schema(2),
+                    source: InferencerInputSource::State(named("total")),
+                },
+            ],
+            state: Some(InferencerStateDeclaration {
+                schema: named("running_state"),
+                initialize: vec![InferencerStateInitialization {
+                    field: named("total"),
+                    value: InferencerStateInitial::Zeros,
+                }],
+                save: vec![InferencerStateSave {
+                    field: named("total"),
+                    output: InferencerTensorDeclaration {
+                        tensor: "state_out".into(),
+                        schema: schema(2),
+                    },
+                }],
+            }),
             output_schema: vec![InferencerTensorDeclaration {
                 tensor: "score".into(),
                 schema: schema(1),
@@ -964,6 +1218,9 @@ mod tests {
                 SchemaFingerprint::from_digest([7; 32]),
             ))
         };
+        fn state(model: &mut CreateInferencer) -> &mut InferencerStateDeclaration {
+            model.state.as_mut().expect("the base declares state")
+        }
         let expected = identity(base.clone()).expect("stateful models have an identity");
         assert_eq!(identity(base.clone()), Some(expected));
         let mut changed = base.clone();
@@ -976,34 +1233,35 @@ mod tests {
         changed.file = "models/another.onnx".into();
         assert_ne!(identity(changed), Some(expected));
         let mut changed = base.clone();
-        changed.state[0].input = "another_input".into();
+        state(&mut changed).schema = named("another_state");
         assert_ne!(identity(changed), Some(expected));
         let mut changed = base.clone();
-        changed.state[0].output = "another_output".into();
+        changed.inputs[1].tensor = "another_input".into();
         assert_ne!(identity(changed), Some(expected));
         let mut changed = base.clone();
-        changed.state[0].schema = schema(3);
+        state(&mut changed).save[0].output.tensor = "another_output".into();
         assert_ne!(identity(changed), Some(expected));
         let mut changed = base.clone();
-        changed.state[0].initial = InferencerStateInitial::Constant(
+        state(&mut changed).save[0].output.schema = schema(3);
+        assert_ne!(identity(changed), Some(expected));
+        let mut changed = base.clone();
+        state(&mut changed).initialize[0].value = InferencerStateInitial::Constant(
             nervix_plexus::parse_expression("[0.0, 0.0]").expect("current constant"),
         );
         let positive_zero = identity(changed.clone());
-        changed.state[0].initial = InferencerStateInitial::Constant(
+        state(&mut changed).initialize[0].value = InferencerStateInitial::Constant(
             nervix_plexus::parse_expression("[-0.0, 0.0]").expect("current constant"),
         );
         assert_ne!(identity(changed), positive_zero);
-        let mut ordered = base.clone();
-        let mut another = ordered.state[0].clone();
-        another.input = "second_input".into();
-        another.output = "second_output".into();
-        ordered.state.push(another);
-        let ordered_identity = identity(ordered.clone());
-        assert_ne!(ordered_identity, Some(expected));
-        ordered.state.reverse();
-        assert_ne!(identity(ordered), ordered_identity);
+        // A message input is outside the carried state's identity.
+        let mut changed = base.clone();
+        changed.inputs[0].source = InferencerInputSource::Expression(
+            nervix_plexus::parse_expression("input.other").expect("current mapping"),
+        );
+        assert_eq!(identity(changed), Some(expected));
         let mut stateless = base;
-        stateless.state.clear();
+        stateless.state = None;
+        stateless.inputs.truncate(1);
         assert_eq!(identity(stateless), None);
     }
 
@@ -1075,6 +1333,65 @@ mod tests {
                 BTreeMap::from([(unit.clone(), Some(source.clone()))]),
                 "a node that still runs the previous schedule names the source"
             );
+        }
+    }
+
+    /// The next owner of a unit goes on from the state its previous owner kept while both revisions
+    /// key that state alike, wherever they place the unit.
+    #[test]
+    fn a_unit_continues_its_state_while_its_state_identity_stays() {
+        let unit = NodeUnitRef::new(relay(), Unit::SINGLE);
+        let planned = |scheduled: &ScheduledDomain| {
+            ExecutionRevision::from_scheduled(scheduled)
+                .assured("a schema and its relay form one complete execution revision")
+        };
+        let mut before = schedule(nonzero!(2usize));
+        place_relay(&mut before, &named::<ClusterNodeName>("node-1"));
+        let installed = planned(&before);
+        let mut moved = before.clone();
+        place_relay(&mut moved, &named::<ClusterNodeName>("node-2"));
+        assert!(planned(&moved).continues_unit_state(&installed, &unit));
+
+        let mut altered = moved.clone();
+        altered
+            .schedule
+            .nodes
+            .get_mut(&unit.node)
+            .assured("the fixture schedules its relay")
+            .schema_fingerprint = SchemaFingerprint::from_digest([8; 32]);
+        assert!(!planned(&altered).continues_unit_state(&installed, &unit));
+
+        let changed = |change: fn(&mut ExecutionNode)| {
+            let mut revision = planned(&moved);
+            let node = Arc::get_mut(&mut revision)
+                .verified("nothing else holds the revision planned above")
+                .nodes
+                .get_mut(&unit.node)
+                .assured("the revision plans the fixture's relay");
+            change(node);
+            revision
+        };
+        let rebound = changed(|node| {
+            node.inferencer_model = Some(nervix_models::InferencerModelFingerprint::from_digest(
+                [1; 32],
+            ));
+        });
+        assert!(!rebound.continues_unit_state(&installed, &unit));
+        let reset = changed(|node| {
+            for placed in node.units.values_mut() {
+                placed.wasm_state_generations = Some(WasmStateGenerations::first());
+            }
+        });
+        assert!(!reset.continues_unit_state(&installed, &unit));
+
+        for absent in [
+            NodeUnitRef::new(
+                NodeRef::new(ModelKind::Relay, named::<ModelName>("unscheduled")),
+                Unit::SINGLE,
+            ),
+            NodeUnitRef::new(relay(), Unit::partition(1)),
+        ] {
+            assert!(!installed.continues_unit_state(&installed, &absent));
         }
     }
 
@@ -1190,6 +1507,50 @@ mod tests {
         assert_ne!(target(&redefined, &staying), target(&before, &staying));
     }
 
+    /// What a node's parametrization declares is part of its target, a partition count its
+    /// parametrizer declares included. The count an inherited parametrizer takes from its topics is
+    /// observed, so the target is the same before the first observation and under every count.
+    #[test]
+    fn a_target_covers_a_declared_partition_count_and_no_observed_one() {
+        use nervix_models::ResolvedParametrizerPartitions::{Direct, Inherited};
+
+        let owner = named::<ClusterNodeName>("node-1");
+        let moved = NodeUnitRef::new(relay(), Unit::SINGLE);
+        let target = |partitions: Option<nervix_models::ResolvedParametrizerPartitions>| {
+            let mut scheduled = schedule(nonzero!(2usize));
+            place_relay(&mut scheduled, &owner);
+            let key_schema = scheduled
+                .schedule
+                .configured::<CreateSchema>(named::<ModelName>("event"))
+                .assured("the schedule declares its key schema")
+                .clone();
+            let awaiting =
+                ResolvedParametrization::awaiting_topology(named("by_value"), key_schema);
+            scheduled
+                .schedule
+                .nodes
+                .get_mut(&relay())
+                .assured("the fixture schedules its relay")
+                .resolved_parametrization = Some(match partitions {
+                Some(partitions) => awaiting.with_partitions(partitions),
+                None => awaiting,
+            });
+            OwnershipFingerprints::of(&scheduled)
+                .assured("the fixture schedule fingerprints")
+                .target(&moved)
+        };
+        let unobserved = target(None);
+        for count in [nonzero!(1u16), nonzero!(2u16), nonzero!(u16::MAX)] {
+            assert_eq!(target(Some(Inherited(count))), unobserved);
+            assert_ne!(target(Some(Direct(count))), unobserved);
+        }
+        assert_ne!(
+            target(Some(Direct(nonzero!(2u16)))),
+            target(Some(Direct(nonzero!(4u16)))),
+            "another declared count places the unit's keys otherwise"
+        );
+    }
+
     #[test]
     fn bolero_execution_revision_preserves_unit_placement_and_reassignment() {
         bolero::check!()
@@ -1278,10 +1639,16 @@ mod tests {
                     ScheduleDelta::EntitySwap { reassignments, .. }
                         if reassignments == vec![NodeUnitRef::new(relay.clone(), unit)]
                 ));
+                let mut observed = before.clone();
+                observed.schedule.partition_topology = arbitrary.partition_topology();
+                let observes =
+                    observed.schedule.partition_topology != before.schedule.partition_topology;
                 let committed =
                     OwnershipFingerprints::of(&before).assured("the schedule fingerprints");
                 let moved =
                     OwnershipFingerprints::of(&after).assured("the moved schedule fingerprints");
+                let observed = OwnershipFingerprints::of(&observed)
+                    .assured("the observed schedule fingerprints");
                 for (key, assignment) in &before.placement.of(&relay).units {
                     let member = NodeUnitRef::new(relay.clone(), *key);
                     assert_eq!(revision.ownership_base(&member), committed.base(&member));
@@ -1289,6 +1656,8 @@ mod tests {
                         revision.ownership_target(&member),
                         committed.target(&member)
                     );
+                    assert_eq!(committed.base(&member) != observed.base(&member), observes);
+                    assert_eq!(committed.target(&member), observed.target(&member));
                     if *key == unit {
                         assert_ne!(committed.base(&member), moved.base(&member));
                         assert_ne!(committed.target(&member), moved.target(&member));
@@ -1307,22 +1676,14 @@ mod tests {
         let after = schedule(nonzero!(4usize));
         let previous = ClusterSchedule::from_iter([before]);
         let desired = ClusterSchedule::from_iter([after]);
-        let plan = PlannedClusterRevision::between(Some(&previous), &desired)
-            .assured("the changed relay has complete plans");
-        let change = plan
-            .domains
-            .get(&named::<DomainName>("testing"))
-            .assured("the cluster revision includes the changed domain");
+        let mut installed = InstalledSchedule::default();
+        let first = plan_without_endpoints(&installed, &previous);
+        installed.record_attempt(&first, &previous, &every_revision_of(&first));
+        let plan = plan_without_endpoints(&installed, &desired);
+        let change = change_of(&plan, "testing");
         assert_eq!(
             change.predecessor_digest,
-            Some(
-                ExecutionRevision::source_digest(
-                    previous
-                        .domain(&named("testing"))
-                        .assured("the predecessor has the domain")
-                )
-                .assured("the predecessor has a revision identity")
-            )
+            Some(change_of(&first, "testing").revision.source_digest)
         );
         assert_ne!(
             change.predecessor_digest,
@@ -1332,15 +1693,37 @@ mod tests {
             ExecutionDelta::Dynamic(updates)
                 if matches!(updates.as_slice(), [DynamicExecutionUpdate::RelayCapacity { relay, capacity }]
                     if relay == &named("events") && *capacity == nonzero!(4usize))));
-        let same = PlannedClusterRevision::between(Some(&desired), &desired)
-            .assured("the same committed revision remains plannable");
+        installed.record_attempt(&plan, &desired, &every_revision_of(&plan));
+        let same = plan_without_endpoints(&installed, &desired);
         assert!(matches!(
-            same.domains
-                .get(&named::<DomainName>("testing"))
-                .assured("the unchanged domain is present")
-                .delta,
+            change_of(&same, "testing").delta,
             ExecutionDelta::Unchanged
         ));
+    }
+
+    /// Every domain a committed revision plans names that revision, a domain the revision leaves as
+    /// it is included, and that name is no part of what identifies the domain's execution.
+    #[test]
+    fn a_planned_domain_names_its_committed_revision_and_keeps_its_identity() {
+        let schedule = ClusterSchedule::from_iter([schedule(nonzero!(2usize))]);
+        let mut installed = InstalledSchedule::default();
+        let first = plan_of_revision(&installed, &schedule, Some(7));
+        let built = change_of(&first, "testing");
+        assert_eq!(built.revision.runtime_revision, Some(7));
+        installed.record_attempt(&first, &schedule, &every_revision_of(&first));
+
+        let later = plan_of_revision(&installed, &schedule, Some(8));
+        let unchanged = change_of(&later, "testing");
+        assert!(matches!(unchanged.delta, ExecutionDelta::Unchanged));
+        assert_eq!(unchanged.revision.runtime_revision, Some(8));
+        assert_eq!(
+            unchanged.revision.source_digest,
+            built.revision.source_digest
+        );
+        assert_eq!(
+            unchanged.predecessor_digest,
+            Some(built.revision.source_digest)
+        );
     }
 
     /// The source digest of every domain execution of `plan`, as the runtime reports them once it
@@ -1351,6 +1734,35 @@ mod tests {
             installed.insert(domain.clone(), change.revision.source_digest);
         }
         installed
+    }
+
+    /// The changes of `desired` on a node that serves no endpoint, so no hostname passes between
+    /// domains.
+    fn plan_without_endpoints(
+        installed: &InstalledSchedule,
+        desired: &ClusterSchedule,
+    ) -> PlannedClusterRevision {
+        plan_of_revision(installed, desired, None)
+    }
+
+    /// As [`plan_without_endpoints`], with `desired` as committed runtime revision
+    /// `runtime_revision` carries it when one does.
+    fn plan_of_revision(
+        installed: &InstalledSchedule,
+        desired: &ClusterSchedule,
+        runtime_revision: Option<u64>,
+    ) -> PlannedClusterRevision {
+        installed
+            .plan(
+                &named::<ClusterNodeName>("node-1"),
+                CommittedRevision {
+                    runtime_revision,
+                    schedule: desired,
+                    domains: &BTreeMap::new(),
+                },
+                &ServedHostnames::default(),
+            )
+            .assured("every schedule of these tests has complete plans")
     }
 
     fn change_of<'plan>(
@@ -1372,9 +1784,7 @@ mod tests {
             domain_schedule("moving", nonzero!(2usize)),
             domain_schedule("moving_late", nonzero!(2usize)),
         ]);
-        let first_plan = installed
-            .plan(&first)
-            .assured("the first schedule has complete plans");
+        let first_plan = plan_without_endpoints(&installed, &first);
         assert!(
             first_plan
                 .domains
@@ -1388,9 +1798,7 @@ mod tests {
             domain_schedule("moving", nonzero!(4usize)),
             domain_schedule("moving_late", nonzero!(4usize)),
         ]);
-        let second_plan = installed
-            .plan(&second)
-            .assured("the second schedule has complete plans");
+        let second_plan = plan_without_endpoints(&installed, &second);
         // The attempt applied the first domain and failed on the second, which kept running its
         // predecessor.
         let partly = BTreeMap::from([
@@ -1416,9 +1824,7 @@ mod tests {
             domain_schedule("moving", nonzero!(8usize)),
             domain_schedule("moving_late", nonzero!(4usize)),
         ]);
-        let third_plan = installed
-            .plan(&third)
-            .assured("the third schedule has complete plans");
+        let third_plan = plan_without_endpoints(&installed, &third);
         let moving = change_of(&third_plan, "moving");
         assert_eq!(
             moving.predecessor_digest,
@@ -1447,9 +1853,7 @@ mod tests {
         );
 
         // A retry of the same revision changes nothing in the domain that already runs it.
-        let retry = installed
-            .plan(&second)
-            .assured("the second schedule remains plannable");
+        let retry = plan_without_endpoints(&installed, &second);
         assert!(matches!(
             change_of(&retry, "moving").delta,
             ExecutionDelta::Unchanged
@@ -1467,18 +1871,14 @@ mod tests {
             domain_schedule("replaced", nonzero!(2usize)),
             domain_schedule("absent", nonzero!(2usize)),
         ]);
-        let first_plan = installed
-            .plan(&first)
-            .assured("the first schedule has complete plans");
+        let first_plan = plan_without_endpoints(&installed, &first);
         installed.record_attempt(&first_plan, &first, &every_revision_of(&first_plan));
 
         let second = ClusterSchedule::from_iter([
             domain_schedule("replaced", nonzero!(4usize)),
             domain_schedule("absent", nonzero!(4usize)),
         ]);
-        let second_plan = installed
-            .plan(&second)
-            .assured("the second schedule has complete plans");
+        let second_plan = plan_without_endpoints(&installed, &second);
         let foreign_digest = [9; 32];
         let after = BTreeMap::from([
             (
@@ -1496,9 +1896,7 @@ mod tests {
             }
         );
 
-        let next = installed
-            .plan(&first)
-            .assured("the first schedule remains plannable");
+        let next = plan_without_endpoints(&installed, &first);
         assert_eq!(
             change_of(&next, "dropped").predecessor_digest,
             Some(change_of(&first_plan, "dropped").revision.source_digest),
@@ -1625,5 +2023,162 @@ mod tests {
             change.reassignments,
             vec![NodeUnitRef::new(relay(), Unit::SINGLE)]
         );
+    }
+
+    /// A graph node keeps a state its kind keeps only under some configuration exactly when its
+    /// statement writes that configuration, and every other state its kind declares always.
+    #[test]
+    fn a_graph_node_keeps_each_state_its_statement_declares() {
+        use OwnershipStateComponent as State;
+        let processor = [State::BranchAggregated, State::BranchLifecycle];
+        let cases: [(&str, Vec<State>); 15] = [
+            ("CREATE RELAY plain SCHEMA event UNPARAMETRIZED", Vec::new()),
+            (
+                "CREATE RELAY kept SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE \
+                 LAST BY TIMESTAMP",
+                vec![State::MaterializedRelay],
+            ),
+            (
+                "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT \
+                 LRU",
+                vec![State::BranchLifecycle],
+            ),
+            (
+                "CREATE KAFKA TOPIC INGESTOR by_domain FROM broker TOPIC 'events' OFFSET BY \
+                 DOMAIN MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT \
+                 ALL UNPARAMETRIZED FLUSH IMMEDIATE",
+                vec![
+                    State::BranchAggregated,
+                    State::BranchLifecycle,
+                    State::KafkaOffsets,
+                ],
+            ),
+            (
+                "CREATE KAFKA TOPIC INGESTOR by_group FROM broker TOPIC 'events' OFFSET BY \
+                 CONSUMER GROUP 'group' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s \
+                 RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND DECODE USING event_codec TO \
+                 events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE",
+                processor.to_vec(),
+            ),
+            (
+                "CREATE KAFKA TOPIC INGESTOR limited FROM broker TOPIC 'events' OFFSET BY \
+                 CONSUMER GROUP 'group' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s \
+                 RETRY POLICY BACKOFF 200ms MAX 5s RATE LIMIT 1KiB OF payload.bytes PER 1s BURST \
+                 16 ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL \
+                 UNPARAMETRIZED FLUSH IMMEDIATE",
+                vec![
+                    State::BranchAggregated,
+                    State::BranchLifecycle,
+                    State::RateLimitAllowances,
+                ],
+            ),
+            (
+                "CREATE JUNCTION route FROM events PARAMETRIZED BY by_tenant TO routed INHERIT \
+                 ALL FLUSH IMMEDIATE",
+                processor.to_vec(),
+            ),
+            (
+                "CREATE DEDUPLICATOR waiting FROM events DEDUPLICATE ON SCHEMA event_key INHERIT \
+                 value MAX TIME 10m PARAMETRIZED BY by_tenant USING MATERIALIZED STATE kept \
+                 REQUIRED WAIT TO out INHERIT ALL FLUSH IMMEDIATE",
+                vec![
+                    State::BranchAggregated,
+                    State::BranchLifecycle,
+                    State::Deduplicator,
+                    State::RequiredWaitMessages,
+                ],
+            ),
+            (
+                "CREATE REORDERER defaulted FROM events BY SCHEMA event_key INHERIT value MAX \
+                 TIME 10m PARAMETRIZED BY by_tenant USING MATERIALIZED STATE kept DEFAULT { \
+                 tenant = \"unknown\" } TO out INHERIT ALL FLUSH IMMEDIATE",
+                vec![
+                    State::BranchAggregated,
+                    State::BranchLifecycle,
+                    State::ReordererRows,
+                ],
+            ),
+            (
+                "CREATE CORRELATOR pairs LEFT FROM events RIGHT FROM answers CORRELATE BY SCHEMA \
+                 event_key LEFT INHERIT value RIGHT INHERIT value MATCH EARLIEST MAX TIME 10m ON \
+                 CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY by_tenant TO out SET tenant = \
+                 left.tenant FLUSH IMMEDIATE",
+                vec![
+                    State::BranchAggregated,
+                    State::BranchLifecycle,
+                    State::CorrelatorRecords,
+                ],
+            ),
+            (
+                "CREATE INFERENCER stateless FROM features USING RESOURCE inference VERSION 1 \
+                 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED INPUTS { 'features' DENSE \
+                 TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] } \
+                 PARAMETRIZED BY by_tenant TO scored SET tenant = branch.tenant, score = score \
+                 FLUSH IMMEDIATE",
+                processor.to_vec(),
+            ),
+            (
+                "CREATE INFERENCER running FROM features USING RESOURCE inference VERSION 1 FILE \
+                 'models/running_sum.onnx' WORKING MEMORY RELEASED INPUTS { 'features' DENSE \
+                 TENSOR<F32>[2] = input.vector, 'state_in' DENSE TENSOR<F32>[2] = state.total } \
+                 STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = \
+                 'state_out' DENSE TENSOR<F32>[2] } OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] \
+                 } PARAMETRIZED BY by_tenant TO scored SET tenant = branch.tenant, score = score \
+                 FLUSH IMMEDIATE",
+                vec![
+                    State::BranchAggregated,
+                    State::BranchLifecycle,
+                    State::Inferencer,
+                ],
+            ),
+            (
+                "CREATE KAFKA TOPIC EMITTER published FROM events TO broker TOPIC 'out' MODE NO \
+                 ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL \
+                 FLUSH EACH 100ms MAX BATCH SIZE 1MiB",
+                vec![State::BranchAggregated, State::EmitterUncommittedRecords],
+            ),
+            (
+                "CREATE ICEBERG TABLE EMITTER staged FROM events TO storage TABLE 'Orders' \
+                 NAMESPACE 'analytics' LOCATION 's3://warehouse/orders' CATALOG catalog COMMIT \
+                 EACH 1m MAX SIZE 64MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'seq' \
+                 = input.seq } FLUSH IMMEDIATE",
+                vec![
+                    State::BranchAggregated,
+                    State::EmitterUncommittedRecords,
+                    State::IcebergStagedRows,
+                ],
+            ),
+            (
+                "CREATE ICEBERG TABLE EMITTER waiting FROM events USING MATERIALIZED STATE kept \
+                 REQUIRED WAIT TO storage TABLE 'Orders' NAMESPACE 'analytics' LOCATION \
+                 's3://warehouse/orders' CATALOG catalog COMMIT EACH 1m MAX SIZE 64MiB MODE ACK \
+                 RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'seq' = input.seq } FLUSH IMMEDIATE",
+                vec![
+                    State::BranchAggregated,
+                    State::RequiredWaitMessages,
+                    State::EmitterUncommittedRecords,
+                    State::IcebergStagedRows,
+                ],
+            ),
+        ];
+        for (source, expected) in cases {
+            let nervix_models::Statement::Create(statement) =
+                nervix_plexus::statement::parse_statement(source)
+                    .assured("the fixture writes complete current statements")
+            else {
+                panic!("the fixture only creates graph Models: {source}");
+            };
+            let model: Model = (*statement.body)
+                .try_map_resource_versions(|_, _| -> Result<u64, std::convert::Infallible> {
+                    Ok(1)
+                })
+                .assured("pinning every resource at one version cannot fail");
+            let scheduled = NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]));
+            assert_eq!(
+                scheduled.node.ownership_state_components(),
+                expected,
+                "{source}"
+            );
+        }
     }
 }

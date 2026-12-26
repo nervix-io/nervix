@@ -7,6 +7,7 @@ processes, because what it must prove is how real processes end and what they le
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from scripts import deloxide_lane
+from scripts import build_parallelism, deloxide_lane
 from scripts.deloxide_lane import (
     Ended,
     Ending,
@@ -206,6 +207,40 @@ FEATURE = textwrap.dedent(
     """
 )
 
+SECOND_FEATURE = textwrap.dedent(
+    """
+    @lane
+    Feature: Second
+      Scenario: One node again
+        Given a step
+    """
+)
+
+# One scenario invocation over two feature files of one directory, as `pool-wait`,
+# `stress-pool-wait` and `stress-endpoint-acknowledgement` register theirs.
+TWO_FEATURES = replaced(
+    INVENTORY,
+    ('inputs = ["features/**/*.feature"]', 'inputs = ["features/lane.feature", "features/second.feature"]'),
+    (
+        "[[owner]]\n",
+        textwrap.dedent(
+            """\
+            [[workload]]
+            coverage = "The second feature's node lock."
+            examples = 1
+            feature = "features/second.feature"
+            id = "scenario.second"
+            invariant = "The second feature's node records no finding."
+            invocation = "scenarios"
+            scenario = "One node again"
+            selections = ["deloxide", "deloxide-order"]
+
+            [[owner]]
+            """
+        ),
+    ),
+)
+
 CLEAN_SUMMARY = (
     "evidence summary: scope=whole-process findings=0 active=0 potential=0 unreviewed=0 "
     "nonqualifying=0 repeated-deliveries=0 lost-handoff=0 lost-order-history=0 lost-retention=0\n"
@@ -248,9 +283,73 @@ def artifact(kind: str, name: str, executable: Path, manifest: Path, test: bool 
     })
 
 
+def alternatives(pattern: str) -> list[str]:
+    """`pattern` with every brace group expanded into its alternatives."""
+
+    opening = pattern.find("{")
+    if opening < 0:
+        return [pattern]
+    closing = pattern.index("}", opening)
+    return [
+        expanded
+        for option in pattern[opening + 1:closing].split(",")
+        for expanded in alternatives(pattern[:opening] + option + pattern[closing + 1:])
+    ]
+
+
+def glob_matches(parts: Sequence[str], pattern: str) -> bool:
+    """Whether a relative path matches a glob as globwalk's gitignore rules read it: a pattern
+    without `/` matches a name at any depth, `*` stays within one name and `**` spans names."""
+
+    def matches(rest: Sequence[str], segments: Sequence[str]) -> bool:
+        if not segments:
+            return not rest
+        if segments[0] == "**":
+            return any(matches(rest[index:], segments[1:]) for index in range(len(rest) + 1))
+        return bool(rest) and fnmatch.fnmatchcase(rest[0], segments[0]) and matches(rest[1:], segments[1:])
+
+    if "/" not in pattern:
+        return fnmatch.fnmatchcase(parts[-1], pattern)
+    return matches(parts, pattern.split("/"))
+
+
+class ScenarioRunner:
+    """The scenario runner's contract for `--input` (`tests/common/scenario_input.rs`), which
+    `tests/common/scenario_input_tests.rs` holds the runner itself to: Clap refuses a second
+    `--input` with status 2 before any scenario starts, and the one input selects a file, or what a
+    glob matches below the deepest directory before its first glob component."""
+
+    REFUSAL = "error: the argument '--input <PATH_OR_GLOB>' cannot be used multiple times\n"
+    # A path component holding one of these starts the glob.
+    GLOB = frozenset("*?[{")
+
+    @staticmethod
+    def inputs(argv: Sequence[str]) -> list[str]:
+        return [argv[index + 1] for index, argument in enumerate(argv[:-1]) if argument == "--input"]
+
+    @classmethod
+    def select(cls, value: str) -> tuple[Path, list[Path]]:
+        """The directory the runner walks for one input, and the feature files it selects there."""
+
+        path = Path(value)
+        if path.is_file():
+            return path.parent, [path]
+        parts = path.parts
+        first = next(index for index, part in enumerate(parts) if not cls.GLOB.isdisjoint(part))
+        walked = Path(*parts[:first])
+        patterns = alternatives("/".join(parts[first:]))
+        selected = [
+            candidate for candidate in sorted(walked.rglob("*"))
+            if candidate.is_file()
+            and any(glob_matches(candidate.relative_to(walked).parts, pattern) for pattern in patterns)
+        ]
+        return walked, selected
+
+
 class ScriptedProcesses(Processes):
     """The lane's processes, scripted: builds print their artifacts, test runs print libtest's
-    report and record evidence, and the report tool answers from the evidence file's name."""
+    report and record evidence, the scenario binary holds its arguments to the runner's contract,
+    and the report tool answers from the evidence file's name."""
 
     def __init__(self, root: Path, selection: str = "deloxide") -> None:
         super().__init__({}, 1.0)
@@ -274,6 +373,8 @@ class ScriptedProcesses(Processes):
         }
         self.scenario_summary = "2 scenarios (2 passed)"
         self.scenario_summaries: dict[str, str] = {}
+        # What each scenario launch's one input made the runner walk and select.
+        self.selections: dict[str, tuple[Path, list[Path]]] = {}
 
     def executable(self, name: str) -> Path:
         return self.root / "bin" / name
@@ -310,6 +411,12 @@ class ScriptedProcesses(Processes):
         elif launch.name.startswith("conformance-"):
             launch.log.write_text(libtest({"tests::tracked_locks::debug_never_waits": "ok"}, filtered=1))
         elif launch.name == "scenarios" or launch.name.startswith("scenarios-"):
+            inputs = ScenarioRunner.inputs(launch.argv)
+            if len(inputs) > 1:
+                launch.log.write_text(ScenarioRunner.REFUSAL)
+                return Ended(4242, Ending.EXITED, 2, None, 0.4)
+            if inputs:
+                self.selections[launch.name] = ScenarioRunner.select(inputs[0])
             summary = self.scenario_summaries.get(launch.name, self.scenario_summary)
             launch.log.write_text(f"[Summary]\n1 feature\n{summary}\n4 steps (4 passed)\n")
         directory = launch.environment.get(deloxide_lane.EVIDENCE_VARIABLE)
@@ -414,6 +521,15 @@ def quietly(function: Callable[[], int]) -> int:
             sys.stdout, sys.stderr = stdout, stderr
 
 
+def cargo_argv(launch: Launch) -> tuple[str, ...]:
+    """The Cargo command of a build launch, which runs it as a Cargo step of the sizing owner named
+    for the lane and the build."""
+    owner = (sys.executable, str(deloxide_lane.SIZING_OWNER), "cargo")
+    if launch.argv[:3] != owner or launch.argv[4:5] != ("--",):
+        raise AssertionError(f"{launch.name} does not run through the sizing owner: {launch.argv}")
+    return ("cargo", *launch.argv[5:])
+
+
 class InventoryTests(unittest.TestCase):
     def test_stressed_lifecycle_phases_are_complete_disjoint_and_bounded(self) -> None:
         inventory = deloxide_lane.load_inventory(REPOSITORY)
@@ -438,7 +554,7 @@ class InventoryTests(unittest.TestCase):
         for index, group in enumerate(identities):
             for other in identities[index + 1:]:
                 self.assertTrue(group.isdisjoint(other))
-        self.assertEqual([sum(scenario.runs for scenario in group) for group in groups], [414, 12, 6])
+        self.assertEqual([sum(scenario.runs for scenario in group) for group in groups], [419, 14, 6])
         for invocation, group in zip(phases, groups, strict=True):
             registered = inventory.workloads_of(invocation.id, "deloxide-stress")
             self.assertEqual(deloxide_lane.scenario_problems(invocation, registered, group), [])
@@ -630,11 +746,11 @@ class InventoryTests(unittest.TestCase):
                     self.assertEqual(counterpart.invariant, workload.invariant)
                     self.assertTrue(counterpart.coverage.startswith("Under scheduling stress: "))
         self.assertEqual(set(stressed), expected)
-        self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-scenarios", "deloxide-stress")), 414)
+        self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-scenarios", "deloxide-stress")), 419)
         self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-transaction-retention", "deloxide-stress")), 6)
-        self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-endpoint-acknowledgement", "deloxide-stress")), 12)
+        self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-endpoint-acknowledgement", "deloxide-stress")), 14)
         self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-paced-simulation", "deloxide-stress")), 36)
-        self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-restore-scenarios", "deloxide-stress-restore")), 151)
+        self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-restore-scenarios", "deloxide-stress-restore")), 160)
         stress_ids = {workload.id for workload in inventory.workloads.values() if workload.id.startswith("stress.")}
         for path, owner in inventory.owners.items():
             with self.subTest(owner=path):
@@ -660,6 +776,29 @@ class InventoryTests(unittest.TestCase):
                 registered = inventory.workloads_of(invocation.id, selection)
                 self.assertEqual(deloxide_lane.scenario_problems(invocation, registered, discovered), [])
                 self.assertGreater(sum(scenario.runs for scenario in discovered), 0)
+
+    def test_every_scenario_run_passes_one_input_that_selects_exactly_its_feature_files(self) -> None:
+        inventory = deloxide_lane.load_inventory(REPOSITORY)
+        features = REPOSITORY / "tests/features"
+        for invocation in inventory.invocations.values():
+            if invocation.kind is not Kind.CUCUMBER:
+                continue
+            for selection in sorted(invocation.selections):
+                registered = inventory.workloads_of(invocation.id, selection)
+                build = inventory.selections[selection].feature
+                for chunk in deloxide_lane.scenario_chunks(REPOSITORY, invocation, registered, build):
+                    with self.subTest(invocation=invocation.id, selection=selection, run=chunk.name):
+                        arguments = deloxide_lane.scenario_arguments(REPOSITORY, chunk, invocation.concurrency)
+                        inputs = ScenarioRunner.inputs(arguments)
+                        self.assertEqual(len(inputs), 1, arguments)
+                        walked, selected = ScenarioRunner.select(inputs[0])
+                        named = sorted({
+                            path for pattern in chunk.inputs for path in REPOSITORY.glob(pattern)
+                            if path.is_file()
+                        })
+                        self.assertEqual(selected, named)
+                        # The runner walks below the features alone, never the generated trees.
+                        self.assertTrue(walked.is_relative_to(features), walked)
 
     def test_order_scenarios_have_fresh_feature_and_large_example_processes(self) -> None:
         inventory = deloxide_lane.load_inventory(REPOSITORY)
@@ -821,6 +960,10 @@ class InventoryTests(unittest.TestCase):
             "scenarios without a concurrency": (edited("concurrency = 4\n", ""), "needs a positive integer `concurrency`"),
             "a libtest concurrency": (edited('id = "probes"', 'id = "probes"\nconcurrency = 2'), "has no `inputs`, `tags`, `driver` or `concurrency`"),
             "a tag without its sign": (edited('tags = ["@lane"]', 'tags = ["lane"]'), "does not start with `@`"),
+            "inputs no runner input can name": (
+                edited('inputs = ["features/**/*.feature"]', 'inputs = ["features/lane.feature", "other/lane.feature"]'),
+                "invocation scenarios: the scenario runner takes one `--input`",
+            ),
             "probes that keep nothing": (edited("artifacts = true\n", ""), "needs the `probes` libtest invocation"),
             "a suite bound inside its reserve": (edited("bound_seconds = 120", "bound_seconds = 10"), "leaves the suite no budget"),
             "a malformed identity": (edited('id = "probe.cycle"', 'id = "Probe Cycle"'), "an identity is a kind and dotted lowercase words"),
@@ -892,6 +1035,34 @@ class InventoryTests(unittest.TestCase):
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_a_run_names_every_feature_file_in_one_runner_input(self) -> None:
+        self.assertEqual(
+            deloxide_lane.runner_input(["features/lane.feature"]), "features/{lane.feature,lane.feature}"
+        )
+        self.assertEqual(deloxide_lane.runner_input(["features/**/*.feature"]), "features/**/*.feature")
+        self.assertEqual(
+            deloxide_lane.runner_input([
+                "tests/features/runtime/client_pool_bounds.feature",
+                "tests/features/runtime/client_pool_sharing.feature",
+            ]),
+            "tests/features/runtime/{client_pool_bounds.feature,client_pool_sharing.feature}",
+        )
+        refused = {
+            "two directories": (
+                ["tests/features/runtime/a.feature", "tests/features/cluster/b.feature"],
+                "these lie in tests/features/cluster, tests/features/runtime",
+            ),
+            "the checkout itself": (["a.feature", "b.feature"], "not `.`"),
+            "a directory written as a glob": (["tests/*/a.feature", "tests/*/b.feature"], r"not `tests/\*`"),
+            "a name holding a comma": (
+                ["tests/features/a,b.feature", "tests/features/c.feature"],
+                "`a,b.feature` cannot join",
+            ),
+        }
+        for case, (inputs, message) in refused.items():
+            with self.subTest(case=case), self.assertRaisesRegex(LaneError, message):
+                deloxide_lane.runner_input(inputs)
+
     def test_listed_tests_are_read_from_libtests_terse_list(self) -> None:
         output = "cycle_reports: test\nmodule::bench_x: benchmark\n\n2 tests, 0 benchmarks\nworkload: test\n"
         self.assertEqual(deloxide_lane.listed_tests(output), ["cycle_reports", "workload"])
@@ -1248,6 +1419,49 @@ class LaneTests(unittest.TestCase):
         self.assertEqual([(stage["name"], stage["duration_seconds"]) for stage in stages], [("build", 630.0), ("workloads", 0.0)])
         self.assertTrue(all(stage["verdict"] == "complete" for stage in stages))
 
+    def test_a_run_of_two_feature_files_passes_the_runner_one_input_that_selects_both(self) -> None:
+        fixture = Fixture(self, TWO_FEATURES)
+        (fixture.root / "features/second.feature").write_text(SECOND_FEATURE)
+        # A tagged feature beside them that the invocation names nowhere, so no run may select it.
+        (fixture.root / "features/third.feature").write_text(SECOND_FEATURE.replace("Second", "Third"))
+        lane_feature = fixture.root / "features/lane.feature"
+        second_feature = fixture.root / "features/second.feature"
+
+        # Active detection runs both files in one process: the runner takes `--input` once, so the
+        # lane passes one glob that names both, and the runner walks their directory alone.
+        processes = ScriptedProcesses(fixture.root)
+        processes.scenario_summary = "3 scenarios (3 passed)"
+        lane = fixture.lane(processes)
+        self.assertEqual(quietly(lane.execute), 0)
+        scenarios = next(launch for launch in processes.launches if launch.name == "scenarios")
+        self.assertEqual(
+            ScenarioRunner.inputs(scenarios.argv),
+            [str(fixture.root / "features/{lane.feature,second.feature}")],
+        )
+        self.assertEqual(
+            processes.selections["scenarios"],
+            (fixture.root / "features", [lane_feature, second_feature]),
+        )
+        content = record(lane)
+        self.assertEqual(content["verdict"], "complete")
+        self.assertEqual(
+            [workload["id"] for workload in content["workloads"] if workload["invocation"] == "scenarios"],
+            ["scenario.nodes", "scenario.second"],
+        )
+
+        # Order analysis starts a process per feature file, each with its own one input.
+        processes = ScriptedProcesses(fixture.root, "deloxide-order")
+        processes.scenario_summaries = {
+            "scenarios-0": "2 scenarios (2 passed)",
+            "scenarios-1": "1 scenario (1 passed)",
+        }
+        lane = fixture.lane(processes, "deloxide-order")
+        self.assertEqual(quietly(lane.execute), 0)
+        self.assertEqual(
+            {name: selected for name, (_, selected) in processes.selections.items()},
+            {"scenarios-0": [lane_feature], "scenarios-1": [second_feature]},
+        )
+
     def test_the_paced_driver_build_uses_the_build_stage_and_keeps_its_python_interpreter(self) -> None:
         fixture = Fixture(self, INVENTORY.replace('tags = ["@lane"]', 'tags = ["@lane"]\ndriver = "nervix-paced-simulation"'))
         processes = ScriptedProcesses(fixture.root)
@@ -1405,10 +1619,10 @@ class LaneTests(unittest.TestCase):
         launches = {launch.name: launch for launch in processes.launches}
         self.assertEqual(list(launches), ["probes-build", "owner-tests-build", "scenarios-build", "probes", "owner-tests-owner.store", "scenarios-0"])
         build = launches["probes-build"]
-        self.assertEqual(build.argv[:5], ("cargo", "test", "--no-run", "--package", "nervix-deadlock"))
-        self.assertIn("deloxide-order", build.argv)
+        self.assertEqual(cargo_argv(build)[:5], ("cargo", "test", "--no-run", "--package", "nervix-deadlock"))
+        self.assertIn("deloxide-order", cargo_argv(build))
         self.assertEqual(build.environment["CARGO_TARGET_DIR"], str(self.fixture.target / "deloxide"))
-        self.assertEqual(launches["owner-tests-build"].argv[5:8], ("--features", "testing deloxide-order", "--lib"))
+        self.assertEqual(cargo_argv(launches["owner-tests-build"])[5:8], ("--features", "testing deloxide-order", "--lib"))
         probes = launches["probes"]
         self.assertEqual(probes.argv, (str(processes.executable("probes")),))
         self.assertEqual(probes.cwd, self.fixture.root / "crates/deadlock")
@@ -1442,8 +1656,8 @@ class LaneTests(unittest.TestCase):
         self.assertEqual(deloxide_lane.read_complete(lane.record.path, "deloxide-restore"), content)
         launches = {launch.name: launch for launch in processes.launches}
         self.assertEqual(list(launches), ["probes-build", "scenarios-build", "probes", "scenarios"])
-        self.assertEqual(launches["probes-build"].argv[5:8], ("--features", "deloxide", "--test"))
-        self.assertEqual(launches["scenarios-build"].argv[5:8], ("--features", "deloxide", "--test"))
+        self.assertEqual(cargo_argv(launches["probes-build"])[5:8], ("--features", "deloxide", "--test"))
+        self.assertEqual(cargo_argv(launches["scenarios-build"])[5:8], ("--features", "deloxide", "--test"))
 
         # An order build starts a fresh scenario process per feature whatever its selection's name.
         processes = ScriptedProcesses(fixture.root, "deloxide-order")
@@ -1453,8 +1667,72 @@ class LaneTests(unittest.TestCase):
             [launch.name for launch in processes.launches],
             ["probes-build", "scenarios-build", "probes", "scenarios-0"],
         )
-        self.assertEqual(processes.launches[0].argv[5:7], ("--features", "deloxide-order"))
+        self.assertEqual(cargo_argv(processes.launches[0])[5:7], ("--features", "deloxide-order"))
         self.assertEqual(record(lane)["feature"], "deloxide-order")
+
+    def test_every_build_is_a_cargo_step_of_the_sizing_owner(self) -> None:
+        # Right before each build starts, the owner measures the machine and sets the build's
+        # compiler count, so a lane on a busy machine starts no more compilers than it can take.
+        processes = ScriptedProcesses(self.fixture.root, "deloxide-order")
+        lane = self.fixture.lane(processes, "deloxide-order")
+        self.assertEqual(quietly(lane.execute), 0)
+        builds = [launch for launch in processes.launches if launch.stdout is not None]
+        self.assertEqual([build.name for build in builds], ["probes-build", "owner-tests-build", "scenarios-build"])
+        for build in builds:
+            self.assertEqual(
+                build.argv[:5],
+                (sys.executable, str(deloxide_lane.SIZING_OWNER), "cargo", f"deloxide lane (deloxide-order) {build.name}", "--"),
+            )
+            self.assertEqual(cargo_argv(build)[1:3], ("test", "--no-run"))
+        self.assertTrue(deloxide_lane.SIZING_OWNER.is_file())
+
+    def test_the_owner_sizes_a_server_build_holds_its_share_and_keeps_cargos_output(self) -> None:
+        processes = ScriptedProcesses(self.fixture.root, "deloxide-order")
+        lane = self.fixture.lane(processes, "deloxide-order")
+        self.assertEqual(quietly(lane.execute), 0)
+        build = next(launch for launch in processes.launches if launch.name == "owner-tests-build")
+        self.assertEqual(cargo_argv(build)[3:5], ("--package", "nervix-server"))
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            cargo = scratch / "bin" / "cargo"
+            cargo.parent.mkdir()
+            # Cargo's stand-in reports the compiler count it was given and the shares held while it
+            # runs, as Cargo's one JSON message.
+            cargo.write_text(textwrap.dedent("""\
+                #!/bin/sh
+                shares=$(ls "$TMPDIR"/nervix-build-memory-*/share-*.lock 2>/dev/null | wc -l | tr -d ' ')
+                printf '{"jobs":"%s","shares":"%s","arguments":"%s"}\\n' "$CARGO_BUILD_JOBS" "$shares" "$*"
+            """))
+            cargo.chmod(0o755)
+            decisions = scratch / "decisions.log"
+            unset = {
+                build_parallelism.RUN_ENV,
+                build_parallelism.MODE_ENV,
+                build_parallelism.RECIPE_JOBS_ENV,
+                build_parallelism.CARGO_JOBS_ENV,
+                build_parallelism.RECORD_ENV,
+                "NERVIX_LINT_ADMISSION",
+            }
+            environment = {name: value for name, value in os.environ.items() if name not in unset}
+            environment["PATH"] = f"{cargo.parent}{os.pathsep}{os.environ.get('PATH', os.defpath)}"
+            environment["TMPDIR"] = str(scratch)
+            environment[build_parallelism.RECORD_ENV] = str(decisions)
+            completed = subprocess.run(
+                list(build.argv), cwd=self.fixture.root, env=environment, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(completed.stdout.count("\n"), 1, completed.stdout)
+            message = json.loads(completed.stdout)
+            self.assertEqual(message["arguments"], " ".join(cargo_argv(build)[1:]))
+            self.assertTrue(message["jobs"].isdecimal() and int(message["jobs"]) >= 1, message)
+            self.assertEqual(message["shares"], "1")
+            [decision] = decisions.read_text().splitlines()
+            self.assertIn(f"step={build.argv[3]!r}", decision)
+            self.assertIn(f"memory_share_bytes={build_parallelism.LIBRARY_SHARE_BYTES}", decision)
+            self.assertIn(f"cargo_jobs={message['jobs']}", decision)
+            self.assertIn("decision=start", decision)
+            shares = scratch / f"nervix-build-memory-{os.getuid()}"
+            self.assertEqual(sorted(shares.glob("share-*")), [])
 
     def test_an_instrumented_run_builds_where_the_collector_chose_and_starts_through_its_runner(self) -> None:
         inventory = INVENTORY.replace('tags = ["@lane"]', 'tags = ["@lane"]\ndriver = "nervix-paced-simulation"')
@@ -1479,7 +1757,7 @@ class LaneTests(unittest.TestCase):
         self.assertEqual([measurement["kind"] for measurement in record(lane)["build_measurements"]], ["initial", "warm"])
         launches = {launch.name: launch for launch in processes.launches}
         for name in ("probes-build", "owner-tests-build", "scenarios-build", "conformance-build", "nervix-paced-simulation-build"):
-            self.assertEqual(launches[name].argv, launches[name + "-warm"].argv)
+            self.assertEqual(cargo_argv(launches[name]), cargo_argv(launches[name + "-warm"]))
             self.assertEqual(launches[name].environment, launches[name + "-warm"].environment)
             self.assertLess(processes.launches.index(launches[name + "-warm"]), processes.launches.index(probes))
         self.assertEqual(deloxide_lane.read_complete(lane.record.path, "deloxide")["verdict"], "complete")
@@ -1551,7 +1829,7 @@ class LaneTests(unittest.TestCase):
         self.assertEqual(deloxide_lane.read_complete(lane.record.path, "deloxide"), content)
         launches = {launch.name: launch for launch in processes.launches}
         self.assertEqual(
-            launches["conformance-build"].argv[3:8],
+            cargo_argv(launches["conformance-build"])[3:8],
             ("--package", "nervix-primitives", "--features", "native deloxide", "--lib"),
         )
         check = launches["conformance-primitive.debug"]

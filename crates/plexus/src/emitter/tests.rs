@@ -122,8 +122,10 @@ fn http_emitter_body_modes_roundtrip_with_the_fixed_request_head() {
         let source = format!(
             "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD 'POST' PATH \
              '/v1/events?tag=a' HEADERS {{ 'content-type' = 'application/json', 'authorization' = \
-             CLIENT SECRET 'secret.api_token' }} MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s \
-             {body} FLUSH IMMEDIATE;"
+             CLIENT SECRET 'secret.api_token' }} ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED \
+             ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS \
+             DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE ACK RETRY POLICY BACKOFF 250ms MAX \
+             30s {body} FLUSH IMMEDIATE;"
         );
         let parsed = parse_create_emitter(&source).expect("HTTP emitter should parse");
         let canonical = parsed
@@ -145,8 +147,10 @@ fn http_emitter_body_modes_roundtrip_with_the_fixed_request_head() {
 fn the_request_head_is_the_written_method_path_and_headers_in_written_order() {
     let parsed = parse_create_emitter(
         "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD 'patch' PATH '/a/../events' \
-         HEADERS { 'X-Tenant' = 'north', 'accept' = 'application/json' } MODE ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s WITHOUT BODY FLUSH IMMEDIATE;",
+         HEADERS { 'X-Tenant' = 'north', 'accept' = 'application/json' } ON RESPONSE 2xx OK ON \
+         RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE \
+         413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE ACK RETRY POLICY BACKOFF \
+         250ms MAX 30s WITHOUT BODY FLUSH IMMEDIATE;",
     )
     .expect("a fixed request head parses");
 
@@ -224,32 +228,39 @@ fn fields_named_like_keywords_stay_in_a_fifo_group_and_values() {
 #[test]
 fn http_emitter_requires_ordered_request_and_body_clauses() {
     for connector in [
-        "HTTP REQUEST EMITTER emit FROM p99 TO api PATH '/' MODE ACK RETRY POLICY BACKOFF 250ms \
-         MAX 30s WITHOUT BODY",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api PATH '/' ON RESPONSE ANY RETRY MODE ACK RETRY \
+         POLICY BACKOFF 250ms MAX 30s WITHOUT BODY",
         "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' MODE ACK RETRY POLICY BACKOFF \
          250ms MAX 30s WITHOUT BODY",
-        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' MODE NO ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s WITHOUT BODY",
-        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' MODE ACK SEQUENTIAL ACK \
-         TIMEOUT 1s RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY",
-        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' MODE ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s",
-        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' MODE ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s WITHOUT BODY INHERIT ALL",
-        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' MODE ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s WITHOUT BODY SET id = input.id",
-        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' MODE ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s WITHOUT BODY VALUES { 'id' = input.id }",
-        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' MODE ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s ENCODE USING body_codec WITHOUT BODY",
-        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' MODE ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s WITHOUT BODY BATCH MAX MESSAGES 2 MAX SIZE 1MiB",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' ON RESPONSE ANY RETRY \
+         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' ON RESPONSE ANY RETRY \
+         MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' ON RESPONSE ANY RETRY \
+         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' ON RESPONSE ANY RETRY \
+         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY INHERIT ALL",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' ON RESPONSE ANY RETRY \
+         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY SET id = input.id",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' ON RESPONSE ANY RETRY \
+         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY VALUES { 'id' = input.id }",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' ON RESPONSE ANY RETRY \
+         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING body_codec WITHOUT BODY",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' ON RESPONSE ANY RETRY \
+         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY BATCH MAX MESSAGES 2 MAX SIZE \
+         1MiB",
         "HTTP REQUEST EMITTER emit FROM p99 TO api HEADERS { 'accept' = 'text/plain' } METHOD \
-         'GET' PATH '/' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY",
+         'GET' PATH '/' ON RESPONSE ANY RETRY MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT \
+         BODY",
         "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' HEADERS { 'accept' = 'text/plain' \
-         } PATH '/' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY",
-        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' MODE ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s HEADERS { 'accept' = 'text/plain' } WITHOUT BODY",
+         } PATH '/' ON RESPONSE ANY RETRY MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' ON RESPONSE ANY RETRY \
+         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s HEADERS { 'accept' = 'text/plain' } WITHOUT \
+         BODY",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' ON RESPONSE ANY RETRY \
+         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON RESPONSE ANY RETRY WITHOUT BODY",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' ON RESPONSE ANY RETRY PATH '/' \
+         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY",
     ] {
         let source = format!("CREATE {connector} FLUSH IMMEDIATE;");
         assert!(parse_create_emitter(&source).is_err(), "{source}");
@@ -263,8 +274,15 @@ fn http_emitter_completion_follows_clause_order() {
     let head = format!("{prefix}METHOD 'POST' PATH '/events' ");
     assert_eq!(
         suggest_create_emitter(&head, head.len()),
-        vec!["HEADERS", "MODE"]
+        vec!["HEADERS", "ON RESPONSE", "RESPONSE FORMAT"]
     );
+    let reading = format!("{head}RESPONSE FORMAT JSON ");
+    assert_eq!(
+        suggest_create_emitter(&reading, reading.len()),
+        vec!["MAX RESPONSE SIZE"]
+    );
+    let head = format!("{head}ON RESPONSE ANY RETRY ");
+    assert_eq!(suggest_create_emitter(&head, head.len()), vec!["MODE"]);
     let mode = format!("{head}MODE ");
     assert_eq!(suggest_create_emitter(&mode, mode.len()), vec!["ACK"]);
     let body = format!("{mode}ACK RETRY POLICY BACKOFF 250ms MAX 30s ");
@@ -279,7 +297,9 @@ fn http_alter_emitter_roundtrips_both_explicit_body_selections() {
     for body in ["ENCODE USING body_codec", "WITHOUT BODY"] {
         let source = format!(
             "ALTER HTTP REQUEST EMITTER send SET TO api METHOD 'PUT' PATH '/events' HEADERS {{ \
-             'x-tenant' = 'north' }} MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s {body};"
+             'x-tenant' = 'north' }} ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE \
+             401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON \
+             RESPONSE ANY REFUSED MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s {body};"
         );
         let parsed = parse_alter_emitter(&source).expect("HTTP replacement should parse");
         let canonical = parsed
@@ -293,15 +313,18 @@ fn http_alter_emitter_roundtrips_both_explicit_body_selections() {
 #[test]
 fn an_http_emitter_moves_to_without_body_and_drops_its_inheritance_in_one_alter() {
     let mut emitter = parse_create_emitter(
-        "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD 'POST' PATH '/events' MODE \
-         ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING body_codec INHERIT ALL FLUSH \
-         IMMEDIATE;",
+        "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD 'POST' PATH '/events' ON \
+         RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx \
+         RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE ACK \
+         RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING body_codec INHERIT ALL FLUSH IMMEDIATE;",
     )
     .expect("an encoded HTTP request emitter parses")
     .body;
     let alter = parse_alter_emitter(
-        "ALTER HTTP REQUEST EMITTER send SET TO api METHOD 'POST' PATH '/events' MODE ACK RETRY \
-         POLICY BACKOFF 250ms MAX 30s WITHOUT BODY, DROP INHERIT;",
+        "ALTER HTTP REQUEST EMITTER send SET TO api METHOD 'POST' PATH '/events' ON RESPONSE 2xx \
+         OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON \
+         RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE ACK RETRY POLICY \
+         BACKOFF 250ms MAX 30s WITHOUT BODY, DROP INHERIT;",
     )
     .expect("a bodyless replacement followed by a construction change parses");
 
@@ -316,8 +339,10 @@ fn an_http_emitter_moves_to_without_body_and_drops_its_inheritance_in_one_alter(
 #[test]
 fn an_http_emitter_changes_its_request_head_part_by_part() {
     let mut emitter = parse_create_emitter(
-        "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD 'POST' PATH '/events' MODE \
-         ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY FLUSH IMMEDIATE;",
+        "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD 'POST' PATH '/events' ON \
+         RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx \
+         RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE ACK \
+         RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY FLUSH IMMEDIATE;",
     )
     .expect("a bodyless HTTP request emitter parses");
     let alter = parse_alter_emitter(
@@ -714,8 +739,7 @@ fn declared_give_up_after(source: &str) -> Option<String> {
         .connector
         .publishing()
         .retry_policy()
-        .give_up_after
-        .clone()
+        .and_then(|policy| policy.give_up_after.clone())
 }
 
 #[rstest::rstest]
@@ -1586,7 +1610,7 @@ fn parses_create_emitter_postgres() {
             TO postgres_client TABLE 'my_table'
             MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
                 "postgres_user_id" = input.user_id,
-                "postgres_now" = NOW() AS STRING,
+                "postgres_now" = CAST::<STRING>(NOW()),
                 "postgres_action" = LOWER(input.action)
             } BATCH MAX MESSAGES 25 MAX SIZE 1MiB
             FLUSH EACH 10s MAX BATCH SIZE 1MiB;
@@ -1617,7 +1641,7 @@ fn parses_create_emitter_postgres() {
             },
             PostgresValueMapping {
                 column: "postgres_now".to_string(),
-                expression: expression("NOW ( ) AS STRING"),
+                expression: expression("CAST::<STRING>(NOW ( ))"),
             },
             PostgresValueMapping {
                 column: "postgres_action".to_string(),
@@ -1818,7 +1842,7 @@ fn parses_create_emitter_mysql() {
             TO mysql_client TABLE 'my_table'
             MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
                 "mysql_user_id" = input.user_id,
-                "mysql_now" = NOW() AS STRING,
+                "mysql_now" = CAST::<STRING>(NOW()),
                 "mysql_action" = LOWER(input.action)
             } BATCH MAX MESSAGES 25 MAX SIZE 1MiB
             FLUSH EACH 10s MAX BATCH SIZE 1MiB;
@@ -1848,7 +1872,7 @@ fn parses_create_emitter_mysql() {
             },
             MySqlValueMapping {
                 column: "mysql_now".to_string(),
-                expression: expression("NOW ( ) AS STRING"),
+                expression: expression("CAST::<STRING>(NOW ( ))"),
             },
             MySqlValueMapping {
                 column: "mysql_action".to_string(),
@@ -1993,7 +2017,7 @@ fn parses_create_emitter_mongodb() {
             TO mongodb_client COLLECTION 'my_collection'
             MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
                 "mongodb_user_id" = input.user_id,
-                "mongodb_now" = NOW() AS STRING,
+                "mongodb_now" = CAST::<STRING>(NOW()),
                 "mongodb_action" = LOWER(input.action)
             } BATCH MAX MESSAGES 25 MAX SIZE 1MiB
             FLUSH EACH 10s MAX BATCH SIZE 1MiB;
@@ -2025,7 +2049,7 @@ fn parses_create_emitter_mongodb() {
             },
             MongoDbValueMapping {
                 column: "mongodb_now".to_string(),
-                expression: expression("NOW ( ) AS STRING"),
+                expression: expression("CAST::<STRING>(NOW ( ))"),
             },
             MongoDbValueMapping {
                 column: "mongodb_action".to_string(),
@@ -2568,7 +2592,7 @@ fn parses_codec_emitter_route_construction() {
             TO broker1 TOPIC 'topic' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
             ENCODE USING my_codec
             INHERIT ALL EXCEPT raw
-            SET normalized = lower(input.name), score = input.score AS FLOAT64
+            SET normalized = lower(input.name), score = CAST::<F64>(input.score)
             WHERE output.active
             INVOKE write_header(lower("TENANT"), input.tenant), write_header("route", output.normalized)
             FLUSH EACH 100ms MAX BATCH SIZE 1MiB;

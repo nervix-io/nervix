@@ -12,8 +12,11 @@ usage:
   verify-recovery-evidence.sh snapshot-catch-up --evidence FILE --output FILE
   verify-recovery-evidence.sh pre-admission --samples FILE --address ADDRESS --isolated-at-ms MS
       --min-window-ms N --max-gap-ms N --output FILE
-  verify-recovery-evidence.sh admission --log FILE --not-before-ns NS --output FILE
+  verify-recovery-evidence.sh admission --log FILE --not-before-ns NS [--pre-admission FILE]
+      --output FILE
   verify-recovery-evidence.sh ownership --before FILE --after FILE --samples FILE --output FILE
+  verify-recovery-evidence.sh registry-reads --reads FILE --expected-reads N --expected-cut VALUE
+      --log FILE --output FILE
 
 snapshot-catch-up requires every survivor to have purged its log past the stopped follower's
 last possible index before the follower restarted, the restarted follower to hold a snapshot
@@ -26,11 +29,22 @@ its metrics, no applied entry past its first sample, and no runtime admission in
 samples must run from --isolated-at-ms, when the isolation was verified, until at least
 --min-window-ms later, with no gap longer than --max-gap-ms.
 
-admission requires the node log to report that runtime execution waited for linearizable
-consensus catch-up and was admitted no earlier than --not-before-ns.
+admission requires a runtime admission log with a committed index no earlier than --not-before-ns.
+With --pre-admission, the observations must show that the node stayed inert through the isolation
+and that the observations ended by the start of healing. Without observations, a preceding
+catch-up warning proves the wait. Any logged catch-up warning must precede admission. The first
+admission read can wait for the link to return and succeed without a warning.
 
 ownership compares the owners before and after a whole-cluster restart with the verdicts the nodes
 reported: an owner may lose its work only if a status sample reports its run recorded lost.
+
+registry-reads judges the reads of graph definitions sent to a returning node, --expected-reads of
+them in each phase. A read sent while the node was isolated must answer no graph definition before
+the node's runtime admission: it is refused with the wait the node is in, or it answers after the
+admission with the `registry_cut` label --expected-cut, the label the majority wrote while the node
+was down. A read sent after the admission must answer with that label. The node's log must show no
+load of locally stored Models and a publication of the registry view of an admitted revision after
+its runtime admission.
 EOF
 }
 
@@ -190,14 +204,15 @@ first_log_ns() {
 }
 
 admission() {
-    local log="" not_before_ns="" output=""
+    local log="" not_before_ns="" pre_admission="" output=""
     while [[ "$#" -gt 0 ]]; do
         case "$1" in
-            --log | --not-before-ns | --output)
+            --log | --not-before-ns | --pre-admission | --output)
                 [[ "$#" -ge 2 ]] || fail_usage "$1 requires a value"
                 case "$1" in
                     --log) log="$2" ;;
                     --not-before-ns) not_before_ns="$2" ;;
+                    --pre-admission) pre_admission="$2" ;;
                     --output) output="$2" ;;
                 esac
                 shift 2
@@ -207,26 +222,45 @@ admission() {
     done
     [[ -n "${output}" ]] || fail_usage '--output is required'
     [[ "${not_before_ns}" =~ ^[0-9]+$ ]] || fail_usage '--not-before-ns must be a nanosecond Unix time'
-    [[ -f "${log}" ]] || fail_usage "node log is missing: ${log}"
+    require_file "${log}"
+    local observation=null
+    if [[ -n "${pre_admission}" ]]; then
+        require_file "${pre_admission}"
+        observation="$(jq -ce 'select(
+            (.verdict | type == "string") and (.checks | type == "object")
+            and (.isolated_at_ms | type == "number") and (.window_ms | type == "number")
+        )' "${pre_admission}")" || fail_usage "the pre-admission verdict does not match its contract: ${pre_admission}"
+    fi
     local waiting_ns admitted_ns committed_index
     waiting_ns="$(first_log_ns "${log}" 'runtime execution is waiting for linearizable consensus catch-up')"
     admitted_ns="$(first_log_ns "${log}" 'runtime execution admitted after linearizable consensus catch-up')"
     committed_index="$(grep -F -m 1 'runtime execution admitted after linearizable consensus catch-up' "${log}" \
         | sed -n 's/.*committed_log_index=\([0-9][0-9]*\).*/\1/p' || true)"
     jq -n \
+        --argjson observation "${observation}" \
         --argjson not_before "${not_before_ns}" \
         --argjson waiting "${waiting_ns:-null}" \
         --argjson admitted "${admitted_ns:-null}" \
         --argjson committed "${committed_index:-null}" '
-        {
-          waited_for_catch_up: ($waiting != null and ($admitted == null or $waiting <= $admitted)),
-          admitted: ($admitted != null),
-          admitted_after_boundary: ($admitted != null and $admitted >= $not_before)
-        } as $checks
+        ($waiting != null and ($admitted == null or $waiting <= $admitted)) as $warned
+        | ($observation.verdict == "pass"
+            and ($observation.isolated_at_ms + $observation.window_ms) * 1000000 <= $not_before) as $observed_inert
+        | {
+            waited_for_catch_up: ($warned or $observed_inert),
+            inert_before_healing: ($observation == null or $observed_inert),
+            warning_precedes_admission: ($waiting == null or $warned),
+            admitted: ($admitted != null),
+            admitted_after_boundary: ($admitted != null and $admitted >= $not_before),
+            admission_reports_committed_index: ($admitted == null or $committed != null)
+          } as $checks
         | {
             verdict: (if all($checks[]; .) then "pass" else "fail" end),
             not_before_ns: $not_before,
             waiting_logged_ns: $waiting,
+            waiting_evidence: (if $warned then "warning"
+                               elif $observed_inert then "inert through the isolation"
+                               else null end),
+            pre_admission_verdict: $observation.verdict,
             admitted_logged_ns: $admitted,
             admitted_after_boundary_ms: (if $admitted == null then null
                                          else (($admitted - $not_before) / 1000000 | floor) end),
@@ -236,6 +270,85 @@ admission() {
           }
     ' >"${output}"
     finish_verdict "${output}" 'startup admission'
+}
+
+registry_reads() {
+    local reads="" expected_reads="" expected_cut="" log="" output=""
+    while [[ "$#" -gt 0 ]]; do
+        case "$1" in
+            --reads | --expected-reads | --expected-cut | --log | --output)
+                [[ "$#" -ge 2 ]] || fail_usage "$1 requires a value"
+                case "$1" in
+                    --reads) reads="$2" ;;
+                    --expected-reads) expected_reads="$2" ;;
+                    --expected-cut) expected_cut="$2" ;;
+                    --log) log="$2" ;;
+                    --output) output="$2" ;;
+                esac
+                shift 2
+                ;;
+            *) fail_usage "unknown registry-reads argument: $1" ;;
+        esac
+    done
+    [[ -n "${output}" ]] || fail_usage '--output is required'
+    [[ "${expected_reads}" =~ ^[1-9][0-9]*$ ]] || fail_usage '--expected-reads must be a positive count'
+    [[ "${expected_cut}" =~ ^[a-z]+$ ]] || fail_usage '--expected-cut must be a lowercase label value'
+    require_file "${log}"
+    [[ -e "${reads}" ]] || fail_usage "required evidence is missing: ${reads}"
+    jq -s -e '
+        all(.[]; (.label | type == "string")
+            and (.phase == "isolated" or .phase == "admitted")
+            and (.started_ms | type == "number")
+            and (.ended_ms | type == "number")
+            and (.answered | type == "boolean")
+            and (.cut == null or (.cut | type == "string"))
+            and (.refusal == null or (.refusal | type == "string")))
+    ' "${reads}" >/dev/null 2>&1 \
+        || fail_usage "registry reads do not match their contract: ${reads}"
+    local admitted_ns published_ns local_models_ns
+    admitted_ns="$(first_log_ns "${log}" 'runtime execution admitted after linearizable consensus catch-up')"
+    published_ns="$(first_log_ns "${log}" 'published the registry view of an admitted revision')"
+    local_models_ns="$(first_log_ns "${log}" 'loaded persisted models from storage')"
+    jq -s \
+        --argjson expected "${expected_reads}" \
+        --arg cut "${expected_cut}" \
+        --argjson admitted "${admitted_ns:-null}" \
+        --argjson published "${published_ns:-null}" \
+        --argjson local_models "${local_models_ns:-null}" '
+        # A node that has not caught up says which wait it is in rather than answering.
+        def explains_wait:
+            . != null
+            and test("waiting for a live cluster parameter publication|catching up with its live cluster parameter publication|completing initialization with its live cluster parameters");
+        def ended_after_admission: $admitted != null and .ended_ms * 1000000 >= $admitted;
+        sort_by(.phase, .label) as $reads
+        | [$reads[] | select(.phase == "isolated")] as $isolated
+        | [$reads[] | select(.phase == "admitted")] as $current
+        | {
+            every_read_recorded: (($isolated | length) == $expected and ($current | length) == $expected),
+            no_graph_answer_before_admission: all($isolated[];
+                ((.answered | not) and (.refusal | explains_wait))
+                or (.answered and ended_after_admission and .cut == $cut)),
+            current_answers_after_admission: all($current[];
+                .answered and ended_after_admission and .cut == $cut),
+            no_local_models_loaded: ($local_models == null),
+            view_published_after_admission: ($admitted != null and $published != null
+                                             and $published >= $admitted)
+          } as $checks
+        | {
+            verdict: (if all($checks[]; .) then "pass" else "fail" end),
+            expected_cut: $cut,
+            reads: [$reads[] | {label, phase, answered, cut, refusal,
+                                waited_ms: (.ended_ms - .started_ms),
+                                ended_after_admission_ms: (if $admitted == null then null
+                                    else ((.ended_ms * 1000000 - $admitted) / 1000000 | floor) end)}],
+            admitted_logged_ns: $admitted,
+            view_published_ns: $published,
+            local_models_loaded_ns: $local_models,
+            checks: $checks,
+            failures: [$checks | to_entries[] | select(.value | not) | .key]
+          }
+    ' "${reads}" >"${output}"
+    finish_verdict "${output}" 'registry reads around admission'
 }
 
 ownership() {
@@ -310,6 +423,7 @@ case "${mode}" in
     pre-admission) pre_admission "$@" ;;
     admission) admission "$@" ;;
     ownership) ownership "$@" ;;
+    registry-reads) registry_reads "$@" ;;
     -h | --help) usage ;;
     *) fail_usage "unknown verify-recovery-evidence mode: ${mode}" ;;
 esac

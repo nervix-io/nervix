@@ -12,13 +12,17 @@ use cucumber::{gherkin::Step, then, when};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{Client, CommandOutcome};
 use nervix_client_wire::{
-    CellView, StateInspection, StateInspectionResult, StateInspectionSection,
+    CellView, StateInspection, StateInspectionResult, StateTableColumnScope, StateTablePage,
 };
 use nervix_models::parse_duration_text;
 use nervix_primitives::time::{Instant, sleep};
 use serde_json::Value;
 
-use crate::{ScenarioWorld, docstring, expand_placeholders};
+use crate::{
+    ScenarioWorld, docstring, expand_placeholders,
+    materialized_state_inspection::{DescribedCounts, describe_entity, table_cell_json},
+    state_reads_in_key_order::reply,
+};
 
 /// Columns whose values are domain times decided when the processor received or will release a
 /// row, so a scenario compares them with dedicated steps instead of literal values.
@@ -37,10 +41,35 @@ mod partition_moves;
 #[path = "published.rs"]
 mod published;
 
-/// One displayed row: its branch key and fields as the shared Row presentation renders them.
+/// One displayed row: its optional partition, branch key and state fields, and the key a
+/// reorderer orders it by when its table carries one.
 struct DisplayedRow {
+    partition: Option<u32>,
     branch: Value,
     fields: serde_json::Map<String, Value>,
+    /// The key the row carries after its `state` columns, under the name of its scope:
+    /// `ordering_key` or `correlation_key`.
+    key: Option<(&'static str, serde_json::Map<String, Value>)>,
+}
+
+/// The name a key column's scope displays under, or `None` for a column outside every key.
+fn key_scope_name(scope: StateTableColumnScope) -> Option<&'static str> {
+    match scope {
+        StateTableColumnScope::OrderingKey => Some(nervix_models::ORDERING_KEY_SCOPE),
+        StateTableColumnScope::CorrelationKey => Some(nervix_models::CORRELATION_KEY_SCOPE),
+        StateTableColumnScope::Partition
+        | StateTableColumnScope::Branch
+        | StateTableColumnScope::State => None,
+    }
+}
+
+/// The key column scope a step names by its role: `ordering` or `correlation`.
+fn key_column_scope(role: &str) -> StateTableColumnScope {
+    match role {
+        "ordering" => StateTableColumnScope::OrderingKey,
+        "correlation" => StateTableColumnScope::CorrelationKey,
+        other => panic!("unknown key role {other:?}; use ordering or correlation"),
+    }
 }
 
 fn statement_kind(kind: &str) -> &'static str {
@@ -50,6 +79,17 @@ fn statement_kind(kind: &str) -> &'static str {
         "correlator" => "CORRELATOR",
         "deduplicator" => "DEDUPLICATOR",
         "window" => "WINDOW PROCESSOR",
+        other => panic!("the scenario names an inspected processor kind, got {other:?}"),
+    }
+}
+
+fn primary_table(kind: &str) -> &'static str {
+    match kind {
+        "inferencer" => "state",
+        "reorderer" => "pending",
+        "correlator" => "left",
+        "deduplicator" => "keys",
+        "window" => "rows",
         other => panic!("the scenario names an inspected processor kind, got {other:?}"),
     }
 }
@@ -64,18 +104,17 @@ fn last_state(world: &ScenarioWorld) -> &StateInspection {
         .assured("the command returned typed state")
 }
 
-fn resident(world: &ScenarioWorld) -> nervix_models::ResidentStateMemory {
-    let StateInspectionResult::Page(page) = &last_state(world).result else {
-        panic!("the fixture must return a state page");
-    };
-    page.counts
+async fn resident(world: &ScenarioWorld) -> nervix_models::ResidentStateMemory {
+    let entity = last_state(world).entity.clone();
+    describe_entity(world, &entity)
+        .await
         .resident_memory
-        .assured("the state page measures resident memory")
+        .assured("DESCRIBE measures resident memory")
 }
 
 #[then(expr = "the last state page reports private bytes and shared input")]
-fn state_page_reports_private_and_shared(world: &mut ScenarioWorld) {
-    let memory = resident(world);
+async fn state_page_reports_private_and_shared(world: &mut ScenarioWorld) {
+    let memory = resident(world).await;
     assert!(
         memory.private_bytes > 0,
         "the fixture keeps private state: {memory:?}"
@@ -88,12 +127,12 @@ fn state_page_reports_private_and_shared(world: &mut ScenarioWorld) {
 }
 
 #[then(expr = "the last state page reports less shared input")]
-fn state_page_reports_less_shared(world: &mut ScenarioWorld) {
+async fn state_page_reports_less_shared(world: &mut ScenarioWorld) {
     let before = world
         .processor_state_observations
         .resident
         .assured("the scenario recorded the initial state reading");
-    let after = resident(world);
+    let after = resident(world).await;
     assert!(
         after.shared_input_bytes < before.shared_input_bytes,
         "before {before:?}, after {after:?}"
@@ -101,9 +140,9 @@ fn state_page_reports_less_shared(world: &mut ScenarioWorld) {
 }
 
 #[then(expr = "the last state page reports {int} private state bytes and {int} shared input bytes")]
-fn state_page_exact_resident(world: &mut ScenarioWorld, private: u64, shared: u64) {
+async fn state_page_exact_resident(world: &mut ScenarioWorld, private: u64, shared: u64) {
     assert_eq!(
-        resident(world),
+        resident(world).await,
         nervix_models::ResidentStateMemory {
             private_bytes: private,
             shared_input_bytes: shared,
@@ -120,91 +159,196 @@ fn processor_kind(state: &StateInspection) -> nervix_models::ModelKind {
         .kind
 }
 
-fn displayed_rows(section: &StateInspectionSection) -> Vec<DisplayedRow> {
-    let mut rows = Vec::new();
-    for frame in &section.frames {
-        for line in frame
-            .batch()
-            .display_lines(&section.schema)
-            .assured("verified cells conform to their section schema")
-        {
-            let (branch, payload) = match line.strip_prefix("key=") {
-                Some(parametrized) => {
-                    let (branch, payload) = parametrized
-                        .split_once(" payload=")
-                        .assured("the shared Row presentation separates key and fields");
-                    (
-                        serde_json::from_str(branch).assured("the Row renderer writes JSON"),
-                        payload,
-                    )
-                }
-                None => (Value::Null, line.as_str()),
-            };
-            let Value::Object(fields) =
-                serde_json::from_str(payload).assured("the Row renderer writes JSON")
-            else {
-                panic!("row fields form an object: {payload}");
-            };
-            rows.push(DisplayedRow { branch, fields });
+fn displayed_table_rows(table: &StateTablePage) -> Vec<DisplayedRow> {
+    assert!(
+        table.valid_structure(),
+        "state table structure is valid: {table:?}"
+    );
+    let partition_index = table
+        .columns
+        .iter()
+        .position(|column| column.scope == StateTableColumnScope::Partition);
+    let branch_indices: Vec<(usize, &str)> = table
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.scope == StateTableColumnScope::Branch)
+        .map(|(index, column)| (index, column.field.name.as_str()))
+        .collect();
+    let state_indices: Vec<(usize, &str)> = table
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.scope == StateTableColumnScope::State)
+        .map(|(index, column)| (index, column.field.name.as_str()))
+        .collect();
+    let mut key_scope = None;
+    let mut key_indices: Vec<(usize, &str)> = Vec::new();
+    for (index, column) in table.columns.iter().enumerate() {
+        if let Some(scope) = key_scope_name(column.scope) {
+            key_scope = Some(scope);
+            key_indices.push((index, column.field.name.as_str()));
         }
     }
-    rows
-}
-
-/// Every row of the named section across the page's units, without its time columns.
-fn section_rows(state: &StateInspection, name: &str) -> Vec<Value> {
-    let StateInspectionResult::Page(page) = &state.result else {
-        panic!("expected a page: {state:?}");
-    };
     let mut rows = Vec::new();
-    for unit in &page.units {
-        assert_eq!(
-            unit.origin.node.node_id(),
-            &unit.owner,
-            "the unit's owner served its page"
+    for frame in &table.frames {
+        assert!(
+            frame.batch().branch_key().is_none(),
+            "flat state table frames carry no separate branch key"
         );
-        for section in unit.sections.iter().filter(|section| section.name == name) {
-            for mut row in displayed_rows(section) {
-                for column in TIME_COLUMNS {
-                    row.fields.remove(column);
+        for row in frame.batch().rows() {
+            let partition = partition_index.map(|index| match row.get(index) {
+                Some(CellView::U32(value)) => value,
+                other => panic!("partition column must carry U32, got {other:?}"),
+            });
+            let branch = if branch_indices.is_empty() {
+                Value::Null
+            } else {
+                let mut map = serde_json::Map::new();
+                for &(index, name) in &branch_indices {
+                    if let Some(cell) = row.get(index)
+                        && !matches!(cell, CellView::Null)
+                    {
+                        map.insert(
+                            name.to_owned(),
+                            table_cell_json(cell, &table.columns[index].field.ty),
+                        );
+                    }
                 }
-                rows.push(serde_json::json!({"branch": row.branch, "fields": row.fields}));
+                Value::Object(map)
+            };
+            let mut fields = serde_json::Map::new();
+            for &(index, name) in &state_indices {
+                if let Some(cell) = row.get(index)
+                    && !matches!(cell, CellView::Null)
+                {
+                    fields.insert(
+                        name.to_owned(),
+                        table_cell_json(cell, &table.columns[index].field.ty),
+                    );
+                }
             }
+            let key = match key_scope {
+                None => None,
+                Some(scope) => {
+                    let mut key = serde_json::Map::new();
+                    for &(index, name) in &key_indices {
+                        if let Some(cell) = row.get(index)
+                            && !matches!(cell, CellView::Null)
+                        {
+                            key.insert(
+                                name.to_owned(),
+                                table_cell_json(cell, &table.columns[index].field.ty),
+                            );
+                        }
+                    }
+                    Some((scope, key))
+                }
+            };
+            rows.push(DisplayedRow {
+                partition,
+                branch,
+                fields,
+                key,
+            });
         }
     }
     rows
 }
 
-/// Every row of every section, in page order and with all of its columns.
-fn complete_rows(state: &StateInspection) -> Vec<String> {
-    let StateInspectionResult::Page(page) = &state.result else {
-        panic!("expected a page: {state:?}");
+/// Returns the table `name` of the last inspected entity: directly from `last_state(world)` when
+/// it already carries that table, or by reading `SHOW <kind> <id> STATE <name> FORMAT JSON;`.
+async fn read_last_entity_table(world: &ScenarioWorld, name: &str) -> StateInspection {
+    let last = last_state(world);
+    if let StateInspectionResult::Table(table) = &last.result
+        && table.table.as_str() == name
+    {
+        return last.clone();
+    }
+    let entity = last
+        .entity
+        .domain_node()
+        .assured("a processor inspection names a domain node");
+    let statement = format!(
+        "SHOW {} {} STATE {name} FORMAT JSON;",
+        entity.node.kind.keyword_phrase(),
+        entity.node.identifier
+    );
+    let client = world
+        .transaction_clients
+        .values()
+        .next()
+        .assured("a scenario client is connected")
+        .clone();
+    let outcome = client
+        .execute(statement.clone())
+        .await
+        .unwrap_or_else(|error| panic!("reading table {name:?}: {statement}: {error}"));
+    assert!(
+        outcome.succeeded(),
+        "reading table {name:?} via {statement} failed: {}",
+        outcome.message
+    );
+    *outcome
+        .state
+        .assured("state table read returns typed state")
+}
+
+/// Every row of the named table, without its time columns.
+fn section_rows(state: &StateInspection, name: &str) -> Vec<Value> {
+    let StateInspectionResult::Table(table) = &state.result else {
+        panic!("expected a flat state table: {state:?}");
+    };
+    assert_eq!(table.table.as_str(), name);
+    let key_timestamp = if name == "keys" {
+        let field = table
+            .columns
+            .iter()
+            .rev()
+            .find(|column| column.scope == StateTableColumnScope::State)
+            .assured("a deduplicator appends its first-seen time after the key fields");
+        assert_eq!(field.field.ty, nervix_models::ParseAsType::Datetime);
+        Some(field.field.name.as_str())
+    } else {
+        None
     };
     let mut rows = Vec::new();
-    for unit in &page.units {
-        for section in &unit.sections {
-            if metadata_section(state, &section.name) {
-                continue;
-            }
-            for row in displayed_rows(section) {
-                rows.push(
-                    serde_json::to_string(
-                        &serde_json::json!({"section": section.name, "branch": row.branch, "fields": row.fields}),
-                    )
-                    .assured("a displayed row serializes"),
-                );
+    for mut row in displayed_table_rows(table) {
+        if let Some(column) = key_timestamp {
+            row.fields.remove(column);
+        } else {
+            for column in TIME_COLUMNS {
+                row.fields.remove(column);
             }
         }
+        let mut displayed = serde_json::json!({"branch": row.branch, "fields": row.fields});
+        if let Some((scope, key)) = row.key {
+            displayed[scope] = Value::Object(key);
+        }
+        rows.push(displayed);
     }
     rows
 }
 
-fn metadata_section(state: &StateInspection, section: &str) -> bool {
-    match processor_kind(state) {
-        nervix_models::ModelKind::WindowProcessor => matches!(section, "header" | "accumulators"),
-        nervix_models::ModelKind::Inferencer => section == "header",
-        _ => false,
+/// Every row of the table, in page order and with all of its columns.
+pub(crate) fn complete_rows(state: &StateInspection) -> Vec<String> {
+    let StateInspectionResult::Table(table) = &state.result else {
+        panic!("expected a flat state table: {state:?}");
+    };
+    let mut rows = Vec::new();
+    for row in displayed_table_rows(table) {
+        let mut displayed = serde_json::json!({
+            "table": table.table.as_str(),
+            "partition": row.partition,
+            "branch": row.branch,
+            "fields": row.fields,
+        });
+        if let Some((scope, key)) = row.key {
+            displayed[scope] = Value::Object(key);
+        }
+        rows.push(serde_json::to_string(&displayed).assured("a displayed row serializes"));
     }
+    rows
 }
 
 fn sorted(mut rows: Vec<String>) -> Vec<String> {
@@ -241,40 +385,51 @@ fn ordered_members(value: &Value) -> Value {
     }
 }
 
-/// The domain times of one column for every row of the named section, keyed by the row's branch.
+/// The domain times of one column for every row of the named table, keyed by the row's branch.
 fn section_times(state: &StateInspection, name: &str, column: &str) -> Vec<(String, i64)> {
-    let StateInspectionResult::Page(page) = &state.result else {
-        panic!("expected a page: {state:?}");
+    let StateInspectionResult::Table(table) = &state.result else {
+        panic!("expected a flat state table: {state:?}");
     };
+    assert_eq!(table.table.as_str(), name);
+    let index = table
+        .columns
+        .iter()
+        .position(|candidate| {
+            candidate.scope == StateTableColumnScope::State
+                && candidate.field.name.as_str() == column
+        })
+        .unwrap_or_else(|| panic!("table {name:?} has no state.{column:?} column"));
+    let branch_indices: Vec<(usize, &str)> = table
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| candidate.scope == StateTableColumnScope::Branch)
+        .map(|(i, candidate)| (i, candidate.field.name.as_str()))
+        .collect();
     let mut times = Vec::new();
-    for unit in &page.units {
-        for section in unit.sections.iter().filter(|section| section.name == name) {
-            let index = section
-                .schema
-                .fields
-                .iter()
-                .position(|field| field.name.as_str() == column)
-                .unwrap_or_else(|| panic!("section {name:?} has no {column:?} column"));
-            for frame in &section.frames {
-                let batch = frame.batch();
-                let rendered = batch
-                    .display_lines(&section.schema)
-                    .assured("verified cells conform to their section schema");
-                for (row, line) in batch.rows().zip(rendered) {
-                    let Some(CellView::Datetime(time)) = row.get(index) else {
-                        panic!("{column:?} keeps its datetime type");
-                    };
-                    let key = match line.strip_prefix("key=") {
-                        Some(parametrized) => parametrized
-                            .split_once(" payload=")
-                            .assured("the shared Row presentation separates key and fields")
-                            .0
-                            .to_string(),
-                        None => "null".to_string(),
-                    };
-                    times.push((key, time.unix_nanos()));
+    for frame in &table.frames {
+        let batch = frame.batch();
+        for row in batch.rows() {
+            let Some(CellView::Datetime(time)) = row.get(index) else {
+                panic!("{column:?} keeps its datetime type");
+            };
+            let key = if branch_indices.is_empty() {
+                "null".to_string()
+            } else {
+                let mut map = serde_json::Map::new();
+                for &(branch_index, branch_name) in &branch_indices {
+                    if let Some(cell) = row.get(branch_index)
+                        && !matches!(cell, CellView::Null)
+                    {
+                        map.insert(
+                            branch_name.to_owned(),
+                            table_cell_json(cell, &table.columns[branch_index].field.ty),
+                        );
+                    }
                 }
-            }
+                serde_json::to_string(&Value::Object(map)).assured("branch key serializes")
+            };
+            times.push((key, time.unix_nanos()));
         }
     }
     times
@@ -293,10 +448,7 @@ async fn execute(world: &ScenarioWorld, client: &str, statement: String) -> Comm
         .get(client)
         .unwrap_or_else(|| panic!("client {client:?} must be connected"))
         .clone();
-    client
-        .execute(statement.clone())
-        .await
-        .unwrap_or_else(|error| panic!("the public read completes: {statement}: {error}"))
+    reply(&client, &statement).await
 }
 
 fn record(world: &mut ScenarioWorld, outcome: CommandOutcome) {
@@ -310,12 +462,12 @@ fn record(world: &mut ScenarioWorld, outcome: CommandOutcome) {
     world.last_client_outcome = Some(outcome);
 }
 
-fn page_rows(outcome: &CommandOutcome) -> Option<u64> {
+fn table_rows_count(outcome: &CommandOutcome) -> Option<u64> {
     let state = outcome.state.as_deref()?;
-    let StateInspectionResult::Page(page) = &state.result else {
+    let StateInspectionResult::Table(table) = &state.result else {
         return None;
     };
-    Some(page.counts.rows)
+    Some(table.rows)
 }
 
 #[then(expr = "within {string} client {string} sees {word} {string} hold {int} rows")]
@@ -328,16 +480,27 @@ async fn holds(
     rows: u64,
 ) {
     let duration = parse_duration_text(&duration).assured("the scenario names a valid bound");
-    let statement = format!(
-        "SHOW {} {} STATE FORMAT JSON;",
+    let resolved_name = expand_placeholders(world, &name);
+    let statement_primary = format!(
+        "SHOW {} {} STATE {} FORMAT JSON;",
         statement_kind(&kind),
-        expand_placeholders(world, &name)
+        resolved_name,
+        primary_table(&kind)
     );
+    let statement_right = (kind == "correlator")
+        .then(|| format!("SHOW CORRELATOR {resolved_name} STATE right FORMAT JSON;"));
     let deadline = Instant::now() + duration;
     loop {
         nervix_primitives::task::consume_budget().await;
-        let outcome = execute(world, &client, statement.clone()).await;
-        let held = page_rows(&outcome);
+        let outcome = execute(world, &client, statement_primary.clone()).await;
+        let held = match (table_rows_count(&outcome), &statement_right) {
+            (Some(primary), Some(right_query)) => {
+                let right_outcome = execute(world, &client, right_query.clone()).await;
+                table_rows_count(&right_outcome).map(|right| primary + right)
+            }
+            (held, None) => held,
+            (None, Some(_)) => None,
+        };
         if held == Some(rows) {
             record(world, outcome);
             return;
@@ -352,58 +515,155 @@ async fn holds(
 }
 
 #[then(expr = "the last processor state counts {int} rows in {int} branches")]
-fn counts(world: &mut ScenarioWorld, rows: u64, branches: u64) {
-    let state = last_state(world);
-    let StateInspectionResult::Page(page) = &state.result else {
-        panic!("expected a page: {state:?}");
+async fn counts(world: &mut ScenarioWorld, rows: u64, branches: u64) {
+    let state = last_state(world).clone();
+    let StateInspectionResult::Table(table) = &state.result else {
+        panic!("expected a flat state table: {state:?}");
     };
-    assert_eq!(page.counts.rows, rows, "{state:?}");
-    assert_eq!(page.counts.branches, branches, "{state:?}");
-    if processor_kind(state) == nervix_models::ModelKind::WindowProcessor {
-        if rows > 0 {
+    let described = describe_entity(world, &state.entity).await;
+    let is_correlator = processor_kind(&state) == nervix_models::ModelKind::Correlator;
+    let distinct_branches = displayed_table_rows(table)
+        .into_iter()
+        .filter(|row| !row.branch.is_null())
+        .map(|row| row.branch.to_string())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let distinct_branches = u64::try_from(distinct_branches).assured("branch count fits u64");
+    if table.rows == rows {
+        if rows == 0 {
+            assert_eq!(
+                described.branches, branches,
+                "empty table reports DESCRIBE branch count: {}",
+                described.raw
+            );
+        } else {
             assert!(
-                page.counts.bytes > 0,
-                "retained windows have a live state charge"
+                distinct_branches == branches || described.branches == branches,
+                "expected {branches} branches (table has {distinct_branches}, DESCRIBE has {}): {}",
+                described.branches,
+                described.raw
+            );
+            assert!(
+                described.bytes > 0,
+                "retained state has positive byte charge: {}",
+                described.raw
             );
         }
+    } else if is_correlator && described.rows == rows && described.branches == branches {
+        assert_eq!(described.bytes == 0, rows == 0, "{}", described.raw);
     } else {
-        assert_eq!(page.counts.bytes == 0, rows == 0, "{state:?}");
+        assert_eq!(table.rows, rows, "{state:?}");
+        assert_eq!(distinct_branches, branches, "{}", described.raw);
     }
-    let mut units = (0_u64, 0_u64, 0_u64);
-    for unit in &page.units {
-        units.0 += unit.counts.rows;
-        units.1 += unit.counts.branches;
-        units.2 += unit.counts.bytes;
-        let mut returned = 0_u64;
-        let mut omitted = 0_u64;
-        for section in &unit.sections {
-            if metadata_section(state, &section.name) {
-                continue;
-            }
-            omitted += section.omitted_rows;
-            returned += section
-                .frames
-                .iter()
-                .map(|frame| u64::try_from(frame.batch().len()).assured("bounded row count"))
-                .sum::<u64>();
-        }
-        assert!(
-            returned + omitted <= unit.counts.rows,
-            "a section never returns or omits more rows than its unit holds"
-        );
-    }
-    assert_eq!(
-        units,
-        (page.counts.rows, page.counts.branches, page.counts.bytes),
-        "unit counts add up to the complete counts"
-    );
 }
 
 #[then(expr = "the last processor state section {string} rows match")]
-fn rows_match(world: &mut ScenarioWorld, name: String, #[step] step: &Step) {
-    let observed = section_rows(last_state(world), &name);
+async fn rows_match(world: &mut ScenarioWorld, name: String, #[step] step: &Step) {
+    let state = read_last_entity_table(world, &name).await;
+    let observed = section_rows(&state, &name);
     let expected = expected_rows(&expand_placeholders(world, docstring(step)));
     assert_eq!(rendered_rows(&observed), rendered_rows(&expected));
+}
+
+/// Each branch lists its rows in the order the table holds them, which for a reorderer is the order
+/// they arrived in on each route, so the rows of one branch compare in order while branches compare
+/// as a set.
+#[then(
+    expr = "the last processor state section {string} rows match in arrival order within each \
+            branch"
+)]
+async fn rows_match_in_arrival_order(world: &mut ScenarioWorld, name: String, #[step] step: &Step) {
+    let state = read_last_entity_table(world, &name).await;
+    let observed = rows_by_branch(&section_rows(&state, &name));
+    let expected = rows_by_branch(&expected_rows(&expand_placeholders(world, docstring(step))));
+    assert_eq!(observed, expected);
+}
+
+/// The rows of each branch in their order, each rendered with its members ordered by name.
+fn rows_by_branch(rows: &[Value]) -> BTreeMap<String, Vec<String>> {
+    let mut branches = BTreeMap::<String, Vec<String>>::new();
+    for row in rows {
+        let branch = serde_json::to_string(&ordered_members(&row["branch"]))
+            .assured("a branch key serializes");
+        let rendered =
+            serde_json::to_string(&ordered_members(row)).assured("a displayed row serializes");
+        branches.entry(branch).or_default().push(rendered);
+    }
+    branches
+}
+
+/// The table's key columns, `ordering_key` or `correlation_key` by the key's `role`, are the named
+/// fields of the key, in the key schema's order, each under its declared name, after every `state`
+/// column.
+#[then(expr = "the last processor state section {string} ends with the {word} key fields {string}")]
+async fn ends_with_key_fields(
+    world: &mut ScenarioWorld,
+    name: String,
+    role: String,
+    expected: String,
+) {
+    let scope = key_column_scope(&role);
+    let state = read_last_entity_table(world, &name).await;
+    let StateInspectionResult::Table(table) = &state.result else {
+        panic!("expected a flat state table: {state:?}");
+    };
+    assert!(table.valid_structure(), "{table:?}");
+    let expected = expected.split(',').map(str::trim).collect::<Vec<_>>();
+    let first_key = table.columns.len() - expected.len();
+    let mut names = Vec::with_capacity(expected.len());
+    for column in &table.columns[first_key..] {
+        assert_eq!(column.scope, scope, "{column:?}");
+        names.push(column.field.name.as_str());
+    }
+    assert_eq!(
+        names, expected,
+        "the key columns keep their declared names in key order"
+    );
+    assert!(
+        table.columns[..first_key]
+            .iter()
+            .all(|column| key_scope_name(column.scope).is_none()),
+        "the key's fields are the table's only key columns: {:?}",
+        table.columns
+    );
+}
+
+/// How many rows hold a typed null in one optional field of their key, `ordering` or
+/// `correlation` by its role.
+#[then(
+    expr = "the last processor state section {string} has {int} null cells in {word} key field \
+            {string}"
+)]
+async fn null_key_cells(
+    world: &mut ScenarioWorld,
+    name: String,
+    expected: usize,
+    role: String,
+    field: String,
+) {
+    let scope = key_column_scope(&role);
+    let state = read_last_entity_table(world, &name).await;
+    let StateInspectionResult::Table(table) = &state.result else {
+        panic!("expected a flat state table: {state:?}");
+    };
+    let index = table
+        .columns
+        .iter()
+        .position(|column| column.scope == scope && column.field.name.as_str() == field)
+        .unwrap_or_else(|| panic!("table {name:?} has no {role} key field {field:?}"));
+    assert!(
+        table.columns[index].field.optional,
+        "only an optional key field holds a null"
+    );
+    let mut actual = 0;
+    for frame in &table.frames {
+        actual += frame
+            .batch()
+            .rows()
+            .filter(|row| matches!(row.get(index), Some(CellView::Null)))
+            .count();
+    }
+    assert_eq!(actual, expected);
 }
 
 #[then(
@@ -421,7 +681,7 @@ async fn rows_eventually_match(
     let duration = parse_duration_text(&duration).assured("the scenario names a valid bound");
     let expected = rendered_rows(&expected_rows(&expand_placeholders(world, docstring(step))));
     let statement = format!(
-        "SHOW {} {} STATE FORMAT JSON;",
+        "SHOW {} {} STATE {section} FORMAT JSON;",
         statement_kind(&kind),
         expand_placeholders(world, &name)
     );
@@ -430,7 +690,7 @@ async fn rows_eventually_match(
         nervix_primitives::task::consume_budget().await;
         let outcome = execute(world, &client, statement.clone()).await;
         let matched = outcome.state.as_deref().is_some_and(|state| {
-            matches!(&state.result, StateInspectionResult::Page(_))
+            matches!(&state.result, StateInspectionResult::Table(_))
                 && rendered_rows(&section_rows(state, &section)) == expected
         });
         if matched {
@@ -439,8 +699,8 @@ async fn rows_eventually_match(
         }
         assert!(
             Instant::now() < deadline,
-            "{kind} {name:?} section {section:?} never matched {expected:?} within the bound; \
-             last: {}",
+            "{kind} {name:?} table {section:?} never matched {expected:?} within the bound; last: \
+             {}",
             outcome.message
         );
         sleep(Duration::from_millis(100)).await;
@@ -448,8 +708,9 @@ async fn rows_eventually_match(
 }
 
 #[then(expr = "the last processor state has no {string} rows")]
-fn no_rows(world: &mut ScenarioWorld, name: String) {
-    let observed = section_rows(last_state(world), &name);
+async fn no_rows(world: &mut ScenarioWorld, name: String) {
+    let state = read_last_entity_table(world, &name).await;
+    let observed = section_rows(&state, &name);
     assert!(observed.is_empty(), "{observed:?}");
 }
 
@@ -457,17 +718,17 @@ fn no_rows(world: &mut ScenarioWorld, name: String) {
     expr = "every {string} row of the last processor state times out {string} after it was \
             received"
 )]
-fn timeouts(world: &mut ScenarioWorld, name: String, duration: String) {
+async fn timeouts(world: &mut ScenarioWorld, name: String, duration: String) {
     let duration = i64::try_from(
         parse_duration_text(&duration)
             .assured("the scenario names a valid duration")
             .as_nanos(),
     )
     .assured("a scenario duration fits nanoseconds");
-    let state = last_state(world);
-    let received = section_times(state, &name, "received_at");
-    let timeouts = section_times(state, &name, "timeout_at");
-    assert!(!received.is_empty(), "the section holds rows");
+    let state = read_last_entity_table(world, &name).await;
+    let received = section_times(&state, &name, "received_at");
+    let timeouts = section_times(&state, &name, "timeout_at");
+    assert!(!received.is_empty(), "the table holds rows");
     assert_eq!(received.len(), timeouts.len());
     for ((_, received), (_, timeout)) in received.iter().zip(&timeouts) {
         assert_eq!(*timeout - *received, duration);
@@ -478,17 +739,17 @@ fn timeouts(world: &mut ScenarioWorld, name: String, duration: String) {
     expr = "the last processor state releases every {string} row {string} after the earliest held \
             row of its branch was received"
 )]
-fn releases(world: &mut ScenarioWorld, name: String, duration: String) {
+async fn releases(world: &mut ScenarioWorld, name: String, duration: String) {
     let duration = i64::try_from(
         parse_duration_text(&duration)
             .assured("the scenario names a valid duration")
             .as_nanos(),
     )
     .assured("a scenario duration fits nanoseconds");
-    let state = last_state(world);
-    let received = section_times(state, &name, "received_at");
-    let releases = section_times(state, &name, "release_at");
-    assert!(!received.is_empty(), "the section holds rows");
+    let state = read_last_entity_table(world, &name).await;
+    let received = section_times(&state, &name, "received_at");
+    let releases = section_times(&state, &name, "release_at");
+    assert!(!received.is_empty(), "the table holds rows");
     let mut earliest = BTreeMap::<String, i64>::new();
     for (branch, time) in &received {
         let entry = earliest.entry(branch.clone()).or_insert(*time);
@@ -507,61 +768,56 @@ fn releases(world: &mut ScenarioWorld, name: String, duration: String) {
             {string}"
 )]
 fn redacted(world: &mut ScenarioWorld, first: String, second: String, third: String, last: String) {
-    let StateInspectionResult::Page(page) = &last_state(world).result else {
-        panic!("expected a page");
+    never_carries(world, &[&first, &second, &third, &last]);
+}
+
+#[then(expr = "the last processor state never carries the bytes of {string}")]
+fn redacted_one(world: &mut ScenarioWorld, secret: String) {
+    never_carries(world, &[&secret]);
+}
+
+/// Every sensitive cell of the last table is redacted, and no frame holds the bytes of a secret.
+fn never_carries(world: &ScenarioWorld, secrets: &[&String]) {
+    let StateInspectionResult::Table(table) = &last_state(world).result else {
+        panic!("expected a flat state table");
     };
     let mut frames = 0;
-    for unit in &page.units {
-        for section in &unit.sections {
-            for frame in &section.frames {
-                frames += 1;
-                if let Some(key) = frame.batch().branch_key() {
-                    for index in 0..key.len() {
-                        let branch_field = section
-                            .schema
-                            .parametrization
-                            .as_ref()
-                            .assured("a keyed frame belongs to a parametrized section")
-                            .fields()[index]
-                            .clone();
-                        if branch_field.sensitive {
-                            assert_eq!(key.get(index), Some(CellView::Redacted));
-                        }
-                    }
-                }
-                for row in frame.batch().rows() {
-                    for (index, field) in section.schema.fields.iter().enumerate() {
-                        if field.sensitive {
-                            assert_eq!(row.get(index), Some(CellView::Redacted));
-                        }
-                    }
-                }
-                for secret in [&first, &second, &third, &last] {
-                    assert!(
-                        !frame
-                            .bytes()
-                            .windows(secret.len())
-                            .any(|bytes| bytes == secret.as_bytes()),
-                        "sensitive bytes never cross the wire"
-                    );
+    for frame in &table.frames {
+        frames += 1;
+        for row in frame.batch().rows() {
+            for (index, column) in table.columns.iter().enumerate() {
+                if column.field.sensitive {
+                    assert_eq!(row.get(index), Some(CellView::Redacted));
                 }
             }
+        }
+        for secret in secrets {
+            assert!(
+                !frame
+                    .bytes()
+                    .windows(secret.len())
+                    .any(|bytes| bytes == secret.as_bytes()),
+                "sensitive bytes never cross the wire"
+            );
         }
     }
     assert!(frames > 0, "the inspection returned rows to check");
 }
 
+/// Reads the state one row per page. Only the page that ends the read may find no row left: a page
+/// that leaves partitions unread carries a continuation whether or not they hold a row.
 #[then(
     expr = "client {string} reads {word} {string} state one row per page with unchanged complete \
             counts"
 )]
 async fn pages(world: &mut ScenarioWorld, client: String, kind: String, name: String) {
     let name = expand_placeholders(world, &name);
-    let kind = statement_kind(&kind);
+    let statement_kind = statement_kind(&kind);
+    let table_name = primary_table(&kind);
     let full = execute(
         world,
         &client,
-        format!("SHOW {kind} {name} STATE FOR ALL BRANCHES FORMAT JSON;"),
+        format!("SHOW {statement_kind} {name} STATE {table_name} FORMAT JSON;"),
     )
     .await;
     assert!(full.succeeded(), "{}", full.message);
@@ -569,17 +825,17 @@ async fn pages(world: &mut ScenarioWorld, client: String, kind: String, name: St
         .state
         .as_deref()
         .assured("the read returned typed state");
-    let StateInspectionResult::Page(full_page) = &full_state.result else {
-        panic!("expected a page: {full_state:?}");
+    let StateInspectionResult::Table(full_table) = &full_state.result else {
+        panic!("expected a table: {full_state:?}");
     };
     assert!(
-        full_page.continuation.is_none(),
+        full_table.continuation.is_none(),
         "the default page holds every row"
     );
     let expected = sorted(complete_rows(full_state));
     assert_eq!(
         u64::try_from(expected.len()).assured("bounded rows"),
-        full_page.counts.rows
+        full_table.rows
     );
     let mut observed = Vec::new();
     let mut after = None::<String>;
@@ -587,10 +843,10 @@ async fn pages(world: &mut ScenarioWorld, client: String, kind: String, name: St
         nervix_primitives::task::consume_budget().await;
         let statement = match &after {
             Some(token) => format!(
-                "SHOW {kind} {name} STATE FOR ALL BRANCHES LIMIT 1 AFTER '{}' FORMAT JSON;",
+                "SHOW {statement_kind} {name} STATE {table_name} LIMIT 1 AFTER '{}' FORMAT JSON;",
                 token.replace('\'', "''")
             ),
-            None => format!("SHOW {kind} {name} STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSON;"),
+            None => format!("SHOW {statement_kind} {name} STATE {table_name} LIMIT 1 FORMAT JSON;"),
         };
         let outcome = execute(world, &client, statement).await;
         assert!(outcome.succeeded(), "{}", outcome.message);
@@ -598,21 +854,20 @@ async fn pages(world: &mut ScenarioWorld, client: String, kind: String, name: St
             .state
             .as_deref()
             .assured("the read returned typed state");
-        let StateInspectionResult::Page(page) = &state.result else {
-            panic!("expected a page: {state:?}");
+        let StateInspectionResult::Table(table) = &state.result else {
+            panic!("expected a table: {state:?}");
         };
-        assert_eq!(
-            page.counts, full_page.counts,
-            "complete counts stay unchanged"
-        );
         let rows = complete_rows(state);
-        assert_eq!(rows.len(), 1, "every page returns exactly one row");
+        assert!(
+            rows.len() == 1 || (rows.is_empty() && table.continuation.is_none()),
+            "every page that goes on returns exactly one row, got {rows:?}"
+        );
         observed.extend(rows);
         assert!(
             observed.len() <= expected.len(),
             "paging never returns more rows than the read holds"
         );
-        match &page.continuation {
+        match &table.continuation {
             Some(token) => after = Some(token.clone()),
             None => break,
         }
@@ -620,17 +875,16 @@ async fn pages(world: &mut ScenarioWorld, client: String, kind: String, name: St
     assert_eq!(sorted(observed), expected);
 }
 
-/// What reading every page of a processor's state at the node's default row bound returned.
+/// What reading a processor's state to its end at the node's default row bound returned.
 struct DefaultLimitRead {
-    pages: usize,
-    /// Every returned retained row, metadata excluded, in page order.
+    /// Every returned retained row, in the order of the read.
     rows: Vec<String>,
-    /// The complete row count every page reported.
+    /// The complete row count reported by DESCRIBE.
     total: u64,
 }
 
 impl DefaultLimitRead {
-    /// Requires the pages to have returned every row the read holds, each once.
+    /// Requires the read to have returned every row the processor holds, each once.
     fn assert_every_row_once(&self, client: &str) {
         let mut distinct = sorted(self.rows.clone());
         distinct.dedup();
@@ -642,79 +896,78 @@ impl DefaultLimitRead {
         assert_eq!(
             u64::try_from(self.rows.len()).assured("bounded rows"),
             self.total,
-            "the pages returned every row to client {client:?}"
+            "the read returned every row to client {client:?}"
         );
     }
 }
 
-/// Reads every page of a processor's state at the node's default row bound. Every page must answer
-/// with at least one row and the complete counts of the first, so a page that ends early still
-/// returns what fits and a continuation.
+/// The rows one reply takes when a node starts without a bound of its own.
+fn default_row_bound() -> usize {
+    nervix_models::StateInspectionSettings::default()
+        .max_rows
+        .value()
+        .get()
+}
+
+/// Reads a processor's state to its end at the node's default row bound. Every reply that goes on
+/// must carry at least one row. The reply that ends the read may find no row left.
 async fn read_at_default_limit(
     world: &ScenarioWorld,
     client: &str,
     kind: &str,
     name: &str,
 ) -> DefaultLimitRead {
-    let limit = nervix_models::StateInspectionSettings::default()
-        .max_rows
-        .value()
-        .get();
-    let mut counts = None;
+    let limit = default_row_bound();
+    let stmt_kind = statement_kind(kind);
+    let table_name = primary_table(kind);
     let mut rows = Vec::new();
-    let mut pages = 0_usize;
     let mut after = None::<String>;
-    loop {
+    let entity = loop {
         nervix_primitives::task::consume_budget().await;
         // A continuation resumes only behind an explicit LIMIT, here the node's default bound.
         let statement = match &after {
             Some(token) => format!(
-                "SHOW {kind} {name} STATE FOR ALL BRANCHES LIMIT {limit} AFTER '{}' FORMAT JSON;",
+                "SHOW {stmt_kind} {name} STATE {table_name} LIMIT {limit} AFTER '{}' FORMAT JSON;",
                 token.replace('\'', "''")
             ),
-            None => format!("SHOW {kind} {name} STATE FOR ALL BRANCHES FORMAT JSON;"),
+            None => format!("SHOW {stmt_kind} {name} STATE {table_name} FORMAT JSON;"),
         };
         let outcome = execute(world, client, statement).await;
         assert!(
             outcome.succeeded(),
-            "every page of the read answers client {client:?}: {}",
+            "every reply of the read answers client {client:?}: {}",
             outcome.message
         );
         let state = outcome
             .state
             .as_deref()
             .assured("the read returned typed state");
-        let StateInspectionResult::Page(page) = &state.result else {
-            panic!("expected a page: {state:?}");
+        let StateInspectionResult::Table(table) = &state.result else {
+            panic!("expected a table: {state:?}");
         };
-        match &counts {
-            Some(first) => assert_eq!(&page.counts, first, "complete counts stay unchanged"),
-            None => counts = Some(page.counts),
-        }
         let returned = complete_rows(state);
-        assert!(!returned.is_empty(), "every page returns at least one row");
-        rows.extend(returned);
-        pages += 1;
-        let total = counts
-            .as_ref()
-            .verified("the first page set the counts")
-            .rows;
         assert!(
-            u64::try_from(rows.len()).assured("bounded rows") <= total,
-            "paging never returns more rows than the read holds"
+            !returned.is_empty() || table.continuation.is_none(),
+            "every reply that goes on returns at least one row"
         );
-        match &page.continuation {
+        rows.extend(returned);
+        match &table.continuation {
             Some(token) => after = Some(token.clone()),
-            None => break,
+            None => break state.entity.clone(),
         }
-    }
-    let total = counts.verified("the loop read a first page").rows;
-    DefaultLimitRead { pages, rows, total }
+    };
+    let described = describe_entity(world, &entity).await;
+    let total = if kind == "inferencer" {
+        described.branches
+    } else {
+        described.rows
+    };
+    DefaultLimitRead { rows, total }
 }
 
 /// The client that reads from `node` for a step every node takes, connected on first use and named
 /// after the node.
-async fn node_reader(world: &mut ScenarioWorld, node: &str) -> String {
+pub(crate) async fn node_reader(world: &mut ScenarioWorld, node: &str) -> String {
     let client = format!("{node}-reader");
     if !world.transaction_clients.contains_key(&client) {
         crate::connect_named_client_to_node(
@@ -754,29 +1007,36 @@ async fn every_node_holds(
     }
 }
 
-/// Reads every page of a processor's state from a client of each cluster node at the node's
-/// default row bound, and requires each node's read to take more than one page, so a page whose
-/// rows the owner's bulk memory cannot hold whole still returns what fits and a continuation,
-/// whether the owner presents it or sends it to another node.
+/// Reads a processor's state from a client of each cluster node at the node's default row bound,
+/// and requires each read to return every row once although its owner answered it in several pages.
+/// A page whose rows the owner's bulk memory cannot hold whole carries what fits, and the read goes
+/// on with the next page, whether the owner presents the rows or sends them to another node.
 #[then(
-    expr = "a client of every node reads {word} {string} state at the default limit in more than \
-            one page with unchanged complete counts"
+    expr = "a client of every node reads {word} {string} state at the default limit with every \
+            row once from more than one page of its owner"
 )]
-async fn every_node_reads_in_pages(world: &mut ScenarioWorld, kind: String, name: String) {
+async fn every_node_reads_in_owner_pages(world: &mut ScenarioWorld, kind: String, name: String) {
     let name = expand_placeholders(world, &name);
+    let entity = last_state(world)
+        .entity
+        .domain_node()
+        .assured("a processor inspection names a domain node")
+        .clone();
     for node in world.cluster().node_ids() {
         let client = node_reader(world, &node).await;
-        let read = read_at_default_limit(world, &client, statement_kind(&kind), &name).await;
+        world.fault_injection.count_examined_state(entity.clone());
+        let read = read_at_default_limit(world, &client, &kind, &name).await;
+        let examined = world.fault_injection.examined_state(&entity);
         assert!(
-            read.pages > 1,
-            "client {client:?} read every row in one page"
+            examined.pages > 1,
+            "one page of the owner held every row for client {client:?}"
         );
         read.assert_every_row_once(&client);
     }
 }
 
-/// Reads every page of a processor's state from a client of each cluster node at the node's
-/// default row bound, and requires each node's pages to return every row once.
+/// Reads a processor's state to its end from a client of each cluster node at the node's default row
+/// bound, and requires each node's read to return every row once.
 #[then(
     expr = "a client of every node reads {word} {string} state at the default limit with every \
             row once"
@@ -785,7 +1045,7 @@ async fn every_node_reads_every_row(world: &mut ScenarioWorld, kind: String, nam
     let name = expand_placeholders(world, &name);
     for node in world.cluster().node_ids() {
         let client = node_reader(world, &node).await;
-        let read = read_at_default_limit(world, &client, statement_kind(&kind), &name).await;
+        let read = read_at_default_limit(world, &client, &kind, &name).await;
         read.assert_every_row_once(&client);
     }
 }
@@ -793,17 +1053,24 @@ async fn every_node_reads_every_row(world: &mut ScenarioWorld, kind: String, nam
 /// Reads on the unit's owner so the page uses bulk memory for its columns and run records.
 #[then(expr = "the owner reads {word} {string} state in one page with every row once")]
 async fn owner_reads_in_one_page(world: &mut ScenarioWorld, kind: String, name: String) {
-    let StateInspectionResult::Page(page) = &last_state(world).result else {
-        panic!("the last read answered a page");
-    };
-    let [unit] = page.units.as_slice() else {
-        panic!("the inspected processor runs one unit");
-    };
-    let owner = unit.owner.as_str().to_owned();
+    let entity = last_state(world).entity.clone();
+    let read_entity = entity
+        .domain_node()
+        .assured("a processor inspection names a domain node")
+        .clone();
+    let owner = describe_entity(world, &entity)
+        .await
+        .single_or_first_owner()
+        .as_str()
+        .to_owned();
     let name = expand_placeholders(world, &name);
     let client = node_reader(world, &owner).await;
-    let read = read_at_default_limit(world, &client, statement_kind(&kind), &name).await;
-    assert_eq!(read.pages, 1, "the complete page fits on its owner");
+    world
+        .fault_injection
+        .count_examined_state(read_entity.clone());
+    let read = read_at_default_limit(world, &client, &kind, &name).await;
+    let examined = world.fault_injection.examined_state(&read_entity);
+    assert_eq!(examined.pages, 1, "the complete page fits on its owner");
     read.assert_every_row_once(&client);
 }
 
@@ -826,13 +1093,10 @@ async fn owner_keeps_only_bytes_free(world: &mut ScenarioWorld, room: String) {
     let room = expand_placeholders(world, &room)
         .parse::<u64>()
         .assured("the scenario names the free bulk memory in bytes");
-    let StateInspectionResult::Page(page) = &last_state(world).result else {
-        panic!("the last read answered a page");
-    };
-    let [unit] = page.units.as_slice() else {
-        panic!("the inspected processor runs one unit");
-    };
-    let owner = unit.owner.clone();
+    let entity = last_state(world).entity.clone();
+    let owner = describe_entity(world, &entity)
+        .await
+        .single_or_first_owner();
     world.fault_injection.hold_memory_leaving_room_on(
         &owner,
         nervix_execution::MemoryClass::Bulk,
@@ -843,9 +1107,10 @@ async fn owner_keeps_only_bytes_free(world: &mut ScenarioWorld, room: String) {
 #[when(expr = "client {string} saves a one row page of {word} {string} state")]
 async fn save_page(world: &mut ScenarioWorld, client: String, kind: String, name: String) {
     let statement = format!(
-        "SHOW {} {} STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSON;",
+        "SHOW {} {} STATE {} LIMIT 1 FORMAT JSON;",
         statement_kind(&kind),
-        expand_placeholders(world, &name)
+        expand_placeholders(world, &name),
+        primary_table(&kind)
     );
     let outcome = execute(world, &client, statement).await;
     assert!(outcome.succeeded(), "{}", outcome.message);
@@ -853,31 +1118,50 @@ async fn save_page(world: &mut ScenarioWorld, client: String, kind: String, name
         .state
         .as_deref()
         .assured("the read returned typed state");
-    let StateInspectionResult::Page(page) = &state.result else {
-        panic!("expected a page: {state:?}");
+    let StateInspectionResult::Table(table) = &state.result else {
+        panic!("expected a table: {state:?}");
     };
     world.processor_state_observations.continuation = Some(
-        page.continuation
+        table
+            .continuation
             .clone()
-            .assured("a one-row page of several rows continues"),
+            .assured("a one-row table page of several rows continues"),
     );
     record(world, outcome);
 }
 
 #[when(expr = "client {string} resumes the saved {word} {string} state page")]
 async fn resume(world: &mut ScenarioWorld, client: String, kind: String, name: String) {
+    read_behind_saved_page(world, &client, &kind, &name, 1).await;
+}
+
+#[when(expr = "client {string} reads everything behind the saved {word} {string} state page")]
+async fn read_the_rest(world: &mut ScenarioWorld, client: String, kind: String, name: String) {
+    // A continuation resumes only behind an explicit LIMIT, here the node's default bound.
+    read_behind_saved_page(world, &client, &kind, &name, default_row_bound()).await;
+}
+
+/// Reads at most `limit` rows behind the saved page.
+async fn read_behind_saved_page(
+    world: &mut ScenarioWorld,
+    client: &str,
+    kind: &str,
+    name: &str,
+    limit: usize,
+) {
     let token = world
         .processor_state_observations
         .continuation
         .clone()
         .assured("a page was saved before it is resumed");
     let statement = format!(
-        "SHOW {} {} STATE FOR ALL BRANCHES LIMIT 1 AFTER '{}' FORMAT JSON;",
-        statement_kind(&kind),
-        expand_placeholders(world, &name),
+        "SHOW {} {} STATE {} LIMIT {limit} AFTER '{}' FORMAT JSON;",
+        statement_kind(kind),
+        expand_placeholders(world, name),
+        primary_table(kind),
         token.replace('\'', "''")
     );
-    let outcome = execute(world, &client, statement).await;
+    let outcome = execute(world, client, statement).await;
     record(world, outcome);
 }
 
@@ -895,7 +1179,7 @@ async fn steady_input(
     #[step] step: &Step,
 ) {
     let statement = format!(
-        "SHOW REORDERER {} STATE FORMAT JSON;",
+        "SHOW REORDERER {} STATE pending FORMAT JSON;",
         expand_placeholders(world, &name)
     );
     let node = expand_placeholders(world, &node);
@@ -915,8 +1199,8 @@ async fn steady_input(
             .assured("the scenario node accepts its HTTP intake");
         let outcome = execute(world, &client, statement.clone()).await;
         assert!(
-            page_rows(&outcome).is_some(),
-            "an inspection during steady input reads a page: {}",
+            table_rows_count(&outcome).is_some(),
+            "an inspection during steady input reads a table: {}",
             outcome.message
         );
         record(world, outcome);

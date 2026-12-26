@@ -34,15 +34,16 @@ use crate::registry::{
     graph::{ActiveGraph, ActiveNode, EdgeKind, expect_kind, expect_node, has_required_by_cycle},
     graph_loop::find_graph_loop,
     placement::PlacementAnalysis,
-    storage::StoredModelRecord,
+    relay_edges::RelayEdgeSite,
+    unit_placement::UnitDeclarations,
     validation::{
         connector::{
             effective_emitter_filter_map_schema, effective_ingestor_output_filter_map_schema,
-            ensure_ingestor_timestamp_source, ensure_signaling_protocol_is_valid,
-            validate_direct_value_mappings, validate_emitter_batch_container,
-            validate_emitter_client, validate_emitter_envelope_expressions,
-            validate_emitter_publishing_contract, validate_endpoint_paths,
-            validate_http_emitter_client, validate_http_request_head,
+            ensure_http_poll_is_valid, ensure_ingestor_timestamp_source,
+            ensure_signaling_protocol_is_valid, validate_direct_value_mappings,
+            validate_emitter_batch_container, validate_emitter_client,
+            validate_emitter_envelope_expressions, validate_emitter_publishing_contract,
+            validate_endpoint_paths, validate_http_emitter_client, validate_http_request_head,
             validate_iceberg_client_pairing, validate_ingestor_client,
             validate_ingestor_filter_where_for_internal_schemas,
             validate_ingestor_rate_limit_measures, validate_ingestor_source,
@@ -50,25 +51,24 @@ use crate::registry::{
         },
         expression::add_udf_dependency_edges,
         materialized_state::{
-            add_materialized_state_dependency_edges, ensure_stream_is_materialized,
+            ensure_materialized_state_dependencies, ensure_stream_is_materialized,
             model_materialized_state_dependencies, validate_declared_materialized_state_references,
         },
-        message_error::{
-            add_error_arm_edges, add_output_error_arm_edges, validate_model_error_arms,
-        },
+        message_error::validate_model_error_arms,
         parametrization::{
             add_route_parametrizer_edges, ensure_route_parametrization,
-            infer_stream_parametrizations, model_parametrization, relay_branch_schema,
-            relay_parametrizer, resolve_parametrization, validate_parametrizer_model,
-            validate_processing_parametrizations,
+            infer_stream_parametrizations, model_parametrization, parametrizer_model,
+            relay_branch_schema, relay_parametrizer, resolve_parametrization,
+            validate_parametrizer_model, validate_processing_parametrizations,
         },
         processor::{
-            InferencerRegistrySchema as _, add_correlation_timeout_action_edges,
-            add_processor_output_edges, effective_processor_output_filter_map_schema,
-            ensure_deduplicator_key_compiles, ensure_inferencer_input_mappings,
-            ensure_processor_output_flush_policies, ensure_processor_output_schemas,
-            ensure_wasm_processor_output_schemas, ensure_window_processor_output_schemas,
-            parse_window_bound_duration, processor_input_schemas, validate_correlator,
+            InferencerRegistrySchema as _, effective_processor_output_filter_map_schema,
+            ensure_correlation_timeout_relay, ensure_deduplicator_key_compiles,
+            ensure_inferencer_input_mappings, ensure_processor_output_flush_policies,
+            ensure_processor_output_relays, ensure_processor_output_schemas,
+            ensure_reorderer_key_compiles, ensure_wasm_processor_output_schemas,
+            ensure_window_processor_output_schemas, parse_window_bound_duration,
+            processor_input_schemas, validate_correlator,
             validate_correlator_input_sides_do_not_overlap, validate_correlator_output,
             validate_filter_where_for_internal_schemas, validate_from_where_for_internal_schemas,
             validate_generator_output, validate_inferencer_output_filter_map,
@@ -86,32 +86,15 @@ use crate::registry::{
         },
     },
 };
-#[derive(Debug, Clone)]
-pub(in crate::registry) struct RegistryState {
-    pub(in crate::registry) domains: HashMap<DomainName, DomainState>,
-}
-
-impl RegistryState {
-    pub(in crate::registry) fn from_records(
-        records: Vec<StoredModelRecord>,
-    ) -> Result<Self, Report<RegistryError>> {
-        let mut grouped = HashMap::<DomainName, ModelIndex>::new();
-
-        for record in records {
-            grouped
-                .entry(record.domain)
-                .or_default()
-                .insert(record.model);
-        }
-
-        let mut domains = HashMap::new();
-        for (domain, models) in grouped {
-            let state = DomainState::build(&domain, &models)?;
-            domains.insert(domain, state);
-        }
-
-        Ok(Self { domains })
-    }
+/// `models` in node order, the one order every check of a domain reads them in.
+///
+/// A check reports the first problem it finds. Reading the Models in this order makes that problem a
+/// function of the Models alone, so planning one transaction prefix again reports what it reported
+/// before, however their index is laid out.
+pub(in crate::registry) fn in_node_order(models: &ModelIndex) -> Vec<(&NodeRef, &Model)> {
+    let mut ordered = models.iter().collect::<Vec<_>>();
+    ordered.sort_unstable_by_key(|(node, _)| *node);
+    ordered
 }
 
 #[derive(Debug, Clone)]
@@ -128,8 +111,9 @@ impl DomainState {
         let mut graph = DiGraph::<ActiveNode, EdgeKind>::new();
         let mut indices = HashMap::new();
         let mut has_inherited_partitions = false;
+        let ordered = in_node_order(models);
 
-        for (key, model) in models {
+        for &(key, model) in &ordered {
             has_inherited_partitions |= matches!(model, Model::Parametrizer(parametrizer) if parametrizer.partitions.is_inherited());
             let resolved_parametrization = match model {
                 Model::Parametrizer(parametrizer) => Some(resolve_parametrization(
@@ -150,19 +134,36 @@ impl DomainState {
                     })
                     .transpose()?,
             };
+            let ingestor_units = match model {
+                Model::Ingestor(ingestor) => Some(super::ingestor_units::IngestorUnits::decide(
+                    domain, ingestor, models,
+                )?),
+                _ => None,
+            };
+            let emitter_units = match model {
+                Model::Emitter(emitter) => Some(super::emitter_units::EmitterUnits::decide(
+                    domain, emitter, models,
+                )?),
+                _ => None,
+            };
+            let declarations = UnitDeclarations {
+                kind: key.kind,
+                parametrization: resolved_parametrization.as_ref(),
+                ingestor_units: ingestor_units.as_ref(),
+                emitter_units: emitter_units.as_ref(),
+            };
+            let partitions = declarations
+                .parametrizer()
+                .map(|parametrizer| {
+                    parametrizer_model(domain, &key.identifier, models, parametrizer)
+                        .map(|declaration| declaration.partitions)
+                })
+                .transpose()?;
+            let declared_units = declarations.declared_units(partitions);
             let node = ActiveNode {
-                ingestor_units: match model {
-                    Model::Ingestor(ingestor) => Some(
-                        super::ingestor_units::IngestorUnits::decide(domain, ingestor, models)?,
-                    ),
-                    _ => None,
-                },
-                emitter_units: match model {
-                    Model::Emitter(emitter) => Some(super::emitter_units::EmitterUnits::decide(
-                        domain, emitter, models,
-                    )?),
-                    _ => None,
-                },
+                ingestor_units,
+                emitter_units,
+                declared_units,
                 identifier: key.identifier.clone(),
                 kind: key.kind,
                 config: Arc::new(model.clone()),
@@ -172,12 +173,10 @@ impl DomainState {
             indices.insert(key.clone(), index);
         }
 
-        for (key, model) in models {
+        for &(key, model) in &ordered {
             let identifier = &key.identifier;
             if let Some(client) = model.configured_client() {
-                let declaration = client
-                    .connector
-                    .client()
+                let declaration = nervix_models::ClientDeclaration::of(client.connector)
                     .assured("a configured client has a connector declaration");
                 declaration
                     .config
@@ -243,13 +242,11 @@ impl DomainState {
                 )?;
             }
             let materialized_state = model_materialized_state_dependencies(model);
-            add_materialized_state_dependency_edges(
+            ensure_materialized_state_dependencies(
                 domain,
                 identifier,
                 models,
                 &indices,
-                &mut graph,
-                source,
                 materialized_state,
             )?;
             validate_declared_materialized_state_references(
@@ -373,16 +370,14 @@ impl DomainState {
                         identifier,
                         &generator.output_routes,
                     )?;
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &generator.output_routes,
                     )?;
-                    let input = expect_kind(
+                    expect_kind(
                         domain,
                         identifier,
                         models,
@@ -390,8 +385,6 @@ impl DomainState {
                         &generator.materialized_relay,
                         ModelKind::Relay,
                     )?;
-                    graph.add_edge(input, source, EdgeKind::RequiredBy);
-                    graph.add_edge(input, source, EdgeKind::SendsTo);
                     ensure_stream_is_materialized(
                         domain,
                         identifier,
@@ -419,15 +412,6 @@ impl DomainState {
                     for output in generator.output_routes.outputs() {
                         validate_generator_output(domain, identifier, models, generator, output)?;
                     }
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &generator.output_routes,
-                    )?;
                 }
                 Model::Inferencer(processor) => {
                     ensure_processor_output_flush_policies(
@@ -435,21 +419,30 @@ impl DomainState {
                         identifier,
                         &processor.output_routes,
                     )?;
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &processor.output_routes,
                     )?;
+                    // The state schema lays out the carried record, so altering it revalidates the
+                    // inferencer and its fingerprint names the record's layout.
+                    if let Some(state) = &processor.state {
+                        let schema = expect_kind(
+                            domain,
+                            identifier,
+                            models,
+                            &indices,
+                            &state.schema,
+                            ModelKind::Schema,
+                        )?;
+                        graph.add_edge(schema, source, EdgeKind::RequiredBy);
+                    }
 
                     let input_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &processor.from,
                         "inferencer input",
                     )?;
@@ -502,31 +495,18 @@ impl DomainState {
                             &generated_schema,
                         )?;
                     }
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &processor.output_routes,
-                    )?;
                 }
                 Model::WasmProcessor(processor) => {
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &processor.output_routes,
                     )?;
                     let input_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &processor.from,
                         "wasm processor input",
                     )?;
@@ -561,16 +541,6 @@ impl DomainState {
                         processor,
                         &input_schemas,
                         branch_schema,
-                    )?;
-
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &processor.output_routes,
                     )?;
                 }
                 Model::Codec(codec) => {
@@ -613,13 +583,11 @@ impl DomainState {
                         &ingestor.output_routes,
                     )?;
 
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &ingestor.output_routes,
                     )?;
 
@@ -659,7 +627,10 @@ impl DomainState {
                                         "this model was resolved as a client above, and every \
                                          client model configures a connector",
                                     );
-                                    if let Some(required) = kind.client_connector()
+                                    if let Some(required) =
+                                        nervix_models::IngestorEntityCapabilities::of(kind)
+                                            .reference
+                                            .client_connector()
                                         && found != required
                                     {
                                         return Err(Report::new(
@@ -686,23 +657,13 @@ impl DomainState {
                                         Model::ClientHttp(http_client),
                                     ) = (&input.source, client_model)
                                     {
-                                        polled.validate_headers(http_client).change_context_lazy(
-                                            || RegistryError::InvalidHttpRequestHeaders {
-                                                domain: domain.clone(),
-                                                ingestor: identifier.clone(),
-                                            },
+                                        ensure_http_poll_is_valid(
+                                            domain,
+                                            identifier,
+                                            polled,
+                                            http_client,
+                                            codec_model,
                                         )?;
-                                        // Validated against the client and codec this ingestor
-                                        // reads through now, so changing either is refused too
-                                        // when it leaves the pair unable to read its answers.
-                                        polled
-                                            .validate_answer_reading(http_client, codec_model)
-                                            .change_context_lazy(|| {
-                                                RegistryError::InvalidHttpRequestAnswers {
-                                                    domain: domain.clone(),
-                                                    ingestor: identifier.clone(),
-                                                }
-                                            })?;
                                     }
                                     graph.add_edge(client_node, source, EdgeKind::RequiredBy);
                                 }
@@ -724,7 +685,9 @@ impl DomainState {
                                         .kind
                                         .endpoint_type();
                                     if let Some(required) =
-                                        kind.capabilities().reference.endpoint_type()
+                                        nervix_models::IngestorEntityCapabilities::of(kind)
+                                            .reference
+                                            .endpoint_type()
                                         && found != required
                                     {
                                         return Err(Report::new(
@@ -812,15 +775,6 @@ impl DomainState {
                         ingestor,
                         producer_schema,
                     )?;
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &ingestor.output_routes,
-                    )?;
                 }
                 Model::Relay(stream) => {
                     if identifier.as_str().eq_ignore_ascii_case(BRANCH_NAMESPACE)
@@ -861,21 +815,17 @@ impl DomainState {
                         identifier,
                         &reingestor.output_routes,
                     )?;
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &reingestor.output_routes,
                     )?;
 
                     let input_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &reingestor.from,
                         "reingestor input",
                     )?;
@@ -937,15 +887,6 @@ impl DomainState {
                             Some(&input_parametrizations),
                         )?;
                     }
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &reingestor.output_routes,
-                    )?;
                 }
                 Model::Endpoint(endpoint) => {
                     let vhost = expect_kind(
@@ -997,24 +938,29 @@ impl DomainState {
                         identifier,
                         &deduplicator.output_routes,
                     )?;
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &deduplicator.output_routes,
                     )?;
 
                     let input_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &deduplicator.from,
                         "deduplicator input",
                     )?;
+                    let key_schema = expect_kind(
+                        domain,
+                        identifier,
+                        models,
+                        &indices,
+                        &deduplicator.deduplicate_on.schema,
+                        ModelKind::Schema,
+                    )?;
+                    graph.add_edge(key_schema, source, EdgeKind::RequiredBy);
                     ensure_deduplicator_key_compiles(
                         domain,
                         identifier,
@@ -1064,61 +1010,51 @@ impl DomainState {
                         "deduplicator flow",
                         ProcessorOutputSchemaCompatibility::Compatible,
                     )?;
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &deduplicator.output_routes,
-                    )?;
                 }
                 Model::Correlator(correlator) => {
                     let left_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &correlator.left,
                         "correlator left input",
                     )?;
                     let right_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &correlator.right,
                         "correlator right input",
                     )?;
                     validate_correlator_input_sides_do_not_overlap(domain, identifier, correlator)?;
-
-                    add_processor_output_edges(
+                    let key_schema = expect_kind(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
+                        &correlator.correlate_by.schema,
+                        ModelKind::Schema,
+                    )?;
+                    graph.add_edge(key_schema, source, EdgeKind::RequiredBy);
+
+                    ensure_processor_output_relays(
+                        domain,
+                        identifier,
+                        models,
+                        &indices,
                         &correlator.output_routes,
                     )?;
 
-                    add_correlation_timeout_action_edges(
+                    ensure_correlation_timeout_relay(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &correlator.timeout_policy.left,
                     )?;
-                    add_correlation_timeout_action_edges(
+                    ensure_correlation_timeout_relay(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &correlator.timeout_policy.right,
                     )?;
 
@@ -1190,24 +1126,13 @@ impl DomainState {
                             branch_schema,
                         )?;
                     }
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &correlator.output_routes,
-                    )?;
                 }
                 Model::Reorderer(reorderer) => {
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &reorderer.output_routes,
                     )?;
 
@@ -1230,10 +1155,24 @@ impl DomainState {
                     let input_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &reorderer.from,
                         "reorderer input",
+                    )?;
+                    let key_schema = expect_kind(
+                        domain,
+                        identifier,
+                        models,
+                        &indices,
+                        &reorderer.order_by.schema,
+                        ModelKind::Schema,
+                    )?;
+                    graph.add_edge(key_schema, source, EdgeKind::RequiredBy);
+                    ensure_reorderer_key_compiles(
+                        domain,
+                        identifier,
+                        models,
+                        reorderer,
+                        &input_schemas,
                     )?;
                     let first_input_relay = processor_first_input_relay(
                         domain,
@@ -1267,15 +1206,6 @@ impl DomainState {
                         "reorderer flow",
                         ProcessorOutputSchemaCompatibility::Compatible,
                     )?;
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &reorderer.output_routes,
-                    )?;
                 }
                 Model::Junction(junction) => {
                     ensure_processor_output_flush_policies(
@@ -1283,21 +1213,17 @@ impl DomainState {
                         identifier,
                         &junction.output_routes,
                     )?;
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &junction.output_routes,
                     )?;
 
                     let input_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &junction.from,
                         "junction input",
                     )?;
@@ -1333,24 +1259,13 @@ impl DomainState {
                         "junction flow",
                         ProcessorOutputSchemaCompatibility::Equal,
                     )?;
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &junction.output_routes,
-                    )?;
                 }
                 Model::WindowProcessor(window_processor) => {
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &window_processor.output_routes,
                     )?;
 
@@ -1369,8 +1284,6 @@ impl DomainState {
                     let input_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &window_processor.from,
                         "window processor input",
                     )?;
@@ -1406,15 +1319,6 @@ impl DomainState {
                         &input_schemas,
                         branch_schema,
                     )?;
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &window_processor.output_routes,
-                    )?;
                 }
                 Model::Emitter(emitter) => {
                     validate_emitter_publishing_contract(domain, identifier, models, emitter)?;
@@ -1425,8 +1329,6 @@ impl DomainState {
                             models,
                         },
                         &indices,
-                        &mut graph,
-                        source,
                         &emitter.from,
                         "emitter input",
                     )?;
@@ -1578,6 +1480,41 @@ impl DomainState {
                         graph.add_edge(client, source, EdgeKind::RequiredBy);
                     }
 
+                    if let nervix_models::EmitterReference::Endpoint(endpoint) =
+                        emitter.connector.reference()
+                    {
+                        let endpoint_node = expect_kind(
+                            domain,
+                            identifier,
+                            models,
+                            &indices,
+                            endpoint,
+                            ModelKind::Endpoint,
+                        )?;
+                        let found = models
+                            .configured::<CreateEndpoint>(endpoint.clone())
+                            .verified(
+                                "expect_kind above resolved this endpoint reference against the \
+                                 same model set",
+                            )
+                            .kind
+                            .endpoint_type();
+                        if let nervix_models::EmitterReferenceKind::Endpoint(required) =
+                            emitter.connector.capabilities().reference
+                            && found != required
+                        {
+                            return Err(Report::new(RegistryError::EmitterEndpointTypeMismatch {
+                                domain: domain.clone(),
+                                emitter: identifier.clone(),
+                                kind: emitter.connector.kind(),
+                                endpoint: endpoint.clone(),
+                                required,
+                                found,
+                            }));
+                        }
+                        graph.add_edge(endpoint_node, source, EdgeKind::RequiredBy);
+                    }
+
                     if let Some(catalog) = emitter.connector.catalog_client() {
                         let catalog_client = expect_kind(
                             domain,
@@ -1690,11 +1627,14 @@ impl DomainState {
                     }
                 }
             }
-            if let Some(arms) = model.node_error_arms() {
-                add_error_arm_edges(
-                    domain, identifier, models, &indices, &mut graph, source, arms,
-                )?;
+            RelayEdgeSite {
+                domain,
+                identifier,
+                models,
+                indices: &indices,
+                node: source,
             }
+            .add_edges(&mut graph, model)?;
             validate_model_error_arms(domain, identifier, models, model)?;
         }
 
@@ -1703,8 +1643,8 @@ impl DomainState {
                 domain: domain.as_str().to_string(),
             }));
         }
-        // Every edge data travels is in place: routes, error routes and correlation timeouts were
-        // added with each node above, and so were its reads of materialized state.
+        // Every edge data travels is in place: each node above was joined to every relay its Model
+        // reads and writes.
         if let Some(graph_loop) = find_graph_loop(&graph) {
             return Err(Report::new(RegistryError::GraphLoop {
                 domain: domain.clone(),

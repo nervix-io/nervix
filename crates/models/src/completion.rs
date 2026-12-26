@@ -12,15 +12,57 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use serde::{Deserialize, Serialize};
+
 use crate::{
-    BuiltinFunctionName, CodecWireFormat, CreateRelay, EmitterEntityKind, IngestorEntityKind,
-    IngestorReferenceKind, ModelKind, ParametrizerName, RelayName, RelayParametrization,
-    SchemaName, WindowBound, WindowStateLimit, WireSchemaName,
+    BuiltinFunctionName, CodecWireFormat, CorrelatorName, CreateRelay, EmitterEntityKind,
+    FieldName, IngestorEntityKind, IngestorReferenceKind, ModelKind, NodeRef, ParametrizerName,
+    RelayName, RelayParametrization, ReordererName, SchemaName, StateInspectedProcessor,
+    WindowBound, WindowStateLimit, WireSchemaName,
 };
+
+/// The graph node a statement names as `<kind> <name> [MATERIALIZED] STATE` to read or change one
+/// of its state tables.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub enum StateTableTarget {
+    MaterializedRelay(RelayName),
+    Processor(StateInspectedProcessor),
+}
+
+impl StateTableTarget {
+    pub const fn model_kind(&self) -> ModelKind {
+        match self {
+            Self::MaterializedRelay(_) => ModelKind::Relay,
+            Self::Processor(processor) => processor.model_kind(),
+        }
+    }
+
+    pub fn node_ref(&self) -> NodeRef {
+        match self {
+            Self::MaterializedRelay(name) => NodeRef::new(ModelKind::Relay, name.clone()),
+            Self::Processor(processor) => processor.node_ref(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BuiltinFunctionScope {
     Ordinary,
+    /// The value an update of state rows assigns, which calls only functions that give the same
+    /// row the same value every time.
+    StateRowValue,
     NodeSelector,
     IngestorEntity(IngestorEntityKind),
     EmitterInvocation(EmitterEntityKind),
@@ -55,6 +97,22 @@ pub enum SemanticReference {
     SchemaField(SchemaName),
     WireSchemaField(ModelKind, WireSchemaName),
     RelayField(RelayName),
+    /// Fields of the first (schema-equivalent) input of an existing processor, which the key its
+    /// `ALTER` constructs reads as `input`.
+    KeyInputField(KeyedProcessor),
+    /// Branch key fields of the graph node a state-table `WHERE` filters.
+    StateTableBranchField(StateTableTarget),
+    /// Columns of the named state table in a state-table `WHERE`.
+    StateTableColumn {
+        target: StateTableTarget,
+        table: FieldName,
+    },
+    /// Fields of the key a reorderer orders the rows of its `pending` table by, in a state-table
+    /// `WHERE`.
+    StateTableOrderingKeyField(ReordererName),
+    /// Fields of the key the records of a correlator's `left` and `right` tables wait under, in a
+    /// state-table `WHERE`.
+    StateTableCorrelationKeyField(CorrelatorName),
     BuiltinFunction(BuiltinFunctionScope),
     Resource,
     ResourceVersion,
@@ -62,6 +120,13 @@ pub enum SemanticReference {
     SessionSubscription,
     RuntimeNode,
     Domain,
+}
+
+/// A processor that constructs a named key from its input, named by its own kind.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum KeyedProcessor {
+    Deduplicator(crate::DeduplicatorName),
+    Reorderer(crate::ReordererName),
 }
 
 /// The direction a clause uses the codec it names in.

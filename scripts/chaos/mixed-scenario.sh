@@ -8,6 +8,9 @@
 # what it met, a sampler records the broker boundaries and every node's Docker state and memory
 # throughout, and the final verdicts judge trace completeness, coverage, resources and the ledger.
 
+# shellcheck source=utc-time.sh
+source "${script_dir}/utc-time.sh"
+
 # shellcheck source=recovery-scenario.sh
 source "${script_dir}/recovery-scenario.sh"
 # shellcheck source=node-faults.sh
@@ -71,7 +74,7 @@ mixed_trace_record() {
     local step="$2"
     shift 2
     jq -nc --arg event "${event}" --argjson step "${step}" \
-        --arg at "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" --argjson at_ms "$(epoch_ms)" \
+        --arg at "$(utc_now_rfc3339_ms)" --argjson at_ms "$(epoch_ms)" \
         "$@" '$ARGS.named' >>"${mixed_trace}"
 }
 
@@ -236,7 +239,7 @@ mixed_observe() {
               owners: {ingestor: $ingestor, relay: $relay, emitter: $emitter}}')")
     done
     printf '%s\n' "${records[@]}" | jq -s \
-        --arg observed_at "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" '
+        --arg observed_at "$(utc_now_rfc3339_ms)" '
         {observed_at: $observed_at, leader: .[0].leader, term: .[0].term,
          last_log_index: .[0].last_log_index, owners: .[0].owners, nodes: .,
          agreed: (map({leader, term, last_log_index, owners}) | unique | length == 1)}' \
@@ -629,7 +632,8 @@ mixed_inject() {
             mixed_action_since_ns["${id}"]="${node_fault_since_ns}"
             ;;
         pause)
-            node_fault_pause_inject "${action_dir}" "${hosts[0]}" "${hold}" ""
+            node_fault_pause_inject "${action_dir}" "${hosts[0]}" "${hold}" "" \
+                "${mixed_step_dir}/pause-cluster-parameters"
             mixed_action_since_ns["${id}"]="${node_fault_since_ns}"
             mixed_pause_pid["${id}"]="${node_fault_pause_pid}"
             ;;
@@ -1043,6 +1047,10 @@ mixed_run_step() {
     fi
     mixed_select_nodes "${mixed_step_dir}" "${role}" "${pick}" "${ordinal}"
     mixed_trace_record nodes-selected "${ordinal}" --argjson selection "$(jq -c . "${mixed_step_dir}/nodes.json")"
+    if jq -e 'any(.actions[]; .family == "pause")' <<<"${step}" >/dev/null; then
+        capture_cluster_parameters "${mixed_step_dir}/pause-cluster-parameters" "${node_names[@]}" \
+            || recovery_fail product 'the nodes did not publish one installed cluster policy before the mixed step'
+    fi
     mixed_active=()
     mixed_step_ids=()
     mapfile -t mixed_step_ids < <(jq -r '.actions[].id' <<<"${step}")

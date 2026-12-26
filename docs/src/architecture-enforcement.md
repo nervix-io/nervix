@@ -44,7 +44,10 @@ Product source owns the policy: the [source contracts](#source-contracts) and th
 expectations at the operations they cover. The tooling owns recognition and evidence, and nothing it
 generates is read back as policy. `just validate-typed-errors` is a separate source rule without a
 count: it rejects `Result<_, String>` in product code outright, and
-[Errors And Diagnostics](errors-and-diagnostics.md) owns it.
+[Errors And Diagnostics](errors-and-diagnostics.md) owns it. `just validate-panic-boundaries` is
+another: it reads every product source file as text, code behind an inactive `cfg` and the bodies
+of `macro_rules!` included, and rejects a panic catch, rethrow or hook outside a declared panic
+boundary. [Panics End The Process](errors-and-diagnostics.md#panics-end-the-process) owns it.
 
 Connector declaration checks are separate from the Rust source and compiler rules.
 `just validate-connector-matrix` compares generated manual regions with the vocabulary's compiled
@@ -67,15 +70,17 @@ contract and a violated contract require different corrections.
 | `bare_error_signatures` | A Nervix failure contract carries its complete contextual report. [Errors](errors-and-diagnostics.md) owns outcome, library and foreign-interface classifications. | `Result<T, Report<DomainError>>`; an exact reason-bearing outcome contract. | An owned failure in an alias, inferred future or stream without its report. | Compiler `bare_error_signature`; associated-output, alias, inference, metadata and report-carrier fixtures. |
 | `discarded_results` | Preserve a failure or classify recovery at its consuming operation; a replacement retains an informative cause. | A propagated failure, contextualized cause or the recovery owner's explicit `Discarded` operation. | A failed outcome discarded through a binding, projection or `drop`, or replaced with a fresh error that loses its cause. | Compiler `discarded_outcome` and `replaced_error`; complete and partial-discard, replacement, outcome, alias, macro and metadata fixtures. |
 | `partial_report_fields` | A report recorded as a tracing field renders its whole context chain. [Errors](errors-and-diagnostics.md#rendering) owns the rendering contract. | `error = %format_args!("{error:#}")`; a debug field; `%error` over an error that is not a report. | `%error`, `%self.error` or a written-out `display` field over a report, directly or through a borrow, box or shared owner. | Compiler `partial_report_field`; assigned, shorthand, owner-field, explicit and renamed `display`, alias, authored-macro, unrelated same-named type and function, and exact-expectation fixtures. |
+| `caught_panics` | A panic ends the process where it starts; only a function declaring its own panic boundary observes one, and only as its kind allows. [Errors](errors-and-diagnostics.md#panics-end-the-process) owns the kinds. | The executable's endpoint setting the panic hook; a client binding's entry catching a panic to raise the fatal client error; the task join re-raising a task's panic in its awaiting task. | `catch_unwind`, directly or through an alias, a qualified path, a function value or a future's adapter; `resume_unwind`; a panic hook; a task join error's panic accessors; a boundary of another kind or on a module. | Compiler `caught_panic`; alias, qualified-path, function-value, future-adapter, catch-and-rethrow, join-recovery, hook, and wide and malformed boundary fixtures; `just validate-panic-boundaries` for inactive `cfg` code and macro bodies. |
 | `bare_unwrap_and_expect` | A canonical Option/Result panic needs a construction or checked guarantee, expressed through meticulous. | `verified` after checking the condition; an unrelated object's method named `expect`. | Canonical `unwrap` or `expect`, including aliases and UFCS. | Compiler `bare_panic`; canonical/custom methods, dereference and call-form fixtures. |
 | `model_matches_in_data_plane` | Configuration Models stay inside their owning boundary; data plane and connector engines consume plans. | A vocabulary Model or a typed connector plan. | A forbidden Model in a body, normalized interface or nested aggregate. | Compiler `model_in_data_plane`; source `layer`, `value` and `input` contracts, cross-crate and projection fixtures. |
-| `connector_dependencies_in_decisions` | Planning reads vocabulary and the shared connector contract. The server's composition code converts the decided plan for the implementation. | A decision returning a vocabulary policy, or composition naming a concrete connector plan. | A decision importing a connector implementation or carrying one of its types. | Compiler `connector_dependency`; cross-crate implementation metadata, renamed imports, qualified references, resolved types, and composition and harness controls. |
+| `connector_dependencies_in_decisions` | Connector declarations, vocabulary, language and planning read driver-free connector declarations, vocabulary and the shared connector contract. The server's composition code converts the decided plan for the implementation. | Vocabulary, parser or planning reading a `connector(declaration)` crate, or composition naming a concrete connector plan. | A connector declaration, vocabulary, language or decision owner importing a `connector(implementation)` crate or carrying one of its types, or a connector declaration crate referencing an engine crate. | Compiler `connector_dependency`; cross-crate declaration and implementation metadata, renamed imports, qualified references, resolved types, misplaced `connector(declaration)` contracts, and composition and harness controls. |
+| `undeclared_client_config_reads` | A connector implementation reads client settings only through `ClientConfigReader` and declared `ClientConfigKey` constants from its declaration crate, applying declared defaults in one place. [Entity declarations](connector-contract.md#entity-declarations) owns the declaration contract. | Reading through `ClientConfigReader` with a declared `ClientConfigKey` constant, inspecting `.name` or `.validate`, reading `entry.value`, an unrelated struct's `.key` field, a `harness` test module, or a single narrow reviewed expectation. | Inspecting `entry.key` (directly or through deref), destructuring `ClientConfigEntry { key, .. }`, constructing a `ClientConfigKey` struct literal, or calling/referencing a `ClientConfigKey` builder/mutator inside non-harness `connector(implementation)` code. | Compiler `undeclared_client_config_read`; field, deref, struct-pattern, struct-literal, builder-call, alias, method-mutator, authored-macro, unrelated-type, harness, and fulfilled, unfulfilled and widened-expectation fixtures. |
 | `undeclared_host_services` | An ingestor or an emitter reaches the node only through the services of its host handle, and code reaches only the host services its owner declares. [Connector Crates And The Connector Contract](connector-contract.md#host-handles-and-declared-services) owns the handles and their services. | A module that declares `dns` and `executor` and calls both accessors; a nested module that inherits the declaration; an unrelated type's method of the same name; a harness that asserts what a handle hands over. | A call, a qualified call or a function reference to an accessor whose service the narrowest `host_services` contract of its owner does not list, or that no contract covers, a product layer included. | Compiler `undeclared_host_service`; method, qualified, alias and function-reference forms, an authored macro, narrower and inherited declarations, a same-named unrelated method, a harness and a product layer without a contract, metadata across crates, exact spans, and fulfilled, unfulfilled, widened and invalid contract fixtures. |
 | `parser_imports_outside_edges` | Language dependencies belong to the language and its declared edges. | The session adapter consuming public parsing; a runtime consuming Models. | A language reference outside its authorized layer, including aliases. | Compiler `parser_dependency` plus disjoint inactive import/manifest provenance; qualified names, reexports, foreign items and dependency fixtures. |
 | `data_plane_cluster_awaits` | Recurring processing retains observations instead of awaiting cluster control access. | A lifecycle observation; reading an installed immutable publication. | Recurring work awaiting a declared cluster-access capability. | Compiler `cluster_await`; direct, bound-future, helper and trait fixtures. |
 | `string_node_ids` | Declared node identities use the shared typed vocabulary. [Typed States](typed-states.md#source-owned-identity-and-installation-contracts) owns the identity contract. | `ClusterNodeId`; an ordinary string unrelated to node identity. | A declared identity interface or field represented by a string. | Compiler `node_identity`; alias, interface, aggregate, field and metadata fixtures. |
 | `write_once_rwlock_fields` | Installation-only state is an installed value rather than replaceable locked absence. | An installed value; a genuinely mutable field with its lifetime reason. | An installed field containing an RwLock, or an unclassified candidate requiring review. | Compiler `installed_state` and `state_contract`; normalized representation, lifetime, review and exception fixtures. |
-| `branch_inversions` | The parametrizer partition owns branch membership and each branch holds its own runtime parts. [Branch-Owned Runtime](branch-owned-runtime.md) owns the rule. | One bound handle, branch identifiers carried in record payloads or beside a reference to a payload a store holds, and the parametrizer partition's registry, published table and local table view. | A processor's map from a branch key to its timers, a set of branch fingerprints, or a vector of branch tasks. | Compiler `branch_inversion`; normalized types, named collection declarations, wrapper and alias controls, exact candidate sites and narrow expectations; the gate checks source expectations before configuration selection and pins the existing sites. |
+| `branch_inversions` | The parametrizer partition owns branch membership and each branch holds its own runtime parts. [Branch-Owned Runtime](branch-owned-runtime.md) owns the rule. | One bound handle, branch identifiers carried in record payloads or beside a reference to a payload a store holds, and the parametrizer partition's registry, published table and local table view. | A processor's map from a branch key, or from the bytes a partition's table sorts it by, to its timers, a set of branch fingerprints, or a vector of branch tasks. | Compiler `branch_inversion`; normalized types, named collection declarations, wrapper and alias controls, exact candidate sites and narrow expectations; the gate checks source expectations before configuration selection and pins the existing sites. |
 | `clamped_arithmetic` | The resolved primitive integer or Duration API chooses saturation or wrapping instead of checked overflow. | Checked arithmetic; pointer wrapping; an Instant elapsed-time query; a specifically justified retry ceiling or modular mixer. | An integer/Duration saturating or wrapping operation without its actual arithmetic meaning. | Compiler `clamped_arithmetic`; integral and Duration owners, aliases, UFCS, callbacks, authored macros and narrow-expectation fixtures. |
 | `combinator_control_flow` | Canonical Option/Result adapters must not hide a branch or a sequence. | One transformation, an iterator pipeline, or an unrelated custom method. | `map_or`/`map_or_else`, successive governed adapters, or a governed adapter with a closure containing statements. | Compiler `combinator_control_flow`; canonical/custom receiver pairs, UFCS, closure structure, diagnostic cardinality and source spans. |
 | `as_casts` | Count actual Rust cast expressions, not words in imports, attributes or qualified paths. | `use Value as Alias`; `r#as`; `<Type as Trait>::item`; ordinary literals. | An expression using `as`, including a const expression nested in a qualified type. | Stable source parser; inactive cfg, raw identifiers, nested syntax, macro fragments and bounded source properties. Clippy independently denies conversions in its broader build scope. |
@@ -111,15 +116,16 @@ kind its annotation does not accept fails as `nervix::invalid_contract`.
 | --- | --- | --- | --- |
 | `context(recurring\|lifecycle\|observer\|outside\|bounded)` | function, closure, trait, type, impl, module, crate, or a binding whose initializer owns one anonymous body | The execution context the synchronization and cluster-await rules judge; `bounded` also names its key and bound | [Source contracts](data-plane-concurrency.md#source-contracts) |
 | `dispatch` | callable | The external driver or callback boundary that recurring execution enters through generic, dynamic-trait or function-pointer dispatch | [Source contracts](data-plane-concurrency.md#source-contracts) |
-| `layer(primitives\|vocabulary\|language\|engine\|decisions\|data_plane\|control_plane\|edge\|harness)` | crate, module, type, trait, impl or callable | The layer that owns the code | [Resolved architecture boundaries](data-plane-concurrency.md#resolved-architecture-boundaries) |
+| `layer(primitives\|connector_declarations\|vocabulary\|language\|engine\|decisions\|data_plane\|control_plane\|edge\|harness)` | crate, module, type, trait, impl or callable | The layer that owns the code | [Resolved architecture boundaries](data-plane-concurrency.md#resolved-architecture-boundaries) |
 | `input(plans)` | crate, module, type, trait or callable | An engine that receives validated plans, which its layer alone does not grant | [Resolved architecture boundaries](data-plane-concurrency.md#resolved-architecture-boundaries) |
-| `connector(implementation)` | connector crate | A concrete implementation that receives validated plans and is named by the composition root | [Implementation declarations and composition](connector-contract.md#implementation-declarations-and-composition) |
-| `value(model\|name\|cluster_access\|host_handle)` | type or trait | The configuration Model union, the shared name vocabulary, the cluster observation capability and a connector's host handle | [Resolved architecture boundaries](data-plane-concurrency.md#resolved-architecture-boundaries); a host handle: [Host handles and declared services](connector-contract.md#host-handles-and-declared-services) |
+| `connector(declaration\|implementation)` | connector crate | A driver-free declaration crate (`connector_declarations`) or a concrete implementation crate (`engine` + `input(plans)`) named by the composition root | [Plans and the composition root](connector-contract.md#plans-and-the-composition-root) |
+| `value(model\|name\|cluster_access\|host_handle\|client_config_entry\|client_config_key)` | type or trait | The configuration Model union, the shared name vocabulary, the cluster observation capability, a connector's host handle, and the client-configuration entry and declared-key types | [Resolved architecture boundaries](data-plane-concurrency.md#resolved-architecture-boundaries); a host handle: [Host handles and declared services](connector-contract.md#host-handles-and-declared-services) |
 | `host_service(<service>)` | callable | The one host service this method of a host handle hands to its caller | [Host handles and declared services](connector-contract.md#host-handles-and-declared-services) |
 | `host_services(<service>, ...)` | crate, module, type, trait, impl or callable | The host services the owner's code reaches through a host handle | [Host handles and declared services](connector-contract.md#host-handles-and-declared-services) |
 | `identity(node)` | vocabulary type, field, parameter, type alias or callable return | A node identity | [Typed States](typed-states.md#source-owned-identity-and-installation-contracts) |
 | `state(installed\|mutable)` | field | An installation-only field, or a genuinely replaceable one with its lifetime | [Typed States](typed-states.md#source-owned-identity-and-installation-contracts) |
 | `error_boundary(outcome\|library)` | exact error type or function return contract | An ordinary outcome or a modeled library error contract | [Errors And Diagnostics](errors-and-diagnostics.md) |
+| `panic_boundary(process\|client\|guest\|join)` | callable | The one function that observes a panic for its kind: the endpoint, a client binding's entry, the WASM guest SDK's export wrapper or the task join | [Panics End The Process](errors-and-diagnostics.md#panics-end-the-process) |
 | `constant(fixed)` | `const` item | A constant fixed by a wire format, RFC, persisted layout, ABI or invariant | [Hidden Tunables](#hidden-tunables) and [Node Settings](node-settings.md) |
 | `timer(<kind>)` | one timer operation or its binding | Why time is an input to the wait, and the operation's retry setting when needed | [Declared timers](#declared-timers) |
 | `timer(caller)` | callable or timer trait method | The caller supplies the interval or deadline and declares the purpose at each call | [Declared timers](#declared-timers) |
@@ -415,19 +421,20 @@ compiled with `testing` in a product owner declares what it simulates.
 ## Host Memory Admission
 
 An analysis compilation needs about the memory of rustc's own check of its target, and the server
-library's dwarfs every other. Its analysis peaks at 3.9 GiB in CI in every configuration, the
-diagnostic ones included, while other crates stay below the 4 GiB threshold. Its 5 GiB reservation,
-the smallest whole reservation above the threshold, accounts for that peak when the host admits
-compilations. Every configuration builds in a directory of its own, and up to four
-configurations analyze at once, a
-bound `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` sets otherwise; the evidence keeps the declared order
-whatever order they end in, and once one analysis fails no configuration starts another.
-Configurations at once, and validations in several worktrees of one host, would hold several server
-analyses at a time, and nothing else admits them against the host's memory: kache, the compiler
-wrapper the host configures, runs a chain with a workspace wrapper directly, outside its own
-memory-weighted scheduler. Each worktree analyzes up to four configurations at once, so the
-validations of several worktrees together can fill a host's memory, and the kernel's out-of-memory
-killer then ends one of them.
+library's dwarfs every other. Its analysis peaks between 4.6 and 5.03 GiB in CI, highest in the
+testing configuration, while other crates stay below the 4 GiB threshold. Its 6 GiB reservation, the
+smallest whole reservation above that peak, accounts for it when the host admits compilations. Every
+configuration builds in a directory of its own. The ratchet's recipes ask the sizing owner,
+`scripts/build_parallelism.py`, how many CPUs the run may use right before the analysis starts, and
+one configuration analyzes at once for every four CPUs it grants, rounded up, which keeps four on
+the idle 16-CPU validation runner. `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` sets the count explicitly
+instead. The evidence keeps the declared order whatever order they end in, and once one analysis
+fails no configuration starts another. Configurations at once, and validations in several worktrees
+of one host, would hold several server analyses at a time, and nothing else admits them against the
+host's memory: kache, the compiler wrapper the host configures, runs a chain with a workspace
+wrapper directly, outside its own memory-weighted scheduler. Each worktree analyzes several
+configurations at once, so the validations of several worktrees together can fill a host's memory,
+and the kernel's out-of-memory killer then ends one of them.
 
 `tools/nervix-lint/configurations.toml` declares the admission: a threshold, a wait limit and a
 reservation for every compilation, by crate and target kind, that peaks above the threshold. The
@@ -470,10 +477,12 @@ would find the compilation fresh and the next run would measure nothing. The com
 keeps the measurements, and the runner prints each configuration's largest compilation and every
 admission that waited or did not fit.
 
-Admission covers the declared analysis compilations only. Clippy's compilations go through kache's
-own scheduler, and tests, scenario clusters and other work on the host are admitted by nothing; each
-decision sees the memory they use, not the memory they will use. The queue belongs to one user on
-one host, so separate users, containers and machines have queues of their own.
+Admission covers the declared analysis compilations only. Clippy's compilations are steps of the
+[sizing owner](build-and-test-parallelism.md), which holds a memory share for each step that
+compiles the server, and kache's own scheduler weighs each compile. The owner sizes each test run as
+it starts. None of that work waits in this queue, so each decision sees the memory it uses, not the
+memory it will use. The queue belongs to one user on one host, so separate users, containers and
+machines have queues of their own.
 
 The Rust queue uses the existing lease directory, lease fields, exclusive advisory locks and
 decision semantics, so every worktree of this user shares one admission protocol. Its decision
@@ -609,7 +618,7 @@ The [concurrency](data-plane-concurrency.md), [error](errors-and-diagnostics.md)
 
 CI runs the complete gate for every pull request: the `checks` job's two shards run
 `just validate-ci 1/2` and `just validate-ci 2/2` on runners of their own, through kache, each step
-sized by the [build sizing owner](developing-nervix.md#how-much-runs-at-once) from its runner.
+sized by the [build sizing owner](build-and-test-parallelism.md) from its runner.
 The second lints the Shuttle and Loom modes and the compiler tooling and runs
 `just ratchet` after its lints, and the first runs every other source and lint check.
 `ValidationEntrypointTests` in `scripts/tests/test_validation_entrypoint.py`, part of `just test-ratchet-units`,

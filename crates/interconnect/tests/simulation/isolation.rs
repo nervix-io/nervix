@@ -18,13 +18,13 @@ use error_stack::Report;
 use futures_util::{StreamExt as _, future::join_all, stream};
 use nervix_execution::{CpuPermitCounts, ExecutionConfig, ExecutorSnapshot};
 use nervix_interconnect::{
-    ConnectionDirection, IncomingByteStream, InterconnectStreamRequest, RelayAdmissionDecision,
-    RelayAdmissionStatus, StreamHandlerError, StreamingResponse, TransferDirection,
-    TransportSnapshot,
+    ConnectionDirection, IncomingByteStream, InterconnectStreamRequest, ReceivedEnvelope,
+    RelayAdmissionDecision, RelayAdmissionStatus, StreamHandlerError, StreamingResponse,
+    TransferDirection, TransportSnapshot,
 };
 use nervix_models::{RemoteAckOutcome, RemoteAckResolution};
 use nervix_primitives::{
-    sync::{blocking::Mutex, oneshot},
+    sync::{blocking::Mutex, mpsc, oneshot},
     task::JoinHandle,
 };
 use strum::EnumCount as _;
@@ -36,7 +36,14 @@ const STALLED: &str = "stalled";
 const HEALTHY: &str = "healthy";
 
 /// Shared management streams one connection leases, from the documented management partition.
-const MANAGEMENT_SHARED_STREAMS: usize = 32;
+const MANAGEMENT_SHARED_STREAMS: usize = 34;
+/// The acknowledgement stream the hub keeps open to the healthy peer once it has answered that
+/// peer's relay delivery, in a management slot of its own subquota, for as long as the peer lives.
+const ACKNOWLEDGEMENT_STREAMS_TO_THE_HEALTHY_PEER: usize = 1;
+/// The management streams the hub leases once it has answered the healthy peer's relay delivery:
+/// the stalled peer's shared streams and the acknowledgement stream to the healthy peer.
+const MANAGEMENT_STREAMS_AFTER_HEALTHY_EXCHANGE: usize =
+    MANAGEMENT_SHARED_STREAMS + ACKNOWLEDGEMENT_STREAMS_TO_THE_HEALTHY_PEER;
 /// Shared bulk requests one burst sends to a peer whose bulk connection has one shared stream.
 const BURST_REQUESTS: usize = 11;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
@@ -177,7 +184,7 @@ async fn bind_host(
     credentials: Credentials,
     seed: u64,
     executor: Executor,
-) -> (Transport, mpsc::Receiver<ReceivedEnvelope>) {
+) -> (Transport, IncomingEnvelopes) {
     let mut options = TransportOptions::default();
     let entropy = SimulatedEntropy::new(seed, name);
     options.entropy = TransportEntropy::from_source(move || entropy.next_u64());
@@ -456,7 +463,7 @@ impl PeerLink {
 struct PeerHost {
     name: &'static str,
     transport: Transport,
-    incoming: mpsc::Receiver<ReceivedEnvelope>,
+    incoming: IncomingEnvelopes,
     executor: Executor,
     hub: ClusterNodeName,
     trace: SemanticTrace,
@@ -672,12 +679,12 @@ impl PeerHost {
         let started = turmoil::elapsed();
         let error = match self
             .transport
-            .request_stream_by(
+            .request_stream_waiting_until(
                 &self.hub,
-                ResourceStream,
                 nervix_interconnect::ExchangeDeadline::Caller(
                     nervix_primitives::time::Instant::now() + SLOT_WAIT,
                 ),
+                || ResourceStream,
             )
             .await
         {
@@ -685,16 +692,12 @@ impl PeerHost {
             Err(error) => error,
         };
         assert!(
-            matches!(error.current_context(), RequestError::Stream { .. }),
-            "{error:?}"
-        );
-        assert!(
             matches!(
-                error.downcast_ref::<TransportError>(),
-                Some(TransportError::DeadlinePassed {
+                error.current_context(),
+                RequestError::DeadlinePassed {
                     deadline: nervix_interconnect::ExchangeDeadlineKind::Caller,
                     ..
-                })
+                }
             ),
             "the third stream ends at its caller's deadline: {error:?}"
         );
@@ -826,7 +829,7 @@ impl PeerHost {
 /// The hub's application side of relay delivery: it admits a batch and sends its terminal outcome,
 /// or holds it unadmitted.
 struct RelayIngress {
-    incoming: mpsc::Receiver<ReceivedEnvelope>,
+    incoming: IncomingEnvelopes,
     transport: Transport,
 }
 
@@ -1138,7 +1141,7 @@ impl HubHost {
         let isolated = self.observe();
         assert_eq!(
             isolated.leased(PoolClass::Management),
-            MANAGEMENT_SHARED_STREAMS
+            MANAGEMENT_STREAMS_AFTER_HEALTHY_EXCHANGE
         );
         self.trace
             .record(HUB, "the healthy peer's pools served the hub and the peer");
@@ -1551,7 +1554,11 @@ impl HubHost {
             "membership removal waited {ended:?} for the departed peer"
         );
         let released = self.observe();
-        assert_eq!(released.leased(PoolClass::Management), 0, "{released:?}");
+        assert_eq!(
+            released.leased(PoolClass::Management),
+            ACKNOWLEDGEMENT_STREAMS_TO_THE_HEALTHY_PEER,
+            "{released:?}"
+        );
         assert_eq!(
             released.pending(ConnectionDirection::Outbound, RequestSubquota::Shared),
             0

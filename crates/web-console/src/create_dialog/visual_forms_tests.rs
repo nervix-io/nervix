@@ -16,9 +16,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{ChoiceTarget, ChoiceValue};
 use nervix_models::{
     DomainName, FieldName, HttpIngestorEntity, KafkaIngestorEntity, ModelKind, ModelName,
-    MqttIngestorEntity, NatsIngestorEntity, NodeRef, ParseAsType, PrometheusIngestorEntity,
+    MqttIngestorEntity, NatsIngestorEntity, NodeRef, PrometheusIngestorEntity,
     PulsarIngestorEntity, RabbitMqIngestorEntity, RedisIngestorEntity, RequestedResourceVersion,
-    ResourceName, SqsIngestorEntity, SyslogIngestorEntity, WebsocketsIngestorEntity,
+    ResourceName, ScalarKind, SqsIngestorEntity, SyslogIngestorEntity, WebsocketsIngestorEntity,
     ZeroMqIngestorEntity,
 };
 
@@ -105,9 +105,9 @@ fn hash_map_and_roto_udf_forms_render_current_model_controls() {
                 name: "value".to_string(),
                 ..UdfArgumentDraft::default()
             };
-            argument.ty.scalar = Some(ParseAsType::I64);
+            argument.ty.scalar = Some(ScalarKind::I64);
             draft.arguments.push(argument);
-            draft.returns.scalar = Some(ParseAsType::I64);
+            draft.returns.scalar = Some(ScalarKind::I64);
             draft.code = "fn reflect(value: I64Column) -> I64Column { value }".to_string();
         });
         let udf = render();
@@ -656,7 +656,7 @@ fn ingestor_form_renders_every_source_and_keeps_its_typed_references_in_scope() 
 
 #[test]
 fn ingestor_choices_follow_the_selected_source_codec_branch_and_relays() {
-    use nervix_models::IngestorEntityKind;
+    use nervix_models::{IngestorEntityCapabilities, IngestorEntityKind};
 
     Owner::new().with(|| {
         let domain = DomainName::parse("orders").assured("valid domain");
@@ -682,7 +682,7 @@ fn ingestor_choices_follow_the_selected_source_codec_branch_and_relays() {
                 query.dependencies[0].value,
                 ChoiceValue::Domain(domain.clone())
             );
-            let reference_kind = kind.capabilities().reference.model_kind();
+            let reference_kind = IngestorEntityCapabilities::of(kind).reference.model_kind();
             let source = ChoiceValue::Model(node(reference_kind, "source"));
             select_choice(signals, ChoiceControl::IngestSourceRef, source.clone());
             assert!(selected_choice(
@@ -864,6 +864,10 @@ fn ingestor_editor_shows_source_specific_fields_and_route_construction_sections(
             (
                 IngestorEntityKind::Http(HttpIngestorEntity::Request),
                 "create-ingestor-every",
+            ),
+            (
+                IngestorEntityKind::Http(HttpIngestorEntity::Request),
+                "create-ingestor-response-arms",
             ),
             (
                 IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic),
@@ -1770,20 +1774,21 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
                 kind: CreateKind::Model(ModelKind::Deduplicator),
                 prerequisite: "Choose the deduplicator’s parametrization before its input relays",
                 unnamed: "Choose the deduplicator’s parametrizer before its input relays",
-                heading: "Ordered DEDUPLICATE ON expressions",
+                heading: "Ordered DEDUPLICATE ON assignments",
                 parametrization_label: "Deduplicator parametrization",
                 statement: "CREATE DEDUPLICATOR keyed_orders",
-                keys: "DEDUPLICATE ON input.id, lower(input.note)\n  MAX TIME 10m\n  PARAMETRIZED \
-                       BY by_tenant",
+                keys: "DEDUPLICATE ON SCHEMA order_key\n  SET id = input.id,\n      note = \
+                       lower(input.note)\n  MAX TIME 10m\n  PARAMETRIZED BY by_tenant",
             },
             KeyedForm {
                 kind: CreateKind::Model(ModelKind::Reorderer),
                 prerequisite: "Choose the reorderer’s parametrization before its input relays",
                 unnamed: "Choose the reorderer’s parametrizer before its input relays",
-                heading: "Ordered BY expressions",
+                heading: "Ordered BY assignments",
                 parametrization_label: "Reorderer parametrization",
                 statement: "CREATE REORDERER keyed_orders",
-                keys: "BY input.id, lower(input.note)\n  MAX TIME 10m\n  PARAMETRIZED BY by_tenant",
+                keys: "BY SCHEMA order_key\n  SET id = input.id,\n      note = \
+                       lower(input.note)\n  MAX TIME 10m\n  PARAMETRIZED BY by_tenant",
             },
         ];
         for form in forms {
@@ -1869,14 +1874,24 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
             assert!(rendered.contains(form.heading));
             assert!(rendered.contains(form.parametrization_label));
 
+            let id_expression = "id = input.id";
+            assert!(rendered.contains("create-processor-key-schema"));
+            assert!(
+                open_form_controls(signals, form.kind).contains(&ChoiceControl::ProcessorKeySchema)
+            );
+            select_choice(
+                signals,
+                ChoiceControl::ProcessorKeySchema,
+                ChoiceValue::Model(node(ModelKind::Schema, "order_key")),
+            );
             draft.update(|state| {
                 state.name = "keyed_orders".to_string();
                 let keyed = state.keyed_mut().assured("a keyed form holds its keys");
-                keyed.expressions = vec!["lower(input.note)".to_string()];
+                keyed.expressions = vec!["note = lower(input.note)".into()];
                 keyed.add();
                 *keyed
                     .active_expression_mut()
-                    .assured("the added expression is active") = "input.id".to_string();
+                    .assured("the added expression is active") = id_expression.into();
                 keyed.move_active(true);
                 keyed.max_time = "10m".to_string();
                 let route = state.active_route_mut().assured("a route exists");
@@ -1906,7 +1921,7 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
             let keyed = changed.keyed().assured("a keyed form keeps its keys");
             assert_eq!(
                 keyed.active_expression().map(String::as_str),
-                Some("input.id")
+                Some(id_expression)
             );
             assert_eq!(keyed.max_time, "10m");
             assert!(changed.current_first_input().is_none());
@@ -2080,5 +2095,180 @@ fn the_graph_place_action_replaces_the_draft_with_a_corridor_in_its_domain() {
             Some(CreateKind::Model(ModelKind::Placement))
         );
         assert_eq!(signals.captured_domain.get_untracked(), Some(scope));
+    });
+}
+
+#[test]
+fn the_parametrizer_form_offers_every_partition_declaration() {
+    super::super::initialize_test_executor();
+    Owner::new().with(|| {
+        let domain = DomainName::parse("orders").assured("valid domain");
+        let signals = CreateSignals::new();
+        let active_domain = RwSignal::new(Some(domain.clone()));
+        let connection_state = RwSignal::new(super::super::ConsoleConnectionState::Waiting);
+        let generation = RwSignal::new(1);
+        let request_tx = RwSignal::new(None);
+        let render = || {
+            let dialog = CreateDialog(
+                CreateDialogProps::builder()
+                    .signals(signals)
+                    .active_domain(active_domain)
+                    .connection_state(connection_state)
+                    .session_generation(generation)
+                    .request_tx(request_tx)
+                    .submit(super::ignore_test_submission)
+                    .read_labels(super::ignore_test_label_read())
+                    .known_label_targets(leptos::prelude::Signal::derive(Vec::new))
+                    .build(),
+            );
+            any_spawner::Executor::poll_local();
+            dialog.to_html()
+        };
+
+        signals.open(
+            CreateKind::Model(ModelKind::Parametrizer),
+            Some(domain),
+            "global-create-button",
+        );
+        signals.structured.update(|drafts| {
+            drafts.parametrizer.name = "by_tenant".to_string();
+            drafts
+                .parametrizer
+                .select_schema(&node(ModelKind::Schema, "tenant_key"));
+            drafts.parametrizer.ttl = "5m".to_string();
+            drafts.parametrizer.max_branches = "8".to_string();
+        });
+        let form = render();
+        assert!(
+            form.contains("create-partitions-options"),
+            "the partition declarations are offered as one choice"
+        );
+        for choice in [
+            "data-value=\"&lt;count&gt;\"",
+            "data-value=\"INHERITED\"",
+            "data-value=\"&lt;count&gt; INHERITED\"",
+        ] {
+            assert!(form.contains(choice), "{choice} must be offered");
+        }
+        assert!(
+            form.contains("create-partitions\""),
+            "a new draft writes its partition count"
+        );
+        assert!(
+            form.contains(
+                "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 8 EVICT LRU;"
+            ),
+            "the single partition a new draft declares is left out of the preview"
+        );
+    });
+}
+
+#[test]
+fn the_parametrizer_form_checks_only_a_count_its_declaration_writes() {
+    use nervix_models::ParametrizerPartitionsKind;
+
+    super::super::initialize_test_executor();
+    Owner::new().with(|| {
+        let domain = DomainName::parse("orders").assured("valid domain");
+        let signals = CreateSignals::new();
+        let active_domain = RwSignal::new(Some(domain.clone()));
+        let connection_state = RwSignal::new(super::super::ConsoleConnectionState::Waiting);
+        let generation = RwSignal::new(1);
+        let request_tx = RwSignal::new(None);
+        let render = || {
+            let dialog = CreateDialog(
+                CreateDialogProps::builder()
+                    .signals(signals)
+                    .active_domain(active_domain)
+                    .connection_state(connection_state)
+                    .session_generation(generation)
+                    .request_tx(request_tx)
+                    .submit(super::ignore_test_submission)
+                    .read_labels(super::ignore_test_label_read())
+                    .known_label_targets(leptos::prelude::Signal::derive(Vec::new))
+                    .build(),
+            );
+            any_spawner::Executor::poll_local();
+            dialog.to_html()
+        };
+        let refusal = || {
+            signals
+                .submission()
+                .err()
+                .verified("each draft checked for a refusal declares more partitions than branches")
+                .current_context()
+                .to_string()
+        };
+
+        signals.open(
+            CreateKind::Model(ModelKind::Parametrizer),
+            Some(domain),
+            "global-create-button",
+        );
+        signals.structured.update(|drafts| {
+            drafts.parametrizer.name = "by_tenant".to_string();
+            drafts
+                .parametrizer
+                .select_schema(&node(ModelKind::Schema, "tenant_key"));
+            drafts.parametrizer.ttl = "5m".to_string();
+            drafts.parametrizer.partitions = "8".to_string();
+            drafts.parametrizer.max_branches = "4".to_string();
+        });
+        assert_eq!(
+            refusal(),
+            "Maximum branches must be at least the partition count, 8"
+        );
+
+        signals.structured.update(|drafts| {
+            drafts.parametrizer.partitions_kind = ParametrizerPartitionsKind::Inherited;
+        });
+        let inherited = render();
+        assert!(
+            !inherited.contains("create-partitions\""),
+            "an inherited count is observed after the commit, never typed"
+        );
+        assert!(
+            inherited.contains(
+                "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX \
+                 BRANCHES 4 EVICT LRU;"
+            ),
+            "the observed count is checked against the maximum only once it is known"
+        );
+        signals
+            .structured
+            .update(|drafts| drafts.parametrizer.partitions = "four".to_string());
+        assert!(
+            signals.submission().is_ok(),
+            "a count the inherited declaration does not write cannot refuse it"
+        );
+
+        signals.structured.update(|drafts| {
+            drafts.parametrizer.partitions = "8".to_string();
+            drafts.parametrizer.partitions_kind = ParametrizerPartitionsKind::InheritedGrouped;
+        });
+        let grouped = render();
+        assert!(
+            grouped.contains("create-partitions\""),
+            "a grouped declaration writes its count"
+        );
+        assert_eq!(
+            refusal(),
+            "Maximum branches must be at least the partition count, 8"
+        );
+        signals
+            .structured
+            .update(|drafts| drafts.parametrizer.partitions = "4".to_string());
+        assert!(render().contains(
+            "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 INHERITED MAX \
+             BRANCHES 4 EVICT LRU;"
+        ));
+
+        signals.structured.update(|drafts| {
+            drafts.parametrizer.partitions_kind = ParametrizerPartitionsKind::Direct;
+        });
+        assert!(render().contains(
+            "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 4 \
+             EVICT LRU;"
+        ));
     });
 }

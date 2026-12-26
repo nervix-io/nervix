@@ -8,6 +8,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::sync::{
     Arc, OwnedSemaphorePermit, Semaphore, StdArc, TryAcquireError,
     atomic::{AtomicBool, AtomicU64, Ordering},
+    oneshot,
 };
 use thiserror::Error;
 
@@ -565,37 +566,27 @@ impl Reservation {
     /// This is used when an owner must admit a compound operation atomically, then hand the
     /// encoded allocation and its decode/scratch overlap to different lifetimes. The two returned
     /// reservations always add up to the original charge.
-    pub fn split(self, first_bytes: u64) -> Result<(Self, Self), Report<AdmissionError>> {
-        let Self {
-            backing,
-            growth_ceiling,
-            mut held,
-        } = self;
-        let (first, second) = match backing {
-            Backing::Class(class) => {
-                let (first, second) = class.split(first_bytes)?;
-                (Backing::Class(first), Backing::Class(second))
-            }
-            Backing::Data(data) => {
-                let (first, second) = data.split(first_bytes)?;
-                (Backing::Data(first), Backing::Data(second))
-            }
+    pub fn split(mut self, first_bytes: u64) -> Result<(Self, Self), Report<AdmissionError>> {
+        let first = self.split_off(first_bytes)?;
+        Ok((first, self))
+    }
+
+    /// Divide `bytes` off this charge, which keeps the rest. A charge that holds fewer bytes
+    /// keeps them all and fails.
+    fn split_off(&mut self, bytes: u64) -> Result<Self, Report<AdmissionError>> {
+        let first = match &mut self.backing {
+            Backing::Class(class) => Backing::Class(class.split_off(bytes)?),
+            Backing::Data(data) => Backing::Data(data.split_off(bytes)?),
         };
-        let first_held = held
+        let held = self
+            .held
             .as_mut()
-            .map(|held| Box::new(held.split_off(first_bytes)));
-        Ok((
-            Self {
-                backing: first,
-                growth_ceiling: growth_ceiling.clone(),
-                held: first_held,
-            },
-            Self {
-                backing: second,
-                growth_ceiling,
-                held,
-            },
-        ))
+            .map(|held| Box::new(held.split_off(bytes)));
+        Ok(Self {
+            backing: first,
+            growth_ceiling: self.growth_ceiling.clone(),
+            held,
+        })
     }
 
     /// Rejoin two charges counted against the same budget: one memory class, or the node's total
@@ -605,6 +596,13 @@ impl Reservation {
     /// the decoded/scratch overlap reserved by its grant, so dropping the last body handle releases
     /// the whole operation atomically.
     pub fn merge(mut self, other: Self) -> Result<Self, Report<AdmissionError>> {
+        self.join(other)?;
+        Ok(self)
+    }
+
+    /// Add `other`, a charge from the same memory class or total kind, to this one. A charge that
+    /// cannot join returns to its budget, and this one stays as it was.
+    fn join(&mut self, other: Self) -> Result<(), Report<AdmissionError>> {
         let first = self.charge();
         let second = other.charge();
         let Self {
@@ -639,7 +637,7 @@ impl Reservation {
             }
             (None, None) => {}
         }
-        Ok(self)
+        Ok(())
     }
 
     /// Show this charge's bytes in `line` of the node's held memory, beside the budget that bounds
@@ -764,55 +762,30 @@ impl ClassCharge {
             .verified("a budget never holds more permits than the capacity it was built with")
     }
 
-    fn split(self, first_bytes: u64) -> Result<(Self, Self), Report<AdmissionError>> {
-        let first = u32::try_from(first_bytes).map_err(|_| {
+    fn split_off(&mut self, bytes: u64) -> Result<Self, Report<AdmissionError>> {
+        let exceeds = || {
             Report::new(AdmissionError::ExceedsBudget {
                 class: self.class.as_str(),
-                requested: first_bytes,
+                requested: bytes,
                 capacity: self.bytes.into(),
             })
-        })?;
-        if first > self.bytes {
-            return Err(Report::new(AdmissionError::ExceedsBudget {
-                class: self.class.as_str(),
-                requested: first_bytes,
-                capacity: self.bytes.into(),
-            }));
-        }
-        let Self {
-            class,
-            capacity,
-            bytes,
-            permits,
-            mut permit,
-            allowance,
-        } = self;
-        let first_permit = permit.as_mut().map(|permit| {
+        };
+        let part = u32::try_from(bytes).map_err(|_| exceeds())?;
+        let rest = self.bytes.checked_sub(part).ok_or_else(exceeds)?;
+        let permit = self.permit.as_mut().map(|permit| {
             permit
-                .split(first.arch_into())
-                .verified("the requested first part was checked against the reservation")
+                .split(part.arch_into())
+                .verified("the requested part was checked against the reservation")
         });
-        let second = bytes
-            .checked_sub(first)
-            .verified("the requested first part was checked against the reservation");
-        Ok((
-            Self {
-                class,
-                capacity,
-                bytes: first,
-                permits: StdArc::clone(&permits),
-                permit: first_permit,
-                allowance: allowance.clone(),
-            },
-            Self {
-                class,
-                capacity,
-                bytes: second,
-                permits,
-                permit,
-                allowance,
-            },
-        ))
+        self.bytes = rest;
+        Ok(Self {
+            class: self.class,
+            capacity: self.capacity,
+            bytes: part,
+            permits: StdArc::clone(&self.permits),
+            permit,
+            allowance: self.allowance.clone(),
+        })
     }
 
     /// Take over `other`'s permits, of the same class and budget, and return the bytes the two
@@ -935,22 +908,22 @@ impl DataCharge {
             .assured("an executor's limits were validated to add up to a byte count")
     }
 
-    fn split(mut self, first_bytes: u64) -> Result<(Self, Self), Report<AdmissionError>> {
-        let Some(second) = self.bytes.checked_sub(first_bytes) else {
+    fn split_off(&mut self, bytes: u64) -> Result<Self, Report<AdmissionError>> {
+        let Some(rest) = self.bytes.checked_sub(bytes) else {
             return Err(Report::new(AdmissionError::ExceedsBudget {
                 class: self.kind.budget_name(),
-                requested: first_bytes,
+                requested: bytes,
                 capacity: self.bytes,
             }));
         };
-        let first = Self {
+        let part = Self {
             kind: self.kind,
-            bytes: first_bytes,
-            above: self.above.split_off(first_bytes),
+            bytes,
+            above: self.above.split_off(bytes),
             scope: self.scope.clone(),
         };
-        self.bytes = second;
-        Ok((first, self))
+        self.bytes = rest;
+        Ok(part)
     }
 
     /// Take over `other`'s bytes and part above Data, of the same kind and total, and return the
@@ -1113,7 +1086,7 @@ impl GrowingCharge {
 }
 
 /// An incremental writer produced more than the operation it belongs to is allowed to.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Error, PartialEq, Eq)]
 #[error("the output grew to {required} bytes, past the {limit} byte limit for this operation")]
 pub struct BufferLimitExceeded {
     pub limit: u64,
@@ -1171,13 +1144,15 @@ impl GrowthRefusal {
 /// A synchronous writer cannot wait for room. When its class has none for the growth it needs, the
 /// buffer refuses the write and records the charge it needed as its [`Self::shortfall`], so the
 /// job's owner can give back everything the job held, wait for that charge, and run the job again
-/// under it (see [`crate::Executor::run_growing`]).
+/// under it (see [`crate::Executor::run_growing`]). A write past the operation's limit is kept the
+/// same way, as [`Self::limit_exceeded`], because no charge makes that one succeed.
 #[derive(Debug)]
 pub struct BudgetedBuffer {
     reservation: Reservation,
     limit: u64,
     bytes: Vec<u8>,
     shortfall: Option<u64>,
+    limit_exceeded: Option<BufferLimitExceeded>,
 }
 
 impl BudgetedBuffer {
@@ -1198,6 +1173,7 @@ impl BudgetedBuffer {
             limit,
             bytes: Vec::with_capacity(capacity),
             shortfall: None,
+            limit_exceeded: None,
         }
     }
 
@@ -1206,6 +1182,13 @@ impl BudgetedBuffer {
     /// wait while holding part of the class can stall behind the very bytes it holds.
     pub fn shortfall(&self) -> Option<u64> {
         self.shortfall
+    }
+
+    /// How a write went past the limit of the operation this buffer belongs to, once one did. A
+    /// serializer may report a refused write with an error of its own that carries no cause, so
+    /// the owner of the job reads the typed one here.
+    pub fn limit_exceeded(&self) -> Option<BufferLimitExceeded> {
+        self.limit_exceeded
     }
 
     pub fn len(&self) -> usize {
@@ -1225,6 +1208,16 @@ impl BudgetedBuffer {
     pub fn into_parts(mut self) -> (Vec<u8>, Reservation) {
         self.bytes.shrink_to_fit();
         self.reservation.shrink_to(self.bytes.len().arch_into());
+        (self.bytes, self.reservation)
+    }
+
+    /// The written bytes and the whole charge the writer held, the room it did not use included,
+    /// for an owner that writes into the same room again and must find all of it there: a relay
+    /// delivery asked for in parts writes each part into the room its whole batch took, and a part
+    /// can hold more bytes than the part before it. The vector still drops to what it holds, so
+    /// the charge only ever covers more than the allocation, never less.
+    pub fn into_parts_keeping_charge(mut self) -> (Vec<u8>, Reservation) {
+        self.bytes.shrink_to_fit();
         (self.bytes, self.reservation)
     }
 
@@ -1267,10 +1260,12 @@ impl BudgetedBuffer {
             .checked_add(additional)
             .ok_or(GrowthRefusal::Unaddressable)?;
         if target > self.limit {
-            return Err(GrowthRefusal::Limit(BufferLimitExceeded {
+            let exceeded = BufferLimitExceeded {
                 limit: self.limit,
                 required: target,
-            }));
+            };
+            self.limit_exceeded = Some(exceeded);
+            return Err(GrowthRefusal::Limit(exceeded));
         }
         if target <= self.reservation.bytes() {
             return Ok(());
@@ -1327,8 +1322,9 @@ impl io::Write for BudgetedBuffer {
 ///
 /// Work that produces bytes many destinations send — an encoded body, a hashed archive chunk —
 /// produces them once and hands out this handle. The class is charged for the allocation once, and
-/// the charge is returned when the last holder drops it. A destination that additionally owes
-/// bytes while its own delivery is outstanding reserves those separately.
+/// the charge is returned when the last holder drops it, to the class or, for bytes made by
+/// [`Self::from_owned_returning`], to their owner. A destination that additionally owes bytes while
+/// its own delivery is outstanding reserves those separately.
 #[derive(Clone, Debug)]
 pub struct ChargedBytes {
     allocation: Arc<ChargedAllocation>,
@@ -1342,6 +1338,56 @@ struct ChargedAllocation {
     // Held for exactly as long as `bytes` is. Its value is read only to give back room charged
     // beyond the bytes.
     reservation: Reservation,
+    /// Present on bytes whose charge goes back to their owner as the allocation drops, rather than
+    /// to the class.
+    owner: Option<oneshot::Sender<Reservation>>,
+}
+
+impl ChargedAllocation {
+    /// The allocation's whole charge, leaving it a charge of no bytes, which holds no permits.
+    fn take_charge(&mut self) -> Reservation {
+        let bytes = self.reservation.bytes();
+        self.reservation
+            .split_off(bytes)
+            .assured("a charge divides off every byte it holds")
+    }
+}
+
+impl Drop for ChargedAllocation {
+    fn drop(&mut self) {
+        let Some(owner) = self.owner.take() else {
+            return;
+        };
+        let charge = self.take_charge();
+        // An owner that stopped waiting for its charge leaves it to the class.
+        if let Err(charge) = owner.send(charge) {
+            drop(charge);
+        }
+    }
+}
+
+/// The charge of bytes made by [`ChargedBytes::from_owned_returning`], which comes back to this
+/// owner, rather than to its class, once nothing holds the bytes any more.
+///
+/// An owner that writes into the same room again, such as a relay delivery writing its next
+/// question, or the next part of a batch its receiver asked for in parts, waits here for the room
+/// while a transport still holds bytes it sent from it. No other work can take the room meanwhile,
+/// so the owner never waits behind work that waits for memory of the class. Dropping this leaves the
+/// charge to its class once the bytes are gone.
+#[derive(Debug)]
+pub struct ChargeReturn {
+    charge: oneshot::Receiver<Reservation>,
+}
+
+impl ChargeReturn {
+    /// The charge, once every handle of the bytes is dropped: at once when none is left. The owner
+    /// drops its own handles first, since one it keeps holds the charge for as long as it lives.
+    pub async fn returned(self) -> Reservation {
+        self.charge.await.assured(
+            "an allocation with an owner sends its charge to the owner as it drops, nothing else \
+             drops the sender, and such an allocation is never taken apart",
+        )
+    }
 }
 
 impl ChargedBytes {
@@ -1350,32 +1396,33 @@ impl ChargedBytes {
     pub fn from_owned(bytes: Vec<u8>, reservation: Reservation) -> Self {
         let end = bytes.len();
         Self {
-            allocation: Arc::new(ChargedAllocation { bytes, reservation }),
+            allocation: Arc::new(ChargedAllocation {
+                bytes,
+                reservation,
+                owner: None,
+            }),
             start: 0,
             end,
         }
     }
 
-    /// The whole allocation and the charge that backs it, when this handle is the allocation's
-    /// only one and covers all of it; otherwise the handle back. The bytes are not copied: the
-    /// charge goes on covering them for as long as its holder keeps it.
-    pub fn into_owned(self) -> Result<(Vec<u8>, Reservation), Self> {
-        if self.start != 0 || self.end != self.allocation.bytes.len() {
-            return Err(self);
-        }
-        let Self {
-            allocation,
-            start,
-            end,
-        } = self;
-        match Arc::try_unwrap(allocation) {
-            Ok(ChargedAllocation { bytes, reservation }) => Ok((bytes, reservation)),
-            Err(allocation) => Err(Self {
-                allocation,
-                start,
-                end,
+    /// Take an allocation the caller holds under a charge, as [`Self::from_owned`] does, with the
+    /// charge coming back to the caller through the returned [`ChargeReturn`] once the last handle
+    /// of the bytes is dropped, rather than to its budget. The charge may cover more than the
+    /// bytes: all of it comes back.
+    pub fn from_owned_returning(bytes: Vec<u8>, reservation: Reservation) -> (Self, ChargeReturn) {
+        let (owner, charge) = oneshot::channel();
+        let end = bytes.len();
+        let handle = Self {
+            allocation: Arc::new(ChargedAllocation {
+                bytes,
+                reservation,
+                owner: Some(owner),
             }),
-        }
+            start: 0,
+            end,
+        };
+        (handle, ChargeReturn { charge })
     }
 
     /// Return to its class the charge this allocation holds beyond its own bytes and `additional`
@@ -1395,6 +1442,60 @@ impl ChargedBytes {
             return;
         };
         allocation.reservation.shrink_to(kept);
+    }
+
+    /// Lend `bytes` of the charge this allocation holds beyond its own bytes to work on them, when
+    /// this handle is the allocation's only one.
+    ///
+    /// Bytes that arrived under a charge for an operation larger than themselves pay for that
+    /// operation this way, as a relay body pays for its decoding out of its grant's charge. The
+    /// operation then never asks the class for room while it holds some of the class already.
+    /// [`Self::take_back`] adds the lent part to this charge again.
+    ///
+    /// # Errors
+    ///
+    /// Lends nothing and fails when the charge holds fewer bytes beyond its own. An allocation
+    /// another handle still shares lends nothing either, since that handle may still need the room.
+    pub fn lend(&mut self, bytes: u64) -> Result<Reservation, Report<AdmissionError>> {
+        let charge = self.allocation.reservation.charge();
+        let exceeds = |room| {
+            Report::new(AdmissionError::ExceedsBudget {
+                class: charge.as_str(),
+                requested: bytes,
+                capacity: room,
+            })
+        };
+        let Some(allocation) = Arc::get_mut(&mut self.allocation) else {
+            return Err(exceeds(0));
+        };
+        let own: u64 = allocation.bytes.len().arch_into();
+        // A charge that covers only part of its bytes has no room beyond them.
+        let Some(room) = allocation.reservation.bytes().checked_sub(own) else {
+            return Err(exceeds(0));
+        };
+        if bytes > room {
+            return Err(exceeds(room));
+        }
+        allocation.reservation.split_off(bytes)
+    }
+
+    /// Add `lent`, a part of this allocation's charge that [`Self::lend`] gave out, to the charge
+    /// again, when this handle is the allocation's only one.
+    ///
+    /// # Errors
+    ///
+    /// Fails when another handle shares the allocation by now, or when `lent` belongs to another
+    /// budget. `lent` then returns to its budget.
+    pub fn take_back(&mut self, lent: Reservation) -> Result<(), Report<AdmissionError>> {
+        let charge = self.allocation.reservation.charge();
+        let Some(allocation) = Arc::get_mut(&mut self.allocation) else {
+            return Err(Report::new(AdmissionError::ExceedsBudget {
+                class: charge.as_str(),
+                requested: lent.bytes(),
+                capacity: 0,
+            }));
+        };
+        allocation.reservation.join(lent)
     }
 
     /// Show this allocation's charge in `line` of the node's held memory for as long as the
@@ -1431,6 +1532,37 @@ impl ChargedBytes {
             start: absolute_start,
             end: absolute_end,
         })
+    }
+
+    /// The allocation and the charge that backs it, when this handle is the allocation's only one
+    /// and spans all of it, so its holder can rebuild the bytes under the same charge; the handle
+    /// itself, unchanged, while another handle shares the allocation, this one covers only part of
+    /// it, or the charge goes back to an owner ([`Self::from_owned_returning`]).
+    pub fn try_into_parts(self) -> Result<(Vec<u8>, Reservation), Self> {
+        let Self {
+            allocation,
+            start,
+            end,
+        } = self;
+        // The charge of bytes with an owner goes back only to that owner.
+        if start != 0 || end != allocation.bytes.len() || allocation.owner.is_some() {
+            return Err(Self {
+                allocation,
+                start,
+                end,
+            });
+        }
+        match Arc::try_unwrap(allocation) {
+            Ok(mut allocation) => {
+                let bytes = std::mem::take(&mut allocation.bytes);
+                Ok((bytes, allocation.take_charge()))
+            }
+            Err(allocation) => Err(Self {
+                allocation,
+                start,
+                end,
+            }),
+        }
     }
 
     /// Whether two handles name the same allocation, which is how a fanout proves it encoded its
@@ -1488,3 +1620,7 @@ mod layout_tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "charge_return_checks.rs"]
+mod charge_return_checks;

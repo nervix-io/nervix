@@ -219,7 +219,7 @@ lines for the same run. Errors go to standard error, prefixed with `error:`.
 | `WAITING credit outstanding_batches=… outstanding_bytes=…` | The next batch waits for the producer's credit |
 | `SKIPPED tick=… reason=behind_admission_window` | The window no longer retains a tick center the run fell behind |
 | `SUBMITTED tick=… readings=… bytes=…` | The producer holds the batch |
-| `OUTCOME tick=… readings=… completed\|not_admitted\|processing_failed\|outcome_unknown [cause]` | The batch's terminal outcome |
+| `OUTCOME tick=… readings=… completed\|not_admitted\|processing_failed\|outcome_unknown [cause] [row=…]` | The terminal result, with the original zero-based index when the batch supplies individual row results |
 | `PROCESSING`, `DELIVERY … applied=… duplicates=…`, `ACK … confirmed` | A consumer handled a delivery |
 | `REJECTED reading_id=… occurred_at=… error_code=… error_message=…` | A rejection notice arrived |
 | `INTERRUPTED consumer=…`, `CONSUMER reopen_required\|reopened\|left\|unavailable …` | A consumer's attachment changed |
@@ -329,8 +329,9 @@ The clock and the data endpoints recover independently, and neither waits for th
   2 and the endpoint's refusal text. A fresh producer has fresh credit; outstanding submissions
   retain their original producer and credit until their outcomes resolve. Nothing with an unknown
   outcome is resent. A tick already planned when its producer ended is recorded as `not_admitted
-  not_sent` if it never left the client, or with the node's refusal if it reached the node. These
-  readings can be resubmitted only by an explicit `--replay`.
+  not_sent` if the producer had not taken its batch, or as `not_admitted producer_ended` if the
+  producer held it and the node had admitted none of it. These readings can be resubmitted only by
+  an explicit `--replay`.
 - `STOP` ends the producer and the consumers with the generation; their batches that had not
   completed end not admitted or of unknown outcome. With `--follow-generations` the driver waits for
   the next `START`, opens a new producer and new consumers under the new generation, and continues

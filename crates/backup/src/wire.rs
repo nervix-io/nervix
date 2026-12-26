@@ -130,36 +130,6 @@ impl From<UnitWire> for nervix_models::Unit {
     }
 }
 
-#[cfg(test)]
-mod unit_tests {
-    use meticulous::ResultExt as _;
-    use nervix_models::Unit;
-
-    use super::UnitWire;
-
-    #[test]
-    fn unit_record_preserves_its_eight_byte_layout_and_semantic_boundaries() {
-        assert_eq!(std::mem::size_of::<UnitWire>(), 8);
-        assert_eq!(std::mem::size_of::<rkyv::Archived<UnitWire>>(), 8);
-        assert_eq!(std::mem::align_of::<rkyv::Archived<UnitWire>>(), 4);
-        for unit in [
-            Unit::SINGLE,
-            Unit::partition(0),
-            Unit::partition(u32::MAX),
-            Unit::FIRST_INSTANCE,
-            Unit::try_instance(u64::from(u32::MAX) + 1).assured("the selected ordinal fits"),
-            Unit::try_instance(Unit::MAX_INSTANCE_INDEX).assured("the maximum ordinal fits"),
-        ] {
-            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&UnitWire::from(unit))
-                .assured("the current primitive unit record encodes");
-            assert_eq!(bytes.len(), 8);
-            let wire = rkyv::from_bytes::<UnitWire, rkyv::rancor::Error>(&bytes)
-                .assured("the current primitive unit record decodes");
-            assert_eq!(Unit::from(wire), unit);
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
 pub(crate) struct ManifestWire {
     pub(crate) format_major: u16,
@@ -404,8 +374,41 @@ pub enum StateValue {
     Datetime(String),
     /// A `DURATION`, as its signed count of nanoseconds.
     Duration(i64),
+    /// A `DECIMAL`, as its digits and unscaled bytes. It is boxed, so no value of another variant
+    /// grows.
+    Decimal(Box<nervix_models::RemoteDecimal>),
     F32Bits(u32),
     F64Bits(u64),
     Array(#[rkyv(omit_bounds)] Vec<StateValue>),
     Vec(#[rkyv(omit_bounds)] Vec<StateValue>),
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use meticulous::ResultExt as _;
+    use nervix_models::Unit;
+
+    use super::UnitWire;
+
+    #[test]
+    fn unit_record_preserves_its_eight_byte_layout_and_semantic_boundaries() {
+        assert_eq!(std::mem::size_of::<UnitWire>(), 8);
+        assert_eq!(std::mem::size_of::<rkyv::Archived<UnitWire>>(), 8);
+        assert_eq!(std::mem::align_of::<rkyv::Archived<UnitWire>>(), 4);
+        for unit in [
+            Unit::SINGLE,
+            Unit::partition(0),
+            Unit::partition(u32::MAX),
+            Unit::FIRST_INSTANCE,
+            Unit::try_instance(u64::from(u32::MAX) + 1).assured("the selected ordinal fits"),
+            Unit::try_instance(Unit::MAX_INSTANCE_INDEX).assured("the maximum ordinal fits"),
+        ] {
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&UnitWire::from(unit))
+                .assured("the current primitive unit record encodes");
+            assert_eq!(bytes.len(), 8);
+            let wire = rkyv::from_bytes::<UnitWire, rkyv::rancor::Error>(&bytes)
+                .assured("the current primitive unit record decodes");
+            assert_eq!(Unit::from(wire), unit);
+        }
+    }
 }

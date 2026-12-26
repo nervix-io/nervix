@@ -17,7 +17,6 @@ use nervix_primitives::sync::{StdArc, blocking::Mutex};
 use ort::{logging::LogLevel, session::builder::SessionBuilder};
 
 use super::OnnxSessionOptions;
-use crate::runtime::onnx_environment;
 
 /// The options ONNX Runtime reported applying to one session: the text of the report it logs at
 /// Info level when it creates the session, `Session Options { … }`.
@@ -37,12 +36,11 @@ impl AppliedOptions {
                     sink.lock().push(message.to_owned());
                 }
             });
-        let mut builder = builder
+        let mut builder = builder;
+        builder
             .with_log_level(LogLevel::Info)
-            .map_err(ort::Error::<()>::from)
             .expect("a session accepts the Info log level")
             .with_logger(logger)
-            .map_err(ort::Error::<()>::from)
             .expect("a session accepts a logger of its own");
         let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/onnx/matrix_identity.onnx");
@@ -119,7 +117,7 @@ impl AppliedOptions {
 }
 
 fn environment() -> &'static ort::environment::Environment {
-    onnx_environment().expect("the process creates its ONNX Runtime environment")
+    crate::runtime::loaded_onnx_environment()
 }
 
 #[test]

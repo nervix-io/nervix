@@ -56,6 +56,7 @@ const _: () = assert!(
 
 fn placement(kind: ModelKind, state: RuntimeState) -> RuntimeStatePlacement {
     RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: DomainName::parse("backup").assured("the domain name is well formed"),
         state,
         kind,
@@ -112,7 +113,7 @@ async fn deduplicator_branch(
     mut changes: mpsc::Receiver<oneshot::Sender<()>>,
     mut checkpoints: mpsc::Receiver<oneshot::Sender<()>>,
 ) {
-    let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state);
+    let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 1);
     let mut next_key = 0_u64;
     let mut changing = true;
     let mut checkpointing = true;

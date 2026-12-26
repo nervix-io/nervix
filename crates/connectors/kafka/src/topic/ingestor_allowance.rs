@@ -2,10 +2,10 @@
 //! allowance hold, and while a payload it read waits for a data-path permit.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The native fetch pauses taken during a hold and polling the same consumer's group
-//!   events while its partitions are paused.
-//! - **Depends on.** The connector contract, Kafka control execution, the primitive boundary,
-//!   and rust-rdkafka's stream and partition assignment APIs.
+//! - **Owns.** The native fetch pauses taken during a hold, their release before the next read,
+//!   and when a held consumer's group is due for service.
+//! - **Depends on.** The connector contract, Kafka control execution and the consumer's context,
+//!   the primitive boundary, and rust-rdkafka's partition assignment APIs.
 //! - **Must not know.** Why the host holds the reads, how it calculates its allowance, graph
 //!   acknowledgements, relays, or schedules.
 
@@ -18,35 +18,34 @@
 )]
 
 use std::{
-    collections::BTreeSet,
-    convert::Infallible,
-    future::{Future, pending},
-    task::{Context, Poll, Wake, Waker},
-    time::Duration,
+    collections::BTreeSet, convert::Infallible, future::pending, ops::Deref, time::Duration,
 };
 
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{IngestorError, IngestorReadHold};
-use nervix_models::ConnectorKind;
-use nervix_primitives::{
-    sync::{Notify, StdArc},
-    time::{Instant, sleep_until},
-};
+use nervix_models::{ConnectorKind, KafkaTopicName};
+use nervix_primitives::time::{Instant, sleep_until};
 use rdkafka::{
-    config::ClientConfig, consumer::Consumer as _, error::RDKafkaErrorCode,
+    config::ClientConfig,
+    consumer::Consumer,
+    error::{KafkaResult, RDKafkaErrorCode},
     topic_partition_list::TopicPartitionList,
 };
 
-use super::{InstanceOffsetMode, KafkaTopicIngestor, KafkaTopicIngestorError};
+use super::{
+    InstanceOffsetMode, KafkaTopicIngestor, KafkaTopicIngestorError,
+    control::KafkaControl,
+    rejection::{KafkaConsumer, KafkaConsumerContext},
+};
 
 /// rust-rdkafka's stream consumer wakes every reader waiting on its stream twice per
 /// `max.poll.interval.ms`, so a reader waiting for records polls the driver at least every half
 /// interval and keeps the other half for its own scheduling. A held consumer's service is due on
 /// the same cadence, half an interval after the consumer's last poll, which leaves the other half,
-/// as the driver leaves it to a woken reader, for the service job's executor admission and its
-/// native poll.
+/// as the driver leaves it to a woken reader, for the executor admission of the job that pauses
+/// the consumer's fetches. From then on the service waits on the stream like any reader.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -57,17 +56,27 @@ use super::{InstanceOffsetMode, KafkaTopicIngestor, KafkaTopicIngestorError};
 )]
 const STREAM_WAKES_PER_POLL_INTERVAL: u32 = 2;
 
+/// What the ingestor knows of its consumer's fetches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsumerFetches {
+    /// No hold has paused a partition, so the consumer can be read.
+    Running,
+    /// A job that pauses or resumes partitions was admitted and its end has not been seen. It can
+    /// outlive the caller that admitted it, so only a job of its own tells a hold or a read more.
+    Changing,
+    /// Every assigned partition is paused, those of each rebalance that has finished since
+    /// included.
+    Paused,
+}
+
 pub(super) struct KafkaAllowanceHold {
     /// Half the consumer's poll interval: how long after its last poll its group service is due.
     service_delay: Duration,
-    /// When the group service is due, counted from the last poll the ingestor observed; `None`
-    /// before the consumer's first poll since it subscribed, when the service is due at once.
+    /// When the group service is due, counted from the last poll that handed a read its record;
+    /// `None` before the consumer's first one since it subscribed, when the service is due at
+    /// once.
     next_service: Option<Instant>,
-    /// Each topic partition the current hold may have paused, including revoked partitions
-    /// whose native pause can survive a rebalance.
-    paused: Option<BTreeSet<i32>>,
-    /// An admitted poll can outlive the host dropping its future at the end of a hold.
-    poll_in_flight: bool,
+    fetches: ConsumerFetches,
 }
 
 impl KafkaAllowanceHold {
@@ -84,8 +93,7 @@ impl KafkaAllowanceHold {
         Ok(Self {
             service_delay: Duration::from_millis(milliseconds) / STREAM_WAKES_PER_POLL_INTERVAL,
             next_service: None,
-            paused: None,
-            poll_in_flight: false,
+            fetches: ConsumerFetches::Running,
         })
     }
 
@@ -93,33 +101,167 @@ impl KafkaAllowanceHold {
         self.next_service = None;
     }
 
-    /// Records a driver poll that has just returned: one that handed a read its record, or this
-    /// hold's own service poll. A read that waits out its batch deadline or ends at a failure
-    /// records none, so the service stays due from the latest poll recorded, which is never later
-    /// than the driver's actual last poll.
+    /// Records a driver poll that has just handed a read its record. A read that waits out its
+    /// batch deadline or ends at a failure records none, so the service stays due from the latest
+    /// poll recorded, which is never later than the driver's actual last poll.
     pub(super) fn polled(&mut self) {
         self.next_service = Some(Instant::now().checked_add(self.service_delay).assured(
             "half of librdkafka's maximum one-day poll interval fits the monotonic clock",
         ));
     }
 
-    pub(super) fn is_paused(&self) -> bool {
-        self.paused.is_some()
+    /// Whether a hold may have paused partitions that a read has to resume first.
+    pub(super) fn may_be_paused(&self) -> bool {
+        self.fetches != ConsumerFetches::Running
+    }
+
+    /// Whether a hold can poll `consumer` without taking a record: every assigned partition is
+    /// paused. A rebalance whose end nobody saw may yet assign one the driver refuses to pause, and
+    /// one that did leaves its note with the consumer, whoever saw it end.
+    pub(super) fn is_paused(
+        &self,
+        control: &KafkaControl,
+        consumer: &impl Deref<Target: HeldConsumer>,
+    ) -> bool {
+        self.fetches == ConsumerFetches::Paused
+            && !control.has_unfinished_rebalance()
+            && !consumer.group().has_refused_held()
+    }
+
+    /// Pauses every partition the consumer is assigned, and has each later rebalance pause what it
+    /// assigns, until [`resume_fetches`](Self::resume_fetches).
+    pub(super) async fn pause_fetches<C>(
+        &mut self,
+        control: &KafkaControl,
+        consumer: &C,
+        topic: &KafkaTopicName,
+    ) -> Result<(), Report<KafkaTopicIngestorError>>
+    where
+        C: Deref<Target: HeldConsumer> + Clone + Send + 'static,
+    {
+        let topic = topic.as_str().to_owned();
+        self.fetches = ConsumerFetches::Changing;
+        control
+            .run(consumer, move |consumer, _budget| {
+                consumer.group().begin_hold();
+                let assignment = consumer.assigned().change_context_lazy(|| {
+                    KafkaTopicIngestorError::ReadAssignment {
+                        topic: topic.clone(),
+                    }
+                })?;
+                consumer
+                    .pause_if_held(&assignment)
+                    .change_context(KafkaTopicIngestorError::PauseForAllowance { topic })
+            })
+            .await?;
+        self.fetches = ConsumerFetches::Paused;
+        Ok(())
+    }
+
+    /// Resumes every partition a hold paused, except the ones in `kept`, so the consumer can be
+    /// read.
+    pub(super) async fn resume_fetches<C>(
+        &mut self,
+        control: &KafkaControl,
+        consumer: &C,
+        topic: &KafkaTopicName,
+        kept: BTreeSet<i32>,
+    ) -> Result<(), Report<KafkaTopicIngestorError>>
+    where
+        C: Deref<Target: HeldConsumer> + Clone + Send + 'static,
+    {
+        let topic = topic.as_str().to_owned();
+        self.fetches = ConsumerFetches::Changing;
+        control
+            .run(consumer, move |consumer, _budget| {
+                consumer
+                    .end_hold(&topic, &kept)
+                    .change_context(KafkaTopicIngestorError::ResumeAfterAllowance { topic })
+            })
+            .await?;
+        self.fetches = ConsumerFetches::Running;
+        Ok(())
     }
 }
 
-/// The driver's queue callback and half-interval wakeups ask for the next control poll. A wake
-/// during the executor job stays pending until the owner can receive it.
-#[derive(Default)]
-struct GroupPollWake(Notify);
+/// A consumer whose fetches a hold pauses. The native calls mark each partition they could not
+/// change with an error.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "a source can be held before each of its reads, and every hold pauses and \
+                  resumes its consumer's partitions and pauses what a rebalance assigns in between"
+    )
+)]
+pub(super) trait HeldConsumer {
+    /// The context that remembers which partitions the hold in effect paused.
+    fn group(&self) -> &KafkaConsumerContext;
+    fn assigned(&self) -> KafkaResult<TopicPartitionList>;
+    fn pause(&self, partitions: &TopicPartitionList) -> KafkaResult<()>;
+    fn resume(&self, partitions: &TopicPartitionList) -> KafkaResult<()>;
 
-impl Wake for GroupPollWake {
-    fn wake(self: StdArc<Self>) {
-        self.wake_by_ref();
+    /// Pauses `partitions`, which the consumer is assigned, if a hold is in effect. The driver
+    /// drops the copies it prefetched of a paused partition and fetches it from its next unread
+    /// record once it is resumed. The context records the partitions first, so their release finds
+    /// them whatever becomes of this call, and a refusal, so the hold pauses anew.
+    fn pause_if_held(&self, partitions: &TopicPartitionList) -> KafkaResult<()> {
+        if !self.group().record_held(partitions) {
+            return Ok(());
+        }
+        let mut paused = self.pause(partitions);
+        if paused.is_ok() {
+            paused = refused_partition(partitions);
+        }
+        if paused.is_err() {
+            self.group().refuse_held();
+        }
+        paused
     }
 
-    fn wake_by_ref(self: &StdArc<Self>) {
-        self.0.notify_one();
+    /// Resumes the partitions of `topic` the hold in effect paused, except the ones in `kept`, and
+    /// ends the hold. That includes the ones the group has revoked since, because the driver keeps
+    /// a revoked partition paused for its next assignment.
+    fn end_hold(&self, topic: &str, kept: &BTreeSet<i32>) -> KafkaResult<()> {
+        let mut partitions = TopicPartitionList::new();
+        for &partition in self.group().held().difference(kept) {
+            partitions.add_partition(topic, partition);
+        }
+        self.resume(&partitions)?;
+        refused_partition(&partitions)?;
+        self.group().end_hold();
+        Ok(())
+    }
+}
+
+/// The error of the first of `partitions` a pause or a resume could not change. The driver fetches
+/// no partition it does not know, so such a one needs neither.
+fn refused_partition(partitions: &TopicPartitionList) -> KafkaResult<()> {
+    for partition in partitions.elements() {
+        if let Err(error) = partition.error()
+            && error.rdkafka_error_code() != Some(RDKafkaErrorCode::UnknownPartition)
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+impl HeldConsumer for KafkaConsumer {
+    fn group(&self) -> &KafkaConsumerContext {
+        self.context()
+    }
+
+    fn assigned(&self) -> KafkaResult<TopicPartitionList> {
+        self.assignment()
+    }
+
+    fn pause(&self, partitions: &TopicPartitionList) -> KafkaResult<()> {
+        Consumer::pause(&**self, partitions)
+    }
+
+    fn resume(&self, partitions: &TopicPartitionList) -> KafkaResult<()> {
+        Consumer::resume(&**self, partitions)
     }
 }
 
@@ -139,6 +281,10 @@ impl KafkaTopicIngestor {
     /// Services the held consumer's group until the host stops polling. A hold with a deadline
     /// needs no service it would end before, and a hold without one, a payload waiting for a
     /// data-path permit, is serviced for as long as it lasts.
+    ///
+    /// The service pauses the consumer's fetches once and then receives like a read, so only a
+    /// rebalance takes another job. The driver queues its log lines, statistics and errors for the
+    /// same reader, ahead of a rebalance where they are log lines, and each costs one poll here.
     async fn service_held_group(
         &mut self,
         until: Option<Instant>,
@@ -147,130 +293,39 @@ impl KafkaTopicIngestor {
             .allowance_hold
             .as_mut()
             .verified("only a consumer with allowance maintenance offers the hook");
-        if let Some(next_service) = hold.next_service {
-            if let Some(until) = until
-                && next_service >= until
-            {
-                return pending().await;
-            }
-            nervix_primitives::declare_timer!(
-                silence,
-                "Keeps a held consumer in its group by polling the driver before the group's poll \
-                 deadline",
-                sleep_until(next_service)
-            )
-            .await;
-        }
-        if let Some(until) = until
-            && Instant::now() >= until
-        {
-            return pending().await;
-        }
-        self.control.finish_rebalance(&self.consumer).await?;
-        hold.paused.get_or_insert_with(BTreeSet::new);
-
-        let topic = self.topic.clone();
-        let mut assignment = self
-            .control
-            .run(&self.consumer, {
-                let topic = topic.clone();
-                move |consumer, _budget| {
-                    consumer.assignment().change_context_lazy(|| {
-                        KafkaTopicIngestorError::ReadAssignment {
-                            topic: topic.as_str().to_owned(),
-                        }
-                    })
+        if !hold.is_paused(&self.control, &self.consumer) {
+            if let Some(next_service) = hold.next_service {
+                if let Some(until) = until
+                    && next_service >= until
+                {
+                    return pending().await;
                 }
-            })
-            .await?;
-        let wake = StdArc::new(GroupPollWake::default());
-        let waker = Waker::from(StdArc::clone(&wake));
-        let reader = self.consumer.clone();
-        let mut read = Box::pin(async move {
-            reader.recv().await.err().assured(
-                "the assignment is paused before each poll, and the pinned stream yields as soon \
-                 as it handles a rebalance",
-            )
-        });
-
-        loop {
-            nervix_primitives::task::consume_budget().await;
+                nervix_primitives::declare_timer!(
+                    silence,
+                    "Keeps a held consumer in its group by polling the driver before the group's \
+                     poll deadline",
+                    sleep_until(next_service)
+                )
+                .await;
+            }
             if let Some(until) = until
                 && Instant::now() >= until
             {
                 return pending().await;
             }
-            hold.paused
-                .as_mut()
-                .verified("the hold recorded its native pause before admitting work")
-                .extend(
-                    assignment
-                        .elements()
-                        .iter()
-                        .map(|partition| partition.partition()),
-                );
-            // The blocking work owns exactly one poll. A native pause retires prefetched copies
-            // and rewinds fetching to the next unread offset. A rebalance callback can add a
-            // partition during this poll, but the stream yields before its next attempt. Refresh
-            // the assignment in the same control job, ready to pause it before that next poll.
-            let poll_waker = waker.clone();
-            let poll_topic = topic.clone();
-            hold.poll_in_flight = true;
-            (read, assignment) = self
-                .control
-                .run(&self.consumer, move |consumer, budget| {
-                    if assignment.count() > 0 {
-                        consumer.pause(&assignment).change_context_lazy(|| {
-                            KafkaTopicIngestorError::PauseForAllowance {
-                                topic: poll_topic.as_str().to_owned(),
-                            }
-                        })?;
-                        for partition in assignment.elements() {
-                            partition.error().change_context_lazy(|| {
-                                KafkaTopicIngestorError::PauseForAllowance {
-                                    topic: poll_topic.as_str().to_owned(),
-                                }
-                            })?;
-                        }
-                    }
-                    budget.remaining()?;
-                    let mut context = Context::from_waker(&poll_waker);
-                    match read.as_mut().poll(&mut context) {
-                        Poll::Pending => {
-                            consumer.finish_rebalance();
-                            budget.remaining()?;
-                            let assignment = consumer.assignment().change_context_lazy(|| {
-                                KafkaTopicIngestorError::ReadAssignment {
-                                    topic: poll_topic.as_str().to_owned(),
-                                }
-                            })?;
-                            Ok((read, assignment))
-                        }
-                        Poll::Ready(error) => Err(Self::receive_failure(&poll_topic, error)),
-                    }
-                })
+            hold.pause_fetches(&self.control, &self.consumer, &self.topic)
                 .await?;
-            hold.poll_in_flight = false;
-            hold.polled();
-            wake.0.notified().await;
         }
+        let received = self.control.receive(&self.consumer).await?;
+        let error = received.err().assured(
+            "every assigned partition is paused before the consumer is polled, and the driver \
+             hands over no record of a paused partition",
+        );
+        Err(Self::receive_failure(&self.topic, error))
     }
 
-    /// A settlement or lifecycle operation can follow a cancelled read or hold without another
-    /// read. Give its poll or rebalance a chance to finish before touching the consumer.
-    pub(super) async fn finish_read_control(
-        &mut self,
-    ) -> Result<(), Report<KafkaTopicIngestorError>> {
-        if let Some(hold) = &mut self.allowance_hold
-            && hold.poll_in_flight
-        {
-            self.control.wait_for_turn().await?;
-            hold.poll_in_flight = false;
-        }
-        self.control.finish_rebalance(&self.consumer).await
-    }
-
-    /// Release only this hold's pauses and wait for its admitted control poll before reading.
+    /// Releases this hold's pauses and leaves an inherited topology's in force, once every control
+    /// job the hold admitted has ended.
     pub(super) async fn resume_after_allowance(
         &mut self,
     ) -> Result<(), Report<KafkaTopicIngestorError>> {
@@ -278,49 +333,21 @@ impl KafkaTopicIngestor {
             .allowance_hold
             .as_mut()
             .verified("a held consumer has allowance maintenance");
-        let paused = hold
-            .paused
-            .as_ref()
-            .verified("the caller found a possible native pause");
-        let topology = match &self.offset_mode {
-            InstanceOffsetMode::ConsumerGroup {
-                committed_partitions: Some(read),
-                ..
-            } => Some(&read.paused_for_topology),
-            _ => None,
-        };
-        let topic = self.topic.as_str().to_owned();
-        let mut partitions = TopicPartitionList::new();
-        for &partition in paused {
-            if !topology.is_some_and(|holds| holds.contains(&partition)) {
-                partitions.add_partition(&topic, partition);
-            }
+        let mut paused_for_topology = BTreeSet::new();
+        if let InstanceOffsetMode::ConsumerGroup {
+            committed_partitions: Some(read),
+            ..
+        } = &self.offset_mode
+        {
+            paused_for_topology.clone_from(&read.paused_for_topology);
         }
-        self.control
-            .run(&self.consumer, move |consumer, _budget| {
-                if partitions.count() == 0 {
-                    return Ok(());
-                }
-                consumer.resume(&partitions).change_context_lazy(|| {
-                    KafkaTopicIngestorError::ResumeAfterAllowance {
-                        topic: topic.clone(),
-                    }
-                })?;
-                for partition in partitions.elements() {
-                    if let Err(error) = partition.error()
-                        && error.rdkafka_error_code() != Some(RDKafkaErrorCode::UnknownPartition)
-                    {
-                        return Err(Report::new(error).change_context(
-                            KafkaTopicIngestorError::ResumeAfterAllowance { topic },
-                        ));
-                    }
-                }
-                Ok(())
-            })
-            .await?;
-        hold.poll_in_flight = false;
-        hold.paused = None;
-        Ok(())
+        hold.resume_fetches(
+            &self.control,
+            &self.consumer,
+            &self.topic,
+            paused_for_topology,
+        )
+        .await
     }
 }
 

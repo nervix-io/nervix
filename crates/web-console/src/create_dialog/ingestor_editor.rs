@@ -13,9 +13,9 @@
 
 use leptos::prelude::*;
 use nervix_models::{
-    HttpIngestorEntity, IngestDeliveryKind, IngestQuiesceKind, IngestQuiesceOverflow,
-    IngestorEntityKind, OptionDeclaration, OptionForm, OptionPresence, WebsocketsIngestorEntity,
-    WebsocketsUpgradeHeader,
+    HTTP_RESPONSE_ARM_CLAUSE, HttpIngestorEntity, IngestDeliveryKind, IngestQuiesceKind,
+    IngestQuiesceOverflow, IngestorEntityCapabilities, IngestorEntityKind, OptionDeclaration,
+    OptionForm, OptionPresence, WebsocketsIngestorEntity, WebsocketsUpgradeHeader,
 };
 
 use super::{
@@ -26,6 +26,7 @@ use super::{
     ingestor_source_draft::{
         IngestorEntityDraft, RateLimitDraft, RequestHeaderDraft, TRANSPORT_PARTITION_INSTANCES,
     },
+    response_arms::{ResponseArmsEditor, ResponseArmsOwner},
 };
 
 #[derive(Clone, Copy)]
@@ -176,6 +177,7 @@ enum EntityOptionField {
     Scalar(IngestorField),
     RequestHeaders,
     UpgradeHeaders,
+    ResponseArms,
 }
 
 impl EntityOptionField {
@@ -188,6 +190,14 @@ impl EntityOptionField {
                     }
                     Some(IngestorEntityKind::Websockets(WebsocketsIngestorEntity::Connection)) => {
                         Some(Self::UpgradeHeaders)
+                    }
+                    _ => None,
+                };
+            }
+            HTTP_RESPONSE_ARM_CLAUSE => {
+                return match kind {
+                    Some(IngestorEntityKind::Http(HttpIngestorEntity::Request)) => {
+                        Some(Self::ResponseArms)
                     }
                     _ => None,
                 };
@@ -361,6 +371,7 @@ fn EntityValueEditor(
         }.into_any(),
         Some(EntityOptionField::UpgradeHeaders) => view! { <UpgradeHeadersEditor signals=signals /> }.into_any(),
         Some(EntityOptionField::RequestHeaders) => view! { <RequestHeadersEditor signals=signals /> }.into_any(),
+        Some(EntityOptionField::ResponseArms) => view! { <ResponseArmsEditor signals=signals owner=ResponseArmsOwner::Ingestor /> }.into_any(),
         None => ().into_any(),
     }
 }
@@ -403,7 +414,7 @@ fn EntityOptionEditor(signals: CreateSignals, option: OptionDeclaration) -> impl
                                 data-session=(keywords == "SESSION").then_some(key.clone())
                                 data-qos=(keywords == "QOS").then_some(key)
                                 class:active=move || signals.ingestor.get().source.chosen_option(keywords) == Some(choice.name)
-                                disabled=move || signals.progress.get().is_pending()
+                                disabled=move || signals.progress.get().is_pending() || !signals.ingestor.get().source.choice_enabled(keywords, choice.name)
                                 on:click=move |_| {
                                     signals.ingestor.update(|draft| draft.source.choose_option(keywords, choice.name));
                                     signals.edit();
@@ -483,7 +494,7 @@ fn IngestorSourceEditor(
                 session_generation=session_generation show_detail=true />
         </Show>
         <For each={move || match entity_kind() {
-                Some(kind) => kind.locators(),
+                Some(kind) => IngestorEntityCapabilities::locators_of(kind),
                 None => Vec::new(),
             }}
             key={move |locator| (entity_kind(), locator.keywords)}
@@ -491,7 +502,7 @@ fn IngestorSourceEditor(
                 <EntityValueEditor signals=signals keywords=locator.keywords default=None />
             } />
         <For each={move || match entity_kind() {
-                Some(kind) => kind.capabilities().options.to_vec(),
+                Some(kind) => IngestorEntityCapabilities::of(kind).options.to_vec(),
                 None => Vec::new(),
             }}
             key={move |option| (entity_kind(), option.keywords)}
@@ -763,15 +774,15 @@ mod tests {
     //! - **Depends on.** Current entity declarations and the editor's field adapters.
     //! - **Must not know.** Browser sessions, connector drivers or registry state.
 
-    use nervix_models::{IngestorEntityKind, OptionForm};
+    use nervix_models::{IngestorEntityCapabilities, IngestorEntityKind, OptionForm};
 
     use super::EntityOptionField;
 
     #[test]
     fn every_declared_transport_value_has_an_editor_binding() {
         for kind in IngestorEntityKind::modeled() {
-            let declaration = kind.capabilities();
-            for locator in kind.locators() {
+            let declaration = IngestorEntityCapabilities::of(kind);
+            for locator in IngestorEntityCapabilities::locators_of(kind) {
                 assert!(
                     EntityOptionField::from_keywords(Some(kind), locator.keywords).is_some(),
                     "{} {}",

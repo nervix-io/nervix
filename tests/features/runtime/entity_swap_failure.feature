@@ -175,8 +175,9 @@ Feature: A failed entity swap keeps the running domain
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA swap_dedup_key (event_id STRING);
       CREATE DEDUPLICATOR swap_dedup FROM swap_events
-        DEDUPLICATE ON input.event_id
+        DEDUPLICATE ON SCHEMA swap_dedup_key INHERIT event_id
         MAX TIME 10m
         PARAMETRIZED BY by_swap_tenant
         TO swap_unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -197,9 +198,10 @@ Feature: A failed entity swap keeps the running domain
       """
     Then the last cluster status owner for scheduled "deduplicator" "swap_dedup" is saved as placeholder "dedup_owner"
     # Every entity runs on the deduplicator's node, so no record reaches it as a routed delivery
-    # from another node. A routed delivery that meets a swap there is still refused, which loses a
-    # MODE NO ACK record; Relay Capacity 02 (https://app.clickup.com/t/86bd1z226) removes that
-    # refusal, and this scenario regains a cross-node placement there.
+    # from another node. A routed delivery into a single partition that meets a swap there is still
+    # refused, which loses a MODE NO ACK record; Relay Capacity 02
+    # (https://app.clickup.com/t/86bd1z226) removes that refusal, and this scenario regains a
+    # cross-node placement there.
     When these Plexus commands are executed on the leader node
       """
       RELOCATE INGESTOR swap_acked, INGESTOR swap_unacked, RELAY swap_events, RELAY swap_unique_events, EMITTER swap_output ONTO NODE {{dedup_owner}} IGNORE PREFERENCES;
@@ -247,7 +249,7 @@ Feature: A failed entity swap keeps the running domain
     And the entity swap in domain "{{domain}}" on node "{{dedup_owner}}" pauses while replacing deduplicator "swap_dedup"
     When these Plexus commands begin executing in the background
       """
-      ALTER DEDUPLICATOR swap_dedup SET DEDUPLICATE ON input.content;
+      ALTER DEDUPLICATOR swap_dedup SET DEDUPLICATE ON SCHEMA swap_dedup_key SET event_id = input.content;
       """
     Then the entity swap in domain "{{domain}}" on node "{{dedup_owner}}" reaches its replacement pause
     When these Kafka messages are rapidly published to topic "swap_acked_{{test_id}}"
@@ -388,8 +390,9 @@ Feature: A failed entity swap keeps the running domain
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA swap_dedup_key (event_id STRING);
       CREATE DEDUPLICATOR swap_dedup FROM swap_events
-        DEDUPLICATE ON input.event_id
+        DEDUPLICATE ON SCHEMA swap_dedup_key INHERIT event_id
         MAX TIME 10m
         PARAMETRIZED BY by_swap_tenant
         TO swap_unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -410,9 +413,10 @@ Feature: A failed entity swap keeps the running domain
       """
     Then the last cluster status owner for scheduled "deduplicator" "swap_dedup" is saved as placeholder "dedup_owner"
     # Every entity runs on the deduplicator's node, so no record reaches it as a routed delivery
-    # from another node. A routed delivery that meets a swap there is still refused, which loses a
-    # MODE NO ACK record; Relay Capacity 02 (https://app.clickup.com/t/86bd1z226) removes that
-    # refusal, and this scenario regains a cross-node placement there.
+    # from another node. A routed delivery into a single partition that meets a swap there is still
+    # refused, which loses a MODE NO ACK record; Relay Capacity 02
+    # (https://app.clickup.com/t/86bd1z226) removes that refusal, and this scenario regains a
+    # cross-node placement there.
     When these Plexus commands are executed on the leader node
       """
       RELOCATE INGESTOR swap_acked, INGESTOR swap_unacked, RELAY swap_events, RELAY swap_unique_events, EMITTER swap_output ONTO NODE {{dedup_owner}} IGNORE PREFERENCES;
@@ -466,7 +470,7 @@ Feature: A failed entity swap keeps the running domain
     And the entity swap in domain "{{domain}}" on node "{{dedup_owner}}" pauses while replacing deduplicator "swap_dedup"
     When these Plexus commands begin executing in the background
       """
-      ALTER DEDUPLICATOR swap_dedup SET DEDUPLICATE ON input.content;
+      ALTER DEDUPLICATOR swap_dedup SET DEDUPLICATE ON SCHEMA swap_dedup_key SET event_id = input.content;
       """
     Then the entity swap in domain "{{domain}}" on node "{{dedup_owner}}" reaches its replacement pause
     When these Kafka messages are rapidly published to topic "swap_acked_{{test_id}}"

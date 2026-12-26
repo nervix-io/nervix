@@ -26,10 +26,10 @@ use arrow_arith::{
     numeric::mul as arrow_mul,
 };
 use arrow_array::{
-    Array, ArrayRef, ArrowNumericType, BinaryArray, BooleanArray, Datum, DurationNanosecondArray,
-    FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
-    ListArray, PrimitiveArray, Scalar, StringArray, StructArray, TimestampNanosecondArray,
-    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, ArrowNumericType, BinaryArray, BooleanArray, Datum, Decimal128Array,
+    Decimal256Array, DurationNanosecondArray, FixedSizeListArray, Float32Array, Float64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, ListArray, PrimitiveArray, Scalar, StringArray,
+    StructArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     builder::{BooleanBuilder, Int64Builder, PrimitiveBuilder, StringBuilder},
     new_empty_array, new_null_array,
     types::{
@@ -39,11 +39,7 @@ use arrow_array::{
     },
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
-use arrow_cast::{
-    cast::{CastOptions, cast_with_options},
-    display::FormatOptions,
-};
-use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
+use arrow_ord::cmp::{distinct, eq, gt, gt_eq, lt, lt_eq, not_distinct};
 use arrow_schema::{ArrowError, DataType, Field};
 use arrow_select::{
     filter::{FilterBuilder, FilterPredicate, prep_null_mask_filter},
@@ -55,12 +51,11 @@ use arrow_select::{
 use arrow_string::like::{
     contains as string_contains, ends_with as string_ends_with, starts_with as string_starts_with,
 };
-use chrono::DateTime;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_execution::{Cancellation, CpuSemaphore, DataKind, ExecutionError, Executor};
-use nervix_models::Timestamp;
+use nervix_models::{DecimalWidth, Timestamp};
 use nervix_primitives::sync::StdArc;
 use nervix_recovery::Reported as _;
 use uuid::{NoContext, Timestamp as UuidTimestamp, Uuid};
@@ -69,8 +64,10 @@ use crate::{
     batch::{TypedArray, TypedBatch},
     bytes,
     cast::{CastTarget, without_null_elements},
+    conversion::{self, Disclosure},
     count::{CountOperand, SignedCount},
     datetime::{self, FormattedColumn, TextFailure, UnitCounts, UnresolvedLocalTime},
+    decimal,
     error::{
         CollectionLimit, DatetimeOperation, DurationOperation, FloatOperation, IntegerOperation,
         RowErrorMask, RowErrors, RuntimeError, SideError, SideErrorReason, TextOperation,
@@ -85,8 +82,8 @@ use crate::{
     json::{self, JsonScanOutput},
     numeric::{
         self, Arithmetic, BinaryMathFunction, Checked, CheckedFloat, CheckedInteger, Comparison,
-        DecimalRounding, F64Operand, IntegerRounding, MathFunction, Rounding, RoundingDigits,
-        Shift, ShiftCounts, ShiftedInteger, SignedInteger,
+        DecimalRounding, F64Operand, Halves, IntegerRounding, MathFunction, Rounding,
+        RoundingDigits, Shift, ShiftCounts, ShiftedInteger, SignedInteger,
     },
     operand::{Broadcast, Operand},
     program::{
@@ -94,7 +91,7 @@ use crate::{
     },
     regexp::{ActivePattern, BatchPatterns, PatternSource, RegexpCall, RegexpFunction},
     semantics::{
-        ArmExecution, BitwiseOperation, BuiltinLowering, CaseMapping, FloatClass,
+        ArmExecution, BitwiseOperation, BuiltinLowering, CaseMapping, Equality, FloatClass,
         TemporalArithmetic, Volatility, binary_arm_execution, builtin_arm_execution,
         builtin_semantics_for_lowering, unary_arm_execution,
     },
@@ -104,6 +101,8 @@ use crate::{
 };
 
 mod list_statistics;
+#[cfg(test)]
+mod list_total_tests;
 
 /// One register's value during an execution.
 #[derive(Clone)]
@@ -202,8 +201,11 @@ impl<A: Broadcast> Register<A> {
 /// An array type a register bank stores, which knows the bank slots of its type and the typed
 /// array variant that holds it.
 trait RegisterArray: Broadcast + Clone {
-    const TYPE: RegisterType;
     const LABEL: &'static str;
+
+    /// Whether a register of `ty` holds an array of this type: the one type of its bank, or a
+    /// decimal of any digits of the width the array stores.
+    fn admits(ty: RegisterType) -> bool;
 
     fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>>;
 
@@ -225,11 +227,32 @@ enum NarrowedRegister {
     Scalar(OnceCell<TypedArray>),
 }
 
+/// The decimal registers of one bank, by the width their values are stored in.
+struct DecimalBank {
+    narrow: Vec<Option<Register<Decimal128Array>>>,
+    wide: Vec<Option<Register<Decimal256Array>>>,
+}
+
+impl DecimalBank {
+    /// The registers `layout` declares. A program without a decimal has no decimal bank, so running
+    /// it neither sets up nor drops one.
+    fn new(layout: &RegisterLayout) -> Option<Self> {
+        if layout.decimal128 == 0 && layout.decimal256 == 0 {
+            return None;
+        }
+        Some(Self {
+            narrow: vec![None; layout.decimal128],
+            wide: vec![None; layout.decimal256],
+        })
+    }
+}
+
 macro_rules! declare_typed_bank {
     ($($Variant:ident => $field:ident, $setter:ident, $accessor:ident, $Array:ty, [$($data_type:tt)+];)+) => {
         struct TypedBank {
             $($field: Vec<Option<Register<$Array>>>,)+
             datetime: Vec<Option<Register<TimestampNanosecondArray>>>,
+            decimals: Option<DecimalBank>,
             generic: Vec<Option<Register<ArrayRef>>>,
         }
 
@@ -238,14 +261,18 @@ macro_rules! declare_typed_bank {
                 Self {
                     $($field: vec![None; layout.$field],)+
                     datetime: vec![None; layout.datetime],
+                    decimals: DecimalBank::new(layout),
                     generic: vec![None; layout.generic],
                 }
             }
         }
 
         $(impl RegisterArray for $Array {
-            const TYPE: RegisterType = RegisterType::$Variant;
             const LABEL: &'static str = stringify!($Array);
+
+            fn admits(ty: RegisterType) -> bool {
+                matches!(ty, RegisterType::$Variant)
+            }
 
             fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>> {
                 bank.$field.get(index).and_then(Option::as_ref)
@@ -272,8 +299,11 @@ macro_rules! declare_typed_bank {
 with_typed_registers!(declare_typed_bank);
 
 impl RegisterArray for TimestampNanosecondArray {
-    const TYPE: RegisterType = RegisterType::Datetime;
     const LABEL: &'static str = "TimestampNanosecondArray";
+
+    fn admits(ty: RegisterType) -> bool {
+        matches!(ty, RegisterType::Datetime)
+    }
 
     fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>> {
         bank.datetime.get(index).and_then(Option::as_ref)
@@ -292,9 +322,64 @@ impl RegisterArray for TimestampNanosecondArray {
     }
 }
 
+impl RegisterArray for Decimal128Array {
+    const LABEL: &'static str = "Decimal128Array";
+
+    fn admits(ty: RegisterType) -> bool {
+        matches!(ty, RegisterType::Decimal(decimal) if decimal.width() == DecimalWidth::Bits128)
+    }
+
+    fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>> {
+        let decimals = bank.decimals.as_ref()?;
+        decimals.narrow.get(index).and_then(Option::as_ref)
+    }
+
+    fn slot_mut(bank: &mut TypedBank, index: usize) -> Option<&mut Option<Register<Self>>> {
+        let decimals = bank.decimals.as_mut()?;
+        decimals.narrow.get_mut(index)
+    }
+
+    fn from_typed(typed: &TypedArray) -> Option<&Self> {
+        typed.as_decimal128()
+    }
+
+    fn into_typed(self) -> TypedArray {
+        TypedArray::Decimal128(self)
+    }
+}
+
+impl RegisterArray for Decimal256Array {
+    const LABEL: &'static str = "Decimal256Array";
+
+    fn admits(ty: RegisterType) -> bool {
+        matches!(ty, RegisterType::Decimal(decimal) if decimal.width() == DecimalWidth::Bits256)
+    }
+
+    fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>> {
+        let decimals = bank.decimals.as_ref()?;
+        decimals.wide.get(index).and_then(Option::as_ref)
+    }
+
+    fn slot_mut(bank: &mut TypedBank, index: usize) -> Option<&mut Option<Register<Self>>> {
+        let decimals = bank.decimals.as_mut()?;
+        decimals.wide.get_mut(index)
+    }
+
+    fn from_typed(typed: &TypedArray) -> Option<&Self> {
+        typed.as_decimal256()
+    }
+
+    fn into_typed(self) -> TypedArray {
+        TypedArray::Decimal256(self)
+    }
+}
+
 impl RegisterArray for ArrayRef {
-    const TYPE: RegisterType = RegisterType::Generic;
     const LABEL: &'static str = "ArrayRef";
+
+    fn admits(ty: RegisterType) -> bool {
+        matches!(ty, RegisterType::Generic)
+    }
 
     fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>> {
         bank.generic.get(index).and_then(Option::as_ref)
@@ -413,7 +498,9 @@ macro_rules! impl_register_bank {
                 &self,
                 reg: RegisterRef,
             ) -> error_stack::Result<&Register<A>, RuntimeError> {
-                self.ensure_type(reg, A::TYPE, A::LABEL)?;
+                if !A::admits(reg.ty) {
+                    return Err(Self::wrong_type(reg, A::LABEL));
+                }
                 A::slot(self.bank(reg.space), reg.index)
                     .ok_or_else(|| Report::new(RuntimeError::MissingRegister { reg }))
             }
@@ -461,7 +548,9 @@ macro_rules! impl_register_bank {
                 reg: RegisterRef,
                 value: Register<A>,
             ) -> error_stack::Result<(), RuntimeError> {
-                self.ensure_type(reg, A::TYPE, A::LABEL)?;
+                if !A::admits(reg.ty) {
+                    return Err(Self::wrong_type(reg, A::LABEL));
+                }
                 let slot = A::slot_mut(self.bank_mut(reg.space), reg.index)
                     .ok_or_else(|| Report::new(RuntimeError::MissingRegister { reg }))?;
                 *slot = Some(value);
@@ -478,6 +567,14 @@ macro_rules! impl_register_bank {
                     RegisterType::Datetime => self
                         .register::<TimestampNanosecondArray>(reg)
                         .map(Register::is_scalar),
+                    RegisterType::Decimal(decimal) => match decimal.width() {
+                        DecimalWidth::Bits128 => {
+                            self.register::<Decimal128Array>(reg).map(Register::is_scalar)
+                        }
+                        DecimalWidth::Bits256 => {
+                            self.register::<Decimal256Array>(reg).map(Register::is_scalar)
+                        }
+                    },
                     RegisterType::Generic => self.register::<ArrayRef>(reg).map(Register::is_scalar),
                 };
                 match register_is_scalar {
@@ -501,6 +598,16 @@ macro_rules! impl_register_bank {
                         let value = self.register::<TimestampNanosecondArray>(src)?.clone();
                         self.store(dst, value)
                     }
+                    RegisterType::Decimal(decimal) => match decimal.width() {
+                        DecimalWidth::Bits128 => {
+                            let value = self.register::<Decimal128Array>(src)?.clone();
+                            self.store(dst, value)
+                        }
+                        DecimalWidth::Bits256 => {
+                            let value = self.register::<Decimal256Array>(src)?.clone();
+                            self.store(dst, value)
+                        }
+                    },
                     RegisterType::Generic => {
                         let value = self.register::<ArrayRef>(src)?.clone();
                         self.store(dst, value)
@@ -518,6 +625,10 @@ macro_rules! impl_register_bank {
                     RegisterType::Datetime => {
                         Ok(self.operand::<TimestampNanosecondArray>(reg)?.erased())
                     }
+                    RegisterType::Decimal(decimal) => match decimal.width() {
+                        DecimalWidth::Bits128 => Ok(self.operand::<Decimal128Array>(reg)?.erased()),
+                        DecimalWidth::Bits256 => Ok(self.operand::<Decimal256Array>(reg)?.erased()),
+                    },
                     RegisterType::Generic => Ok(self.operand::<ArrayRef>(reg)?.erased()),
                 }
             }
@@ -536,6 +647,12 @@ macro_rules! impl_register_bank {
                         self.store(reg, Register::with_shape(array, shape))
                     })+
                     TypedArray::Datetime(array) => {
+                        self.store(reg, Register::with_shape(array, shape))
+                    }
+                    TypedArray::Decimal128(array) => {
+                        self.store(reg, Register::with_shape(array, shape))
+                    }
+                    TypedArray::Decimal256(array) => {
                         self.store(reg, Register::with_shape(array, shape))
                     }
                     TypedArray::Generic(array) => {
@@ -570,26 +687,25 @@ macro_rules! impl_register_bank {
                     RegisterType::Datetime => Ok(TypedArray::Datetime(
                         self.column::<TimestampNanosecondArray>(reg)?.clone(),
                     )),
+                    RegisterType::Decimal(decimal) => match decimal.width() {
+                        DecimalWidth::Bits128 => Ok(TypedArray::Decimal128(
+                            self.column::<Decimal128Array>(reg)?.clone(),
+                        )),
+                        DecimalWidth::Bits256 => Ok(TypedArray::Decimal256(
+                            self.column::<Decimal256Array>(reg)?.clone(),
+                        )),
+                    },
                     RegisterType::Generic => {
                         Ok(TypedArray::Generic(self.column::<ArrayRef>(reg)?.clone()))
                     }
                 }
             }
 
-            fn ensure_type(
-                &self,
-                reg: RegisterRef,
-                expected: RegisterType,
-                label: &'static str,
-            ) -> error_stack::Result<(), RuntimeError> {
-                if reg.ty == expected {
-                    Ok(())
-                } else {
-                    Err(Report::new(RuntimeError::InvalidRegisterType {
-                        reg,
-                        expected: label,
-                    }))
-                }
+            /// The error for a register read or written as an array its type does not admit. It
+            /// stays out of line, so each access pays one comparison with a constant.
+            #[cold]
+            fn wrong_type(reg: RegisterRef, expected: &'static str) -> Report<RuntimeError> {
+                Report::new(RuntimeError::InvalidRegisterType { reg, expected })
             }
         }
     };
@@ -885,7 +1001,6 @@ async fn execute_program_for_work(
         Err(error) => {
             let failure = match error.current_context() {
                 ExecutionError::PoolClosed { .. } => RuntimeError::ExecutionNotAdmitted,
-                ExecutionError::JobPanicked { .. } => RuntimeError::ExecutionPanicked,
             };
             Err(error.change_context(failure))
         }
@@ -1322,23 +1437,28 @@ impl Instruction {
                 input,
                 target,
                 on_failure,
+                disclosure,
             } => self.write_computed(
                 registers,
                 *dst,
                 false,
                 rows,
                 row_errors,
-                |registers, _, row_errors| match target {
+                |registers, extent, row_errors| match target {
                     CastTarget::Scalar(target) => cast_typed_array(
                         registers.read_array(*input)?,
                         *target,
                         *on_failure,
+                        *disclosure,
+                        extent.rows_per_value(),
                         row_errors,
                         self.span,
                     ),
                     CastTarget::List(plan) => plan.convert(
                         registers.read_array(*input)?,
                         *on_failure,
+                        *disclosure,
+                        extent.rows_per_value(),
                         row_errors,
                         self.span,
                     ),
@@ -1736,30 +1856,6 @@ impl Instruction {
         op: BinaryOp,
         row_errors: &mut RowErrors,
     ) -> error_stack::Result<TypedArray, RuntimeError> {
-        if let BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom = op {
-            let left_operand = registers.any_operand(left)?;
-            let right_operand = registers.any_operand(right)?;
-            // Two present values are distinct exactly where `=` is false, so floats compare by IEEE
-            // 754 here as `=` does, rather than by the total order of the Arrow equality kernel.
-            let equal = match left.ty {
-                RegisterType::Float32 => Comparison::Eq.evaluate(
-                    registers.operand::<Float32Array>(left)?,
-                    registers.operand::<Float32Array>(right)?,
-                ),
-                RegisterType::Float64 => Comparison::Eq.evaluate(
-                    registers.operand::<Float64Array>(left)?,
-                    registers.operand::<Float64Array>(right)?,
-                ),
-                _ => eq(&left_operand, &right_operand)
-                    .map_err(|error| arrow_kernel_error("distinctness eq kernel failed", error))?,
-            };
-            return Ok(TypedArray::Boolean(execute_distinctness(
-                left_operand,
-                right_operand,
-                &equal,
-                op,
-            )));
-        }
         if let Some(arithmetic) = TemporalArithmetic::of(op, left.ty, right.ty) {
             return execute_temporal_arithmetic(
                 registers, left, right, arithmetic, row_errors, self.span,
@@ -1847,7 +1943,8 @@ impl Instruction {
                 | RegisterType::UInt64
                 | RegisterType::Int64
                 | RegisterType::Float32
-                | RegisterType::Float64,
+                | RegisterType::Float64
+                | RegisterType::Decimal(_),
                 None,
             ) => Err(Report::new(RuntimeError::InvalidRegisterType {
                 reg: left,
@@ -1878,6 +1975,9 @@ impl Instruction {
                 op,
                 "duration comparison",
             )?)),
+            (RegisterType::Decimal(_), Some(operator)) => decimal_arithmetic::execute_binary(
+                registers, left, right, operator, row_errors, self.span,
+            ),
             (RegisterType::Generic, _) => Err(Report::new(RuntimeError::InvalidRegisterType {
                 reg: left,
                 expected: "scalar array",
@@ -1969,48 +2069,19 @@ enum NumericBinary {
 impl NumericBinary {
     /// The numeric form of `op`, or `None` for a logical operator, which applies to booleans only.
     fn of(op: BinaryOp) -> Option<Self> {
+        if let Some(arithmetic) = op.arithmetic() {
+            return Some(Self::Arithmetic(arithmetic));
+        }
         match op {
-            BinaryOp::Add => Some(Self::Arithmetic(Arithmetic::Add)),
-            BinaryOp::Sub => Some(Self::Arithmetic(Arithmetic::Sub)),
-            BinaryOp::Mul => Some(Self::Arithmetic(Arithmetic::Mul)),
-            BinaryOp::Div => Some(Self::Arithmetic(Arithmetic::Div)),
-            BinaryOp::Rem => Some(Self::Arithmetic(Arithmetic::Rem)),
-            BinaryOp::Eq => Some(Self::Comparison(Comparison::Eq)),
-            BinaryOp::NotEq => Some(Self::Comparison(Comparison::NotEq)),
             BinaryOp::Lt => Some(Self::Comparison(Comparison::Lt)),
             BinaryOp::LtEq => Some(Self::Comparison(Comparison::LtEq)),
             BinaryOp::Gt => Some(Self::Comparison(Comparison::Gt)),
             BinaryOp::GtEq => Some(Self::Comparison(Comparison::GtEq)),
-            BinaryOp::And
-            | BinaryOp::Or
-            | BinaryOp::IsDistinctFrom
-            | BinaryOp::IsNotDistinctFrom => None,
+            _ => op
+                .equality()
+                .map(|equality| Self::Comparison(Comparison::for_equality(equality))),
         }
     }
-}
-
-/// `IS DISTINCT FROM`, or `IS NOT DISTINCT FROM` for its negation, over two operands and the
-/// equality `=` found between them.
-///
-/// Two nulls are not distinct, a null and a value are, and two values are distinct exactly where
-/// `equal` is false, so the result is never null. `equal` holds a meaningful bit only where both
-/// operands are present, which is the only place it is read.
-fn execute_distinctness(
-    left: Operand<'_, dyn Array>,
-    right: Operand<'_, dyn Array>,
-    equal: &BooleanArray,
-    op: BinaryOp,
-) -> BooleanArray {
-    let rows = equal.len();
-    let left_present = left.validity(rows);
-    let right_present = right.validity(rows);
-    let both_present = &left_present & &right_present;
-    let both_absent = &!&left_present & &!&right_present;
-    let not_distinct = &(&both_present & equal.values()) | &both_absent;
-    if let BinaryOp::IsDistinctFrom = op {
-        return BooleanArray::new(!&not_distinct, None);
-    }
-    BooleanArray::new(not_distinct, None)
 }
 
 fn execute_integer_binary<T>(
@@ -2082,7 +2153,8 @@ where
 }
 
 /// Computes a unary operator over every row of `input`, or `None` when the operator has no kernel
-/// for the input's type. Negation is defined for signed integers and floats, and `NOT` for `BOOL`.
+/// for the input's type. Negation is defined for signed integers, floats, decimals and durations,
+/// and `NOT` for `BOOL`.
 fn unary_kernel(
     op: UnaryOp,
     input: &TypedArray,
@@ -2107,6 +2179,12 @@ fn unary_kernel(
         }
         (UnaryOp::Neg, TypedArray::Float64(values)) => {
             Some(TypedArray::Float64(numeric::float_negation(values)))
+        }
+        (UnaryOp::Neg, TypedArray::Decimal128(values)) => {
+            Some(TypedArray::Decimal128(decimal::negation(values)))
+        }
+        (UnaryOp::Neg, TypedArray::Decimal256(values)) => {
+            Some(TypedArray::Decimal256(decimal::negation(values)))
         }
         (UnaryOp::Neg, TypedArray::Duration(values)) => Some(record_duration_failures(
             datetime::negations(values),
@@ -2140,29 +2218,13 @@ pub(crate) fn unary_constant(
     }
 }
 
-/// Casts a one-row constant with the conversion `AS` applies to a row: the value, or the reason
-/// that row fails.
+/// Converts a one-row constant by the rules every conversion follows: the value, or the reason
+/// it does not convert, which shows the constant.
 pub(crate) fn cast_constant(
     value: TypedArray,
     target: RegisterType,
 ) -> Result<TypedArray, SideErrorReason> {
-    if value.data_type() == target.data_type() {
-        return Ok(value);
-    }
-    let failed = SideErrorReason::CastFailed { target };
-    // A pair of types the cast kernel refuses converts no value, exactly as a value the target
-    // cannot hold does.
-    let Ok(cast) = cast_values(&value, target) else {
-        return Err(failed);
-    };
-    let Ok(cast) = array_ref_to_typed_array(cast) else {
-        return Err(failed);
-    };
-    // A value the target cannot hold casts to null.
-    if cast.null_count() > value.null_count() {
-        return Err(failed);
-    }
-    Ok(cast)
+    conversion::convert_constant(&value, target).map_err(SideErrorReason::Conversion)
 }
 
 fn arrow_kernel_error(context: &str, error: ArrowError) -> Report<RuntimeError> {
@@ -2198,6 +2260,11 @@ macro_rules! define_array_ref_to_typed_array {
                             )
                             .clone(),
                     ))
+                }
+                DataType::Decimal128(_, _) | DataType::Decimal256(_, _)
+                    if nervix_models::DecimalType::of_arrow(array.data_type()).is_some() =>
+                {
+                    TypedArray::try_from_array_ref(array)
                 }
                 _ => Ok(TypedArray::Generic(array)),
             }
@@ -2337,15 +2404,17 @@ fn execute_select(
     }
 }
 
-/// A literal is one value every row shares, so it is written as a scalar and never expanded into a
-/// column unless a kernel without a scalar form, or an output field, reads it.
-fn write_literal(
-    registers: &mut RegisterBank,
-    dst: RegisterRef,
-    value: &ScalarValue,
-) -> error_stack::Result<(), RuntimeError> {
-    let scalar = match value {
+pub(crate) fn scalar_to_typed_array(value: &ScalarValue) -> TypedArray {
+    match value {
+        ScalarValue::Int8(value) => TypedArray::Int8(Int8Array::from_value(*value, 1)),
+        ScalarValue::Int16(value) => TypedArray::Int16(Int16Array::from_value(*value, 1)),
+        ScalarValue::Int32(value) => TypedArray::Int32(Int32Array::from_value(*value, 1)),
         ScalarValue::Int64(value) => TypedArray::Int64(Int64Array::from_value(*value, 1)),
+        ScalarValue::UInt8(value) => TypedArray::UInt8(UInt8Array::from_value(*value, 1)),
+        ScalarValue::UInt16(value) => TypedArray::UInt16(UInt16Array::from_value(*value, 1)),
+        ScalarValue::UInt32(value) => TypedArray::UInt32(UInt32Array::from_value(*value, 1)),
+        ScalarValue::UInt64(value) => TypedArray::UInt64(UInt64Array::from_value(*value, 1)),
+        ScalarValue::Float32(value) => TypedArray::Float32(Float32Array::from_value(*value, 1)),
         ScalarValue::Float64(value) => TypedArray::Float64(Float64Array::from_value(*value, 1)),
         ScalarValue::Boolean(value) => TypedArray::Boolean(BooleanArray::from(vec![*value])),
         ScalarValue::Utf8(value) => {
@@ -2354,8 +2423,18 @@ fn write_literal(
         ScalarValue::Duration(value) => {
             TypedArray::Duration(DurationNanosecondArray::from_value(*value, 1))
         }
-    };
-    registers.set(dst, scalar, Shape::Scalar)
+        ScalarValue::Decimal(value) => conversion::decimal_literal(**value),
+    }
+}
+
+/// A literal is one value every row shares, so it is written as a scalar and never expanded into a
+/// column unless a kernel without a scalar form, or an output field, reads it.
+fn write_literal(
+    registers: &mut RegisterBank,
+    dst: RegisterRef,
+    value: &ScalarValue,
+) -> error_stack::Result<(), RuntimeError> {
+    registers.set(dst, scalar_to_typed_array(value), Shape::Scalar)
 }
 
 fn write_null_literal(
@@ -2391,16 +2470,14 @@ fn execute_binary_bool(
             registers.column::<BooleanArray>(right)?,
         )
         .map_err(|error| arrow_kernel_error("boolean or kernel failed", error))?,
-        BinaryOp::Eq => eq(
-            &registers.operand::<BooleanArray>(left)?,
-            &registers.operand::<BooleanArray>(right)?,
-        )
-        .map_err(|error| arrow_kernel_error("boolean eq kernel failed", error))?,
-        BinaryOp::NotEq => neq(
-            &registers.operand::<BooleanArray>(left)?,
-            &registers.operand::<BooleanArray>(right)?,
-        )
-        .map_err(|error| arrow_kernel_error("boolean neq kernel failed", error))?,
+        BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
+            compare_with_arrow_ord(
+                &registers.operand::<BooleanArray>(left)?,
+                &registers.operand::<BooleanArray>(right)?,
+                op,
+                "boolean comparison",
+            )?
+        }
         _ => {
             return Err(Report::new(RuntimeError::InvalidRegisterType {
                 reg: RegisterRef::new(RegisterSpace::Temp, RegisterType::Boolean, 0),
@@ -2418,10 +2495,6 @@ fn compare_with_arrow_ord(
     context: &str,
 ) -> error_stack::Result<BooleanArray, RuntimeError> {
     match op {
-        BinaryOp::Eq => eq(left, right)
-            .map_err(|error| arrow_kernel_error(&format!("{context} eq kernel failed"), error)),
-        BinaryOp::NotEq => neq(left, right)
-            .map_err(|error| arrow_kernel_error(&format!("{context} neq kernel failed"), error)),
         BinaryOp::Gt => gt(left, right)
             .map_err(|error| arrow_kernel_error(&format!("{context} gt kernel failed"), error)),
         BinaryOp::Lt => lt(left, right)
@@ -2435,10 +2508,21 @@ fn compare_with_arrow_ord(
                 message: format!("{context} comparison helper received arithmetic operator {op:?}"),
             }))
         }
-        BinaryOp::And | BinaryOp::Or | BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
-            Err(Report::new(RuntimeError::InvalidBatch {
-                message: format!("{context} comparison helper received boolean operator {op:?}"),
-            }))
+        BinaryOp::And | BinaryOp::Or => Err(Report::new(RuntimeError::InvalidBatch {
+            message: format!("{context} comparison helper received boolean operator {op:?}"),
+        })),
+        BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
+            match op
+                .equality()
+                .verified("this arm matches the four equality operators")
+            {
+                Equality::Equal => not_distinct(left, right).map_err(|error| {
+                    arrow_kernel_error(&format!("{context} eq kernel failed"), error)
+                }),
+                Equality::Unequal => distinct(left, right).map_err(|error| {
+                    arrow_kernel_error(&format!("{context} neq kernel failed"), error)
+                }),
+            }
         }
     }
 }
@@ -2464,8 +2548,7 @@ fn execute_nullif(
         Some(predicate) => predicate,
         None => {
             let left = left.as_array();
-            eq(&left, &right)
-                .map_err(|error| arrow_kernel_error("nullif eq kernel failed", error))?
+            compare_with_arrow_ord(&left, &right, BinaryOp::Eq, "nullif")?
         }
     };
     let output = nullif(left.as_array(), &predicate)
@@ -2473,6 +2556,7 @@ fn execute_nullif(
     array_ref_to_typed_array(output)
 }
 
+mod decimal_arithmetic;
 mod list_arithmetic;
 
 fn execute_builtin(
@@ -2632,10 +2716,10 @@ fn execute_builtin(
             &column(0)?,
             &column(1)?,
         )?)),
-        BuiltinLowering::Slice => Ok(execute_list_slice(&column(0)?, count(1)?, count(2)?)?),
+        BuiltinLowering::ListRange => Ok(execute_list_range(&column(0)?, count(1)?, count(2)?)?),
         BuiltinLowering::ListMin => Ok(execute_list_extremum(&column(0)?, ListExtremum::Min)?),
         BuiltinLowering::ListMax => Ok(execute_list_extremum(&column(0)?, ListExtremum::Max)?),
-        BuiltinLowering::Mean => Ok(execute_list_mean(&column(0)?, row_errors, span)?),
+        BuiltinLowering::Mean(result) => execute_list_mean(&column(0)?, result, row_errors, span),
         BuiltinLowering::ListStatistic(statistic) => {
             list_statistics::execute_list_statistic(*statistic, &column(0)?, row_errors, span)
         }
@@ -2664,7 +2748,7 @@ fn execute_builtin(
             row_errors,
             span,
         )?),
-        BuiltinLowering::Sum => execute_list_sum(&column(0)?, row_errors, span),
+        BuiltinLowering::Sum(result) => execute_list_sum(&column(0)?, result, row_errors, span),
         BuiltinLowering::First => execute_list_item(&column(0)?, ListItem::First),
         BuiltinLowering::Last => execute_list_item(&column(0)?, ListItem::Last),
         BuiltinLowering::Count => Ok(TypedArray::Int64(execute_list_count(&column(0)?)?)),
@@ -2884,12 +2968,10 @@ fn execute_builtin(
             count(1)?,
         ))),
         BuiltinLowering::Round => {
-            let values = columns()?;
-            match values.as_slice() {
-                [value, digits] => execute_round_to_digits(value, digits, row_errors, span)
-                    .ok_or_else(|| unsupported_builtin_inputs(lowering, &values)),
-                _ => execute_rounding(&values[0], Rounding::Round, row_errors, span),
-            }
+            execute_round(registers, inputs, Halves::AwayFromZero, row_errors, span)
+        }
+        BuiltinLowering::RoundHalfEven => {
+            execute_round(registers, inputs, Halves::ToEven, row_errors, span)
         }
         BuiltinLowering::Rpad => Ok(TypedArray::Utf8(PadSide::Right.execute(
             as_utf8(&column(0)?)?,
@@ -3594,7 +3676,7 @@ fn execute_list_overlap(
     Ok(BooleanArray::from(output))
 }
 
-fn execute_list_slice(
+fn execute_list_range(
     input: &TypedArray,
     start: CountOperand<'_>,
     length: CountOperand<'_>,
@@ -3624,7 +3706,7 @@ fn execute_list_slice(
                 let remaining = range.len() - start;
                 let end = start
                     .checked_add(length.min(remaining))
-                    .assured("the slice end is bounded by the list row's length");
+                    .assured("the range end is bounded by the list row's length");
                 Some((start, end))
             }
             _ => None,
@@ -3632,7 +3714,7 @@ fn execute_list_slice(
         let Some((begin, end)) = bounds else {
             validity.push(false);
             identity = false;
-            offsets.push(*offsets.last().verified("slice offsets start at zero"));
+            offsets.push(*offsets.last().verified("range offsets start at zero"));
             continue;
         };
         validity.push(true);
@@ -3640,16 +3722,16 @@ fn execute_list_slice(
         let first = range
             .start
             .checked_add(begin)
-            .assured("the slice start is bounded by the child range");
+            .assured("the range start is bounded by the child range");
         let last = range
             .start
             .checked_add(end)
-            .assured("the slice end is bounded by the child range");
+            .assured("the range end is bounded by the child range");
         for index in first..last {
             selected.push(u64::try_from(index).assured("an Arrow child index fits a u64"));
         }
         let next = i32::try_from(selected.len())
-            .map_err(|_| collection_too_large("slice", CollectionLimit::VectorOffsets))?;
+            .map_err(|_| collection_too_large("list_range", CollectionLimit::VectorOffsets))?;
         offsets.push(next);
     }
     if identity && let ListColumn::Variable(_) = list {
@@ -3657,7 +3739,7 @@ fn execute_list_slice(
     }
     let indices = UInt64Array::from_iter_values(selected);
     let child = take(list.values().as_ref(), &indices, None)
-        .map_err(|error| collection_arrow_error("list slice take", error))?;
+        .map_err(|error| collection_arrow_error("list range take", error))?;
     let field = StdArc::new(Field::new("item", list.element_data_type().clone(), false));
     let nulls = validity
         .iter()
@@ -3669,7 +3751,7 @@ fn execute_list_slice(
         child,
         nulls,
     )
-    .map_err(|error| collection_arrow_error("list slice construction", error))?;
+    .map_err(|error| collection_arrow_error("list range construction", error))?;
     Ok(TypedArray::Generic(StdArc::new(result)))
 }
 
@@ -3913,11 +3995,54 @@ where
     Ok(Float64Array::from(output))
 }
 
+/// `mean` of each list in `result`, the `F32` or `F64` its call chose: the `F64` mean, rounded to
+/// the closest `F32` for an `F32` result. A mean that is not finite in `result` fails its row.
 fn execute_list_mean(
     input: &TypedArray,
+    result: &DataType,
     row_errors: &mut RowErrors,
     span: Span,
 ) -> error_stack::Result<TypedArray, RuntimeError> {
+    let means = execute_list_mean_f64(input, row_errors, span)?;
+    match result {
+        DataType::Float64 => Ok(TypedArray::Float64(means)),
+        DataType::Float32 => {
+            let mut narrowed = PrimitiveBuilder::<Float32Type>::with_capacity(means.len());
+            for row in 0..means.len() {
+                if means.is_null(row) {
+                    narrowed.append_null();
+                    continue;
+                }
+                let mean: f32 = means.value(row).approx_into();
+                if mean.is_finite() {
+                    narrowed.append_value(mean);
+                } else {
+                    narrowed.append_null();
+                    row_errors.push(
+                        row,
+                        SideError {
+                            reason: SideErrorReason::NonFiniteResult(FloatOperation::Mean),
+                            span,
+                        },
+                    );
+                }
+            }
+            Ok(TypedArray::Float32(narrowed.finish()))
+        }
+        other => Err(Report::new(RuntimeError::CollectionResultType {
+            operation: "mean",
+            element: ListColumn::from_typed(input)?.element_data_type().clone(),
+            result: other.clone(),
+        })),
+    }
+}
+
+/// The `F64` mean of each list: its elements summed in `F64` and divided by their count.
+fn execute_list_mean_f64(
+    input: &TypedArray,
+    row_errors: &mut RowErrors,
+    span: Span,
+) -> error_stack::Result<Float64Array, RuntimeError> {
     let list = ListColumn::from_typed(input)?;
     let output = match list.element_data_type() {
         DataType::UInt8 => {
@@ -3959,7 +4084,7 @@ fn execute_list_mean(
             actual: other.clone(),
         })),
     }?;
-    Ok(TypedArray::Float64(output))
+    Ok(output)
 }
 
 fn execute_list_dot_integer<T>(
@@ -4356,57 +4481,260 @@ where
     Ok(builder.finish())
 }
 
+/// `sum` of each list in `result`, the type its call chose. Integers are added up exactly and the
+/// total is checked against `result`, so only a total that does not fit fails its row. A
+/// floating-point sum in its own type adds in that type, and one in the other floating-point type
+/// adds in `F64` and is rounded to the closest `result`; a sum not finite in `result` fails its row.
 fn execute_list_sum(
     input: &TypedArray,
+    result: &DataType,
     row_errors: &mut RowErrors,
     span: Span,
 ) -> error_stack::Result<TypedArray, RuntimeError> {
     let list = ListColumn::from_typed(input)?;
-    // Every integer value is finite, so an integer sum can only fail by overflowing.
-    match list.element_data_type() {
-        DataType::UInt8 => {
-            execute_list_sum_for_primitive::<UInt8Type>(list, |_| true, row_errors, span)
-                .map(TypedArray::UInt8)
+    match (list.element_data_type(), result) {
+        (DataType::UInt8, _) => {
+            execute_integer_list_sum::<UInt8Type>(list, result, row_errors, span)
         }
-        DataType::Int8 => {
-            execute_list_sum_for_primitive::<Int8Type>(list, |_| true, row_errors, span)
-                .map(TypedArray::Int8)
+        (DataType::Int8, _) => execute_integer_list_sum::<Int8Type>(list, result, row_errors, span),
+        (DataType::UInt16, _) => {
+            execute_integer_list_sum::<UInt16Type>(list, result, row_errors, span)
         }
-        DataType::UInt16 => {
-            execute_list_sum_for_primitive::<UInt16Type>(list, |_| true, row_errors, span)
-                .map(TypedArray::UInt16)
+        (DataType::Int16, _) => {
+            execute_integer_list_sum::<Int16Type>(list, result, row_errors, span)
         }
-        DataType::Int16 => {
-            execute_list_sum_for_primitive::<Int16Type>(list, |_| true, row_errors, span)
-                .map(TypedArray::Int16)
+        (DataType::UInt32, _) => {
+            execute_integer_list_sum::<UInt32Type>(list, result, row_errors, span)
         }
-        DataType::UInt32 => {
-            execute_list_sum_for_primitive::<UInt32Type>(list, |_| true, row_errors, span)
-                .map(TypedArray::UInt32)
+        (DataType::Int32, _) => {
+            execute_integer_list_sum::<Int32Type>(list, result, row_errors, span)
         }
-        DataType::Int32 => {
-            execute_list_sum_for_primitive::<Int32Type>(list, |_| true, row_errors, span)
-                .map(TypedArray::Int32)
+        (DataType::UInt64, _) => {
+            execute_integer_list_sum::<UInt64Type>(list, result, row_errors, span)
         }
-        DataType::UInt64 => {
-            execute_list_sum_for_primitive::<UInt64Type>(list, |_| true, row_errors, span)
-                .map(TypedArray::UInt64)
+        (DataType::Int64, _) => {
+            execute_integer_list_sum::<Int64Type>(list, result, row_errors, span)
         }
-        DataType::Int64 => {
-            execute_list_sum_for_primitive::<Int64Type>(list, |_| true, row_errors, span)
-                .map(TypedArray::Int64)
-        }
-        DataType::Float32 => {
+        (DataType::Float32, DataType::Float32) => {
             execute_list_sum_for_primitive::<Float32Type>(list, f32::is_finite, row_errors, span)
                 .map(TypedArray::Float32)
         }
-        DataType::Float64 => {
+        (DataType::Float64, DataType::Float64) => {
             execute_list_sum_for_primitive::<Float64Type>(list, f64::is_finite, row_errors, span)
                 .map(TypedArray::Float64)
         }
-        other => Err(Report::new(RuntimeError::InvalidBatch {
+        (DataType::Float32, DataType::Float64) => {
+            let sums = list_float_sums::<Float32Type>(list, f64::from)?;
+            Ok(TypedArray::Float64(float_sums_in_f64(
+                &sums, row_errors, span,
+            )))
+        }
+        (DataType::Float64, DataType::Float32) => {
+            let sums = list_float_sums::<Float64Type>(list, |value| value)?;
+            Ok(TypedArray::Float32(float_sums_in_f32(
+                &sums, row_errors, span,
+            )))
+        }
+        (DataType::Float32 | DataType::Float64, other) => {
+            Err(Report::new(RuntimeError::CollectionResultType {
+                operation: "sum",
+                element: list.element_data_type().clone(),
+                result: other.clone(),
+            }))
+        }
+        (other, _) => Err(Report::new(RuntimeError::InvalidBatch {
             message: format!("sum requires numeric ARRAY or VEC elements, found {other:?}"),
         })),
+    }
+}
+
+/// The exact sum of each list's integer elements in `result`, the integer type the call chose.
+fn execute_integer_list_sum<T>(
+    list: ListColumn<'_>,
+    result: &DataType,
+    row_errors: &mut RowErrors,
+    span: Span,
+) -> error_stack::Result<TypedArray, RuntimeError>
+where
+    T: ArrowPrimitiveType,
+    T::Native: Into<i128>,
+{
+    let values = list
+        .values()
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .ok_or_else(|| collection_backing_mismatch(list.element_data_type()))?;
+    let sums = IntegerListSums { list, values, span };
+    let output = match result {
+        DataType::UInt8 => TypedArray::UInt8(sums.in_type(row_errors)),
+        DataType::Int8 => TypedArray::Int8(sums.in_type(row_errors)),
+        DataType::UInt16 => TypedArray::UInt16(sums.in_type(row_errors)),
+        DataType::Int16 => TypedArray::Int16(sums.in_type(row_errors)),
+        DataType::UInt32 => TypedArray::UInt32(sums.in_type(row_errors)),
+        DataType::Int32 => TypedArray::Int32(sums.in_type(row_errors)),
+        DataType::UInt64 => TypedArray::UInt64(sums.in_type(row_errors)),
+        DataType::Int64 => TypedArray::Int64(sums.in_type(row_errors)),
+        other => {
+            return Err(Report::new(RuntimeError::CollectionResultType {
+                operation: "sum",
+                element: list.element_data_type().clone(),
+                result: other.clone(),
+            }));
+        }
+    };
+    Ok(output)
+}
+
+/// The lists of one integer column, whose exact sums are written in the type a call chose.
+struct IntegerListSums<'a, T: ArrowPrimitiveType> {
+    list: ListColumn<'a>,
+    values: &'a PrimitiveArray<T>,
+    span: Span,
+}
+
+impl<T> IntegerListSums<'_, T>
+where
+    T: ArrowPrimitiveType,
+    T::Native: Into<i128>,
+{
+    /// Each list's exact sum in the integer type `R`: null for a null list or one without a
+    /// present element, and null with an integer sum overflow on its row for a sum that does not
+    /// fit `R`.
+    fn in_type<R>(&self, row_errors: &mut RowErrors) -> PrimitiveArray<R>
+    where
+        R: ArrowPrimitiveType,
+        R::Native: TryFrom<i128>,
+    {
+        let mut builder = PrimitiveBuilder::<R>::with_capacity(self.list.len());
+        for row in 0..self.list.len() {
+            if self.list.is_null(row) {
+                builder.append_null();
+                continue;
+            }
+            let Some(sum) = self.exact_sum(self.list.value_range(row)) else {
+                builder.append_null();
+                continue;
+            };
+            match R::Native::try_from(sum) {
+                Ok(total) => builder.append_value(total),
+                Err(_) => {
+                    builder.append_null();
+                    row_errors.push(
+                        row,
+                        SideError {
+                            reason: SideErrorReason::IntegerOverflow(IntegerOperation::Sum),
+                            span: self.span,
+                        },
+                    );
+                }
+            }
+        }
+        builder.finish()
+    }
+
+    /// The exact sum of the present values at `elements`, or `None` when none is present.
+    fn exact_sum(&self, elements: Range<usize>) -> Option<i128> {
+        const BOUND: &str = "a list holds fewer than 2^63 elements, so a sum of 64-bit integers \
+                             stays within an i128";
+        let mut total = 0_i128;
+        let mut present = false;
+        match self.values.nulls() {
+            None => {
+                for value in &self.values.values()[elements] {
+                    total = total.checked_add((*value).into()).assured(BOUND);
+                    present = true;
+                }
+            }
+            Some(nulls) => {
+                for index in elements {
+                    if nulls.is_null(index) {
+                        continue;
+                    }
+                    let value: i128 = self.values.value(index).into();
+                    total = total.checked_add(value).assured(BOUND);
+                    present = true;
+                }
+            }
+        }
+        present.then_some(total)
+    }
+}
+
+/// The `F64` sum of each list's present floating-point elements, each read exactly as an `F64`:
+/// `None` for a null list or one without a present element.
+fn list_float_sums<T>(
+    list: ListColumn<'_>,
+    widen: impl Fn(T::Native) -> f64,
+) -> error_stack::Result<Vec<Option<f64>>, RuntimeError>
+where
+    T: ArrowPrimitiveType,
+{
+    let values = list
+        .values()
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .ok_or_else(|| collection_backing_mismatch(list.element_data_type()))?;
+    let mut sums = Vec::with_capacity(list.len());
+    for row in 0..list.len() {
+        if list.is_null(row) {
+            sums.push(None);
+            continue;
+        }
+        let mut total = 0.0_f64;
+        let mut present = false;
+        for index in list.value_range(row) {
+            if values.is_null(index) {
+                continue;
+            }
+            total += widen(values.value(index));
+            present = true;
+        }
+        sums.push(present.then_some(total));
+    }
+    Ok(sums)
+}
+
+/// Each `F64` sum as an `F64` result; one that is not finite fails its row and yields null.
+fn float_sums_in_f64(sums: &[Option<f64>], row_errors: &mut RowErrors, span: Span) -> Float64Array {
+    let mut builder = PrimitiveBuilder::<Float64Type>::with_capacity(sums.len());
+    for (row, sum) in sums.iter().enumerate() {
+        match sum {
+            Some(total) if total.is_finite() => builder.append_value(*total),
+            Some(_) => {
+                builder.append_null();
+                row_errors.push(row, non_finite_sum(span));
+            }
+            None => builder.append_null(),
+        }
+    }
+    builder.finish()
+}
+
+/// Each `F64` sum rounded to the closest `F32` result; one that is not finite in `F32` fails its
+/// row and yields null.
+fn float_sums_in_f32(sums: &[Option<f64>], row_errors: &mut RowErrors, span: Span) -> Float32Array {
+    let mut builder = PrimitiveBuilder::<Float32Type>::with_capacity(sums.len());
+    for (row, sum) in sums.iter().enumerate() {
+        let Some(sum) = *sum else {
+            builder.append_null();
+            continue;
+        };
+        let total: f32 = sum.approx_into();
+        if sum.is_finite() && total.is_finite() {
+            builder.append_value(total);
+        } else {
+            builder.append_null();
+            row_errors.push(row, non_finite_sum(span));
+        }
+    }
+    builder.finish()
+}
+
+/// The error of a row whose floating-point sum is not finite in its result type.
+const fn non_finite_sum(span: Span) -> SideError {
+    SideError {
+        reason: SideErrorReason::NonFiniteResult(FloatOperation::Sum),
+        span,
     }
 }
 
@@ -4433,6 +4761,8 @@ fn execute_list_item(
         | DataType::FixedSizeList(_, _) => {}
         DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, Some(tz))
             if tz.as_ref() == "+00:00" || tz.as_ref() == "UTC" => {}
+        element @ (DataType::Decimal128(_, _) | DataType::Decimal256(_, _))
+            if nervix_models::DecimalType::of_arrow(element).is_some() => {}
         other => {
             return Err(Report::new(RuntimeError::InvalidBatch {
                 message: format!("list item function does not support element type {other:?}"),
@@ -4772,6 +5102,8 @@ fn execute_abs_typed(
         TypedArray::Float64(array) => Ok(TypedArray::Float64(execute_float_absolute_value(
             array, row_errors, span,
         ))),
+        TypedArray::Decimal128(array) => Ok(TypedArray::Decimal128(decimal::absolute_value(array))),
+        TypedArray::Decimal256(array) => Ok(TypedArray::Decimal256(decimal::absolute_value(array))),
         TypedArray::Boolean(_)
         | TypedArray::Utf8(_)
         | TypedArray::Binary(_)
@@ -4816,13 +5148,23 @@ where
     checked.column
 }
 
+/// One argument of a function computed in floating point, or `None` when it is not numeric.
+fn floating_point_operand(
+    input: &TypedArray,
+) -> error_stack::Result<Option<F64Operand>, RuntimeError> {
+    if let Some(operand) = decimal_arithmetic::floating_point_operand(input)? {
+        return Ok(Some(operand));
+    }
+    Ok(F64Operand::from_typed(input))
+}
+
 fn execute_math(
     input: &TypedArray,
     function: MathFunction,
     row_errors: &mut RowErrors,
     span: Span,
 ) -> error_stack::Result<TypedArray, RuntimeError> {
-    let Some(operand) = F64Operand::from_typed(input) else {
+    let Some(operand) = floating_point_operand(input)? else {
         return Err(Report::new(RuntimeError::InvalidBatch {
             message: format!(
                 "numeric builtin requires numeric input, found {:?}",
@@ -4842,9 +5184,10 @@ fn execute_binary_math(
     row_errors: &mut RowErrors,
     span: Span,
 ) -> error_stack::Result<TypedArray, RuntimeError> {
-    let (Some(left_operand), Some(right_operand)) =
-        (F64Operand::from_typed(left), F64Operand::from_typed(right))
-    else {
+    let (Some(left_operand), Some(right_operand)) = (
+        floating_point_operand(left)?,
+        floating_point_operand(right)?,
+    ) else {
         return Err(Report::new(RuntimeError::InvalidBatch {
             message: format!(
                 "numeric builtin requires numeric inputs, found {:?} and {:?}",
@@ -4856,6 +5199,33 @@ fn execute_binary_math(
     let checked = function.evaluate(&left_operand, &right_operand);
     row_errors.push_failures(checked.failed.lanes(), span, |_| function.failure());
     Ok(TypedArray::Float64(checked.column))
+}
+
+/// `round` or `round_half_even`, to a whole number or, with a second argument, to a number of
+/// digits. A count of digits every row shares stays one value.
+fn execute_round(
+    registers: &RegisterBank,
+    inputs: &[RegisterRef],
+    halves: Halves,
+    row_errors: &mut RowErrors,
+    span: Span,
+) -> error_stack::Result<TypedArray, RuntimeError> {
+    let value = registers.read_array(inputs[0])?;
+    let Some(digits) = inputs.get(1) else {
+        return execute_rounding(&value, Rounding::Nearest(halves), row_errors, span);
+    };
+    let digits = registers.any_operand(*digits)?;
+    let Some(rounded) = execute_round_to_digits(&value, digits, halves, row_errors, span) else {
+        return Err(Report::new(RuntimeError::InvalidBatch {
+            message: format!(
+                "rounding builtin requires numeric input and an integer count of digits, found \
+                 {:?} and {:?}",
+                value.data_type(),
+                digits.array().data_type()
+            ),
+        }));
+    };
+    Ok(rounded)
 }
 
 fn execute_rounding(
@@ -4880,6 +5250,12 @@ fn execute_rounding(
         TypedArray::Float64(array) => Ok(TypedArray::Float64(execute_float_rounding(
             array, rounding, row_errors, span,
         ))),
+        TypedArray::Decimal128(array) => Ok(TypedArray::Decimal128(
+            decimal_arithmetic::execute_rounding(array, rounding, row_errors, span),
+        )),
+        TypedArray::Decimal256(array) => Ok(TypedArray::Decimal256(
+            decimal_arithmetic::execute_rounding(array, rounding, row_errors, span),
+        )),
         TypedArray::Boolean(_)
         | TypedArray::Utf8(_)
         | TypedArray::Binary(_)
@@ -4910,45 +5286,53 @@ where
     checked.column
 }
 
-/// `round(value, digits)`, or `None` when the value is not numeric or the digits not integral.
+/// A value rounded to a number of digits, or `None` when the value is not numeric or the digits not
+/// integral.
 fn execute_round_to_digits(
     value: &TypedArray,
-    digits: &TypedArray,
+    digits: Operand<'_, dyn Array>,
+    halves: Halves,
     row_errors: &mut RowErrors,
     span: Span,
 ) -> Option<TypedArray> {
-    let digits = RoundingDigits::from_typed(digits)?;
+    let digits = RoundingDigits::of(digits)?;
     let rounded = match value {
         TypedArray::UInt8(array) => TypedArray::UInt8(execute_integer_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::Int8(array) => TypedArray::Int8(execute_integer_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::UInt16(array) => TypedArray::UInt16(execute_integer_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::Int16(array) => TypedArray::Int16(execute_integer_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::UInt32(array) => TypedArray::UInt32(execute_integer_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::Int32(array) => TypedArray::Int32(execute_integer_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::UInt64(array) => TypedArray::UInt64(execute_integer_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::Int64(array) => TypedArray::Int64(execute_integer_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::Float32(array) => TypedArray::Float32(execute_float_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
         TypedArray::Float64(array) => TypedArray::Float64(execute_float_round_to_digits(
-            array, &digits, row_errors, span,
+            array, &digits, halves, row_errors, span,
         )),
+        TypedArray::Decimal128(array) => TypedArray::Decimal128(
+            decimal_arithmetic::execute_round_to_digits(array, &digits, halves, row_errors, span),
+        ),
+        TypedArray::Decimal256(array) => TypedArray::Decimal256(
+            decimal_arithmetic::execute_round_to_digits(array, &digits, halves, row_errors, span),
+        ),
         TypedArray::Boolean(_)
         | TypedArray::Utf8(_)
         | TypedArray::Binary(_)
@@ -4963,6 +5347,7 @@ fn execute_round_to_digits(
 fn execute_integer_round_to_digits<T>(
     values: &PrimitiveArray<T>,
     digits: &RoundingDigits,
+    halves: Halves,
     row_errors: &mut RowErrors,
     span: Span,
 ) -> PrimitiveArray<T>
@@ -4970,7 +5355,7 @@ where
     T: ArrowPrimitiveType,
     T::Native: IntegerRounding,
 {
-    let checked = digits.round_integers(values);
+    let checked = digits.round_integers(values, halves);
     row_errors.push_failures(checked.failed.lanes(), span, |_| {
         SideErrorReason::IntegerOverflow(IntegerOperation::Rounding)
     });
@@ -4980,6 +5365,7 @@ where
 fn execute_float_round_to_digits<T>(
     values: &PrimitiveArray<T>,
     digits: &RoundingDigits,
+    halves: Halves,
     row_errors: &mut RowErrors,
     span: Span,
 ) -> PrimitiveArray<T>
@@ -4987,9 +5373,9 @@ where
     T: ArrowPrimitiveType,
     T::Native: DecimalRounding,
 {
-    let checked = digits.round_floats(values);
+    let checked = digits.round_floats(values, halves);
     row_errors.push_failures(checked.failed.lanes(), span, |_| {
-        Rounding::Round.float_failure()
+        Rounding::Nearest(halves).float_failure()
     });
     checked.column
 }
@@ -5010,6 +5396,12 @@ fn execute_sign(input: &TypedArray, row_errors: &mut RowErrors, span: Span) -> O
         }
         TypedArray::Float64(array) => {
             TypedArray::Float64(execute_float_sign(array, row_errors, span))
+        }
+        TypedArray::Decimal128(array) => {
+            TypedArray::Decimal128(decimal_arithmetic::execute_sign(array, row_errors, span))
+        }
+        TypedArray::Decimal256(array) => {
+            TypedArray::Decimal256(decimal_arithmetic::execute_sign(array, row_errors, span))
         }
         TypedArray::Boolean(_)
         | TypedArray::Utf8(_)
@@ -5056,6 +5448,8 @@ fn execute_float_classification(input: &TypedArray, class: FloatClass) -> Option
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
+        | TypedArray::Decimal128(_)
+        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => return None,
     };
@@ -5117,6 +5511,8 @@ fn execute_bitwise_not(input: &TypedArray) -> Option<TypedArray> {
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
+        | TypedArray::Decimal128(_)
+        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => return None,
     };
@@ -5141,6 +5537,8 @@ fn execute_bit_count(input: &TypedArray) -> Option<TypedArray> {
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
+        | TypedArray::Decimal128(_)
+        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => return None,
     };
@@ -5188,6 +5586,8 @@ fn execute_shift(
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
+        | TypedArray::Decimal128(_)
+        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => return None,
     };
@@ -5899,6 +6299,8 @@ fn execute_to_hex(input: &TypedArray) -> error_stack::Result<StringArray, Runtim
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
+        | TypedArray::Decimal128(_)
+        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => {
             return Err(Report::new(RuntimeError::InvalidBatch {
@@ -6060,132 +6462,31 @@ fn string_right(value: &str, count: SignedCount) -> &str {
     }
 }
 
-/// Converts `input` to `target` with Arrow's safe conversion, which writes a null for every value
-/// the target type cannot hold. A cast that reports those values records an error for each row
-/// the conversion nulled; one that yields null for them leaves the nulls as its result.
+/// Converts `input` to `target` by the rules of the conversion its type takes, and, when the cast
+/// reports its failures, records each row whose value does not convert, inside `span`, with the
+/// value where `disclosure` shows it.
 fn cast_typed_array(
     input: TypedArray,
     target: RegisterType,
     on_failure: CastFailure,
+    disclosure: Disclosure,
+    rows_per_value: NonZeroUsize,
     row_errors: &mut RowErrors,
     span: Span,
 ) -> error_stack::Result<TypedArray, RuntimeError> {
-    if input.data_type() == target.data_type() {
-        return Ok(input);
+    let converted = conversion::convert(&input, target, rows_per_value)?;
+    if on_failure.reports_error()
+        && let Some(failed) = converted.failed()
+    {
+        row_errors.push_failures(failed.set_indices(), span, |row| {
+            let failure = conversion::failure(&input, target, row, disclosure).verified(
+                "the kernel reported this row failed, and only a type whose values can fail \
+                 reports a row",
+            );
+            SideErrorReason::Conversion(failure)
+        });
     }
-
-    let output = cast_values(&input, target)
-        .map_err(|error| arrow_kernel_error("cast kernel failed", error))?;
-    let output = array_ref_to_typed_array(output)?;
-    if on_failure.reports_error() {
-        annotate_cast_failures(&input, &output, target, row_errors, span);
-    }
-    Ok(output)
-}
-
-/// Converts every value of `input` to `target` as `AS` does. A value the target cannot hold becomes
-/// null, which the caller reports as that row's cast failure.
-pub(crate) fn cast_values(
-    input: &TypedArray,
-    target: RegisterType,
-) -> Result<ArrayRef, ArrowError> {
-    let cast_options = CastOptions {
-        safe: true,
-        format_options: FormatOptions::new().with_timestamp_tz_format(Some("%+")),
-    };
-    let output: ArrayRef = match (input, target) {
-        (TypedArray::Float32(values), RegisterType::Utf8) => {
-            StdArc::new(display_values_as_utf8(values.len(), values.iter()))
-        }
-        (TypedArray::Float64(values), RegisterType::Utf8) => {
-            StdArc::new(display_values_as_utf8(values.len(), values.iter()))
-        }
-        (TypedArray::Utf8(values), RegisterType::Datetime) => {
-            StdArc::new(parse_rfc3339_datetimes(values))
-        }
-        (TypedArray::Boolean(values), RegisterType::Datetime) => {
-            new_null_array(&target.data_type(), values.len())
-        }
-        (TypedArray::Datetime(values), RegisterType::Boolean) => {
-            new_null_array(&target.data_type(), values.len())
-        }
-        _ => cast_with_options(input.as_array(), &target.data_type(), &cast_options)?,
-    };
-    Ok(output)
-}
-
-/// The value bytes a displayed column first reserves for each row: an initial estimate that the
-/// string builder grows past as any row needs, so it bounds nothing.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "an initial value-byte estimate per displayed row; the string builder grows past \
-                  it, so it bounds nothing"
-    )
-)]
-const DISPLAYED_VALUE_BYTES_ESTIMATE: usize = 8;
-
-fn display_values_as_utf8<T>(len: usize, values: impl Iterator<Item = Option<T>>) -> StringArray
-where
-    T: fmt::Display,
-{
-    let mut builder = StringBuilder::with_capacity(
-        len,
-        len.checked_mul(DISPLAYED_VALUE_BYTES_ESTIMATE)
-            .assured("a fixed width per row of a batch this node already holds in memory"),
-    );
-    for value in values {
-        let Some(value) = value else {
-            builder.append_null();
-            continue;
-        };
-        write!(&mut builder, "{value}")
-            .assured("fmt::Write over an in-memory string buffer has no failure mode");
-        builder.append_value("");
-    }
-    builder.finish()
-}
-
-fn parse_rfc3339_datetimes(input: &StringArray) -> TimestampNanosecondArray {
-    TimestampNanosecondArray::from_iter(input.iter().map(|value| {
-        let value = value?;
-        let Ok(value) = DateTime::parse_from_rfc3339(value) else {
-            return None;
-        };
-        value.timestamp_nanos_opt()
-    }))
-    .with_timezone_utc()
-}
-
-fn annotate_cast_failures(
-    input: &TypedArray,
-    output: &TypedArray,
-    target: RegisterType,
-    row_errors: &mut RowErrors,
-    span: Span,
-) {
-    let input = input.as_array();
-    let output = output.as_array();
-    // Casts propagate every input null, so equal cached null counts prove that the kernel did not
-    // introduce a failure without comparing the full validity buffers.
-    if input.null_count() == output.null_count() {
-        return;
-    }
-
-    let input_nulls = input.nulls();
-    let output_nulls = output.nulls().verified(
-        "a cast never removes nulls, so the unequal count checked above leaves the output with \
-         nulls and therefore a null buffer",
-    );
-    let invalid_output = !output_nulls.inner();
-    let failures = match input_nulls {
-        Some(input_nulls) => input_nulls.inner() & &invalid_output,
-        None => invalid_output,
-    };
-    row_errors.push_failures(failures.set_indices(), span, |_| {
-        SideErrorReason::CastFailed { target }
-    });
+    Ok(converted.column)
 }
 
 fn filter_columns(
@@ -6239,6 +6540,10 @@ mod list_shape;
 #[cfg(test)]
 #[path = "runtime_list_cast_tests.rs"]
 mod list_cast_tests;
+
+#[cfg(test)]
+#[path = "runtime_list_range_tests.rs"]
+mod list_range_tests;
 
 #[cfg(test)]
 #[path = "runtime_admission_tests.rs"]
@@ -6624,7 +6929,7 @@ mod tests {
 
         let mut row_errors = RowErrors::new(2);
         for report in [
-            execute_list_mean(&strings, &mut row_errors, span)
+            execute_list_mean(&strings, &DataType::Float64, &mut row_errors, span)
                 .expect_err("mean requires numeric elements"),
             execute_list_dot(&strings, &strings, &mut row_errors, span)
                 .expect_err("dot requires numeric elements"),
@@ -6644,7 +6949,7 @@ mod tests {
     #[test]
     fn executes_program_and_populates_error_side_channel() {
         let parsed =
-            parse_program("SET div = input.left / input.right, parsed = input.raw AS INT64")
+            parse_program("SET div = input.left / input.right, parsed = PARSE::<I64>(input.raw)")
                 .expect("must parse");
         let schema = schema(vec![
             Field::new("left", DataType::Int64, true),
@@ -7214,9 +7519,10 @@ mod tests {
             Some(vec![]),
             None,
         ]));
-        let parsed =
-            parse_program("SET total = sum(input.integers), float_total = sum(input.floats)")
-                .expect("must parse");
+        let parsed = parse_program(
+            "SET total = sum::<I64>(input.integers), float_total = sum::<F64>(input.floats)",
+        )
+        .expect("must parse");
         let schema = schema(vec![
             Field::new("integers", integers.data_type().clone(), true),
             Field::new("floats", floats.data_type().clone(), true),
@@ -7296,8 +7602,8 @@ mod tests {
             .slice(1, 3),
         );
         let parsed = parse_program(
-            "SET total = sum(input.values), first_value = first(input.values), last_value = \
-             last(input.values), second_value = nth(input.values, 1), value_count = \
+            "SET total = sum::<I64>(input.values), first_value = first(input.values), last_value \
+             = last(input.values), second_value = nth(input.values, 1), value_count = \
              count(input.values), fixed_last = last(input.fixed)",
         )
         .expect("must parse");
@@ -7639,11 +7945,11 @@ mod tests {
     #[test]
     fn executes_cast_matrix_and_reports_failures() {
         let parsed = parse_program(
-            "SET i_from_f = input.flt AS INT64, i_from_b = input.flag AS INT64, f_from_b = \
-             input.flag AS FLOAT64, s_from_i = input.num AS STRING, s_from_f = input.flt AS \
-             STRING, s_from_b = input.flag AS STRING, b_from_i = input.num AS BOOLEAN, b_from_f = \
-             input.flt AS BOOLEAN, b_from_s = input.txt AS BOOLEAN, f_from_s = input.txt AS \
-             FLOAT64",
+            "SET i_from_f = CAST::<I64>(input.flt), i_from_b = CAST::<I64>(input.flag), f_from_b \
+             = CAST::<F64>(input.flag), s_from_i = CAST::<STRING>(input.num), s_from_f = \
+             CAST::<STRING>(input.flt), s_from_b = CAST::<STRING>(input.flag), b_from_i = \
+             CAST::<BOOL>(input.num), b_from_f = CAST::<BOOL>(input.flt), b_from_s = \
+             PARSE::<BOOL>(input.txt), f_from_s = PARSE::<F64>(input.txt)",
         )
         .expect("must parse");
         let schema = schema(vec![
@@ -7712,32 +8018,38 @@ mod tests {
             panic!("f_from_s must be Float64");
         };
 
+        // 2.5 is not a whole number, and 2 and 2.5 are neither 0 nor 1, so the second row fails each
+        // of those conversions; "nan" is not true or false, and "true" is not a number.
         assert_eq!(i_from_f.value(0), 1);
-        assert_eq!(i_from_f.value(1), 2);
+        assert!(i_from_f.is_null(1));
         assert_eq!(i_from_b.value(0), 1);
         assert_eq!(i_from_b.value(1), 0);
         assert_eq!(f_from_b.value(0), 1.0);
         assert_eq!(f_from_b.value(1), 0.0);
         assert_eq!(s_from_i.value(0), "1");
+        assert_eq!(s_from_i.value(1), "2");
         assert_eq!(s_from_f.value(0), "1");
+        assert_eq!(s_from_f.value(1), "2.5");
         assert_eq!(s_from_b.value(0), "true");
+        assert_eq!(s_from_b.value(1), "false");
         assert!(b_from_i.value(0));
-        assert!(b_from_i.value(1));
+        assert!(b_from_i.is_null(1));
         assert!(b_from_f.value(0));
-        assert!(b_from_f.value(1));
+        assert!(b_from_f.is_null(1));
         assert!(b_from_s.value(0));
         assert!(b_from_s.is_null(1));
         assert!(f_from_s.is_null(0));
         assert!(f_from_s.value(1).is_nan());
         assert_eq!(output.errors().row(0).len(), 1);
-        assert_eq!(output.errors().row(1).len(), 1);
+        assert_eq!(output.errors().row(1).len(), 4);
     }
 
     #[test]
     fn kernel_casts_only_report_new_nulls() {
-        let parsed =
-            parse_program("SET parsed = input.text AS INT64, narrowed = input.wide AS INT8")
-                .expect("must parse");
+        let parsed = parse_program(
+            "SET parsed = PARSE::<I64>(input.text), narrowed = CAST::<I8>(input.wide)",
+        )
+        .expect("must parse");
         let schema = schema(vec![
             Field::new("text", DataType::Utf8, true),
             Field::new("wide", DataType::Int64, true),
@@ -7791,69 +8103,6 @@ mod tests {
                 .all(|error| error.code() == ErrorCode::CastFailed)
         );
         assert!(output.errors().row(3).is_empty());
-    }
-
-    #[test]
-    fn preserves_row_errors_for_nonconvertible_scalar_cast_pairs() {
-        let parsed = parse_program(
-            "SET datetime_from_bool = input.flag AS DATETIME, bool_from_datetime = \
-             input.occurred_at AS BOOLEAN",
-        )
-        .expect("must parse");
-        let schema = schema(vec![
-            Field::new("flag", DataType::Boolean, true),
-            Field::new(
-                "occurred_at",
-                DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
-                true,
-            ),
-        ]);
-        let compiled = compile_program_with_output_fields(
-            &parsed,
-            schema.clone(),
-            vec![
-                Field::new(
-                    "datetime_from_bool",
-                    DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
-                    true,
-                ),
-                Field::new("bool_from_datetime", DataType::Boolean, true),
-            ],
-        );
-        let batch = TypedBatch::try_new(
-            schema,
-            vec![
-                TypedArray::Boolean(BooleanArray::from(vec![Some(true), None])),
-                TypedArray::Datetime(
-                    TimestampNanosecondArray::from(vec![Some(1), None]).with_timezone_utc(),
-                ),
-            ],
-        )
-        .expect("batch must build");
-
-        let output = execute_program_sync(&compiled, &batch).expect("execution must succeed");
-        let TypedArray::Datetime(datetime_from_bool) = output_column(&output, "datetime_from_bool")
-        else {
-            panic!("datetime_from_bool must be Datetime");
-        };
-        let TypedArray::Boolean(bool_from_datetime) = output_column(&output, "bool_from_datetime")
-        else {
-            panic!("bool_from_datetime must be Boolean");
-        };
-
-        assert!(datetime_from_bool.is_null(0));
-        assert!(datetime_from_bool.is_null(1));
-        assert!(bool_from_datetime.is_null(0));
-        assert!(bool_from_datetime.is_null(1));
-        assert_eq!(output.errors().row(0).len(), 2);
-        assert!(
-            output
-                .errors()
-                .row(0)
-                .iter()
-                .all(|error| error.code() == ErrorCode::CastFailed)
-        );
-        assert!(output.errors().row(1).is_empty());
     }
 
     #[test]
@@ -8007,10 +8256,10 @@ mod tests {
     #[test]
     fn executes_narrow_numeric_and_float32_paths() {
         let parsed = parse_program(
-            "SET u8_sum = input.u8 + (1 AS U8), i8_abs = abs(input.i8), u16_keep = \
-             coalesce(input.u16, 0 AS U16), u32_same = nullif(input.u32, 999 AS U32), u64_sum = \
-             input.u64 + (2 AS U64), f32_sum = input.f32 + (1.5 AS F32), f32_text = input.f32 AS \
-             STRING",
+            "SET u8_sum = input.u8 + (CAST::<U8>(1)), i8_abs = abs(input.i8), u16_keep = \
+             coalesce(input.u16, CAST::<U16>(0)), u32_same = nullif(input.u32, CAST::<U32>(999)), \
+             u64_sum = input.u64 + (CAST::<U64>(2)), f32_sum = input.f32 + (CAST::<F32>(1.5)), \
+             f32_text = CAST::<STRING>(input.f32)",
         )
         .expect("must parse");
         let schema = schema(vec![
@@ -8084,9 +8333,10 @@ mod tests {
     #[test]
     fn executes_numeric_binary_dispatch_for_all_scalar_widths() {
         let parsed = parse_program(
-            "SET u8_eq = input.u8 = (5 AS U8), u16_sum = input.u16 + (2 AS U16), i16_rem = \
-             input.i16 % (4 AS I16), i32_gte = input.i32 >= (9 AS I32), u32_product = input.u32 * \
-             (3 AS U32), u64_lt = input.u64 < (20 AS U64), f32_lte = input.f32 <= (1.5 AS F32)",
+            "SET u8_eq = input.u8 = (CAST::<U8>(5)), u16_sum = input.u16 + (CAST::<U16>(2)), \
+             i16_rem = input.i16 % (CAST::<I16>(4)), i32_gte = input.i32 >= (CAST::<I32>(9)), \
+             u32_product = input.u32 * (CAST::<U32>(3)), u64_lt = input.u64 < (CAST::<U64>(20)), \
+             f32_lte = input.f32 <= (CAST::<F32>(1.5))",
         )
         .expect("must parse");
         let schema = schema(vec![
@@ -8345,8 +8595,8 @@ mod tests {
             &parsed,
             schema.clone(),
             vec![
-                Field::new("equal", DataType::Boolean, true),
-                Field::new("nullified", DataType::Boolean, true),
+                Field::new("equal", DataType::Boolean, false),
+                Field::new("nullified", DataType::Boolean, false),
             ],
         );
         let batch = TypedBatch::try_new(
@@ -8357,12 +8607,16 @@ mod tests {
                     Some(0.0),
                     Some(1.5),
                     None,
+                    None,
+                    Some(1.5),
                 ])),
                 TypedArray::Float64(Float64Array::from(vec![
                     Some(f64::NAN),
                     Some(-0.0),
                     Some(1.5),
                     Some(1.5),
+                    None,
+                    None,
                 ])),
             ],
         )
@@ -8377,17 +8631,14 @@ mod tests {
             panic!("nullified must be Boolean");
         };
 
-        // `nullif` nulls its first argument exactly where `=` holds. NaN equals nothing, including
-        // itself, and `0.0` equals `-0.0`.
-        assert!(!equal.value(0));
-        assert!(!nullified.value(0));
-        assert!(equal.value(1));
-        assert!(nullified.value(1));
-        assert!(equal.value(2));
-        assert!(nullified.value(2));
-        // A null operand makes the comparison null and leaves the already-null value in place.
-        assert!(equal.is_null(3));
-        assert!(nullified.value(3));
+        assert_eq!(
+            equal,
+            &BooleanArray::from(vec![false, true, true, false, true, false])
+        );
+        assert_eq!(
+            nullified,
+            &BooleanArray::from(vec![false, true, true, true, true, false])
+        );
     }
 
     #[test]
@@ -8674,7 +8925,7 @@ mod tests {
     #[test]
     fn count_sized_text_in_an_unselected_arm_neither_allocates_nor_fails() {
         let parsed = parse_program(
-            "SET guarded = CASE WHEN input.count < (10 AS U64) THEN repeat(input.text, \
+            "SET guarded = CASE WHEN input.count < (CAST::<U64>(10)) THEN repeat(input.text, \
              input.count) ELSE 'skipped' END",
         )
         .expect("must parse");
@@ -8812,9 +9063,10 @@ mod tests {
     #[test]
     fn executes_datetime_comparisons_and_casts() {
         let parsed = parse_program(
-            "SET occurred_text = input.occurred_at AS STRING, occurred_roundtrip = \
-             (input.occurred_at AS STRING) AS DATETIME, occurred_nanos = input.occurred_at AS \
-             INT64 WHERE input.occurred_at > ('2026-04-07T00:00:00Z' AS DATETIME)",
+            "SET occurred_text = CAST::<STRING>(input.occurred_at), occurred_roundtrip = \
+             PARSE::<DATETIME>(CAST::<STRING>(input.occurred_at)), occurred_nanos = \
+             CAST::<I64>(input.occurred_at) WHERE input.occurred_at > \
+             (PARSE::<DATETIME>('2026-04-07T00:00:00Z'))",
         )
         .expect("must parse");
         let schema = schema(vec![Field::new(
@@ -9775,16 +10027,16 @@ mod tests {
         // The literal program pairs every operand with a literal, a null constant, a cast
         // literal or a constant call; the column program carries the same value in a column.
         let literal_program = parse_program(
-            "SET i64_sum = input.i64 + 3, i64_greater = input.i64 > 3, i32_sum = input.i32 + (3 \
-             AS I32), i32_less = input.i32 < (3 AS I32), f64_product = input.f64 * 1.5, f64_equal \
-             = input.f64 = 1.5, f32_sum = input.f32 + (1.5 AS F32), text_equal = input.text = \
-             'b', flag_equal = input.flag = true, at_later = input.at > from_unix('second', 100), \
-             null_sum = input.i64 + nullif(3, 3), padded = lpad(input.text, 3, '*'), tagged = \
-             concat(input.text, '-', 'x'), has_b = contains(input.text, 'b'), fallback = \
-             coalesce(input.text, 'none'), split = split_part(input.text, 'b', 1), replaced = \
-             replace(input.text, 'b', 'c'), position = strpos(input.text, 'b'), translated = \
-             translate(input.text, 'ab', 'xy'), chosen = CASE WHEN input.flag THEN 'yes' ELSE \
-             'no' END, nulled = nullif(input.i64, 3)",
+            "SET i64_sum = input.i64 + 3, i64_greater = input.i64 > 3, i32_sum = input.i32 + \
+             (CAST::<I32>(3)), i32_less = input.i32 < (CAST::<I32>(3)), f64_product = input.f64 * \
+             1.5, f64_equal = input.f64 = 1.5, f32_sum = input.f32 + (CAST::<F32>(1.5)), \
+             text_equal = input.text = 'b', flag_equal = input.flag = true, at_later = input.at > \
+             from_unix('second', 100), null_sum = input.i64 + nullif(3, 3), padded = \
+             lpad(input.text, 3, '*'), tagged = concat(input.text, '-', 'x'), has_b = \
+             contains(input.text, 'b'), fallback = coalesce(input.text, 'none'), split = \
+             split_part(input.text, 'b', 1), replaced = replace(input.text, 'b', 'c'), position = \
+             strpos(input.text, 'b'), translated = translate(input.text, 'ab', 'xy'), chosen = \
+             CASE WHEN input.flag THEN 'yes' ELSE 'no' END, nulled = nullif(input.i64, 3)",
         )
         .expect("must parse");
         let column_program = parse_program(
@@ -10383,6 +10635,9 @@ mod conversion_tests;
 #[cfg(test)]
 #[path = "runtime_datetime_tests.rs"]
 mod datetime_tests;
+#[cfg(test)]
+#[path = "runtime_decimal_tests.rs"]
+mod decimal_tests;
 #[cfg(test)]
 #[path = "runtime_duration_tests.rs"]
 mod duration_tests;

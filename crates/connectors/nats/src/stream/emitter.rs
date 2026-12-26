@@ -40,8 +40,9 @@
     nervix::host_services(
         executor,
         cancellation,
-        reason = "the NATS stream emitter runs its client's credential work on its node's bounded \
-                  executor and stops its instance on a receive-limit failure"
+        reason = "the NATS stream emitter runs its client's credential work and the look at its \
+                  refused TLS files on its node's bounded executor, and stops its instance on a \
+                  receive-limit failure"
     )
 )]
 
@@ -73,9 +74,9 @@ use nervix_connector::{
     RejectedEmitterMember,
 };
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalErrorCode, ExternalResponseCode,
-    NATS_MAX_PAYLOAD_EXCEEDED, NATS_NO_RESPONDERS, NATS_STREAM_EMITTER_CODES,
-    NatsPublishSubjectName, NatsStreamName,
+    ClientConfigEntry, ConnectorKind, ConnectorOutcome, EmitterEntityCapabilities,
+    ExternalErrorCode, ExternalResponseCode, NATS_MAX_PAYLOAD_EXCEEDED, NATS_NO_RESPONDERS,
+    NATS_STREAM_EMITTER_CODES, NatsPublishSubjectName, NatsStreamName,
 };
 use nervix_primitives::time::Instant;
 use thiserror::Error;
@@ -176,7 +177,8 @@ impl NatsStreamEmitter {
         config: NatsStreamEmitterConfig,
         host: EmitterHost,
     ) -> EmitterStartResult<Self> {
-        let (refusals, refused) = NatsRefusals::channel(Self::KIND.external_outcomes());
+        let (refusals, refused) =
+            NatsRefusals::channel(EmitterEntityCapabilities::external_outcomes_of(Self::KIND));
         let prepared = NatsSubjectEmitter::prepare_client(
             &host.executor(),
             &config.config,
@@ -602,6 +604,11 @@ impl NatsStreamEmitter {
     }
 }
 
+impl nervix_connector::ConnectorDeclarations for NatsStreamEmitter {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_connector_nats_declarations::NatsDeclarations::DEFINED_NAMES;
+}
+
 impl nervix_connector::EmitterConnector for NatsStreamEmitter {
     const KIND: nervix_models::EmitterEntityKind = Self::KIND;
     type Plan = NatsStreamEmitterConfig;
@@ -661,8 +668,9 @@ mod tests {
                 value: "1048576".into(),
             },
         ];
-        let (refusals, refused) =
-            NatsRefusals::channel(NatsStreamEmitter::KIND.external_outcomes());
+        let (refusals, refused) = NatsRefusals::channel(
+            EmitterEntityCapabilities::external_outcomes_of(NatsStreamEmitter::KIND),
+        );
         let prepared = NatsSubjectEmitter::prepare_client(
             &nervix_execution::Executor::default(),
             &config,

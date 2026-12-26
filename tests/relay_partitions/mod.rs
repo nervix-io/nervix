@@ -4,13 +4,14 @@
 //!
 //! - **Owns.** Reading the partition units of a relay from `SHOW CLUSTER STATUS`, where each
 //!   partition is scheduled with its own owner, the partition and owner `DESCRIBE RELAY … WHERE`
-//!   reports for a key, order checks that hold within each key while partitions interleave, and the
-//!   scenario control of one partition owner's fan-out.
+//!   reports for a key, order checks that hold within each key while partitions interleave, the
+//!   destination partition each key reaches an observed broker through, and the scenario control
+//!   of the fan-out of one partition owner or of a range of them.
 //! - **Depends on.** The public client, the in-process cluster's status reads, the observed broker
 //!   and the testing fault injection.
 //! - **Must not know.** How the scheduler places a partition or how the runtime routes a key.
 
-use std::collections::VecDeque;
+use std::collections::{VecDeque, btree_map::Entry};
 
 use super::*;
 
@@ -148,12 +149,12 @@ fn ordered_fragments_by_key(
 }
 
 /// Matches one received payload against the next expected payload of its key, failing when it
-/// belongs to no expected key or arrives out of its key's order.
+/// belongs to no expected key or arrives out of its key's order, and returns that key.
 fn accept_keyed_payload(
     remaining: &mut BTreeMap<String, VecDeque<KeyedFragments>>,
     payload: &str,
     observed: &[String],
-) {
+) -> String {
     let keys = remaining
         .keys()
         .filter(|key| payload.contains(key.as_str()))
@@ -182,6 +183,7 @@ fn accept_keyed_payload(
     if expected.is_empty() {
         remaining.remove(key);
     }
+    next.key
 }
 
 #[then(expr = "the last cluster status lists {int} partitions of relay {string}")]
@@ -511,6 +513,86 @@ async fn then_within_duration_the_broker_keeps_each_key_in_order(
     }
 }
 
+/// Each key's payloads in the docstring's order, every payload of one key from the destination
+/// partition its first payload arrived in. A broker merges its partitions into one stream in no
+/// order of its own, so the order of a key holds only where the destination keeps the key in one
+/// partition.
+#[then(
+    expr = "within {string} the observed broker receives payloads keeping the order of each key \
+            in one destination partition"
+)]
+async fn then_within_duration_the_broker_keeps_each_key_in_order_in_one_destination_partition(
+    world: &mut ScenarioWorld,
+    duration: String,
+    #[step] step: &Step,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let mut remaining = ordered_fragments_by_key(world, step);
+    let deadline = Instant::now() + duration;
+    let mut observed = Vec::new();
+    let mut partitions = BTreeMap::<String, i32>::new();
+    while !remaining.is_empty() {
+        nervix_primitives::task::consume_budget().await;
+        let now = Instant::now();
+        assert!(
+            now < deadline,
+            "timed out waiting for broker payloads; still expected {:?}, observed {observed:?}",
+            remaining.keys().collect::<Vec<_>>()
+        );
+        let wait = deadline.saturating_duration_since(now);
+        let Some(message) = world
+            .broker_observer
+            .as_mut()
+            .expect("a broker observer must exist before assertion")
+            .try_next_message(wait)
+            .await
+            .expect("failed while waiting for broker payloads")
+        else {
+            continue;
+        };
+        let Some(partition) = message.partition else {
+            panic!(
+                "the observed broker names no destination partition for payload {:?}",
+                message.payload
+            );
+        };
+        let key = accept_keyed_payload(&mut remaining, &message.payload, &observed);
+        observed.push(format!("{} in partition {partition}", message.payload));
+        match partitions.entry(key) {
+            Entry::Vacant(first) => {
+                first.insert(partition);
+            }
+            Entry::Occupied(first) => assert_eq!(
+                *first.get(),
+                partition,
+                "every payload of key {:?} must arrive in its first payload's destination \
+                 partition; observed {observed:?}",
+                first.key()
+            ),
+        }
+    }
+    world.last_key_destination_partitions = partitions;
+}
+
+#[then(
+    expr = "the keys the observed broker received came from at least {int} destination partitions"
+)]
+fn then_received_keys_came_from_at_least_destination_partitions(
+    world: &mut ScenarioWorld,
+    least: usize,
+) {
+    let partitions = world
+        .last_key_destination_partitions
+        .values()
+        .collect::<BTreeSet<_>>();
+    assert!(
+        partitions.len() >= least,
+        "the received keys must come from at least {least} destination partitions; each key came \
+         from {:?}",
+        world.last_key_destination_partitions
+    );
+}
+
 #[given(
     expr = "relay owner fan-out of partition {int} of relay {string} in domain {string} is paused \
             before dispatch"
@@ -530,6 +612,29 @@ async fn relay_partition_owner_fanout_is_paused(
     world
         .fault_injection
         .pause_owner_relay_partition_fanout(&domain, &relay, partition);
+}
+
+/// Pauses the owners of a range of the relay's partitions, both ends included, as the step above
+/// does one by one. A count change that adds many partitions has its new relay partitions held this
+/// way before they exist.
+#[when(
+    expr = "relay owner fan-out of partitions {int} to {int} of relay {string} in domain {string} \
+            is paused before dispatch"
+)]
+async fn when_relay_partitions_owner_fanout_is_paused(
+    world: &mut ScenarioWorld,
+    first: u32,
+    last: u32,
+    relay: String,
+    domain: String,
+) {
+    let relay = expand_placeholders(world, &relay);
+    let domain = expand_placeholders(world, &domain);
+    for partition in first..=last {
+        world
+            .fault_injection
+            .pause_owner_relay_partition_fanout(&domain, &relay, partition);
+    }
 }
 
 #[then(
@@ -574,4 +679,26 @@ async fn when_relay_partition_owner_fanout_pause_is_released(
     world
         .fault_injection
         .release_owner_relay_partition_fanout_pause(&domain, &relay, partition);
+}
+
+/// Releases the pauses of a range of the relay's partitions, both ends included, whether or not
+/// their owners reached them.
+#[when(
+    expr = "the relay owner fan-out pauses of partitions {int} to {int} of relay {string} in \
+            domain {string} are released"
+)]
+async fn when_relay_partitions_owner_fanout_pauses_are_released(
+    world: &mut ScenarioWorld,
+    first: u32,
+    last: u32,
+    relay: String,
+    domain: String,
+) {
+    let relay = expand_placeholders(world, &relay);
+    let domain = expand_placeholders(world, &domain);
+    for partition in first..=last {
+        world
+            .fault_injection
+            .release_owner_relay_partition_fanout_pause(&domain, &relay, partition);
+    }
 }

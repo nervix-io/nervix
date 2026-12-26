@@ -13,7 +13,7 @@
 use arrow_buffer::BooleanBufferBuilder;
 use error_stack::ResultExt as _;
 use nervix_connector::{PropertyValue, TypedRecordHeader};
-use nervix_models::HeaderValues;
+use nervix_models::{DecimalType, DecimalValue, HeaderValues};
 
 use super::*;
 
@@ -128,8 +128,7 @@ pub(super) async fn evaluate_filter_map_on_batch(
             found: metadata.len(),
         }));
     }
-    // Every acknowledgement the program run carries is empty, so a failure that ends the run
-    // resolves nothing and only its report is kept.
+    // The records carry no acknowledgement, so the run has none to keep alive.
     let executed = execute_filter_map_program_on_batch(
         ProgramRun {
             executor,
@@ -144,11 +143,10 @@ pub(super) async fn evaluate_filter_map_on_batch(
             side_inputs,
             ingest_metadata: filter_map_metadata,
         },
-        (0..row_count).map(|_| AckSet::empty()).collect(),
+        &[],
         None,
     )
-    .await
-    .map_err(|failure| failure.error)?;
+    .await?;
     if executed.selected_rows.len() != executed.batch.row_count() {
         return Err(Report::new(PlannedGeneralError::SelectedRowCount {
             operation,
@@ -253,8 +251,7 @@ pub(super) fn expression_reads_sensitive_source(
             ) && sensitivity.is_sensitive(reference.field.as_str())
         }
         nervix_models::Expression::Unary { expression, .. }
-        | nervix_models::Expression::Cast { expression, .. }
-        | nervix_models::Expression::TryCast { expression, .. }
+        | nervix_models::Expression::Conversion { expression, .. }
         | nervix_models::Expression::JsonValue {
             document: expression,
             ..
@@ -274,6 +271,7 @@ pub(super) fn expression_reads_sensitive_source(
         nervix_models::Expression::Call {
             function,
             arguments,
+            ..
         } => {
             !function.as_str().eq_ignore_ascii_case("leak_sensitive")
                 && arguments
@@ -643,6 +641,7 @@ fn acknowledge_dropped_rows(selection: &nervix_vm::RowSelection, acks: &mut [Ack
     }
 }
 
+/// What an emitter's route built of the rows it kept, and the errors of the rows it rejected.
 pub(super) struct EmitterFilterMapPlan {
     pub(super) batch: Option<RelayRecordBatch>,
     pub(super) headers: Option<Vec<EmitterHeaders>>,
@@ -650,29 +649,17 @@ pub(super) struct EmitterFilterMapPlan {
     pub(super) message_errors: Vec<PlannedMessageError>,
 }
 
-#[cfg_attr(
-    nervix_lint,
-    nervix::dispatch(
-        reason = "the VM iterator maps selected output rows to the admitted input batch"
-    )
-)]
-pub(super) async fn plan_emitter_filter_map_batch(
-    executor: &Executor,
-    ack_timing: &SharedRemoteAckTiming,
-    emitter: &EmitterName,
+/// Runs an emitter's route over `input`, which it only borrows. It resolves none of the batch's
+/// acknowledgements, so an emitter whose drop ends the run at any of its waits still holds every
+/// share of the batch.
+pub(super) async fn execute_emitter_filter_map(
+    run: ProgramRun<'_>,
     program: &CompiledEmitterFilterMapProgram,
-    mut input: RelayRecordBatch,
-    execution_now: Timestamp,
+    input: &RelayRecordBatch,
     side_inputs: &HashMap<String, RuntimeValue>,
-) -> Result<EmitterFilterMapPlan, PlannedGeneralFailure> {
-    let operation = MessageErrorOperation::Set;
-    let acks = std::mem::take(&mut input.acks);
-    let body_result = execute_filter_map_program_on_batch(
-        ProgramRun {
-            executor,
-            now: execution_now,
-            ack_timing,
-        },
+) -> PlannedGeneralResult<ExecutedFilterMap> {
+    execute_filter_map_program_on_batch(
+        run,
         &program.body,
         FilterMapBatchInputs {
             carrier: &input.batch,
@@ -681,11 +668,31 @@ pub(super) async fn plan_emitter_filter_map_batch(
             side_inputs,
             ingest_metadata: None,
         },
-        acks,
+        &input.acks,
         None,
     )
-    .await?;
-    let mut acks = body_result.acks;
+    .await
+}
+
+/// Resolves what an emitter's route decided for `input`: acknowledges the rows it dropped, and
+/// splits the rest into the batch of the rows it kept and the message errors of the rows it
+/// rejected, each holding its row's acknowledgement.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the VM iterator maps selected output rows to the admitted input batch"
+    )
+)]
+pub(super) fn settle_emitter_filter_map(
+    emitter: &EmitterName,
+    program: &CompiledEmitterFilterMapProgram,
+    mut input: RelayRecordBatch,
+    body_result: ExecutedFilterMap,
+    execution_now: Timestamp,
+    side_inputs: &HashMap<String, RuntimeValue>,
+) -> Result<EmitterFilterMapPlan, PlannedGeneralFailure> {
+    let operation = MessageErrorOperation::Set;
+    let mut acks = std::mem::take(&mut input.acks);
     let state_snapshot = relay_state_snapshot_from_side_inputs(side_inputs);
 
     acknowledge_dropped_rows(&body_result.selected_rows, &mut acks);
@@ -868,7 +875,6 @@ pub(super) struct ExecutedFilterMap {
     pub(super) batch: VmTypedBatch,
     pub(super) selected_rows: nervix_vm::RowSelection,
     pub(super) invocations: Vec<nervix_vm::FunctionInvocation>,
-    pub(super) acks: Vec<AckSet>,
 }
 
 pub(super) struct VmUninitializedInput {
@@ -892,13 +898,13 @@ pub(super) async fn execute_prepared_filter_map(
     run: ProgramRun<'_>,
     program: &CompiledProgramWithMaterializedInterest,
     vm_batch: VmTypedBatch,
-    acks: Vec<AckSet>,
+    acks: &[AckSet],
     injector: Option<Arc<Box<dyn VmFunctionInjector>>>,
-) -> Result<ExecutedFilterMap, PlannedGeneralFailure> {
-    let result = match run
+) -> PlannedGeneralResult<ExecutedFilterMap> {
+    let result = run
         .ack_timing
         .keep_alive_while_pending(
-            acks.as_slice(),
+            acks,
             execute_program_with_selection_in_context(
                 run.executor,
                 &program.compiled,
@@ -910,20 +916,13 @@ pub(super) async fn execute_prepared_filter_map(
             ),
         )
         .await
-    {
-        Ok(result) => result,
-        Err(error) => {
-            let error = error.change_context(PlannedGeneralError::Execute {
-                operation: MessageErrorOperation::Set,
-            });
-            return Err(PlannedGeneralFailure::new(error, acks));
-        }
-    };
+        .change_context(PlannedGeneralError::Execute {
+            operation: MessageErrorOperation::Set,
+        })?;
     Ok(ExecutedFilterMap {
         batch: result.batch,
         selected_rows: result.selected_rows,
         invocations: result.invocations,
-        acks,
     })
 }
 
@@ -935,6 +934,9 @@ pub(super) struct FilterMapBatchInputs<'a> {
     pub(super) ingest_metadata: Option<&'a IngestFilterMapMetadata>,
 }
 
+/// Runs `program` over the rows `inputs` names, keeping `acks`, the acknowledgements of those rows,
+/// alive while it waits for a worker or for memory. It resolves none of them, whether it succeeds
+/// or fails.
 #[cfg_attr(
     nervix_lint,
     nervix::dispatch(
@@ -946,14 +948,14 @@ pub(super) async fn execute_filter_map_program_on_batch(
     run: ProgramRun<'_>,
     program: &CompiledProgramWithMaterializedInterest,
     inputs: FilterMapBatchInputs<'_>,
-    acks: Vec<AckSet>,
+    acks: &[AckSet],
     mut shared: Option<&mut SharedBatchColumns>,
-) -> Result<ExecutedFilterMap, PlannedGeneralFailure> {
+) -> PlannedGeneralResult<ExecutedFilterMap> {
     let operation = MessageErrorOperation::Set;
-    let lookup_columns = match run
+    let lookup_columns = run
         .ack_timing
         .keep_alive_while_pending(
-            acks.as_slice(),
+            acks,
             compute_lookup_hash_map_columns(
                 run.executor,
                 program,
@@ -963,13 +965,7 @@ pub(super) async fn execute_filter_map_program_on_batch(
             ),
         )
         .await
-    {
-        Ok(columns) => columns,
-        Err(error) => {
-            let error = error.change_context(PlannedGeneralError::PrepareLookups { operation });
-            return Err(PlannedGeneralFailure::new(error, acks));
-        }
-    };
+        .change_context(PlannedGeneralError::PrepareLookups { operation })?;
     let uninitialized_fields = match program.output_namespace_input {
         OutputNamespaceInput::Uninitialized => program
             .compiled
@@ -984,7 +980,7 @@ pub(super) async fn execute_filter_map_program_on_batch(
     let uninitialized = (!uninitialized_fields.is_empty()).then_some(VmUninitializedInput {
         fields: uninitialized_fields,
     });
-    let vm_batch = match project_vm_input_batch(
+    let vm_batch = project_vm_input_batch(
         &program.compiled.input_schema,
         &VmInputProjectionSources {
             carrier: inputs.carrier,
@@ -997,13 +993,8 @@ pub(super) async fn execute_filter_map_program_on_batch(
             uninitialized: uninitialized.as_ref(),
         },
         shared.as_mut().map(|shared| &mut shared.inputs),
-    ) {
-        Ok(vm_batch) => vm_batch,
-        Err(error) => {
-            let error = error.change_context(PlannedGeneralError::PrepareInput { operation });
-            return Err(PlannedGeneralFailure::new(error, acks));
-        }
-    };
+    )
+    .change_context(PlannedGeneralError::PrepareInput { operation })?;
     execute_prepared_filter_map(
         ProgramRun {
             executor: run.executor,
@@ -1360,9 +1351,12 @@ fn typed_emitter_headers(
             VmTypedArray::Datetime(values) => {
                 PropertyValue::Datetime(Timestamp::from_unix_nanos(non_null!(values)))
             }
+            // The registry refuses a header write of any of these types before the commit.
             VmTypedArray::Float32(_)
             | VmTypedArray::Float64(_)
             | VmTypedArray::Duration(_)
+            | VmTypedArray::Decimal128(_)
+            | VmTypedArray::Decimal256(_)
             | VmTypedArray::Generic(_)
             | VmTypedArray::Uninitialized { .. } => {
                 return Err(Report::new(EmitterHeaderError::ArgumentTypes));
@@ -1562,6 +1556,68 @@ pub(super) fn append_filter_map_duration(
     }
 }
 
+/// Appends a decimal to a decimal column of `data_type`, refusing a value of other digits, which
+/// is no value of the column's type.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow builders own their generic data access effects, and `unscaled` \
+                  only reads the value's unscaled integer"
+    )
+)]
+fn append_filter_map_decimal<B>(
+    builder: &mut dyn ArrayBuilder,
+    data_type: &ArrowDataType,
+    value: Option<&RuntimeValue>,
+    field: &arrow_schema::Field,
+    unscaled: impl FnOnce(&DecimalValue) -> Option<B::Native>,
+) -> error_stack::Result<(), RuntimeSchemaError>
+where
+    B: arrow_array::types::DecimalType,
+{
+    let builder = builder
+        .as_any_mut()
+        .downcast_mut::<arrow_array::builder::PrimitiveBuilder<B>>()
+        .ok_or_else(|| {
+            Report::new(RuntimeSchemaError::ArrowBuilderTypeMismatch {
+                field: field.name().clone(),
+                expected: data_type.clone(),
+            })
+        })?;
+    let location = || RuntimeValueLocation::VmInputField {
+        field: field.name().clone(),
+        elements: Vec::new(),
+    };
+    let Some(expected) = DecimalType::of_arrow(data_type) else {
+        return Err(Report::new(RuntimeSchemaError::UnsupportedArrowType {
+            data_type: data_type.clone(),
+        }));
+    };
+    match value {
+        None => {
+            builder.append_null();
+            Ok(())
+        }
+        Some(RuntimeValue::Decimal(value)) if DecimalType::from(value.digits()) == expected => {
+            match unscaled(value) {
+                Some(unscaled) => {
+                    builder.append_value(unscaled);
+                    Ok(())
+                }
+                None => Err(Report::new(RuntimeSchemaError::RuntimeValueOutOfRange {
+                    location: location(),
+                    expected: ParseAsType::Decimal(expected),
+                })),
+            }
+        }
+        Some(value) => Err(Report::new(RuntimeSchemaError::RuntimeValueTypeMismatch {
+            location: location(),
+            expected: ParseAsType::Decimal(expected),
+            found: value.kind(),
+        })),
+    }
+}
+
 #[cfg_attr(
     nervix_lint,
     nervix::dispatch(
@@ -1616,6 +1672,16 @@ pub(super) fn append_filter_map_nested_value(
         ArrowDataType::Duration(arrow_schema::TimeUnit::Nanosecond) => {
             append_primitive!(DurationNanosecondBuilder, append_filter_map_duration)
         }
+        ArrowDataType::Decimal128(_, _) => append_filter_map_decimal::<
+            arrow_array::types::Decimal128Type,
+        >(builder, data_type, value, field, |value| {
+            value.unscaled_i128()
+        }),
+        ArrowDataType::Decimal256(_, _) => append_filter_map_decimal::<
+            arrow_array::types::Decimal256Type,
+        >(builder, data_type, value, field, |value| {
+            Some(value.unscaled())
+        }),
         ArrowDataType::List(element) => {
             let builder = builder
                 .as_any_mut()

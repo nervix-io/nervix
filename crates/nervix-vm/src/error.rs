@@ -6,10 +6,12 @@ use strum::IntoStaticStr;
 use thiserror::Error;
 
 use crate::{
+    cast::ConversionKind,
+    conversion::ConversionFailure,
     datetime::{UnreadableText, Zone},
     extremum::ClampBoundsDefect,
     ip_address::{IpFamily, NetworkDefect},
-    ir::{RegisterRef, RegisterType},
+    ir::RegisterRef,
     json::JsonDefect,
     list_statistics::FloatListStatistic,
     program::Span,
@@ -61,6 +63,11 @@ pub enum SideErrorReason {
     IntegerOverflow(IntegerOperation),
     #[error("integer {0} by zero")]
     DivisionByZero(DivisionOperation),
+    /// A decimal operation whose result has more digits than its type holds.
+    #[error("decimal {0} overflowed")]
+    DecimalOverflow(DecimalOperation),
+    #[error("decimal {0} by zero")]
+    DecimalDivisionByZero(DivisionOperation),
     #[error("integer {0} by a negative count")]
     NegativeShiftCount(ShiftOperation),
     #[error("{0} produced a non-finite result")]
@@ -68,15 +75,20 @@ pub enum SideErrorReason {
     /// A statistic over one list whose list holds a value that is not finite.
     #[error("{0} input contains a non-finite element")]
     NonFiniteListElement(FloatListStatistic),
-    #[error("cannot cast value to {target}")]
-    CastFailed { target: RegisterType },
-    /// A list element that the conversion of its type cannot convert, which fails its whole list,
-    /// since a list holds no null element.
-    #[error("cannot cast list element to {target}")]
-    ListElementCastFailed { target: RegisterType },
+    /// A value a `CAST` or `PARSE` did not convert, or a list element whose failure fails its whole
+    /// list, with the value where the operand discloses it.
+    #[error("{0}")]
+    Conversion(ConversionFailure),
     /// A `VEC` converted to an `ARRAY` whose length it does not hold.
-    #[error("cannot cast a list of length {found} to an ARRAY of length {expected}")]
-    ListCastLengthMismatch { expected: usize, found: usize },
+    #[error(
+        "{} list of length {found} does not fit an ARRAY of length {expected}",
+        .operation.plexus_name()
+    )]
+    ListCastLengthMismatch {
+        operation: ConversionKind,
+        expected: usize,
+        found: usize,
+    },
     #[error("invalid regular expression: {0}")]
     InvalidRegularExpression(regex::Error),
     /// A datetime builtin whose result lies outside the signed Unix-nanosecond range.
@@ -162,6 +174,7 @@ impl SideErrorReason {
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::IntegerOverflow(_)
+            | Self::DecimalOverflow(_)
             | Self::DatetimeOutOfRange(_)
             | Self::DateDiffOverflow
             | Self::DurationOutOfRange(_)
@@ -170,7 +183,7 @@ impl SideErrorReason {
             | Self::BytesTooLong(_)
             | Self::QueryValuesTooLong
             | Self::UuidTimeBeforeEpoch => ErrorCode::Overflow,
-            Self::DivisionByZero(_) => ErrorCode::DivisionByZero,
+            Self::DivisionByZero(_) | Self::DecimalDivisionByZero(_) => ErrorCode::DivisionByZero,
             Self::NegativeShiftCount(_)
             | Self::NonFiniteResult(_)
             | Self::NonFiniteListElement(_)
@@ -186,8 +199,7 @@ impl SideErrorReason {
             | Self::InvalidIpNetwork(_) => ErrorCode::InvalidArgument,
             Self::InvalidBytesEncoding(_)
             | Self::InvalidUtf8Bytes
-            | Self::CastFailed { .. }
-            | Self::ListElementCastFailed { .. }
+            | Self::Conversion(_)
             | Self::ListCastLengthMismatch { .. }
             | Self::UnreadableDatetime(_)
             | Self::UnreadableIpAddress
@@ -220,9 +232,34 @@ pub enum IntegerOperation {
     Dot,
     #[strum(to_string = "left shift")]
     LeftShift,
-    /// `round` with a negative number of digits, which rounds to a multiple of a power of ten.
+    /// `round` or `round_half_even` with a negative number of digits, which rounds to a multiple of
+    /// a power of ten.
     #[strum(to_string = "rounding")]
     Rounding,
+}
+
+/// A decimal operation whose result can have more digits than its type holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+pub enum DecimalOperation {
+    #[strum(to_string = "addition")]
+    Addition,
+    #[strum(to_string = "subtraction")]
+    Subtraction,
+    #[strum(to_string = "multiplication")]
+    Multiplication,
+    #[strum(to_string = "division")]
+    Division,
+    #[strum(to_string = "ceil")]
+    Ceil,
+    #[strum(to_string = "floor")]
+    Floor,
+    #[strum(to_string = "round")]
+    Round,
+    #[strum(to_string = "round_half_even")]
+    RoundHalfEven,
+    /// The sign of a value other than zero whose digits all come after the point.
+    #[strum(to_string = "sign")]
+    Sign,
 }
 
 /// An integer operation that shifts a value's bits by a count.
@@ -234,7 +271,7 @@ pub enum ShiftOperation {
     RightShift,
 }
 
-/// An integer operation that divides.
+/// An integer or decimal operation that divides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
 pub enum DivisionOperation {
     #[strum(to_string = "division")]
@@ -398,6 +435,8 @@ pub enum FloatOperation {
     Floor,
     #[strum(to_string = "round")]
     Round,
+    #[strum(to_string = "round_half_even")]
+    RoundHalfEven,
     #[strum(to_string = "trunc")]
     Trunc,
     #[strum(to_string = "sign")]
@@ -670,8 +709,8 @@ pub enum CompileErrorCode {
     MissingSet,
     NonConstantSetElement,
     NullForRequiredField,
-    NullSetElement,
     NullableHeaderArgument,
+    NumericLiteralOutOfRange,
     SensitiveLeak,
     TypeMismatch,
     UnknownFunction,
@@ -749,6 +788,13 @@ pub enum RuntimeError {
         operation: &'static str,
         actual: DataType,
     },
+    /// A total whose compiled result type its elements cannot return, which compilation refuses.
+    #[error("{operation} of {element:?} elements cannot return {result:?}")]
+    CollectionResultType {
+        operation: &'static str,
+        element: DataType,
+        result: DataType,
+    },
     #[error("{operation} exceeds {limit}")]
     CollectionTooLarge {
         operation: &'static str,
@@ -781,8 +827,6 @@ pub enum RuntimeError {
     UnsupportedColumnType { data_type: DataType },
     #[error("the node's bounded execution did not admit the program")]
     ExecutionNotAdmitted,
-    #[error("the program panicked on an executor worker")]
-    ExecutionPanicked,
     #[error("the caller stopped waiting for the program between two of its instructions")]
     ExecutionCancelled,
     #[error("function '{function}' requires caller-supplied values")]
@@ -809,6 +853,13 @@ pub enum RuntimeError {
     },
     #[error("injected function '{function}' failed: {message}")]
     InjectedFunctionFailed { function: String, message: String },
+    /// A conversion between two types no conversion joins, which validation refuses before any
+    /// program runs.
+    #[error("no conversion converts {value:?} to {target:?}")]
+    UnsupportedConversion { value: DataType, target: DataType },
+    /// A batch whose values written as text exceed the 2 GiB one STRING column holds.
+    #[error("CAST to STRING of {rows} messages exceeds the text one STRING column holds")]
+    ConvertedTextTooLarge { rows: usize },
     /// A batch whose formatted datetimes could exceed the 2 GiB of text one STRING column holds.
     #[error(
         "format_datetime values for {rows} messages of up to {longest} bytes each could exceed \
@@ -830,8 +881,9 @@ pub enum CollectionLimit {
 #[cfg(test)]
 mod tests {
     use super::{
-        DatetimeOperation, DivisionOperation, DurationOperation, ErrorCode, FloatOperation,
-        IntegerOperation, RowErrors, ShiftOperation, SideError, SideErrorReason, TextOperation,
+        DatetimeOperation, DecimalOperation, DivisionOperation, DurationOperation, ErrorCode,
+        FloatOperation, IntegerOperation, RowErrors, ShiftOperation, SideError, SideErrorReason,
+        TextOperation,
     };
     use crate::ir::RegisterType;
 
@@ -900,6 +952,42 @@ mod tests {
             assert_eq!(reason.code(), ErrorCode::DivisionByZero);
         }
 
+        let decimal_overflows = [
+            (DecimalOperation::Addition, "decimal addition overflowed"),
+            (
+                DecimalOperation::Subtraction,
+                "decimal subtraction overflowed",
+            ),
+            (
+                DecimalOperation::Multiplication,
+                "decimal multiplication overflowed",
+            ),
+            (DecimalOperation::Division, "decimal division overflowed"),
+            (DecimalOperation::Ceil, "decimal ceil overflowed"),
+            (DecimalOperation::Floor, "decimal floor overflowed"),
+            (DecimalOperation::Round, "decimal round overflowed"),
+            (
+                DecimalOperation::RoundHalfEven,
+                "decimal round_half_even overflowed",
+            ),
+            (DecimalOperation::Sign, "decimal sign overflowed"),
+        ];
+        for (operation, message) in decimal_overflows {
+            let reason = SideErrorReason::DecimalOverflow(operation);
+            assert_eq!(reason.to_string(), message);
+            assert_eq!(reason.code(), ErrorCode::Overflow);
+        }
+
+        let decimal_divisions = [
+            (DivisionOperation::Division, "decimal division by zero"),
+            (DivisionOperation::Remainder, "decimal remainder by zero"),
+        ];
+        for (operation, message) in decimal_divisions {
+            let reason = SideErrorReason::DecimalDivisionByZero(operation);
+            assert_eq!(reason.to_string(), message);
+            assert_eq!(reason.code(), ErrorCode::DivisionByZero);
+        }
+
         let negative_shift_counts = [
             (
                 ShiftOperation::LeftShift,
@@ -941,6 +1029,10 @@ mod tests {
             (FloatOperation::Ceil, "ceil produced a non-finite result"),
             (FloatOperation::Floor, "floor produced a non-finite result"),
             (FloatOperation::Round, "round produced a non-finite result"),
+            (
+                FloatOperation::RoundHalfEven,
+                "round_half_even produced a non-finite result",
+            ),
             (FloatOperation::Trunc, "trunc produced a non-finite result"),
             (FloatOperation::Sign, "sign produced a non-finite result"),
             (FloatOperation::Acos, "acos produced a non-finite result"),
@@ -1066,25 +1158,30 @@ mod tests {
             ErrorCode::Overflow
         );
 
-        let cast = SideErrorReason::CastFailed {
-            target: RegisterType::Int64,
-        };
-        assert_eq!(cast.to_string(), "cannot cast value to Int64");
+        let conversion = crate::conversion::convert_constant(
+            &crate::TypedArray::Int64(arrow_array::Int64Array::from(vec![300])),
+            RegisterType::UInt8,
+        )
+        .expect_err("300 does not fit U8");
+        let cast = SideErrorReason::Conversion(conversion.clone());
+        assert_eq!(cast.to_string(), "CAST number 300 does not fit U8");
         assert_eq!(cast.code(), ErrorCode::CastFailed);
 
-        let element = SideErrorReason::ListElementCastFailed {
-            target: RegisterType::Float32,
-        };
-        assert_eq!(element.to_string(), "cannot cast list element to Float32");
+        let element = SideErrorReason::Conversion(conversion.in_list());
+        assert_eq!(
+            element.to_string(),
+            "CAST list element: number 300 does not fit U8"
+        );
         assert_eq!(element.code(), ErrorCode::CastFailed);
 
         let length = SideErrorReason::ListCastLengthMismatch {
+            operation: crate::ConversionKind::Parse,
             expected: 64,
             found: 3,
         };
         assert_eq!(
             length.to_string(),
-            "cannot cast a list of length 3 to an ARRAY of length 64"
+            "PARSE list of length 3 does not fit an ARRAY of length 64"
         );
         assert_eq!(length.code(), ErrorCode::CastFailed);
 

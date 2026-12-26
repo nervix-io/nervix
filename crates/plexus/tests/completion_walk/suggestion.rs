@@ -24,6 +24,10 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     ("batch_size", "1000"),
     ("byte_size_literal", "1MiB"),
     ("completed_resource_version", "1"),
+    // A decimal's digits: drawn so the pair is declared, a scale no larger than the precision, so
+    // the walk reaches what follows the type rather than the refusal of its digits.
+    ("decimal_precision", "10"),
+    ("decimal_scale", "2"),
     ("instance_count", "2"),
     ("instance_index", "0"),
     ("integer_literal", "1"),
@@ -35,6 +39,7 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     // the ordering check rather than the branch it set out to reach.
     ("max_pool_size", "8"),
     ("max_requests", "2"),
+    ("max_series", "100"),
     ("min_pool_size", "1"),
     ("mqtt_qos", "1"),
     ("operation_number", "1"),
@@ -89,6 +94,8 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     ("otel_scope_name", "'nx/scope'"),
     ("otel_scope_version", "'1.0'"),
     ("placement_rank", "1"),
+    ("prometheus_metric_help", "'nx metric help'"),
+    ("prometheus_metric_name", "'nx_metric'"),
     ("pulsar_subscription", "'nx-subscription'"),
     ("pulsar_topic", "'nx-topic'"),
     ("rabbitmq_exchange", "'nx.exchange'"),
@@ -115,18 +122,16 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
 /// than one name. The expression grammar owns each body; the walker supplies one complete unit.
 const FREE_FORM_FILLERS: &[(&str, &str)] = &[
     ("assignment_target", "nx_out"),
-    ("correlate_expression", "left.nx_field = right.nx_field"),
     ("default_assignments", "nx_field = 1"),
-    ("deduplicate_on", "input.nx_field"),
     ("fifo_group_expression", "'nx_group'"),
     ("inherit_targets", "ALL"),
+    ("ref:inherit_field", "nx_field"),
     ("invocations", "nx_udf()"),
     ("node_selector_expression", "node.name = 'nx_node'"),
     ("ref:expression_invocation", "nx_udf()"),
     ("ref:expression_target", "nx_out = 1"),
     ("ref:expression_udf", "nx_udf()"),
     ("rate_limit_measure", "payload.bytes"),
-    ("reorder_by", "input.nx_field"),
     ("routing_key_expression", "input.nx_field"),
     ("set_assignments", "nx_out = 1"),
     ("string_expression", "'nx_value'"),
@@ -254,11 +259,16 @@ impl Materializer {
         label: &str,
         occurrence: usize,
     ) -> Result<Materialized, MaterializeError> {
-        if label == "label_key" {
+        if label == "label_key" || label == "prometheus_label_name" {
             return Ok(Materialized::verbatim(&format!(
                 "'{}'",
                 synthetic_name("label", occurrence)
             )));
+        }
+        if label == "http_status" {
+            // Each status an ON RESPONSE arm list names is a new one: a status named twice can
+            // never match the second time, and the arms refuse it.
+            return Ok(Materialized::verbatim(&(404 + occurrence).to_string()));
         }
         if let Some(filler) = self.literals.get(label) {
             return Ok(Materialized::verbatim(filler));

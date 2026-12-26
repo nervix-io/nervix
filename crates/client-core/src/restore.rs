@@ -60,6 +60,7 @@ use crate::{
     error::{ClientError, RequestKind},
     exchange::ExchangeEnd,
     outcome::{CommandOutcome, Routing},
+    poison::Poison,
     upload::{expand_user_path, upload_status_is_retryable},
 };
 
@@ -149,6 +150,35 @@ impl RestoreAttemptHistory {
             }
             _ => false,
         }
+    }
+
+    /// Interprets a reply against the earlier attempts that may already have admitted this restore.
+    fn resolve_reply(
+        &mut self,
+        reply: RestoreReply,
+        reference: &CommandExecutionReference,
+        archive_sent: bool,
+    ) -> error_stack::Result<CommandOutcome, ClientError> {
+        let outcome = match reply.disposition {
+            RestoreDisposition::Outcome(outcome) => CommandOutcome::from(*outcome),
+            RestoreDisposition::UploadFailed { failure, message } => {
+                if self.is_uncertain() {
+                    return Err(Report::new(ClientError::RestoreStreamRefused {
+                        failure,
+                        message,
+                    }));
+                }
+                CommandOutcome::restore_refused(reference.clone(), failure, message)
+            }
+        };
+        if self.cannot_settle(&outcome) {
+            return Err(Report::new(ClientError::LastUnresolvedAnswer {
+                disposition: outcome.disposition,
+                message: outcome.message,
+            }));
+        }
+        self.observe_outcome(&outcome, archive_sent);
+        Ok(outcome)
     }
 
     fn finish(
@@ -250,7 +280,9 @@ impl Client {
         let frame_timeout = self.inner.connector.request_timeout();
         let mut next_limits = None;
         let routing_attempts = self.inner.connector.capabilities().routing_attempts();
-        for attempt in 0..routing_attempts.get() {
+        let mut leadership_wait = self.inner.connector.retry_timeout();
+        let mut attempts = 0..routing_attempts.get();
+        while let Some(attempt) = attempts.next() {
             nervix_primitives::task::consume_budget().await;
             let start = RestoreStart {
                 request_id: RESTORE_REQUEST_ID,
@@ -270,12 +302,14 @@ impl Client {
                     ));
                 }
             };
-            let (channel, generation, session_limits) = {
+            let (channel, generation, session_limits, mut leadership) = {
                 let exchange = self.inner.exchange.lock().await;
+                let leadership = exchange.observe_leader_retry();
                 (
                     exchange.channel.clone(),
                     exchange.generation.clone(),
                     exchange.requests.limits,
+                    leadership,
                 )
             };
             let sent = RestoreStreamAttempt {
@@ -286,7 +320,11 @@ impl Client {
                 archive_bytes: total_bytes,
                 frame_timeout,
             }
-            .send(&self.inner.connector, on_progress.clone())
+            .send(
+                &self.inner.connector,
+                &self.inner.events.emitters.poison,
+                on_progress.clone(),
+            )
             .await;
             history.observe_attempt(&sent);
             let response = match sent.result {
@@ -341,33 +379,21 @@ impl Client {
             let reply = self
                 .validate_restore_reply(response.get_ref(), &generation, reference)
                 .await?;
-            let outcome = match reply.disposition {
-                RestoreDisposition::Outcome(outcome) => CommandOutcome::from(*outcome),
-                RestoreDisposition::UploadFailed { failure, message } => {
-                    if history.is_uncertain() {
-                        return Err(Report::new(ClientError::RestoreStreamRefused {
-                            failure,
-                            message,
-                        }));
-                    }
-                    CommandOutcome::restore_refused(reference.clone(), failure, message)
-                }
-            };
-            if history.cannot_settle(&outcome) {
-                return Err(Report::new(ClientError::LastUnresolvedAnswer {
-                    disposition: outcome.disposition,
-                    message: outcome.message,
-                }));
-            }
-            history.observe_outcome(&outcome, sent.archive_sent);
+            let outcome = history.resolve_reply(reply, reference, sent.archive_sent)?;
             match outcome.routing() {
                 Routing::Redirect(leader) => {
                     self.follow_leader(leader, RecoveryDeadline::RetryBudget)
                         .await?
                 }
-                Routing::AwaitElection | Routing::AwaitOutcome
-                    if self.await_retry(attempt, routing_attempts).await => {}
-                Routing::AwaitElection if history.is_uncertain() => {
+                Routing::AwaitLeader(cause)
+                    if leadership
+                        .resume_stream(self, &mut leadership_wait, cause)
+                        .await? =>
+                {
+                    attempts.start = attempt;
+                }
+                Routing::AwaitOutcome if self.await_retry(attempt, routing_attempts).await => {}
+                Routing::AwaitLeader(_) if history.is_uncertain() => {
                     return Err(Report::new(ClientError::RetryDeadline));
                 }
                 _ => return Ok(outcome),
@@ -524,11 +550,12 @@ impl RestoreStreamAttempt {
     async fn send(
         self,
         connector: &GrpcConnector,
+        poison: &Poison,
         on_progress: impl Fn(u64) + Send + Sync + 'static,
     ) -> RestoreAttemptResult {
         let archive_sent = Arc::new(RestoreHandover::new());
         let result = self
-            .send_with_progress(connector, on_progress, archive_sent.clone())
+            .send_with_progress(connector, poison, on_progress, archive_sent.clone())
             .await;
         RestoreAttemptResult {
             result,
@@ -539,6 +566,7 @@ impl RestoreStreamAttempt {
     async fn send_with_progress(
         self,
         connector: &GrpcConnector,
+        poison: &Poison,
         on_progress: impl Fn(u64) + Send + Sync + 'static,
         archive_sent: Arc<RestoreHandover>,
     ) -> Result<Response<VerifiedFrame<RestoreReplyFrame>>, AttemptFailure> {
@@ -579,7 +607,8 @@ impl RestoreStreamAttempt {
             .map_err(AttemptFailure::BoundsChanged)
         };
         let start = start.encode(&limits).map_err(AttemptFailure::Encode)?;
-        let feeder = nervix_primitives::task::spawn(
+        let feeder = poison.spawn(
+            "a restore's feeder",
             RestoreFeed {
                 start,
                 archive,

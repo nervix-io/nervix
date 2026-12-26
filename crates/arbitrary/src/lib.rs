@@ -30,6 +30,7 @@ mod client_io;
 mod cluster_parameters;
 mod codec;
 mod control;
+mod decimal;
 mod emitter;
 mod entity_labels;
 mod entropy;
@@ -46,6 +47,8 @@ mod processor;
 mod remote;
 mod route;
 mod schema;
+mod state_change;
+mod state_table;
 mod statement;
 mod stored;
 mod text;
@@ -81,6 +84,9 @@ pub enum Domain {
     /// one. Only the Plexus domain avoids the keywords Plexus refuses for a kind of name or at a
     /// position, such as `message` for a relay. The name properties cover the rest of the name rule
     /// on each name type directly.
+    ///
+    /// Neither domain holds an ordinary model input that is one `state` field and nothing else,
+    /// because that is the binding of a carried field.
     Vocabulary,
 }
 
@@ -113,7 +119,8 @@ impl<'bytes> Arbitrary<'bytes> {
 #[cfg(test)]
 mod tests {
     use nervix_models::{
-        EmitterEntityKind, IngestorEntityKind, NatsEmitterEntity, PostgresEmitterEntity,
+        EmitterEntityKind, Expression, FieldScope, IngestorEntityKind, NatsEmitterEntity,
+        PostgresEmitterEntity,
     };
     use strum::IntoEnumIterator as _;
 
@@ -151,8 +158,8 @@ mod tests {
                     let emitter = arbitrary.create_emitter_to(kind);
                     assert_eq!(emitter.connector.kind(), kind, "{domain:?}");
                     assert!(
-                        kind.capabilities()
-                            .accepts_publishing_mode_kind(emitter.connector.publishing().kind()),
+                        nervix_models::EmitterEntityCapabilities::of(kind)
+                            .accepts_publishing(emitter.connector.publishing()),
                         "{domain:?} {kind:?}"
                     );
                     assert_eq!(
@@ -166,8 +173,7 @@ mod tests {
                                 .connector
                                 .publishing()
                                 .retry_policy()
-                                .lost_in_flight
-                                .is_some(),
+                                .is_some_and(|policy| policy.lost_in_flight.is_some()),
                             "a current NATS SUBJECT emitter must write its action: {domain:?}"
                         );
                     }
@@ -301,6 +307,21 @@ mod tests {
         }
     }
 
+    /// One `state` field and nothing else is the binding of a carried field, never an ordinary model
+    /// input.
+    #[test]
+    fn an_ordinary_model_input_is_never_a_carried_field_alone() {
+        // One input without a name or an axis, whose value is drawn as a field of the `state` scope.
+        let bytes = [0, 0, 0, 0, 0, 1, 13];
+        for domain in [Domain::Plexus, Domain::Vocabulary] {
+            let inferencer = Arbitrary::new(&bytes, domain).create_inferencer();
+            let Some(Expression::Field(reference)) = inferencer.inputs[0].expression() else {
+                panic!("the bytes draw one field, found {:?}", inferencer.inputs);
+            };
+            assert_eq!(reference.scope, FieldScope::Input, "{domain:?}");
+        }
+    }
+
     #[test]
     fn names_reach_both_ends_of_the_name_bound() {
         let mut lengths = std::collections::BTreeSet::new();
@@ -347,11 +368,12 @@ mod tests {
             nervix_models::ParseAsType::String => 9,
             nervix_models::ParseAsType::Datetime => 10,
             nervix_models::ParseAsType::Duration => 11,
-            nervix_models::ParseAsType::F32 => 12,
-            nervix_models::ParseAsType::F64 => 13,
-            nervix_models::ParseAsType::Bytes => 14,
-            nervix_models::ParseAsType::Vec { .. } => 15,
-            nervix_models::ParseAsType::Array { .. } => 16,
+            nervix_models::ParseAsType::Decimal(_) => 12,
+            nervix_models::ParseAsType::F32 => 13,
+            nervix_models::ParseAsType::F64 => 14,
+            nervix_models::ParseAsType::Bytes => 15,
+            nervix_models::ParseAsType::Vec { .. } => 16,
+            nervix_models::ParseAsType::Array { .. } => 17,
         }
     }
 
@@ -384,11 +406,11 @@ mod tests {
         }
         assert_eq!(
             top_level.into_iter().collect::<Vec<_>>(),
-            (0..17).collect::<Vec<_>>()
+            (0..18).collect::<Vec<_>>()
         );
         assert_eq!(
             listed.into_iter().collect::<Vec<_>>(),
-            (0..15).collect::<Vec<_>>()
+            (0..16).collect::<Vec<_>>()
         );
         assert_eq!(
             flags.len(),
@@ -448,7 +470,7 @@ mod tests {
         match outcome {
             nervix_models::ClientSubmissionOutcome::NotAdmitted(_) => 0,
             nervix_models::ClientSubmissionOutcome::Completed => 1,
-            nervix_models::ClientSubmissionOutcome::ProcessingFailed(_) => 2,
+            nervix_models::ClientSubmissionOutcome::Rows(_) => 2,
             nervix_models::ClientSubmissionOutcome::OutcomeUnknown(_) => 3,
         }
     }

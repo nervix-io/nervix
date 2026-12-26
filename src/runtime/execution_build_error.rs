@@ -85,6 +85,25 @@ pub(crate) enum ExecutionBuildError {
     #[error("relay dispatch gate fence did not complete before the local node swap deadline")]
     GateFenceTimeout,
     #[error(
+        "relay '{relay}' cannot leave this node yet: a reader took none of the batches the \
+         relay's owner here still holds for as long as one batch may take"
+    )]
+    RelayHandOnStalled { relay: RelayName },
+    #[error(
+        "{} '{}' cannot end on this node yet: relay '{relay}' further down let nothing through for \
+         as long as one batch may take, so the rows still held here have nowhere to go",
+        .node.kind.as_str(),
+        .node.identifier.as_str()
+    )]
+    ProcessorHandOnStalled { node: NodeRef, relay: RelayName },
+    #[error(
+        "the error arms of {} '{}' did not hand on in time what they had batched for a relay that \
+         leaves this node",
+        .node.kind.as_str(),
+        .node.identifier.as_str()
+    )]
+    MessageErrorHandOnStalled { node: NodeRef },
+    #[error(
         "failed to activate forced recovery state for {} '{}'",
         .node.kind.as_str(),
         .node.identifier.as_str()
@@ -134,8 +153,6 @@ pub(crate) enum ExecutionBuildError {
     DrainRelay { relay: RelayName },
     #[error("failed to stop the state task of relay '{relay}'")]
     StopRelayStateTask { relay: RelayName },
-    #[error("failed to share the branch presence of relay '{relay}'")]
-    RelayBranchPresence { relay: RelayName },
     #[error("failed to bind the domain clock")]
     BindDomainClock,
     #[error("failed to compile domain UDFs")]

@@ -280,28 +280,21 @@ impl Runtime {
         .await
     }
 
-    /// Offers a failed output to its route's arms with its branch and timestamps. The result
-    /// owns no input row or acknowledgement share.
+    /// Offers a failed output to its route's arms. A result can carry an input row and
+    /// acknowledgement shares, or only its branch and timestamps.
     pub(super) async fn handle_result_message_error(
         &self,
         source: MessageErrorSourceContext<'_>,
         output_index: usize,
-        key: &Option<BranchKey>,
-        metadata: &RuntimeRecordMetadata,
+        input: MessageErrorProgramInput<'_>,
         error: RaisedMessageError,
         remains: MessageErrorRemains<'_>,
     ) -> MessageErrorOutcome {
-        let acks = AckSet::empty();
         self.handle_raised_message_error(
             source,
             Some(ErrorArmsSite::Route(output_index)),
             RaisedFailure {
-                input: MessageErrorProgramInput {
-                    record: None,
-                    key,
-                    metadata,
-                    acks: &acks,
-                },
+                input,
                 error,
                 remains,
                 ending: UnfinishedErrorEnding::Refuse,
@@ -516,6 +509,7 @@ impl Runtime {
         let delivery = MessageErrorDelivery {
             batch,
             source_acks: vec![share],
+            work: None,
         };
         match &route.delivery {
             Some(worker) => {

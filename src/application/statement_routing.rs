@@ -30,6 +30,7 @@ pub(in crate::application) fn requires_request_domain(statement: &Statement) -> 
             | Statement::RefreshLicense(_)
             | Statement::ReleaseLicense(_)
             | Statement::RotateLicenseClusterKey(_)
+            | Statement::RotateContinuationSecret(_)
             | Statement::CreateDomain(_)
             | Statement::CreateUser(_)
             | Statement::Backup(_)
@@ -50,10 +51,14 @@ pub(in crate::application) fn requires_request_domain(statement: &Statement) -> 
     )
 }
 
+/// Whether a statement is refused before it is dispatched when its domain does not exist. A
+/// statement that changes state rows checks its domain itself, once its own wait for this node to
+/// catch up is over.
 pub(in crate::application) fn requires_existing_domain(statement: &Statement) -> bool {
     match statement {
         Statement::MutateEntityLabels(edit) => return edit.entity.requires_selected_domain(),
         Statement::ShowLabels(show) => return show.entity.requires_selected_domain(),
+        Statement::ChangeState(_) => return false,
         _ => {}
     }
     !matches!(
@@ -63,6 +68,7 @@ pub(in crate::application) fn requires_existing_domain(statement: &Statement) ->
             | Statement::RefreshLicense(_)
             | Statement::ReleaseLicense(_)
             | Statement::RotateLicenseClusterKey(_)
+            | Statement::RotateContinuationSecret(_)
             | Statement::CreateDomain(_)
             | Statement::CreateUser(_)
             | Statement::Backup(_)
@@ -121,7 +127,25 @@ pub(in crate::application) fn requires_leader(statement: &Statement) -> bool {
             | Statement::ShowRelayMaterializedState(_)
             | Statement::ShowProcessorState(_)
             | Statement::ShowWasmProcessorState(_)
+            | Statement::ChangeState(_)
     )
+}
+
+/// Whether a statement this node answers itself reads graph definitions or domains, and so waits
+/// until this node has caught up with a majority and published the registry view of that revision.
+/// The cluster diagnostics describe this node's own recovery, and answer at once. A statement that
+/// changes state rows waits by itself, because calling it off and its own limit end that wait too.
+pub(in crate::application) fn waits_for_admitted_view(statement: &Statement) -> bool {
+    !requires_leader(statement)
+        && !matches!(
+            statement,
+            Statement::ShowClusterStatus(_)
+                | Statement::ShowNodes(_)
+                | Statement::DescribeCluster(_)
+                | Statement::DescribeLicense(_)
+                | Statement::ShowTransactions(_)
+                | Statement::ChangeState(_)
+        )
 }
 
 pub(in crate::application) fn is_persistent_statement(statement: &Statement) -> bool {
@@ -133,6 +157,7 @@ pub(in crate::application) fn is_persistent_statement(statement: &Statement) -> 
                 | Statement::ActivateLicense(_)
                 | Statement::ReleaseLicense(_)
                 | Statement::RotateLicenseClusterKey(_)
+                | Statement::RotateContinuationSecret(_)
                 | Statement::CreateDomain(_)
                 | Statement::CreateUser(_)
                 | Statement::CreateResource(_)
@@ -163,9 +188,9 @@ mod tests {
 
     use meticulous::ResultExt as _;
     use nervix_models::{
-        AlterCluster, ClientName, ClusterParameterChange, ClusterParameterUpdates, DescribeClient,
-        DescribeCluster, EntityLabelTarget, InspectionFormat, ModelKind, ModelName, NodeRef,
-        ShowLabels,
+        AlterCluster, ChangeState, ClientName, ClusterParameterChange, ClusterParameterUpdates,
+        DescribeClient, DescribeCluster, EntityLabelTarget, FieldName, InspectionFormat, ModelKind,
+        ModelName, NodeRef, RelayName, ShowLabels, StateRowChange, StateTableTarget,
     };
 
     use super::*;
@@ -194,6 +219,26 @@ mod tests {
         assert!(requires_existing_domain(&statement));
         assert!(!requires_leader(&statement));
         assert!(!is_persistent_statement(&statement));
+    }
+
+    #[test]
+    fn a_change_of_state_rows_runs_on_any_node_and_leaves_nothing_to_replay() {
+        let statement = Statement::ChangeState(ChangeState {
+            target: StateTableTarget::MaterializedRelay(
+                RelayName::parse("profiles").assured("profiles is a valid relay name"),
+            ),
+            table: FieldName::parse("record").assured("record is a valid table name"),
+            change: StateRowChange::Delete,
+            where_clause: None,
+            cancel_after: None,
+        });
+        assert!(requires_request_domain(&statement));
+        assert!(!requires_leader(&statement));
+        assert!(!is_persistent_statement(&statement));
+        // It can be called off while it waits for this node to catch up, so it waits and checks
+        // its domain itself.
+        assert!(!waits_for_admitted_view(&statement));
+        assert!(!requires_existing_domain(&statement));
     }
 
     #[test]
@@ -230,5 +275,15 @@ mod tests {
             assert!(requires_leader(&statement));
             assert_eq!(is_persistent_statement(&statement), persistent);
         }
+    }
+
+    #[test]
+    fn a_continuation_secret_rotation_is_a_durable_cluster_command_on_the_leader() {
+        let statement =
+            Statement::RotateContinuationSecret(nervix_models::RotateContinuationSecret);
+        assert!(!requires_request_domain(&statement));
+        assert!(!requires_existing_domain(&statement));
+        assert!(requires_leader(&statement));
+        assert!(is_persistent_statement(&statement));
     }
 }

@@ -10,9 +10,13 @@
 
 use futures_util::FutureExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
+#[cfg(not(feature = "shuttle"))]
+use nervix_execution::BufferLimitExceeded;
 use nervix_execution::{ADMISSION_TOKEN_BYTES, ChargedBytes, CpuSemaphore, Executor, MemoryClass};
 use nervix_recovery::Discarded as _;
 
+#[cfg(not(feature = "shuttle"))]
+use crate::TransportError;
 use crate::{PoolClass, request::RequestEnvelope};
 
 /// Bytes of a fixture's payload: more than a cooperative unit, so its encoding and its decoding run
@@ -1045,5 +1049,29 @@ async fn an_encoding_that_outgrows_a_full_class_waits_for_room_and_completes() {
         .assured("the completed encoding decodes as an envelope");
     assert_eq!(decoded.value.payload, vec![7; 64 * 1024]);
     drop(decoded);
+    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+}
+
+/// An encoding whose output outgrows what its operation may produce fails at once, however much
+/// room its class has. The failure says so in a typed cause, on which a sender decides whether less
+/// of the same would go through, and the encoding keeps no charge.
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn an_encoding_past_its_operations_limit_fails_with_that_limit_as_its_cause() {
+    let executor = Executor::default();
+    let limit = PAYLOAD_BYTES;
+    let failure = super::encode_rkyv(&executor, MemoryClass::Bulk.into(), limit, request())
+        .await
+        .err()
+        .assured("an envelope is longer than the payload it carries");
+    assert!(
+        matches!(failure.current_context(), TransportError::Encode(_)),
+        "an envelope that cannot be encoded is an encoding failure, not {failure:?}"
+    );
+    let exceeded = failure
+        .downcast_ref::<BufferLimitExceeded>()
+        .assured("the limit the output outgrew is beneath the encoding failure");
+    assert_eq!(exceeded.limit, limit);
+    assert!(exceeded.required > limit);
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
 }

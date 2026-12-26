@@ -3,8 +3,10 @@
 //! Layer: edges.
 //!
 //! - **Owns.** Ordered field controls, nested type layers, wire type and mode selection, the
-//!   AVRO array layers around an item type, and the branch's typed schema reference control.
-//! - **Depends on.** Browser draft signals, model-owned type variants, and the shared choice UI.
+//!   AVRO array layers around an item type, the branch's typed schema reference control, and the
+//!   parametrizer's choice of partition declaration with the count it writes.
+//! - **Depends on.** Browser draft signals, model-owned type variants and partition declaration
+//!   kinds, and the shared choice UI.
 //! - **Must not know.** Registry internals, statement parsing, or how a command is dispatched.
 
 #![cfg_attr(
@@ -13,13 +15,18 @@
 )]
 
 use leptos::prelude::*;
-use nervix_models::{AvroType, CborType, JsonType, ParseAsType, WireSchemaStrictness};
+use nervix_models::{
+    AvroType, CborType, JsonType, ParametrizerPartitionsKind, ScalarKind, WireSchemaStrictness,
+};
 use strum::IntoEnumIterator as _;
 
 use super::{
     ChoiceControl, ChoiceGroup, CreateSignals, RequestSender, event_target_checked,
     event_target_value,
-    schema_draft::{CollectionLayer, SchemaFieldDraft, WireFieldDraft, WireFieldType, WireFormat},
+    schema_draft::{
+        CollectionLayer, DecimalDigitsDraft, SchemaFieldDraft, WireFieldDraft, WireFieldType,
+        WireFormat,
+    },
 };
 
 #[component]
@@ -108,26 +115,31 @@ fn SchemaFieldEditor(signals: CreateSignals, index: usize) -> impl IntoView {
                 <legend>"Scalar type"</legend>
                 <div class="create-type-options">
                     <For
-                        each=move || { ParseAsType::scalar_variants().to_vec() }
-                        key=|ty| ty.to_string()
-                        children=move |ty| {
-                            let label = ty.to_string();
-                            let selected = ty.clone();
+                        each=move || { ScalarKind::ALL.to_vec() }
+                        key=|kind| kind.to_string()
+                        children=move |kind| {
+                            let label = kind.to_string();
                             view! {
                                 <button type="button" data-type=label.clone()
                                     class:active=move || {
                                         let drafts = signals.structured.get();
-                                        drafts.schema.fields.get(index).is_some_and(|field| field.ty.scalar.as_ref() == Some(&selected))
+                                        drafts.schema.fields.get(index).is_some_and(|field| field.ty.scalar == Some(kind))
                                     }
                                     disabled=move || signals.progress.get().is_pending()
                                     on:click=move |_| {
-                                        signals.structured.update(|drafts| drafts.schema.set_field_scalar(index, ty.clone()));
+                                        signals.structured.update(|drafts| drafts.schema.set_field_scalar(index, kind));
                                         signals.edit();
                                     }>{label.clone()}</button>
                             }
                         }
                     />
                 </div>
+                <Show when=move || {
+                    let drafts = signals.structured.get();
+                    drafts.schema.fields.get(index).is_some_and(|field| field.ty.scalar == Some(ScalarKind::Decimal))
+                } fallback=|| ()>
+                    <DecimalDigitsEditor signals=signals index=index wire_format=None />
+                </Show>
             </fieldset>
             <div class="create-type-layers">
                 <span>"Collection layers · inner to outer"</span>
@@ -222,6 +234,69 @@ fn SchemaFieldEditor(signals: CreateSignals, index: usize) -> impl IntoView {
 }
 
 #[component]
+fn DecimalDigitsEditor(
+    signals: CreateSignals,
+    index: usize,
+    wire_format: Option<WireFormat>,
+) -> impl IntoView {
+    let digits = Signal::derive(move || {
+        signals.structured.with(|drafts| {
+            drafts
+                .decimal_digits(index, wire_format)
+                .cloned()
+                .unwrap_or_default()
+        })
+    });
+    view! {
+        <DecimalDigitsFields digits=digits
+            pending=Signal::derive(move || signals.progress.get().is_pending())
+            set_precision=Callback::new(move |value| {
+                signals.structured.update(|drafts| {
+                    if let Some(digits) = drafts.decimal_digits_mut(index, wire_format) {
+                        digits.precision = value;
+                    }
+                });
+                signals.edit();
+            })
+            set_scale=Callback::new(move |value| {
+                signals.structured.update(|drafts| {
+                    if let Some(digits) = drafts.decimal_digits_mut(index, wire_format) {
+                        digits.scale = value;
+                    }
+                });
+                signals.edit();
+            }) />
+    }
+}
+
+#[component]
+pub(super) fn DecimalDigitsFields(
+    digits: Signal<DecimalDigitsDraft>,
+    pending: Signal<bool>,
+    set_precision: Callback<String>,
+    set_scale: Callback<String>,
+) -> impl IntoView {
+    view! {
+        <div class="create-field-row create-decimal-digits">
+            <label class="create-field">
+                <span>"Precision"</span>
+                <input class="create-decimal-precision" type="number" min="1" max="76"
+                    prop:value=move || digits.get().precision
+                    disabled=move || pending.get()
+                    on:input=move |event| set_precision.run(event_target_value(&event)) />
+            </label>
+            <label class="create-field">
+                <span>"Scale"</span>
+                <input class="create-decimal-scale" type="number" min="0" max="76"
+                    prop:value=move || digits.get().scale
+                    disabled=move || pending.get()
+                    on:input=move |event| set_scale.run(event_target_value(&event)) />
+            </label>
+        </div>
+    }
+}
+
+#[component]
 pub(super) fn WireSchemaEditor(
     signals: CreateSignals,
     name_input: NodeRef<leptos::html::Input>,
@@ -283,6 +358,10 @@ fn wire_types(format: WireFormat) -> Vec<WireFieldType> {
             .iter()
             .cloned()
             .map(WireFieldType::Avro)
+            .chain([WireFieldType::AvroDecimal {
+                digits: DecimalDigitsDraft::default(),
+                arrays: 0,
+            }])
             .collect(),
     }
 }
@@ -292,6 +371,7 @@ fn wire_type_label(ty: &WireFieldType) -> String {
         WireFieldType::Json(ty) => ty.to_string(),
         WireFieldType::Cbor(ty) => ty.to_string(),
         WireFieldType::Avro(ty) => ty.to_string(),
+        WireFieldType::AvroDecimal { .. } => "decimal".to_string(),
     }
 }
 
@@ -362,6 +442,9 @@ fn WireFieldEditor(signals: CreateSignals, format: WireFormat, index: usize) -> 
                         } />
                 </div>
             </fieldset>
+            <Show when=move || signals.structured.with(|drafts| drafts.decimal_digits(index, Some(format)).is_some()) fallback=|| ()>
+                <DecimalDigitsEditor signals=signals index=index wire_format=Some(format) />
+            </Show>
             <Show when=move || format == WireFormat::Avro fallback=|| ()>
                 <div class="create-wire-array-layers">
                     <span>"Array layers · inner to outer"</span>
@@ -452,17 +535,36 @@ pub(super) fn ParametrizerEditor(
                     signals.edit();
                 } />
         </label>
-        <label class="create-field">
-            <span>"Partitions"</span>
-            <input class="create-partitions" type="number" min="1" max="65535"
-                prop:value=move || signals.structured.get().parametrizer.partitions
-                disabled=move || signals.progress.get().is_pending()
-                on:input=move |event| {
-                    let partitions = event_target_value(&event);
-                    signals.structured.update(|drafts| drafts.parametrizer.partitions = partitions);
-                    signals.edit();
-                } />
-        </label>
+        <fieldset class="create-choice-group create-partitions-options">
+            <legend>"Partitions"</legend>
+            <div class="create-choice-buttons">
+                // The kinds, and how each is written, come from the declaration's vocabulary.
+                <For each=move || { ParametrizerPartitionsKind::iter().collect::<Vec<_>>() }
+                    key=|kind| kind.choice()
+                    children=move |kind| view! {
+                        <button type="button" data-value=kind.choice()
+                            class:active=move || signals.structured.get().parametrizer.partitions_kind == kind
+                            disabled=move || signals.progress.get().is_pending()
+                            on:click=move |_| {
+                                signals.structured.update(|drafts| drafts.parametrizer.partitions_kind = kind);
+                                signals.edit();
+                            }>{kind.choice().replace("<count>", "COUNT")}</button>
+                    } />
+            </div>
+        </fieldset>
+        <Show when=move || signals.structured.get().parametrizer.partitions_kind.writes_count() fallback=|| ()>
+            <label class="create-field">
+                <span>"Partition count"</span>
+                <input class="create-partitions" type="number" min="1" max="65535"
+                    prop:value=move || signals.structured.get().parametrizer.partitions
+                    disabled=move || signals.progress.get().is_pending()
+                    on:input=move |event| {
+                        let partitions = event_target_value(&event);
+                        signals.structured.update(|drafts| drafts.parametrizer.partitions = partitions);
+                        signals.edit();
+                    } />
+            </label>
+        </Show>
         <label class="create-field">
             <span>"Maximum branches"</span>
             <input class="create-max-branches" type="text" inputmode="numeric" autocomplete="off"

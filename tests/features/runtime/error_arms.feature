@@ -16,6 +16,7 @@ Feature: Error arms
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA reading ( tenant STRING, id STRING, handling STRING, divisor I64 );
+      CREATE SCHEMA handling_key (id STRING);
       CREATE SCHEMA ratio ( tenant STRING, id STRING, ratio I64 );
       CREATE SCHEMA failure ( tenant STRING, id STRING, reason STRING, ratio I64 OPTIONAL );
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT (
@@ -182,15 +183,15 @@ Feature: Error arms
     And the relay subscription does not receive a payload within "1s"
 
     Examples:
-      | kind         | cluster_size | ratios                    | head                                                                                                                                                                  |
-      | junction     | 1            | PARAMETRIZED BY by_tenant | CREATE JUNCTION handling FROM readings PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor                                          |
-      | junction     | 3            | PARAMETRIZED BY by_tenant | CREATE JUNCTION handling FROM readings PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor                                          |
-      | deduplicator | 1            | PARAMETRIZED BY by_tenant | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor |
-      | deduplicator | 3            | PARAMETRIZED BY by_tenant | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor |
-      | reorderer    | 1            | PARAMETRIZED BY by_tenant | CREATE REORDERER handling FROM readings BY input.id MAX TIME 100ms PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor              |
-      | reorderer    | 3            | PARAMETRIZED BY by_tenant | CREATE REORDERER handling FROM readings BY input.id MAX TIME 100ms PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor              |
-      | reingestor   | 1            | UNPARAMETRIZED            | CREATE REINGESTOR handling FROM readings TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor UNPARAMETRIZED                                                   |
-      | reingestor   | 3            | UNPARAMETRIZED            | CREATE REINGESTOR handling FROM readings TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor UNPARAMETRIZED                                                   |
+      | kind         | cluster_size | ratios                    | head                                                                                                                                                                                        |
+      | junction     | 1            | PARAMETRIZED BY by_tenant | CREATE JUNCTION handling FROM readings PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor                                                                |
+      | junction     | 3            | PARAMETRIZED BY by_tenant | CREATE JUNCTION handling FROM readings PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor                                                                |
+      | deduplicator | 1            | PARAMETRIZED BY by_tenant | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON SCHEMA handling_key INHERIT id MAX TIME 10m PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor |
+      | deduplicator | 3            | PARAMETRIZED BY by_tenant | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON SCHEMA handling_key INHERIT id MAX TIME 10m PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor |
+      | reorderer    | 1            | PARAMETRIZED BY by_tenant | CREATE REORDERER handling FROM readings BY SCHEMA handling_key INHERIT id MAX TIME 100ms PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor              |
+      | reorderer    | 3            | PARAMETRIZED BY by_tenant | CREATE REORDERER handling FROM readings BY SCHEMA handling_key INHERIT id MAX TIME 100ms PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor              |
+      | reingestor   | 1            | UNPARAMETRIZED            | CREATE REINGESTOR handling FROM readings TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor UNPARAMETRIZED                                                                         |
+      | reingestor   | 3            | UNPARAMETRIZED            | CREATE REINGESTOR handling FROM readings TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor UNPARAMETRIZED                                                                         |
 
   # An ingestor refuses a row before it enters the graph, so its endpoint answers a row its arms
   # rethrow or do not handle at once. Its error relays are unparametrized, as its errors are.
@@ -477,6 +478,7 @@ Feature: Error arms
       CREATE SCHEMA right_reading ( tenant STRING, id STRING, divisor I64 );
       CREATE SCHEMA ratio ( tenant STRING, id STRING, ratio I64 );
       CREATE SCHEMA failure ( tenant STRING, id STRING, reason STRING, divisor I64 );
+      CREATE SCHEMA reading_key ( id STRING );
       CREATE WIRE JSON SCHEMA left_wire MODE STRICT (
         tenant string, id string, handling string, amount integer
       );
@@ -507,7 +509,7 @@ Feature: Error arms
       """
       CREATE CORRELATOR handling
         LEFT FROM left_readings RIGHT FROM right_readings
-        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 2m
+        CORRELATE BY SCHEMA reading_key LEFT INHERIT id RIGHT INHERIT id MATCH EARLIEST MAX TIME 2m
         ON CORRELATION TIMEOUT DROP, DROP
         PARAMETRIZED BY by_tenant
         TO ratios SET tenant = left.tenant, id = left.id, ratio = left.amount / right.divisor
@@ -519,7 +521,7 @@ Feature: Error arms
       """
       CREATE CORRELATOR handling
         LEFT FROM left_readings RIGHT FROM right_readings
-        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 2m
+        CORRELATE BY SCHEMA reading_key LEFT INHERIT id RIGHT INHERIT id MATCH EARLIEST MAX TIME 2m
         ON CORRELATION TIMEOUT DROP, DROP
         PARAMETRIZED BY by_tenant
         TO ratios SET tenant = left.tenant, id = left.id, ratio = left.amount / right.divisor
@@ -530,7 +532,7 @@ Feature: Error arms
       """
       CREATE CORRELATOR handling
         LEFT FROM left_readings RIGHT FROM right_readings
-        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 2m
+        CORRELATE BY SCHEMA reading_key LEFT INHERIT id RIGHT INHERIT id MATCH EARLIEST MAX TIME 2m
         ON CORRELATION TIMEOUT DROP, DROP
         PARAMETRIZED BY by_tenant
         TO ratios SET tenant = left.tenant, id = left.id, ratio = left.amount / right.divisor
@@ -684,7 +686,7 @@ Feature: Error arms
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
-        TO ratios SET ratio = 1 AS F32 / dot(score, score) FLUSH IMMEDIATE
+        TO ratios SET ratio = CAST::< F32 >(1) / dot(score, score) FLUSH IMMEDIATE
           ON INTERNAL ERROR LOG
           ON INTERNAL ERROR DROP;
       """
@@ -695,7 +697,7 @@ Feature: Error arms
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
-        TO ratios SET ratio = 1 AS F32 / dot(score, score) FLUSH IMMEDIATE
+        TO ratios SET ratio = CAST::< F32 >(1) / dot(score, score) FLUSH IMMEDIATE
           ON ANY ERROR SEND TO stored SET tenant = input.tenant, id = input.id;
       """
     And these Plexus statements are executed
@@ -705,7 +707,7 @@ Feature: Error arms
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
-        TO ratios SET ratio = 1 AS F32 / dot(score, score) FLUSH IMMEDIATE
+        TO ratios SET ratio = CAST::< F32 >(1) / dot(score, score) FLUSH IMMEDIATE
           ON EVALUATION ERROR WHERE input.handling = 'stored'
             SEND TO stored SET tenant = input.tenant, id = input.id, reason = error.class
           ON REJECTED ERROR WHERE input.handling = 'dropped' DROP
@@ -859,7 +861,7 @@ Feature: Error arms
         ON FAILED ERROR DROP
         ON REFUSED ERROR WHERE input.handling = 'failing'
           SEND TO stored SET tenant = input.tenant, id = input.id, reason = 'unreachable',
-            value = input.value / (input.value + 100 AS I32);
+            value = input.value / (input.value + CAST::< I32 >(100));
       CREATE SUBSCRIPTION stored_subscription TO stored;
       START;
       """
@@ -1100,7 +1102,7 @@ Feature: Error arms
         FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR rolling_readings FROM readings
         WIDTH 2 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
-        TO ratios SET ratio = 100 / SUM(input.value)
+        TO ratios SET ratio = 100 / SUM::< I64 >(input.value)
           ON EVALUATION ERROR RETHROW
         TO totals SET total = SUM(input.value);
       CREATE SUBSCRIPTION watch_totals TO totals;
@@ -1187,7 +1189,7 @@ Feature: Error arms
         TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR ratio_window FROM readings
         WIDTH 2 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED
-        TO ratios SET total = SUM(input.value), ratio = 100 / SUM(input.value)
+        TO ratios SET total = SUM(input.value), ratio = 100 / SUM::< I64 >(input.value)
           <arm>;
       CREATE SUBSCRIPTION watch_ratios TO ratios;
       START;

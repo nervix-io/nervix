@@ -15,6 +15,8 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::num::NonZeroUsize;
+
 use arrow_array::{
     BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
     StringArray, TimestampNanosecondArray, UInt8Array, UInt64Array,
@@ -27,13 +29,14 @@ use super::{
     FunctionInjector, InjectedResult, RowSelection, cast_typed_array, execute_program_sync,
 };
 use crate::{
-    CastTarget, CompileBinding, CompileError, CompileOptions, CompiledProgram, ErrorCode,
-    InstructionKind, RegisterType, RowErrorMask, RowErrors, RuntimeError, SchemaSensitivity,
-    SideError, SideErrorReason, TypedArray, TypedBatch, UdfParameter, UdfSignature, UdfSignatures,
-    compile_program_with_options_for_bindings,
+    CastTarget, CompileBinding, CompileError, CompileOptions, CompiledProgram, ConversionKind,
+    Disclosure, ErrorCode, InstructionKind, RegisterType, RowErrorMask, RowErrors, RuntimeError,
+    SchemaSensitivity, SideError, SideErrorReason, TypedArray, TypedBatch, UdfParameter,
+    UdfSignature, UdfSignatures, compile_program_with_options_for_bindings,
     compile_program_with_options_for_bindings_with_sensitivity,
     program::{BinaryOp, CastFailure, FunctionName, Span},
     test_support::parse_program,
+    window::{CompiledWindowRoute, WindowRouteSchemas, lower_window_assignments},
 };
 
 /// The operation every conversion below is recorded against.
@@ -47,8 +50,16 @@ struct Converted {
 
 fn convert(input: &TypedArray, target: RegisterType, on_failure: CastFailure) -> Converted {
     let mut errors = RowErrors::new(input.len());
-    let values = cast_typed_array(input.clone(), target, on_failure, &mut errors, SPAN)
-        .expect("every pair of scalar register types has a conversion kernel");
+    let values = cast_typed_array(
+        input.clone(),
+        target,
+        on_failure,
+        Disclosure::Shown,
+        NonZeroUsize::MIN,
+        &mut errors,
+        SPAN,
+    )
+    .expect("the validated scalar pair has a conversion kernel");
     Converted { values, errors }
 }
 
@@ -82,30 +93,41 @@ struct Conversion {
 
 impl Conversion {
     fn check(&self) {
-        let label = format!("{:?} to {}", self.input.data_type(), self.target);
+        let source = self.input.data_type();
+        let target = self.target.data_type();
+        let kind = if source == DataType::Utf8 && target != DataType::Utf8 {
+            ConversionKind::Parse
+        } else {
+            ConversionKind::Cast
+        };
+        let label = format!("{kind:?} from {source:?} to {}", self.target);
+        assert_eq!(
+            CastTarget::between(&source, &target, kind),
+            Ok(CastTarget::Scalar(self.target)),
+            "{label}"
+        );
         let strict = convert(&self.input, self.target, CastFailure::Error);
         let tolerant = convert(&self.input, self.target, CastFailure::Null);
 
-        assert_eq!(strict.values, self.converted, "{label} under AS");
-        assert_eq!(tolerant.values, self.converted, "{label} under TRY_CAST");
+        assert_eq!(strict.values, self.converted, "{label} with errors");
+        assert_eq!(tolerant.values, self.converted, "{label} with nulls");
         assert_eq!(
             failed_rows(&strict.errors),
             self.failed_rows,
             "{label} fails"
         );
         for error in strict.errors.iter().flatten() {
-            assert_eq!(
-                error.reason,
-                SideErrorReason::CastFailed {
-                    target: self.target
-                },
-                "{label}"
+            assert!(
+                matches!(error.reason, SideErrorReason::Conversion(_)),
+                "{label}: {:?}",
+                error.reason
             );
+            assert_eq!(error.code(), ErrorCode::CastFailed, "{label}");
             assert_eq!(error.span, SPAN, "{label}");
         }
         assert!(
             tolerant.errors.is_error_free(),
-            "{label} under TRY_CAST reports nothing"
+            "{label} with nulls reports nothing"
         );
     }
 }
@@ -152,14 +174,14 @@ fn both_policies_convert_the_same_values_and_differ_only_on_the_values_that_fail
                 Some(3e9),
             ])),
             target: RegisterType::Int32,
-            converted: TypedArray::Int32(Int32Array::from(vec![
-                Some(2),
-                Some(-2),
-                None,
-                None,
-                None,
-            ])),
-            failed_rows: vec![2, 3, 4],
+            converted: TypedArray::Int32(Int32Array::new_null(5)),
+            failed_rows: vec![0, 1, 2, 3, 4],
+        },
+        Conversion {
+            input: TypedArray::Float64(Float64Array::from(vec![Some(2.0), Some(-0.0), Some(-2.0)])),
+            target: RegisterType::Int32,
+            converted: TypedArray::Int32(Int32Array::from(vec![Some(2), Some(0), Some(-2)])),
+            failed_rows: vec![],
         },
         Conversion {
             input: TypedArray::Float64(Float64Array::from(vec![
@@ -169,8 +191,8 @@ fn both_policies_convert_the_same_values_and_differ_only_on_the_values_that_fail
                 Some(1e19),
             ])),
             target: RegisterType::Datetime,
-            converted: datetimes(vec![Some(1), None, None, None]),
-            failed_rows: vec![1, 2, 3],
+            converted: datetimes(vec![None, None, None, None]),
+            failed_rows: vec![0, 1, 2, 3],
         },
         Conversion {
             input: texts(vec![
@@ -213,12 +235,12 @@ fn both_policies_convert_the_same_values_and_differ_only_on_the_values_that_fail
                 Some(1.5),
                 Some(f64::INFINITY),
                 Some(f64::NEG_INFINITY),
-                Some(f64::INFINITY),
+                None,
                 None,
                 None,
                 None,
             ])),
-            failed_rows: vec![6, 7, 8],
+            failed_rows: vec![5, 6, 7, 8],
         },
         Conversion {
             input: texts(vec![
@@ -228,17 +250,21 @@ fn both_policies_convert_the_same_values_and_differ_only_on_the_values_that_fail
                 Some("o"),
                 Some("2"),
                 Some(""),
+                Some("TRUE"),
+                Some("fAlSe"),
             ]),
             target: RegisterType::Boolean,
             converted: TypedArray::Boolean(BooleanArray::from(vec![
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
                 Some(true),
                 Some(false),
-                Some(true),
-                None,
-                None,
-                None,
             ])),
-            failed_rows: vec![3, 4, 5],
+            failed_rows: vec![0, 1, 2, 3, 4, 5],
         },
         Conversion {
             input: texts(vec![
@@ -273,30 +299,14 @@ fn both_policies_convert_the_same_values_and_differ_only_on_the_values_that_fail
             failed_rows: vec![1],
         },
         Conversion {
-            input: TypedArray::Boolean(BooleanArray::from(vec![Some(true), Some(false), None])),
-            target: RegisterType::Datetime,
-            converted: datetimes(vec![None, None, None]),
-            failed_rows: vec![0, 1],
-        },
-        Conversion {
-            input: datetimes(vec![Some(0), None]),
-            target: RegisterType::Boolean,
-            converted: TypedArray::Boolean(BooleanArray::from(vec![None, None])),
-            failed_rows: vec![0],
-        },
-        Conversion {
             input: TypedArray::Float64(Float64Array::from(vec![
                 Some(1e300),
                 Some(-1e300),
                 Some(0.5),
             ])),
             target: RegisterType::Float32,
-            converted: TypedArray::Float32(Float32Array::from(vec![
-                Some(f32::INFINITY),
-                Some(f32::NEG_INFINITY),
-                Some(0.5),
-            ])),
-            failed_rows: vec![],
+            converted: TypedArray::Float32(Float32Array::from(vec![None, None, Some(0.5)])),
+            failed_rows: vec![0, 1],
         },
         Conversion {
             input: TypedArray::Float64(Float64Array::from(vec![
@@ -309,10 +319,10 @@ fn both_policies_convert_the_same_values_and_differ_only_on_the_values_that_fail
             converted: TypedArray::Boolean(BooleanArray::from(vec![
                 Some(false),
                 Some(false),
-                Some(true),
-                Some(true),
+                None,
+                None,
             ])),
-            failed_rows: vec![],
+            failed_rows: vec![2, 3],
         },
         Conversion {
             input: TypedArray::Boolean(BooleanArray::from(vec![Some(true), Some(false)])),
@@ -376,7 +386,8 @@ fn compile_with(
     compile_program_with_options_for_bindings(
         &parsed,
         output_schema,
-        [CompileBinding::writable("input", input_schema.clone())],
+        [CompileBinding::writable("input", input_schema.clone())
+            .with_sensitivity(SchemaSensitivity::empty())],
         options,
     )
 }
@@ -425,7 +436,7 @@ fn is_cast(kind: &InstructionKind, target: RegisterType, on_failure: CastFailure
 fn a_tolerant_cast_yields_typed_nulls_where_a_strict_cast_reports_errors() {
     let input_schema = schema(vec![Field::new("text", DataType::Utf8, true)]);
     let compiled = compile(
-        "SET tolerant = TRY_CAST(input.text AS I64), strict = input.text AS I64",
+        "SET tolerant = TRY_PARSE::<I64>(input.text), strict = PARSE::<I64>(input.text)",
         &input_schema,
         vec![
             Field::new("tolerant", DataType::Int64, true),
@@ -469,8 +480,9 @@ fn a_tolerant_cast_reports_every_failure_of_its_operand() {
         Field::new("text", DataType::Utf8, true),
     ]);
     let compiled = compile(
-        "SET quotient = TRY_CAST(100 / input.divisor AS STRING), reparsed = TRY_CAST(input.text \
-         AS I64 AS STRING), narrowed = TRY_CAST(input.text AS I64) AS U8",
+        "SET quotient = TRY_CAST::<STRING>(100 / input.divisor), reparsed = \
+         TRY_CAST::<STRING>(PARSE::<I64>(input.text)), narrowed = \
+         CAST::<U8>(TRY_PARSE::<I64>(input.text))",
         &input_schema,
         vec![
             Field::new("quotient", DataType::Utf8, true),
@@ -503,7 +515,7 @@ fn a_tolerant_cast_reports_every_failure_of_its_operand() {
         .map(|errors| {
             errors
                 .iter()
-                .map(|error| error.reason.clone())
+                .map(|error| error.reason.to_string())
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
@@ -511,17 +523,11 @@ fn a_tolerant_cast_reports_every_failure_of_its_operand() {
         reasons,
         [
             vec![],
-            vec![SideErrorReason::DivisionByZero(
-                crate::DivisionOperation::Division
-            )],
-            vec![SideErrorReason::CastFailed {
-                target: RegisterType::Int64
-            }],
-            vec![SideErrorReason::CastFailed {
-                target: RegisterType::UInt8
-            }],
+            vec!["integer division by zero".to_owned()],
+            vec!["PARSE text 'x' is not an integer".to_owned()],
+            vec!["CAST number 300 does not fit U8".to_owned()],
         ],
-        "the division, the inner AS and the outer AS each report their own failure, and the \
+        "the division, the inner PARSE and the outer CAST each report their own failure, and the \
          tolerant conversion of text that is not an integer reports none"
     );
     let spans = output
@@ -560,7 +566,7 @@ fn a_tolerant_cast_reports_every_failure_of_its_operand() {
 fn a_tolerant_cast_of_literals_converts_once_for_every_row() {
     let input_schema = schema(vec![Field::new("id", DataType::Int64, true)]);
     let compiled = compile(
-        "SET parsed = TRY_CAST('12' AS I64), unparsed = TRY_CAST('x' AS I64)",
+        "SET parsed = TRY_PARSE::<I64>('12'), unparsed = TRY_PARSE::<I64>('x')",
         &input_schema,
         vec![
             Field::new("parsed", DataType::Int64, true),
@@ -674,7 +680,7 @@ fn checked_options() -> CompileOptions {
 fn a_tolerant_cast_reports_the_failures_of_an_injected_function_in_its_operand() {
     let input_schema = schema(vec![Field::new("value", DataType::Int64, true)]);
     let compiled = compile_with(
-        "SET text = TRY_CAST(udf::checked(input.value) AS STRING)",
+        "SET text = TRY_CAST::<STRING>(udf::checked(input.value))",
         &input_schema,
         vec![Field::new("text", DataType::Utf8, true)],
         checked_options(),
@@ -721,9 +727,9 @@ fn a_tolerant_cast_is_optional_and_initializes_a_required_field_only_through_a_n
         Field::new("number", DataType::Int64, false),
     ]);
     for source in [
-        "SET amount = TRY_CAST(input.text AS I64)",
+        "SET amount = TRY_PARSE::<I64>(input.text)",
         // A conversion that can never fail is still optional.
-        "SET amount = TRY_CAST(input.number AS I64)",
+        "SET amount = TRY_CAST::<I64>(input.number)",
     ] {
         let error = compile_with(
             source,
@@ -740,7 +746,7 @@ fn a_tolerant_cast_is_optional_and_initializes_a_required_field_only_through_a_n
     }
 
     let compiled = compile(
-        "SET amount = coalesce(TRY_CAST(input.text AS I64), -1)",
+        "SET amount = coalesce(TRY_PARSE::<I64>(input.text), -1)",
         &input_schema,
         vec![Field::new("amount", DataType::Int64, false)],
     );
@@ -781,20 +787,20 @@ fn a_tolerant_cast_keeps_its_exact_target_type_and_the_sensitivity_of_its_operan
     };
 
     let leak = compile_sensitive(
-        "SET amount = TRY_CAST(input.secret AS I64)",
+        "SET amount = TRY_PARSE::<I64>(input.secret)",
         DataType::Int64,
     )
     .expect_err("a converted sensitive value stays sensitive");
     assert_eq!(leak.current_context().code(), "sensitive_leak");
 
     compile_sensitive(
-        "SET amount = leak_sensitive(TRY_CAST(input.secret AS I64))",
+        "SET amount = leak_sensitive(TRY_PARSE::<I64>(input.secret))",
         DataType::Int64,
     )
     .expect("an explicit leak removes the sensitivity");
 
     let mismatch = compile_sensitive(
-        "SET amount = leak_sensitive(TRY_CAST(input.secret AS I64))",
+        "SET amount = leak_sensitive(TRY_PARSE::<I64>(input.secret))",
         DataType::Utf8,
     )
     .expect_err("the result has exactly the target type");
@@ -802,12 +808,12 @@ fn a_tolerant_cast_keeps_its_exact_target_type_and_the_sensitivity_of_its_operan
 }
 
 #[test]
-fn a_tolerant_set_element_is_its_converted_value_or_a_null_the_set_rejects() {
+fn a_tolerant_set_element_is_its_converted_value_or_a_null_member() {
     let input_schema = schema(vec![Field::new("number", DataType::Int64, true)]);
     let compiled = compile(
-        "SET known = input.number IN (TRY_CAST('7' AS I64), 9)",
+        "SET known = input.number IN (TRY_PARSE::<I64>('7'), 9, TRY_PARSE::<I64>('x'))",
         &input_schema,
-        vec![Field::new("known", DataType::Boolean, true)],
+        vec![Field::new("known", DataType::Boolean, false)],
     );
     let batch = TypedBatch::try_new(
         input_schema.clone(),
@@ -815,25 +821,190 @@ fn a_tolerant_set_element_is_its_converted_value_or_a_null_the_set_rejects() {
             Some(7),
             Some(8),
             Some(9),
+            None,
         ]))],
     )
     .expect("the batch must build");
     let output = execute_program_sync(&compiled, &batch).expect("execution must succeed");
     assert_eq!(
         output_column(&output, "known"),
-        &TypedArray::Boolean(BooleanArray::from(vec![
-            Some(true),
-            Some(false),
-            Some(true)
-        ]))
+        &TypedArray::Boolean(BooleanArray::from(vec![true, false, true, true]))
     );
+}
 
-    let error = compile_with(
-        "SET known = input.number IN (TRY_CAST('x' AS I64))",
-        &input_schema,
-        vec![Field::new("known", DataType::Boolean, true)],
+/// The reasons a program records for every row, as their text.
+fn reason_texts(errors: &RowErrors) -> Vec<Vec<String>> {
+    errors
+        .iter()
+        .map(|errors| {
+            errors
+                .iter()
+                .map(|error| error.reason.to_string())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_conversion_error_shows_the_value_only_of_an_operand_whose_every_field_discloses_it() {
+    let input_schema = schema(vec![
+        Field::new("public", DataType::Utf8, true),
+        Field::new("secret", DataType::Utf8, true),
+    ]);
+    let outputs = || {
+        schema(vec![
+            Field::new("public", DataType::Utf8, true),
+            Field::new("secret", DataType::Utf8, true),
+            Field::new("shown", DataType::Int64, true),
+            Field::new("withheld", DataType::Int64, true),
+            Field::new("leaked", DataType::Int64, true),
+            Field::new("combined", DataType::Int64, true),
+        ])
+    };
+    let source = "SET shown = PARSE::<I64>(input.public), withheld = PARSE::<I64>(input.secret), \
+                  leaked = PARSE::<I64>(leak_sensitive(input.secret)), combined = \
+                  PARSE::<I64>(concat(input.public, input.secret))";
+    let parsed = parse_program(source).expect("the conversion program must parse");
+    let sensitivity = SchemaSensitivity::from_sensitive_fields(["secret", "withheld", "combined"]);
+    let declared = compile_program_with_options_for_bindings_with_sensitivity(
+        &parsed,
+        outputs(),
+        sensitivity.clone(),
+        [CompileBinding::writable("input", input_schema.clone())
+            .with_sensitivity(SchemaSensitivity::from_sensitive_fields(["secret"]))],
         CompileOptions::default(),
     )
-    .expect_err("an element that does not convert is a typed null");
-    assert_eq!(error.current_context().code(), "null_set_element");
+    .expect("the sensitive conversions write sensitive fields");
+    let undeclared = compile_program_with_options_for_bindings_with_sensitivity(
+        &parsed,
+        outputs(),
+        sensitivity,
+        [CompileBinding::writable("input", input_schema.clone())],
+        CompileOptions::default(),
+    )
+    .expect("a binding without declared sensitivity compiles");
+    let batch = TypedBatch::try_new(
+        input_schema,
+        vec![texts(vec![Some("public-1")]), texts(vec![Some("secret-2")])],
+    )
+    .expect("the batch must build");
+
+    let output = execute_program_sync(&declared, &batch).expect("execution must succeed");
+    assert_eq!(
+        reason_texts(output.errors()),
+        [vec![
+            "PARSE text 'public-1' is not an integer".to_owned(),
+            "PARSE text is not an integer".to_owned(),
+            "PARSE text 'secret-2' is not an integer".to_owned(),
+            "PARSE text is not an integer".to_owned(),
+        ]]
+    );
+
+    let output = execute_program_sync(&undeclared, &batch).expect("execution must succeed");
+    assert_eq!(
+        reason_texts(output.errors()),
+        [vec![
+            "PARSE text is not an integer".to_owned(),
+            "PARSE text is not an integer".to_owned(),
+            "PARSE text 'secret-2' is not an integer".to_owned(),
+            "PARSE text is not an integer".to_owned(),
+        ]],
+        "a field whose sensitivity was never declared discloses nothing, and an explicit leak \
+         still shows its value"
+    );
+}
+
+#[test]
+fn a_field_assigned_without_leak_checks_shows_only_what_its_assigned_value_discloses() {
+    let input_schema = schema(vec![
+        Field::new("public", DataType::Utf8, true),
+        Field::new("secret", DataType::Utf8, true),
+    ]);
+    let outputs = schema(vec![
+        Field::new("public", DataType::Utf8, true),
+        Field::new("secret", DataType::Utf8, true),
+        Field::new("copied", DataType::Utf8, true),
+        Field::new("from_public", DataType::Int64, true),
+        Field::new("from_copy", DataType::Int64, true),
+    ]);
+    let parsed = parse_program(
+        "SET copied = input.secret, from_public = PARSE::<I64>(input.public), from_copy = \
+         PARSE::<I64>(input.copied)",
+    )
+    .expect("the conversion program must parse");
+    let compiled = compile_program_with_options_for_bindings_with_sensitivity(
+        &parsed,
+        outputs,
+        SchemaSensitivity::empty(),
+        [CompileBinding::writable("input", input_schema.clone())
+            .with_sensitivity(SchemaSensitivity::from_sensitive_fields(["secret"]))],
+        CompileOptions {
+            allow_sensitive_output: true,
+            ..CompileOptions::default()
+        },
+    );
+    let compiled = match compiled {
+        Ok(compiled) => compiled,
+        Err(error) => panic!("the program compiles without leak checks: {error:?}"),
+    };
+    let batch = TypedBatch::try_new(
+        input_schema,
+        vec![texts(vec![Some("public-1")]), texts(vec![Some("secret-2")])],
+    )
+    .expect("the batch must build");
+    let output = execute_program_sync(&compiled, &batch).expect("execution must succeed");
+    assert_eq!(
+        reason_texts(output.errors()),
+        [vec![
+            "PARSE text 'public-1' is not an integer".to_owned(),
+            "PARSE text is not an integer".to_owned(),
+        ]],
+        "a sensitive value copied into a field that is not sensitive keeps its value hidden"
+    );
+}
+
+#[test]
+fn a_window_argument_error_shows_only_a_value_that_is_not_sensitive() {
+    let input_schema = schema(vec![
+        Field::new("public", DataType::Utf8, false),
+        Field::new("secret", DataType::Utf8, false),
+    ]);
+    let output_schema = schema(vec![
+        Field::new("highest_public", DataType::Int64, false),
+        Field::new("highest_secret", DataType::Int64, false),
+    ]);
+    let construction = nervix_plexus::parse_route_construction(
+        "SET highest_public = MAX(PARSE::<I64>(input.public)), highest_secret = \
+         MAX(PARSE::<I64>(input.secret))",
+    )
+    .expect("the window construction must parse");
+    let program = lower_window_assignments(&construction, output_schema.as_ref())
+        .expect("the window construction must lower");
+    let route = CompiledWindowRoute::compile(
+        &program.inner,
+        WindowRouteSchemas {
+            input: &input_schema,
+            input_sensitivity: &SchemaSensitivity::from_sensitive_fields(["secret"]),
+            readable: &[],
+            output: &output_schema,
+            output_sensitivity: &SchemaSensitivity::from_sensitive_fields(["highest_secret"]),
+        },
+        &CompileOptions::default(),
+    )
+    .expect("an aggregate over a sensitive argument fills a sensitive field");
+
+    let arguments = &route.argument_program;
+    let batch = TypedBatch::try_new(
+        arguments.input_schema.clone(),
+        vec![texts(vec![Some("public-1")]), texts(vec![Some("secret-2")])],
+    )
+    .expect("the argument program reads the two input fields in order");
+    let output = execute_program_sync(arguments, &batch).expect("execution must succeed");
+    assert_eq!(
+        reason_texts(output.errors()),
+        [vec![
+            "PARSE text 'public-1' is not an integer".to_owned(),
+            "PARSE text is not an integer".to_owned(),
+        ]]
+    );
 }

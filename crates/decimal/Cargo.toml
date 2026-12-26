@@ -1,0 +1,21 @@
+[package]
+description = "An exact decimal number of fixed digits: the bounds of its digits, its value, exact comparison, arithmetic, rounding and change of digits across any two, its canonical text and the exact reading of decimal text"
+edition.workspace = true
+license-file.workspace = true
+name = "nervix-decimal"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arrow-buffer = { workspace = true }
+arrow-data = { workspace = true }
+arrow-schema = { workspace = true }
+bigdecimal = { workspace = true }
+bnum = { workspace = true }
+meticulous = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+bolero = { workspace = true }

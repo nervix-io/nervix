@@ -2,8 +2,10 @@
 //!
 //! Layer: control plane.
 //!
-//! - **Owns.** Capturing one membership, liveness, eligibility and scheduler-policy snapshot.
-//! - **Depends on.** Cluster observation, consensus topology and the registry scheduler decision.
+//! - **Owns.** Capturing one membership, liveness, eligibility and scheduler-policy snapshot, and
+//!   the graph of the committed Models such a plan reads.
+//! - **Depends on.** Cluster observation, consensus topology, the registry view of the runtime
+//!   admission and the registry scheduler decision.
 //! - **Must not know.** Transaction syntax, persistence, runtime activation or commit progress.
 
 #![cfg_attr(
@@ -23,7 +25,8 @@ use nervix_consensus::{
     ScheduleTopologyInputs, TransactionScheduleEligibility,
 };
 use nervix_models::{
-    ChangeDependencies, ClusterNodeIdentity, ClusterNodeName, DomainName, ScheduledDomain,
+    ChangeDependencies, ClusterNodeIdentity, ClusterNodeName, DomainName, DomainSchedule,
+    ScheduledDomain,
 };
 use sorted_vec::SortedSet;
 use thiserror::Error;
@@ -227,6 +230,7 @@ impl DomainSchedulePlanningSnapshot {
                     &self.live_voters,
                 );
                 prefer_former_owners_as_replicas(current, &mut schedule, &self.live_voters);
+                leave_lost_owners_to_failover(current, &mut schedule, &self.live_voters);
                 if self.executing {
                     let candidates = self.cluster_nodes.iter().cloned().collect();
                     let judgement = graph.judge_node_rules(
@@ -312,7 +316,7 @@ impl DomainSchedulePlanningSnapshot {
         service: &SessionServiceImpl,
         nodes: CountedNodes,
     ) -> error_stack::Result<(), SchedulePlanningStale> {
-        let evidence = service.inner.cluster.run_evidence().await;
+        let evidence = service.run_evidence().await;
         let member_runs = MemberRuns::of(&self.topology, &evidence);
         let current = member_runs.eligibility(self.domain.clone(), nodes.clone());
         let planned = TransactionScheduleEligibility::of_nodes(
@@ -327,6 +331,43 @@ impl DomainSchedulePlanningSnapshot {
             }));
         }
         Ok(())
+    }
+}
+
+impl SessionServiceImpl {
+    /// The graph `schedule`'s committed Models validate into: the one the registry view of this
+    /// node holds when it holds exactly those Models, and otherwise one built from them. A decision
+    /// planned from committed inputs therefore never reads the graph of another revision, whether
+    /// this node installed that revision yet or not.
+    pub(in crate::application) fn committed_graph(
+        &self,
+        schedule: &DomainSchedule,
+    ) -> Result<ActiveGraph, Report<RegistryError>> {
+        let viewed = match self.inner.runtime_admission.registry_view() {
+            Some(view) => view.active_graph(&schedule.domain),
+            None => None,
+        };
+        match viewed {
+            Some(graph) => graph.with_committed_models(schedule),
+            None => ActiveGraph::of_committed_models(schedule),
+        }
+    }
+
+    /// The graph of every domain whose Models the committed schedule holds, in domain name order:
+    /// each as [`Self::committed_graph`] gives it.
+    pub(in crate::application) async fn committed_graphs(
+        &self,
+    ) -> Vec<(DomainName, Result<ActiveGraph, Report<RegistryError>>)> {
+        let schedule = self.inner.consensus.current_schedule().await;
+        let mut graphs = Vec::with_capacity(schedule.domains.len());
+        for (domain, scheduled) in &schedule.domains {
+            nervix_primitives::task::consume_budget().await;
+            if scheduled.schedule.nodes.is_empty() {
+                continue;
+            }
+            graphs.push((domain.clone(), self.committed_graph(&scheduled.schedule)));
+        }
+        graphs
     }
 }
 
@@ -363,7 +404,7 @@ impl SessionServiceImpl {
         &self,
         inputs: &DomainPlanningInputs,
     ) -> DomainSchedulePlanningSnapshot {
-        let evidence = self.inner.cluster.run_evidence().await;
+        let evidence = self.run_evidence().await;
         let DomainPlacementView {
             live_identities,
             placement_candidate_identities,
@@ -411,7 +452,7 @@ impl SessionServiceImpl {
         std::collections::BTreeMap<ClusterNodeName, nervix_models::CommittedNodeRecord>,
         BTreeSet<ClusterNodeName>,
     ) {
-        let evidence = self.inner.cluster.run_evidence().await;
+        let evidence = self.run_evidence().await;
         let view = DomainPlacementView::capture(&evidence, inputs);
         (view.records, view.cluster_nodes.iter().cloned().collect())
     }
@@ -425,11 +466,19 @@ impl SessionServiceImpl {
         records: &std::collections::BTreeMap<ClusterNodeName, nervix_models::CommittedNodeRecord>,
         candidates: &BTreeSet<ClusterNodeName>,
     ) -> StandingNodeRules {
-        let (Some(graph), Some(scheduled)) = (
-            self.inner.registry.active_graph(inputs.domain()),
-            inputs.scheduled(),
-        ) else {
+        let Some(scheduled) = inputs.scheduled() else {
             return StandingNodeRules::default();
+        };
+        let graph = match self.committed_graph(&scheduled.schedule) {
+            Ok(graph) => graph,
+            Err(error) => {
+                tracing::warn!(
+                    domain = inputs.domain().as_str(),
+                    error = %format_args!("{error:#}"),
+                    "could not build the committed graph to judge its node rules"
+                );
+                return StandingNodeRules::default();
+            }
         };
         // Only an executing domain's change is judged against them.
         match graph.judge_node_rules(
@@ -452,17 +501,76 @@ impl SessionServiceImpl {
     }
 }
 
+/// Keeps each unit whose committed owner no longer keeps its work, a voter whose run is recorded lost
+/// and that this node's probes no longer reach, where `current` places it.
+///
+/// A change plans no move off such an owner: failover moves its units through forced recovery once
+/// the change has ended. A planned handoff from it could never complete. The owner can neither drain
+/// nor hand its state over, so the handoff refuses it once the hold is engaged, and the hold would
+/// first wait, until its gate deadline, for work in motion to that owner, which no answer ends. A
+/// node whose unit layout changes, as an inherited ingestor's does when it regroups, is left as
+/// planned.
+fn leave_lost_owners_to_failover(
+    current: Option<&ScheduledDomain>,
+    planned: &mut ScheduledDomain,
+    live_voters: &[ClusterNodeName],
+) {
+    let Some(current) = current else {
+        return;
+    };
+    for (identity, planned_placement) in planned.placement.nodes_mut() {
+        let current_placement = current.placement.of(identity);
+        if !planned_placement
+            .units
+            .keys()
+            .eq(current_placement.units.keys())
+        {
+            continue;
+        }
+        let units = planned_placement.units.keys().copied().collect::<Vec<_>>();
+        for unit in units {
+            let Some(current_unit) = current_placement.unit(unit) else {
+                continue;
+            };
+            let Some(owner) = current_unit.primary_node.as_ref() else {
+                continue;
+            };
+            let planned_owner = planned_placement
+                .unit(unit)
+                .and_then(|planned_unit| planned_unit.primary_node.as_ref());
+            if live_voters.contains(owner) || planned_owner == Some(owner) {
+                continue;
+            }
+            planned_placement.place_unit(
+                unit,
+                current_unit.primary_node.clone(),
+                current_unit.assigned_nodes.clone(),
+            );
+            if let Some(planned_unit) = planned_placement.units.get_mut(&unit) {
+                planned_unit
+                    .ownership_transition
+                    .clone_from(&current_unit.ownership_transition);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_consensus::{CountedNodes, DomainReadConflict, TransactionScheduleEligibility};
-    use nervix_models::{DomainName, DomainStatus, ResourceName, ScheduledDomain};
+    use nervix_models::{
+        ClusterNodeName, DomainName, DomainStatus, ModelKind, ResourceName, ScheduledDomain,
+    };
     use nervix_recovery::Discarded as _;
 
-    use super::SchedulePlanningStale;
-    use crate::application::test_fixtures::{TestService, build_test_service};
+    use super::{SchedulePlanningStale, leave_lost_owners_to_failover};
+    use crate::application::{
+        ownership_handoff::planned_relocation_count,
+        test_fixtures::{TestService, build_test_service, node_named, scheduled_node, single_unit},
+    };
 
     #[nervix_primitives::test]
     async fn planning_parameter_fence_preflight_tracks_the_complete_parameter_record() {
@@ -767,5 +875,70 @@ mod tests {
         drop(service);
         drop(registry);
         std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
+    }
+
+    /// A junction owned by node-2 and a deduplicator owned by node-1, as committed, and a plan that
+    /// moves the junction to node-1 and the deduplicator to node-3.
+    fn junction_and_deduplicator_moved() -> (ScheduledDomain, ScheduledDomain) {
+        let domain =
+            DomainName::parse("payments").assured("payments is an identifier-shaped literal");
+        let schedule = |junction: &str, deduplicator: &str| {
+            ScheduledDomain::new(
+                domain.clone(),
+                vec![
+                    scheduled_node("fanout", ModelKind::Junction)
+                        .placed_on(Some(node_named(junction)), vec![node_named(junction)]),
+                    scheduled_node("dedupe", ModelKind::Deduplicator).placed_on(
+                        Some(node_named(deduplicator)),
+                        vec![node_named(deduplicator)],
+                    ),
+                ],
+                Vec::new(),
+            )
+        };
+        (schedule("node-2", "node-1"), schedule("node-1", "node-3"))
+    }
+
+    /// A change planned while the junction's owner is recorded lost moves none of that owner's
+    /// units: they stay where the committed schedule places them, for failover to move, and the
+    /// change begins no handoff from that owner. A unit of a live owner still moves as planned.
+    #[test]
+    fn a_change_leaves_the_units_of_a_lost_owner_to_failover() {
+        let (current, mut planned) = junction_and_deduplicator_moved();
+
+        leave_lost_owners_to_failover(
+            Some(&current),
+            &mut planned,
+            &[node_named("node-1"), node_named("node-3")],
+        );
+
+        let junction = single_unit(&planned, 0);
+        assert_eq!(junction.primary_node, Some(node_named("node-2")));
+        assert_eq!(junction.assigned_nodes, vec![node_named("node-2")]);
+        assert_eq!(
+            single_unit(&planned, 1).primary_node,
+            Some(node_named("node-3"))
+        );
+        assert_eq!(planned_relocation_count(Some(&current), Some(&planned)), 1);
+    }
+
+    /// An owner that keeps its work, as a cordoned or terminating voter does, is moved off through
+    /// the planned handoff as before.
+    #[test]
+    fn a_change_moves_the_units_of_an_owner_that_keeps_its_work() {
+        let (current, mut planned) = junction_and_deduplicator_moved();
+        let live_voters: Vec<ClusterNodeName> = vec![
+            node_named("node-1"),
+            node_named("node-2"),
+            node_named("node-3"),
+        ];
+
+        leave_lost_owners_to_failover(Some(&current), &mut planned, &live_voters);
+
+        assert_eq!(
+            single_unit(&planned, 0).primary_node,
+            Some(node_named("node-1"))
+        );
+        assert_eq!(planned_relocation_count(Some(&current), Some(&planned)), 2);
     }
 }

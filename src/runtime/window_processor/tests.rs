@@ -35,6 +35,7 @@ fn window_aggregates_answer_the_selected_output_rows_by_identity() {
         demand_id: 0,
         function: WindowAggregateFunction::Sum,
         percentile: None,
+        result_type: Some(ArrowDataType::Int64),
     };
     let function = FunctionName::WindowAggregate(invocation.clone());
     let aggregate: ArrayRef = StdArc::new(Int64Array::from(vec![10, 20, 30]));
@@ -142,7 +143,7 @@ fn bolero_window_results_match_a_sliding_pair_with_failed_calculations() {
 
 async fn check_sliding_pair_results(rows: impl Iterator<Item = Option<i64>>) {
     let mut window = TestWindow::with_message_width(
-        "SET ratio = 100 / SUM(input.value)",
+        "SET ratio = 100 / SUM::<I64>(input.value)",
         &[optional("value", ParseAsType::I64)],
         &[optional("ratio", ParseAsType::I64)],
         Some(nonzero!(2_u64)),
@@ -1222,7 +1223,7 @@ async fn linear_histogram_delay_retains_removed_step_values_until_expired() {
             input: &window.input_schema.arrow_schema(),
             arguments: &arguments,
         },
-        super::super::window_state::WindowSnapshotLifetime::Branch(window.state.incarnation),
+        window.state.incarnation,
     )
     .await
     .assured("the same histogram plan opens its sealed state")
@@ -1666,7 +1667,10 @@ fn window_aggregate_compilation_reports_missing_schemas_and_targets() {
     let input = named::<RelayName>("latencies");
     let output = named::<RelayName>("summaries");
     let input_schema = test_schema(&[("latency", ParseAsType::I64)]);
-    let aggregate = window_aggregate("SET count = COUNT(input.latency)");
+    let aggregate = window_aggregate(
+        "SET count = COUNT(input.latency)",
+        &arrow_schema::Schema::empty(),
+    );
 
     let output_only =
         HashMap::from_iter([(output.clone(), test_schema(&[("count", ParseAsType::I64)]))]);
@@ -1702,7 +1706,10 @@ fn window_aggregate_compilation_reports_missing_schemas_and_targets() {
         "{missing_field:#}"
     );
 
-    let array = window_aggregate("SET count = [COUNT(input.latency), COUNT(input.latency)]");
+    let array = window_aggregate(
+        "SET count = [COUNT(input.latency), COUNT(input.latency)]",
+        &arrow_schema::Schema::empty(),
+    );
     let scalar_output = HashMap::from_iter([
         (input.clone(), input_schema),
         (output.clone(), test_schema(&[("count", ParseAsType::I64)])),

@@ -9,7 +9,7 @@
 //!   stage and the diagnostic located in that statement, and that a domain clock attachment
 //!   delivers its changes between its replies and ends when its domain leaves the node. An attach
 //!   is answered only once its node has installed the committed domains, and the wait for them
-//!   ends with the session.
+//!   ends with the session. Nothing of a command's records follows the reply that cancels it.
 //! - **Depends on.** The session engine and the session test fixtures.
 //! - **Must not know.** Production ownership beyond the parent module under test.
 
@@ -23,13 +23,14 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_client_wire::{
     AttachDomainClockRequest, CancelRequest, ClientFrame, ClientMessage, ClientRequest,
-    CommandDisposition as WireCommandDisposition, CommandRequest, DetachDomainClockRequest,
-    DomainClockAttachDisposition, DomainClockAttachRefusal, DomainClockAttachmentEndReason,
-    DomainClockDetachDisposition, EmitterOpenRefusal, LeaderRedirect as WireLeaderRedirect,
-    OpenEmitterDisposition, OpenEmitterRequest, OpenIngestorDisposition, OpenIngestorRequest,
-    ReplyBody, RequestId, RequestRejection, RowSchema, ServerEvent, ServerFrame, ServerMessage,
-    SessionLimitSettings, SessionLimits, SubscribeDisposition, SubscribeOutcome, SubscribeRequest,
-    SubscriptionRefusal, SubscriptionType, TransferAssembly, VerifiedFrame,
+    CommandDisposition as WireCommandDisposition, CommandRequest, DescribeRecord,
+    DetachDomainClockRequest, DomainClockAttachDisposition, DomainClockAttachRefusal,
+    DomainClockAttachmentEndReason, DomainClockDetachDisposition, EmitterOpenRefusal, EncodedFrame,
+    LeaderRedirect as WireLeaderRedirect, OpenEmitterDisposition, OpenEmitterRequest,
+    OpenIngestorDisposition, OpenIngestorRequest, RefusalRecovery, RefusedOpenAvailable,
+    RefusedOpenKind, ReplyBody, RequestId, RequestRejection, RowSchema, ServerEvent, ServerFrame,
+    ServerMessage, SessionLimitSettings, SessionLimits, SubscribeDisposition, SubscribeOutcome,
+    SubscribeRequest, SubscriptionRefusal, SubscriptionType, TransferAssembly, VerifiedFrame,
 };
 use nervix_models::{
     ClientConsumerLimits, ClientProducerLimits, ClientProducerRefusal, DomainClockObservation,
@@ -48,7 +49,7 @@ use super::{
     SessionTransport, outbound, producers::SessionProducers,
 };
 use crate::application::{
-    command_result::{CommandDisposition, LeaderRedirect},
+    command_result::{CommandDisposition, CommandRecord, LeaderRedirect},
     session_service::SessionServiceImpl,
     subscription::{SessionDelivery, SessionSubscriptions},
     test_fixtures::{TestService, build_test_service, named, test_command_request},
@@ -91,6 +92,7 @@ impl SessionUnderTest {
             &nervix_models::SessionCapabilities::default(),
         );
         let service = service.clone();
+        let write_ready = service.inner.leadership.follow_write_readiness();
         let task = nervix_primitives::task::spawn(async move {
             service
                 .run_session(
@@ -99,6 +101,7 @@ impl SessionUnderTest {
                     limits,
                     UnboundedReceiverStream::new(inbound_rx),
                     outbound_tx,
+                    write_ready,
                 )
                 .await;
         });
@@ -171,6 +174,24 @@ impl SessionUnderTest {
                 | ServerMessage::TransferPart(_)
                 | ServerMessage::Progress(_)
                 | ServerMessage::Event(_) => {}
+            }
+        }
+    }
+
+    /// The next announcement that a refused open can be sent again. Replies and other events
+    /// before it are skipped.
+    async fn refused_open_available(&mut self) -> RefusedOpenAvailable {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let frame = nervix_primitives::time::timeout(REPLY_TIMEOUT, self.outbound.next())
+                .await
+                .assured("the session announces within the deadline")
+                .assured("the session sends until the test closes it");
+            let frame = VerifiedFrame::<ServerFrame>::verify(frame.into_bytes(), &self.limits)
+                .assured("the session sends verified frames");
+            let message = ServerMessage::decode(&frame).assured("a server frame decodes");
+            if let ServerMessage::Event(ServerEvent::RefusedOpenAvailable(available)) = message {
+                return available;
             }
         }
     }
@@ -260,17 +281,42 @@ async fn endpoint_opens_remain_retryable_until_committed_state_is_admitted() {
         match body {
             ReplyBody::OpenIngestor(outcome) => assert_eq!(
                 outcome.disposition,
-                OpenIngestorDisposition::Refused(ClientProducerRefusal::EndpointUnavailable)
+                OpenIngestorDisposition::Refused {
+                    refusal: ClientProducerRefusal::EndpointUnavailable,
+                    recovery: RefusalRecovery::Announced,
+                }
             ),
             ReplyBody::OpenEmitter(outcome) => assert_eq!(
                 outcome.disposition,
-                OpenEmitterDisposition::Refused(EmitterOpenRefusal::EndpointUnavailable)
+                OpenEmitterDisposition::Refused {
+                    refusal: EmitterOpenRefusal::EndpointUnavailable,
+                    recovery: RefusalRecovery::Announced,
+                }
             ),
             outcome => panic!("expected a typed endpoint refusal, received {outcome:?}"),
         }
     }
     admit(&service).await;
     assert!(service.inner.runtime_admission.is_admitted());
+    // The admission ends both refusals' waits: each is announced once, naming its open.
+    let mut announced = Vec::new();
+    for _ in 0..2 {
+        announced.push(session.refused_open_available().await);
+    }
+    announced.sort_by_key(|available| available.request_id);
+    assert_eq!(
+        announced,
+        [
+            RefusedOpenAvailable {
+                kind: RefusedOpenKind::Producer,
+                request_id: request_id(1),
+            },
+            RefusedOpenAvailable {
+                kind: RefusedOpenKind::Consumer,
+                request_id: request_id(2),
+            },
+        ]
+    );
     for (id, request) in [(3, producer), (4, consumer)] {
         session.send(&ClientMessage {
             request_id: request_id(id),
@@ -281,11 +327,17 @@ async fn endpoint_opens_remain_retryable_until_committed_state_is_admitted() {
         match body {
             ReplyBody::OpenIngestor(outcome) => assert_eq!(
                 outcome.disposition,
-                OpenIngestorDisposition::Refused(ClientProducerRefusal::DomainStopped)
+                OpenIngestorDisposition::Refused {
+                    refusal: ClientProducerRefusal::DomainStopped,
+                    recovery: RefusalRecovery::Retry,
+                }
             ),
             ReplyBody::OpenEmitter(outcome) => assert_eq!(
                 outcome.disposition,
-                OpenEmitterDisposition::Refused(EmitterOpenRefusal::DomainStopped)
+                OpenEmitterDisposition::Refused {
+                    refusal: EmitterOpenRefusal::DomainStopped,
+                    recovery: RefusalRecovery::Retry,
+                }
             ),
             outcome => panic!("expected a committed domain refusal, received {outcome:?}"),
         }
@@ -461,6 +513,7 @@ async fn registration_refuses_a_duplicate_and_every_request_beyond_the_limit() {
         selection,
         producers: SessionProducers::default(),
         consumers: super::consumers::SessionConsumers::default(),
+        refused_opens: super::refused_opens::RefusedOpens::default(),
     };
 
     shared
@@ -630,7 +683,10 @@ async fn a_subscription_statement_the_parser_rejects_is_refused_at_its_rejected_
     };
     assert_eq!(
         outcome.disposition,
-        SubscribeDisposition::Refused(SubscriptionRefusal::InvalidStatement)
+        SubscribeDisposition::Refused {
+            refusal: SubscriptionRefusal::InvalidStatement,
+            recovery: RefusalRecovery::Retry,
+        }
     );
     assert_eq!(outcome.message, "parse error");
     let [diagnostic] = outcome.diagnostics.as_slice() else {
@@ -1084,7 +1140,11 @@ async fn admit(service: &SessionServiceImpl) {
 
 /// The refusal a node that has not proved it caught up answers in place of a terminal refusal.
 fn catching_up(outcome: &SubscribeOutcome) -> bool {
-    outcome.disposition == SubscribeDisposition::Refused(SubscriptionRefusal::Unavailable)
+    outcome.disposition
+        == SubscribeDisposition::Refused {
+            refusal: SubscriptionRefusal::Unavailable,
+            recovery: RefusalRecovery::Announced,
+        }
         && outcome.message == "the serving node is catching up with committed domain state"
 }
 
@@ -1112,16 +1172,30 @@ async fn a_subscription_is_refused_by_what_the_committed_state_lacks_once_its_no
     );
 
     admit(&service).await;
+    // The second refusal replaced the first of the same name, and the admission ends its wait.
+    assert_eq!(
+        session.refused_open_available().await,
+        RefusedOpenAvailable {
+            kind: RefusedOpenKind::Subscription,
+            request_id: request_id(2),
+        }
+    );
     let missing_domain = session.subscribe(3, "absent", statement, None).await;
     assert_eq!(
         missing_domain.disposition,
-        SubscribeDisposition::Refused(SubscriptionRefusal::DomainNotFound)
+        SubscribeDisposition::Refused {
+            refusal: SubscriptionRefusal::DomainNotFound,
+            recovery: RefusalRecovery::Retry,
+        }
     );
     assert_eq!(missing_domain.message, "domain 'absent' does not exist");
     let missing_relay = session.subscribe(4, "default", statement, None).await;
     assert_eq!(
         missing_relay.disposition,
-        SubscribeDisposition::Refused(SubscriptionRefusal::RelayNotFound)
+        SubscribeDisposition::Refused {
+            refusal: SubscriptionRefusal::RelayNotFound,
+            recovery: RefusalRecovery::Retry,
+        }
     );
     assert_eq!(
         missing_relay.message,
@@ -1169,7 +1243,10 @@ async fn a_restoration_expecting_another_schema_than_its_relay_announces_is_refu
         .await;
     assert_eq!(
         changed.disposition,
-        SubscribeDisposition::Refused(SubscriptionRefusal::RelayChanged)
+        SubscribeDisposition::Refused {
+            refusal: SubscriptionRefusal::RelayChanged,
+            recovery: RefusalRecovery::Retry,
+        }
     );
     assert_eq!(
         changed.message,
@@ -1188,7 +1265,10 @@ async fn a_restoration_expecting_another_schema_than_its_relay_announces_is_refu
         .await;
     assert_eq!(
         filtered.disposition,
-        SubscribeDisposition::Refused(SubscriptionRefusal::InvalidFilter),
+        SubscribeDisposition::Refused {
+            refusal: SubscriptionRefusal::InvalidFilter,
+            recovery: RefusalRecovery::Retry,
+        },
         "{filtered:?}"
     );
 
@@ -1198,7 +1278,10 @@ async fn a_restoration_expecting_another_schema_than_its_relay_announces_is_refu
     let in_transaction = session.subscribe(6, "default", statement, None).await;
     assert_eq!(
         in_transaction.disposition,
-        SubscribeDisposition::Refused(SubscriptionRefusal::InTransaction)
+        SubscribeDisposition::Refused {
+            refusal: SubscriptionRefusal::InTransaction,
+            recovery: RefusalRecovery::Retry,
+        }
     );
     assert_eq!(in_transaction.message, super::SESSION_LOCAL_IN_TRANSACTION);
 
@@ -1275,7 +1358,7 @@ fn bounded_state_inspection_reply_preserves_its_typed_refusal_and_requested_form
         let state = outcome.state.assured("typed state is retained");
         assert_eq!(
             state.result,
-            StateInspectionResult::Rejected(StateInspectionRejection::ReplyTooLarge)
+            StateInspectionResult::Rejected(StateInspectionRejection::ReplyTooLarge.into())
         );
         match format {
             InspectionFormat::Json => assert_eq!(outcome.message, state.to_json()),
@@ -1283,6 +1366,133 @@ fn bounded_state_inspection_reply_preserves_its_typed_refusal_and_requested_form
                 outcome.message,
                 state.display_text().assured("refusal text")
             ),
+        }
+    }
+}
+
+/// A client that reads slowly cancels a command while a large record of it still waits for room,
+/// part by part. The parts queued by then arrive, and the reply that ends the command is the last
+/// the client hears of it.
+#[nervix_primitives::test]
+async fn no_part_of_a_record_follows_the_reply_that_cancels_its_command() {
+    let TestService {
+        service,
+        registry: _registry,
+        path,
+    } = build_test_service(true).await;
+    let capabilities =
+        nervix_models::SessionCapabilities::resolve(nervix_models::SessionCapabilityValues {
+            queue_memory_bytes: NonZeroU64::new(64 << 20),
+            ..Default::default()
+        })
+        .assured("the fixture configures eight frames for each lane");
+    let (outbound, mut frames) = outbound::channel(CancellationToken::new(), &capabilities);
+    let limits = small_limits(1 << 20);
+    let subscriptions = SessionSubscriptions::for_user(named::<UserName>("default"));
+    let (selection, _) = nervix_primitives::sync::watch::channel(None);
+    let shared = SessionShared {
+        service: service.clone(),
+        transport: SessionTransport::Grpc,
+        delivery: SessionDelivery {
+            outbound,
+            limits,
+            rows_per_frame: capabilities
+                .subscription_rows_per_frame()
+                .try_into()
+                .assured("default rows fit usize"),
+        },
+        in_flight: nervix_primitives::sync::blocking::Mutex::new(InFlightRequests::default()),
+        progress_changed: nervix_primitives::sync::Notify::new(),
+        view: nervix_primitives::sync::blocking::RwLock::new(subscriptions.view()),
+        selection,
+        producers: SessionProducers::default(),
+        consumers: super::consumers::SessionConsumers::default(),
+        refused_opens: super::refused_opens::RefusedOpens::default(),
+    };
+    let command = request_id(1);
+    shared
+        .register(command, InFlightKind::Request, None, None)
+        .assured("the command registers");
+    // Far more parts than the lane holds, so the record is still being written when it is cancelled.
+    let line = "a line of a description ".repeat(64);
+    let record = CommandRecord::Describe(DescribeRecord::Details {
+        lines: vec![line; 64],
+    });
+
+    let served = async {
+        let written = shared.send_command_record(command, record, None);
+        let cancelled = shared.cancel(request_id(2), CancelRequest { target: command });
+        let (written, ()) = futures_util::join!(written, cancelled);
+        shared.delivery.outbound.end(None);
+        written
+    };
+    let read = async {
+        let mut heard = Vec::new();
+        while let Some(frame) = frames.next().await {
+            nervix_primitives::task::consume_budget().await;
+            heard.extend(Heard::of(frame, command, &limits));
+        }
+        heard
+    };
+    let (written, heard) = nervix_primitives::time::timeout(REPLY_TIMEOUT, async {
+        futures_util::join!(served, read)
+    })
+    .await
+    .assured("the record and its cancellation both end while the client reads");
+
+    let parts = heard
+        .iter()
+        .filter(|heard| **heard == Heard::RecordPart)
+        .count();
+    assert!(
+        parts >= 8,
+        "the record filled the lane first: {parts} parts"
+    );
+    assert_eq!(
+        heard.last(),
+        Some(&Heard::Cancelled),
+        "the reply that ends the command is the last of it"
+    );
+    assert_eq!(
+        written,
+        Err(nervix_models::StateInspectionRejection::OwnerUnavailable),
+        "the rest of the record is not written"
+    );
+    std::fs::remove_dir_all(&path).assured("the test database directory is removable");
+}
+
+/// What a client hears of one command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Heard {
+    RecordPart,
+    Cancelled,
+}
+
+impl Heard {
+    /// What `frame` says of `command`, if anything.
+    fn of(
+        frame: EncodedFrame<ServerFrame>,
+        command: RequestId,
+        limits: &SessionLimits,
+    ) -> Option<Self> {
+        let frame = VerifiedFrame::<ServerFrame>::verify(frame.into_bytes(), limits)
+            .assured("the session sends verified frames");
+        match ServerMessage::decode(&frame).assured("a server frame decodes") {
+            ServerMessage::TransferPart(part) if part.request_id() == command => {
+                Some(Self::RecordPart)
+            }
+            ServerMessage::Reply(reply) if reply.request_id == command => {
+                assert!(
+                    matches!(reply.body, ReplyBody::Cancelled(_)),
+                    "the command is cancelled, not answered with {:?}",
+                    reply.body
+                );
+                Some(Self::Cancelled)
+            }
+            ServerMessage::Reply(_)
+            | ServerMessage::TransferPart(_)
+            | ServerMessage::Progress(_)
+            | ServerMessage::Event(_) => None,
         }
     }
 }
@@ -1319,6 +1529,7 @@ async fn a_request_that_asked_for_progress_is_reported_until_its_terminal_reply(
         selection,
         producers: SessionProducers::default(),
         consumers: super::consumers::SessionConsumers::default(),
+        refused_opens: super::refused_opens::RefusedOpens::default(),
     });
     let interval = nervix_client_wire::ProgressInterval::new(std::time::Duration::from_millis(100))
         .assured("100 ms is the shortest interval the protocol allows");

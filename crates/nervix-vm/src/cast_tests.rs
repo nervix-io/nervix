@@ -12,6 +12,8 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::num::NonZeroUsize;
+
 use arrow_array::{
     Array, ArrayRef, BooleanArray, FixedSizeListArray, Float32Array, Float64Array, Int64Array,
     ListArray, StringArray, TimestampNanosecondArray,
@@ -74,10 +76,23 @@ fn texts(values: &[&str]) -> ArrayRef {
 }
 
 fn plan(value: &DataType, target: &DataType) -> ListCast {
-    let CastTarget::List(plan) = CastTarget::between(value, target)
-        .unwrap_or_else(|refusal| panic!("{value} AS {target} converts, refused: {refusal}"))
+    let mut element = value;
+    let mut target_element = target;
+    while let Some(level) = ListLevel::of(element) {
+        element = level.items.data_type();
+    }
+    while let Some(level) = ListLevel::of(target_element) {
+        target_element = level.items.data_type();
+    }
+    let kind = if element == &DataType::Utf8 && target_element != &DataType::Utf8 {
+        ConversionKind::Parse
+    } else {
+        ConversionKind::Cast
+    };
+    let CastTarget::List(plan) = CastTarget::between(value, target, kind)
+        .unwrap_or_else(|refusal| panic!("{kind:?} from {value} to {target} refused: {refusal}"))
     else {
-        panic!("{value} AS {target} is a list conversion");
+        panic!("{value} to {target} is a list conversion");
     };
     plan
 }
@@ -89,15 +104,15 @@ struct Converted {
 }
 
 impl Converted {
-    /// The reason recorded for each row, `None` for a row that recorded none.
-    fn reasons(&self) -> Vec<Option<SideErrorReason>> {
+    /// The text of the reason recorded for each row, `None` for a row that recorded none.
+    fn reasons(&self) -> Vec<Option<String>> {
         let mut reasons = Vec::with_capacity(self.errors.row_count());
         for row in self.errors.iter() {
             match row {
                 [] => reasons.push(None),
                 [error] => {
                     assert_eq!(error.span, SPAN, "a row error names the conversion's span");
-                    reasons.push(Some(error.reason.clone()));
+                    reasons.push(Some(error.reason.to_string()));
                 }
                 errors => panic!("a row records at most one conversion failure, found {errors:?}"),
             }
@@ -112,6 +127,8 @@ fn convert(plan: &ListCast, input: &ArrayRef, on_failure: CastFailure) -> Conver
         .convert(
             TypedArray::Generic(StdArc::clone(input)),
             on_failure,
+            Disclosure::Shown,
+            NonZeroUsize::MIN,
             &mut errors,
             SPAN,
         )
@@ -123,13 +140,13 @@ fn convert(plan: &ListCast, input: &ArrayRef, on_failure: CastFailure) -> Conver
 }
 
 /// Converts `input` under both policies and checks that both yield `expected`, with `failures`
-/// recorded only by `AS`.
+/// recorded only when the conversion reports errors.
 fn assert_converts(
     value: &DataType,
     target: &DataType,
     input: &ArrayRef,
     expected: &ArrayRef,
-    failures: &[Option<SideErrorReason>],
+    failures: &[Option<String>],
 ) {
     let plan = plan(value, target);
     let strict = convert(&plan, input, CastFailure::Error);
@@ -178,12 +195,16 @@ fn null_elements(column: &ArrayRef) -> usize {
     }
 }
 
-fn element_failure(target: RegisterType) -> Option<SideErrorReason> {
-    Some(SideErrorReason::ListElementCastFailed { target })
+/// The reason a row with an element that does not convert records: the first such element's
+/// reason, marked as a list element.
+fn element_failure(reason: &str) -> Option<String> {
+    Some(format!("PARSE list element: {reason}"))
 }
 
-fn length_failure(expected: usize, found: usize) -> Option<SideErrorReason> {
-    Some(SideErrorReason::ListCastLengthMismatch { expected, found })
+fn length_failure(expected: usize, found: usize) -> Option<String> {
+    Some(format!(
+        "CAST list of length {found} does not fit an ARRAY of length {expected}"
+    ))
 }
 
 #[test]
@@ -262,9 +283,9 @@ fn a_list_converts_only_to_a_list_type_nested_as_deep_with_arrays_of_its_length(
         ),
     ] {
         assert_eq!(
-            CastTarget::between(&value, &target),
+            CastTarget::between(&value, &target, ConversionKind::Cast),
             Err(refusal.clone()),
-            "{value} AS {target}"
+            "{value} to {target}"
         );
         assert_eq!(refusal.to_string(), message);
     }
@@ -277,13 +298,11 @@ fn a_list_converts_only_to_a_list_type_nested_as_deep_with_arrays_of_its_length(
         (integer_vec.clone(), integer_pair.clone()),
         (integer_grid.clone(), vec_type(vec_type(DataType::Float32))),
         (vec_type(DataType::Binary), array_type(DataType::Binary, 4)),
-        (vec_type(DataType::Utf8), vec_type(datetime_type())),
-        (vec_type(DataType::Boolean), vec_type(datetime_type())),
     ] {
-        let converted = CastTarget::between(&value, &target);
+        let converted = CastTarget::between(&value, &target, ConversionKind::Cast);
         assert!(
             matches!(converted, Ok(CastTarget::List(_))),
-            "{value} AS {target}: {converted:?}"
+            "{value} to {target}: {converted:?}"
         );
     }
 }
@@ -291,11 +310,11 @@ fn a_list_converts_only_to_a_list_type_nested_as_deep_with_arrays_of_its_length(
 #[test]
 fn a_scalar_conversion_keeps_its_bytes_and_type_refusals() {
     assert_eq!(
-        CastTarget::between(&DataType::Int64, &DataType::Utf8),
+        CastTarget::between(&DataType::Int64, &DataType::Utf8, ConversionKind::Cast),
         Ok(CastTarget::Scalar(RegisterType::Utf8))
     );
     assert_eq!(
-        CastTarget::between(&DataType::Binary, &DataType::Binary),
+        CastTarget::between(&DataType::Binary, &DataType::Binary, ConversionKind::Cast),
         Ok(CastTarget::Scalar(RegisterType::Binary))
     );
     for (value, target) in [
@@ -303,16 +322,79 @@ fn a_scalar_conversion_keeps_its_bytes_and_type_refusals() {
         (DataType::Utf8, DataType::Binary),
     ] {
         assert_eq!(
-            CastTarget::between(&value, &target),
+            CastTarget::between(&value, &target, ConversionKind::Cast),
             Err(CastRefusal::Bytes)
         );
     }
-    let refusal = CastTarget::between(&DataType::Float16, &DataType::Int64)
+    let refusal = CastTarget::between(&DataType::Float16, &DataType::Int64, ConversionKind::Cast)
         .expect_err("the VM holds no register for a half-precision float");
     assert_eq!(
         refusal.to_string(),
-        "casts are only implemented for supported nervix VM types, found Float16 AS Int64"
+        "conversion from Float16 to Int64 is unsupported"
     );
+}
+
+#[test]
+fn scalar_and_list_conversions_refuse_the_same_operation_and_type_pairs() {
+    for (kind, value, target, refusal) in [
+        (
+            ConversionKind::Cast,
+            DataType::Utf8,
+            DataType::Int64,
+            CastRefusal::CastFromText {
+                target: DataType::Int64,
+            },
+        ),
+        (
+            ConversionKind::Parse,
+            DataType::Int64,
+            DataType::Utf8,
+            CastRefusal::ParseFromValue {
+                value: DataType::Int64,
+            },
+        ),
+        (
+            ConversionKind::Parse,
+            DataType::Utf8,
+            DataType::Utf8,
+            CastRefusal::ParseToText,
+        ),
+        (
+            ConversionKind::Cast,
+            DataType::Boolean,
+            datetime_type(),
+            CastRefusal::BooleanDatetime,
+        ),
+        (
+            ConversionKind::Cast,
+            datetime_type(),
+            DataType::Boolean,
+            CastRefusal::BooleanDatetime,
+        ),
+    ] {
+        assert_eq!(
+            CastTarget::between(&value, &target, kind),
+            Err(refusal.clone())
+        );
+        assert_eq!(
+            CastTarget::between(&vec_type(value), &array_type(target, 2), kind),
+            Err(refusal),
+        );
+    }
+
+    for target in [
+        DataType::Int64,
+        DataType::Boolean,
+        DataType::Float32,
+        datetime_type(),
+    ] {
+        let register =
+            RegisterType::from_data_type(&target).assured("each listed type is a VM scalar");
+        assert_eq!(
+            CastTarget::between(&DataType::Utf8, &target, ConversionKind::Parse),
+            Ok(CastTarget::Scalar(register)),
+        );
+    }
 }
 
 #[test]
@@ -499,7 +581,7 @@ fn a_container_conversion_reuses_the_element_values() {
         assert_eq!(
             integer_elements(&converted.output, 2).values().as_ptr(),
             integer_elements(input, 2).values().as_ptr(),
-            "{value} AS {target} reuses the element values"
+            "{value} to {target} reuses the element values"
         );
     }
 
@@ -572,27 +654,30 @@ fn an_element_that_does_not_convert_fails_its_whole_list() {
         &vec_type(DataType::Int64),
         &input,
         &expected,
-        &[None, None, element_failure(RegisterType::Int64), None, None],
+        &[
+            None,
+            None,
+            element_failure("text 'x' is not an integer"),
+            None,
+            None,
+        ],
     );
 
-    // An element converts by the scalar rule of its pair, which converts no BOOL to a DATETIME,
-    // so every list that holds one fails and an empty list still converts.
-    let flags = vec_column(
-        StdArc::new(BooleanArray::from(vec![true, false])),
-        &[0, 2],
-        None,
-    );
+    let dates = vec_column(texts(&["yesterday", "tomorrow"]), &[0, 2], None);
     let expected = vec_column(
         StdArc::new(TimestampNanosecondArray::from(Vec::<i64>::new()).with_timezone_utc()),
         &[0, 0],
         Some(&[true, false]),
     );
     assert_converts(
-        &vec_type(DataType::Boolean),
+        &vec_type(DataType::Utf8),
         &vec_type(datetime_type()),
-        &flags,
+        &dates,
         &expected,
-        &[None, element_failure(RegisterType::Datetime)],
+        &[
+            None,
+            element_failure("text 'yesterday' is not an RFC 3339 date and time"),
+        ],
     );
 }
 
@@ -699,7 +784,7 @@ fn a_failure_anywhere_in_a_nested_list_fails_its_outermost_row() {
         &rows_type,
         &words,
         &expected,
-        &[None, element_failure(RegisterType::Int64)],
+        &[None, element_failure("text 'three' is not an integer")],
     );
 }
 
@@ -752,6 +837,8 @@ fn a_column_of_another_type_is_a_typed_runtime_error() {
         .convert(
             TypedArray::Generic(input),
             CastFailure::Error,
+            Disclosure::Shown,
+            NonZeroUsize::MIN,
             &mut errors,
             SPAN,
         )
@@ -778,7 +865,7 @@ fn an_array_type_of_no_element_is_refused_as_unsupported() {
         (vec_type(DataType::Int64), array_type(DataType::Int64, -1)),
         (array_type(DataType::Int64, 0), vec_type(DataType::Int64)),
     ] {
-        let refusal = CastTarget::between(&value, &target)
+        let refusal = CastTarget::between(&value, &target, ConversionKind::Cast)
             .expect_err("no Nervix type holds an ARRAY of no element");
         assert_eq!(
             refusal,
@@ -811,7 +898,7 @@ fn an_element_failure_beside_null_elements_hidden_by_a_null_array_fails_only_its
         &array_type(DataType::Int64, 2),
         &pairs,
         &expected,
-        &[None, None, element_failure(RegisterType::Int64)],
+        &[None, None, element_failure("text 'x' is not an integer")],
     );
 }
 

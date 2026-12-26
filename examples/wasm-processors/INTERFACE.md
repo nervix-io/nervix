@@ -33,7 +33,7 @@ The guest imports these functions from the `env` module:
 | `nervix_dump_state` | `() -> i32` | Serializes the guest's durable computation state into the reusable buffer and returns the byte size, or a negative code when it cannot serialize the state. The host keeps the state saved last when a save fails. |
 | `nervix_load_state` | `(ptr: i32, size: i32) -> i32` | Loads previously dumped guest state bytes into an instance the host initialized with `nervix_init`. Returns `-7` or `-8` when it rejects the saved state, and another negative code when restoring fails for any other reason. |
 | `nervix_reset_state` | `() -> i32` | Clears guest-owned state while keeping the reusable buffer. The host resolves this export when it instantiates a branch but never calls it: every new state lifetime starts in a newly instantiated guest. |
-| `nervix_describe_state` | `() -> i32` | Writes a `StateDescription` message, named sections of typed Arrow rows, into the reusable buffer and returns its byte size; returns `0` to describe no state and a negative code when it cannot describe its state. The host calls it only to answer a state inspection, on a scratch instance restored from the branch's committed checkpoint, and reports every value it describes as withheld, because guest state is always sensitive. |
+| `nervix_describe_state` | `() -> i32` | Writes a `StateDescription` message, named sections of typed Arrow rows, into the reusable buffer and returns its byte size; returns `0` to describe no state and a negative code when it cannot describe its state. The host calls it only to answer a state inspection, on a scratch instance restored from the state the branch saved last, and reports every value it describes as withheld, because guest state is always sensitive. |
 
 Return code `0` means success. Negative return codes are guest errors:
 
@@ -63,7 +63,7 @@ from anywhere inside a callback without re-entering its own exports.
 The request names nothing. It is scoped to the calling branch and to the state generation that
 branch is running in, so a guest can never select another processor, domain, branch, or generation.
 
-Only the callbacks the host completes with a checkpoint — `nervix_process_batch`,
+Only the callbacks the host completes by saving the guest's state — `nervix_process_batch`,
 `nervix_on_timeout`, and `nervix_flush` — own uncommitted effects a reset can discard, so only
 those callbacks admit a request. Every other operation, including `nervix_init`,
 `nervix_dump_state`, `nervix_load_state`, and `nervix_read_emit`, is answered with `-9` and
@@ -74,17 +74,17 @@ Once the host accepts a request, the callback that made it is terminal:
 - Output the callback queued for `nervix_read_emit` is discarded and never dispatched.
 - Every input the branch holds, including input the guest still buffers, is negatively
   acknowledged, so a source with acknowledgements redelivers it into the new lifetime.
-- No checkpoint is taken, because the state the callback would save is exactly the state the reset
+- Nothing is saved, because the state the callback would save is exactly the state the reset
   discards.
 - The instance is dropped with its pending timeout handles, and the branch runs no further callback
   in the lifetime being replaced.
-- Effects earlier callbacks already published stand, because their checkpoints completed.
+- Effects earlier callbacks already published stand.
 
 A callback that asks and then fails is still asking, and asking repeatedly — several times inside
 one callback, or from several callbacks of one state lifetime — replaces that lifetime exactly
 once. The return code says only that the host took the request. It is never proof that a new
-lifetime became durable: the guest learns that by being initialized again, with no
-`nervix_load_state` call, in a new lifetime.
+lifetime began: the guest learns that by being initialized again, with no `nervix_load_state` call,
+in a new lifetime.
 
 Clearing the guest's own fields is an ordinary application-state mutation that the next
 `nervix_dump_state` saves, and needs none of this.
@@ -94,7 +94,8 @@ Clearing the guest's own fields is an ordinary application-state mutation that t
 Each input or output payload is one size-prefixed FlatBuffer whose root is the
 `Message` union in
 [`nervix_wasm.fbs`](../../crates/nervix-wasm-protocol/schema/nervix_wasm.fbs).
-Every buffer carries the `NVWZ` file identifier. The ABI function's size
+Every buffer carries the `NVXA` file identifier. Rebuild guests with the current
+SDK or generated bindings when the identifier changes. The ABI function's size
 argument or return value must agree with the internal FlatBuffers size prefix.
 Arrow IPC values are FlatBuffers byte vectors and are read as borrowed slices
 without deserializing or copying them. Crossing the WebAssembly linear-memory
@@ -159,6 +160,12 @@ Generated field names must be empty. The host compares all other field
 properties with every referencing destination field, including data type,
 nullability, timestamp properties, nested types, fixed lengths, and metadata.
 Each referencing route must have the generated batch's row count.
+
+`ProcessorTypeKind.Decimal` declares `decimal_precision` and `decimal_scale`. The
+Arrow type is `Decimal128` through 38 digits and `Decimal256` through 76, including
+inside lists. A generated coefficient that exceeds its precision raises a
+validation error for that row on the named output. Valid rows and other outputs
+continue.
 
 Generated row `R` is positional. Input row `R` is selected independently by
 that routed row's `source_token`. Routes that need different generated row

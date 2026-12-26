@@ -7,9 +7,10 @@ The per-message model has `features: FLOAT[2] -> score: FLOAT[1]`.
 The alternate per-message model has the same signature and different parameters, so tests can
 tell which of two resource versions produced a score.
 The batch model has `features, mask: FLOAT[batch, 2] -> scores: FLOAT[batch, 2]`.
-The slow model has the per-message signature and keeps one CPU busy for about two seconds a run.
 Its outputs include a batch-wide feature mean so tests can distinguish one
 collected-batch invocation from repeated single-message invocations.
+The slow model has the per-message signature and keeps one CPU busy for about two seconds a run.
+The table model has the per-message signature, 4 MiB of weights and 4 MiB of working memory.
 """
 
 from __future__ import annotations
@@ -102,6 +103,17 @@ def tensor_initializer(name: str, dims: list[int], values: list[float]) -> bytes
     for value in values:
         out += field_fixed32(4, value)
     out += field_string(8, name)
+    return bytes(out)
+
+
+def constant_initializer(name: str, dims: list[int], value: float) -> bytes:
+    """One F32 tensor whose every entry is `value`, stored as raw little-endian bytes."""
+    out = bytearray()
+    for dim in dims:
+        out += field_varint(1, dim)
+    out += field_varint(2, TENSOR_FLOAT)
+    out += field_string(8, name)
+    out += field_bytes(9, struct.pack("<f", value) * math.prod(dims))
     return bytes(out)
 
 
@@ -269,6 +281,43 @@ def running_sum_graph(*, score_shape_from_features: bool = False) -> bytes:
     return bytes(out)
 
 
+def paired_running_sum_graph() -> bytes:
+    """Carry two named state values under port names unlike the fields they hold.
+
+    `next_total` adds the features to `carry_total`, and `next-count` adds one to the scalar
+    `carry-count`. `score` sums `next_total` and `seen` repeats the new count, so routes observe
+    both values advance. A first feature of 2 makes Reshape refuse the run after both successors
+    have been computed, so a refused run tests that both values keep their preceding generation.
+    """
+    out = bytearray()
+    out += message_field(
+        1, node("Add", ["carry_total", "features"], ["next_total"], "advance_total")
+    )
+    out += message_field(1, node("Add", ["carry-count", "one"], ["next-count"], "advance_count"))
+    out += message_field(1, node("Identity", ["next-count"], ["seen"], "seen"))
+    out += message_field(
+        1,
+        node("ReduceSum", ["next_total"], ["sum"], "sum", [attribute_int("keepdims", 1)]),
+    )
+    out += message_field(
+        1, node("Split", ["features"], ["requested_size", "unused"], "read_size")
+    )
+    out += message_field(
+        1, node("Cast", ["requested_size"], ["score_shape"], "score_shape", [attribute_int("to", 7)])
+    )
+    out += message_field(1, node("Reshape", ["sum", "score_shape"], ["score"], "check_size"))
+    out += field_string(2, "nervix_paired_running_sum")
+    out += message_field(5, tensor_initializer("one", [], [1.0]))
+    out += message_field(11, value_info("features", [2]))
+    out += message_field(11, value_info("carry_total", [2]))
+    out += message_field(11, value_info("carry-count", []))
+    out += message_field(12, value_info("score", [1]))
+    out += message_field(12, value_info("seen", []))
+    out += message_field(12, value_info("next_total", [2]))
+    out += message_field(12, value_info("next-count", []))
+    return bytes(out)
+
+
 # 256 KiB of F32 state per branch: wide enough that a few branches outgrow a few MiB of memory,
 # well within the one 8 MiB snapshot section a declaration must fit.
 WIDE_STATE_ELEMENTS = 64 * 1024
@@ -352,6 +401,46 @@ def slow_score_graph() -> bytes:
     return bytes(out)
 
 
+# The side of the table model's square table, and so of the matrix one run computes: 1,048,576 F32
+# entries, 4 MiB, for each.
+TABLE_SIDE = 1024
+
+
+def table_score_graph() -> bytes:
+    """Hold a known amount of weights, and compute in a known amount of working memory.
+
+    The two features, whole numbers below the side, name two rows of the table. The run multiplies
+    those rows' transpose by them, which gives a square matrix as large as the table. Every table
+    entry is one divided by the side, so every matrix entry is two divided by the side squared and
+    the matrix sums to two. The score is that sum times the features' sum, exactly, since every
+    table entry is a power of two. ONNX Runtime reads the rows from the table as it stores them, so
+    it keeps no packed copy of the weights.
+    """
+    out = bytearray()
+    out += message_field(
+        1, node("Cast", ["features"], ["rows"], "rows", [attribute_int("to", TENSOR_INT64)])
+    )
+    out += message_field(1, node("Gather", ["table", "rows"], ["taken"], "take"))
+    out += message_field(1, node("Transpose", ["taken"], ["turned"], "turn"))
+    out += message_field(1, node("MatMul", ["turned", "taken"], ["matrix"], "multiply"))
+    out += message_field(
+        1, node("ReduceSum", ["matrix"], ["two"], "sum", [attribute_int("keepdims", 1)])
+    )
+    out += message_field(
+        1, node("ReduceSum", ["features"], ["total"], "total", [attribute_int("keepdims", 1)])
+    )
+    out += message_field(1, node("Mul", ["total", "two"], ["scaled"], "scale"))
+    out += message_field(1, node("Reshape", ["scaled", "score_shape"], ["score"], "score"))
+    out += field_string(2, "nervix_table_score")
+    out += message_field(
+        5, constant_initializer("table", [TABLE_SIDE, TABLE_SIDE], 1.0 / TABLE_SIDE)
+    )
+    out += message_field(5, int64_initializer("score_shape", [1], [1]))
+    out += message_field(11, value_info("features", [2]))
+    out += message_field(12, value_info("score", [1]))
+    return bytes(out)
+
+
 def model_proto(graph: bytes) -> bytes:
     opset_import = field_string(1, "") + field_varint(2, 13)
     return (
@@ -410,6 +499,11 @@ def main() -> None:
         help="path to write the running-sum model that can refuse one row's score shape",
     )
     parser.add_argument(
+        "--paired-running-sum-output",
+        default="tests/fixtures/onnx/paired_running_sum.onnx",
+        help="path to write the running-sum model that carries two named state values",
+    )
+    parser.add_argument(
         "--wide-running-sum-output",
         default="tests/fixtures/onnx/wide_running_sum.onnx",
         help="path to write the running-sum model whose state is 256 KiB wide",
@@ -418,6 +512,11 @@ def main() -> None:
         "--slow-score-output",
         default="tests/fixtures/onnx/slow_score.onnx",
         help="path to write the per-message model whose every run keeps one CPU busy",
+    )
+    parser.add_argument(
+        "--table-score-output",
+        default="tests/fixtures/onnx/table_score.onnx",
+        help="path to write the per-message model with 4 MiB of weights and of working memory",
     )
     args = parser.parse_args()
 
@@ -457,12 +556,18 @@ def main() -> None:
     checked_running_sum_output = Path(args.checked_running_sum_output)
     checked_running_sum_output.parent.mkdir(parents=True, exist_ok=True)
     checked_running_sum_output.write_bytes(model_proto(running_sum_graph(score_shape_from_features=True)))
+    paired_running_sum_output = Path(args.paired_running_sum_output)
+    paired_running_sum_output.parent.mkdir(parents=True, exist_ok=True)
+    paired_running_sum_output.write_bytes(model_proto(paired_running_sum_graph()))
     wide_running_sum_output = Path(args.wide_running_sum_output)
     wide_running_sum_output.parent.mkdir(parents=True, exist_ok=True)
     wide_running_sum_output.write_bytes(model_proto(wide_running_sum_graph()))
     slow_score_output = Path(args.slow_score_output)
     slow_score_output.parent.mkdir(parents=True, exist_ok=True)
     slow_score_output.write_bytes(model_proto(slow_score_graph()))
+    table_score_output = Path(args.table_score_output)
+    table_score_output.parent.mkdir(parents=True, exist_ok=True)
+    table_score_output.write_bytes(model_proto(table_score_graph()))
     print(f"wrote {output} weights={weights!r} bias={bias!r}")
     print(
         f"wrote {alternate_output} weights={ALTERNATE_WEIGHTS!r} bias={ALTERNATE_BIAS!r}"
@@ -474,6 +579,7 @@ def main() -> None:
     print(f"wrote {scalar_output}")
     print(f"wrote {running_sum_output}")
     print(f"wrote {checked_running_sum_output}")
+    print(f"wrote {paired_running_sum_output}")
     print(f"wrote {wide_running_sum_output}")
     print(f"wrote {slow_score_output}")
 

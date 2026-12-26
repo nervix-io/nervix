@@ -18,7 +18,6 @@ arch-into = { workspace = true }
 arrow-arith = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
-arrow-cast = { workspace = true }
 arrow-ord = { workspace = true }
 arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
@@ -28,12 +27,15 @@ chrono = { workspace = true }
 error-stack = { workspace = true }
 faster-hex = { workspace = true }
 indexmap = { workspace = true }
+itoa = { workspace = true }
 jiff = { workspace = true }
 jiff-tzdb = { workspace = true }
+lexical-core = { workspace = true }
 md5 = { workspace = true }
 meticulous = { workspace = true }
 nervix-approx-into = { workspace = true }
 nervix-crypto = { workspace = true }
+nervix-decimal = { workspace = true }
 nervix-execution = { workspace = true }
 nervix-models = { workspace = true, features = ["arrow"] }
 nervix-simd-kernels = { workspace = true }
@@ -41,6 +43,7 @@ regex = { workspace = true }
 regex-automata = { workspace = true }
 # Integers beyond 64 bits read as the nearest F64, so a document holding one is still valid JSON
 # and an extraction reports the number as out of range rather than the document as malformed.
+hifijson = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
 nervix-recovery = { workspace = true }
 simd-json = { workspace = true, features = ["big-int-as-float"] }
@@ -54,6 +57,7 @@ uuid = { workspace = true, features = ["v4", "v7"] }
 xxhash-rust = { workspace = true }
 
 [dev-dependencies]
+bigdecimal = { workspace = true }
 bolero = { workspace = true }
 criterion = { workspace = true }
 fastrand = { workspace = true }

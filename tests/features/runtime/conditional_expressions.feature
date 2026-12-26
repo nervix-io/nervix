@@ -190,6 +190,7 @@ Feature: Conditional expressions
           SET simple_result = CASE input.kind
                 WHEN "a" THEN 1
                 WHEN "b" THEN 2
+                WHEN NULL THEN 4
                 ELSE 3
               END,
               if_result = IF input.score > 0 THEN input.score ELSE 0 END,
@@ -216,7 +217,7 @@ Feature: Conditional expressions
       """
     Then within "5s" the relay subscription receives payloads containing all fragments
       """
-      "first_result":10 | "id":"null-kind" | "if_result":5 | "simple_result":3
+      "first_result":10 | "id":"null-kind" | "if_result":5 | "simple_result":4
       """
     And the last relay subscription payload does not contain "maybe_result"
     And the relay subscription does not receive a payload within "1s"
@@ -279,7 +280,7 @@ Feature: Conditional expressions
         TO routed_results
           INHERIT ALL
           SET result = CASE
-            WHEN input.kind = 'number' THEN (input.raw AS I64) * 2
+            WHEN input.kind = 'number' THEN (PARSE::< I64 >(input.raw)) * 2
             WHEN input.kind = 'pattern' THEN IF regexp_like(input.raw, input.pattern) THEN 1 ELSE -1 END
             ELSE 0
           END
@@ -321,7 +322,7 @@ Feature: Conditional expressions
       "id":"matched" | "result":1
       "id":"unmatched" | "result":-1
       "id":"other" | "result":0
-      "source_id":"unparsable" | cannot cast value to Int64
+      "source_id":"unparsable" | PARSE text 'x' is not an integer
       "source_id":"broken" | invalid regular expression | unclosed group
       """
     And the relay subscription does not receive a payload within "1s"

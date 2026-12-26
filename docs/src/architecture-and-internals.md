@@ -8,13 +8,21 @@ Use it for:
 
 - control-plane and data-plane structure
 - [coverage reports: producer scopes, source mapping, integrity verdicts, advisory scores and the complexity gate](./coverage-reports.md)
+- [build and test parallelism: the sizing owner, its readings and modes, the start gate and memory
+  shares, its decision record, test runners' counts, the contract register and its validator, and
+  the evidence behind each value](./build-and-test-parallelism.md)
 - [execution primitives: backend selection, native and browser capabilities, permissions, and verification boundaries](./execution-primitives.md)
 - [data-plane concurrency: publication, ownership, ordering, production-owner models, and diagnostic locks](./data-plane-concurrency.md)
 - [execution plans: the committed schedule, typed revisions, local binding, publication, and recovery](./execution-plans.md)
 - [typed failure ownership, the report model, fixed outcome boundaries, sensitivity, recovery, enforcement, and public diagnostics](./errors-and-diagnostics.md)
 - [typed absence, semantic states, validation boundaries, state identity, and boundary encodings](./typed-states.md)
-- [connector and entity kinds through statement heads, Models, typed plans and composition](./connector-contract.md#connector-and-entity-kinds)
+- [node file reload: the files a node reads at startup and again only on SIGHUP, one round of
+  checks and an all-or-nothing apply, outcomes and secret-free logs, overlapping signals and the
+  stop, the Kubernetes operator's managed renewal, and the checklist for a new node-local file
+  input](./node-file-reload.md)
+- [connector and entity kinds through statement heads and Models](./connector-contract.md#connector-and-entity-kinds)
 - [connector crate ownership, the shared ingestor and emitter contract, and host execution](./connector-contract.md#ownership-and-dependency-direction)
+- [one lifecycle on both sides, host handles, declared host policy, plans converted at the composition root and the shared request intake](./connector-contract.md#one-lifecycle-on-both-sides)
 - [emitter batching: compatible membership, exact byte bounds, native containers, retry, lifecycle
   and measured tuning evidence](./emitter-batching.md)
 - [HTTP emitter request preparation, delivery, lifecycle, and qualification](./http-emitter-architecture.md)
@@ -59,6 +67,9 @@ Use it for:
   fault injection, scenarios and verdicts, seeded replay, artifacts, suites and their CI](./cluster-chaos.md)
 - [property testing and fuzzing: registered Bolero targets, current-domain corpora, ordinary
   regressions, sanitizer libFuzzer runs and exact failure replay](./property-testing-and-fuzzing.md)
+- [Kani proofs: when a decision needs one, proof domains and assumptions, full-width and
+  bounded-sequence claims, required witnesses, negative qualification, the pinned verifier and
+  its upgrade, CI selection, release records and proof evidence beside coverage](./kani-proofs.md)
 - [the expression VM: compilation, columnar execution, kernels and SIMD, function families, window
   aggregates and sketches, and adding a function](./vm-functions.md)
 - [SIMD kernels: typed buffer ownership, dispatch and build targets, exact results, caller

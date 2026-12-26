@@ -32,9 +32,10 @@ Feature: A DESCRIBE summary streams each unit's state as its owner answers, with
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA held_order ( sequence I64 );
       CREATE REORDERER held
         FROM incoming
-        BY input.sequence
+        BY SCHEMA held_order INHERIT sequence
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
@@ -99,9 +100,10 @@ Feature: A DESCRIBE summary streams each unit's state as its owner answers, with
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY ordered SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE SCHEMA held_order ( sequence I64 );
       CREATE REORDERER held
         FROM incoming
-        BY input.sequence
+        BY SCHEMA held_order INHERIT sequence
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
@@ -175,3 +177,61 @@ Feature: A DESCRIBE summary streams each unit's state as its owner answers, with
       | cluster_size |
       | 1            |
       | 3            |
+
+  # A node that has just started takes statements before it runs its domains again. Until then it has
+  # nothing to count, so it says that it is not ready. The DESCRIBE waits for it and asks again.
+  @materialized_state_inspection
+  Scenario Outline: A DESCRIBE through node "<reader>" waits until a node that has just started runs its state again on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    # The node is held for longer than a read of state rows may take. A summary has no such limit.
+    And node-1 starts with state-inspection-read-timeout = 1s
+    And node-2 starts with state-inspection-read-timeout = 1s
+    And node-3 starts with state-inspection-read-timeout = 1s
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 1 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE VHOST edge describe-start-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "relay" "events" is saved as placeholder "owner"
+    When a node other than "{{owner}}", when the cluster has one, is saved as placeholder "other"
+    And http payload is posted to node "node-1" with host "describe-start-{{test_id}}.example.com" path "/events"
+      """
+      [ {"tenant":"gamma","seq":3}, {"tenant":"beta","seq":1}, {"tenant":"eta","seq":2} ]
+      """
+    Then within "30s" a client of every node sees relay "events" hold 3 materialized rows
+    When the cluster is restarted while runtime installation on node "{{owner}}" waits
+    Then node "{{owner}}" reaches its runtime installation pause
+    Given client "reader" is connected to node "<reader>"
+    When client "reader" runs this DESCRIBE in the background
+      """
+      DESCRIBE RELAY events;
+      """
+    And physical time passes for "3s"
+    Then the background DESCRIBE has streamed no line starting with "rows:"
+    When runtime installation on node "{{owner}}" is released
+    Then within "60s" the background DESCRIBE completes with every unit in order
+      """
+      branches: 3
+      rows: 3
+      """
+
+    Examples:
+      | cluster_size | reader    |
+      | 1            | {{owner}} |
+      | 3            | {{owner}} |
+      | 3            | {{other}} |

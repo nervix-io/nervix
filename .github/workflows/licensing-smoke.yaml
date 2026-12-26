@@ -16,8 +16,7 @@ permissions:
   contents: read
 
 env:
-  # Boat machines set en_US.UTF-8, whose collation orders `sort` output differently. Keep the
-  # C.UTF-8 locale of GitHub's runner image, which the scripts and their tests expect.
+  # Keep the C.UTF-8 locale that the scripts and their tests expect.
   LC_ALL: C.UTF-8
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   KACHE_VERSION: "2.5.1"
@@ -50,7 +49,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100"
+          toolchain: "1.101"
           targets: wasm32-unknown-unknown
 
       - name: Install cargo tools

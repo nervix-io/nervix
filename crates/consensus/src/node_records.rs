@@ -329,7 +329,7 @@ mod tests {
         CudaProviderRegistration, Detected, ExecutionProviders, GpuDevice, GpuDevices,
         GpuInventory, MAX_NODE_TAGS, MAX_PROPERTY_LIST_ITEMS, MAX_PROPERTY_TEXT_BYTES,
         MAX_TAG_KEY_BYTES, MAX_TAG_VALUE_BYTES, NodeCapabilityRecord, NodeProperties, NodeTags,
-        OnnxRuntime, OnnxRuntimeDetection, PropertyText, TagKey, TagValue, UndetectedReason,
+        OnnxRuntime, PropertyText, TagKey, TagValue, UndetectedReason,
     };
 
     use super::*;
@@ -339,7 +339,11 @@ mod tests {
             architecture: PropertyText::new("x86_64").expect("short printable text"),
             cpu_model: Detected::Undetected(UndetectedReason::NotReported),
             gpus: GpuInventory::Undetected(UndetectedReason::LibraryUnavailable),
-            onnx: OnnxRuntimeDetection::Undetected(UndetectedReason::LibraryUnavailable),
+            onnx: OnnxRuntime {
+                version: Detected::Undetected(UndetectedReason::NotReported),
+                providers: Detected::Undetected(UndetectedReason::QueryFailed),
+                cuda: CudaProviderRegistration::NotInLibrary,
+            },
         }
     }
 
@@ -705,13 +709,13 @@ mod tests {
                 devices: GpuDevices::try_from(devices).expect("the device list bound"),
                 driver: Detected::Value(property()),
             },
-            onnx: OnnxRuntimeDetection::Loaded(OnnxRuntime {
+            onnx: OnnxRuntime {
                 version: Detected::Value(property()),
                 providers: Detected::Value(
                     ExecutionProviders::try_from(providers).expect("the provider list bound"),
                 ),
                 cuda: CudaProviderRegistration::Registered,
-            }),
+            },
         };
         largest
     }

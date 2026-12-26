@@ -105,7 +105,7 @@ Feature: WebSocket client ingestor scheduling
       "user_id":201
       """
 
-  Scenario: A soft placement default change does not move a WebSocket client ingestor
+  Scenario: A soft domain-wide placement rule does not move a WebSocket client ingestor
     Given the HTTP mock server is running
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started

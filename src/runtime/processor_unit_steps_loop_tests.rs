@@ -17,17 +17,20 @@
 
 use std::num::NonZeroUsize;
 
-use nervix_interconnect::{PartitionClaimOutcome, PartitionClaimStep};
-use nervix_models::StateInspectionBranchSelection as Selection;
+use nervix_interconnect::{PartitionClaimOutcome, PartitionReleaseTime};
 
 use super::*;
-use crate::runtime::processor_partition_moves::HolderKeyRequest;
+use crate::runtime::{
+    partition_holdings::HolderReply,
+    processor_partition_moves::{HolderKeyRequest, HolderStep},
+};
 
 /// Waits until a job waits for a data-path permit of the executor, as a branch whose batch found
 /// every permit held does.
 async fn until_a_batch_waits_for_the_data_class(executor: &Executor) {
     timeout(WAIT, async {
-        while executor.snapshot().data_path.waiting == 0 {
+        // The job that fills the place has one more of its kind waiting behind it.
+        while executor.snapshot().data_path.waiting < 2 {
             sleep(Duration::from_millis(10)).await;
         }
     })
@@ -41,7 +44,7 @@ async fn until_inspected(processor: &RunningProcessor, branches: &[Option<Branch
     timeout(WAIT, async {
         loop {
             let inspected = processor
-                .inspected_branches(Selection::All)
+                .inspected_branches()
                 .await
                 .expect("the processor names its branches");
             if inspected == branches {
@@ -121,7 +124,7 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
     .expect("the processor takes its command");
     assert_eq!(
         processor
-            .inspected_branches(Selection::All)
+            .inspected_branches()
             .await
             .expect("a unit whose checkpoint waits for a branch still names its branches"),
         vec![alpha.clone()],
@@ -169,6 +172,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
         current: RelayPartitioning::of_partitions(partitions(8)),
         previous: RelayPartitioning::of_partitions(partitions(4)),
+        holding: Default::default(),
         unit,
     };
     fixture.template.owner = NodeUnitRef::new(fixture.template.owner.node.clone(), unit);
@@ -186,6 +190,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
             unit,
         ),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
                 inferencer_model: None,
@@ -225,14 +230,40 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         .await
         .expect("the input queues");
     until_a_batch_waits_for_the_data_class(&executor).await;
-    let (response, released) = oneshot::channel();
+    // Nothing waits for a key released at rest, so its busy branch goes on and the claimant is
+    // refused at once.
+    let (reply, refused) = HolderReply::channel();
     processor
         .commands
         .send(ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
             epoch: transition.epoch,
             key: alpha.clone(),
-            step: PartitionClaimStep::Release,
-            response,
+            step: HolderStep::Release {
+                time: PartitionReleaseTime::AtRest,
+                reply,
+            },
+        }))
+        .await
+        .expect("the processor takes the claimant's release at rest");
+    let refused = timeout(WAIT, refused)
+        .await
+        .expect("a busy branch does not hold back the answer")
+        .expect("the processor keeps the claimant's response");
+    assert!(
+        refused.is_err(),
+        "a branch at work is not released at rest, found {refused:?}"
+    );
+    until_inspected(&processor, &[alpha.clone(), beta.clone()]).await;
+    let (reply, released) = HolderReply::channel();
+    processor
+        .commands
+        .send(ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
+            epoch: transition.epoch,
+            key: alpha.clone(),
+            step: HolderStep::Release {
+                time: PartitionReleaseTime::WorkFinished,
+                reply,
+            },
         }))
         .await
         .expect("the processor takes the claimant's release");
@@ -250,12 +281,12 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         .expect("the release is answered once alpha has stopped")
         .expect("the processor keeps the claimant's response");
     assert!(
-        matches!(outcome, Ok(PartitionClaimOutcome::Released(_))),
+        matches!(outcome, Ok(PartitionClaimOutcome::Released { .. })),
         "the claimant receives alpha's released state, found {outcome:?}"
     );
     assert_eq!(
         processor
-            .inspected_branches(Selection::All)
+            .inspected_branches()
             .await
             .expect("the processor names its branches"),
         vec![beta.clone()],

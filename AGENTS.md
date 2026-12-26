@@ -92,21 +92,28 @@ Each layer may name only layers inside it, from innermost outward.
 
 1. **Primitives.** Self-contained structures and conversions that name nothing in Nervix,
    including `nervix-primitives` for all [execution-sensitive primitives](#execution-sensitive-primitives).
-2. **Vocabulary.** Models, names, timestamps, branch keys and node references.
-3. **Language.** Plexus lexing, parsing, completion and lowering to Models. Only the language
+2. **Connector declarations.** The driver-free declaration contract
+   (`nervix-connector-declarations`) and each connector's driver-free declaration crate under
+   `crates/connectors/<name>/declarations`, which declare client `CONFIG` keys, driver
+   pass-through, emitter `PROPERTIES` names and closed `VALUES` names through one
+   `ConnectorDeclarations` interface. Vocabulary, language, engines, decisions, data plane,
+   control plane and edges may name connector declarations; connector driver implementations stay
+   in engines and infrastructure and are named only by the server.
+3. **Vocabulary.** Models, names, timestamps, branch keys and node references.
+4. **Language.** Plexus lexing, parsing, completion and lowering to Models. Only the language
    crate, formatter, client tools and session adapter name the parser. Other layers consume Models
    where their boundary permits them.
-4. **Engines and infrastructure.** The expression VM and frontend, UDF and WASM hosts, wire
-   codecs, connector contract and crates, consensus, interconnect, gossip, state and resource stores.
-   Callers drive engines, which make no graph decisions.
-5. **Decisions.** Registry validation, placement, scheduling and planning. Use synchronous pure
+5. **Engines and infrastructure.** The expression VM and frontend, UDF and WASM hosts, wire
+   codecs, connector contract and driver crates, consensus, interconnect, gossip, state and resource
+   stores. Callers drive engines, which make no graph decisions.
+6. **Decisions.** Registry validation, placement, scheduling and planning. Use synchronous pure
    functions with typed inputs and outcomes, no Tokio types, locks or shared maps in signatures,
    and unit tests directly over those inputs.
-6. **Data plane.** Per-node execution of relays, branch-local processor tasks, the connector host,
+7. **Data plane.** Per-node execution of relays, branch-local processor tasks, the connector host,
    materialized state and acknowledgement tracking. Apply decisions and execute plans.
-7. **Control plane.** Transactions, domain lifecycle, schedule application, observation,
+8. **Control plane.** Transactions, domain lifecycle, schedule application, observation,
    subscriptions, resources and cluster coordination.
-8. **Edges.** Session service, HTTP endpoints, cluster API, metric exposition, web console and
+9. **Edges.** Session service, HTTP endpoints, cluster API, metric exposition, web console and
    client tools.
 
 Test and benchmark harnesses may name any layer. Product code never names them.
@@ -162,6 +169,10 @@ ownership. State the target contract and name any contradiction and the layer it
   Interconnect](docs/src/interconnect.md#membership-consensus-and-bulk-transfer) owns the transfer.
 - The registry validates domains, references, schemas, branches, capabilities and execution
   contracts before a graph becomes active.
+- Apply every statement in a model run to its candidate Models in written order, checking each
+  statement's own targets as it applies. Only a completed run supplies Models to the graph
+  builder. Build and validate the graph from the result of that run. A resource or reset step ends
+  the preceding run, so each run that can publish and run receives its own graph verdict.
 - A change that passed validation commits, and nothing after the commit fails it on a node:
   everything after the commit is scheduling and connector behavior. Whatever is structurally wrong
   is found before the commit, a WASM module and every plan and program included. An external
@@ -187,11 +198,34 @@ ownership. State the target contract and name any contradiction and the layer it
   projections of that one value, and clients and bindings read the typed value, never its rendering.
 - Branch runtime ownership and its relation to scheduling are defined in
   [A branch owns its runtime](#a-branch-owns-its-runtime).
-- Server endpoint definitions and bound intakes form one immutable host-and-path publication. A
-  request resolves it once, and a WebSocket connection keeps its selected route and signaling
-  protocol. An ingestor's close or drop ends its exact intake lifetime before the binding is withdrawn,
-  so retained routes reject further intake and cannot attach to a replacement ingestor; a request
-  admitted before that ending may finish through the intake it borrowed.
+- Server endpoint definitions and their ingestors' seats form one immutable host-and-path
+  publication. A request resolves it once, and a WebSocket connection keeps its route, the seats on
+  it and its signaling protocol. An ingestor's seats last as long as the ingestor is installed on the
+  node, as its quiesce does, never only as long as one copy of it. The copies take the seat in turn,
+  so a connection goes on with the next copy. Between two
+  copies a stand-in has the seat and admits only into the quiesce, whether a pause holds it or not:
+  a request or frame reaching the stand-in, or still holding the ended intake, follows the mode, and
+  what the mode keeps reaches the next copy only through the quiesce, oldest first. An ingestor that
+  a statement drops or replaces with another entity, that its node no longer runs or whose domain
+  stops ends its seats, so retained routes reject further intake and never reach a replacement
+  ingestor; a request admitted before that ending may finish through the intake it borrowed. A copy
+  that the node's termination cuts off leaves no stand-in. An ended seat, or an ingestor
+  dropped while its quiesce held the payload, has no part in an answer the route's other ingestors
+  can give; a quiesce that a stop ended refuses in full. A frame waiting at several ingestors is
+  called off at all of them or at none. A connection goes on only while what it opened under stays
+  unchanged: the address, the signaling protocol and whether its frames are answered. When one of
+  these changes, the connection closes with 1013 at its next frame, which no ingestor takes. An
+  ingestor that goes on has another seat by then, so a client that connects again at once finds it
+  there. A frame that no ingestor takes and no answer reports closes its connection, during
+  signaling too. A pause holds new intake through the quiesce alone, never through the domain's
+  clock.
+- An ingestor unit's quiesce, with what its `ON QUIESCE` mode kept, lasts as long as the node runs
+  the unit, never only as long as one copy of it, for every connector. The end of a hold ends the
+  pause alone. What was kept is delivered before anything read after it, oldest first, by the next
+  copy too. An unchanged push listener the next copy can reuse has one reader at a time and keeps
+  taking input under the original pause mode through the handoff. Close a changed subscription
+  before starting its replacement. A drop, a stop, a shutdown or a unit that leaves the node ends
+  the quiesce and reports how many payloads it still kept.
 - Every server-side runtime entity that binds a configured listening port runs on every live node,
   with a listener independent of leadership and placement that stays present across every cluster
   event: leader changes, node joins, node restarts and recovery.
@@ -212,6 +246,22 @@ ownership. State the target contract and name any contradiction and the layer it
   stream, and ended input opens no transport.
 - Connectors adapt external systems at explicit data-plane boundaries and never weaken internal
   schema, branch, error or sensitivity rules.
+
+### Client sessions and tools
+
+- A client restores a subscription or domain clock only while it still wants that observation.
+  During restoration, a typed refusal that the domain or relay is gone or that the relay changed
+  ends the observation exactly as a server ending would. A temporary refusal keeps it interrupted
+  until the condition carried by the typed result permits another attempt. [Restoration And
+  Bounded Consumers](docs/src/client-session-protocol.md#restoration-and-bounded-consumers) owns
+  these outcomes.
+- The CLI selects its exit status from the typed disposition or error context. A completed run
+  returns 0, a definitive failure 1, and invalid arguments 2. A command or upload whose outcome
+  is uncertain returns 3 and prints its original execution reference or upload identity. A
+  completed backup whose archive could not be downloaded returns 3 with its execution reference.
+  Cancellation of a command before admission returns 130. A successful exit from an interactive
+  or streaming observer returns 0. [Exit Status](docs/src/client-tools-cli.md#exit-status) owns
+  the mappings.
 
 ### Client host bindings
 
@@ -248,9 +298,30 @@ checklists.
 - A connector is an engine the host drives. The host, the server's data plane, owns task lifecycle,
   branch routing, acknowledgement tracking, quiesce, retry and flush cadence, buffering, metrics and
   events; the connector owns its driver, configuration interpretation, header semantics and
-  per-record outcomes and decides nothing about the graph. It reads no Model, only the typed plan
-  the decision layer converts once, and only the server, the composition root, names every
-  connector.
+  per-record outcomes and decides nothing about the graph. It reads no Model, only its typed plan:
+  connector declarations (`nervix::connector(declaration)`) stay driver-free so vocabulary,
+  language, decisions, console and CLI read them directly, while the decision layer, vocabulary,
+  language and connector declarations name no connector implementation crate, which the compiler
+  refuses through `nervix::connector(implementation)`. The server, the composition root and the
+  only crate that names every connector implementation, converts each vocabulary plan once into the
+  connector's own plan. [Plans and the composition root](docs/src/connector-contract.md#plans-and-the-composition-root)
+- Ingestors and emitters share one lifecycle. `open(plan, host)` is the only constructor of a
+  connector crate's entity, and the host opens each instance once and keeps it across failures:
+  `resume` acquires or repairs its transport, `suspend` stops using it, `verify_entity` checks a
+  provisioned entity, and `close` ends the exact instance, once an emitter has answered `finish` for
+  what its client still holds. The host publishes each instance's readiness on both sides. Client
+  producers and consumers are server-owned entities that follow the same lifecycle: a producer opens
+  through the ingestor composition path as a request connector and hands each batch to the request
+  intake HTTP and WebSocket endpoints share, and a consumer opens through the emitter composition
+  path.
+  [One lifecycle on both sides](docs/src/connector-contract.md#one-lifecycle-on-both-sides)
+- What the host must know to run an entity is declared once beside its capabilities and read
+  through its `KIND` by one composition path on each side: whether every node runs it, the loop
+  that drives it, when an intake leaves its group, a paced entity's first poll and intake batch,
+  its use of the node resolver, the input an emitter takes and its instancing. No start plan,
+  composer or host loop decides any of it again, and no entity declares a refusal for a full node:
+  every intake waits for its place. [Declared host
+  policy](docs/src/connector-contract.md#declared-host-policy)
 - Every connector component reaches its node only through its host handle: an ingestor or emitter
   through `IngestorHost` or `EmitterHost`, which the host hands to `open` and to every ingestor
   `resume` and read, a pooled client through `PooledClientHost` and a partition inspector through
@@ -268,23 +339,34 @@ checklists.
 - Models, plans and runtime composition nest connector, then entity. Every entity, a second one
   included, has its own plan variant and concrete connector type; no mode flag or shared private
   mechanism replaces an entity boundary. The type declares its vocabulary kind
-  (`IngestorConnector::KIND`, or the emitter's `KIND` and object-safe `EmitterLifecycle::kind()`),
-  and the composition root asserts plan-to-implementation kinds at compile time.
-- Every connector and entity fact a statement can name lives in its vocabulary declaration:
-  reference kind, external locator and name rule, ordered options and required choices, delivery
-  and publishing modes, quiesce, header model, typed metadata, envelope clauses, batching, transfers
-  that can break partway, bounds and waits. Grammar, registry, planning, completion, console and
-  documentation consume that declaration; the host executes its typed projection in the plan. No
-  reader keeps a second case table or default, and the registry names no connector crate
+  (`IngestorConnector::KIND`, or the emitter's `KIND` and object-safe `EmitterLifecycle::kind()`)
+  and exposes its connector's `ConnectorDeclarations::DEFINED_NAMES` alongside pooled clients and
+  partition inspectors; the composition root asserts plan-to-implementation kinds and declaration
+  identity at compile time.
+- Every connector declares the names it defines — client `CONFIG` keys, driver pass-through,
+  emitter `PROPERTIES` names and closed `VALUES` names — once in its driver-free declaration crate
+  through `ConnectorDeclarations` (`ConnectorDefinedNames`), stating empty kinds explicitly (`&[]`).
+  Every remaining connector and entity fact a statement can name lives in its vocabulary
+  declaration: reference kind, external locator and name rule, ordered options and required
+  choices, delivery and publishing modes, quiesce, header model, typed metadata, envelope clauses,
+  batching, transfers that can break partway, bounds and waits. Grammar, Models, registry,
+  planning, completion, console, CLI and documentation consume those declarations; the host
+  executes their typed projection in the plan. No reader keeps a second case table or default, and
+  the registry names no connector driver crate
   ([Entity declarations](docs/src/connector-contract.md#entity-declarations) owns the checklist).
 - Plexus writes only the modes each entity declares, with `MODE NO ACK`, `MODE ACK SEQUENTIAL`,
   `MODE ACK PARALLEL MAX <n>` or a request-response `MODE ACK` as appropriate. Transport levers
   are entity options, not mode variants. External locators are string literals validated by the
   entity and sent with their spelling intact; Nervix references stay typed identifiers.
-- Every client declares its `CONFIG` keys, types, required/default and confidential values, and
-  whether Nervix or a named driver namespace reads them. `CREATE` and `ALTER` validate
-  Nervix-owned keys and run available network-free driver checks before storage; only declared
-  driver pass-through remains raw.
+- Every connector client declares its `CONFIG` keys, types, presence/defaults, confidentiality,
+  file roles, readers and Nervix or driver ownership in its connector's `ConnectorDefinedNames`.
+  `CREATE` and `ALTER` validate Nervix-owned keys and run available network-free driver checks
+  before storage; only declared driver pass-through remains raw. Connector implementations read
+  client settings only through `ClientConfigReader` and their declared `ClientConfigKey` constants
+  (which apply declared defaults in one place and are enforced by
+  `nervix::undeclared_client_config_read`), never by literal key name or raw
+  `ClientConfigEntry::key` inspection, and map emitter `PROPERTIES` and closed `VALUES` directly
+  from their declared names without local name tables.
 - Connector names come from `ConnectorKind`'s display and entity names from their declarations, and
   every label and prefix (configuration errors, transports, metrics, logs, dataflow identifiers,
   `DESCRIBE`) derives from them, with no other spelling or case table; external protocol and
@@ -295,7 +377,9 @@ checklists.
   path does not perform.
 - Every failed external answer has one [connector outcome](docs/src/connector-contract.md#failure-and-observation):
   record rejection, transient failure or misconfiguration. Classify at the transport boundary
-  from the entity's declared table. Preserve typed codes and declare any required text match.
+  from the entity's declared table, or, where the entity declares that its statement writes the
+  table, as HTTP's `ON RESPONSE` arms do, from the statement's arms alone, with no fixed table or
+  fallback beside them. Preserve typed codes and declare any required text match.
   Use the contract's [typed local rejection helpers](docs/src/connector-contract.md#typed-local-rejections)
   before sending a record the connector cannot publish.
 - Route [back-off hints](docs/src/connector-contract.md#back-off-hints) through the shared parser
@@ -486,8 +570,11 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   through its own optional `turmoil` feature. Ordinary graphs with or without defaults exclude
   checkers, simulators, modeled wrappers, detectors, modes and paused clocks. Ordinary builds
   re-export directly with zero added allocations, wrappers, dispatch, locks, refcounts or
-  scheduling points. Only modeled and diagnostic builds adapt while preserving library
-  semantics and stating their observations.
+  scheduling points. The one exception is the task join: `task::JoinHandle`, `JoinSet` and
+  `AbortOnDropHandle` wrap the runtime's own in every build so a join never hands back a panic,
+  with one branch when a join completes and no allocation, lock, refcount or scheduling point
+  ([Panics and recovery](#panics-and-recovery)). Only modeled and diagnostic builds otherwise
+  adapt while preserving library semantics and stating their observations.
 - **Targets.** Atomics and shared ownership work in the browser. Other families need `native`.
   Unsupported modes or capabilities fail with the boundary diagnostic first. Vocabulary and
   browser graphs contain no async runtime or network library. Release-image binaries declare
@@ -565,11 +652,19 @@ own contract.
   frequency or disposal.
 - Parametrizer partition ownership, branch membership publication, branch-owned parts and the
   partition invariant. [Branch-Owned Runtime](docs/src/branch-owned-runtime.md)
+- Partition declarations and the partition seed, execution units and the schedule of each unit,
+  inherited Kafka and Pulsar partitions and their grouping, ingestor and emitter instances, record
+  keys and destination partitions, hop correspondence classes, partition epochs, key catalogs and
+  claims, and their failures, guarantees, limits and observability.
+  [Partitioned Branches](docs/src/partitioned-branches.md) How claims publish, wait and recover
+  belongs in [Data-Plane Concurrency](docs/src/data-plane-concurrency.md#partition-transitions-and-key-claims),
+  and placement statements in [Placement Policies](docs/src/placement.md).
 - Expression lowering, semantic catalog and registration, type and sensitivity checking, constant
   folding and expression sharing, compiled programs and prepared artifacts, runtime bridge and
   context, scalar operands, selected-row conditionals, row and batch errors, kernel selection
-  and SIMD, function families, list conversions and kernels, injected functions, window aggregation
-  and sketches, retained sequences, bounds and recovery, and adding internal types or functions.
+  and SIMD, conversion rules, chosen result types and what a conversion error shows, function
+  families, list kernels, injected functions, window aggregation and sketches, retained sequences,
+  bounds and recovery, and adding internal types or functions.
   [VM Functions](docs/src/vm-functions.md) Public function contracts belong in
   [Expression Functions](docs/src/filter-map-functions.md).
 - Kernel ownership, dispatch and build targets, arithmetic and bitmap contracts, byte scanning,
@@ -582,10 +677,10 @@ own contract.
 - Resource catalog, upload installation and replication, version resolution, binding validation,
   classification, pinning and loading, `REBIND RESOURCE` and HTTPS certificate installation.
   [Resource Versions And Bindings](docs/src/resource-versions.md)
-- Guest save contents, callback-completing checkpoints and held acknowledgements, local and replica
-  durability, generations and what advances them, ownership fencing and forced recovery,
-  coordinated, guest-requested and rejected-state resets, save/restore/reset ABI and rebinding.
-  [WASM State And Recovery](docs/src/wasm-state.md)
+- Guest save contents, the save that completes a callback and the acknowledgements it holds, the
+  save's copies on disk and replicas, generations and what advances them, ownership fencing and
+  forced recovery, coordinated, guest-requested and rejected-state resets, save/restore/reset ABI
+  and rebinding. [WASM State And Recovery](docs/src/wasm-state.md)
 - Per-branch inferencer `STATE` tensors, schema and model identity, publication after admitted
   batches, snapshot frame, cadence and bound, branch-incarnation restore, eviction, replicas,
   planned handoff, forced recovery, archive sections, rebinding and redeclaration, and recovery
@@ -608,6 +703,10 @@ own contract.
 - Setting declarations, defaults, derivations, fixed contracts, validation, carriers, change
   procedures, capability sizing and enforcement. [Node Settings](docs/src/node-settings.md)
   Operator node and cluster sizing and settings during a roll belong in [Sizing A Node](docs/src/sizing.md).
+- The files `nervix-server` options name and the node reads again on SIGHUP: which take part, the
+  first read, request admission, the round of checks and the all-or-nothing apply, outcomes and
+  their logs, overlapping signals and the stop, the renewal the Kubernetes operator drives, and the
+  checklist for a new node-local file input. [Node File Reload](docs/src/node-file-reload.md)
 - TLS providers, security digests, randomness, password and key derivation, signatures, fixed
   interconnect TLS, outward policy and paths, non-approved hashes and their purpose records,
   cryptography dependencies in the `nervix-server` graph, authored-cryptography check,
@@ -630,17 +729,25 @@ own contract.
 - Coverage producers and exports, source mapping and exclusions, ordinary report ownership, merge
   records and integrity verdicts, patch coverage, advisory CRAP, workspace union and mandatory
   complexity count. [Coverage Reports And The Complexity Gate](docs/src/coverage-reports.md)
+- Build, lint and test parallelism, local and CI: the sizing owner's readings, modes, overrides,
+  start gate, memory shares and decision record, each test runner's count, where each run takes its
+  count, the contract register and its validator, and the evidence behind each value.
+  [Build And Test Parallelism](docs/src/build-and-test-parallelism.md)
 - Bolero target registry and documentation-only CI selection.
   [Property Testing And Fuzzing](docs/src/property-testing-and-fuzzing.md)
+- When a decision needs a Kani proof, proof domains and assumptions, full-width and bounded-sequence
+  claims, witnesses, negative qualification, the inventory, runner and evidence reader, the pinned
+  verifier and its upgrade, CI selection and release records. [Kani Proofs](docs/src/kani-proofs.md)
 - Starting, observing, diagnosing and stopping in-process nodes, server processes, scenarios or
   entire runs, harness budgets and their measurements, and suite CI.
   [Integration Test Lifecycle](docs/src/integration-test-lifecycle.md)
 - `turmoil` mode, dependency and scheduler-conflict checks, socket, certificate-clock, entropy
   and CPU seams, runner, scenario driver, failure records and replay, scenarios and their committed
   seeds and bounds, recipes and CI. [Deterministic Interconnect Simulation](docs/src/interconnect-simulation.md)
-- `scripts/chaos`, Compose deployment, fixtures, image pins, verifiers and self-tests, `justfile`
-  chaos recipes, the `Chaos` workflow and `Docker Build` chaos and diagnostic-image jobs.
-  Product contracts verified by chaos remain with their owners. [External Cluster Chaos](docs/src/cluster-chaos.md)
+- `scripts/chaos`, Compose deployment, fixtures, image pins, verifiers and self-tests, how a task
+  proves a [correctness fix](#correctness-fixes), `justfile` chaos recipes, the `Chaos` workflow
+  and `Docker Build` chaos and diagnostic-image jobs. Product contracts verified by chaos remain
+  with their owners. [External Cluster Chaos](docs/src/cluster-chaos.md)
 - All CI-affecting labels. [Developing Nervix](docs/src/developing-nervix.md#ci-labels)
 - What licensing grants and never limits, unlicensed operation, persistent and ephemeral activation,
   maintaining and obtaining a license. Update for every change to licensing behavior, free policy,
@@ -662,6 +769,15 @@ own contract.
   travels along a route, the `SEND TO` of an error arm or an `ON CORRELATION TIMEOUT SEND
   TO` action, or reaches a node as a relay's materialized state. The registry refuses a change that
   would close one before any of it applies, and names the loop.
+- `Model::relay_access` in the vocabulary owns every Model kind's record inputs, materialized
+  state reads and relay writes, including how each write delivers rows. Route, node and emitter
+  error arms all contribute their `SEND TO` writes. Use these declarations as the sole source for
+  loop refusal, swap stop order, model-change gates, ownership handoffs and repartition planning.
+- In the same change that adds a clause or graph node, declare every relay connection it adds in
+  that owner. This includes `FALLBACK SEND TO`, the reads and writes of query nodes, and sends
+  from `CATCH` arms. When adding a `CATCH` arm, also account for the result hop from each attached
+  graph node whose result the origin awaits. Reject an arm that sends back into the path it came
+  from. A record the arm sends starts a separate path from those original results.
 - Every order that follows the data may rely on it, such as the order in which a change stops the
   parts it replaces. No placement, scheduling, runtime or rendering path keeps a case for a loop in
   one domain graph; a view that overlays a graph before and after a change still meets cycles.
@@ -719,11 +835,31 @@ own contract.
   `ARRAY` and `VEC` elements uses named list functions, with distinct names for list/list and
   list/scalar arithmetic. New list functions start with `list_` and have names distinct from
   window aggregates.
-- List element types and containers change through `AS` or `TRY_CAST` with the full target list
-  type. These casts preserve nesting depth. Use `list_reshape` to give a fixed array a new shape
-  and `list_flatten` to remove one list level. Expressions share one declared-type grammar.
+- `CAST` converts a typed value and `PARSE` reads one from text, for scalars, list elements and list
+  containers alike. A `TRY_` form gives a typed null for the failure of its own conversion only.
+  Conversions are exact except when converting to a float or casting a float to a decimal. A
+  conversion into a float gives the closest value the type holds and fails beyond its range or
+  when a nonzero value would become zero. A cast from a float to a decimal rounds its shortest
+  round-tripping text to the target scale, with halves away from zero.
+- The expression VM's conversion module owns every conversion rule, and no conversion uses Arrow's
+  cast. Never give a rule a second copy in a function, a compile-time path, a host or a connector. A
+  new internal type decides its `CAST` and `PARSE` in the change that adds it. [Conversions And
+  Result Types](docs/src/vm-functions.md#conversions-and-result-types)
+- A function whose result type the author chooses, such as a conversion, a JSON read or a total,
+  takes it from the declared field it fills or from `::<TYPE>` after its name, never from an
+  argument.
+- A `CAST` or `PARSE` error may show its value only when the operand is not sensitive.
+- A list conversion names the full target list type and preserves the nesting depth. Use
+  `list_reshape` to give a fixed array a new shape and `list_flatten` to remove one list level.
+  Expressions share one declared-type grammar.
 - Nullability is part of the type contract: required uninitialized fields are errors, and optional
   uninitialized fields finalize as typed nulls.
+- Equality (`=`, `!=`, `IS [NOT] DISTINCT FROM`, `IN`/`NOT IN`, simple `CASE`, `nullif`, and
+  constructed processor keys) returns a required `BOOL` where two missing values compare equal
+  (`NULL = NULL` is `TRUE`) and a missing value differs from any present value. Ordering
+  comparisons (`<`, `<=`, `>`, `>=`) and three-valued Boolean operators (`AND`, `OR`, `NOT`) keep
+  their own null contracts. [Comparison And
+  Equality](docs/src/filter-map-functions.md#comparison-and-equality)
 - Sensitivity may be promoted but never downgraded implicitly. External emission of a sensitive
   value requires explicit leakage, including codec payloads, direct `VALUES`, inherited fields and
   written headers.
@@ -751,8 +887,8 @@ own contract.
   rule of its innermost type, under the list field's `ENCODE` rule.
 - A format's decoder and encoder work from the validated pair of wire type and internal type, with
   the rule where the pair leaves a choice, and never read or write a Nervix type name in a payload.
-- A change to a wire type enum or to the encoding rules changes the registry's Model archive header,
-  the consensus keyspace namespace and the interconnect's wire contract in the same change. A new
+- A change to a wire type enum or to the encoding rules changes the consensus keyspace namespace
+  and the interconnect's wire contract in the same change. A new
   wire type or rule lands with its binding-matrix entry, a public scenario and its generator, as the
   checklist in [Wire Schema
   Binding](docs/src/wire-schema-binding.md#adding-a-wire-type-or-an-encoding-rule) sets out.
@@ -772,6 +908,19 @@ own contract.
 - An aggregate argument that becomes a list element must be required. Every list element is
   non-null.
 - Correlators use explicit `left` and `right` scopes and never expose an ambiguous default input.
+- Deduplicators (`DEDUPLICATE ON SCHEMA`), reorderers (`BY SCHEMA`) and correlators (`CORRELATE BY
+  SCHEMA` with independent `LEFT` and `RIGHT` constructions) build typed keys against one existing
+  internal domain schema using shared `INHERIT` and ordered `SET` rules: required fields must be
+  initialized at exact type and sensitivity, and omitted optional fields finalize as typed nulls.
+  Processor key fields follow standard internal schema rules, including nested `ARRAY` and `VEC`
+  combinations: equality compares sequences recursively by length and element order, reorderers
+  compare keys lexicographically in schema declaration order regardless of `SET` order (with typed
+  nulls before present values and proper prefixes first), and a missing optional list is distinct
+  from a present empty list. Renaming a deduplicator key field changes execution identity and clears
+  remembered keyspaces even when it reads the same value; label-only schema edits preserve execution
+  identity. In `SHOW ... STATE`, deduplicator `seen_at` takes the first free `_<n>` suffix on
+  collision, while reorderer and correlator key fields stay separate under the `ordering_key.<field>`
+  and `correlation_key.<field>` scopes.
 - Relay names are graph references, never top-level field qualifiers; materialized state is the
   explicit exception, through the `relay_state.<relay>.<field>` namespace.
 
@@ -806,9 +955,11 @@ own contract.
 
 ### A branch owns its runtime
 
-A branch owns everything for its key, including its relay parts, processor tasks, route and
-collect buffers, timers, state and metrics. Create and remove them with it. Relays, processors,
-ingestors, emitters and generators are templates that branches instantiate.
+A branch owns its parts: for its key, one part of each relay (with its materialized state),
+processor and generator in its subgraph. Each part owns its own state, buffers, timers and
+metrics. Create and remove them with the branch. Relays, processors and generators are templates
+that branches instantiate; ingestors, reingestors and emitters are the edges of the subgraph and
+are never instantiated per branch.
 
 - Each parametrizer partition is one scheduled unit with one owner node. It alone holds its
   registry, counts its limit and decides creation, draining, eviction and expiry for its own
@@ -840,6 +991,36 @@ examples and ports or migrations never justify an inversion. If a task appears t
 stop before writing it and report to the human directing the session. Record existing inversions
 as ClickUp defects against their repair tasks. Never extend, copy, re-create or cite them as
 precedent.
+
+### Partitioned branches
+
+[Partitioned Branches](docs/src/partitioned-branches.md) owns the partition model.
+
+- The partition count belongs to the parametrizer, so every graph node it divides has the same
+  partitions and partition `p` lines up end to end. Every parametrizer has a count, and one
+  partition is the shape `PARTITIONS 1` writes: it runs as the `Single` unit unparametrized work
+  uses, with no second Model, plan or path.
+- A direct parametrizer places a key by its fingerprint's partition seed. The key-to-partition
+  function of an inherited parametrizer belongs to its external producer: only a transport whose
+  partitions Nervix observes, Kafka and Pulsar, constructs its keys, never a reingestor or a
+  transport without partitions. No route expression chooses a partition.
+- Schedulable state is keyed by execution unit. Every state placement, schedule entry, replication
+  route, handoff, backup section and restore destination names its unit, and branch-local state is
+  never placed, replicated or captured once for a whole graph node.
+- A placement policy applies to a hop only through that hop's unit correspondence class, validated
+  on the winning policy and again on every candidate graph. A domain has no default placement; a
+  `DOMAIN WIDE` rule is an ordinary ranked rule.
+- A broker emitter writes a record key only through `KEY <expression>`. Nothing derives a record
+  key from the branch key: there is no `KEY FROM BRANCH` and no implicit key. `PARTITION FROM
+  BRANCH` selects the destination partition only.
+- A partition count changes only by beginning a partition epoch. In a running domain a key's state
+  reaches another partition only through a per-key claim from the one unit that may hold the key
+  outside its partition, and `ALTER PARAMETRIZER … SET PARTITIONS` is refused until the transition
+  retires. No count change rebuilds the domain.
+- Unqualified, *partition* names a parametrizer partition in Models, statements, messages, metrics
+  and documentation. An external system's own partition is always qualified: a *transport
+  partition*, as in `INSTANCES PER TRANSPORT PARTITION`, or an external partition. *Shard* names
+  an external unit Nervix does not observe, and never a Nervix partition.
 
 ### Materialized state
 
@@ -1084,10 +1265,13 @@ apply throughout the transition.
   branch task publishes immutable generations there, and the shared writer persists, announces and
   replicates them. The change that adds the kind also ships its fingerprinted placement identity,
   its archive section, its typed inspection, its external chaos coverage and its qualification
-  ledger. [Data-Plane
+  ledger. The rows a reorderer holds are the one exception: they have no archive section until
+  [Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn) adds it together with their
+  acknowledgements, because a source sends a row it was never answered for again after a restore,
+  and an archived copy would come out beside it. [Data-Plane
   Concurrency](docs/src/data-plane-concurrency.md#periodically-snapshotted-branch-state) owns the
-  carrier; WASM guest state keeps the per-callback checkpoint [WASM State And
-  Recovery](docs/src/wasm-state.md) owns.
+  carrier. A WASM guest saves after every callback, and its newest save is such a generation, so no
+  message waits for a copy of it. [WASM State And Recovery](docs/src/wasm-state.md) owns the save.
 
 ### State inspection
 
@@ -1109,9 +1293,13 @@ apply throughout the transition.
 
 - Every inferencer runs through one implementation: the model runs once for each admitted batch,
   before any route, batched or one message at a time, and a route's `FLUSH` governs dispatch only.
-  `STATE` is a variation of one message at a time that carries its tensors from message to message,
-  never a second execution path, and an inferencer behaves differently with and without `STATE`
-  only where [State tensors](docs/src/processors.md#state-tensors) declares it.
+  `STATE SCHEMA <schema> INITIALIZE { ... } SAVE { ... }` is a variation of one message at a time
+  that carries named fields of an internal schema from message to message, never a second execution
+  path, and an inferencer behaves differently with and without carried state only where [Carried
+  state](docs/src/processors.md#carried-state) declares it: `INITIALIZE` sets every field once with
+  `ZEROS` or a deterministic constant of its exact non-null type, `INPUTS` reads each field whole
+  via `state.<field>`, `SAVE` binds each field directly to one model output port (never declared in
+  `OUTPUT SCHEMA`), and all state fields advance atomically only for accepted calls.
 - An inferencer form the grammar accepts is honoured by the runtime in the same change; no accepted
   clause, declaration or mode is stored and ignored. [Inferencer State And
   Recovery](docs/src/inferencer-state.md) owns the carried state's contract.
@@ -1225,9 +1413,11 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
   exact instant when a time-dependent state will change. Publish only when state changes so a
   pass that wakes on its own publication converges.
 - Wait for an input that can clear a failed step, and include each child task's completion in
-  the wait. Periodic safety checks alongside these events are reserved for file reloads. Send live
-  events only through committed state or the interconnect, and preserve any announcement the
-  waiter depends on. Declare each channel's capacity and keep the cooperative
+  the wait. A node reads its files again only when SIGHUP asks it to; nothing watches or polls
+  them, and no periodic check is kept beside the signal ([Node File
+  Reload](docs/src/node-file-reload.md)). Send live events only through committed state or the
+  interconnect, and preserve any
+  announcement the waiter depends on. Declare each channel's capacity and keep the cooperative
   budget call in every loop.
 - Declare each timer's purpose at its source operation. Existing polls carry a narrow expectation
   naming the ClickUp task that removes them. Use the event behind an existing poll when new code
@@ -1302,9 +1492,16 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
 - Set every embedded-library bound, deadline, capacity and pool explicitly from a setting,
   derivation or fixed contract, including HTTP, gRPC, WebSocket, consensus, databases, WASM,
   ONNX and connector drivers. Review catches omitted options.
+- An embedded library's own default at the pinned release is the default of the Nervix value
+  that replaces it: copy it, rule and all, citing the release and the library's name for it.
+  That copy is not a hidden tunable. A setting that exists stays configurable; only its default
+  moves into Nervix. Depart from the library's default only for how Nervix drives the library on
+  one path, such as the interconnect, never for ingestors or emitters. A dependency upgrade that
+  moves a library default revises every Nervix default copied from it in the same change.
 - Declare fixed constants with `nervix::constant(fixed, reason = "...")` under
-  `cfg_attr(nervix_lint, ...)`. Name the wire format, RFC, persisted layout, ABI or invariant
-  that fixes the value. Use the maintained implementation's typed constant where it defines one.
+  `cfg_attr(nervix_lint, ...)`. Name the wire format, RFC, persisted layout, ABI, invariant or
+  adopted library default that fixes the value. Use the maintained implementation's typed
+  constant where it defines one.
   Cite the specification or owning chapter and add the contract there when needed.
 - The connector epic owns external-system-dependent values as Plexus clauses or declared client
   keys. Node settings own host policy.
@@ -1327,6 +1524,15 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
 - Server command-line, startup settings or initialization changes update the operator's generated
   startup command, chart and example in the same delivery, verified by the server image
   deployment check. [Kubernetes operator](docs/src/installation-kubernetes.md#deployment-qualification)
+- A node reads each file a `nervix-server` option names as it starts and again only when SIGHUP
+  asks it to reload its files; one round checks every such file and the node applies the whole set
+  or none of it. A new option whose file a running node keeps using joins that reload in the same
+  change: one check shared with startup, an apply that cannot fail once checked, no change for a
+  file that holds what the node uses, a typed refusal that names the input by its role and never a
+  secret or its path, help that says SIGHUP rereads the file, and the documentation and evidence the
+  [checklist](docs/src/node-file-reload.md#adding-a-node-local-file-input) lists. A new option whose
+  file the node never reads again, such as a directory it writes, says in its help when the node
+  reads or writes it.
 - `nervix::hidden_tunable` rejects governed numeric constants and literals choosing durations,
   capacities, channel capacities or permit counts outside definitions, group defaults, typed
   derivations or fixed contracts. It rejects duration multiplication or division by numeric
@@ -1499,8 +1705,58 @@ Only `nervix-scenarios` under `tests/` depends on `httparse`.
   field values. Parse errors report precise expected and found tokens with renderable source spans,
   and messages prefer semantic labels to generic ones.
 
+### Fatal stops
+
+- **Immediate local database and node-owned file failures.** Route every local node and consensus
+  database call (open, read, iterate, write, sync, close and engine background poison) through the
+  storage-failure owners (`src/local_database.rs`, `crates/consensus/src/local_database.rs`) and
+  every node-owned file operation (resource store, snapshot staging, and consumer reads of
+  installed lookup files, WASM modules, protobuf sources/imports and VHOST TLS material) through
+  `NodeFiles` (`src/node_files.rs`). A genuine storage fault ends the process immediately with
+  status `1` before returning to callers and never enters save, drain, handoff or retry. Keep
+  typed non-fatal errors for absent keys/files, validation or decode refusals, quotas,
+  cancellations, operator-supplied files (including SIGHUP reload candidates and storage-key
+  inputs), connector-held files and ONNX model/weights load errors
+  ([Local Database Failures](docs/src/shutdown.md#local-database-failures),
+  [Storage Faults In Node-Owned Files](docs/src/shutdown.md#storage-faults-in-node-owned-files)).
+- **No lower-level panic catches and fatal host invariants.** Every native panic and broken host
+  invariant ends the affected process immediately (or poisons the session in the embeddable client
+  library, using `Poison::run_to_its_end` so callers never wake before poison is recorded, and
+  stopping reconnect loops immediately on `ClientError::Fatal`). See [Panics and
+  recovery](#panics-and-recovery) for `nervix::panic_boundary`, `nervix::caught_panic` and
+  `just validate-panic-boundaries`.
+- **Preload native libraries before serving.** Load mandatory ONNX Runtime and probe optional
+  CUDA/NVML capabilities once during startup preflight under its detection timeout; refuse to start
+  if ONNX Runtime fails to load, and exit immediately if a startup probe stalls. Graph binding,
+  validation, execution, recovery, relocation and placement reuse startup's outcome and never open
+  a native library after readiness ([Native Libraries](docs/src/node-settings.md#native-libraries)).
+- **One bounded fatal shutdown owner.** Route unexpected vital-service endings (gossip, public
+  listeners) and fatal reports through the single shutdown coordinator
+  (`--shutdown-fatal-timeout` / `NERVIX_SHUTDOWN_FATAL_TIMEOUT`, default `30s`, monotonic deadline
+  armed at first detection, OS-thread watchdog with 25 ms diagnostic handoff). The earliest fatal
+  deadline survives later reports; immediate fatal exits interrupt every phase without waiting on
+  blocked loggers, stalled workers or peer coordination
+  ([Fatal Shutdown](docs/src/shutdown.md#fatal-shutdown)).
+
 ### Panics and recovery
 
+- A panic ends the process where it starts. Each executable calls
+  `nervix_primitives::panic_endpoint::install` among its first steps; the endpoint writes one
+  record and exits with status 1 before anything unwinds. Below that top level, never catch,
+  re-raise or hook a panic: no `catch_unwind` (a future's or stream's included), `resume_unwind`,
+  panic hook or reading of a task's panic. A `nervix_primitives::task` join re-raises a task's
+  panic in its awaiting task, and its only error is `Cancelled`. Only a function declaring
+  `nervix::panic_boundary(process | client | guest | join, reason = "...")` on itself observes a
+  panic: the endpoint and the browser console's `main`, a client binding's entry and the client
+  host's session call (which poison the session and raise the fatal client error), the WASM guest
+  SDK's export wrapper and the task join. `nervix::caught_panic` and `just validate-panic-boundaries`, which reads inactive `cfg`
+  code and macro bodies as text, enforce this in non-test code; harnesses keep their catches. A
+  test whose evidence is a dying program runs a real process
+  ([Panics End The Process](docs/src/errors-and-diagnostics.md#panics-end-the-process)).
+- A genuine host invariant failure is fatal whether it is a panic or a typed impossibility: a
+  typed impossibility ends the process through the fatal stop, with a cause naming the work.
+  Malformed external input, validation refusals and guest traps stay typed outcomes and are never
+  implemented with a panic.
 - Replace bare `unwrap` and `expect` with `meticulous`'s `ResultExt` and `OptionExt`, imported as
   `use meticulous::{OptionExt as _, ResultExt as _};` to avoid colliding with `error-stack`'s
   `ResultExt`. The method says why failure cannot happen: `assured` (by construction or target
@@ -1652,14 +1908,24 @@ under `cfg_attr(nervix_lint, ...)`, move with their module, and state the actual
 lifecycle, observer, outside or bounded execution with reasons and bounded identities; no owner
 catalog, count allowance or filename exception substitutes for one.
 
-- `nervix::layer` marks each documented layer boundary. Connector engines and their contract also
-  declare `nervix::input(plans, reason = "...")`, because their layer grants no permission to
-  consume configuration Models. `nervix::value(model, ...)` marks the public configuration union,
-  `nervix::value(name, ...)` shared name types and `nervix::value(cluster_access, ...)` the cluster
-  observation capability, as reviewed semantic roles rather than spellings. Resolved references and
-  normalized interface and body types enforce the Model and language boundaries, recurring
-  data-plane call edges diagnose awaited cluster access, and language dependency and inactive import
-  provenance stay a separate source and manifest check.
+- `nervix::layer` marks each documented layer boundary, including `connector_declarations` for the
+  driver-free declaration contract and per-connector declaration crates. Connector declaration
+  crates declare `nervix::connector(declaration, reason = "...")` so vocabulary, language,
+  decisions and edges may consume them; connector driver crates declare
+  `nervix::connector(implementation, reason = "...")` and `nervix::input(plans, reason = "...")`
+  and are refused in primitives, connector declarations, vocabulary, language and decisions by
+  `nervix::connector_dependency`. Connector engines and their contract declare
+  `nervix::input(plans, reason = "...")`, because their layer grants no permission to consume
+  configuration Models. `nervix::value(model, ...)` marks the public configuration union,
+  `nervix::value(name, ...)` shared name types, `nervix::value(cluster_access, ...)` the cluster
+  observation capability, and `nervix::value(client_config_entry|client_config_key, ...)` the
+  client-configuration entry and declared-key types, as reviewed semantic roles rather than
+  spellings. `nervix::undeclared_client_config_read` refuses direct `ClientConfigEntry::key`
+  inspection or destructuring and ad-hoc `ClientConfigKey` construction inside non-harness
+  connector implementations. Resolved references and normalized interface and body types enforce
+  the Model and language boundaries, recurring data-plane call edges diagnose awaited cluster
+  access, and language dependency and inactive import provenance stay a separate source and
+  manifest check.
 - `nervix::value(host_handle, ...)` marks a handle a host gives the connector it drives, and each
   public method of one names the service it hands over with `nervix::host_service(<service>, ...)`.
   `nervix::host_services(<service>, ..., reason = "...")` on a crate, module, type, trait,
@@ -1773,6 +2039,14 @@ open questions only at the user's request or with their agreement.
 
 ## Validation and Testing
 
+- A held-session scenario step that receives `OutcomeUnknown` for a transaction-binding command
+  learns the outcome on the current leader using the same prepared command, execution reference
+  and transaction position. It retains the answering session for later binding commands and
+  preserves the original exchange while it still has observations or unread work. Raw probes
+  that deliberately assert an intermediate disposition keep that observation. [Integration Test
+  Lifecycle](docs/src/integration-test-lifecycle.md#product-deadlines-and-harness-deadlines) owns the harness
+  contract.
+
 ### Test-first changes
 
 - For bugs, add or identify a focused test or Cucumber scenario. Confirm the expected failure
@@ -1797,6 +2071,31 @@ open questions only at the user's request or with their agreement.
   qualify resolved diagnostics. Primitive conformance compares backends. These checks and
   mode compilation supply no production-owner concurrency execution evidence. Exclusively
   owned collection or compiler-analysis changes make no concurrency claim and need no model.
+
+### Correctness fixes
+
+A correctness fix removes a way for Nervix to lose, repeat, reorder or change data it accepted,
+or to tell a source something untrue about that data. Its ClickUp task carries the
+`correctness` tag, and the fix is proven on the packaged image by the external chaos suite, as
+part of that task and never as a task of its own.
+
+- **Red first.** Before the fix is written, a chaos scenario fails on the image built from the
+  base revision, with the defect's own symptom named in its ledger or verdict. The task adds a
+  scenario the suite lacks. A load shape, source kind or verdict the reproduction needs joins
+  the one shared harness under `scripts/chaos`, never a second harness.
+- **Green after.** The same scenario, unchanged, passes five consecutive runs on the release
+  image and one on the diagnostic image built from the fix.
+- **Strict.** Its verdict admits no tolerance that could hide the symptom. An operation meant
+  to lose and repeat nothing allows no duplicate, replay duplicates included.
+- **It stays.** The scenario joins a suite, so the defect cannot return unnoticed.
+- **Recorded.** The task records on ClickUp the base and fixed revisions, the image digests,
+  the commands, and the red and green results with their artifacts.
+
+When chaos cannot reproduce the defect, the task says why and names the Shuttle, Loom, Turmoil
+or Cucumber evidence that covers it instead, and the human directing the session approves that
+exception on the task before the fix is accepted. A scenario that never failed proves nothing
+about the defect and does not count. A change that rewrites a path such a scenario covers,
+without being a fix itself, keeps that scenario green before and after.
 
 ### Property tests and fuzzing
 
@@ -1843,6 +2142,36 @@ open questions only at the user's request or with their agreement.
   authorizes a test exclusion; [Documentation-only
   selection](docs/src/property-testing-and-fuzzing.md#documentation-only-selection) owns this, and
   `just test-ci-selection` tests it.
+
+### Kani proofs
+
+- A synchronous decision ships with a Kani proof of the production decision when a wrong boundary
+  answer would lose, repeat or hold accepted work, exceed a declared bound, misreport progress,
+  damage accepted bytes, convert a value without its declared rule or confuse two identities, and its
+  full-width or short-sequence inputs are beyond what examples reach. When the verifier cannot
+  reach the decision, move it into a synchronous function beside its owner that the production
+  path calls, preserving its interface, errors and hot-path code; never prove a copy.
+- Register each proof's package, harness, source, solver, budget, bound, assumptions, invariant
+  and witness count in `tests/kani-inventory.toml`. A bounded-sequence claim states its depth,
+  byte lengths, target widths and assumptions; each assumption names the guarantee that justifies
+  it, and each reachable `kani::cover!` witness names a boundary case. Before a proof is accepted,
+  one deliberate error at a time in a disposable copy of its decision fails it; keep the
+  counterexample on the task.
+- Use the pinned verifier through `just install-kani`, `just validate-kani` and
+  `just test-kani [proof-id]`; retain typed results and raw logs under `target/kani/results`. A
+  timeout, unsupported reachable operation, absent witness or missing compiled harness is a failed
+  claim, never a passing skip, and a failure is reproduced from its concrete playback as an owner
+  unit test that fails before the fix.
+- A change to a proved decision, its inputs, its encoding or its invariant updates the harness,
+  its registration and the owning chapter in the same change, runs the affected proofs and carries
+  the `kani` label; removing the decision removes its proof. A changed bound, assumption, witness
+  or budget is a reviewed change of the claim, never a way to pass. CI verifies the complete
+  inventory for a pull request labeled `kani` and judges its run record for the tested revision;
+  release evidence requires that check.
+- Proofs complement owner unit tests, Bolero properties, public scenarios and applicable
+  concurrency checks; they assert nothing about waiting, interleaving, network delivery or physical
+  durability, and a proof's result is never coverage. [Kani Proofs](docs/src/kani-proofs.md) owns
+  applicability, domains, witnesses, qualification, the verifier and its upgrade.
 
 ### Concurrency evidence
 
@@ -2032,19 +2361,15 @@ text calls CRAP a gate; report integrity is mandatory, and the only complexity v
 
 ### Commands and documentation
 
+- Use semver-compatible Rust dependency requirements in `Cargo.toml` and record the exact
+  resolved versions in `Cargo.lock`. An exact `=` requirement is an exception. Document the
+  contract or incompatibility and the condition for removing the pin beside its declaration.
+  For dependency upgrades, review `cargo outdated` for new major and minor releases and update
+  manifest requirements where the new release meets the repository's contracts.
 - Prefer `just` to invoking Cargo or scenario binaries directly. Recipes set dependencies,
   environment and order. Add and use a focused recipe when needed. Run `just validate` for
   formatting and validation after each development cycle, plus changed or added focused tests.
   `just test` runs the suite and `just test-scenarios --input <feature> ...` selects scenarios.
-- A Kani proof checks a registered, bounded claim on the production decision. Register its
-  package, harness, assumptions, target, invariant and reachable witnesses in
-  `tests/kani-inventory.toml`. Use the pinned verifier through `just install-kani`,
-  `just validate-kani` and `just test-kani [proof-id]`; retain typed results and raw logs under
-  `target/kani/results`. A timeout, unsupported reachable operation, absent witness or missing
-  compiled harness is a failed claim, never a passing skip. CI verifies the complete inventory for
-  a pull request labeled `kani` and judges its run record for the tested revision; release
-  evidence requires that check. Proofs complement owner unit tests, public scenarios and
-  applicable concurrency checks; they do not assert network delivery or physical durability.
 - Run every Rust build, check, lint and test through host-configured kache. Bypassing it
   recompiles cached work and copies artifacts privately. Never unset, clear or override
   `RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER` or `build.rustc-wrapper` (an empty
@@ -2131,17 +2456,23 @@ and restarts a running Check, so set labels before the run you mean to keep.
   explicit approval for that change, never inside a feature or a fix.
 - How much work runs at once is policy that only the human directing the session decides, for
   every local and CI run: the recipe bodies started together, Cargo compiler jobs, test, scenario
-  and runner concurrency, the typed ratchet's configurations and the compiler cache's scheduler
-  settings. An agent never changes or adds a parallelism value or derivation in a workflow, action,
-  Dockerfile, recipe, script, harness default or cache setting on its own initiative, and never
-  inside a change for another purpose. When a run appears to need different parallelism, it stops,
-  reports the evidence (durations, memory peaks, runner-load records, the out-of-memory kill or
-  timeout) to the human and proposes a change to the policy for every run. It proceeds only once the
-  human agrees to that global adjustment; agreement to a temporary, per-job or per-change alignment
-  does not count and is not sought. A concurrency a test's own contract fixes, such as a model
-  checker's serial run, a Turmoil simulation, a Deloxide inventory's declared load or a benchmark's
-  measurement settings, is part of that test, not parallelism policy. [How much runs at
-  once](docs/src/developing-nervix.md#how-much-runs-at-once) lists what each place sets today.
+  and runner concurrency, the typed ratchet's configurations, the memory shares of server compiles
+  and the compiler cache's scheduler settings. The sizing owner, `scripts/build_parallelism.py`,
+  applies the policy: right before a step, Cargo invocation or test run starts, it measures the
+  machine and sizes the work in the mode `NERVIX_PARALLELISM` selects, `measured` by default,
+  `full` or `cautious`. An agent never changes or adds a parallelism value or derivation, in the
+  owner or in a workflow, action, Dockerfile, recipe, script, harness default or cache setting, on
+  its own initiative, and never inside a change for another purpose. When a run appears to need
+  different parallelism, it stops, reports the evidence (durations, memory peaks, runner-load
+  records with the owner's decisions, the out-of-memory kill or timeout) to the human and proposes
+  a change to the policy for every run. It proceeds only once the human agrees to that global
+  adjustment; agreement to a temporary, per-job or per-change alignment does not count and is not
+  sought. A concurrency a test's own contract fixes, such as a model checker's serial run, a
+  Turmoil simulation, a Deloxide inventory's declared load or a benchmark's measurement settings,
+  is part of that test, not parallelism policy, and `tests/parallelism-contracts.toml` declares it
+  with its reason. `just validate-parallelism` refuses every undeclared count in the files it
+  reads. [Build And Test Parallelism](docs/src/build-and-test-parallelism.md) describes the owner,
+  its modes, the register and the validator, and how to propose a change.
 
 ### Finishing a change
 

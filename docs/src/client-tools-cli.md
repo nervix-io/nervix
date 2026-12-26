@@ -41,7 +41,7 @@ server options and their environment variables.
 | `--server <URL>` | | `http://127.0.0.1:47391` | session gRPC endpoint; the scheme selects TLS |
 | `--tls <preferred\|required>` | | `preferred` | `required` refuses to connect over a non-`https` URL |
 | `--tls-ca-cert <PATH>` | | | PEM certificate authority used to verify the server |
-| `--dns-resolver-config <PATH>` | `NERVIX_DNS_RESOLVER_CONFIG` | `/etc/resolv.conf` | resolver configuration for native hostname connections |
+| `--dns-resolver-config <PATH>` | `NERVIX_DNS_RESOLVER_CONFIG` | `/etc/resolv.conf` | resolver configuration for native hostname connections and the key services of `storage-keys metadata` |
 | `--dns-hosts-file <PATH>` | `NERVIX_DNS_HOSTS_FILE` | `/etc/hosts` | hosts file consulted before DNS |
 | `--dns-name-server <ADDRESS:PORT>` | `NERVIX_DNS_NAME_SERVER` | from resolver configuration | replacement name server; repeatable or comma-separated |
 | `--domain <NAME>` | | `default` | domain the session starts in |
@@ -78,8 +78,8 @@ name with underscores. The typed native client definitions supply both help and 
 | `--backup-wait-timeout` | 10 min | how long a backup may go, including recovery, without its answer or a server progress report |
 | `--retry-backoff` | 100 ms | initial reconnect/recovery delay |
 | `--retry-max-backoff` | 1 s | ceiling for doubled retry delays |
-| `--restoration-backoff` | 1 s | first wait before a subscription, clock, producer or consumer restoration the new session refused is sent again on it |
-| `--restoration-max-backoff` | 30 s | ceiling for doubled restoration waits |
+| `--restoration-backoff` | 1 s | first declared retry before a subscription, clock, producer or consumer restoration the new session refused, with nothing to announce its end, is sent again on it |
+| `--restoration-max-backoff` | 30 s | ceiling for doubled declared restoration retries |
 | `--subscription-record-capacity` | 32 | events retained per subscription |
 | `--subscription-retained-frames` | 1 | frame-limit units of bytes retained per subscription, including each event's header |
 | `--subscriptions-retained-in-full` | 4 | multiplier for the aggregate subscription record and byte bounds |
@@ -121,11 +121,10 @@ memory; it does not change wire-frame limits or server policy. Overflow still en
 affected subscription with `ConsumerOverflow`, preserving other events. A notice that does not fit
 the notice bounds drops the notices held, and the next read reports that gap.
 
-A call that is redirected or waits for an election is sent again at most as many times as its
-budget holds waits of `--retry-backoff`: the budget is `--retry-timeout`, or `--backup-wait-timeout`
-for a `BACKUP` command, which allows 1,200 attempts by default for any call other than a `BACKUP`.
-Every wait lasts at least `--retry-backoff`, so a shorter backoff schedule never runs out of
-attempts before the deadline of a call that has one.
+A command waiting for a leader resumes as soon as its session announces a usable leader. If the
+same leader becomes able to accept writes again, its readiness notice also resumes the command.
+These waits use `--retry-timeout`, or `--backup-wait-timeout` for a `BACKUP` command.
+`--retry-backoff` paces reconnection, failed transfers and outcomes whose recovery has no notice.
 
 For a slow connection, for example:
 
@@ -137,7 +136,8 @@ nervix-cli --connect-timeout 30s --request-timeout 3m --retry-timeout 5m --retry
 
 The client runs in one of these modes. A subcommand takes precedence over the other modes:
 
-1. **A subcommand**, such as `subscribe`, `domain-clock`, `backup`, `restore`, or `drain-node`.
+1. **A subcommand**, such as `subscribe`, `domain-clock`, `backup`, `restore`, `drain-node`, or
+   `storage-keys metadata`.
 2. **`--suggest`**, which prints completion candidates as JSON and exits; see [Completion](#completion).
 3. **`--command`**, which submits Plexus, prints the result, and exits. A single supported
    inspection with `FORMAT JSON` reserves stdout for its typed JSON report; see
@@ -161,12 +161,13 @@ never from the text it printed:
 | `0` | Everything completed: every statement of `--command`, the subcommand, or the REPL the operator left with `exit`, `quit`, `Ctrl-D` or `Ctrl-C` at the prompt. |
 | `1` | It failed: the server reported that a statement failed, a subscription or an upload was refused, a statement was refused before it was sent, or the CLI could not connect, authenticate, or obtain an answer to a request that changed nothing. |
 | `2` | The arguments were invalid. |
-| `3` | An outcome did not arrive: a command or an upload may have taken effect and its outcome is not known yet, or a completed `BACKUP` did not download its archive. The CLI printed the execution reference or upload identity that recovers it; see [Uncertain Outcomes](#uncertain-outcomes). |
-| `130` | Ctrl-C cancelled the command before the server admitted it, so it changed nothing; see [Interrupting A Statement](#interrupting-a-statement). |
+| `3` | A command or upload may have taken effect and its outcome is still unknown, or a completed `BACKUP` could not download its archive. The CLI prints the execution reference or upload identity to use for [recovery](#uncertain-outcomes). |
+| `130` | Ctrl-C cancelled the command before the server admitted it, or a `storage-keys metadata` command before its document was complete, so it changed nothing; see [Interrupting A Statement](#interrupting-a-statement). |
 
-A command of several statements takes the status of its worst statement: an unknown outcome over a
-failure, and a failure over a completion. The REPL reports each statement's outcome as it ends and
-keeps running whatever the outcome, so its own status only says how the session ended.
+A command of several statements takes the status of its worst statement, with uncertainty taking
+precedence over failure and failure over completion. For example, a rejected statement gives
+`--command` status `1` even if another statement completed. The REPL prints each outcome and
+keeps running. Its exit status describes how the REPL itself ended.
 
 ## Interrupting A Statement
 
@@ -192,6 +193,9 @@ the lines already printed stay, the server stops asking the owners, and the CLI 
 first and the total keys pending and claimed once every node has answered. Ctrl-C cancels the read
 and leaves the progress already printed on screen.
 
+Ctrl-C stops a `SHOW ... STATE` at once too, whatever it waits for, and the CLI reports the same
+cancellation.
+
 For any other command the server runs, the CLI asks the server to cancel
 it and reports what the server decided:
 
@@ -206,6 +210,10 @@ it and reports what the server decided:
   Its outcome is not known yet, as [Uncertain Outcomes](#uncertain-outcomes) describes, and
   `--command` exits with status `3`.
 - When the command finished before the cancellation took hold, the CLI prints its outcome as usual.
+- A `DELETE ... STATE` or `UPDATE ... STATE` that began ends instead, and answers with its outcome: the
+  CLI prints how many rows each partition had changed by then, and `--command` exits with status `1`.
+  [Changing State](./state-inspection.md#changing-state) describes what such a statement leaves
+  changed.
 
 A second Ctrl-C stops waiting for the server's answer, which leaves the outcome not known. `UPLOAD
 RESOURCE` and `RESTORE` stream their archive on a call of their own, which a cancellation cannot
@@ -217,11 +225,10 @@ running, leaves the REPL.
 
 ## Uncertain Outcomes
 
-A command's outcome is not known yet when the server reports that it admitted the command without
-an outcome, when the client's retry deadline passes before the answer arrives, when the session that
-carried it was lost and no new one could recover the answer, or when Ctrl-C ended the wait for an
-admitted command. An admitted command keeps running, so its effect may still happen. The CLI prints
-the cause and the execution reference that recovers it:
+A command's outcome remains uncertain if it may have been admitted and the CLI could not learn
+its terminal result. This can happen when the retry deadline passes, the session ends before a
+reply, or Ctrl-C ends the wait after admission. An admitted command can keep running after the
+wait ends. The CLI prints the cause and the original execution reference for recovery.
 
 ```text
 error: command outcome for execution '01a1f3c2-7e4b-7a10-9c3d-5b2e8f6a1d00' is uncertain: the server cancelled the command request (AfterAdmission)
@@ -253,9 +260,21 @@ The REPL keeps only the last statement whose outcome was not known, and repeats 
 statement with the same text runs in the same domain; once that statement's outcome is known, the
 next run of it is a new command. A reference identifies one command: sending it with other text is
 refused as an execution reference conflict, and a reference past the server's retry validity is
-refused as expired, after which its outcome can no longer be recovered. An upload is recovered by
-its upload identity instead, as [Session And Transaction Statements](#session-and-transaction-statements)
-describes.
+refused as expired, after which its outcome can no longer be recovered. An upload is recovered by its
+upload identity instead, as [Session And Transaction
+Statements](#session-and-transaction-statements) describes.
+
+A `DELETE ... STATE` and an `UPDATE ... STATE` have no outcome to recover, because the server records
+nothing about them: sent again, the statement runs again, on the rows that match then. The CLI says so
+when the answer is lost, and the REPL runs a repeated one as a new statement. When the session of a
+`DELETE` is lost, the CLI itself sends it again on the next one. It never does that with an `UPDATE`,
+which could change a row twice, and ends the wait at once:
+
+```text
+nervix[quickstart]> UPDATE RELAY profiles MATERIALIZED STATE record SET quota = state.quota + 1;
+error: command outcome for execution '01a1f3c2-7e4b-7a10-9c3d-5b2e8f6a1d00' is uncertain: the command request lost its session after its frame was queued
+outcome: not known; the command may have been admitted. The server keeps no outcome of an UPDATE ... STATE, so execution reference 01a1f3c2-7e4b-7a10-9c3d-5b2e8f6a1d00 recovers none. A SHOW of the same table lists the values its rows have now. Running the statement again updates every row that matches then, also one it has updated already.
+```
 
 ## The Interactive REPL
 
@@ -370,7 +389,9 @@ independently of the prompt and are printed above it:
 
 A subscription delivery prints each row as one compact JSON object of its present fields, the
 form every client renders a row in: a `DATETIME` as RFC 3339 text, a `DURATION` as text in its
-literal form, such as `"wait":"1h 30m"`, bytes as base64, and a sensitive field as `"<masked>"`.
+literal form, such as `"wait":"1h 30m"`, a `DECIMAL` as a number with every digit of its scale,
+such as `"price":19.90`, bytes as base64, and a sensitive field as `"<masked>"`. A decimal in
+the branch key prefix uses its exact text as a JSON string.
 
 A server notice prints as `[events] <kind> <level>: <message>`, labelled by the kind the server
 sent with it: `membership` when the connected node sees a node join, leave or restart as a new
@@ -509,12 +530,14 @@ nonzero; a configuration, connection or request failure's message is the whole c
 such as `invalid server URL: relative URL without a base`.
 Diagnostic details and unrelated events go to stderr. `FORMAT TEXT` uses normal readable terminal
 output. Transaction inspection is complete; materialized relay, stateful processor and WASM
-processor state inspections are bounded and carry an opaque continuation. See
+processor state inspections are bounded and carry an opaque continuation. A script that wants a
+whole table repeats the statement with `AFTER` until a reply carries no continuation, also after a
+reply with few rows or none. See
 [Inspect Materialized State](./relay.md#inspect-materialized-state) for selector clauses, typed
 counts, row limits and stale-token handling,
 [Inspect Held Rows](./processors.md#inspect-held-rows) for reorderer and correlator rows, and
 [Inspect Carried Inference State](./processors.md#inspect-carried-inference-state) for tensor sections, and
-[WASM State And Recovery](./wasm-state.md#observability) for WASM checkpoint facts;
+[WASM State And Recovery](./wasm-state.md#observability) for a WASM guest's revisions and resets;
 [State Inspection](./state-inspection.md) describes how every state read is answered. Standalone JSON
 mode accepts `DESCRIBE TRANSACTION`, `SHOW NODES`, `SHOW RELAY ... MATERIALIZED STATE`,
 `SHOW REORDERER ... STATE`, `SHOW CORRELATOR ... STATE`, `SHOW DEDUPLICATOR ... STATE`,
@@ -653,8 +676,8 @@ its steps.
 
 ## Streaming A Relay
 
-The `subscribe` subcommand opens a read-only session subscription and prints events until
-interrupted:
+The `subscribe` subcommand opens a read-only session subscription and prints events until the
+subscription ends or the operator interrupts it.
 
 ```bash
 nervix-cli --domain quickstart subscribe watch orders
@@ -682,14 +705,15 @@ status `1`; Ctrl-C ends a subscription that opened with status `0`.
 The subcommand prints server notices beside the rows, and keeps printing both across reconnects:
 the client opens the subscription again on its next session, reports the gap as an interruption
 notice, and resumes the notices of the new session, as described in [Asynchronous
-Output](#asynchronous-output). A subscription the server ended is not opened again: the subcommand
-prints its end and exits with status `0`. This includes a relay removed or redefined while the
-client reconnects. Opening a new generation under the same name requires a new invocation.
+Output](#asynchronous-output). A terminal end prints its reason and exits with status `0`. For
+example, if the relay is removed or redefined while the CLI reconnects, the refusal to restore
+ends that generation and produces the same output and exit status as a server ending. Run
+`subscribe` again to open a new generation.
 
 ## Following A Domain Clock
 
 The `domain-clock` subcommand attaches to the selected domain's clock and prints its state and
-progress on stdout until interrupted:
+progress on stdout until the attachment ends or the operator interrupts it.
 
 ```bash
 nervix-cli --domain simulation domain-clock
@@ -812,6 +836,31 @@ retries the units it still owns.
 The subcommand exits with status `1` for that failed outcome, even when some units moved; a
 completed drain exits `0`, and an outcome that is not known yet exits `3` with its execution
 reference.
+
+## Preparing The Metadata Secret
+
+```bash
+nervix-cli storage-keys metadata generate --config providers.json --provider site --key metadata --output metadata.json
+nervix-cli storage-keys metadata wrap --config providers.json --provider site --key metadata --input-file metadata.secret --output metadata.json
+nervix-cli storage-keys metadata rewrap --config providers.json --input metadata.json --provider site --key metadata-2027 --output next.json
+nervix-cli storage-keys metadata generate --config providers.json --provider analytics-google --key projects/acme/locations/europe-west3/keyRings/production/cryptoKeys/ledger-b9 --output metadata.json
+```
+
+These subcommands prepare a deployment's metadata secret offline: `generate` makes a fresh one,
+`wrap` protects one read from a file, and `rewrap` moves the exact same secret under another
+wrapping key: a local key, a HashiCorp Vault Transit key, a key in AWS KMS, a Google Cloud KMS
+CryptoKey or a key held by Azure Key Vault. `--key` names a local, AWS KMS or Azure Key Vault
+provider's key by its name, a Vault provider's Transit key by its name in Vault and a Google Cloud
+KMS provider's CryptoKey by its full resource name. They work before a Nervix cluster exists and
+need no license. A Vault Transit key requires network access to the configured Vault and a token
+whose policy lets it use that key. A key in AWS KMS, Google Cloud KMS or Azure Key Vault requires
+network access to that service and permission to use the configured key; for AWS KMS the CLI takes
+the credentials the AWS SDK's default chain finds. Every host a key service needs resolves through
+the `--dns-*` options. Each writes one wrapped document, readable only by its owner, and refuses an
+existing output unless `--replace` is given. Ctrl-C before the document is complete cancels the
+command with status `130` and writes nothing. [Protecting The Metadata
+Secret](storage-keys.md#protecting-the-metadata-secret) describes the providers configuration, the
+document and every refusal.
 
 ## Shell Completions
 

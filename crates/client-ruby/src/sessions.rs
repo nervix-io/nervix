@@ -75,19 +75,23 @@ pub(crate) struct Cancel {
 
 impl Cancel {
     fn new(args: &[Value]) -> Result<Self, Error> {
-        let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
-        let kwargs =
-            get_kwargs::<_, (), (Option<Option<f64>>,), ()>(args.keywords, &[], &["deadline"])?;
-        let deadline = kwargs.optional.0.flatten();
-        let cancel = match deadline {
-            Some(deadline) => host::Cancel::with_deadline(seconds("deadline", deadline)?)
-                .map_err(errors::raise)?,
-            None => host::Cancel::default(),
-        };
-        Ok(Self { cancel })
+        crate::errors::guarded(None, || {
+            let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
+            let kwargs =
+                get_kwargs::<_, (), (Option<Option<f64>>,), ()>(args.keywords, &[], &["deadline"])?;
+            let deadline = kwargs.optional.0.flatten();
+            let cancel = match deadline {
+                Some(deadline) => host::Cancel::with_deadline(seconds("deadline", deadline)?)
+                    .map_err(errors::raise)?,
+                None => host::Cancel::default(),
+            };
+            Ok(Self { cancel })
+        })
     }
-    fn trigger(&self) {
-        self.cancel.trigger();
+    fn trigger(&self) -> Result<(), Error> {
+        crate::errors::guarded_value(None, || {
+            self.cancel.trigger();
+        })
     }
     pub(crate) fn child(&self) -> host::Cancel {
         // Finish every borrow into Ruby-owned typed data before releasing the GVL. The call
@@ -109,8 +113,8 @@ pub(crate) struct Execution {
 }
 
 impl Execution {
-    fn reference(&self) -> &str {
-        self.execution.reference()
+    fn reference(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.execution.reference())
     }
 }
 
@@ -426,7 +430,7 @@ impl Connection {
 
     fn connect(self) -> Result<Session, Error> {
         let token = self.cancel;
-        let session = gvl::without_gvl(token, |cancel| {
+        let session = gvl::without_gvl(None, token, |cancel| {
             host::Session::connect(
                 &self.server,
                 self.domain.as_deref(),
@@ -448,15 +452,26 @@ pub(crate) struct Session {
 
 impl Session {
     fn connect(args: &[Value]) -> Result<Value, Error> {
-        let ruby = Ruby::get().assured("a native Ruby callback holds the GVL");
-        let session = ruby.obj_wrap(Connection::parse(args)?.connect()?);
-        if !ruby.block_given() {
-            return Ok(session.as_value());
-        }
-        let result = ruby.yield_value(session);
-        session.close()?;
-        result
+        crate::errors::guarded(None, || {
+            let ruby = Ruby::get().assured("a native Ruby callback holds the GVL");
+            let session = ruby.obj_wrap(Connection::parse(args)?.connect()?);
+            if !ruby.block_given() {
+                return Ok(session.as_value());
+            }
+            let result = ruby.yield_value(session);
+            session.close()?;
+            result
+        })
     }
+    /// The session a call on it is made on, until it is closed. A call that finds it borrowed
+    /// reports the conflict itself.
+    pub(crate) fn boundary(&self) -> Option<host::SessionBoundary> {
+        match self.session.try_borrow() {
+            Ok(held) => held.as_ref().map(host::Session::boundary),
+            Err(_borrowed) => None,
+        }
+    }
+
     pub(crate) fn held(&self) -> Result<host::Session, Error> {
         let session = self
             .session
@@ -468,77 +483,105 @@ impl Session {
         }
     }
     fn close(&self) -> Result<(), Error> {
-        let session = self
-            .session
-            .try_borrow_mut()
-            .map_err(|_| errors::borrowed("session"))?
-            .take();
-        drop(session);
-        Ok(())
+        crate::errors::guarded(self.boundary(), || {
+            let session = self
+                .session
+                .try_borrow_mut()
+                .map_err(|_| errors::borrowed("session"))?
+                .take();
+            drop(session);
+            Ok(())
+        })
     }
     fn prepare(&self, args: &[Value]) -> Result<Execution, Error> {
-        let args = scan_args::<(String,), (), (), (), RHash, ()>(args)?;
-        let (query,) = args.required;
-        let token = Cancel::keyword(args.keywords)?;
-        let session = self.held()?;
-        let execution = gvl::without_gvl(token, |cancel| session.prepare(&query, Some(cancel)))?;
-        Ok(Execution {
-            execution: Arc::new(execution),
+        crate::errors::guarded(self.boundary(), || {
+            let args = scan_args::<(String,), (), (), (), RHash, ()>(args)?;
+            let (query,) = args.required;
+            let token = Cancel::keyword(args.keywords)?;
+            let session = self.held()?;
+            let execution = gvl::without_gvl(self.boundary(), token, |cancel| {
+                session.prepare(&query, Some(cancel))
+            })?;
+            Ok(Execution {
+                execution: Arc::new(execution),
+            })
         })
     }
     fn execute(&self, args: &[Value]) -> Result<Outcome, Error> {
-        let args = scan_args::<(Obj<Execution>,), (), (), (), RHash, ()>(args)?;
-        let (execution,) = args.required;
-        let execution = execution.execution.clone();
-        let token = Cancel::keyword(args.keywords)?;
-        let session = self.held()?;
-        let outcome = gvl::without_gvl(token, |cancel| session.execute(&execution, Some(cancel)))?;
-        Ok(Outcome { outcome })
+        crate::errors::guarded(self.boundary(), || {
+            let args = scan_args::<(Obj<Execution>,), (), (), (), RHash, ()>(args)?;
+            let (execution,) = args.required;
+            let execution = execution.execution.clone();
+            let token = Cancel::keyword(args.keywords)?;
+            let session = self.held()?;
+            let outcome = gvl::without_gvl(self.boundary(), token, |cancel| {
+                session.execute(&execution, Some(cancel))
+            })?;
+            Ok(Outcome { outcome })
+        })
     }
     fn next_event(&self, args: &[Value]) -> Result<Event, Error> {
-        let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
-        let token = Cancel::keyword(args.keywords)?;
-        let session = self.held()?;
-        let event = gvl::without_gvl(token, |cancel| session.next_event(Some(cancel)))?;
-        Ok(Event::new(event))
+        crate::errors::guarded(self.boundary(), || {
+            let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
+            let token = Cancel::keyword(args.keywords)?;
+            let session = self.held()?;
+            let event = gvl::without_gvl(self.boundary(), token, |cancel| {
+                session.next_event(Some(cancel))
+            })?;
+            Ok(Event::new(event))
+        })
     }
     fn next_clock_event(&self, args: &[Value]) -> Result<ClockEvent, Error> {
-        let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
-        let token = Cancel::keyword(args.keywords)?;
-        let session = self.held()?;
-        let event = gvl::without_gvl(token, |cancel| session.next_clock_event(Some(cancel)))?;
-        Ok(ClockEvent::new(event))
+        crate::errors::guarded(self.boundary(), || {
+            let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
+            let token = Cancel::keyword(args.keywords)?;
+            let session = self.held()?;
+            let event = gvl::without_gvl(self.boundary(), token, |cancel| {
+                session.next_clock_event(Some(cancel))
+            })?;
+            Ok(ClockEvent::new(event))
+        })
     }
     fn next_notice(&self, args: &[Value]) -> Result<Notice, Error> {
-        let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
-        let token = Cancel::keyword(args.keywords)?;
-        let session = self.held()?;
-        let notice = gvl::without_gvl(token, |cancel| session.next_notice(Some(cancel)))?;
-        Ok(Notice::new(notice))
+        crate::errors::guarded(self.boundary(), || {
+            let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
+            let token = Cancel::keyword(args.keywords)?;
+            let session = self.held()?;
+            let notice = gvl::without_gvl(self.boundary(), token, |cancel| {
+                session.next_notice(Some(cancel))
+            })?;
+            Ok(Notice::new(notice))
+        })
     }
     fn domain_clock(&self, domain: String) -> Result<Option<DomainClock>, Error> {
-        let domain = DomainName::try_from(domain)
-            .map_err(|error| errors::invalid("domain", &error.to_string()))?;
-        Ok(self.held()?.domain_clock(&domain).map(DomainClock::new))
+        crate::errors::guarded(self.boundary(), || {
+            let domain = DomainName::try_from(domain)
+                .map_err(|error| errors::invalid("domain", &error.to_string()))?;
+            Ok(self.held()?.domain_clock(&domain).map(DomainClock::new))
+        })
     }
     fn suggest(&self, args: &[Value]) -> Result<Suggestions, Error> {
-        let args =
-            scan_args::<(String, usize, u16), (Option<Option<String>>,), (), (), RHash, ()>(args)?;
-        let (input, cursor, page_size) = args.required;
-        let continuation = args.optional.0.flatten();
-        let token = Cancel::keyword(args.keywords)?;
-        let session = self.held()?;
-        let page = gvl::without_gvl(token, |cancel| {
-            session.suggest_page(
-                &input,
-                cursor,
-                page_size,
-                continuation.as_deref(),
-                Some(cancel),
-            )
-        })?;
-        Ok(Suggestions {
-            page: host::Suggestions::new(page),
+        crate::errors::guarded(self.boundary(), || {
+            let args =
+                scan_args::<(String, usize, u16), (Option<Option<String>>,), (), (), RHash, ()>(
+                    args,
+                )?;
+            let (input, cursor, page_size) = args.required;
+            let continuation = args.optional.0.flatten();
+            let token = Cancel::keyword(args.keywords)?;
+            let session = self.held()?;
+            let page = gvl::without_gvl(self.boundary(), token, |cancel| {
+                session.suggest_page(
+                    &input,
+                    cursor,
+                    page_size,
+                    continuation.as_deref(),
+                    Some(cancel),
+                )
+            })?;
+            Ok(Suggestions {
+                page: host::Suggestions::new(page),
+            })
         })
     }
 }
@@ -550,87 +593,125 @@ struct Outcome {
 }
 
 impl Outcome {
-    fn node_inspection(&self) -> Option<crate::node_inspection::NodeInspection> {
-        self.outcome
-            .node_inspection()
-            .map(crate::node_inspection::NodeInspection::new)
-    }
-
-    fn drop_report(&self) -> Option<crate::command_reports::DropReport> {
-        self.outcome
-            .drop_report()
-            .map(crate::command_reports::DropReport::new)
-    }
-
-    fn stop_report(&self) -> Option<crate::command_reports::StopReport> {
-        self.outcome
-            .stop_report()
-            .map(crate::command_reports::StopReport::new)
-    }
-
-    fn entity_labels(&self) -> Option<crate::entity_labels::EntityLabelsInspection> {
-        self.outcome
-            .entity_labels()
-            .map(crate::entity_labels::EntityLabelsInspection::new)
-    }
-
-    fn state_inspection(&self) -> Option<crate::inspection::Inspection> {
-        self.outcome
-            .state_inspection()
-            .map(crate::inspection::Inspection::new)
-    }
-
-    fn disposition(&self) -> i32 {
-        enums::Disposition::code(self.outcome.disposition())
-    }
-    fn message(&self) -> &str {
-        &self.outcome.command().message
-    }
-    fn execution_reference(&self) -> Option<&str> {
-        Some(
+    fn node_inspection(&self) -> Result<Option<crate::node_inspection::NodeInspection>, Error> {
+        crate::errors::guarded_value(None, || {
             self.outcome
-                .command()
-                .execution_reference
-                .as_ref()?
-                .as_str(),
-        )
-    }
-    fn upload_failure(&self) -> Option<i32> {
-        self.outcome
-            .upload_failure()
-            .map(enums::UploadFailure::code)
-    }
-    fn diagnostics(&self) -> RArray {
-        let ruby = Ruby::get().assured("a native Ruby method holds the GVL");
-        ruby.ary_from_iter(
-            self.outcome
-                .command()
-                .diagnostics
-                .iter()
-                .map(|diagnostic| Diagnostic {
-                    message: diagnostic.message.clone(),
-                    span: diagnostic.span,
-                }),
-        )
-    }
-    fn subscription(&self) -> Option<Subscription> {
-        Some(Subscription::new(
-            &self.outcome.command().subscription.as_ref()?.subscription,
-        ))
-    }
-    fn schema(&self) -> Option<Schema> {
-        Some(Schema::new(self.outcome.opened_schema()?.clone()))
-    }
-    fn backup(&self) -> Option<Backup> {
-        let backup = self.outcome.command().backup.as_ref()?;
-        Some(Backup {
-            total_bytes: backup.total_bytes.get(),
-            digest: *backup.digest.as_bytes(),
+                .node_inspection()
+                .map(crate::node_inspection::NodeInspection::new)
         })
     }
-    fn restore(&self) -> Option<Restore> {
-        Some(Restore {
-            summary: self.outcome.restore_summary()?,
+
+    fn drop_report(&self) -> Result<Option<crate::command_reports::DropReport>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .drop_report()
+                .map(crate::command_reports::DropReport::new)
+        })
+    }
+
+    fn stop_report(&self) -> Result<Option<crate::command_reports::StopReport>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .stop_report()
+                .map(crate::command_reports::StopReport::new)
+        })
+    }
+
+    fn state_change(&self) -> Result<Option<crate::state_change::StateChangeReport>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .state_change()
+                .map(crate::state_change::StateChangeReport::new)
+        })
+    }
+
+    fn cluster_status(&self) -> Result<Option<crate::cluster_status::ClusterStatus>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .cluster_status()
+                .map(crate::cluster_status::ClusterStatus::new)
+        })
+    }
+
+    fn entity_labels(&self) -> Result<Option<crate::entity_labels::EntityLabelsInspection>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .entity_labels()
+                .map(crate::entity_labels::EntityLabelsInspection::new)
+        })
+    }
+
+    fn state_inspection(&self) -> Result<Option<crate::inspection::Inspection>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .state_inspection()
+                .map(crate::inspection::Inspection::new)
+        })
+    }
+
+    fn disposition(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || {
+            enums::Disposition::code(self.outcome.disposition())
+        })
+    }
+    fn message(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.outcome.command().message.as_str())
+    }
+    fn execution_reference(&self) -> Result<Option<&str>, Error> {
+        crate::errors::guarded_value(None, || {
+            Some(
+                self.outcome
+                    .command()
+                    .execution_reference
+                    .as_ref()?
+                    .as_str(),
+            )
+        })
+    }
+    fn upload_failure(&self) -> Result<Option<i32>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .upload_failure()
+                .map(enums::UploadFailure::code)
+        })
+    }
+    fn diagnostics(&self) -> Result<RArray, Error> {
+        crate::errors::guarded_value(None, || {
+            let ruby = Ruby::get().assured("a native Ruby method holds the GVL");
+            ruby.ary_from_iter(self.outcome.command().diagnostics.iter().map(|diagnostic| {
+                Diagnostic {
+                    message: diagnostic.message.clone(),
+                    span: diagnostic.span,
+                }
+            }))
+        })
+    }
+    fn subscription(&self) -> Result<Option<Subscription>, Error> {
+        crate::errors::guarded_value(None, || {
+            Some(Subscription::new(
+                &self.outcome.command().subscription.as_ref()?.subscription,
+            ))
+        })
+    }
+    fn schema(&self) -> Result<Option<Schema>, Error> {
+        crate::errors::guarded_value(None, || {
+            Some(Schema::new(self.outcome.opened_schema()?.clone()))
+        })
+    }
+    fn backup(&self) -> Result<Option<Backup>, Error> {
+        crate::errors::guarded_value(None, || {
+            let backup = self.outcome.command().backup.as_ref()?;
+            Some(Backup {
+                total_bytes: backup.total_bytes.get(),
+                digest: *backup.digest.as_bytes(),
+            })
+        })
+    }
+    fn restore(&self) -> Result<Option<Restore>, Error> {
+        crate::errors::guarded_value(None, || {
+            Some(Restore {
+                summary: self.outcome.restore_summary()?,
+            })
         })
     }
 }
@@ -642,12 +723,14 @@ struct Diagnostic {
     span: Option<SourceSpan>,
 }
 impl Diagnostic {
-    fn message(&self) -> &str {
-        &self.message
+    fn message(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.message.as_str())
     }
-    fn span(&self) -> Option<(u32, u32)> {
-        let span = self.span?;
-        Some((span.start(), span.end()))
+    fn span(&self) -> Result<Option<(u32, u32)>, Error> {
+        crate::errors::guarded_value(None, || {
+            let span = self.span?;
+            Some((span.start(), span.end()))
+        })
     }
 }
 
@@ -658,13 +741,15 @@ struct Backup {
     digest: [u8; 32],
 }
 impl Backup {
-    fn total_bytes(&self) -> u64 {
-        self.total_bytes
+    fn total_bytes(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.total_bytes)
     }
-    fn digest(&self) -> RString {
-        Ruby::get()
-            .assured("a native Ruby method holds the GVL")
-            .str_from_slice(&self.digest)
+    fn digest(&self) -> Result<RString, Error> {
+        crate::errors::guarded_value(None, || {
+            Ruby::get()
+                .assured("a native Ruby method holds the GVL")
+                .str_from_slice(&self.digest)
+        })
     }
 }
 
@@ -674,20 +759,20 @@ struct Restore {
     summary: host::RestoreSummary,
 }
 impl Restore {
-    fn dry_run(&self) -> bool {
-        self.summary.dry_run
+    fn dry_run(&self) -> Result<bool, Error> {
+        crate::errors::guarded_value(None, || self.summary.dry_run)
     }
-    fn domains(&self) -> u64 {
-        self.summary.domains
+    fn domains(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.summary.domains)
     }
-    fn resource_versions(&self) -> u64 {
-        self.summary.resource_versions
+    fn resource_versions(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.summary.resource_versions)
     }
-    fn models(&self) -> u64 {
-        self.summary.models
+    fn models(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.summary.models)
     }
-    fn failed(&self) -> bool {
-        self.summary.failed
+    fn failed(&self) -> Result<bool, Error> {
+        crate::errors::guarded_value(None, || self.summary.failed)
     }
 }
 
@@ -697,27 +782,31 @@ struct Suggestions {
     page: host::Suggestions,
 }
 impl Suggestions {
-    fn status(&self) -> i32 {
-        enums::CompletionStatus::code(self.page.outcome().status.into())
+    fn status(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || {
+            enums::CompletionStatus::code(self.page.outcome().status.into())
+        })
     }
-    fn continuation(&self) -> Option<&str> {
-        self.page.outcome().continuation.as_deref()
+    fn continuation(&self) -> Result<Option<&str>, Error> {
+        crate::errors::guarded_value(None, || self.page.outcome().continuation.as_deref())
     }
-    fn suggestions(&self) -> RArray {
-        let ruby = Ruby::get().assured("a native Ruby method holds the GVL");
-        ruby.ary_from_iter(
-            self.page
-                .outcome()
-                .suggestions
-                .iter()
-                .map(|item| Suggestion {
-                    value: item.value.clone(),
-                    kind: item.kind.into(),
-                    start: item.edit.start,
-                    end: item.edit.end,
-                    replacement: item.edit.replacement.clone(),
-                }),
-        )
+    fn suggestions(&self) -> Result<RArray, Error> {
+        crate::errors::guarded_value(None, || {
+            let ruby = Ruby::get().assured("a native Ruby method holds the GVL");
+            ruby.ary_from_iter(
+                self.page
+                    .outcome()
+                    .suggestions
+                    .iter()
+                    .map(|item| Suggestion {
+                        value: item.value.clone(),
+                        kind: item.kind.into(),
+                        start: item.edit.start,
+                        end: item.edit.end,
+                        replacement: item.edit.replacement.clone(),
+                    }),
+            )
+        })
     }
 }
 
@@ -731,17 +820,17 @@ struct Suggestion {
     replacement: String,
 }
 impl Suggestion {
-    fn value(&self) -> &str {
-        &self.value
+    fn value(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.value.as_str())
     }
-    fn kind(&self) -> i32 {
-        enums::CompletionKind::code(self.kind)
+    fn kind(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || enums::CompletionKind::code(self.kind))
     }
-    fn span(&self) -> (u32, u32) {
-        (self.start, self.end)
+    fn span(&self) -> Result<(u32, u32), Error> {
+        crate::errors::guarded_value(None, || (self.start, self.end))
     }
-    fn replacement(&self) -> &str {
-        &self.replacement
+    fn replacement(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.replacement.as_str())
     }
 }
 
@@ -800,6 +889,8 @@ impl Outcome {
         outcome.define_method("node_inspection", method!(Outcome::node_inspection, 0))?;
         outcome.define_method("drop_report", method!(Outcome::drop_report, 0))?;
         outcome.define_method("stop_report", method!(Outcome::stop_report, 0))?;
+        outcome.define_method("state_change", method!(Outcome::state_change, 0))?;
+        outcome.define_method("cluster_status", method!(Outcome::cluster_status, 0))?;
         outcome.define_method("message", method!(Outcome::message, 0))?;
         outcome.define_method(
             "execution_reference",

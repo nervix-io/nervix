@@ -44,11 +44,12 @@ use thiserror::Error;
 
 #[cfg(test)]
 use super::VmExecutionContext;
-use super::{ObservedDomainTick, Runtime, local_save::NodeSave};
+use super::{ObservedDomainTick, Runtime};
 
 #[path = "domain_lifecycle.rs"]
 mod lifecycle;
-pub(super) use lifecycle::{DomainIngestionRead, DomainTaskState};
+pub(super) use lifecycle::{DomainStopping, DomainTaskState, PausedUnits};
+use lifecycle::{PauseNotes, PausedCapture};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(crate) enum DomainClockAccessError {
@@ -86,6 +87,18 @@ impl DomainClockAccessError {
     /// to it end with it, which is no failure of theirs.
     pub(crate) fn is_stopped(&self) -> bool {
         matches!(self, Self::Stopped { .. })
+    }
+
+    /// Whether the clock is only missing until this node applies a later revision: it does not run
+    /// the domain, the domain stopped, or its next start is not installed yet.
+    pub(crate) fn ends_with_a_later_revision(&self) -> bool {
+        match self {
+            Self::Missing { .. }
+            | Self::Stopped { .. }
+            | Self::Uninstalled { .. }
+            | Self::StaleGeneration { .. } => true,
+            Self::DeadlineDomainMismatch { .. } | Self::Arithmetic { .. } => false,
+        }
     }
 }
 
@@ -292,9 +305,12 @@ impl DomainClockReadWatermark {
 #[derive(Debug)]
 struct DomainClockPublication {
     task_state: Option<DomainTaskState>,
-    /// Whether the node this clock runs on still serves, or saves what it holds to stop. A saving
-    /// node never serves again, so every replacement keeps a saving mark.
-    node: NodeSave,
+    /// Where the domain stops on account of the save of the node this clock runs on: nowhere while
+    /// that node serves. A saving node never serves again, so every replacement keeps the mark.
+    node_save: DomainStopping,
+    /// What this node notes about the domain's present pause. A replacement keeps the notes only
+    /// with the same `task_state`, so they end with the pause.
+    pause: PauseNotes,
     installation: DomainClockInstallation,
     /// Shared with a replacement only when that replacement keeps the same generation installed,
     /// so reads of that generation cannot decrease even when they race the replacement. Every
@@ -307,7 +323,8 @@ impl DomainClockPublication {
     fn new(installation: DomainClockInstallation) -> Self {
         Self {
             task_state: None,
-            node: NodeSave::Serving,
+            node_save: DomainStopping::Nowhere,
+            pause: PauseNotes::at_the_beginning(),
             installation,
             watermark: Arc::new(DomainClockReadWatermark::new()),
         }
@@ -320,34 +337,85 @@ impl DomainClockPublication {
         installation: &DomainClockInstallation,
         task_state: &Option<DomainTaskState>,
     ) -> Option<Self> {
-        if self.installation == *installation && self.task_state == *task_state {
+        let keeps_state = self.task_state == *task_state;
+        if self.installation == *installation && keeps_state {
             return None;
         }
+        let pause = if keeps_state {
+            self.pause
+        } else {
+            PauseNotes::at_the_beginning()
+        };
         if let Some(generation) = self.installation.installed_generation()
             && installation.installed_generation() == Some(generation)
         {
             return Some(Self {
                 task_state: task_state.clone(),
-                node: self.node,
+                node_save: self.node_save,
+                pause,
                 installation: installation.clone(),
                 watermark: self.watermark.clone(),
             });
         }
         let mut successor = Self::new(installation.clone());
         successor.task_state = task_state.clone();
-        successor.node = self.node;
+        successor.node_save = self.node_save;
+        successor.pause = pause;
         Some(successor)
     }
 
-    /// The publication that marks this one's node as saving what it holds, or `None` when this
-    /// publication already carries the mark. It keeps the installation, so it shares the watermark.
-    fn saving(&self) -> Option<Self> {
-        if self.node == NodeSave::Saving {
+    /// The publication that says where the domain stops on account of its node's save, or `None`
+    /// when this publication already says so. It keeps the installation, so it shares the
+    /// watermark.
+    fn saving(&self, node_save: DomainStopping) -> Option<Self> {
+        if self.node_save == node_save {
             return None;
         }
         Some(Self {
             task_state: self.task_state.clone(),
-            node: NodeSave::Saving,
+            node_save,
+            pause: self.pause,
+            installation: self.installation.clone(),
+            watermark: self.watermark.clone(),
+        })
+    }
+
+    /// The publication that marks this one's paused domain as captured by its node from now on, or
+    /// `None` when this publication already carries the mark or its domain is not paused.
+    fn capturing(&self) -> Option<Self> {
+        self.noting(PauseNotes {
+            capture: PausedCapture::Begun,
+            ..self.pause
+        })
+    }
+
+    /// The publication that says what the units of this one's paused domain do on its node, or
+    /// `None` when this publication already says so or its domain is not paused.
+    fn with_units(&self, units: PausedUnits) -> Option<Self> {
+        self.noting(PauseNotes {
+            units,
+            ..self.pause
+        })
+    }
+
+    /// The publication with the notes `pause` about this one's paused domain, or `None` when it
+    /// would change nothing or the domain is not paused. It keeps the installation, so it shares the
+    /// watermark.
+    fn noting(&self, pause: PauseNotes) -> Option<Self> {
+        let paused = matches!(
+            &self.task_state,
+            Some(DomainTaskState {
+                status: nervix_models::DomainStatus::Paused,
+                ..
+            })
+        );
+        if !paused || self.pause == pause {
+            return None;
+        }
+        Some(Self {
+            task_state: self.task_state.clone(),
+            node_save: self.node_save,
+            pause,
             installation: self.installation.clone(),
             watermark: self.watermark.clone(),
         })
@@ -360,6 +428,13 @@ struct DomainClockInner {
     published: ArcSwap<DomainClockPublication>,
     /// Wakes logical waiters after every published replacement.
     changes: watch::Sender<()>,
+    /// Where the domain stops as the newest publication reads, for the tasks that follow it. A
+    /// stop, its cancellation and a node's save replace no installation, so `changes` says nothing
+    /// of them.
+    stopping: watch::Sender<DomainStopping>,
+    /// Wakes whoever waits for the end of this node's capture of the paused domain, after the
+    /// replacement that ended it.
+    capture_ends: watch::Sender<()>,
 }
 
 /// The lifecycle owner for one domain clock on one runtime node.
@@ -375,6 +450,8 @@ pub(crate) struct DomainClockLifecycle {
 impl DomainClockLifecycle {
     pub(in crate::runtime) fn new(domain: DomainName) -> Self {
         let (changes, _) = watch::channel(());
+        let (stopping, _) = watch::channel(DomainStopping::Nowhere);
+        let (capture_ends, _) = watch::channel(());
         let published = ArcSwap::from_pointee(DomainClockPublication::new(
             DomainClockInstallation::Missing,
         ));
@@ -383,6 +460,8 @@ impl DomainClockLifecycle {
                 domain,
                 published,
                 changes,
+                stopping,
+                capture_ends,
             }),
         }
     }
@@ -490,13 +569,20 @@ impl DomainClockLifecycle {
         self.replace_with_task_state(DomainClockInstallation::Missing, None);
     }
 
-    /// Marks this clock as running on a node that saves what it holds to stop. From now on the
-    /// domain reads as stopping on this node, whatever its committed status, and no later
-    /// replacement withdraws the mark.
-    pub(in crate::runtime) fn mark_node_saving(&self) {
+    /// Marks where the domain stops on account of this node's save, whatever its committed status:
+    /// nowhere while the node serves. No later replacement withdraws the mark. A node that saves
+    /// what it holds marks its clocks again when other nodes take the domain up or let it go.
+    pub(in crate::runtime) fn mark_node_saving(&self, stopping: DomainStopping) {
+        self.mark(|publication| publication.saving(stopping));
+    }
+
+    /// Publishes the marked form `marked` gives of the current publication, unless it gives none.
+    /// A mark changes neither the installation nor the domain's state, so only the followers of
+    /// where the domain stops can hear of it.
+    fn mark(&self, marked: impl Fn(&DomainClockPublication) -> Option<DomainClockPublication>) {
         loop {
             let current = self.inner.published.load();
-            let Some(successor) = current.saving() else {
+            let Some(successor) = marked(&current) else {
                 return;
             };
             let previous = self
@@ -504,9 +590,26 @@ impl DomainClockLifecycle {
                 .published
                 .compare_and_swap(&*current, StdArc::new(successor));
             if StdArc::ptr_eq(&*previous, &*current) {
-                return;
+                break;
             }
         }
+        self.announce_stopping();
+    }
+
+    /// Tells the tasks that follow it where the domain stops, as this node's clock reads now.
+    ///
+    /// Every announcement reads the publication while it holds the channel's lock. So whichever of
+    /// two racing replacements announces last announces the newer publication, and the followers end
+    /// with what the clock reads.
+    fn announce_stopping(&self) {
+        self.inner.stopping.send_if_modified(|announced| {
+            let stopping = self.inner.published.load().stopping();
+            if *announced == stopping {
+                return false;
+            }
+            *announced = stopping;
+            true
+        });
     }
 
     pub(in crate::runtime) fn bind(&self) -> DomainClockAccessResult<DomainClock> {
@@ -585,22 +688,27 @@ impl DomainClockLifecycle {
         installation: DomainClockInstallation,
         task_state: Option<DomainTaskState>,
     ) {
-        let installation_changed = loop {
+        let (installation_changed, capture_ended) = loop {
             let current = self.inner.published.load();
             let Some(successor) = current.successor(&installation, &task_state) else {
                 return;
             };
+            let capture_ended = successor.pause.capture != current.pause.capture;
             let previous = self
                 .inner
                 .published
                 .compare_and_swap(&*current, StdArc::new(successor));
             if StdArc::ptr_eq(&*previous, &*current) {
-                break current.installation != installation;
+                break (current.installation != installation, capture_ended);
             }
         };
         if installation_changed {
             self.inner.changes.send_replace(());
         }
+        if capture_ended {
+            self.inner.capture_ends.send_replace(());
+        }
+        self.announce_stopping();
     }
 }
 
@@ -741,6 +849,12 @@ impl DomainClock {
             ),
         };
         Ok(DomainIngestionSnapshot { snapshot, window })
+    }
+
+    /// Subscribes to the replacements of this clock's installation. A caller marks the subscription
+    /// seen before it reads the clock, so a replacement after that read wakes it.
+    pub(in crate::runtime) fn subscribe_changes(&self) -> watch::Receiver<()> {
+        self.inner.changes.subscribe()
     }
 
     pub(in crate::runtime) fn deadline_at(&self, due_at: Timestamp) -> LogicalDeadline {
@@ -896,6 +1010,50 @@ impl DomainClock {
             }
             DomainClockInstallation::Installed { source, .. } => Ok(source),
         }
+    }
+}
+
+/// The installation a scenario withdrew from a bound clock, which installing it again restores.
+#[cfg(feature = "testing")]
+#[derive(Debug)]
+pub(crate) struct WithdrawnDomainClock {
+    lifecycle: DomainClockLifecycle,
+    installation: DomainClockInstallation,
+}
+
+#[cfg(feature = "testing")]
+impl DomainClock {
+    /// Publishes this clock's domain as uninstalled at the bound generation, as a paced domain
+    /// whose clock authority is unassigned reads, and answers the installation it replaced. The
+    /// replacement wakes every task waiting on the clock, and none of them can read it meanwhile.
+    pub(crate) fn withdraw_for_test(&self) -> WithdrawnDomainClock {
+        let lifecycle = DomainClockLifecycle {
+            inner: self.inner.clone(),
+        };
+        let published = self.inner.published.load();
+        let installation = published.installation.clone();
+        let task_state = published.task_state.clone();
+        drop(published);
+        lifecycle.replace_with_task_state(
+            DomainClockInstallation::Uninstalled {
+                generation: self.generation,
+            },
+            task_state,
+        );
+        WithdrawnDomainClock {
+            lifecycle,
+            installation,
+        }
+    }
+}
+
+#[cfg(feature = "testing")]
+impl WithdrawnDomainClock {
+    /// Installs the withdrawn installation again, which wakes every task waiting on the clock.
+    pub(crate) fn install_again(self) {
+        let task_state = self.lifecycle.inner.published.load().task_state.clone();
+        self.lifecycle
+            .replace_with_task_state(self.installation, task_state);
     }
 }
 
@@ -1325,6 +1483,16 @@ impl Runtime {
         let snapshot = clock.snapshot()?;
         Ok(Some(snapshot.now()))
     }
+
+    /// Reads the logical domain timestamp for read-only state-table `WHERE` evaluation,
+    /// including when the domain is stopped.
+    pub(crate) fn state_inspection_domain_time(
+        &self,
+        domain: &DomainName,
+    ) -> DomainClockAccessResult<Timestamp> {
+        let clock = self.bind_passive_domain_clock(domain)?;
+        Ok(clock.snapshot()?.now())
+    }
 }
 
 #[cfg(test)]
@@ -1414,6 +1582,82 @@ mod shuttle_lifecycle_tests {
             &test_domain_clock_authority(),
         );
         lifecycle
+    }
+
+    /// Invariant: a task that marks the clock's replacements seen before it reads a clock it
+    /// cannot read, as the emitter does before it computes its wake, is woken by the replacement
+    /// that installs the clock again, wherever that replacement lands. A lost wake leaves the
+    /// waiter parked with no runnable thread, which Shuttle reports as a deadlock.
+    #[test]
+    fn shuttle_a_wait_registered_before_an_unreadable_read_sees_the_clock_installed_again() {
+        check_random_and_pct(wait_for_the_clock_installed_again);
+    }
+
+    fn wait_for_the_clock_installed_again() {
+        let lifecycle = installed_generation_one(ORIGIN);
+        let clock = lifecycle
+            .bind()
+            .assured("the model installs generation one before binding it");
+        lifecycle.replace(DomainClockInstallation::Uninstalled { generation: 1 });
+        let installing = {
+            let lifecycle = lifecycle.clone();
+            thread::spawn(move || {
+                lifecycle.synchronize(
+                    &running_generation(1, ORIGIN),
+                    &test_domain_clock_authority(),
+                );
+            })
+        };
+        let mut changes = clock.subscribe_changes();
+        shuttle::future::block_on(async {
+            loop {
+                changes.mark_unchanged();
+                if clock.snapshot().is_ok() {
+                    return;
+                }
+                changes
+                    .changed()
+                    .await
+                    .assured("the bound clock holds its lifecycle notification sender");
+            }
+        });
+        installing.join().assured(PANICS_END_THE_SCHEDULE);
+    }
+
+    /// Invariant: a capture that begins while its pause ends leaves no hold behind, and whoever
+    /// waits for the end of a hold is woken by it, wherever the end lands between the waiter's
+    /// subscription and its read. A lost wake leaves the waiter parked with no runnable thread,
+    /// which Shuttle reports as a deadlock.
+    #[test]
+    fn shuttle_the_hold_of_a_capture_ends_with_its_pause_and_wakes_its_waiter() {
+        check_random_and_pct(wait_for_the_end_of_a_capture);
+    }
+
+    fn wait_for_the_end_of_a_capture() {
+        let lifecycle = installed_generation_one(ORIGIN);
+        let mut paused = running_generation(1, ORIGIN);
+        paused.status = nervix_models::DomainStatus::Paused;
+        lifecycle.synchronize(&paused, &test_domain_clock_authority());
+        let capturing = {
+            let lifecycle = lifecycle.clone();
+            thread::spawn(move || lifecycle.hold_for_capture())
+        };
+        let resuming = {
+            let lifecycle = lifecycle.clone();
+            thread::spawn(move || {
+                lifecycle.synchronize(
+                    &running_generation(1, ORIGIN),
+                    &test_domain_clock_authority(),
+                );
+            })
+        };
+        shuttle::future::block_on(lifecycle.capture_hold_ended());
+        capturing.join().assured(PANICS_END_THE_SCHEDULE);
+        resuming.join().assured(PANICS_END_THE_SCHEDULE);
+        assert!(
+            !lifecycle.is_held_for_capture(),
+            "a running domain is held for a capture of its last pause"
+        );
     }
 
     /// Invariant: the production attachment order sends a generation's state before its tick,

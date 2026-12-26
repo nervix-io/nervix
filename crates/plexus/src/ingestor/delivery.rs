@@ -4,7 +4,8 @@
 //! Layer: language.
 //!
 //! - **Owns.** The one spelling of each delivery mode an ingestor writes — `NO ACK`,
-//!   `ACK SEQUENTIAL …` and `ACK PARALLEL MAX n …` — and the grammar of `INSTANCES`,
+//!   `ACK SEQUENTIAL …` and `ACK PARALLEL MAX n …` — and the grammar of `INSTANCES`, with each
+//!   instancing form offered only beside the choices its entity requires for it,
 //!   `BATCH TIMEOUT`, `START AT`, the `RATE LIMIT` clauses that follow a delivery mode and the
 //!   quiesce bodies, which each connector's grammar composes into the subset its entity accepts.
 //! - **Depends on.** Shared Plexus grammar primitives and the delivery and quiesce vocabulary.
@@ -20,9 +21,10 @@ use std::num::NonZeroU64;
 use chumsky::{Boxed, prelude::*};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    DeclaredQuiesce, EndpointPauseResponse, IngestAcknowledgement, IngestDeliveryKind,
-    IngestQuiesceKind, IngestQuiesceMode, IngestQuiesceOverflow, IngestStartPosition,
-    IngestorEntityModel, IngestorInstances, RateLimit, RateLimits, RateQuantity, RetryPolicy,
+    ChoiceRequirement, DeclaredQuiesce, EndpointPauseResponse, IngestAcknowledgement,
+    IngestDeliveryKind, IngestQuiesceKind, IngestQuiesceMode, IngestQuiesceOverflow,
+    IngestStartPosition, IngestorEntityCapabilities, IngestorEntityModel, IngestorInstances,
+    RateLimit, RateLimits, RateQuantity, RetryPolicy,
 };
 use strum::IntoEnumIterator as _;
 
@@ -97,23 +99,33 @@ pub(super) fn ack_parallel_within<'src, W: 'src>(
         )
 }
 
+/// `INSTANCES <count>`'s count: a whole number greater than zero.
+fn instance_count<'src>()
+-> impl Parser<'src, &'src [Token], IngestorInstances, extra::Err<ParseError<'src>>> + Clone {
+    nonzero_u64_value("instance_count", "instances must be greater than 0")
+        .map(IngestorInstances::Count)
+}
+
+/// `PER TRANSPORT PARTITION`, one composed phrase so completion offers it as one item.
+fn transport_partition_form<'src>()
+-> impl Parser<'src, &'src [Token], IngestorInstances, extra::Err<ParseError<'src>>> + Clone {
+    kw_phrase3(
+        Identifier::Per,
+        Identifier::Transport,
+        Identifier::Partition,
+    )
+    .to(IngestorInstances::PerTransportPartition)
+}
+
 /// The instancing body the entity declares after `INSTANCES`.
 pub(super) fn instances<'src, S: IngestorEntityModel>()
 -> impl Parser<'src, &'src [Token], IngestorInstances, extra::Err<ParseError<'src>>> + Clone {
-    let count = nonzero_u64_value("instance_count", "instances must be greater than 0")
-        .map(IngestorInstances::Count);
-    let capability = S::KIND.capabilities().instancing;
+    let count = instance_count();
+    let capability = IngestorEntityCapabilities::of(S::KIND).instancing;
     let grammar = match capability {
-        nervix_models::IngestorInstancingCapability::PerTransportPartition => choice((
-            kw_phrase3(
-                Identifier::Per,
-                Identifier::Transport,
-                Identifier::Partition,
-            )
-            .to(IngestorInstances::PerTransportPartition),
-            count,
-        ))
-        .boxed(),
+        nervix_models::IngestorInstancingCapability::PerTransportPartition { .. } => {
+            choice((transport_partition_form(), count)).boxed()
+        }
         nervix_models::IngestorInstancingCapability::Instances => count.boxed(),
         nervix_models::IngestorInstancingCapability::Single => empty()
             .try_map(|_, span| {
@@ -143,6 +155,90 @@ pub(super) fn optional_instances<'src, S: IngestorEntityModel>()
 -> impl Parser<'src, &'src [Token], IngestorInstances, extra::Err<ParseError<'src>>> + Clone {
     kw(Identifier::Instances)
         .ignore_then(instances::<S>())
+        .or_not()
+        .map(|instances| instances.unwrap_or(IngestorInstances::ONE))
+}
+
+/// What a statement chose before its `INSTANCES` clause, for the options its entity's instancing
+/// forms can require.
+pub(super) trait ChosenBeforeInstances {
+    /// The choice made for the declared option opened by `option`.
+    fn chosen(&self, option: &str) -> Option<&'static str>;
+}
+
+/// The parser state of an `INSTANCES` clause read after the choices `C` holds.
+type InstancesExtra<'src, C> = extra::Full<ParseError<'src>, (), C>;
+
+/// `parser`, which reads no context, inside a clause read after the choices `C` holds.
+fn beside_choices<'src, O, C: 'src, P>(
+    parser: P,
+) -> impl Parser<'src, &'src [Token], O, InstancesExtra<'src, C>> + Clone
+where
+    P: Parser<'src, &'src [Token], O, extra::Err<ParseError<'src>>> + Clone,
+{
+    map_ctx::<_, _, _, InstancesExtra<'src, C>, extra::Err<ParseError<'src>>, _>(|_| (), parser)
+}
+
+/// `INSTANCES …` after the choices `C` holds, where a source may leave it out, and one instance
+/// when it does.
+///
+/// The clause offers each form whose requirement the choices meet: `INSTANCES PER TRANSPORT
+/// PARTITION` where the entity offers it, and a count where any count fits. One instance needs no
+/// choice, so the clause also offers a count where it would offer nothing else. Completion offers
+/// exactly those forms. A form written beside choices that leave its requirement unmet is still
+/// read, through the shared phrase or as a count, and the clause is refused with the vocabulary's
+/// own refusal, which names what the entity requires and what the statement chose; a count of one
+/// is read and kept beside every choice. `try_map_with` raises the refusal where the clause starts
+/// and underlines the whole clause; it outranks the expectations the next clause has there.
+pub(super) fn optional_instances_after<'src, S, C>()
+-> impl Parser<'src, &'src [Token], IngestorInstances, InstancesExtra<'src, C>> + Clone
+where
+    S: IngestorEntityModel,
+    C: ChosenBeforeInstances + 'src,
+{
+    let form = custom::<_, _, _, InstancesExtra<'src, C>>(|input| {
+        let next = input.peek_ref();
+        let partition_written = matches!(
+            next,
+            Some(Token::Word(Word::KnownWord {
+                iden: Identifier::Per,
+                ..
+            }))
+        );
+        let count_written = matches!(next, Some(Token::NumberLiteral(_)));
+        let capability = IngestorEntityCapabilities::of(S::KIND).instancing;
+        let chosen = |option: &str| input.ctx().chosen(option);
+        let partition_offered = capability.permits(IngestorInstances::PerTransportPartition)
+            && ChoiceRequirement::all_met(
+                capability.requires(IngestorInstances::PerTransportPartition),
+                &chosen,
+            );
+        let count_offered = ChoiceRequirement::all_met(capability.competing_requires(), &chosen)
+            || !partition_offered;
+        let partition_read = partition_offered || partition_written;
+        let count_read = count_offered || count_written;
+        if partition_read && count_read {
+            return input.parse(beside_choices(instances::<S>()));
+        }
+        if partition_read {
+            return input.parse(beside_choices(transport_partition_form()));
+        }
+        input.parse(beside_choices(instance_count()))
+    });
+    beside_choices(kw(Identifier::Instances))
+        .ignore_then(form)
+        .try_map_with(|instances, extra| {
+            let choices: &C = extra.ctx();
+            let unmet = IngestorEntityCapabilities::of(S::KIND).unmet_instancing(
+                S::KIND,
+                instances,
+                &|option| choices.chosen(option),
+            );
+            if let Some(unmet) = unmet {
+                return Err(Rich::custom(extra.span(), unmet.to_string()));
+            }
+            Ok(instances)
+        })
         .or_not()
         .map(|instances| instances.unwrap_or(IngestorInstances::ONE))
 }
@@ -371,7 +467,10 @@ where
 pub(super) fn rate_limits_in<'src, S: IngestorEntityModel>(
     delivery: IngestDeliveryKind,
 ) -> Boxed<'src, 'src, &'src [Token], RateLimits, extra::Err<ParseError<'src>>> {
-    match S::KIND.capabilities().rate_limit.refusal(S::KIND, delivery) {
+    match IngestorEntityCapabilities::of(S::KIND)
+        .rate_limit
+        .refusal(S::KIND, delivery)
+    {
         None => rate_limit_clause()
             .repeated()
             .collect::<Vec<_>>()

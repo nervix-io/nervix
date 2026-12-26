@@ -17,6 +17,8 @@
     )
 )]
 
+use nervix_primitives::sync::mpsc;
+
 use super::*;
 
 /// Eight peers: their hash order matches node order only by a one-in-40,320 accident, so a walk in

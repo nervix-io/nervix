@@ -45,14 +45,13 @@ pub(super) fn otel_literal_expression(expression: &nervix_models::Expression) ->
         nervix_models::Expression::Field(_)
         | nervix_models::Expression::Unary { .. }
         | nervix_models::Expression::Binary { .. }
-        | nervix_models::Expression::Cast { .. }
+        | nervix_models::Expression::Conversion { .. }
         | nervix_models::Expression::Call { .. }
         | nervix_models::Expression::UdfCall { .. }
         | nervix_models::Expression::If { .. }
         | nervix_models::Expression::Case { .. }
         | nervix_models::Expression::Membership { .. }
         | nervix_models::Expression::Range { .. }
-        | nervix_models::Expression::TryCast { .. }
         | nervix_models::Expression::JsonValue { .. }
         | nervix_models::Expression::TryJsonValue { .. }
         | nervix_models::Expression::JsonExists { .. } => false,
@@ -269,9 +268,9 @@ mod tests {
 
     use meticulous::ResultExt as _;
     use nervix_models::{
-        EmitterEntity, OTEL_HISTOGRAM_VALUE_FIELDS, OTEL_LOG_VALUE_FIELDS,
-        OTEL_NUMBER_VALUE_FIELDS, OTEL_TRACE_VALUE_FIELDS, OtelAggregationTemporality, OtelEmitter,
-        OtelLogsEmitter, OtelMetric, OtelMetricKind, OtelMetricsEmitter, OtelValueField,
+        ClosedValueField, ConnectorKind, EmitterEntity, EmitterEntityKind,
+        OtelAggregationTemporality, OtelEmitter, OtelEmitterEntity, OtelLogsEmitter, OtelMetric,
+        OtelMetricKind, OtelMetricsEmitter, defined_names,
     };
 
     use crate::emitter::parse_create_emitter;
@@ -317,33 +316,57 @@ mod tests {
         struct Shape {
             signal: &'static str,
             metric: &'static str,
-            fields: &'static [OtelValueField],
+            fields: &'static [ClosedValueField],
         }
+        let otel_names = defined_names(ConnectorKind::Otel);
+        let logs_fields = otel_names
+            .values_for(EmitterEntityKind::Otel(OtelEmitterEntity::Logs))
+            .expect("OTEL LOGS declares its closed VALUES")
+            .shape("LOGS")
+            .expect("OTEL LOGS declares its LOGS shape")
+            .fields;
+        let traces_fields = otel_names
+            .values_for(EmitterEntityKind::Otel(OtelEmitterEntity::Traces))
+            .expect("OTEL TRACES declares its closed VALUES")
+            .shape("TRACES")
+            .expect("OTEL TRACES declares its TRACES shape")
+            .fields;
+        let metrics_values = otel_names
+            .values_for(EmitterEntityKind::Otel(OtelEmitterEntity::Metrics))
+            .expect("OTEL METRICS declares its closed VALUES");
+        let number_fields = metrics_values
+            .shape("GAUGE / SUM")
+            .expect("OTEL METRICS declares its GAUGE / SUM shape")
+            .fields;
+        let histogram_fields = metrics_values
+            .shape("HISTOGRAM")
+            .expect("OTEL METRICS declares its HISTOGRAM shape")
+            .fields;
         let shapes = [
             Shape {
                 signal: "LOGS",
                 metric: "",
-                fields: OTEL_LOG_VALUE_FIELDS,
+                fields: logs_fields,
             },
             Shape {
                 signal: "TRACES",
                 metric: "",
-                fields: OTEL_TRACE_VALUE_FIELDS,
+                fields: traces_fields,
             },
             Shape {
                 signal: "METRICS",
                 metric: "METRIC 'events' UNIT '1' GAUGE",
-                fields: OTEL_NUMBER_VALUE_FIELDS,
+                fields: number_fields,
             },
             Shape {
                 signal: "METRICS",
                 metric: "METRIC 'events' UNIT '1' SUM MONOTONIC DELTA",
-                fields: OTEL_NUMBER_VALUE_FIELDS,
+                fields: number_fields,
             },
             Shape {
                 signal: "METRICS",
                 metric: "METRIC 'events' UNIT '1' HISTOGRAM CUMULATIVE",
-                fields: OTEL_HISTOGRAM_VALUE_FIELDS,
+                fields: histogram_fields,
             },
         ];
         for Shape {

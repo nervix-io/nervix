@@ -3,10 +3,11 @@
 //! Layer: test harness.
 //! - **Owns.** One installed domain whose ingestor's routes end at a channel, the start plans that
 //!   open a scripted connector of a declared entity, the domain offsets such a plan keeps its unit's
-//!   positions in, and the production host a composed unit runs under.
-//! - **Depends on.** The production composition path, host and quiesce control, the replicated
-//!   offset state, the entrypoint fixture that plans and binds an ingestor's routes, and the
-//!   scripted connectors.
+//!   positions in, the production host a composed unit runs under, and the copies of the unit that a
+//!   change stops and starts under its hold.
+//! - **Depends on.** The production composition path, host and quiesce control, the stop of a unit,
+//!   the holds of the entity gate, the replicated offset state, the entrypoint fixture that plans and
+//!   binds an ingestor's routes, and the scripted connectors.
 //! - **Must not know.** Broker drivers, relays, or a cluster.
 
 #![cfg_attr(
@@ -14,17 +15,22 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::marker::PhantomData;
+use std::{convert::Infallible, marker::PhantomData};
 
 use nervix_connector::{IngestorAckPolicy, IngestorConnector, IngestorHost, ParsedRetryPolicy};
 use nervix_connector_fake::{
     FakeEntityIngestor, FakeIngestor, FakeIngestorEntity, FakeIngestorPlan, FakeMessage,
 };
 use nervix_models::{
-    CreateClientZeroMq, DomainClockPeriod, IngestQuiesceMode, ProcessorOutputs, ZeroMqIngestMode,
-    ZeroMqIngestor, ZeroMqPullIngestor,
+    CodecJaqFormat, CodecJaqTransformations, CodecWireFormat, CreateClientZeroMq, CreateCodec,
+    DomainClockPeriod, IngestQuiesceMode, IngestQuiesceOverflow, IngestorPayloadField,
+    ProcessorOutputs, RateLimitHandling, ResolvedCodecWireFormat, ZeroMqIngestMode, ZeroMqIngestor,
+    ZeroMqPullIngestor,
 };
+use nervix_rate_limit::Quota;
 
+#[cfg(feature = "shuttle")]
+use super::super::domain_stop::StopTeardown;
 use super::{
     super::*,
     IngestorStartError,
@@ -33,10 +39,12 @@ use super::{
         UnitServices,
     },
     connector::{
-        IngestorStart, RuntimeIngestorHost, RuntimeIngestorHostSpec, cadence::IngestorRetryCadence,
+        IngestorStart, RuntimeIngestorHost, RuntimeIngestorHostSpec, StartedIngestor,
+        cadence::IngestorRetryCadence,
     },
     domain_offsets::{KeptOffsets, UnitDomainOffsets},
 };
+use crate::registry::{RateLimitCharge, RateLimitClausePlan};
 
 /// The one field of the relay the fixture's ingestor feeds.
 const FIELDS: &[(&str, ParseAsType)] = &[("value", ParseAsType::I64)];
@@ -46,6 +54,10 @@ pub(super) const OFFSET_TOPIC: &str = "events";
 
 /// The node every fixture runs as, where a check binds domain offsets.
 pub(super) const LOCAL_NODE: &str = "node-1";
+
+/// How long a hold lasts that its check ends. Shuttle completes a sleep of less than a year at once,
+/// and a hold that lasts longer reaches its deadline in no check.
+pub(super) const UNTIL_RELEASED: Duration = Duration::from_secs(2 * 366 * 24 * 60 * 60);
 
 /// The delivery mode a scripted start plan declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,21 +231,67 @@ pub(super) fn payload(value: u64) -> Vec<u8> {
     format!(r#"{{"value":{value}}}"#).into_bytes()
 }
 
+/// Gives a broker host a measured allowance whose refill cannot admit a second payload during a
+/// test.
+pub(super) fn byte_allowance(burst: usize) -> Arc<BoundRateLimit> {
+    let quota = Quota::new(1, Duration::from_secs(3_600), burst.arch_into())
+        .assured("the fixture declares a small positive burst and a one-hour rate period");
+    let clause = RateLimitClausePlan {
+        quota,
+        charge: RateLimitCharge::PayloadFact(IngestorPayloadField::Bytes),
+    };
+    let Ok(bound) = BoundRateLimit::bind(
+        &[clause],
+        RateLimitHandling::Hold,
+        None,
+        |_measure| -> Result<CompiledProgramWithMaterializedInterest, Infallible> {
+            panic!("a clause that charges the payload's bytes runs no program")
+        },
+    );
+    Arc::new(bound)
+}
+
 /// A node with one installed domain, whose planned ingestor `source` decodes JSON payloads into
 /// rows its one route hands to a channel.
 pub(super) struct ComposingNode {
     pub(super) runtime: Runtime,
     pub(super) domain: DomainName,
+    pub(super) rate_limit: Option<Arc<BoundRateLimit>>,
     plan: Arc<IngestorStartPlan>,
     routes: Arc<BoundIngestorRoutes>,
     codec: Arc<CompiledCodec>,
     entry: mpsc::Sender<EntrypointInput>,
     delivered: mpsc::Receiver<EntrypointInput>,
+    retain_listener: bool,
+    /// Ends what the unit this node hosts has in hand, as an enforced stop of its domain does.
+    cut: CancellationToken,
 }
 
 impl ComposingNode {
     /// A node whose resolver is installed, as every node that starts ingestors has one.
     pub(super) async fn resolving() -> Self {
+        Self::declaring(IngestQuiesceMode::Suspend, Executor::default()).await
+    }
+
+    /// A node as [`Self::resolving`] whose ingestor keeps what arrives during a pause, and which runs
+    /// its CPU work on `executor`.
+    pub(super) async fn buffering(executor: Executor) -> Self {
+        let quiesce = IngestQuiesceMode::Buffer {
+            max_size: "1MiB".to_string(),
+            overflow: IngestQuiesceOverflow::DropOldest,
+        };
+        Self::declaring(quiesce, executor).await
+    }
+
+    #[cfg(feature = "shuttle")]
+    pub(super) fn retaining_listener(mut self) -> Self {
+        self.retain_listener = true;
+        self
+    }
+
+    /// A node as [`Self::resolving`] whose ingestor declares `quiesce` and which runs its CPU work
+    /// on `executor`.
+    async fn declaring(quiesce: IngestQuiesceMode, executor: Executor) -> Self {
         let dns = nervix_dns::DnsResolver::load(
             nervix_dns::DnsConfiguration::system(),
             nervix_dns::DnsSettings::default(),
@@ -242,20 +300,21 @@ impl ComposingNode {
         .assured("the host's resolver configuration loads");
         let environment = RuntimeEnvironment {
             dns: Some(dns),
-            ..RuntimeEnvironment::transient(Executor::default())
+            ..RuntimeEnvironment::transient(executor)
         };
         Self::installed(
             Runtime::with_environment(environment, RuntimeSettings::default())
                 .assured("a runtime without persistence builds"),
+            quiesce,
         )
     }
 
     /// A node that runs without a resolver.
     pub(super) fn without_resolver() -> Self {
-        Self::installed(Runtime::default())
+        Self::installed(Runtime::default(), IngestQuiesceMode::Suspend)
     }
 
-    fn installed(runtime: Runtime) -> Self {
+    fn installed(runtime: Runtime, quiesce: IngestQuiesceMode) -> Self {
         let domain = domain("composing");
         let relay = named::<RelayName>("events");
         let fixture = EntrypointTestDomain {
@@ -286,7 +345,7 @@ impl ComposingNode {
                                         client: named("upstream"),
                                         mode: ZeroMqIngestMode::NoAck,
                                         rate_limits: nervix_models::RateLimits::NONE,
-                                        quiesce: IngestQuiesceMode::Suspend,
+                                        quiesce,
                                     },
                                 )),
                                 codec: named("payload_codec"),
@@ -328,12 +387,42 @@ impl ComposingNode {
         Self {
             runtime,
             domain,
+            rate_limit: None,
             plan,
             routes,
             codec,
             entry,
             delivered,
+            retain_listener: false,
+            cut: CancellationToken::new(),
         }
+    }
+
+    /// Has the copies started from now on decode through a transformation, which waits for a permit
+    /// of the data path for every payload. It passes the payload through as it is.
+    pub(super) fn unfolding(mut self) -> Self {
+        let transformations = CodecJaqTransformations {
+            on_ingestion: Some(".".to_string()),
+            on_emitting: None,
+            on_emitting_batch: None,
+        };
+        let codec = CreateCodec {
+            labels: Default::default(),
+            name: named("payload_codec"),
+            wire_format: CodecWireFormat::JaqNative {
+                format: CodecJaqFormat::Json,
+                transformations: transformations.clone(),
+            },
+            schema: named("entrypoint_payload"),
+            encoding_rules: Vec::new(),
+        };
+        let wire_format = ResolvedCodecWireFormat::JaqNative {
+            format: CodecJaqFormat::Json,
+            transformations: &transformations,
+        };
+        self.codec = crate::runtime_schema::compile_codec(&codec, self.codec.schema(), wire_format)
+            .assured("the fixture's transforming codec compiles");
+        self
     }
 
     /// The unit every start plan of this node is composed for.
@@ -357,11 +446,140 @@ impl ComposingNode {
             self.ingestor().runtime_key(),
             IngestorRuntime {
                 shutdown: StdArc::new(shutdown),
+                cut: self.cut.clone(),
                 parametrized: Vec::new(),
                 tasks: Vec::new(),
+                endpoint_intake: None,
                 domain_offsets: start.domain_offsets.clone(),
             },
         );
+    }
+
+    /// Starts a copy of the fixture's unit that opens `plan`, as a node that starts it does: the
+    /// copy takes over the quiesce its unit has here, or gets a new one, before anything of it is
+    /// composed, and it is registered as running last. Returns that quiesce.
+    pub(super) async fn start_copy<P>(&self, plan: P) -> Arc<IngestorQuiesceControl>
+    where
+        P: IngestorComposition,
+    {
+        let quiesce = self
+            .runtime
+            .prepare_ingestor_quiescence(&self.domain, self.ingestor());
+        let start = self.compose(plan).await;
+        self.run_hosted::<P>(start, quiesce.clone());
+        quiesce
+    }
+
+    /// Stops the running copy of the fixture's unit, which finishes the work in its hands.
+    pub(super) async fn stop_copy(&self) {
+        let ingestor = self.ingestor();
+        let stopped = self
+            .runtime
+            .stop_ingestor_unit(
+                &self.domain,
+                &ingestor.name,
+                ingestor.unit,
+                RouteStop::Finish,
+            )
+            .await;
+        if let Err(report) = stopped {
+            panic!("the running copy stops: {report:#}");
+        }
+    }
+
+    /// Holds the running copy's intake for at most `period`, as a change of its ingestor does before
+    /// it stops that copy.
+    pub(super) async fn hold(&self, period: Duration) -> UnitHold {
+        let unit = self.ingestor().runtime_key();
+        let hold = UnitHold {
+            runtime: self.runtime.clone(),
+            domain: self.domain.clone(),
+            coordination: CoordinationIdentity::new(named("coordinator"), 1, 1),
+        };
+        let deadline = Instant::now()
+            .checked_add(period)
+            .assured("the monotonic clock represents the fixture's instants");
+        let held = self
+            .runtime
+            .engage_entity_gate_operation(
+                &hold.coordination,
+                &hold.domain,
+                &[],
+                &EntityGateTargets::Units(vec![NodeUnitRef::new(unit.entity.node, unit.unit)]),
+                EntityGatePurpose::ModelAlteration,
+                EntityGateLease {
+                    deadline,
+                    reason: "the check changes the ingestor",
+                },
+            )
+            .await;
+        if let Err(report) = held {
+            panic!("the node holds the unit: {report:#}");
+        }
+        hold
+    }
+
+    /// Runs the unit composed as `start` under the production host on a task of its own, taking in
+    /// what it reads through `quiesce`, and registers it as hosting it does, with that task, its
+    /// stop signal and its cut, so a teardown of its domain's ingestors ends it.
+    pub(super) fn run_hosted<P>(&self, start: IngestorStart, quiesce: Arc<IngestorQuiesceControl>)
+    where
+        P: IngestorComposition,
+    {
+        let domain_offsets = start.domain_offsets.clone();
+        let (shutdown, signal) = watch::channel(false);
+        let HostedUnit { instance, host } = self.host::<P>(start, quiesce, signal.clone());
+        let host = if self.retain_listener {
+            let IngestorInputPlan::Transport(input) = &self.plan.input else {
+                unreachable!("the fixture declares a transport listener");
+            };
+            host.with_listener_source(Some(input.source.clone()))
+        } else {
+            host
+        };
+        let StartedIngestor {
+            run,
+            endpoint_intake,
+        } = instance.start(host, signal);
+        self.runtime.inner.ingestors.insert(
+            self.ingestor().runtime_key(),
+            IngestorRuntime {
+                shutdown: StdArc::new(shutdown),
+                cut: self.cut.clone(),
+                parametrized: Vec::new(),
+                tasks: vec![nervix_primitives::task::spawn(run)],
+                endpoint_intake,
+                domain_offsets,
+            },
+        );
+    }
+
+    /// Has the next teardown of the fixture's domain be that of the enforced stop that just ended
+    /// it. The domain's clock runs on here, although the ending stops it, so that a payload which
+    /// reads the clock later meets the stop itself instead of being refused for want of a clock.
+    #[cfg(feature = "shuttle")]
+    pub(super) fn end_by_an_enforced_stop(&self) {
+        let mut domain = self
+            .runtime
+            .inner
+            .domains
+            .get_mut(&self.domain)
+            .assured("the fixture installs its domain");
+        domain.stop_teardown = Some(StopTeardown {
+            start_version: domain.start_version,
+            enforced: true,
+        });
+    }
+
+    /// Takes every free place of the route's channel, so the route takes no row until the places
+    /// are dropped.
+    #[cfg(feature = "shuttle")]
+    pub(super) fn occupy_route(&self) -> Vec<mpsc::OwnedPermit<EntrypointInput>> {
+        let mut places = Vec::new();
+        while let Ok(place) = self.entry.clone().try_reserve_owned() {
+            places.push(place);
+        }
+        places
     }
 
     /// Withdraws the running unit, as stopping it does before it ends its tasks.
@@ -380,6 +598,16 @@ impl ComposingNode {
     /// A quiesce control of the fixture's ingestor whose declared mode is `mode`.
     pub(super) fn quiesce(&self, mode: IngestQuiesceMode) -> Arc<IngestorQuiesceControl> {
         test_ingestor_quiesce_control(&self.runtime, &self.domain, &self.ingestor().name, mode)
+    }
+
+    /// Registers `quiesce` as the control of the fixture's unit, as preparing the unit does, so a
+    /// pause or a stop of its domain engages it.
+    #[cfg(feature = "shuttle")]
+    pub(super) fn register_quiesce(&self, quiesce: &Arc<IngestorQuiesceControl>) {
+        self.runtime
+            .inner
+            .ingestor_quiescence
+            .insert(self.ingestor().runtime_key(), quiesce.clone());
     }
 
     /// Holds the domain's clock at the instant it reads now, and returns that instant. From then on
@@ -453,7 +681,7 @@ impl ComposingNode {
             ..
         } = start;
         let ingestor = self.ingestor();
-        let host = RuntimeIngestorHost::new(RuntimeIngestorHostSpec {
+        let spec = RuntimeIngestorHostSpec {
             kind: P::Connector::KIND,
             routing: self
                 .runtime
@@ -469,7 +697,6 @@ impl ComposingNode {
             timestamp_source: None,
             output_routes: self.routes.clone(),
             filter_where: None,
-            codec: self.codec.clone(),
             metrics: self
                 .runtime
                 .inner
@@ -485,6 +712,8 @@ impl ComposingNode {
             parametrized_senders: HashMap::from_iter([(named("events"), self.entry.clone())]),
             quiesce,
             shutdown,
+            shutdown_sender: nervix_primitives::sync::StdWeak::new(),
+            cut: self.cut.clone(),
             unit: ingestor.unit,
             readiness: self.runtime.prepare_ingestor_readiness(
                 &self.domain,
@@ -496,9 +725,10 @@ impl ComposingNode {
                 retry,
                 nervix_connector::RetryBackoffSettings::default(),
             ),
-            rate_limit: None,
+            rate_limit: self.rate_limit.clone(),
             connector_host,
-        });
+        };
+        let host = RuntimeIngestorHost::new(spec, self.codec.clone());
         HostedUnit { instance, host }
     }
 
@@ -525,6 +755,35 @@ impl ComposingNode {
             take_values(batch, &mut values);
         }
         values
+    }
+
+    /// One delivery whose acknowledgement the check settles itself.
+    #[cfg(feature = "shuttle")]
+    pub(super) async fn next_delivery(&mut self) -> EntrypointInput {
+        self.delivered
+            .recv()
+            .await
+            .assured("the fixture retains the sender its hosts deliver through")
+    }
+}
+
+/// A change's hold of a fixture's unit. The pause of the unit's intake ends with it.
+pub(super) struct UnitHold {
+    runtime: Runtime,
+    domain: DomainName,
+    coordination: CoordinationIdentity,
+}
+
+impl UnitHold {
+    /// Ends the hold before its deadline, as its change does once it is done.
+    pub(super) async fn end(self) {
+        let ended = self
+            .runtime
+            .release_entity_gate_operation(&self.coordination, &self.domain)
+            .await;
+        if let Err(report) = ended {
+            panic!("the node ends the hold: {report:#}");
+        }
     }
 }
 

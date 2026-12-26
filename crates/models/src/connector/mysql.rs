@@ -18,42 +18,23 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeadlineKey, DeclaredBounds, DeclaredBuffer,
-        DeclaredWait, OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
+        OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::connector_emitters,
 };
 use crate::{
-    ClientName, ConnectorKind, ConnectorOutcome, EmitterBatchLegality, EmitterBodyForm,
-    EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
-    EmitterReference, EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings,
-    ExternalCodeDeclaration, ExternalOutcomeDeclaration, ExternalResponseCode, JSON_TEXT_ELEMENTS,
-    LocatorDeclaration, LocatorName, OptionChoice, OptionDeclaration, OptionForm, OptionPresence,
-    ScalarEncoding, StoreEncoding, StoreEncodings, StorePrecision, StoreScalar,
+    ClientConfigKey, ClientName, ConnectorKind, ConnectorOutcome, EmitterBatchLegality,
+    EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
+    EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EmitterValueMapping,
+    EmitterValueMappings, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
+    ExternalResponseCode, JSON_TEXT_ELEMENTS, LocatorDeclaration, LocatorName, OptionChoice,
+    OptionDeclaration, OptionForm, OptionPresence, ScalarEncoding, StoreEncoding, StoreEncodings,
+    StorePrecision, StoreScalar,
 };
 
-configured_client!(MySql: pooled, config CLIENT_CONFIG, CreateClientMySql => MySqlConfigEntry);
-
-/// The current keys this connector reads, shared by validation, completion and inspection.
-const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
-    ClientConfigSchema::new(
-        &[
-            K::required("addr", V::DriverAddress),
-            K::defaulted("pool_acquire_timeout_ms", V::Milliseconds, "30000"),
-            K::defaulted("pool_idle_timeout_ms", V::NonnegativeMilliseconds, "0"),
-            K::defaulted("pool_maintenance_interval_ms", V::Milliseconds, "1000"),
-            K::optional("pool_max_lifetime_ms", V::WholeSecondsMilliseconds),
-            K::TIMEOUT,
-            K::TLS_CA,
-            K::TLS_CERT,
-            K::TLS_KEY,
-        ],
-        &[],
-        &[],
-    )
-};
+configured_client!(MySql: pooled, CreateClientMySql => MySqlConfigEntry);
 
 pub type MySqlValueMapping = EmitterValueMapping;
 
@@ -132,6 +113,10 @@ pub const MYSQL_STORE_ENCODINGS: StoreEncodings = {
                     reason: "no MySQL column holds a DURATION losslessly",
                 },
             ),
+            ScalarEncoding::new(
+                S::Decimal,
+                E::narrowed("decimal", StorePrecision::DestinationDecimal),
+            ),
         ],
         "recursive JSON text",
         JSON_TEXT_ELEMENTS,
@@ -156,25 +141,25 @@ const MYSQL_BOUNDS: DeclaredBounds = DeclaredBounds {
             wait: "opening or testing a connection after a pool place is granted, including \
                    authentication; timeout_ms also applies when shorter",
             bound: WaitBound::Key {
-                key: DeadlineKey::PoolAcquireTimeout,
+                key: ClientConfigKey::POOL_ACQUIRE_TIMEOUT,
                 omitted: OmittedDeadline::Derived(
                     "the client's declared pool_acquire_timeout_ms default",
                 ),
             },
         },
         DeclaredWait {
-            wait: "initial validation, preparing the insert and reading the table's columns in \
-                   the table check, and each insert; also bounds opening or testing a connection \
-                   when shorter",
+            wait: "initial validation, preparing the insert, reading the table's columns, each \
+                   insert and each command that holds decimal column definitions through a write; \
+                   also bounds opening or testing a connection when shorter",
             bound: WaitBound::Key {
-                key: DeadlineKey::Timeout,
+                key: ClientConfigKey::TIMEOUT,
                 omitted: OmittedDeadline::Unbounded,
             },
         },
     ],
     driver_limits: &[
-        "Without timeout_ms, initial validation after checkout, the table check and inserts have \
-         no operation deadline.",
+        "Without timeout_ms, initial validation after checkout, the table check and commands of \
+         an insert have no operation deadline.",
         "Maximum connection age is checked on reuse, return and the driver's idle scan; active \
          inserts are not interrupted.",
         "TLS identity keys use the driver's RSA PKCS#1 private-key format.",
@@ -338,7 +323,6 @@ impl EmitterDeclaration for MySqlTableEmitter {
             ]),
         }],
         envelope: &[],
-        properties: &[],
         external_code: Some(MYSQL_SERVER_ERROR_CODES),
         bounds: MYSQL_BOUNDS,
     };
@@ -490,11 +474,12 @@ mod tests {
 
     #[test]
     fn pool_keys_declare_the_effective_defaults_and_current_overrides() {
+        let schema = CreateClientMySql::<u64>::DECLARATION.config;
         let config = vec![ClientConfigEntry {
             key: "addr".to_string(),
             value: "mysql://127.0.0.1/nervix".to_string(),
         }];
-        let effective = CLIENT_CONFIG.effective_entries(&config);
+        let effective = schema.effective_entries(&config);
         for (key, expected) in [
             ("pool_acquire_timeout_ms", "30000"),
             ("pool_idle_timeout_ms", "0"),
@@ -520,14 +505,15 @@ mod tests {
                 value: value.to_string(),
             });
         }
-        CLIENT_CONFIG
+        schema
             .validate(&configured)
             .expect("the MySQL pool declares these keys");
-        assert_eq!(CLIENT_CONFIG.effective_entries(&configured), configured);
+        assert_eq!(schema.effective_entries(&configured), configured);
     }
 
     #[test]
     fn operation_deadlines_and_tls_identity_follow_the_shared_schema_rules() {
+        let schema = CreateClientMySql::<u64>::DECLARATION.config;
         let entries = |pairs: &[(&str, &str)]| {
             pairs
                 .iter()
@@ -543,13 +529,13 @@ mod tests {
             ("tls_cert_file", "/mount/client.pem"),
             ("tls_key_file", "/mount/client-key.pem"),
         ]);
-        CLIENT_CONFIG
+        schema
             .validate(&complete)
             .expect("the declared deadline and paired identity are valid");
         for key in ["tls_cert_file", "tls_key_file"] {
             let mut incomplete = complete.clone();
             incomplete.retain(|entry| entry.key != key);
-            let report = CLIENT_CONFIG
+            let report = schema
                 .validate(&incomplete)
                 .expect_err("identity files are paired");
             assert!(
@@ -558,7 +544,7 @@ mod tests {
         }
         for value in ["0", "-1", "1.5", "18446744073709551615"] {
             let invalid = entries(&[("addr", "mysql://127.0.0.1/nervix"), ("timeout_ms", value)]);
-            let report = CLIENT_CONFIG
+            let report = schema
                 .validate(&invalid)
                 .expect_err("the operation bound must be schedulable");
             assert!(

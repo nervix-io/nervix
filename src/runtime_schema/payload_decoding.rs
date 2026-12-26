@@ -40,7 +40,8 @@ use tracing::trace;
 
 use super::{
     CodecContractError, CodecError, CompiledCodec, CompiledWireSchema, RuntimeRecordBatchBuilder,
-    decode_json_value, decode_protobuf_payload, finish_decoded_row,
+    decode_json_value, decode_protobuf_payload, exact_json, finish_decoded_row, protobuf_decimal,
+    transformation::TransformedValue,
 };
 
 /// Where in a payload a decoding failure occurred. Both ordinals are zero-based.
@@ -407,7 +408,7 @@ pub(crate) struct UnfoldedSet {
 struct UnfoldedMessage {
     input: usize,
     output: usize,
-    value: JsonValue,
+    value: TransformedValue,
     /// Where the value the message came from lies, which a message that does not fit the schema
     /// fails the payload at.
     bytes: ValueBytes,
@@ -975,20 +976,21 @@ impl PayloadDecoding {
                         return input.stop(at.end, position, messages, SetEnd::Failed(failed));
                     }
                 };
-                let message = match JsonValue::try_from(output) {
-                    Ok(message) => message,
-                    Err(error) => {
-                        let cause = error.change_context(CodecError::JaqTransform {
-                            codec: self.codec.name.as_str().to_string(),
-                        });
-                        let failed = FailedValue {
-                            report: CodecError::at(cause, output_at),
-                            value: at.bytes,
-                        };
-                        return input.stop(at.end, position, messages, SetEnd::Failed(failed));
-                    }
-                };
-                let message_bytes = json_held_bytes(&message);
+                let message =
+                    match TransformedValue::from_output(output, self.codec.schema.has_decimals) {
+                        Ok(message) => message,
+                        Err(error) => {
+                            let cause = error.change_context(CodecError::JaqTransform {
+                                codec: self.codec.name.as_str().to_string(),
+                            });
+                            let failed = FailedValue {
+                                report: CodecError::at(cause, output_at),
+                                value: at.bytes,
+                            };
+                            return input.stop(at.end, position, messages, SetEnd::Failed(failed));
+                        }
+                    };
+                let message_bytes = transformed_held_bytes(&message);
                 if let Err(growth) = charge.hold(message_bytes) {
                     charge.release(value_message_bytes);
                     charge.release(value_bytes);
@@ -1197,16 +1199,17 @@ impl PayloadDecoding {
                     Ok(output) => output,
                     Err(error) => return whole_failed(self.evaluation_failure(position, error)),
                 };
-                let value = match JsonValue::try_from(output) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        let cause = error.change_context(CodecError::JaqTransform {
-                            codec: self.codec.name.as_str().to_string(),
-                        });
-                        return whole_failed(CodecError::at(cause, at));
-                    }
-                };
-                if let Err(growth) = charge.hold(json_held_bytes(&value)) {
+                let value =
+                    match TransformedValue::from_output(output, self.codec.schema.has_decimals) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            let cause = error.change_context(CodecError::JaqTransform {
+                                codec: self.codec.name.as_str().to_string(),
+                            });
+                            return whole_failed(CodecError::at(cause, at));
+                        }
+                    };
+                if let Err(growth) = charge.hold(transformed_held_bytes(&value)) {
                     return whole_short(growth, &self.codec, position);
                 }
                 messages.push_back(UnfoldedMessage {
@@ -1579,7 +1582,12 @@ impl UnfoldedSet {
             bytes,
         }) = self.messages.pop_front()
         {
-            let decoded = decode_json_value(codec, &value, builder);
+            let decoded = match &value {
+                TransformedValue::Json(value) => decode_json_value(codec, value, builder),
+                TransformedValue::Exact(value) => {
+                    exact_json::decode_transformed(codec, value, builder)
+                }
+            };
             if let Err(cause) = finish_decoded_row(codec, builder, decoded) {
                 self.messages.clear();
                 return Appended {
@@ -1633,10 +1641,13 @@ impl CompiledCodec {
         message: &prost_reflect::MessageDescriptor,
         payload: &[u8],
     ) -> error_stack::Result<JaqInput, CodecError> {
-        let value = decode_protobuf_payload(message, payload).change_context_lazy(|| {
-            CodecError::ProtobufDecode {
-                codec: self.name.as_str().to_string(),
-            }
+        let value = if self.schema.has_decimals {
+            protobuf_decimal::decode(message, payload)
+        } else {
+            decode_protobuf_payload(message, payload)
+        }
+        .change_context_lazy(|| CodecError::ProtobufDecode {
+            codec: self.name.as_str().to_string(),
         })?;
         JaqInput::try_from(value).change_context_lazy(|| CodecError::ProtobufJaqInput {
             codec: self.name.as_str().to_string(),
@@ -1644,12 +1655,13 @@ impl CompiledCodec {
     }
 }
 
-/// The bytes a JSON value holds in memory: the node of every value in it, the text of every string
-/// and key, and the room every array and object keeps for its members.
-pub(crate) fn json_held_bytes(value: &JsonValue) -> u64 {
-    let node: u64 = size_of::<JsonValue>().arch_into();
-    node.checked_add(json_heap_bytes(value))
-        .assured(BYTES_IN_MEMORY)
+fn transformed_held_bytes(value: &TransformedValue) -> u64 {
+    let heap = match value {
+        TransformedValue::Json(value) => json_heap_bytes(value),
+        TransformedValue::Exact(value) => value.get().len().arch_into(),
+    };
+    let wrapper: u64 = size_of::<TransformedValue>().arch_into();
+    wrapper.checked_add(heap).assured(BYTES_IN_MEMORY)
 }
 
 /// The bytes `value` keeps outside its own node.

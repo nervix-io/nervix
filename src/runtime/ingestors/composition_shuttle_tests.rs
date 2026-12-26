@@ -1,15 +1,18 @@
-//! A pause, a rebind of its domain offsets, or the installation of its partitions, meeting a
-//! composed unit under Shuttle.
+//! A pause, a domain stop, a rebind of its domain offsets, or the installation of its partitions,
+//! meeting a composed unit under Shuttle.
 //!
 //! Layer: test harness.
 //! - **Owns.** The invariant that a unit the composition path composed takes in what its connector
 //!   read around a pause as its entity declares, however the pause's engagement and release
-//!   interleave with the read, the dispatch and the replay. The invariant that a unit that keeps
-//!   its positions in its domain commits each record it acknowledges, however the rebinds that keep
-//!   it running interleave with its commits. And the invariant that a unit waiting for the
-//!   partitions its domain commits is told of the installation that commits them, however that
-//!   installation interleaves with its registration and its read, and that a burst of
-//!   installations costs it one more read.
+//!   interleave with the read, the dispatch and the replay. The invariant that a payload nothing
+//!   presents again counts in its unit's admitted work from its intake, or from the turn it leaves
+//!   a pause's buffer, until its route holds its row, however a domain stop interleaves with its
+//!   intake, its replay and its flush. The invariant that a unit that keeps its positions in its
+//!   domain commits each record it acknowledges, however the rebinds that keep it running
+//!   interleave with its commits. And the invariant that a unit waiting for the partitions its
+//!   domain commits is told of the installation that commits them, however that installation
+//!   interleaves with its registration and its read, and that a burst of installations costs it
+//!   one more read.
 //! - **Depends on.** The production composition path, broker loop, ingestor host, quiesce control,
 //!   domain-offset provider and replicated offset state, the composing-node fixture, the scripted
 //!   connectors and Shuttle.
@@ -24,6 +27,10 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use nervix_connector::{
+    IngestMetadataRow, IngestorConnector, IngestorHost, IngestorResult, NoIngestHeaders,
+    NoIngestMetadata,
+};
 use nervix_connector_fake::{
     FakeIngestor, FakeIngestorEntity, FakeKafkaTopic, FakeMqttTopic, FakeNatsSubject,
     FakeOffsetPartition, FakeWebsocketsConnection, IngestorObservations,
@@ -34,16 +41,203 @@ use nervix_primitives::sync::blocking::Mutex;
 
 use super::{
     super::*,
-    composition::BrokerLoop,
+    IngestorStartError,
+    composition::{BrokerLoop, ComposedUnit, IngestorComposition, NoClient, RequestLoop},
     composition_fixture::{
         ComposingNode, FakeMode, FakeStartPlan, HostedUnit, LOCAL_NODE, OFFSET_TOPIC, message,
+        payload,
     },
+    connector::{IngestorInstance, RuntimeIngestorHost, StartedIngestor},
 };
 
 const JOIN: &str = "the unit runs until the check stops it";
 
 /// How many turns the check gives the unit to reach what the check waits for.
 const ACCOUNTING_TURNS: usize = 1024;
+
+struct FakeRequestConnector(oneshot::Sender<EndpointIngestBinding>);
+
+impl nervix_connector::ConnectorDeclarations for FakeRequestConnector {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_models::defined_names(Self::KIND.connector());
+}
+
+impl IngestorConnector for FakeRequestConnector {
+    const KIND: nervix_models::IngestorEntityKind =
+        nervix_models::IngestorEntityKind::Http(nervix_models::HttpIngestorEntity::Endpoint);
+    type Plan = Self;
+
+    async fn open(
+        plan: Self::Plan,
+        _host: &IngestorHost,
+        _instance_index: u64,
+    ) -> IngestorResult<Self> {
+        Ok(plan)
+    }
+}
+
+impl IngestorComposition for FakeRequestConnector {
+    type Connector = Self;
+    type Loop = RequestLoop;
+    type Client = NoClient;
+
+    async fn connector_plan(
+        self,
+        _unit: &ComposedUnit<'_>,
+        _client: NoClient,
+        _host: &IngestorHost,
+    ) -> error_stack::Result<Self, IngestorStartError> {
+        Ok(self)
+    }
+}
+
+impl IngestorInstance for FakeRequestConnector {
+    fn start(
+        self: Box<Self>,
+        host: RuntimeIngestorHost,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> StartedIngestor {
+        let binding = host.request_intake(&EndpointRequestPlan::NoAck);
+        assert!(self.0.send(binding).is_ok(), "the test awaits the intake");
+        StartedIngestor {
+            run: Box::pin(async move {
+                let _host = host;
+                shutdown.changed().await.assured("the test stops the host");
+            }),
+            endpoint_intake: None,
+        }
+    }
+}
+
+async fn codec_request(runtime: &Runtime, binding: &EndpointIngestBinding) -> AckOutcome {
+    let graph = binding
+        .graph
+        .as_ref()
+        .assured("a running endpoint ingestor binds the intake of its graph");
+    let intake = &graph.intake;
+    let payload = payload(1);
+    let body_size = NoIngestMetadata(payload.len());
+    let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &body_size);
+    let (root, completion) = intake.context.handles.tracked_root();
+    let mut collector = intake.collector(runtime, intake.context.output_routes.metadata.clone(), 1);
+    let mut decoding = BatchDecoding::new(
+        &graph.codec,
+        [BatchPayload::Lent(&payload)],
+        64,
+        RefusedPayloadBytes::Discard,
+    );
+    let mut runs = Vec::new();
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        match decoding.next(runtime, &mut collector).await {
+            Ok(DecodeEvent::Run { messages, .. }) => runs.push(IngestRun {
+                metadata,
+                acks: root.attached(),
+                messages,
+            }),
+            Ok(DecodeEvent::Ended { .. }) => {}
+            Ok(DecodeEvent::Finished) => break,
+            _ => panic!("the one valid JSON row fits in the request's ingest group"),
+        }
+    }
+    intake
+        .dispatch_runs(runtime, &mut collector, runs, Timestamp::from_unix_nanos(1))
+        .await
+        .assured("the fixture dispatches the HTTP row");
+    root.ack_success();
+    completion.wait().await
+}
+
+async fn batch_request(runtime: &Runtime, intake: &RequestIntake) -> AckOutcome {
+    let (root, completion) = intake.context.handles.tracked_root();
+    let user = nervix_models::UserName::parse("writer").assured("the literal user is valid");
+    let row =
+        crate::runtime_schema::test_runtime_row([("value".to_string(), RuntimeValue::I64(2))]);
+    intake
+        .dispatch_client_batch(
+            runtime,
+            ClientBatchDispatch {
+                user: &user,
+                batch: row.one_row_batch(),
+                payload_bytes: 8,
+                acks: root
+                    .attach_client_batch(std::num::NonZeroU32::MIN)
+                    .row_sets(),
+                ingested_at: Timestamp::from_unix_nanos(1),
+            },
+        )
+        .await
+        .assured("the fixture dispatches the client row");
+    root.ack_success();
+    completion.wait().await
+}
+
+#[test]
+fn shuttle_each_request_gets_its_own_acknowledgement_through_the_shared_intake() {
+    let run = || {
+        shuttle::future::block_on(async {
+            let mut node = ComposingNode::resolving().await;
+            let (publish, bound) = oneshot::channel();
+            let (shutdown, signal) = watch::channel(false);
+            let quiesce = node.quiesce(IngestQuiesceMode::Reject {
+                retry_after: "1s".to_string(),
+            });
+            let composed = node.compose(FakeRequestConnector(publish)).await;
+            let HostedUnit { instance, host } =
+                node.host::<FakeRequestConnector>(composed, quiesce, signal.clone());
+            let connector = nervix_primitives::task::spawn(instance.start(host, signal).run);
+            let binding = Arc::new(bound.await.assured("the connector binds when it starts"));
+            let web = nervix_primitives::task::spawn({
+                let binding = binding.clone();
+                let runtime = node.runtime.clone();
+                async move { codec_request(&runtime, &binding).await }
+            });
+            let client = nervix_primitives::task::spawn({
+                let runtime = node.runtime.clone();
+                async move {
+                    let graph = binding
+                        .graph
+                        .as_ref()
+                        .assured("a running endpoint ingestor binds the intake of its graph");
+                    batch_request(&runtime, &graph.intake).await
+                }
+            });
+            let mut rows = Vec::new();
+            for _ in 0..2 {
+                let delivery = node.next_delivery().await;
+                let value = delivery
+                    .batch
+                    .value(0, "value")
+                    .assured("a delivered row reads its own field");
+                let Some(RuntimeValue::I64(value)) = value else {
+                    panic!("the relay's value is a required I64");
+                };
+                rows.push(value);
+                for acknowledgement in delivery.acks {
+                    if value == 1 {
+                        acknowledgement.no_ack("web order rejected");
+                    } else {
+                        acknowledgement.ack_success();
+                    }
+                }
+            }
+            rows.sort_unstable();
+            assert_eq!(rows, [1, 2]);
+            assert_eq!(
+                web.await.assured("the HTTP payload is answered"),
+                AckOutcome::NoAck("web order rejected".to_string()),
+            );
+            assert_eq!(
+                client.await.assured("the batch is answered"),
+                AckOutcome::Ack
+            );
+            shutdown.send_replace(true);
+            connector.await.assured(JOIN);
+        });
+    };
+    check_random(run, 100);
+    check_pct(run, 100, 3);
+}
 
 /// What a pause does with a payload the unit reads while the pause is in force.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,7 +350,7 @@ fn a_pause_meets_a_composed_unit<E: FakeIngestorEntity>(pause: Pause) {
         let start = node.compose(plan).await;
         let HostedUnit { instance, host } =
             node.host::<FakeStartPlan<E, BrokerLoop>>(start, quiesce.clone(), shutdown_rx.clone());
-        let unit = nervix_primitives::task::spawn(instance.start(host, shutdown_rx));
+        let unit = nervix_primitives::task::spawn(instance.start(host, shutdown_rx).run);
         let mut accounting = Accounting {
             node,
             quiesce: quiesce.clone(),
@@ -274,12 +468,12 @@ fn shuttle_a_pause_decides_on_what_a_composed_unit_of_an_acknowledging_entity_re
 
 /// A unit that keeps its positions in its domain, composed through the production path, delivers
 /// and acknowledges two records while the node that keeps running it binds its offsets to one
-/// replica after another.
+/// replica after another. The unit acknowledges a record right before it commits its position, so
+/// each rebind waits for an acknowledgement and can overtake the commit behind it.
 ///
 /// A rebind that keeps the unit running refuses none of its commits, so no record is rejected, which
 /// would have the transport deliver it again, each is delivered exactly once, and the domain ends
-/// with the position after the last one. A refused commit ends the execution where the host reports
-/// it, because Shuttle does not model the runtime's event channel.
+/// with the position after the last one.
 fn rebinds_meet_a_composed_unit_that_keeps_its_positions_in_its_domain() {
     shuttle::future::block_on(async move {
         let mut node = ComposingNode::resolving().await;
@@ -306,7 +500,7 @@ fn rebinds_meet_a_composed_unit_that_keeps_its_positions_in_its_domain() {
             quiesce,
             shutdown_rx.clone(),
         );
-        let unit = nervix_primitives::task::spawn(instance.start(host, shutdown_rx));
+        let unit = nervix_primitives::task::spawn(instance.start(host, shutdown_rx).run);
         for value in [1, 2] {
             messages
                 .send(message(value))
@@ -315,9 +509,13 @@ fn rebinds_meet_a_composed_unit_that_keeps_its_positions_in_its_domain() {
         }
         let rebinding = nervix_primitives::task::spawn({
             let offsets = offsets.clone();
+            let observations = observations.clone();
             async move {
-                for replica in ["node-3", "node-2"] {
-                    nervix_primitives::task::yield_now().await;
+                for (acknowledged, replica) in [(1, "node-3"), (2, "node-2")] {
+                    while observations.lock().acknowledged.len() < acknowledged {
+                        nervix_primitives::task::consume_budget().await;
+                        nervix_primitives::task::yield_now().await;
+                    }
                     let bound = offsets.bind(LOCAL_NODE, replica);
                     assert!(bound.is_some(), "the node keeps originating the offsets");
                 }
@@ -386,6 +584,217 @@ fn shuttle_a_pause_dispatches_what_a_composed_unit_of_a_suspending_entity_read()
         }
     }
     explore::<FakeKafkaTopic>(&pauses);
+}
+
+/// The work counters of the unit `node` composes, which a graceful stop, a drain and an ownership
+/// handoff read.
+pub(super) fn unit_work(node: &ComposingNode) -> Arc<NodeQuiesceCounters> {
+    let ingestor = node.ingestor();
+    node.runtime.unit_quiesce_counters(
+        &node.domain,
+        NodeUnitRef::new(
+            NodeRef::new(ModelKind::Ingestor, &ingestor.name),
+            ingestor.unit,
+        ),
+    )
+}
+
+/// A unit of `E`, composed through the production path, reads one payload its transport never
+/// presents again, while a stop of its domain engages and is called off.
+///
+/// Once a look at the unit's admitted work has found the payload, every later look finds it until
+/// its route holds its row. A graceful stop, a drain and an ownership handoff end once they find
+/// nothing, so a gap would let them end the domain's clock, or replace the unit's graph, under a
+/// row still on its way.
+fn a_payload_a_unit_read_stays_in_hand_until_its_route_holds_it<E: FakeIngestorEntity>() {
+    shuttle::future::block_on(async move {
+        let mut node = ComposingNode::resolving().await;
+        let quiesce = node.quiesce(IngestQuiesceMode::Suspend);
+        let work = unit_work(&node);
+        let (messages, receiver) = mpsc::channel(1);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let plan = FakeStartPlan::<E, BrokerLoop>::opening(FakeIngestor::new(receiver));
+        let start = node.compose(plan).await;
+        let HostedUnit { instance, host } =
+            node.host::<FakeStartPlan<E, BrokerLoop>>(start, quiesce.clone(), shutdown_rx.clone());
+        let unit = nervix_primitives::task::spawn(instance.start(host, shutdown_rx).run);
+        messages
+            .send(message(1))
+            .await
+            .assured("the unit keeps its transport until the check stops it");
+        let stopping = nervix_primitives::task::spawn(async move {
+            quiesce.engage(IngestorQuiesceCause::DomainStop);
+            nervix_primitives::task::yield_now().await;
+            // The stop is called off, so a payload it met before its intake still arrives.
+            quiesce.release(IngestorQuiesceCause::DomainStop);
+        });
+
+        let mut found = false;
+        let mut turns = 0;
+        let delivered = loop {
+            nervix_primitives::task::consume_budget().await;
+            // Read in the order the payload moves, so its move to the route hides it from neither.
+            let in_hand = work.admitted_work() != 0;
+            let delivered = node.delivered_now();
+            if !delivered.is_empty() {
+                break delivered;
+            }
+            assert!(
+                in_hand || !found,
+                "the unit's admitted work lost a payload whose row no route holds"
+            );
+            found |= in_hand;
+            turns += 1;
+            assert!(turns < ACCOUNTING_TURNS, "the payload reaches its route");
+            nervix_primitives::task::yield_now().await;
+        };
+        assert_eq!(delivered, [1]);
+        stopping.await.assured(JOIN);
+        shutdown.send_replace(true);
+        unit.await.assured(JOIN);
+        drop(messages);
+
+        assert!(node.delivered_now().is_empty(), "the payload arrives once");
+        assert_eq!(work.admitted_work(), 0);
+    });
+}
+
+/// What a unit read from a transport that never presents it again, whether its entity's quiesce
+/// only suspends or also decides on what keeps arriving.
+#[test]
+fn shuttle_a_payload_a_composed_unit_read_stays_in_hand_until_its_route_holds_it() {
+    check_random(
+        a_payload_a_unit_read_stays_in_hand_until_its_route_holds_it::<FakeKafkaTopic>,
+        100,
+    );
+    check_pct(
+        a_payload_a_unit_read_stays_in_hand_until_its_route_holds_it::<FakeKafkaTopic>,
+        100,
+        3,
+    );
+    check_random(
+        a_payload_a_unit_read_stays_in_hand_until_its_route_holds_it::<FakeNatsSubject>,
+        100,
+    );
+    check_pct(
+        a_payload_a_unit_read_stays_in_hand_until_its_route_holds_it::<FakeNatsSubject>,
+        100,
+        3,
+    );
+}
+
+/// When a stop of its domain engages around the replay of a payload a pause retained.
+#[derive(Clone, Copy, Debug)]
+enum StopEngages {
+    /// As the pause ends, so the replay may still leave the payload retained.
+    AsThePauseEnds,
+    /// Once the payload left the pause's buffer, so its row is on the way to its route.
+    OnceThePayloadLeftTheBuffer,
+}
+
+/// A unit, composed through the production path, retains one payload under a pause, and a stop of
+/// its domain engages around the replay the pause's release starts.
+///
+/// The stop's drain ends at the first look, after the stop engaged, that finds nothing in the
+/// unit's admitted work. By then the payload has reached its route or is still retained, and no row
+/// reaches the route while the stop lasts: a replay the drain did not find reads the stop's
+/// decision once it is counted, and leaves the payload retained. Once the stop is called off, the
+/// payload arrives, exactly once.
+fn a_stop_meets_the_replay_of_a_retained_payload(engages: StopEngages) {
+    shuttle::future::block_on(async move {
+        let pause = Pause {
+            mode: FakeMode::NoAck,
+            takes: Takes::Retains,
+            engages: Engages::AtStart,
+            cause: IngestorQuiesceCause::EntityHold,
+        };
+        let node = ComposingNode::resolving().await;
+        let quiesce = node.quiesce(pause.quiesce_mode());
+        let work = unit_work(&node);
+        let (messages, receiver) = mpsc::channel(1);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let connector = FakeIngestor::new(receiver);
+        let observations = connector.observations.clone();
+        let plan = FakeStartPlan::<FakeNatsSubject, BrokerLoop>::opening(connector);
+        let start = node.compose(plan).await;
+        let HostedUnit { instance, host } = node
+            .host::<FakeStartPlan<FakeNatsSubject, BrokerLoop>>(
+                start,
+                quiesce.clone(),
+                shutdown_rx.clone(),
+            );
+        quiesce.engage(pause.cause);
+        let unit = nervix_primitives::task::spawn(instance.start(host, shutdown_rx).run);
+        messages
+            .send(message(1))
+            .await
+            .assured("the unit keeps its transport until the check stops it");
+        let mut accounting = Accounting {
+            node,
+            quiesce: quiesce.clone(),
+            observations,
+            pause,
+            delivered: Vec::new(),
+        };
+        accounting
+            .until(|unit| unit.quiesce.counters().buffered_records == 1)
+            .await;
+
+        quiesce.release(pause.cause);
+        match engages {
+            StopEngages::AsThePauseEnds => nervix_primitives::task::yield_now().await,
+            StopEngages::OnceThePayloadLeftTheBuffer => {
+                accounting
+                    .until(|unit| unit.quiesce.counters().buffered_records == 0)
+                    .await;
+            }
+        }
+        quiesce.engage(IngestorQuiesceCause::DomainStop);
+        accounting.until(|_| work.admitted_work() == 0).await;
+        // The drain ends here. What the unit had in hand has reached its route.
+        accounting.delivered.extend(accounting.node.delivered_now());
+        let drained = accounting.delivered.len();
+        assert_eq!(
+            drained + quiesce.counters().buffered_records,
+            1,
+            "the drain ended while the payload was neither retained nor on its route: {engages:?}"
+        );
+        accounting.until(Accounting::has_suspended).await;
+        assert_eq!(
+            accounting.delivered.len(),
+            drained,
+            "a row reached its route after the drain found nothing in hand: {engages:?}"
+        );
+
+        quiesce.release(IngestorQuiesceCause::DomainStop);
+        accounting.until(|unit| !unit.delivered.is_empty()).await;
+        shutdown.send_replace(true);
+        unit.await.assured(JOIN);
+        drop(messages);
+
+        accounting.delivered.extend(accounting.node.delivered_now());
+        assert_eq!(accounting.delivered, [1]);
+        assert_eq!(quiesce.counters().buffered_records, 0);
+        assert_eq!(work.admitted_work(), 0);
+    });
+}
+
+#[test]
+fn shuttle_a_stops_drain_finds_a_replayed_payload_or_leaves_it_retained() {
+    for engages in [
+        StopEngages::AsThePauseEnds,
+        StopEngages::OnceThePayloadLeftTheBuffer,
+    ] {
+        check_random(
+            move || a_stop_meets_the_replay_of_a_retained_payload(engages),
+            100,
+        );
+        check_pct(
+            move || a_stop_meets_the_replay_of_a_retained_payload(engages),
+            100,
+            3,
+        );
+    }
 }
 
 /// The partitions the cluster commits for the fixture's ingestor: two, at the first epoch.

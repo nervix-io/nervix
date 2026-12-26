@@ -62,6 +62,7 @@ async fn races_registration(violation: &Violation) {
         limits: nervix_client_wire::SessionLimits::DEFAULT,
         frames,
         pending: pending.clone(),
+        poison: crate::poison::Poison::default(),
     });
     let request = ClientRequest::Command(CommandRequest {
         query: "SHOW CLUSTER STATUS;".to_string(),
@@ -182,6 +183,8 @@ fn foreign_execution_reply(request_id: RequestId) -> EncodedFrame<ServerFrame> {
             restore: None,
             drop_report: None,
             stop_report: None,
+            state_change: None,
+            cluster_status: None,
         })),
     })
 }

@@ -35,8 +35,12 @@ mod domain_clock;
 mod error;
 mod events;
 mod exchange;
+mod leader_retry;
 mod outcome;
+mod poison;
 mod producer;
+mod recovery_turns;
+mod refused_opens;
 mod restoration;
 mod restore;
 mod session_open;
@@ -70,35 +74,38 @@ pub use nervix_client_wire::{
     ExecutionReferenceConflict, LeaderRedirect, Leadership, NodeEndpoints, NoticeKind, NoticeLevel,
     OutcomeOrigin, ProducerId, ResidentStateMemory, RestoreUploadFailure, RowConformanceError,
     RowSchema, SourceSpan, StateInspection, StateInspectionCounts, StateInspectionEntity,
-    StateInspectionOrigin, StateInspectionPage, StateInspectionRejection, StateInspectionResult,
-    StateInspectionSection, StateInspectionStage, StateInspectionUnit, StateRowFrame,
-    StateWatermarkColumns, StatementDisposition, StatementOutcome, SubscriptionDeliveryLost,
-    SubscriptionEnded, SubscriptionHandle, SubscriptionOpened, SubscriptionRefusal,
-    SubscriptionRows, SubscriptionRowsSkipped, SuggestionKind, SuggestionStatus, TextEdit,
-    UnknownOutcomeCause, UploadFailure, WaitingOperation,
+    StateInspectionOrigin, StateInspectionPage, StateInspectionRefusal, StateInspectionRejection,
+    StateInspectionResult, StateInspectionSection, StateInspectionStage, StateInspectionUnit,
+    StateRowFrame, StateTableColumn, StateTableColumnScope, StateTablePage, StateWatermarkColumns,
+    StatementDisposition, StatementOutcome, SubscriptionDeliveryLost, SubscriptionEnded,
+    SubscriptionHandle, SubscriptionOpened, SubscriptionRefusal, SubscriptionRows,
+    SubscriptionRowsSkipped, SuggestionKind, SuggestionStatus, TextEdit, UnknownOutcomeCause,
+    UploadFailure, WaitingOperation,
 };
 pub use nervix_models::{
     AckWindow, ArchiveDigest, BackupArchiveSummary, BackupDomainSummary, BackupResources,
     ClientAttachmentId, ClientBatchDefect, ClientConsumerLimits, ClientEndpointContract,
     ClientProcessingFailure, ClientProducerAdmission, ClientProducerDescription,
     ClientProducerEndReason, ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy,
-    ClientProducerRefusal, ClientSubmissionRefusal, CommandExecutionReference, DiscardedWorkKind,
+    ClientProducerRefusal, ClientRowOutcome, ClientRowResult, ClientSubmissionRefusal,
+    ClientSubmissionRows, ClusterStatus, CommandExecutionReference, DiscardedWorkKind,
     DomainAdmissionWindow, DomainClockObservation, DomainClockObservedState,
     DomainClockTickObservation, DomainName, DomainStopReport, DropReport, EmitterName,
-    ExistingUserPolicy, ImpactPlanningBasis, IngestorName, NodeInspection, NodeInspectionRecord,
-    NodeInspectionRow, NodeLoss, NodeStopReport, PacedDomainClock, ResourceUploadIdentity, Restore,
-    RestoreArchive, RestoreMode, RestoreReport, RestoreScope, RestoreStep, RestoreStepOutcome,
-    RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField, StopCut, StopCutKind,
-    StopCutReason, StopCuts, StopEnding, StopReport, StopRequestId, SubscriptionDeliveryBehavior,
-    Timestamp, TransactionImpactReport, TransactionInspection, TransactionLifecycle,
-    TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
-    TransactionPreviewIdentity, TransactionStatus,
+    ExistingUserPolicy, ImpactPlanningBasis, IngestorName, NodeGraphs, NodeInspection,
+    NodeInspectionRecord, NodeInspectionRow, NodeLoss, NodeStopReport, PacedDomainClock,
+    RefusedGraphs, ResourceUploadIdentity, Restore, RestoreArchive, RestoreMode, RestoreReport,
+    RestoreScope, RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain,
+    RestoredUsers, SchemaField, StopCut, StopCutKind, StopCutReason, StopCuts, StopEnding,
+    StopReport, StopRequestId, SubscriptionDeliveryBehavior, Timestamp, TransactionImpactReport,
+    TransactionInspection, TransactionLifecycle, TransactionOperationAdmission,
+    TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity, TransactionStatus,
 };
 pub use outcome::{CommandOutcome, ResourceUploadOutcome};
 pub use producer::{
     PendingSubmission, Producer, ProducerBatch, ProducerConnection, ProducerEnd, ProducerError,
     ProducerOutcome, ProducerReopenReason, SubmissionId, SubmissionUncertainty,
 };
+pub use restoration::RestorationWait;
 pub use subscriptions::{
     SubscriptionInterruption, SubscriptionLifecycle, SubscriptionRestorationCause,
     SubscriptionRestorationFailure,

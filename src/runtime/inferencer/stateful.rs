@@ -21,18 +21,23 @@
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
+use nervix_branches::{BranchLifetime, PublishedLifetime, StateOpening, StateRemoval};
 use nervix_execution::{
     Cancellation, CpuForm, CpuSemaphore, Executor, HeldBytes, HeldLine, MemoryClass,
 };
 use nervix_models::{InferencerStateInitial, InferencerTensorDimension, Timestamp};
-use nervix_primitives::sync::{Arc, blocking::Mutex};
+use nervix_primitives::sync::{Arc, StdArc, blocking::Mutex};
 use nervix_roto::UdfExecutor;
 use ort::value::{DynValue, Tensor};
 
-use super::{InferencerError, RuntimeTensorSchema, session::PreparedState};
+use super::{
+    InferencerError, RuntimeTensorSchema, session::PreparedState, session_memory::SessionPool,
+};
 use crate::{
     registry::InferencerStatePlan,
-    runtime::{ReplicatedInferencerState, inferencer_state::InferencerGeneration},
+    runtime::{
+        ReplicatedInferencerState, RuntimeVmCompileError, inferencer_state::InferencerGeneration,
+    },
 };
 
 /// The initial tensors prepared with the processor definition. Only branches and readers using
@@ -81,17 +86,23 @@ impl PreparedInitial {
             nervix_primitives::task::consume_budget().await;
             initial.push(match &binding.initial {
                 InferencerStateInitial::Zeros => None,
-                InferencerStateInitial::Constant(expression) => Some(
-                    crate::runtime::evaluate_constant_expression_vm(
+                InferencerStateInitial::Constant(expression) => {
+                    let value = crate::runtime::evaluate_constant_expression_vm(
                         executor,
                         expression,
+                        &binding.schema.message_type().arrow_data_type(),
                         udfs,
                         Timestamp::from_unix_nanos(0),
                         vm_settings,
                     )
                     .await
-                    .change_context(InferencerError::Initial)?,
-                ),
+                    .change_context(InferencerError::Initial)?;
+                    let Some(value) = value else {
+                        return Err(Report::new(RuntimeVmCompileError::NullConstantExpression)
+                            .change_context(InferencerError::Initial));
+                    };
+                    Some(value)
+                }
             });
         }
         let reservation = executor
@@ -201,6 +212,9 @@ pub(in crate::runtime) struct NativeGeneration {
     tensors: GenerationTensors,
     /// Lives with an owned generation, including when a checkpoint is its remaining owner.
     held: Option<HeldBytes>,
+    /// The pool of the session whose run returned the generation, for a session that keeps its
+    /// working memory: the tensors live in it, so its count lives as long as they do.
+    pool: Option<StdArc<SessionPool>>,
 }
 
 impl std::fmt::Debug for NativeGeneration {
@@ -216,6 +230,7 @@ impl NativeGeneration {
         Self {
             tensors: GenerationTensors::Initial(CarriedInitial::new(initial)),
             held: None,
+            pool: None,
         }
     }
 
@@ -231,11 +246,26 @@ impl NativeGeneration {
         Self {
             tensors: GenerationTensors::Owned(tensors),
             held: None,
+            pool: None,
         }
     }
 
     pub(in crate::runtime) fn account(mut self, line: &HeldLine, bytes: u64) -> Self {
         self.held = Some(line.hold(bytes));
+        self
+    }
+
+    /// Counts a generation a run of a session that keeps its working memory returned: its tensors
+    /// live in that session's `pool`, whose count holds their memory in the node's total, so they
+    /// count in `line` alone, and the generation keeps the pool's count for as long as it lives.
+    pub(super) fn account_in_pool(
+        mut self,
+        line: &HeldLine,
+        bytes: u64,
+        pool: StdArc<SessionPool>,
+    ) -> Self {
+        self.held = Some(line.hold_shared(bytes));
+        self.pool = Some(pool);
         self
     }
 
@@ -347,9 +377,12 @@ impl std::fmt::Debug for CarriedState {
 }
 
 impl CarriedState {
-    /// The state a branch of `incarnation` starts from: the generation its publication holds for
-    /// that same incarnation, or the initial generation. A publication left by an earlier
-    /// incarnation is withdrawn, so a returning key never reads a predecessor's tensors.
+    /// The state a branch of `incarnation` starts from, as [`BranchLifetime::opening`] decides: the
+    /// generation its publication holds for that same incarnation, or the initial generation. A
+    /// publication left by an earlier incarnation is withdrawn, so a returning key never reads a
+    /// predecessor's tensors. One a later incarnation published stays for the branch it belongs to:
+    /// a unit restored from a list of branches older than the key's present branch opens the
+    /// incarnation that branch replaced.
     pub(in crate::runtime) fn restore(
         publication: Arc<ReplicatedInferencerState>,
         prepared: &PreparedState,
@@ -357,18 +390,23 @@ impl CarriedState {
         snapshot_bytes: u64,
         metrics: crate::metrics::InferencerStateMetrics,
     ) -> Self {
+        let lifetime = BranchLifetime::new(Some(incarnation));
         let published = publication.generations.load();
-        let (generation, restored) = match &published.value {
-            Some(value) if value.incarnation == incarnation => (value.generation.clone(), true),
-            previous => {
-                if previous.is_some() {
+        let continued = match &published.value {
+            Some(value) => match lifetime.opening(BranchLifetime::new(Some(value.incarnation))) {
+                StateOpening::Continue => Some(value.generation.clone()),
+                StateOpening::Leave => None,
+                StateOpening::Withdraw => {
                     publication.publish(None);
+                    None
                 }
-                (
-                    Arc::new(NativeGeneration::carry_initial(&prepared.initial)),
-                    false,
-                )
-            }
+            },
+            None => None,
+        };
+        let restored = continued.is_some();
+        let generation = match continued {
+            Some(generation) => generation,
+            None => Arc::new(NativeGeneration::carry_initial(&prepared.initial)),
         };
         metrics.initialized(restored);
         Self {
@@ -398,6 +436,30 @@ impl CarriedState {
         self.generation = successor;
     }
 
+    /// The lifetime of the branch key this branch belongs to.
+    fn lifetime(&self) -> BranchLifetime {
+        BranchLifetime::new(Some(self.incarnation))
+    }
+
+    /// The lifetime the tensors published last belong to, or none when none are published.
+    fn published_lifetime(&self) -> Option<BranchLifetime> {
+        let published = self.publication.generations.load();
+        let value = published.value.as_ref()?;
+        Some(BranchLifetime::new(Some(value.incarnation)))
+    }
+
+    /// Begin the carried state of a branch the unit has just created for its key, as
+    /// [`BranchLifetime::beginning`] decides: tensors another incarnation of the key published are
+    /// withdrawn, a higher one included, and the branch keeps what its own incarnation published.
+    pub(in crate::runtime) fn begin(&self) {
+        let Some(published) = self.published_lifetime() else {
+            return;
+        };
+        if let StateOpening::Withdraw = self.lifetime().beginning(published) {
+            self.publication.publish(None);
+        }
+    }
+
     /// Publish the carried generation as the branch's newest immutable generation.
     pub(in crate::runtime) fn publish(&self) {
         self.publication.publish(Some(InferencerGeneration::new(
@@ -407,10 +469,29 @@ impl CarriedState {
         )));
     }
 
+    /// Publish the carried generation for a checkpoint that a handoff or a backup cut asks for. A
+    /// branch that left tensors a later incarnation published as they were, and so has published
+    /// none of its own since, publishes nothing over them.
+    pub(in crate::runtime) fn checkpoint(&self) {
+        if let Some(published) = self.published_lifetime()
+            && self.lifetime().sees(published) == PublishedLifetime::Later
+        {
+            return;
+        }
+        self.publish();
+    }
+
     /// Publish the empty generation an evicted branch leaves, so a returning key starts from
-    /// `INITIAL`.
+    /// `INITIAL`, as [`BranchLifetime::removal`] decides: tensors a later incarnation of the key
+    /// published live on with it, and nothing of this branch is published over them.
     pub(in crate::runtime) fn evict(&self) {
-        self.publication.publish(None);
+        let removal = match self.published_lifetime() {
+            Some(published) => self.lifetime().removal(published),
+            None => StateRemoval::Withdraw,
+        };
+        if let StateRemoval::Withdraw = removal {
+            self.publication.publish(None);
+        }
     }
 }
 

@@ -2,8 +2,9 @@
 //!
 //! Layer: vocabulary.
 //!
-//! - **Owns.** The type families and per-field declarations a mapped value must satisfy.
-//! - **Depends on.** Arrow type descriptions and the shared mapping vocabulary.
+//! - **Owns.** The vocabulary wrapper combining closed `VALUES` declarations with store column
+//!   encodings, and literal-expression checks over [`ValueFieldRule`].
+//! - **Depends on.** Connector declarations, expressions and store encodings.
 //! - **Must not know.** Connector encoders, registry decisions, runtime batches or publication.
 
 #![cfg_attr(
@@ -11,19 +12,10 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-#[cfg(feature = "arrow")]
-use arrow_schema::{DataType, TimeUnit};
-
-use crate::EmitterValueMapping;
-
-/// The group in which a statement declares a mapping. Keys in separate groups are independent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
-#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
-pub enum MappedValueSection {
-    Values,
-    Attributes,
-    Resource,
-}
+use crate::{
+    ClosedValueField, ConversionFunction, EmitterValueMapping, EmitterValuesDeclaration,
+    Expression, Literal, MappedValueSection, MappedValueType, ParseAsType, ValueFieldRule,
+};
 
 /// One mapping together with its declared group, in statement order.
 #[derive(Debug, Clone, Copy)]
@@ -32,132 +24,28 @@ pub struct DeclaredValueMapping<'a> {
     pub mapping: &'a EmitterValueMapping,
 }
 
-/// An exact type or a declared type family, without coercion between its members.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
-pub enum MappedValueType {
-    #[strum(serialize = "STRING")]
-    String,
-    #[strum(serialize = "I32")]
-    I32,
-    #[strum(serialize = "U64")]
-    U64,
-    #[strum(serialize = "F32 or F64")]
-    Float,
-    #[strum(serialize = "DATETIME")]
-    Datetime,
-    #[strum(serialize = "an integer-family value")]
-    Integer,
-    #[strum(serialize = "an integer-family, F32, or F64 value")]
-    Number,
-    #[strum(serialize = "a U64 ARRAY or VEC")]
-    U64Sequence,
-    #[strum(serialize = "an F32 or F64 ARRAY or VEC")]
-    FloatSequence,
-    #[strum(serialize = "a string, boolean, number, datetime or an ARRAY or VEC of those")]
-    Attribute,
-    #[strum(serialize = "a literal string, boolean, I64, F64, null or ARRAY")]
-    Literal,
-    /// Every Plexus scalar and every `ARRAY` or `VEC` of those; the store's
-    /// [`crate::StoreEncodings`] then decides which of them it holds.
-    #[strum(serialize = "a Plexus scalar, ARRAY or VEC")]
-    Column,
-}
-
-#[cfg(feature = "arrow")]
-impl MappedValueType {
-    /// Whether an expression's inferred Arrow type is in this declaration's exact domain.
-    pub fn admits(self, actual: &DataType) -> bool {
-        match self {
-            Self::String => *actual == DataType::Utf8,
-            Self::I32 => *actual == DataType::Int32,
-            Self::U64 => *actual == DataType::UInt64,
-            Self::Float => matches!(actual, DataType::Float32 | DataType::Float64),
-            Self::Datetime => matches!(actual, DataType::Timestamp(TimeUnit::Nanosecond, _)),
-            Self::Integer => matches!(
-                actual,
-                DataType::UInt8
-                    | DataType::Int8
-                    | DataType::UInt16
-                    | DataType::Int16
-                    | DataType::UInt32
-                    | DataType::Int32
-                    | DataType::UInt64
-                    | DataType::Int64
-            ),
-            Self::Number => {
-                Self::Integer.admits(actual)
-                    || matches!(actual, DataType::Float32 | DataType::Float64)
-            }
-            Self::U64Sequence => {
-                if let Some(element) = Self::sequence_element(actual) {
-                    Self::U64.admits(element)
-                } else {
-                    false
-                }
-            }
-            Self::FloatSequence => {
-                if let Some(element) = Self::sequence_element(actual) {
-                    matches!(element, DataType::Float32 | DataType::Float64)
-                } else {
-                    false
-                }
-            }
-            Self::Literal => {
-                if matches!(
-                    actual,
-                    DataType::Utf8
-                        | DataType::Boolean
-                        | DataType::Int64
-                        | DataType::Float64
-                        | DataType::Null
-                ) {
-                    return true;
-                }
-                if let Some(element) = Self::sequence_element(actual) {
-                    self.admits(element)
-                } else {
-                    false
-                }
-            }
-            Self::Attribute | Self::Column => {
-                if Self::Number.admits(actual)
-                    || Self::Datetime.admits(actual)
-                    || matches!(actual, DataType::Utf8 | DataType::Boolean)
-                {
-                    return true;
-                }
-                if self == Self::Column
-                    && matches!(
-                        actual,
-                        DataType::Binary | DataType::Duration(TimeUnit::Nanosecond)
-                    )
-                {
-                    return true;
-                }
-                if let Some(element) = Self::sequence_element(actual) {
-                    self.admits(element)
-                } else {
-                    false
-                }
-            }
-        }
+/// Checks whether a literal expression satisfies `rule`.
+///
+/// Record-dependent expressions retain their row-time checks; written literals are refused before
+/// the graph is installed using the same domain as the record encoder.
+pub fn value_rule_admits_literal(rule: ValueFieldRule, expression: &Expression) -> bool {
+    if let Expression::Conversion {
+        expression,
+        function: ConversionFunction::Cast,
+        target: Some(ParseAsType::String),
+    } = expression
+    {
+        return value_rule_admits_literal(rule, expression);
     }
-
-    fn sequence_element(actual: &DataType) -> Option<&DataType> {
-        match actual {
-            DataType::List(element) | DataType::FixedSizeList(element, _) => {
-                Some(element.data_type())
-            }
-            _ => None,
-        }
+    if rule == ValueFieldRule::SeverityNumber
+        && let Some(value) = expression.integer_literal()
+    {
+        return rule.admits_integer(value);
     }
-}
-
-/// A public value key and its exact type, declared by the entity that owns it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MappedValueField {
-    pub key: &'static str,
-    pub value_type: MappedValueType,
+    if let Expression::Literal(Literal::String(value)) = expression {
+        return rule.admits_string(value);
+    }
+    true
 }
 
 /// The direct value contract of an entity; a codec or native emitter declares none.
@@ -167,26 +55,44 @@ pub enum MappedValueTypes {
     /// those, each held as the store's declaration states or refused when the statement is
     /// created.
     Columns(&'static crate::StoreEncodings),
-    /// Named protocol fields have exact types; metadata uses the declared attribute family.
+    /// Named protocol fields have exact types; optional metadata groups (`ATTRIBUTES`, `RESOURCE`,
+    /// `LABELS`) use the declared type families.
     Fields {
-        values: &'static [MappedValueField],
-        attributes: MappedValueType,
-        resource: MappedValueType,
+        values: &'static [ClosedValueField],
+        attributes: Option<MappedValueType>,
+        resource: Option<MappedValueType>,
+        labels: Option<MappedValueType>,
     },
 }
 
 impl MappedValueTypes {
+    /// Projects one declared closed-`VALUES` shape into [`MappedValueTypes::Fields`].
+    pub const fn of_values(
+        declaration: &'static EmitterValuesDeclaration,
+        shape_index: usize,
+    ) -> Self {
+        Self::Fields {
+            values: declaration.shapes[shape_index].fields,
+            attributes: declaration.attributes_type,
+            resource: declaration.resource_type,
+            labels: declaration.labels_type,
+        }
+    }
+
     /// The type of a key in its group, or absence when that key or group is unavailable.
     pub fn value_type(self, section: MappedValueSection, key: &str) -> Option<MappedValueType> {
         match self {
             Self::Columns(_) => match section {
                 MappedValueSection::Values => Some(MappedValueType::Column),
-                MappedValueSection::Attributes | MappedValueSection::Resource => None,
+                MappedValueSection::Attributes
+                | MappedValueSection::Resource
+                | MappedValueSection::Labels => None,
             },
             Self::Fields {
                 values,
                 attributes,
                 resource,
+                labels,
             } => match section {
                 MappedValueSection::Values => {
                     // A protocol field table is bounded by its entity declaration (ten keys
@@ -194,10 +100,11 @@ impl MappedValueTypes {
                     values
                         .iter()
                         .find(|field| field.key == key)
-                        .map(|field| field.value_type)
+                        .map(|field| field.rule.value_type())
                 }
-                MappedValueSection::Attributes => Some(attributes),
-                MappedValueSection::Resource => Some(resource),
+                MappedValueSection::Attributes => attributes,
+                MappedValueSection::Resource => resource,
+                MappedValueSection::Labels => labels,
             },
         }
     }
@@ -205,7 +112,7 @@ impl MappedValueTypes {
 
 #[cfg(all(test, feature = "arrow"))]
 mod tests {
-    use arrow_schema::Field;
+    use arrow_schema::{DataType, Field, TimeUnit};
     use nervix_primitives::sync::StdArc;
 
     use super::*;

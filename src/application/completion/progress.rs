@@ -6,7 +6,8 @@
 //!
 //! - **Owns.** The incarnation-bound progress record and the advances of its writers, the answer to
 //!   an asker once the record differs from the one it holds, the reports this node holds while it
-//!   leads, and the delivery of its own record to the leader it observes until that leader holds it.
+//!   leads, which incarnations run no graph as those records say, and the delivery of its own record
+//!   to the leader it observes until that leader holds it.
 //! - **Depends on.** Consensus for the applied revision and the leader tenure, cluster availability
 //!   for which reports stay held, and typed interconnect progress requests.
 //! - **Must not know.** What a revision changed, the graph or the runtime that applied it.
@@ -29,7 +30,7 @@ use meticulous::ResultExt as _;
 use nervix_consensus::{LeaderTenure, Observer};
 use nervix_interconnect::{
     ApplicationProgress, ApplicationProgressPhase, ApplicationProgressReceipt,
-    ApplicationProgressReport, HandlerRegistrationError, Transport,
+    ApplicationProgressReport, HandlerRegistrationError, HttpsListenerInstallation, Transport,
 };
 use nervix_models::{ClusterNodeIdentity, ClusterNodeName};
 use nervix_primitives::{
@@ -39,7 +40,7 @@ use nervix_primitives::{
 use tracing::{debug, warn};
 
 use super::{
-    exchanges::ExchangeEnd,
+    exchanges::{ExchangeEnd, request_completion_peer},
     observation::{AddressedTerm, LeadershipWatch as _, ObservedLeadership},
 };
 use crate::cluster::ClusterHandle;
@@ -53,10 +54,61 @@ pub(in crate::application) struct ApplicationProgressState {
 }
 
 struct ApplicationProgressStateInner {
-    /// The one record of this incarnation's progress. Its writers only advance a phase.
+    /// The one record of this incarnation's progress. Its writers only move it forward: they
+    /// advance a phase, or record a runtime failure, a newer HTTPS listener installation or a
+    /// refusal of the committed graphs.
     local: watch::Sender<ApplicationProgress>,
     /// The latest progress each other incarnation reported to this node while it led.
     reported: watch::Sender<ReportedProgress>,
+    /// Which of those incarnations run no graph. Each update reads the record it follows while it
+    /// holds this channel, so updates that race leave what the newest record says.
+    without_graphs: watch::Sender<RunsWithoutGraphs>,
+}
+
+/// The incarnations a node knows to run no graph, because they could not build the committed ones
+/// and prepared no revision since they started.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::application) struct RunsWithoutGraphs {
+    /// Whether this incarnation is one.
+    local: bool,
+    /// The newest term in which another incarnation reported to this node as the leader. Reports of
+    /// an earlier term say nothing any more, because an incarnation that prepared a revision since
+    /// told only the leader it observed then.
+    term: u64,
+    /// The incarnations that reported so in `term`.
+    reported: BTreeSet<ClusterNodeIdentity>,
+}
+
+impl RunsWithoutGraphs {
+    /// Takes whether `reporter`, which reported in `term`, runs no graph, and keeps the other
+    /// incarnations of that term `live` holds. A report of an earlier term that arrives late changes
+    /// nothing: its reporter told the newer term's leader, and does not tell it again. Answers
+    /// whether anything changed.
+    fn record(
+        &mut self,
+        reporter: &ClusterNodeIdentity,
+        runs_no_graph: bool,
+        term: u64,
+        live: &BTreeSet<ClusterNodeIdentity>,
+    ) -> bool {
+        if term < self.term {
+            return false;
+        }
+        let held = self.reported.len();
+        if self.term != term {
+            self.term = term;
+            self.reported.clear();
+        }
+        self.reported
+            .retain(|identity| identity == reporter || live.contains(identity));
+        let mut changed = self.reported.len() != held;
+        if runs_no_graph {
+            changed |= self.reported.insert(reporter.clone());
+        } else {
+            changed |= self.reported.remove(reporter);
+        }
+        changed
+    }
 }
 
 /// The latest progress other incarnations reported, keyed by incarnation.
@@ -135,8 +187,13 @@ impl ApplicationProgressState {
     pub(in crate::application) fn new(identity: ClusterNodeIdentity) -> Self {
         let (local, _) = watch::channel(ApplicationProgress::new(identity));
         let (reported, _) = watch::channel(ReportedProgress::default());
+        let (without_graphs, _) = watch::channel(RunsWithoutGraphs::default());
         Self {
-            inner: Arc::new(ApplicationProgressStateInner { local, reported }),
+            inner: Arc::new(ApplicationProgressStateInner {
+                local,
+                reported,
+                without_graphs,
+            }),
         }
     }
 
@@ -153,14 +210,88 @@ impl ApplicationProgressState {
             .send_if_modified(|progress| progress.advance(phase, revision));
     }
 
-    /// Records that this incarnation failed to prepare runtime revision `revision`, for `reason`,
-    /// so the barriers waiting for that revision end with the failure instead of their deadline.
-    /// A failure of a revision this incarnation prepared since, or the failure it already
-    /// reports, changes nothing and wakes no one.
-    pub(in crate::application) fn fail_runtime(&self, revision: u64, reason: String) {
+    /// Records that this incarnation prepared runtime revision `revision`, together with
+    /// `https_listener`, the latest installation of its HTTPS listener, which the incarnation's
+    /// installation section attempted just before. Both land in one change of the record, so one
+    /// report to the leader and one answer to each asker carry them. A revision at or before the
+    /// one already prepared, with an installation already recorded, changes nothing and wakes no
+    /// one.
+    pub(in crate::application) fn record_runtime_prepared(
+        &self,
+        revision: u64,
+        https_listener: Option<HttpsListenerInstallation>,
+    ) {
         self.inner
             .local
-            .send_if_modified(|progress| progress.fail_runtime(revision, reason));
+            .send_if_modified(|progress| progress.prepare_runtime(revision, https_listener));
+        self.follow_local_graphs();
+    }
+
+    /// Records that this incarnation could not build the graphs of runtime revision `revision`. It
+    /// changes something only while the incarnation has prepared no revision, so it runs no graph:
+    /// the runtime barriers of that revision then have nothing to wait for here, and placement gives
+    /// its work to nodes that run graphs.
+    pub(in crate::application) fn refuse_graphs(&self, revision: u64) {
+        self.inner
+            .local
+            .send_if_modified(|progress| progress.refuse_graphs(revision));
+        self.follow_local_graphs();
+    }
+
+    /// Publishes whether this incarnation's record says that it runs no graph.
+    fn follow_local_graphs(&self) {
+        self.inner.without_graphs.send_if_modified(|known| {
+            let runs_no_graph = self.runs_no_graph();
+            let changed = known.local != runs_no_graph;
+            known.local = runs_no_graph;
+            changed
+        });
+    }
+
+    /// Whether this incarnation runs no graph, because it could not build the committed ones and
+    /// prepared no revision since it started.
+    pub(in crate::application) fn runs_no_graph(&self) -> bool {
+        self.inner.local.borrow().runs_no_graph()
+    }
+
+    /// The incarnations that run no graph because they could not build the committed ones, as this
+    /// node knows while it leads `term`: itself, and those that reported so in that term.
+    pub(in crate::application) fn incarnations_without_graphs(
+        &self,
+        term: u64,
+    ) -> BTreeSet<ClusterNodeIdentity> {
+        let known = self.inner.without_graphs.borrow();
+        let mut incarnations = BTreeSet::new();
+        if known.local {
+            incarnations.insert(self.identity());
+        }
+        if known.term == term {
+            incarnations.extend(known.reported.iter().cloned());
+        }
+        incarnations
+    }
+
+    /// Changes of [`Self::incarnations_without_graphs`]. Subscribe before reading them.
+    pub(in crate::application) fn subscribe_incarnations_without_graphs(
+        &self,
+    ) -> watch::Receiver<RunsWithoutGraphs> {
+        self.inner.without_graphs.subscribe()
+    }
+
+    /// Records that this incarnation failed to prepare runtime revision `revision`, for `reason`,
+    /// so the barriers waiting for that revision end with the failure instead of their deadline,
+    /// together with `https_listener`, the latest installation of its HTTPS listener, in one change
+    /// of the record. A failure of a revision this incarnation prepared since, or the failure it
+    /// already reports, with an installation already recorded, changes nothing and wakes no one.
+    pub(in crate::application) fn fail_runtime(
+        &self,
+        revision: u64,
+        reason: String,
+        https_listener: Option<HttpsListenerInstallation>,
+    ) {
+        self.inner.local.send_if_modified(|progress| {
+            progress.fail_runtime_preparation(revision, reason, https_listener)
+        });
     }
 
     /// This incarnation's current progress.
@@ -184,6 +315,25 @@ impl ApplicationProgressState {
         self.inner
             .reported
             .send_if_modified(|reported| reported.record(report, live));
+    }
+
+    /// Takes a report addressed to this node as the leader of `term`, as [`Self::record_report`]
+    /// does, and publishes whether the reporter runs no graph.
+    fn accept_report(
+        &self,
+        report: ApplicationProgress,
+        term: u64,
+        live: &BTreeSet<ClusterNodeIdentity>,
+    ) {
+        let reporter = report.identity.clone();
+        self.record_report(report, live);
+        self.inner.without_graphs.send_if_modified(|known| {
+            let runs_no_graph = match self.inner.reported.borrow().of(&reporter) {
+                Some(record) => record.runs_no_graph(),
+                None => false,
+            };
+            known.record(&reporter, runs_no_graph, term, live)
+        });
     }
 
     /// The receipt this node answers for `report`, which arrived over a connection authenticated
@@ -232,9 +382,9 @@ impl ApplicationProgressState {
     }
 
     /// Answers an asker that holds `held` for this incarnation once this incarnation's record
-    /// differs from it: at once when it differs already, and otherwise at the next advance or
-    /// recorded failure. It registers for a change before it reads the record, so a change after
-    /// that read answers the asker.
+    /// differs from it: at once when it differs already, and otherwise at the next advance, or
+    /// recorded failure or listener installation. It registers for a change before it reads the
+    /// record, so a change after that read answers the asker.
     pub(in crate::application) async fn record_differing_from(
         &self,
         held: Option<&ApplicationProgress>,
@@ -309,7 +459,7 @@ pub(in crate::application) fn register_application_progress_report_handler(
                 };
                 if receipt == ApplicationProgressReceipt::Accepted {
                     let live = cluster.availability_state().await.live_identities();
-                    progress.record_report(report.progress, &live);
+                    progress.accept_report(report.progress, report.term, &live);
                 }
                 return receipt;
             }
@@ -362,9 +512,10 @@ impl ReportRoute for TransportReportRoute {
         records: &watch::Receiver<ApplicationProgress>,
     ) -> Result<AnsweredReport, ExchangeEnd> {
         let leader = tenure.leader_id();
-        self.interconnect
-            .retry::<ApplicationProgressReport>(leader)
-            .until_answered(|| async {
+        request_completion_peer::<ApplicationProgressReport, _, _, _>(
+            &self.interconnect,
+            leader,
+            || async {
                 self.fault_injection
                     .pause_application_progress_report_if_armed(&self.node)
                     .await;
@@ -389,9 +540,10 @@ impl ReportRoute for TransportReportRoute {
                 }
                 let receipt = self.interconnect.request(leader, report).await?;
                 Ok(AnsweredReport { sent, receipt })
-            })
-            .await
-            .map_err(|error| ExchangeEnd::after(&error, "progress report"))
+            },
+        )
+        .await
+        .map_err(|error| ExchangeEnd::after(&error, "progress report"))
     }
 }
 
@@ -628,7 +780,7 @@ mod tests {
     use nervix_consensus::LeaderTenure;
     use nervix_interconnect::{
         ApplicationProgress, ApplicationProgressPhase, ApplicationProgressReceipt,
-        ApplicationProgressReport,
+        ApplicationProgressReport, HttpsListenerInstallation, RuntimeApplicationFailure,
     };
     use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName};
     use nervix_primitives::sync::{CancellationToken, watch};
@@ -682,6 +834,62 @@ mod tests {
                 .assured("the state owns the record's sender"),
             "an advance that moves nothing publishes nothing"
         );
+    }
+
+    #[test]
+    fn a_prepared_revision_and_its_listener_installation_are_published_in_one_change() {
+        let local = identity("node-1", 7);
+        let state = ApplicationProgressState::new(local.clone());
+        let mut records = state.subscribe_local();
+        drop(records.borrow_and_update());
+
+        let installed = HttpsListenerInstallation::Installed { revision: 4 };
+        state.record_runtime_prepared(4, Some(installed.clone()));
+        let published = records.borrow_and_update().clone();
+        assert_eq!(
+            (published.runtime_prepared, published.https_listener()),
+            (Some(4), Some(&installed)),
+            "one change of the record carries the prepared revision and the installation"
+        );
+        state.record_runtime_prepared(4, Some(installed.clone()));
+        assert!(
+            !records
+                .has_changed()
+                .assured("the state owns the record's sender"),
+            "recording the same revision and installation again publishes nothing"
+        );
+
+        let failed = HttpsListenerInstallation::Failed {
+            revision: 5,
+            reason: "bundle 'tls@2' names no certificate".to_owned(),
+        };
+        state.fail_runtime(
+            5,
+            "the domain could not be rebuilt".to_owned(),
+            Some(failed.clone()),
+        );
+        let published = records.borrow_and_update().clone();
+        assert_eq!(
+            (published.runtime_failure(), published.https_listener()),
+            (
+                Some(&RuntimeApplicationFailure {
+                    revision: 5,
+                    reason: "the domain could not be rebuilt".to_owned(),
+                }),
+                Some(&failed),
+            ),
+            "one change of the record carries the failure to prepare and the installation"
+        );
+        assert_eq!(published.runtime_prepared, Some(4));
+
+        state.record_runtime_prepared(6, None);
+        let published = records.borrow_and_update().clone();
+        assert_eq!(
+            (published.runtime_prepared, published.https_listener()),
+            (Some(6), Some(&failed)),
+            "a section whose listener attempted nothing new keeps the latest installation"
+        );
+        assert_eq!(state.identity(), local);
     }
 
     #[test]
@@ -742,6 +950,73 @@ mod tests {
         assert!(
             reported.of(&joining).is_some(),
             "the reporter is held even before the live view lists it"
+        );
+    }
+
+    #[test]
+    fn a_node_that_runs_no_graph_is_known_in_the_term_it_reports_so_until_it_prepares_a_revision() {
+        let local = identity("node-1", 1);
+        let refusing = identity("node-3", 3);
+        let state = ApplicationProgressState::new(local.clone());
+        let mut changes = state.subscribe_incarnations_without_graphs();
+        let live = BTreeSet::from([refusing.clone()]);
+        let mut refused = ApplicationProgress::new(refusing.clone());
+        assert!(refused.refuse_graphs(4));
+
+        state.accept_report(refused.clone(), 5, &live);
+        assert_eq!(
+            state.incarnations_without_graphs(5),
+            BTreeSet::from([refusing.clone()])
+        );
+        assert_eq!(
+            state.incarnations_without_graphs(6),
+            BTreeSet::new(),
+            "a report of an earlier term says nothing about the current one"
+        );
+        let other = ApplicationProgress::new(identity("node-2", 2));
+        state.accept_report(other, 4, &live);
+        assert_eq!(
+            state.incarnations_without_graphs(5),
+            BTreeSet::from([refusing.clone()]),
+            "a report of an earlier term that arrives late takes nothing back"
+        );
+        drop(changes.borrow_and_update());
+
+        assert!(refused.refuse_graphs(5));
+        state.accept_report(refused.clone(), 5, &live);
+        assert!(
+            !changes
+                .has_changed()
+                .assured("the state owns the sender of its own channel"),
+            "refusing a later revision too changes nothing about which nodes run no graph"
+        );
+
+        let prepared = reached(
+            refusing.clone(),
+            ApplicationProgressPhase::RuntimePrepared,
+            6,
+        );
+        state.accept_report(prepared, 5, &live);
+        state.accept_report(refused, 5, &live);
+        assert_eq!(
+            state.incarnations_without_graphs(5),
+            BTreeSet::new(),
+            "a late report of the refusal does not take back the prepared revision"
+        );
+
+        state.refuse_graphs(7);
+        assert_eq!(
+            state.incarnations_without_graphs(6),
+            BTreeSet::from([local]),
+            "a node knows of itself in every term"
+        );
+        state.record_runtime_prepared(8, None);
+        assert_eq!(state.incarnations_without_graphs(6), BTreeSet::new());
+        state.refuse_graphs(9);
+        assert_eq!(
+            state.incarnations_without_graphs(6),
+            BTreeSet::new(),
+            "a node that prepared a revision keeps running its graphs when it refuses a later one"
         );
     }
 
@@ -1055,6 +1330,7 @@ mod shuttle_tests {
     use nervix_consensus::LeaderTenure;
     use nervix_interconnect::{
         ApplicationProgress, ApplicationProgressPhase, ApplicationProgressReceipt,
+        HttpsListenerInstallation,
     };
     use nervix_model_harness::shuttle::{check_pct, check_random};
     use nervix_models::{ClusterNodeIdentity, ClusterNodeName};
@@ -1192,6 +1468,52 @@ mod shuttle_tests {
             state.progress_of(&BTreeSet::from([reporter.clone()])),
             vec![ready(reporter, REVISION)]
         );
+    }
+
+    /// The leader knows that an incarnation runs no graph. That report, sent again late, races the
+    /// report of the revision the incarnation prepared since, and a waiter that subscribes before it
+    /// reads who runs no graph. Whatever the order, the waiter learns that the incarnation runs
+    /// graphs, and the late report does not take that back.
+    fn a_late_refusal_racing_the_report_of_a_prepared_revision() {
+        const TERM: u64 = 3;
+        let local = identity("leader", 1);
+        let reporter = identity("follower-a", 2);
+        let state = ApplicationProgressState::new(local);
+        let live = BTreeSet::from([reporter.clone()]);
+        let mut refused = ApplicationProgress::new(reporter.clone());
+        assert!(refused.refuse_graphs(REVISION - 1));
+        state.accept_report(refused.clone(), TERM, &live);
+
+        let late_state = state.clone();
+        let late_live = live.clone();
+        let late = thread::spawn(move || late_state.accept_report(refused, TERM, &late_live));
+        let newer_state = state.clone();
+        let newer = thread::spawn(move || {
+            let mut prepared = ApplicationProgress::new(reporter);
+            prepared.advance(ApplicationProgressPhase::RuntimePrepared, REVISION);
+            newer_state.accept_report(prepared, TERM, &live);
+        });
+        let waiting = state.clone();
+        let waiter = thread::spawn(move || {
+            block_on(async move {
+                let mut changes = waiting.subscribe_incarnations_without_graphs();
+                loop {
+                    drop(changes.borrow_and_update());
+                    if waiting.incarnations_without_graphs(TERM).is_empty() {
+                        return;
+                    }
+                    changes
+                        .changed()
+                        .await
+                        .assured("the waiter keeps the state, which owns the sender");
+                }
+            });
+        });
+
+        late.join().assured(MODEL_THREAD_JOINS);
+        newer.join().assured(MODEL_THREAD_JOINS);
+        waiter.join().assured(MODEL_THREAD_JOINS);
+        assert_eq!(state.incarnations_without_graphs(TERM), BTreeSet::new());
     }
 
     /// An asker holds the asked incarnation's current record while that incarnation advances. The
@@ -1333,6 +1655,189 @@ mod shuttle_tests {
         }
     }
 
+    /// `identity`'s record once its installation section failed to prepare `REVISION - 1` with its
+    /// listener's installation of that revision failed.
+    fn failed_installation(identity: ClusterNodeIdentity) -> ApplicationProgress {
+        let mut progress = ApplicationProgress::new(identity);
+        progress.fail_runtime_preparation(
+            REVISION - 1,
+            "the domain could not be rebuilt".to_owned(),
+            Some(HttpsListenerInstallation::Failed {
+                revision: REVISION - 1,
+                reason: "bundle 'tls@2' names no certificate".to_owned(),
+            }),
+        );
+        progress
+    }
+
+    /// `identity`'s record once its installation section prepared `REVISION` with its listener's
+    /// installation of that revision.
+    fn installed(identity: ClusterNodeIdentity) -> ApplicationProgress {
+        let mut progress = ApplicationProgress::new(identity);
+        progress.prepare_runtime(
+            REVISION,
+            Some(HttpsListenerInstallation::Installed { revision: REVISION }),
+        );
+        progress
+    }
+
+    /// The revision of the latest HTTPS listener installation the state holds for `reporter`.
+    fn held_installation(
+        state: &ApplicationProgressState,
+        reporter: &ClusterNodeIdentity,
+    ) -> Option<u64> {
+        let held = state.progress_of(&BTreeSet::from([reporter.clone()]));
+        let progress = held.first()?;
+        let installation = progress.https_listener()?;
+        Some(installation.revision())
+    }
+
+    /// A report of one incarnation's failed installation and a later report of its successful one
+    /// race each other and an observer at the leader. Whatever the order, the leader holds the
+    /// newest outcome, the success, and the installation it holds never moves back.
+    fn racing_installation_outcomes_of_one_incarnation() {
+        let local = identity("leader", 1);
+        let reporter = identity("follower-a", 2);
+        let state = ApplicationProgressState::new(local);
+        let live = BTreeSet::from([reporter.clone()]);
+
+        let failing_state = state.clone();
+        let failing_live = live.clone();
+        let failing = failed_installation(reporter.clone());
+        let failure = thread::spawn(move || failing_state.record_report(failing, &failing_live));
+        let succeeding_state = state.clone();
+        let succeeding = installed(reporter.clone());
+        let success = thread::spawn(move || succeeding_state.record_report(succeeding, &live));
+        let observing = state.clone();
+        let observed = reporter.clone();
+        let observer = thread::spawn(move || {
+            let mut previous = None;
+            for _ in 0..3 {
+                thread::yield_now();
+                let current = held_installation(&observing, &observed);
+                assert!(
+                    current >= previous,
+                    "the held installation moved back from {previous:?} to {current:?}"
+                );
+                previous = current;
+            }
+        });
+
+        failure.join().assured(MODEL_THREAD_JOINS);
+        success.join().assured(MODEL_THREAD_JOINS);
+        observer.join().assured(MODEL_THREAD_JOINS);
+        assert_eq!(
+            state.progress_of(&BTreeSet::from([reporter.clone()])),
+            vec![installed(reporter)],
+            "the leader holds the newest outcome, whatever order the reports arrived in"
+        );
+    }
+
+    /// A reporter's route that hands each send to the leader at once and checks that the record it
+    /// carries has the prepared revision exactly when it has the installation of that revision.
+    struct PairedRoute {
+        leadership: ModelLeadership,
+        leader: ApplicationProgressState,
+        live: BTreeSet<ClusterNodeIdentity>,
+    }
+
+    impl ReportRoute for PairedRoute {
+        type Leadership = ModelLeadership;
+
+        fn leadership(&self) -> &ModelLeadership {
+            &self.leadership
+        }
+
+        async fn deliver(
+            &self,
+            _tenure: &LeaderTenure,
+            records: &watch::Receiver<ApplicationProgress>,
+        ) -> Result<AnsweredReport, ExchangeEnd> {
+            let sent = records.borrow().clone();
+            let prepared =
+                sent.reached(ApplicationProgressPhase::RuntimePrepared) == Some(REVISION);
+            let installed = sent.https_listener()
+                == Some(&HttpsListenerInstallation::Installed { revision: REVISION });
+            assert_eq!(
+                prepared, installed,
+                "a report carried the prepared revision and the listener's installation apart:                  {sent:?}"
+            );
+            self.leader.record_report(sent.clone(), &self.live);
+            Ok(AnsweredReport {
+                sent,
+                receipt: ApplicationProgressReceipt::Accepted,
+            })
+        }
+    }
+
+    /// A follower's installation section records a revision prepared with its listener's
+    /// installation while its reporter sends its record to the leader. The two land in one change of
+    /// the record, so no report carries one without the other, and the leader ends holding both.
+    fn a_prepared_revision_and_its_installation_racing_the_reporter() {
+        let leader = identity("leader", 1);
+        let follower = identity("follower", 2);
+        let leader_state = ApplicationProgressState::new(leader.clone());
+        let follower_state = ApplicationProgressState::new(follower.clone());
+        let route = PairedRoute {
+            leadership: ModelLeadership::new(Some(tenure(&leader, 3))),
+            leader: leader_state.clone(),
+            live: BTreeSet::from([follower.clone()]),
+        };
+        let shutdown = CancellationToken::new();
+        let reporting_shutdown = shutdown.clone();
+        let reporter = nervix_primitives::task::spawn(
+            ProgressReporter::new(follower_state.clone(), route).run(reporting_shutdown),
+        );
+        let preparing = follower_state.clone();
+        let section = thread::spawn(move || {
+            preparing.record_runtime_prepared(
+                REVISION,
+                Some(HttpsListenerInstallation::Installed { revision: REVISION }),
+            );
+        });
+        section.join().assured(MODEL_THREAD_JOINS);
+
+        let watched = BTreeSet::from([follower.clone()]);
+        block_on(async {
+            let mut observer = leader_state.observer();
+            loop {
+                drop(observer.observe());
+                if leader_state.progress_of(&watched) == vec![installed(follower.clone())] {
+                    return;
+                }
+                observer.changed().await;
+            }
+        });
+        shutdown.cancel();
+        block_on(reporter).assured("the reporter ends without panicking");
+    }
+
+    #[test]
+    fn shuttle_racing_installation_outcomes_of_one_incarnation_keep_the_newest() {
+        check_random(
+            racing_installation_outcomes_of_one_incarnation,
+            RANDOM_ITERATIONS,
+        );
+        check_pct(
+            racing_installation_outcomes_of_one_incarnation,
+            PCT_ITERATIONS,
+            PCT_DEPTH,
+        );
+    }
+
+    #[test]
+    fn shuttle_a_report_never_splits_a_prepared_revision_from_its_listener_installation() {
+        check_random(
+            a_prepared_revision_and_its_installation_racing_the_reporter,
+            RANDOM_ITERATIONS,
+        );
+        check_pct(
+            a_prepared_revision_and_its_installation_racing_the_reporter,
+            PCT_ITERATIONS,
+            PCT_DEPTH,
+        );
+    }
+
     #[test]
     fn shuttle_a_held_record_answer_sees_an_advance_that_races_it() {
         check_random(an_advance_racing_a_held_record_answer, RANDOM_ITERATIONS);
@@ -1357,6 +1862,19 @@ mod shuttle_tests {
     fn shuttle_a_barrier_that_observes_before_it_reads_sees_every_racing_report_and_advance() {
         check_random(reports_racing_a_waiting_barrier, RANDOM_ITERATIONS);
         check_pct(reports_racing_a_waiting_barrier, PCT_ITERATIONS, PCT_DEPTH);
+    }
+
+    #[test]
+    fn shuttle_a_late_refusal_never_hides_the_graphs_an_incarnation_prepared_since() {
+        check_random(
+            a_late_refusal_racing_the_report_of_a_prepared_revision,
+            RANDOM_ITERATIONS,
+        );
+        check_pct(
+            a_late_refusal_racing_the_report_of_a_prepared_revision,
+            PCT_ITERATIONS,
+            PCT_DEPTH,
+        );
     }
 
     #[test]

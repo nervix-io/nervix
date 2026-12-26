@@ -17,20 +17,23 @@
     )
 )]
 
+mod decimal;
+#[cfg(test)]
+mod decimal_properties;
 #[cfg(test)]
 mod properties;
 mod settings;
 
-use std::{cell::RefCell, fmt, panic::AssertUnwindSafe, time::Duration};
+use std::{cell::RefCell, fmt, time::Duration};
 
 use ahash::{HashMap, HashMapExt};
 use arch_into::ArchInto as _;
 use arrow_arith::boolean;
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Datum, DurationNanosecondArray, FixedSizeListArray,
-    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray,
-    StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
-    new_null_array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Datum, Decimal128Array, Decimal256Array,
+    DurationNanosecondArray, FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, ListArray, StringArray, TimestampNanosecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array, new_null_array,
     types::{
         ArrowPrimitiveType, DurationNanosecondType, Float32Type, Float64Type, Int8Type, Int16Type,
         Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
@@ -173,6 +176,7 @@ column_type!(StringColumn);
 column_type!(BytesColumn);
 column_type!(DatetimeColumn);
 column_type!(DurationColumn);
+column_type!(DecimalColumn);
 column_type!(VecU8Column);
 column_type!(VecI8Column);
 column_type!(VecU16Column);
@@ -188,6 +192,7 @@ column_type!(VecStringColumn);
 column_type!(VecBytesColumn);
 column_type!(VecDatetimeColumn);
 column_type!(VecDurationColumn);
+column_type!(VecDecimalColumn);
 column_type!(AnyColumn);
 
 #[derive(Clone, PartialEq)]
@@ -587,6 +592,7 @@ fn base_library() -> impl Registerable {
         #[clone] type BytesColumn = Val<BytesColumn>;
         #[clone] type DatetimeColumn = Val<DatetimeColumn>;
         #[clone] type DurationColumn = Val<DurationColumn>;
+        #[clone] type DecimalColumn = Val<DecimalColumn>;
         #[clone] type VecU8Column = Val<VecU8Column>;
         #[clone] type VecI8Column = Val<VecI8Column>;
         #[clone] type VecU16Column = Val<VecU16Column>;
@@ -602,6 +608,7 @@ fn base_library() -> impl Registerable {
         #[clone] type VecBytesColumn = Val<VecBytesColumn>;
         #[clone] type VecDatetimeColumn = Val<VecDatetimeColumn>;
         #[clone] type VecDurationColumn = Val<VecDurationColumn>;
+        #[clone] type VecDecimalColumn = Val<VecDecimalColumn>;
 
         impl Val<UdfArgs> {
             fn u8(args: Val<UdfArgs>, index: u64) -> Val<U8Column> { Val(U8Column(column_arg(args, index, &DataType::UInt8))) }
@@ -623,6 +630,7 @@ fn base_library() -> impl Registerable {
             fn duration(args: Val<UdfArgs>, index: u64) -> Val<DurationColumn> {
                 Val(DurationColumn(column_arg(args, index, &DataType::Duration(TimeUnit::Nanosecond))))
             }
+            fn decimal(args: Val<UdfArgs>, index: u64) -> Val<DecimalColumn> { Val(DecimalColumn(untyped_column_arg(args, index))) }
             fn vec_u8(args: Val<UdfArgs>, index: u64) -> Val<VecU8Column> { Val(VecU8Column(untyped_column_arg(args, index))) }
             fn vec_i8(args: Val<UdfArgs>, index: u64) -> Val<VecI8Column> { Val(VecI8Column(untyped_column_arg(args, index))) }
             fn vec_u16(args: Val<UdfArgs>, index: u64) -> Val<VecU16Column> { Val(VecU16Column(untyped_column_arg(args, index))) }
@@ -638,6 +646,7 @@ fn base_library() -> impl Registerable {
             fn vec_bytes(args: Val<UdfArgs>, index: u64) -> Val<VecBytesColumn> { Val(VecBytesColumn(untyped_column_arg(args, index))) }
             fn vec_datetime(args: Val<UdfArgs>, index: u64) -> Val<VecDatetimeColumn> { Val(VecDatetimeColumn(untyped_column_arg(args, index))) }
             fn vec_duration(args: Val<UdfArgs>, index: u64) -> Val<VecDurationColumn> { Val(VecDurationColumn(untyped_column_arg(args, index))) }
+            fn vec_decimal(args: Val<UdfArgs>, index: u64) -> Val<VecDecimalColumn> { Val(VecDecimalColumn(untyped_column_arg(args, index))) }
             fn any(args: Val<UdfArgs>, index: u64) -> Val<AnyColumn> { Val(AnyColumn(untyped_column_arg(args, index))) }
         }
 
@@ -657,6 +666,7 @@ fn base_library() -> impl Registerable {
             fn from_bytes(value: Val<BytesColumn>) -> Self { Val(AnyColumn(value.0.0)) }
             fn from_datetime(value: Val<DatetimeColumn>) -> Self { Val(AnyColumn(value.0.0)) }
             fn from_duration(value: Val<DurationColumn>) -> Self { Val(AnyColumn(value.0.0)) }
+            fn from_decimal(value: Val<DecimalColumn>) -> Self { Val(AnyColumn(value.0.0)) }
             fn from_vec_u8(value: Val<VecU8Column>) -> Self { Val(AnyColumn(value.0.0)) }
             fn from_vec_i8(value: Val<VecI8Column>) -> Self { Val(AnyColumn(value.0.0)) }
             fn from_vec_u16(value: Val<VecU16Column>) -> Self { Val(AnyColumn(value.0.0)) }
@@ -672,6 +682,7 @@ fn base_library() -> impl Registerable {
             fn from_vec_bytes(value: Val<VecBytesColumn>) -> Self { Val(AnyColumn(value.0.0)) }
             fn from_vec_datetime(value: Val<VecDatetimeColumn>) -> Self { Val(AnyColumn(value.0.0)) }
             fn from_vec_duration(value: Val<VecDurationColumn>) -> Self { Val(AnyColumn(value.0.0)) }
+            fn from_vec_decimal(value: Val<VecDecimalColumn>) -> Self { Val(AnyColumn(value.0.0)) }
             fn from_any(value: Val<AnyColumn>) -> Self { value }
         }
 
@@ -1072,6 +1083,9 @@ fn deterministic_runtime() -> error_stack::Result<Runtime<NoCtx>, UdfError> {
     runtime
         .add(duration_library())
         .map_err(|error| Report::new(UdfError::RuntimeRegistration { source: error }))?;
+    runtime
+        .add(decimal::library())
+        .map_err(|error| Report::new(UdfError::RuntimeRegistration { source: error }))?;
     Ok(runtime)
 }
 
@@ -1223,33 +1237,15 @@ impl CompiledUdf {
             Ok(())
         })?;
         let started = Instant::now();
-        let call = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.entry.call(Val(UdfArgs(argument_arrays))).0.0.0
-        }));
+        // A panic in the call, in a native function the UDF reaches or in the Roto runtime, is a
+        // defect of the node and ends its process; a UDF's own failures arrive through the call
+        // state as side errors and a fatal bridge failure.
+        let output = self.entry.call(Val(UdfArgs(argument_arrays))).0.0.0;
         let state = CALL_STATE.with(|state| {
             state.borrow_mut().take().verified(
                 "the caller installs the call state before entering the guest and takes it here",
             )
         });
-        let output = {
-            let mapping_input = call;
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(panic) => Err({
-                    let message = if let Some(message) = panic.downcast_ref::<&str>() {
-                        format!("Roto execution trapped: {message}")
-                    } else if let Some(message) = panic.downcast_ref::<String>() {
-                        format!("Roto execution trapped: {message}")
-                    } else {
-                        "Roto execution trapped".to_string()
-                    };
-                    Report::new(RuntimeError::InjectedFunctionFailed {
-                        function: self.program.name.to_string(),
-                        message,
-                    })
-                }),
-            }
-        }?;
         if started.elapsed() > self.watchdog {
             return Err(Report::new(RuntimeError::InjectedFunctionFailed {
                 function: self.program.name.to_string(),
@@ -1566,8 +1562,7 @@ fn contains_call(source: &str, function: &str) -> bool {
         .is_match(source)
 }
 
-/// The entry the host calls, which reads each argument through its column bridge and writes the
-/// result through the bridge of its type.
+/// The generated entry reads the declared arguments and writes the result through their column bridges.
 fn generated_wrapper(model: &UdfProgram) -> String {
     let mut arguments = Vec::with_capacity(model.arguments.len());
     for (index, argument) in model.arguments.iter().enumerate() {
@@ -1600,6 +1595,7 @@ fn bridge_accessor(ty: &ParseAsType) -> &'static str {
         ParseAsType::Bytes => "bytes",
         ParseAsType::Datetime => "datetime",
         ParseAsType::Duration => "duration",
+        ParseAsType::Decimal(_) => "decimal",
         ParseAsType::Array { element, .. } | ParseAsType::Vec { element } => {
             list_bridge_accessor(element)
         }
@@ -1623,6 +1619,7 @@ fn bridge_conversion(ty: &ParseAsType) -> &'static str {
         ParseAsType::Bytes => "from_bytes",
         ParseAsType::Datetime => "from_datetime",
         ParseAsType::Duration => "from_duration",
+        ParseAsType::Decimal(_) => "from_decimal",
         ParseAsType::Array { element, .. } | ParseAsType::Vec { element } => {
             list_bridge_conversion(element)
         }
@@ -1646,7 +1643,7 @@ fn list_bridge_accessor(element: &ParseAsType) -> &'static str {
         ParseAsType::Bytes => "vec_bytes",
         ParseAsType::Datetime => "vec_datetime",
         ParseAsType::Duration => "vec_duration",
-        // A nested list reads through the generic column.
+        ParseAsType::Decimal(_) => "vec_decimal",
         ParseAsType::Array { .. } | ParseAsType::Vec { .. } => "any",
     }
 }
@@ -1668,7 +1665,7 @@ fn list_bridge_conversion(element: &ParseAsType) -> &'static str {
         ParseAsType::Bytes => "from_vec_bytes",
         ParseAsType::Datetime => "from_vec_datetime",
         ParseAsType::Duration => "from_vec_duration",
-        // A nested list writes through the generic column.
+        ParseAsType::Decimal(_) => "from_vec_decimal",
         ParseAsType::Array { .. } | ParseAsType::Vec { .. } => "from_any",
     }
 }
@@ -1707,6 +1704,8 @@ fn typed_array_from_ref(array: ArrayRef) -> error_stack::Result<TypedArray, Runt
             downcast!(TimestampNanosecondArray, Datetime)
         }
         DataType::Duration(TimeUnit::Nanosecond) => downcast!(DurationNanosecondArray, Duration),
+        DataType::Decimal128(_, _) => downcast!(Decimal128Array, Decimal128),
+        DataType::Decimal256(_, _) => downcast!(Decimal256Array, Decimal256),
         DataType::List(_) | DataType::FixedSizeList(_, _) => Ok(TypedArray::Generic(array)),
         data_type => Err(Report::new(RuntimeError::InvalidBatch {
             message: format!("unsupported UDF Arrow type {data_type:?}"),
@@ -2347,10 +2346,19 @@ mod tests {
                 "vec_duration",
                 "from_vec_duration",
             ),
+            entry(
+                ParseAsType::Decimal(nervix_models::DecimalType::new(40, 4).assured("40 digits")),
+                "decimal",
+                "from_decimal",
+                "vec_decimal",
+                "from_vec_decimal",
+            ),
         ];
-        for scalar in ParseAsType::scalar_variants() {
-            let bridged = bridges.iter().any(|bridge| bridge.ty == *scalar);
-            assert!(bridged, "{scalar} has no column bridge");
+        for kind in nervix_models::ScalarKind::ALL {
+            let has_bridge = bridges
+                .iter()
+                .any(|bridge| nervix_models::ScalarKind::of(&bridge.ty) == Some(kind));
+            assert!(has_bridge, "{kind} has no column bridge");
         }
         for bridge in &bridges {
             let ty = &bridge.ty;

@@ -139,12 +139,22 @@ Feature: Plexus file formatting
       create HTTP REQUEST EMITTER deliver_event from outgoing ATTACHED to api method 'PATCH'
         path '/v1/events?notify=true'
         headers { 'content-type' = 'application/json', 'authorization' = client secret 'secret.api_token' }
+        on response 2xx ok
+        on response 403 misconfigured
+        on response 401, 407, 408, 425, 429, 5xx retry
+        on response 413 refused as destination limit
+        on response any refused
         mode ack retry policy backoff 250ms max 30s
         encode using event_body_codec inherit event_id, payload
         flush each 100ms max batch size 1MiB;
       create HTTP REQUEST EMITTER delete_event from outgoing where input.request_method = 'DELETE'
         DETACHED
         to api method 'DELETE' path '/v1/events'
+        on response 2xx ok
+        on response 403 misconfigured
+        on response 401, 407, 408, 425, 429, 5xx retry
+        on response 413 refused as destination limit
+        on response any refused
         mode ack retry policy backoff 250ms max 30s without body
         flush immediate;
       """
@@ -155,7 +165,7 @@ Feature: Plexus file formatting
       CREATE HTTP REQUEST EMITTER deliver_event
         FROM outgoing
         ATTACHED
-        TO api METHOD 'PATCH' PATH '/v1/events?notify=true' HEADERS { 'content-type' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }
+        TO api METHOD 'PATCH' PATH '/v1/events?notify=true' HEADERS { 'content-type' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' } ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           ENCODE USING event_body_codec
         INHERIT event_id, payload
@@ -163,7 +173,7 @@ Feature: Plexus file formatting
       CREATE HTTP REQUEST EMITTER delete_event
         FROM outgoing WHERE input.request_method = 'DELETE'
         DETACHED
-        TO api METHOD 'DELETE' PATH '/v1/events'
+        TO api METHOD 'DELETE' PATH '/v1/events' ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -449,14 +459,17 @@ Feature: Plexus file formatting
       """
       create junction peaks from sensors where (max(input.readings) > 10) filter where (output.total > 0)
         unparametrized to alerts inherit all flush immediate;
-      create deduplicator distinct_peaks from sensors deduplicate on max(input.readings), input.id
+      create deduplicator distinct_peaks from sensors deduplicate on schema peak_key
+        set peak = max(input.readings), id = input.id
         max time 10m unparametrized to distinct_readings inherit all flush immediate;
-      create reorderer peaks_in_order from sensors by max(input.readings) max time 10s unparametrized
+      create reorderer peaks_in_order from sensors by schema peak_key
+        set peak = max(input.readings), id = input.id max time 10s unparametrized
         to ordered_readings inherit all flush immediate;
       create correlator suffix_matches left from sensors where right(left.name, 2) = right.suffix
-        right from labels where output.id > 0 correlate where left.id = right.id match earliest
-        max time 5s on correlation timeout drop, drop unparametrized to matched set id = left.id
-        flush immediate;
+        right from labels where output.id > 0 correlate by schema suffix_key
+        left set suffix = right(left.name, 2) right set suffix = right(right.suffix, 2)
+        match earliest max time 5s on correlation timeout drop, drop unparametrized
+        to matched set id = left.id flush immediate;
       alter junction peaks set filter where concat(input.name, replace(input.name, 'a', 'b')) != '',
         set detached;
       """
@@ -475,7 +488,9 @@ Feature: Plexus file formatting
       CREATE DEDUPLICATOR distinct_peaks
         FROM sensors
         ATTACHED
-        DEDUPLICATE ON max(input.readings), input.id
+        DEDUPLICATE ON SCHEMA peak_key
+        SET peak = max(input.readings),
+            id = input.id
         MAX TIME 10m
         UNPARAMETRIZED
         TO distinct_readings
@@ -484,7 +499,9 @@ Feature: Plexus file formatting
       CREATE REORDERER peaks_in_order
         FROM sensors
         ATTACHED
-        BY max(input.readings)
+        BY SCHEMA peak_key
+        SET peak = max(input.readings),
+            id = input.id
         MAX TIME 10s
         UNPARAMETRIZED
         TO ordered_readings
@@ -494,7 +511,9 @@ Feature: Plexus file formatting
         LEFT FROM sensors WHERE right(left.name, 2) = right.suffix
         RIGHT FROM labels WHERE output.id > 0
         ATTACHED
-        CORRELATE WHERE left.id = right.id
+        CORRELATE BY SCHEMA suffix_key
+          LEFT SET suffix = right(left.name, 2)
+          RIGHT SET suffix = right(right.suffix, 2)
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
@@ -514,12 +533,15 @@ Feature: Plexus file formatting
         filter where output.to != max unparametrized
         to routed set to = input.to, on = to + 1, by = input.by where on > 0
         flush immediate;
-      create deduplicator distinct_trips from trips deduplicate on input.to, by max time 10m
+      create deduplicator distinct_trips from trips deduplicate on schema trip_key
+        set destination = input.to, source = by max time 10m
         unparametrized to distinct_trips_out inherit to, on flush immediate;
-      create reorderer ordered_trips from trips by input.by, max max time 10s unparametrized
+      create reorderer ordered_trips from trips by schema trip_order inherit by, max
+        set destination = input.to max time 10s unparametrized
         to ordered_trips_out inherit all except on flush immediate;
       create correlator matched_trips left from trips where left.to > 0 right from stops
-        correlate where left.to = right.match match earliest max time 5s
+        correlate by schema stop_key left set match = left.to right inherit match
+        match earliest max time 5s
         on correlation timeout drop, drop unparametrized to matched set to = left.to
         flush immediate;
       alter junction route_trips set filter where input.to > on,
@@ -544,7 +566,9 @@ Feature: Plexus file formatting
       CREATE DEDUPLICATOR distinct_trips
         FROM trips
         ATTACHED
-        DEDUPLICATE ON input.to, by
+        DEDUPLICATE ON SCHEMA trip_key
+        SET destination = input.to,
+            source = by
         MAX TIME 10m
         UNPARAMETRIZED
         TO distinct_trips_out
@@ -553,7 +577,9 @@ Feature: Plexus file formatting
       CREATE REORDERER ordered_trips
         FROM trips
         ATTACHED
-        BY input.by, max
+        BY SCHEMA trip_order
+        INHERIT by, max
+        SET destination = input.to
         MAX TIME 10s
         UNPARAMETRIZED
         TO ordered_trips_out
@@ -563,7 +589,9 @@ Feature: Plexus file formatting
         LEFT FROM trips WHERE left.to > 0
         RIGHT FROM stops
         ATTACHED
-        CORRELATE WHERE left.to = right.match
+        CORRELATE BY SCHEMA stop_key
+          LEFT SET match = left.to
+          RIGHT INHERIT match
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP

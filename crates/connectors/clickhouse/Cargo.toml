@@ -33,8 +33,9 @@ hyper-util = { workspace = true, features = [
 meticulous = { workspace = true }
 nervix-approx-into = { workspace = true }
 nervix-connector = { workspace = true }
+nervix-connector-clickhouse-declarations = { workspace = true }
 nervix-dns = { workspace = true }
-nervix-models = { workspace = true }
+nervix-models = { workspace = true, features = ["arrow"] }
 nervix-primitives = { workspace = true, features = ["native"] }
 serde = { workspace = true }
 thiserror = { workspace = true }

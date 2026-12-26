@@ -13,7 +13,7 @@
 
 use std::num::NonZeroU32;
 
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 
 use super::*;
 use crate::{
@@ -47,6 +47,9 @@ fn scalar_type(scalar: StoreScalar) -> ParseAsType {
         StoreScalar::Bytes => ParseAsType::Bytes,
         StoreScalar::Datetime => ParseAsType::Datetime,
         StoreScalar::Duration => ParseAsType::Duration,
+        StoreScalar::Decimal => ParseAsType::Decimal(
+            crate::DecimalType::new(10, 2).assured("ten digits, two after the point"),
+        ),
     }
 }
 
@@ -215,6 +218,42 @@ fn a_type_and_its_arrow_shape_name_the_same_position() {
         }
     }
     assert_eq!(StoreScalar::innermost_of(&DataType::Null), None);
+}
+
+#[cfg(feature = "arrow")]
+#[test]
+fn decimal_type_admission_uses_the_declared_precision_at_every_list_depth() {
+    let stores = [
+        (&CLICKHOUSE_STORE_ENCODINGS, 76),
+        (&MONGODB_STORE_ENCODINGS, 34),
+        (&ICEBERG_STORE_ENCODINGS, 38),
+    ];
+    for precision in 1..=76 {
+        for scale in 0..=precision {
+            let decimal = DecimalType::new(u64::from(precision), u64::from(scale))
+                .assured("each scale is within the current decimal type's precision");
+            let scalar = ParseAsType::Decimal(decimal);
+            let list = ParseAsType::Vec {
+                element: Box::new(ParseAsType::Array {
+                    element: Box::new(scalar.clone()),
+                    len: NonZeroU32::new(2).assured("the test array has two elements"),
+                }),
+            };
+            for (encoding, maximum_digits) in stores {
+                for (ty, nested) in [(&scalar, false), (&list, true)] {
+                    let actual = encoding.type_refusal(&ty.arrow_data_type());
+                    let expected = (precision > maximum_digits).then_some(
+                        StoreTypeRefusal::DecimalPrecision {
+                            decimal,
+                            maximum_digits,
+                            nested,
+                        },
+                    );
+                    assert_eq!(actual, expected, "{ty} with limit {maximum_digits}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

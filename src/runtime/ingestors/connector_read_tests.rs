@@ -3,8 +3,9 @@
 //! Layer: test harness.
 //! - **Owns.** The read-in-flight assertion the loop's ingestor doubles share, an ingestor double that
 //!   gathers a batch from a channel one message at a time, a host double that records what it took
-//!   in, both of them recording into one ordered log with the check over that log, and the unit
-//!   tests of a read that a stop, a quiesce change or a due flush meets.
+//!   in and when the loop begins and ends a read, both of them recording into one ordered log with
+//!   the check over that log, and the unit tests of how long a read lasts and of a read that a stop,
+//!   a quiesce change or a due flush meets.
 //! - **Depends on.** The production broker loop and its read, and the ingestor contract.
 //! - **Must not know.** Broker drivers, the runtime ingestor host or the quiesce control.
 
@@ -61,12 +62,16 @@ impl ReadInFlight {
 /// What the gathering ingestor and the recording host did, in the order the loop drove them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ReadEvent {
+    /// The loop began a read.
+    Began,
     /// The ingestor took this position from its transport.
     Took(u64),
     /// The host cancelled the read the ingestor was waiting in.
     Cancelled,
     /// The host took in a batch of these positions.
     TookIn(Vec<u64>),
+    /// The loop ended the read it had begun.
+    Ended,
     /// The ingestor confirmed these positions on its transport.
     Acknowledged(Vec<u64>),
     /// The host flushed the positions it had taken in since its last flush.
@@ -107,14 +112,35 @@ impl ReadLog {
     }
 }
 
-/// Checks the loop's one guarantee about interrupted reads: every position the ingestor took reached
-/// the host's intake exactly once, and before the ingestor was suspended or closed.
+/// Checks what the loop guarantees about its reads: every position the ingestor took reached the
+/// host's intake exactly once, and before the ingestor was suspended or closed. The read that took
+/// it lasts until then and no longer: nothing else the loop does waits inside a read.
 pub(super) fn assert_every_taken_position_taken_in_first(events: &[ReadEvent]) {
     let mut taken = BTreeSet::new();
     let mut taken_in = BTreeSet::new();
+    let mut reading = false;
     for event in events {
         match event {
+            ReadEvent::Began => {
+                assert!(!reading, "the loop began a read inside another: {events:?}");
+                reading = true;
+            }
+            ReadEvent::Ended => {
+                assert!(
+                    reading,
+                    "the loop ended a read it had not begun: {events:?}"
+                );
+                assert_eq!(
+                    taken, taken_in,
+                    "a read ended before the host took in what it returned: {events:?}"
+                );
+                reading = false;
+            }
             ReadEvent::Took(position) => {
+                assert!(
+                    reading,
+                    "the ingestor took {position} outside a read: {events:?}"
+                );
                 assert!(
                     taken.insert(*position),
                     "the ingestor took {position} twice"
@@ -129,17 +155,25 @@ pub(super) fn assert_every_taken_position_taken_in_first(events: &[ReadEvent]) {
                 }
             }
             ReadEvent::Suspended | ReadEvent::Closed => {
+                assert!(
+                    !reading,
+                    "the loop suspended or closed the ingestor inside a read: {events:?}"
+                );
                 assert_eq!(
                     taken, taken_in,
                     "the ingestor was suspended or closed before the host took in what it had \
                      read: {events:?}"
                 );
             }
+            ReadEvent::Acknowledged(_) | ReadEvent::HeldBack => {
+                assert!(
+                    !reading,
+                    "the loop settled a batch or held back inside a read: {events:?}"
+                );
+            }
             ReadEvent::Cancelled
-            | ReadEvent::Acknowledged(_)
             | ReadEvent::Flushed
             | ReadEvent::CountedOversized(_)
-            | ReadEvent::HeldBack
             | ReadEvent::HoldEnded => {}
             #[cfg(feature = "shuttle")]
             ReadEvent::MaintenanceStarted | ReadEvent::MaintenanceEnded => {}
@@ -281,6 +315,11 @@ impl GatheringIngestor {
         }
         Ok(IngestorBatch::Messages(gathered))
     }
+}
+
+impl nervix_connector::ConnectorDeclarations for GatheringIngestor {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_models::defined_names(Self::KIND.connector());
 }
 
 #[async_trait]
@@ -572,6 +611,18 @@ impl IngestorLoopServices for RecordingHost {
         *self.control.suspended.lock()
     }
 
+    fn begin_read(&mut self) -> bool {
+        if self.should_suspend_intake() {
+            return false;
+        }
+        self.events.record(ReadEvent::Began);
+        true
+    }
+
+    fn end_read(&mut self) {
+        self.events.record(ReadEvent::Ended);
+    }
+
     async fn wait_for_quiesce_change(&mut self) {
         self.control.quiesce_changed.notified().await;
     }
@@ -719,7 +770,7 @@ struct RunningLoop {
 
 impl RunningLoop {
     fn start(
-        connector: GatheringIngestor,
+        connector: impl BrokerIngestorConnector,
         host: RecordingHost,
         policy: BrokerIngestorPolicy,
     ) -> Self {
@@ -771,16 +822,124 @@ async fn a_stop_during_a_read_takes_in_what_the_ingestor_gathered_before_closing
     assert_eq!(
         events,
         [
+            ReadEvent::Began,
             ReadEvent::Took(1),
             ReadEvent::Took(2),
             ReadEvent::Cancelled,
             ReadEvent::TookIn(vec![1, 2]),
+            ReadEvent::Ended,
             ReadEvent::Acknowledged(vec![1, 2]),
             ReadEvent::Closed,
         ]
     );
     assert_every_taken_position_taken_in_first(&events);
     assert!(observers.reported_errors.lock().is_empty());
+}
+
+/// The gathering ingestor of a transport that settles each message on its own, as a RabbitMQ queue
+/// does.
+struct SeparatelySettled(GatheringIngestor);
+
+impl nervix_connector::ConnectorDeclarations for SeparatelySettled {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_models::defined_names(Self::KIND.connector());
+}
+
+#[async_trait]
+impl IngestorConnector for SeparatelySettled {
+    const KIND: nervix_models::IngestorEntityKind =
+        nervix_models::IngestorEntityKind::RabbitMq(nervix_models::RabbitMqIngestorEntity::Queue);
+
+    type Plan = ();
+
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        _plan: Self::Plan,
+        _host: &nervix_connector::IngestorHost,
+        _instance_index: u64,
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move { panic!("the tests install their ingestor directly") }
+    }
+
+    async fn suspend(&mut self) -> IngestorResult<()> {
+        self.0.suspend().await
+    }
+
+    async fn close(&mut self) -> IngestorResult<()> {
+        self.0.close().await
+    }
+}
+
+#[async_trait]
+impl BrokerIngestorConnector for SeparatelySettled {
+    type Message = GatheredMessage;
+    type Position = u64;
+
+    const SETTLEMENT: nervix_connector::IngestorSettlement =
+        nervix_connector::IngestorSettlement::Individual;
+
+    async fn next_batch(
+        &mut self,
+        host: &nervix_connector::IngestorHost,
+        request: IngestorBatchRequest,
+        cancellation: &IngestorReadCancellation,
+    ) -> IngestorResult<IngestorBatch<Self::Message>> {
+        self.0.next_batch(host, request, cancellation).await
+    }
+
+    async fn acknowledge(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
+        self.0.acknowledge(positions).await
+    }
+
+    async fn reject(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
+        self.0.reject(positions).await
+    }
+}
+
+/// The host takes in messages that settle on their own one after another. The read that returned
+/// them lasts until the last of them was taken in, and no longer: no message settles inside it.
+#[nervix_primitives::test]
+async fn a_read_of_separately_settled_messages_ends_once_the_host_took_the_last_one_in() {
+    let Fixture {
+        connector,
+        host,
+        observers,
+    } = Fixture::new();
+    let running = RunningLoop::start(SeparatelySettled(connector), host, gathering_policy(2));
+    for position in [1, 2] {
+        observers.send(position).await;
+        reach(
+            observers.signals.took.notified(),
+            "the ingestor takes the message",
+        )
+        .await;
+    }
+
+    running.stop().await;
+
+    let events = observers.events();
+    assert_eq!(
+        events[..6],
+        [
+            ReadEvent::Began,
+            ReadEvent::Took(1),
+            ReadEvent::Took(2),
+            ReadEvent::TookIn(vec![1]),
+            ReadEvent::TookIn(vec![2]),
+            ReadEvent::Ended,
+        ],
+        "{events:?}"
+    );
+    for position in [1, 2] {
+        assert!(
+            events.contains(&ReadEvent::Acknowledged(vec![position])),
+            "message {position} settled on its own: {events:?}"
+        );
+    }
+    assert_every_taken_position_taken_in_first(&events);
 }
 
 #[nervix_primitives::test]
@@ -856,8 +1015,8 @@ async fn a_returned_allowance_ends_the_hold_at_its_deadline_and_the_loop_reads()
     let events = observers.events();
     let first_read = events
         .iter()
-        .position(|event| *event == ReadEvent::Took(1))
-        .assured("the loop read the waiting message");
+        .position(|event| *event == ReadEvent::Began)
+        .assured("the loop read once the allowance had room");
     assert!(
         events[..first_read]
             .iter()
@@ -895,9 +1054,11 @@ async fn a_quiesce_change_during_a_read_takes_in_what_the_ingestor_gathered_befo
     assert_eq!(
         events,
         [
+            ReadEvent::Began,
             ReadEvent::Took(1),
             ReadEvent::Cancelled,
             ReadEvent::TookIn(vec![1]),
+            ReadEvent::Ended,
             ReadEvent::Acknowledged(vec![1]),
             ReadEvent::Suspended,
             ReadEvent::Closed,
@@ -921,7 +1082,12 @@ async fn a_read_cancelled_before_it_took_anything_takes_nothing_in() {
 
     assert_eq!(
         observers.events(),
-        [ReadEvent::Cancelled, ReadEvent::Closed],
+        [
+            ReadEvent::Began,
+            ReadEvent::Cancelled,
+            ReadEvent::Ended,
+            ReadEvent::Closed,
+        ],
         "an interrupted read that gathered nothing ends the loop without a batch"
     );
     assert!(
@@ -948,9 +1114,13 @@ async fn a_stop_signal_that_changes_without_stopping_restarts_the_read() {
     assert_eq!(
         observers.events(),
         [
+            ReadEvent::Began,
             ReadEvent::Cancelled,
+            ReadEvent::Ended,
+            ReadEvent::Began,
             ReadEvent::Cancelled,
-            ReadEvent::Closed
+            ReadEvent::Ended,
+            ReadEvent::Closed,
         ],
         "the change ended the first read, and the stop the second"
     );
@@ -1000,14 +1170,20 @@ async fn a_flush_due_while_a_read_waits_happens_without_cancelling_the_read() {
     assert_eq!(
         events,
         [
+            ReadEvent::Began,
             ReadEvent::Took(1),
             ReadEvent::TookIn(vec![1]),
+            ReadEvent::Ended,
             ReadEvent::Acknowledged(vec![1]),
+            ReadEvent::Began,
             ReadEvent::Flushed,
             ReadEvent::Took(2),
             ReadEvent::TookIn(vec![2]),
+            ReadEvent::Ended,
             ReadEvent::Acknowledged(vec![2]),
+            ReadEvent::Began,
             ReadEvent::Cancelled,
+            ReadEvent::Ended,
             ReadEvent::Flushed,
             ReadEvent::Closed,
         ],
@@ -1041,10 +1217,14 @@ async fn an_interruption_the_host_did_not_ask_for_is_reported_and_its_messages_t
     assert_eq!(
         events,
         [
+            ReadEvent::Began,
             ReadEvent::Took(1),
             ReadEvent::TookIn(vec![1]),
+            ReadEvent::Ended,
             ReadEvent::Acknowledged(vec![1]),
+            ReadEvent::Began,
             ReadEvent::Cancelled,
+            ReadEvent::Ended,
             ReadEvent::Closed,
         ]
     );
@@ -1100,21 +1280,22 @@ async fn payloads_an_ingestor_dropped_for_their_size_are_counted_and_nothing_is_
     let Fixture {
         host, observers, ..
     } = Fixture::new();
-    let host = IngestorLoopHost::new(host);
+    let mut host = IngestorLoopHost::new(host);
     let payloads = NonZeroUsize::new(3).assured("three is nonzero");
     let read = BrokerRead::<GatheredMessage> {
         batch: Ok(IngestorBatch::Oversized { payloads }),
         end: ReadEnd::Returned,
     };
 
-    let ReadOutcome::TakeIn(messages) = read.into_outcome(&host) else {
+    let ReadOutcome::TakeIn(messages) = read.into_outcome(&mut host) else {
         panic!("an ingestor that dropped oversized payloads leaves the loop reading");
     };
 
     assert!(messages.is_empty(), "a dropped payload is never taken in");
     assert_eq!(
         observers.events(),
-        vec![ReadEvent::CountedOversized(payloads)]
+        vec![ReadEvent::CountedOversized(payloads), ReadEvent::Ended],
+        "a read that leaves nothing to take in ends as soon as its payloads were counted"
     );
     assert_eq!(
         observers.reported_errors.lock().clone(),

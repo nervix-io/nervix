@@ -26,7 +26,7 @@ async fn relay_drop_counts_the_copy_a_consumer_leaves_in_the_queue() {
         .expect("the batch range fits");
     batch.relay_hold = Some(hold);
     services
-        .dispatch_local_runtime_consumers(RuntimeConsumerDispatch::Owner, Unit::SINGLE, &batch)
+        .dispatch_local_runtime_consumers(Unit::SINGLE, &batch)
         .await
         .expect("both runtime consumers have room");
     batch.ack_success();
@@ -62,12 +62,17 @@ fn forced_routing_fence_ends_changed_channels_until_publication(#[case] move_own
         0,
         consumers.clone(),
         None,
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         Arc::new(crate::runtime_ack::AckRootTracker::default()),
     );
     services.replace_owner_routes(RelayOwnerRoutes::single(owner.clone()));
     let retained = services.ingress_slot(&None, Unit::SINGLE);
-    services.fence_routing_change(&RelayOwnerRoutes::single(owner.clone()), &consumers);
+    let leaving = BTreeSet::new();
+    services.fence_routing_change(
+        &RelayOwnerRoutes::single(owner.clone()),
+        &consumers,
+        &leaving,
+    );
     assert!(!retained.cancellation().is_cancelled());
 
     let destination = if move_owner { named("node-2") } else { owner };
@@ -75,6 +80,7 @@ fn forced_routing_fence_ends_changed_channels_until_publication(#[case] move_own
     services.fence_routing_change(
         &RelayOwnerRoutes::single(destination.clone()),
         &destinations,
+        &leaving,
     );
     assert!(retained.cancellation().is_cancelled());
     assert!(single_ingress_cancelled(&services, &None));
@@ -86,6 +92,139 @@ fn forced_routing_fence_ends_changed_channels_until_publication(#[case] move_own
     assert!(!single_ingress_cancelled(&services, &None));
     assert!(!single_ingress_cancelled(&services, &appearing));
     assert!(retained.cancellation().is_cancelled());
+}
+
+/// A committed revision that leaves a relay's owner where it is still becomes the one the relay's
+/// route names, so a delivery never names an older revision than its sender installed. The channel
+/// to the owner that stays keeps its lifetime.
+#[test]
+fn a_revision_that_keeps_an_owner_is_the_one_its_route_names() {
+    let owner = named::<ClusterNodeName>("node-2");
+    let services = test_relay_boundary_services();
+    services.replace_owner_routes(RelayOwnerRoutes::single(owner.clone()).at_revision(Some(4)));
+    let channel = services.ingress_slot(&None, Unit::SINGLE);
+
+    services.replace_owner_routes(RelayOwnerRoutes::single(owner.clone()).at_revision(Some(5)));
+
+    assert_eq!(
+        services.owner_of(Unit::SINGLE),
+        Some(RelayUnitOwner {
+            node: owner,
+            installed_by: Some(5),
+        })
+    );
+    assert!(!channel.cancellation().is_cancelled());
+}
+
+#[test]
+fn a_forced_fence_withdraws_only_the_consumer_route_it_removes() {
+    use futures_util::FutureExt as _;
+
+    let consumer = |node: &str, mode: AckMode| RemoteRuntimeConsumer {
+        node_id: named(node),
+        relay: named("events"),
+        mode: Some(mode),
+        unit_modes: BTreeMap::new(),
+    };
+    let installed = vec![
+        consumer("node-2", AckMode::Attached),
+        consumer("node-3", AckMode::Attached),
+    ];
+    let services = RelayBoundaryServices::new(
+        RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
+        0,
+        0,
+        installed,
+        None,
+        RelayPartitioning::Whole,
+        Arc::new(crate::runtime_ack::AckRootTracker::default()),
+    );
+    let owners = RelayOwnerRoutes::single(named("node-1"));
+    services.replace_owner_routes(owners.clone());
+    let ingress = services.ingress_slot(&None, Unit::SINGLE);
+    let channel = |node: &str| {
+        services.outbound_slot(
+            &named(node),
+            &named("events"),
+            RelayPayloadKind::Routed,
+            &None,
+            Unit::SINGLE,
+        )
+    };
+    let removed = channel("node-2");
+    let staying = channel("node-3");
+    let destinations = vec![consumer("node-3", AckMode::Detached)];
+
+    services.fence_routing_change(&owners, &destinations, &BTreeSet::new());
+
+    assert!(removed.cancellation().is_cancelled());
+    assert!(staying.cancellation().is_cancelled());
+    assert!(removed.route_withdrawn().now_or_never().is_some());
+    assert!(staying.route_withdrawn().now_or_never().is_none());
+    assert!(ingress.route_withdrawn().now_or_never().is_none());
+
+    services.replace_remote_runtime_consumers(destinations);
+    let successor = channel("node-3");
+    assert!(!successor.cancellation().is_cancelled());
+    assert!(successor.route_withdrawn().now_or_never().is_none());
+}
+
+/// A unit whose owner leaves this node keeps its routes through the fence, although the change
+/// moves the unit and takes one of its consumers away: that owner hands on what it holds along them
+/// before the swap ends it. Its consumers are withdrawn from it, also one the next owner goes on
+/// serving.
+#[test]
+fn a_forced_fence_keeps_the_routes_of_an_owner_that_leaves_this_node() {
+    use futures_util::FutureExt as _;
+
+    let consumer = |node: &str| RemoteRuntimeConsumer {
+        node_id: named(node),
+        relay: named("events"),
+        mode: Some(AckMode::Attached),
+        unit_modes: BTreeMap::new(),
+    };
+    let services = RelayBoundaryServices::new(
+        RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
+        0,
+        0,
+        vec![consumer("node-2"), consumer("node-3")],
+        None,
+        RelayPartitioning::Whole,
+        Arc::new(crate::runtime_ack::AckRootTracker::default()),
+    );
+    services.replace_owner_routes(RelayOwnerRoutes::single(named("node-1")));
+    let channel = |node: &str| {
+        services.outbound_slot(
+            &named(node),
+            &named("events"),
+            RelayPayloadKind::Routed,
+            &None,
+            Unit::SINGLE,
+        )
+    };
+    let receivers = [channel("node-2"), channel("node-3")];
+    let next_owner = RelayOwnerRoutes::single(named("node-2"));
+    let next_consumers = vec![consumer("node-3")];
+    let leaving = BTreeSet::from([Unit::SINGLE]);
+
+    // The swap tells the owner that it leaves before it stops anything, and fences the relay later.
+    services.withdraw_receivers_of(&leaving);
+    services.fence_routing_change(&next_owner, &next_consumers, &leaving);
+
+    for receiver in &receivers {
+        assert!(!receiver.cancellation().is_cancelled());
+        assert!(receiver.route_withdrawn().now_or_never().is_some());
+    }
+    assert!(!single_ingress_cancelled(&services, &None));
+
+    services.replace_owner_routes(next_owner);
+    services.replace_remote_runtime_consumers(next_consumers);
+    for receiver in &receivers {
+        assert!(receiver.cancellation().is_cancelled());
+    }
+    let successor = channel("node-3");
+    assert!(!successor.cancellation().is_cancelled());
+    assert!(successor.route_withdrawn().now_or_never().is_none());
 }
 
 /// A drop withdraws the destinations it destroyed without a new routing generation, so the
@@ -110,7 +249,7 @@ fn a_drop_withdraws_destinations_without_ending_the_channels_that_stay() {
         0,
         installed.clone(),
         None,
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         Arc::new(crate::runtime_ack::AckRootTracker::default()),
     );
     services.replace_owner_routes(RelayOwnerRoutes::single(named("node-1")));
@@ -310,7 +449,7 @@ async fn partition_drains_count_their_own_transit_and_queues_while_the_domain_ke
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::fresh(partitioning),
+        partitioning,
         Arc::new(crate::runtime_ack::AckRootTracker::default()),
     );
     runtime.inner.relay_boundary_fanouts.insert(
@@ -353,11 +492,7 @@ async fn partition_drains_count_their_own_transit_and_queues_while_the_domain_ke
     let _common = services.add_local_runtime_consumer(AckMode::Detached);
     let mut scoped = services.add_local_unit_runtime_consumer(AckMode::Detached, second);
     services
-        .dispatch_local_runtime_consumers(
-            RuntimeConsumerDispatch::Owner,
-            second,
-            &quiesce_test_batch(),
-        )
+        .dispatch_local_runtime_consumers(second, &quiesce_test_batch())
         .await
         .assured("the second partition reaches its own and common consumers");
     assert!(status(first).is_drained());

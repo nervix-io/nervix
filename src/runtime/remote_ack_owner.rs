@@ -20,8 +20,11 @@
     )
 )]
 
+#[cfg(test)]
 use error_stack::ResultExt as _;
 use nervix_execution::Reservation;
+#[cfg(test)]
+use nervix_execution::{DataKind, Executor};
 use nervix_models::RemoteAckTiming;
 use nervix_primitives::{
     collections::{ConcurrentQueue, PopError, PushError},
@@ -34,7 +37,6 @@ use nervix_primitives::{
 
 use super::{
     remote_dispatch::{RelayAdmissionUpdate, RemoteDispatchError},
-    transfer_hold::{TransferHold, TransferHolding},
     *,
 };
 
@@ -72,10 +74,6 @@ pub(super) struct RemoteDispatchRegistry {
     next_delivery: AtomicUsize,
     next_admission: AtomicUsize,
     delivery_capacity: usize,
-    /// What the tests' direct registrations charge their records to. A delivery charges its records
-    /// to the executor of the unit that sends it.
-    #[cfg(test)]
-    executor: Executor,
     timing: SharedRemoteAckTiming,
     changed: Notify,
     sweep_epoch: Instant,
@@ -84,21 +82,6 @@ pub(super) struct RemoteDispatchRegistry {
     /// until it is delivered ends here too: while the runtime stops, membership no longer updates
     /// the live set that would otherwise end it.
     stopped: CancellationToken,
-}
-
-/// How storing the acknowledgement records of one delivery ended.
-#[derive(Debug)]
-pub(super) enum RecordStorage {
-    /// The records are stored, under one registration for each row that carries an
-    /// acknowledgement.
-    Stored {
-        registrations: Vec<Option<u64>>,
-        timing: RemoteAckTiming,
-    },
-    /// The delivery stopped needing them while it waited for room to store them. Nothing was
-    /// stored, and the shares the delivery handed over come back unresolved, for whatever ends the
-    /// delivery to decide.
-    Cancelled { acks: Vec<AckSet> },
 }
 
 enum CorrelationSlot {
@@ -321,7 +304,7 @@ struct PendingRemoteAck {
     receiver: ClusterNodeName,
     acks: AckSet,
     phase: RemoteAckPhase,
-    required_wait: Option<AckParkGuard>,
+    required_wait: Option<AckRequiredWait>,
     progress_sequence: Option<u64>,
 }
 
@@ -366,7 +349,7 @@ impl PendingRemoteAck {
         self.progress_sequence = Some(sequence);
         if parked {
             if self.required_wait.is_none() {
-                self.required_wait = Some(AckParkGuard::new([&self.acks]));
+                self.required_wait = Some(AckRequiredWait::new([&self.acks]));
             }
         } else {
             self.required_wait = None;
@@ -484,19 +467,12 @@ impl RemoteDispatchRegistry {
             sweep_epoch: Instant::now(),
             next_sweep: Mutex::new(None),
             stopped: CancellationToken::new(),
-            #[cfg(test)]
-            executor: Executor::default(),
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn with_capacity(capacity: usize) -> Self {
-        Self::new(capacity)
-    }
-
-    /// Resolves once the runtime has shut this registry down.
-    pub(super) async fn stopped(&self) {
-        self.stopped.cancelled().await;
+    /// The token the runtime cancels when it shuts this registry down.
+    pub(super) fn stop_token(&self) -> &CancellationToken {
+        &self.stopped
     }
 
     fn register(
@@ -583,40 +559,27 @@ impl RemoteDispatchRegistry {
         }
     }
 
+    /// Stores the record of `acks` at once, charged to `executor`'s total as transfer work, or
+    /// refuses it when transfer work has no room.
     #[cfg(test)]
     pub(super) fn register_ack(
-        &self,
-        receiver: ClusterNodeName,
-        acks: AckSet,
-    ) -> error_stack::Result<u64, RemoteDispatchError> {
-        self.register_ack_with_clock(receiver, acks, Instant::now)
-    }
-
-    /// Registers `acks` to be resolved by `receiver`, charging its record to `executor`.
-    #[cfg(test)]
-    pub(super) fn register_ack_on(
         &self,
         executor: &Executor,
         receiver: ClusterNodeName,
         acks: AckSet,
     ) -> error_stack::Result<u64, RemoteDispatchError> {
-        let registrations =
-            self.register_acks_charged_to(executor, receiver, vec![acks], Instant::now)?;
-        Ok(registrations
-            .into_iter()
-            .next()
-            .flatten()
-            .verified("a non-empty ACK set registers exactly one acknowledgement"))
+        self.register_ack_with_clock(executor, receiver, acks, Instant::now)
     }
 
     #[cfg(test)]
     pub(super) fn register_ack_with_clock(
         &self,
+        executor: &Executor,
         receiver: ClusterNodeName,
         acks: AckSet,
         now: impl FnOnce() -> Instant,
     ) -> error_stack::Result<u64, RemoteDispatchError> {
-        let registrations = self.register_acks_with_clock(receiver, vec![acks], now)?;
+        let registrations = self.register_acks_with_clock(executor, receiver, vec![acks], now)?;
         Ok(registrations
             .into_iter()
             .next()
@@ -626,7 +589,7 @@ impl RemoteDispatchRegistry {
 
     /// The memory the records of `acks` take while they wait for `receiver`, or `None` when no row
     /// carries an acknowledgement to store.
-    fn record_storage_bytes(
+    pub(super) fn record_storage_bytes(
         receiver: &ClusterNodeName,
         acks: &[AckSet],
     ) -> error_stack::Result<Option<u64>, RemoteDispatchError> {
@@ -652,66 +615,33 @@ impl RemoteDispatchRegistry {
         ))
     }
 
-    /// Stores the records of `acks`, to be resolved by `receiver`, reserved through `executor` as
-    /// transfer work, holding the delivery back while the node's total has no room for them.
-    ///
-    /// The wait queues in the total holding nothing, as a receiver's watch charge does, and ends
-    /// without storing anything as soon as `cancelled` resolves, handing `acks` back. Records larger
-    /// than transfer work may ever hold, or still without room at `deadline`, are refused with the
-    /// admission refusal beneath `CorrelationMemory`.
-    pub(super) async fn store_acks(
+    /// Stores the records of `acks`, to be resolved by `receiver`, in `memory`: the records' share
+    /// of their delivery's one charge, which [`Self::record_storage_bytes`] sized. Storing them
+    /// never waits for memory.
+    pub(super) fn store_charged_acks(
+        &self,
+        receiver: ClusterNodeName,
+        acks: Vec<AckSet>,
+        memory: Reservation,
+        timing: RemoteAckTiming,
+    ) -> error_stack::Result<Vec<Option<u64>>, RemoteDispatchError> {
+        self.register_charged_acks(receiver, acks, memory, timing, Instant::now)
+    }
+
+    /// Stores the records of `acks` at once, charged to `executor`'s total as transfer work, or
+    /// refuses them when transfer work has no room.
+    #[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
+    pub(super) fn register_acks(
         &self,
         executor: &Executor,
         receiver: ClusterNodeName,
         acks: Vec<AckSet>,
-        deadline: Instant,
-        timing: RemoteAckTiming,
-        cancelled: impl std::future::Future<Output = ()>,
-    ) -> error_stack::Result<RecordStorage, RemoteDispatchError> {
-        let Some(bytes) = Self::record_storage_bytes(&receiver, &acks)? else {
-            return Ok(RecordStorage::Stored {
-                registrations: vec![None; acks.len()],
-                timing,
-            });
-        };
-        let holding = TransferHold::new(bytes, deadline)
-            .charge(executor, cancelled)
-            .await
-            .change_context(RemoteDispatchError::CorrelationMemory)?;
-        let TransferHolding::Charged(memory) = holding else {
-            return Ok(RecordStorage::Cancelled { acks });
-        };
-        let registrations =
-            self.register_charged_acks(receiver, acks, memory, timing, Instant::now)?;
-        Ok(RecordStorage::Stored {
-            registrations,
-            timing,
-        })
-    }
-
-    /// Stores the records of `acks` at once, or refuses them when the node's total has no room for
-    /// them as transfer work.
-    #[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
-    pub(super) fn register_acks(
-        &self,
-        receiver: ClusterNodeName,
-        acks: Vec<AckSet>,
     ) -> error_stack::Result<Vec<Option<u64>>, RemoteDispatchError> {
-        self.register_acks_with_clock(receiver, acks, Instant::now)
+        self.register_acks_with_clock(executor, receiver, acks, Instant::now)
     }
 
     #[cfg(test)]
     fn register_acks_with_clock(
-        &self,
-        receiver: ClusterNodeName,
-        acks: Vec<AckSet>,
-        now: impl FnOnce() -> Instant,
-    ) -> error_stack::Result<Vec<Option<u64>>, RemoteDispatchError> {
-        self.register_acks_charged_to(&self.executor, receiver, acks, now)
-    }
-
-    #[cfg(test)]
-    fn register_acks_charged_to(
         &self,
         executor: &Executor,
         receiver: ClusterNodeName,
@@ -722,7 +652,7 @@ impl RemoteDispatchRegistry {
             return Ok(vec![None; acks.len()]);
         };
         let memory = executor
-            .try_reserve(nervix_execution::DataKind::Transfer, bytes)
+            .try_reserve(DataKind::Transfer, bytes)
             .change_context(RemoteDispatchError::CorrelationMemory)?;
         self.register_charged_acks(receiver, acks, memory, self.timing(), now)
     }
@@ -955,7 +885,7 @@ impl RemoteDispatchRegistry {
         drop(self.take(id));
     }
 
-    /// Ends the forwarded share of a record whose delivery never reached its receiver, without
+    /// Ends the forwarded share of a record no receiver admitted, or can still admit, without
     /// deciding the record: the record's own share stays with the delivery that carries it next,
     /// and that delivery's outcome decides it.
     pub(super) fn release_ack(&self, id: u64) {

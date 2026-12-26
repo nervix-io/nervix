@@ -56,7 +56,6 @@ impl Arbitrary<'_> {
         ClusterParameterValues::resolve(ClusterParameterSeedValues {
             forced_recovery_budget: Some(parameter_duration(entropy)),
             ownership_handoff_poll_interval: Some(parameter_duration(entropy)),
-            domain_drain_poll_interval: Some(parameter_duration(entropy)),
             runtime_readiness_propagation_bound: Some(parameter_duration(entropy)),
             licensing_request_timeout: Some(parameter_duration(entropy)),
             licensing_retry_backoff_max: Some(parameter_duration(entropy)),
@@ -130,9 +129,7 @@ impl Arbitrary<'_> {
             reconnect_initial: Some(unit),
             reconnect_max: Some(unit * 2),
             branch_expiration_scan: Some(unit),
-            replication_poll: Some(unit),
-            checkpoint_announcement_retry: Some(unit * 3),
-            replica_confirmation_recheck: Some(unit * 4),
+            state_publication_interval: Some(unit * 3),
             stop_report_after: Some(unit * 5),
             catch_up_concurrency: Some(count),
             catch_up_pages: Some(count),

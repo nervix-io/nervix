@@ -10,17 +10,24 @@ workspace = true
 
 [dependencies]
 arch-into = { workspace = true }
+base64 = { workspace = true }
 blake3 = { workspace = true }
-clap = { workspace = true, features = ["derive", "env"] }
 combine = { workspace = true }
 error-stack = { workspace = true }
+googleapis-tonic-google-cloud-kms-v1 = { workspace = true }
 hickory-proto = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["http1", "http2", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 memchr = { workspace = true }
 meticulous = { workspace = true }
+nervix-crypto = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
 nervix-recovery = { workspace = true }
+rcgen = { workspace = true }
 redis = { workspace = true }
 reqwest = { workspace = true, features = ["json", "rustls"] }
+rustls = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
@@ -31,8 +38,12 @@ tokio = { workspace = true, features = [
   "io-util",
   "macros",
   "net",
+  "process",
   "rt",
   "sync",
   "time",
 ] }
+tokio-rustls = { workspace = true }
+tonic = { workspace = true, features = ["server"] }
+tonic-prost = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }

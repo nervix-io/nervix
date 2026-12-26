@@ -31,15 +31,16 @@ use arrow_schema::{
     ArrowError, DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
 };
 use error_stack::{Report, ResultExt as _};
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
-    Attempt, BudgetedBuffer, BufferLimitExceeded, Charge, ChargedBytes, CpuForm, CpuSemaphore,
-    DataKind, ExecutionError, ExecutionFailure, Executor, MemoryClass, Reservation,
+    Attempt, BudgetedBuffer, BufferLimitExceeded, Charge, ChargeReturn, ChargedBytes, CpuForm,
+    CpuSemaphore, DataKind, ExecutionError, ExecutionFailure, Executor, MemoryClass, Reservation,
 };
 use nervix_primitives::sync::StdArc;
 use thiserror::Error;
 
 use super::{
-    ARROW_BUFFER_ALIGNMENT, CompiledSchema, RuntimeRecordBatch, batch_payload_bytes,
+    ARROW_BUFFER_ALIGNMENT, CompiledSchema, RowsLayout, RuntimeRecordBatch, batch_payload_bytes,
     ipc_stream::{IpcFramingDefect, IpcMessages, IpcStreamError},
 };
 use crate::std_collection_memory::{grown_vector_peak, std_shared_allocation_bytes};
@@ -70,6 +71,12 @@ pub enum ArrowBodyError {
     Decode { reason: String },
     #[error("the relay body's Arrow stream is misframed: {defect}")]
     Framing { defect: IpcFramingDefect },
+    /// A decimal column holds a value with more digits than its type's precision, which Arrow does
+    /// not check when it decodes the column.
+    #[error(
+        "field '{field}' of the relay body holds a DECIMAL value with more digits than its type"
+    )]
+    DecimalOutsideDigits { field: String },
 }
 
 impl ArrowBodyError {
@@ -180,6 +187,16 @@ impl SectionEncoding {
     }
 }
 
+/// What a snapshot section takes beside the values of its rows, at most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SectionFraming {
+    /// The section itself takes this, however many rows it holds.
+    pub(crate) section: u64,
+    /// Each row takes this, because a section says of every row whether its values are null once
+    /// one of them is. A row without a null does not show that in its own length.
+    pub(crate) row: u64,
+}
+
 /// What decoding one snapshot section into a batch takes, by the steps of Arrow's IPC reader, at
 /// most: what the decoded batch keeps, and what the decoding borrows beside it until it ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,9 +303,14 @@ struct BodyContract {
     max_sections: NonZeroUsize,
     /// The budget and ceilings this body travels under.
     carriage: ArrowBodyCarriage,
-    /// The line of the node's held memory that shows the scratch the decoding takes, when the body
-    /// is a delivery between nodes the node holds while it decodes it.
-    held: Option<nervix_execution::HeldLine>,
+}
+
+impl BodyContract {
+    /// The most the body may decode into: what its caller accepts, within its carriage's ceiling.
+    fn decoded_limit(&self, executor: &Executor) -> u64 {
+        self.decoded_limit
+            .min(self.carriage.decoded_limit(executor))
+    }
 }
 
 impl RuntimeRecordBatch {
@@ -319,6 +341,54 @@ impl RuntimeRecordBatch {
     ) -> Result<ChargedBytes, Report<ArrowBodyError>> {
         self.encode_body(executor, ArrowBodyCarriage::Relay(kind))
             .await
+    }
+
+    /// The relay memory encoding this batch as one relay body starts from: what its columns
+    /// already occupy, bounded by the body limit, as [`Self::encode_arrow_ipc`] charges first. A
+    /// delivery takes this much for its body in its one charge.
+    pub fn arrow_ipc_estimate(&self, executor: &Executor) -> u64 {
+        let estimate: u64 = self.batch.get_array_memory_size().arch_into();
+        estimate.min(ArrowBodyCarriage::Relay(DataKind::Transfer).encoded_limit(executor))
+    }
+
+    /// Encode this batch into one relay body in `room`, relay memory its delivery already holds
+    /// for it, instead of waiting for room in the relay class. The body grows past `room` only
+    /// while the class can back the growth at once. Otherwise the encoding gives `room` back and
+    /// reports the charge it needs, so that its delivery gives back everything it holds before it
+    /// waits for that charge. A body that fits is `keep`: [`RelayRoom::Exact`] gives back the room it
+    /// did not use, and [`RelayRoom::Whole`] keeps all of it, for a delivery that writes each part
+    /// of its batch into the room of the whole one.
+    pub async fn encode_arrow_ipc_within(
+        &self,
+        executor: &Executor,
+        room: Reservation,
+        keep: RelayRoom,
+    ) -> Result<RelayBodyWrite, Report<ArrowBodyError>> {
+        let carriage = ArrowBodyCarriage::Relay(DataKind::Transfer);
+        let limit = carriage.encoded_limit(executor);
+        let batch = self.batch.clone();
+        executor
+            .run(carriage.form(), room, move |room, cancellation| {
+                cancellation
+                    .check()
+                    .change_context(ArrowBodyError::Cancelled)?;
+                let mut buffer = BudgetedBuffer::with_limit(room, limit);
+                let written = write_ipc_stream(&mut buffer, &batch);
+                let Err(failure) = written else {
+                    let (bytes, room) = match keep {
+                        RelayRoom::Exact => buffer.into_parts(),
+                        RelayRoom::Whole => buffer.into_parts_keeping_charge(),
+                    };
+                    let (body, room) = ChargedBytes::from_owned_returning(bytes, room);
+                    return Ok(RelayBodyWrite::Written { body, room });
+                };
+                match buffer.shortfall() {
+                    Some(needed) => Ok(RelayBodyWrite::Short { needed }),
+                    None => Err(failure),
+                }
+            })
+            .await
+            .change_context(ArrowBodyError::Execution)?
     }
 
     /// Encode this batch as one Arrow section of a sealed runtime snapshot, charged to the bulk
@@ -410,58 +480,6 @@ impl RuntimeRecordBatch {
             .map_err(ArrowBodyError::from_growing)?
     }
 
-    /// Projects and encodes one Arrow snapshot section as
-    /// [`Self::encode_arrow_snapshot_projection`] does, on memory its caller already holds:
-    /// `working` for the projected columns and the writer while they exist, which comes back with
-    /// the section, and `encoded` for the section's bytes, which the section keeps. The section
-    /// grows past `encoded` only while the bulk class can back it at once; otherwise the encoding
-    /// ends with [`ArrowBodyError::Admission`] rather than waiting for room while its caller holds
-    /// memory. An encoding whose two charges together are larger than an inline job waits for a
-    /// permit of `semaphore`, the semaphore of the work the section serves.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "the caller supplies the admitted bounded row projection")
-    )]
-    pub(crate) async fn encode_arrow_snapshot_projection_within<E: error_stack::Context>(
-        executor: &Executor,
-        semaphore: CpuSemaphore,
-        working: Reservation,
-        encoded: Reservation,
-        project: impl FnOnce() -> error_stack::Result<Self, E> + Send + 'static,
-    ) -> Result<(ChargedBytes, Reservation), Report<ArrowBodyError>> {
-        let limit = executor.limits().snapshot_section_bytes.as_u64();
-        let working_bytes = working.bytes();
-        let reservation = working
-            .merge(encoded)
-            .change_context(ArrowBodyError::Admission)?;
-        executor
-            .run(
-                CpuForm::BySize(semaphore),
-                reservation,
-                move |reservation, cancellation| {
-                    let (working, encoded) = reservation
-                        .split(working_bytes)
-                        .change_context(ArrowBodyError::Admission)?;
-                    cancellation
-                        .check()
-                        .change_context(ArrowBodyError::Cancelled)?;
-                    let batch = project().map_err(ArrowBodyError::encoding)?;
-                    cancellation
-                        .check()
-                        .change_context(ArrowBodyError::Cancelled)?;
-                    let written = write_admitted_body(&batch.batch, encoded, limit);
-                    // The projection's columns end before their charge goes back with the section.
-                    drop(batch);
-                    match written {
-                        BodyWrite::Written(body) => Ok((body?, working)),
-                        BodyWrite::Short { .. } => Err(Report::new(ArrowBodyError::Admission)),
-                    }
-                },
-            )
-            .await
-            .change_context(ArrowBodyError::Execution)?
-    }
-
     /// The length of the IPC stream an empty batch of `schema` encodes to: its schema message, its
     /// record batch message and its end, beside the one offset every empty list and text array
     /// still writes. Measured by Arrow's own writer into a writer that only counts, so nothing is
@@ -477,6 +495,29 @@ impl RuntimeRecordBatch {
         writer.finish().map_err(ArrowBodyError::writing)?;
         drop(writer);
         Ok(counted.0)
+    }
+
+    /// What one snapshot section of `schema` takes beside the values of its rows, at most: the
+    /// section of an empty batch, which names every column, what a batch with rows adds to that for
+    /// its lengths and to align its buffers, and which values of its rows are null. All of it grows
+    /// with the columns of the schema, whose number nothing bounds.
+    pub(crate) fn snapshot_section_framing(
+        schema: &StdArc<ArrowSchema>,
+    ) -> Result<SectionFraming, Report<ArrowBodyError>> {
+        let empty = Self::empty_snapshot_section_length(schema)?;
+        let layout = RowsLayout::new(schema).change_context(ArrowBodyError::Encode {
+            reason: "a column has a type no section carries".to_owned(),
+        })?;
+        let section = match layout.body_padding() {
+            Some(padding) => SectionEncoding::encoded_bound(padding, empty),
+            None => None,
+        };
+        Ok(SectionFraming {
+            section: section.assured("the framing of a schema in memory fits u64"),
+            row: layout
+                .row_validity_bytes()
+                .assured("a row of a schema's types has fewer elements than u64 counts"),
+        })
     }
 
     async fn encode_body(
@@ -515,7 +556,9 @@ impl RuntimeRecordBatch {
     }
 
     /// Decode a body whose schema the caller does not know in advance, concatenating the sections
-    /// it carries within the configured decoded limit.
+    /// it carries within the configured decoded limit. The decoding waits for room in the relay
+    /// class, so `body` must be charged to another one: a caller that held relay memory through
+    /// that wait could keep the class from the room it waits for.
     pub async fn decode_arrow_ipc(
         executor: &Executor,
         body: ChargedBytes,
@@ -528,7 +571,6 @@ impl RuntimeRecordBatch {
                 decoded_limit: executor.limits().relay_decoded_bytes.as_u64(),
                 max_sections: NonZeroUsize::MAX,
                 carriage: ArrowBodyCarriage::Relay(DataKind::Completion),
-                held: None,
             },
         )
         .await
@@ -550,7 +592,6 @@ impl RuntimeRecordBatch {
                 decoded_limit: executor.limits().snapshot_section_bytes.as_u64(),
                 max_sections: NonZeroUsize::MIN,
                 carriage: ArrowBodyCarriage::SnapshotSection,
-                held: None,
             },
         )
         .await
@@ -578,7 +619,6 @@ impl RuntimeRecordBatch {
                 decoded_limit: executor.limits().snapshot_section_bytes.as_u64(),
                 max_sections: NonZeroUsize::MIN,
                 carriage: ArrowBodyCarriage::SnapshotSection,
-                held: None,
             },
             scratch,
         )
@@ -755,6 +795,29 @@ pub(crate) fn decoded_array_bytes() -> Option<usize> {
         .checked_add(largest)
 }
 
+/// How much of the room a relay body was written into the body keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayRoom {
+    /// The body's own bytes: the room it did not use goes back to its class.
+    Exact,
+    /// All of the room, for a delivery that writes the next part of its batch into it.
+    Whole,
+}
+
+/// How encoding a relay body into room its delivery holds ended.
+#[derive(Debug)]
+pub enum RelayBodyWrite {
+    /// The body, charged to the room it was written into, and the way that room comes back to the
+    /// delivery, rather than to its class, once nothing holds the body any more.
+    Written {
+        body: ChargedBytes,
+        room: ChargeReturn,
+    },
+    /// The body needs at least `needed` bytes of relay memory, more than its room and what the
+    /// class could add at once. The room went back to the class.
+    Short { needed: u64 },
+}
+
 /// How one attempt at writing an Arrow IPC body ended: with the body or its failure, or short of
 /// the charge it needs because its class had no room for the growth.
 enum BodyWrite {
@@ -864,38 +927,40 @@ impl std::io::Write for CountedBytes {
 impl CompiledSchema {
     /// Decode one relay body that must carry exactly one Arrow section of this schema. A body that
     /// declares another schema, no section, or more than one is refused before its columns reach a
-    /// relay. Accepted carriage waits for a data-path permit while retaining its body and charge.
+    /// relay.
+    ///
+    /// The body pays for its decoding: its charge is the one its grant took for the whole
+    /// delivery, decoding included, so the decoding never asks the relay class for room while the
+    /// delivery holds some of it. It waits only for a data-path permit, and the charge is whole
+    /// again once the body is decoded.
+    ///
+    /// # Errors
+    ///
+    /// Besides what is wrong with the body itself, fails with [`ArrowBodyError::Admission`] when
+    /// the body's charge holds no room for its decoding, or another handle shares the body.
     pub async fn decode_arrow_body(
         &self,
         executor: &Executor,
-        body: ChargedBytes,
+        body: &mut ChargedBytes,
         decoded_limit: u64,
     ) -> Result<RuntimeRecordBatch, Report<ArrowBodyError>> {
-        self.decode_held_arrow_body(executor, body, decoded_limit, None)
-            .await
-    }
-
-    /// As [`Self::decode_arrow_body`], for a body the node holds as a delivery between nodes: the
-    /// scratch the decoding takes shows in `held`, the node's line for deliveries, while it lasts.
-    pub async fn decode_held_arrow_body(
-        &self,
-        executor: &Executor,
-        body: ChargedBytes,
-        decoded_limit: u64,
-        held: Option<&nervix_execution::HeldLine>,
-    ) -> Result<RuntimeRecordBatch, Report<ArrowBodyError>> {
-        let decoded = decode_body(
-            executor,
-            body,
-            BodyContract {
-                schema: Some(StdArc::clone(&self.arrow_schema)),
-                decoded_limit,
-                max_sections: NonZeroUsize::MIN,
-                carriage: ArrowBodyCarriage::Relay(DataKind::Completion),
-                held: held.cloned(),
-            },
-        )
-        .await?;
+        let contract = BodyContract {
+            schema: Some(StdArc::clone(&self.arrow_schema)),
+            decoded_limit,
+            max_sections: NonZeroUsize::MIN,
+            carriage: ArrowBodyCarriage::Relay(DataKind::Completion),
+        };
+        let scratch = decode_scratch(body.len().arch_into(), contract.decoded_limit(executor));
+        let scratch = body
+            .lend(scratch)
+            .change_context(ArrowBodyError::Admission)?;
+        let semaphore = contract.carriage.semaphore();
+        let (decoded, scratch) =
+            decode_body_within(executor, semaphore, body.clone(), contract, scratch).await?;
+        body.take_back(scratch).assured(
+            "the scratch is part of this body's own charge, and the body's only other handle \
+             ended with the job that decoded it",
+        );
         if decoded.batch.num_columns() != self.fields.len() {
             return Err(ArrowBodyError::decoding(format!(
                 "arrow batch column count {} does not match schema field count {}",
@@ -913,9 +978,7 @@ async fn decode_body(
     contract: BodyContract,
 ) -> Result<RuntimeRecordBatch, Report<ArrowBodyError>> {
     let encoded: u64 = body.len().arch_into();
-    let decoded_limit = contract
-        .decoded_limit
-        .min(contract.carriage.decoded_limit(executor));
+    let decoded_limit = contract.decoded_limit(executor);
     // A snapshot section of a known schema is decoded under what its reader takes for it; any
     // other body under its encoded size again for what it decodes into.
     let charge = match (contract.carriage, &contract.schema) {
@@ -931,9 +994,10 @@ async fn decode_body(
         }
         _ => decode_scratch(encoded, decoded_limit),
     };
-    // A relay body waits for its scratch while it holds nothing else of the node's total. A
-    // snapshot section draws its scratch from the bulk share its operation holds, so a section
-    // its share cannot cover reports the shortfall its operation waits for while holding nothing.
+    // A body of the relay carriage that comes this way was charged to another budget, so it waits
+    // for its scratch while it holds nothing of Data. A snapshot section draws its scratch from the
+    // bulk share its operation holds, so a section its share cannot cover reports the shortfall its
+    // operation waits for while holding nothing.
     let reservation = match contract.carriage {
         ArrowBodyCarriage::Relay(_) => executor.reserve(contract.carriage.charge(), charge).await,
         ArrowBodyCarriage::SnapshotSection => {
@@ -941,10 +1005,6 @@ async fn decode_body(
         }
     }
     .change_context(ArrowBodyError::Admission)?;
-    let reservation = match &contract.held {
-        Some(line) => reservation.held_as(line),
-        None => reservation,
-    };
     let semaphore = contract.carriage.semaphore();
     let (batch, reservation) =
         decode_body_within(executor, semaphore, body, contract, reservation).await?;
@@ -983,9 +1043,7 @@ async fn decode_body_within(
             limit: encoded_limit,
         }));
     }
-    let decoded_limit = contract
-        .decoded_limit
-        .min(contract.carriage.decoded_limit(executor));
+    let decoded_limit = contract.decoded_limit(executor);
     let decoded = executor
         .run(
             CpuForm::BySize(semaphore),
@@ -1002,11 +1060,6 @@ async fn decode_body_within(
         Err(error) => {
             let failure = match error.current_context() {
                 ExecutionError::PoolClosed { .. } => ArrowBodyError::Execution,
-                // Arrow's reader panics only on a stream it failed to reject, so the body is
-                // what is wrong, and decoding it again would panic again.
-                ExecutionError::JobPanicked { .. } => ArrowBodyError::Decode {
-                    reason: "the stream could not be decoded".to_string(),
-                },
             };
             Err(error.change_context(failure))
         }
@@ -1055,6 +1108,9 @@ fn decode_sections(
             .check()
             .change_context(ArrowBodyError::Cancelled)?;
         let batch = next.map_err(ArrowBodyError::decoding)?;
+        if let Some(field) = super::decimal_digits::field_beyond_decimal_digits(&batch) {
+            return Err(Report::new(ArrowBodyError::DecimalOutsideDigits { field }));
+        }
         let section = batch_payload_bytes(&batch);
         decoded = decoded.checked_add(section).ok_or_else(|| {
             Report::new(ArrowBodyError::DecodedTooLarge {
@@ -1075,10 +1131,27 @@ fn decode_sections(
     RuntimeRecordBatch::from_decoded_sections(schema, batches)
 }
 
+/// `body` under the charge a receiver's grant takes for it: its own bytes, the largest batch
+/// `executor`'s node decodes and the room to decode it.
+#[cfg(test)]
+pub(crate) fn granted_relay_body(executor: &Executor, body: Vec<u8>) -> ChargedBytes {
+    use meticulous::OptionExt as _;
+
+    let limits = executor.limits();
+    let bytes: u64 = body.len().arch_into();
+    let operation = bytes
+        .checked_add(limits.relay_decoded_bytes.as_u64())
+        .assured("a test body and its decoded limit fit in u64")
+        .checked_add(limits.relay_scratch_bytes.as_u64())
+        .assured("a test body and its decode room fit in u64");
+    let grant = executor
+        .try_reserve(DataKind::Arriving, operation)
+        .assured("Data has room for one more granted test body");
+    ChargedBytes::from_owned(body, grant)
+}
+
 #[cfg(test)]
 mod projection_tests {
-    use meticulous::ResultExt as _;
-
     use super::*;
 
     /// A snapshot projection the bulk class has no room for waits for room before it converts a
@@ -1143,18 +1216,18 @@ mod projection_tests {
 mod framing_tests {
     use std::ops::Range;
 
-    use arrow_array::{ArrayRef, Int32Array, Int64Array};
+    use arrow_array::{
+        Array as _, ArrayRef, Int32Array, Int64Array,
+        builder::{FixedSizeListBuilder, Float32Builder},
+    };
     use arrow_schema::{DataType, Field};
     use futures_util::FutureExt as _;
-    use meticulous::{OptionExt as _, ResultExt as _};
 
     use super::{super::ipc_stream::CONTINUATION_MARKER, *};
 
-    #[nervix_primitives::test]
-    async fn accepted_work_relay_decoding_waits_for_room() {
-        let executor = crate::runtime::single_worker_executor();
-        let section = SealedSection::sealed(&executor).await;
-        let schema = super::super::compile_schema(&nervix_models::CreateSchema {
+    /// The relay schema whose body [`SealedSection::sealed`] writes.
+    fn sealed_section_schema() -> CompiledSchema {
+        super::super::compile_schema(&nervix_models::CreateSchema {
             labels: Default::default(),
             name: "relay_event"
                 .try_into()
@@ -1171,24 +1244,78 @@ mod framing_tests {
                 sensitive: false,
             })
             .collect(),
-        });
-        let input = executor
-            .charge_owned(nervix_execution::DataKind::Arriving, section.bytes)
-            .await
+        })
+    }
+
+    /// A granted body pays for its decoding, so it decodes while other deliveries hold everything
+    /// else of Data and the Completion Extra, and its charge is whole again afterwards.
+    #[nervix_primitives::test]
+    async fn a_granted_body_decodes_while_the_relay_class_is_full() {
+        let executor = crate::runtime::single_worker_executor();
+        let section = SealedSection::sealed(&executor).await;
+        let mut body = granted_relay_body(&executor, section.bytes);
+        let granted = executor.data_memory().total_bytes;
+        let others = crate::runtime::fill_room_for(&executor, DataKind::Completion);
+        let decoded = sealed_section_schema()
+            .decode_arrow_body(
+                &executor,
+                &mut body,
+                executor.limits().relay_decoded_bytes.as_u64(),
+            )
+            .now_or_never()
+            .assured("nothing holds the decoding back")
+            .assured("the body's own charge has room for its decoding");
+        assert_eq!(decoded.batch().num_rows(), 3);
+        drop(others);
+        assert_eq!(
+            executor.data_memory().total_bytes,
+            granted,
+            "the body's charge covers its delivery again"
+        );
+        drop(body);
+        assert_eq!(executor.data_memory().total_bytes, 0);
+    }
+
+    /// A body whose charge covers only its own bytes has nothing to decode with. It is refused at
+    /// once, because a body that waited for more of its budget would hold what others wait for.
+    #[nervix_primitives::test]
+    async fn a_body_without_room_for_its_decoding_is_refused_and_never_waits() {
+        let executor = crate::runtime::single_worker_executor();
+        let section = SealedSection::sealed(&executor).await;
+        let mut body = executor
+            .try_charge_owned(DataKind::Arriving, section.bytes)
             .assured("Data holds a three-row body");
-        // Every byte of room the body left in Data and the Completion Extra is held, so its
-        // decode, accepted work, waits for room.
-        let held = crate::runtime::fill_room_for(&executor, nervix_execution::DataKind::Completion);
-        let mut decoding = Box::pin(schema.decode_arrow_body(
-            &executor,
-            input,
-            executor.limits().relay_decoded_bytes.as_u64(),
+        let refused = sealed_section_schema()
+            .decode_arrow_body(
+                &executor,
+                &mut body,
+                executor.limits().relay_decoded_bytes.as_u64(),
+            )
+            .now_or_never()
+            .assured("the refusal waits for nothing")
+            .expect_err("the body's charge covers only its own bytes");
+        assert!(matches!(
+            refused.current_context(),
+            ArrowBodyError::Admission
         ));
+    }
+
+    /// A body charged to another class holds nothing of Data, so its decoding waits for room there
+    /// instead of failing.
+    #[nervix_primitives::test]
+    async fn a_body_of_another_class_waits_for_relay_room_to_decode() {
+        let executor = crate::runtime::single_worker_executor();
+        let section = SealedSection::sealed(&executor).await;
+        let body = executor
+            .try_charge_owned(MemoryClass::Commands, section.bytes)
+            .assured("the commands budget holds a three-row body");
+        let held = crate::runtime::fill_room_for(&executor, DataKind::Completion);
+        let mut decoding = Box::pin(RuntimeRecordBatch::decode_arrow_ipc(&executor, body));
         let first = futures_util::poll!(decoding.as_mut());
         drop(held);
         assert!(
             first.is_pending(),
-            "an accepted relay body waits without becoming a delivery failure"
+            "an accepted body waits without becoming a failure"
         );
         let decoded = decoding.await.assured("the body opens once room frees");
         assert_eq!(decoded.batch().num_rows(), 3);
@@ -1317,6 +1444,48 @@ mod framing_tests {
                 .checked_add(found[0])
                 .assured("a position inside the section is far below the address width")
         }
+    }
+
+    /// A page counts its rows one by one. As soon as one of them has no vector, the section says of
+    /// every element of every row whether it is there, and the count covers that too.
+    #[nervix_primitives::test]
+    async fn rows_counted_one_by_one_cover_a_section_in_which_one_has_no_vector() {
+        const ROWS: usize = 100;
+        const ELEMENTS: i32 = 768;
+        let element = Field::new("item", DataType::Float32, false);
+        let mut vectors =
+            FixedSizeListBuilder::new(Float32Builder::new(), ELEMENTS).with_field(element);
+        for row in 0..ROWS {
+            let held = row != ROWS / 2;
+            for _ in 0..ELEMENTS {
+                vectors.values().append_option(held.then_some(1.0));
+            }
+            vectors.append(held);
+        }
+        let vectors: ArrayRef = StdArc::new(vectors.finish());
+        let column = Field::new("vector", vectors.data_type().clone(), true);
+        let schema = StdArc::new(ArrowSchema::new(vec![column]));
+        let rows = RecordBatch::try_new(schema.clone(), vec![vectors])
+            .assured("the column is the declared one");
+        let framing = RuntimeRecordBatch::snapshot_section_framing(&schema)
+            .assured("a section carries vectors");
+        let mut counted = framing.section;
+        for row in 0..ROWS {
+            counted = batch_payload_bytes(&rows.slice(row, 1))
+                .checked_add(framing.row)
+                .and_then(|row| counted.checked_add(row))
+                .assured("a hundred vectors are far below 64 bits");
+        }
+        let section = RuntimeRecordBatch::from_record_batch(schema, rows)
+            .assured("the batch has its own schema")
+            .encode_arrow_snapshot_section(&Executor::default())
+            .await
+            .assured("a hundred vectors fit one section");
+        let length: u64 = section.len().arch_into();
+        assert!(
+            length <= counted,
+            "a section of {length} bytes is longer than the {counted} its rows count"
+        );
     }
 
     #[nervix_primitives::test]
@@ -1585,7 +1754,6 @@ mod decoding_charge_tests {
     use arrow_array::{ArrayRef, BooleanArray, Int64Array, ListArray, StringArray};
     use arrow_buffer::OffsetBuffer;
     use arrow_schema::{DataType, Field};
-    use meticulous::{OptionExt as _, ResultExt as _};
 
     use super::*;
 
@@ -1651,7 +1819,6 @@ mod decoding_charge_tests {
                 decoded_limit: u64::MAX,
                 max_sections: NonZeroUsize::MIN,
                 carriage: ArrowBodyCarriage::SnapshotSection,
-                held: None,
             };
             let (held, decoded) = executor
                 .run(

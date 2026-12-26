@@ -19,6 +19,7 @@
 )]
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -51,15 +52,21 @@ mod application_progress;
 mod backup_cut;
 #[cfg(test)]
 mod backup_cut_tests;
+mod backup_download;
+mod branch_lists;
 mod client_inspection;
 mod clock_attachment;
 mod cluster_identity;
 mod command_pause_point;
 mod command_reconciliation;
 mod command_reply;
+mod completion_round;
 mod consensus;
 mod domain_clock;
 mod domain_drain;
+pub(crate) use domain_drain::PausedDomainDrain;
+#[cfg(test)]
+mod domain_drain_tests;
 mod domain_resume;
 mod emitter_lifecycle;
 mod emitter_mode;
@@ -72,11 +79,15 @@ mod entity_swap_tests;
 mod execution;
 mod explicit_commit;
 mod forced_recovery;
+mod gossip_state_turns;
 mod handoff_gate_link;
 mod health_links;
 mod health_rounds;
+mod https_listener_confirmation;
+mod iceberg_staging_removal;
 mod ingestor_fault;
 pub(crate) use ingestor_fault::IngestorResumeFault;
+mod ingestor_intake_pause;
 mod ingestor_quiesce_hold;
 pub(crate) use ingestor_quiesce_hold::IngestorHoldTurn;
 mod interest_visibility;
@@ -99,16 +110,23 @@ mod ownership_handoff_commit;
 mod ownership_handoff_reads;
 mod ownership_handoff_release;
 mod partition_observation;
+mod partition_takeovers;
 mod pause;
 mod payload_decoding_hold;
+mod planned_move_hold_request;
 mod processor_branch_restore;
 mod processor_flush;
 mod processor_forward;
+mod registry_view_build;
 mod relay_partition_fanout;
 mod relay_slicing;
 mod room_fill;
 pub use relay_slicing::RelayCapabilityRefusal;
 mod relocation_commit;
+mod remote_acknowledgement_hold;
+pub use remote_acknowledgement_hold::RemoteAcknowledgementStep;
+mod replica_acknowledgement_hold;
+mod replica_copy_delays;
 mod request_progress;
 mod resource_discovery;
 mod resource_publication;
@@ -131,7 +149,12 @@ mod session_backpressure;
 mod shutdown_handoff;
 mod standalone_transaction;
 mod start_placement;
+mod state_change;
 mod state_count_answer;
+mod state_replica_offers;
+mod state_table_reads;
+pub use state_table_reads::ExaminedState;
+mod state_transfers;
 mod stop_delays;
 mod storage_keys;
 mod subscription_opening;
@@ -145,6 +168,7 @@ mod wasm_state_page_reply;
 
 pub(crate) use application_progress::ApplicationProgressQuery;
 pub use application_progress::ApplicationProgressQueryError;
+pub(crate) use backup_cut::BackupCopyBoundary;
 pub use backup_cut::BackupCutBoundary;
 use backup_cut::{BackupCutGate, BackupCutGateKey};
 use cluster_identity::BootstrapProposals;
@@ -171,10 +195,13 @@ use model_publication::ModelPublicationRefusal;
 pub use model_publication::ModelPublicationRefusalKind;
 pub use ownership_handoff_commit::ObservedOwnershipHandoffReconciliations;
 pub use ownership_handoff_release::OwnershipHandoffReleaseEvent;
+use partition_observation::PartitionObservationFaults;
 use pause::TestPause;
 use payload_decoding_hold::PayloadDecodingHold;
 use processor_forward::{ProcessorForwardFaultKey, ProcessorForwardFaultState};
 use relocation_commit::RelocationCommitRefusal;
+use remote_acknowledgement_hold::{RemoteAcknowledgementHold, RemoteAcknowledgementHop};
+use replica_acknowledgement_hold::{ReplicaAcknowledgementHold, ReplicaAcknowledgementLink};
 use resource_publication::ResourcePublicationRefusal;
 use resource_upload_reply::ResourceUploadReplyLoss;
 use resource_upload_start::ResourceUploadStartRefusal;
@@ -187,6 +214,7 @@ use runtime_installation::RuntimeInstallationRefusals;
 use session_backpressure::ArmedSessionBackpressure;
 pub use standalone_transaction::StandaloneTransactionBoundary;
 pub use start_placement::StartPlacementBoundary;
+use state_replica_offers::StateReplicaRefusals;
 use wasm_reset_publication::{WasmResetPublicationAuthorityLoss, WasmResetPublicationFailure};
 pub use wasm_state_page_reply::WasmStatePageFault;
 
@@ -273,6 +301,8 @@ struct FaultInjectionState {
     fake_emitter_topics: DashMap<EmitterName, nervix_connector_fake::ProvisionedTopic, RandomState>,
     /// Construction counts only for emitters explicitly observed by a scenario.
     observed_emitter_opens: DashMap<EmitterName, usize, RandomState>,
+    /// The holds on Iceberg emitters' removal of an applied commit's staging files.
+    iceberg_staging_removals: iceberg_staging_removal::IcebergStagingRemovalHolds,
     /// The failures a scenario holds at the ingestor's intake or resume boundary.
     failed_ingestors: DashMap<String, ingestor_fault::IngestorFault, RandomState>,
     unavailable_emitter_clients: DashMap<String, (), RandomState>,
@@ -302,6 +332,9 @@ struct FaultInjectionState {
     wasm_reset_publication_authority_losses:
         DashMap<DomainName, WasmResetPublicationAuthorityLoss, RandomState>,
     failed_wasm_reset_publications: DashMap<DomainName, WasmResetPublicationFailure, RandomState>,
+    /// One-shot, domain-scoped failures of the next publication that makes a committed WASM reset
+    /// ready.
+    failed_wasm_reset_readiness_publications: DashMap<DomainName, (), RandomState>,
     /// One-shot, domain-scoped rejections consumed before any entity gate engages.
     failed_entity_gate_engagements: DashMap<DomainName, (), RandomState>,
     /// One-shot, domain-scoped transport failures of the next ownership-handoff gate engagement
@@ -315,13 +348,12 @@ struct FaultInjectionState {
     /// One-shot, domain-scoped leader refusals of the next relocation commit, each keeping whether
     /// it was delivered.
     refused_relocation_commits: DashMap<DomainName, RelocationCommitRefusal, RandomState>,
+    partition_observation: PartitionObservationFaults,
     /// One-shot, domain-scoped leader refusals of the next transaction model step publication and
     /// of the pause release after it, each keeping how far it was delivered.
     refused_model_publications: DashMap<DomainName, ModelPublicationRefusal, RandomState>,
     entity_drain: EntityDrainFaults,
     domain_drain: DomainDrainFaults,
-    /// A stale drain observation on one node omits already buffered relay-owner batches.
-    stale_owner_buffer_drain_reports: DashMap<(DomainName, ClusterNodeName), (), RandomState>,
     /// Entity-swap failures armed for one node and domain, met while a swap replaces the named
     /// processor, until the scenario clears them.
     entity_swap_replacement_failures: DashMap<EntitySwapFaultKey, NodeRef, RandomState>,
@@ -346,9 +378,10 @@ struct FaultInjectionState {
     /// relay's records, once its domain's stop told it to write.
     delayed_stopped_state_writes: DashMap<DomainNodeRef, Duration, RandomState>,
     /// Relay processors, keyed by processor, whose reads of their materialized dependencies a
-    /// scenario slowed, with the messages each has parked on `REQUIRED WAIT` since.
+    /// scenario slowed, with the reads that wait now and the messages each has parked on `REQUIRED
+    /// WAIT` since.
     delayed_materialized_dependency_reads:
-        DashMap<DomainNodeRef, DelayedMaterializedReads, RandomState>,
+        DashMap<DomainNodeRef, Arc<DelayedMaterializedReads>, RandomState>,
     /// WASM processors, keyed by processor, whose owner page replies a scenario made too large for
     /// their request class, with which of their replies overflow.
     wasm_state_page_faults: DashMap<DomainNodeRef, WasmStatePageFault, RandomState>,
@@ -392,6 +425,8 @@ struct FaultInjectionState {
     native_metadata_interruptions: DashMap<CapturedStateOwner, u64, RandomState>,
     /// One-shot interruptions of a backup's next guest save after this many transfer chunks.
     guest_save_interruptions: DashMap<CapturedStateOwner, u64, RandomState>,
+    /// How many branches the state reads of each entity a scenario counts have come to.
+    examined_state: DashMap<DomainNodeRef, ExaminedState, RandomState>,
     /// One-shot failures, consumed by the next HTTPS listener configuration a node installs.
     failed_https_listener_installations: DashMap<ClusterNodeName, (), RandomState>,
     consensus_probes: DashMap<ClusterNodeName, ConsensusProbeState, RandomState>,
@@ -409,9 +444,12 @@ struct FaultInjectionState {
     failed_health_links: DashMap<HealthResponsePauseKey, (), RandomState>,
     /// A blocked peer answers and sends no gossip request until the scenario restores its links.
     blocked_gossip_nodes: DashMap<ClusterNodeName, Duration, RandomState>,
-    /// Published whenever a gossip link may have become open, which an exchange held by a blocked
-    /// one waits for.
-    gossip_links: watch::Sender<()>,
+    /// The one-way gossip links a scenario blocks. Published whenever any gossip link may have
+    /// become open, which an exchange held by a blocked one waits for.
+    gossip_links: watch::Sender<BTreeSet<GossipLink>>,
+    /// The nodes whose gossip state another task holds in turns, as a slow gossip round does.
+    gossip_state_turns:
+        watch::Sender<BTreeMap<ClusterNodeName, gossip_state_turns::GossipStateTurns>>,
     /// Restart regressions retain one relayed heartbeat until the first scheduling pass finishes.
     relayed_voter_gossip: DashMap<ClusterNodeName, RelayedVoterGossip, RandomState>,
     /// Whether a restart fixture waits for a leader of the restarted cluster to judge every voter,
@@ -443,6 +481,18 @@ struct FaultInjectionState {
     /// assuming it.
     lost_remote_acknowledgements:
         DashMap<RemoteAcknowledgementLink, watch::Sender<RemoteAcknowledgementLoss>, RandomState>,
+    /// The record acknowledgements a scenario holds at a step of their way back until it releases
+    /// them. Runtime and harness waiters clone a hold so it remains alive after its map guard drops.
+    remote_acknowledgement_holds:
+        DashMap<RemoteAcknowledgementHop, Arc<RemoteAcknowledgementHold>, RandomState>,
+    /// The acknowledgements of copied runtime state a scenario holds on their way from one replica
+    /// to the owner until it releases them, and whether one ended undelivered since. A waiter clones
+    /// its hold so the hold remains alive after its map guard drops.
+    replica_acknowledgement_holds:
+        DashMap<ReplicaAcknowledgementLink, Arc<ReplicaAcknowledgementHold>, RandomState>,
+    /// How late these replicas' requests for copies of one kind of runtime state reach the owner.
+    replica_copy_delays:
+        DashMap<replica_copy_delays::DelayedReplicaRequests, Duration, RandomState>,
     /// Gaps a scenario opens in the live view one node's acknowledgement watchers read. Each keeps
     /// whether a watcher read it, so a scenario waits for the read instead of assuming it.
     live_view_gaps: DashMap<LiveViewGap, watch::Sender<LiveViewGapState>, RandomState>,
@@ -484,6 +534,9 @@ struct FaultInjectionState {
         DashMap<(DomainName, EmitterName), Arc<TestPause>, RandomState>,
     /// A source pauses once inside dispatch so a test can engage quiesce while its loop awaits.
     ingestor_dispatch_pauses: DashMap<DomainNodeRef, Arc<TestPause>, RandomState>,
+    /// A source pauses once between what its loop read and its intake, so a test can begin an
+    /// operation that holds the intake while only the loop knows of what it read.
+    ingestor_intake_pauses: DashMap<DomainNodeRef, Arc<TestPause>, RandomState>,
     /// Ingestors a scenario holds in an entity hold, and whether their hosts engaged it.
     ingestor_holds: DashMap<DomainNodeRef, ingestor_quiesce_hold::IngestorHoldState, RandomState>,
     /// The next payload decoding through a codec holds once before the value of the given
@@ -507,26 +560,31 @@ struct FaultInjectionState {
     /// Runtime and harness waiters clone a pause so it remains alive after its map guard drops.
     domain_clock_progress_pauses:
         DashMap<DomainClockProgressPausePoint, Arc<TestPause>, RandomState>,
+    /// Holds of a clock authority's installation and withdrawals of the clock an emitter reads.
+    domain_clock_hooks: domain_clock::DomainClockHooks,
     /// One-shot, node-scoped refusals of the next domain-clock authority reconciliation the node
     /// proposes as leader, consumed before the proposal reaches Raft.
     domain_clock_authority_proposal_rejections: DashMap<ClusterNodeName, (), RandomState>,
     clock_authority_proposal_probes:
         DashMap<ClusterNodeName, Arc<ClockAuthorityProposalProbe>, RandomState>,
-    /// A WASM processor branch holds its next guest-state checkpoint at one window, so a scenario
-    /// can end the node while the checkpoint is exactly that far.
-    wasm_checkpoint_pauses: DashMap<WasmCheckpointPausePoint, Arc<TestPause>, RandomState>,
     /// Wall time already elapsed when the next newly supplied mapping for a domain starts.
     domain_clock_initial_elapsed: DashMap<DomainName, Duration, RandomState>,
-    state_replica_polling_paused: AtomicBool,
-    /// While set, every node drops every runtime-state checkpoint announcement it receives, as if
-    /// each was lost on the way.
-    state_checkpoint_announcements_lost: AtomicBool,
-    /// While set, every node's WASM guest-state checkpoint fails to reach its stable storage.
-    wasm_checkpoint_storage_failing: AtomicBool,
+    /// While set, every replica task that starts waits for its owner's first offer instead of
+    /// synchronizing at once.
+    state_replicas_skip_first_synchronization: AtomicBool,
+    /// The switches that make every node refuse the runtime-state checkpoints it replicates. While
+    /// either is set, every node answers every checkpoint offer it receives that it is not ready
+    /// for it, and once both are cleared it tells each owner it declined that it is ready again.
+    state_replica_refusals: watch::Sender<StateReplicaRefusals>,
+    /// While set, every write of a branch-local state snapshot waits, on every node.
+    branch_state_writes_held: watch::Sender<bool>,
     /// While set, every coordinated WASM reset fails while building its fresh guest instance.
     wasm_state_reset_fresh_initialization_failing: AtomicBool,
-    /// While set, every node refuses to install a runtime-state checkpoint it replicates.
-    state_replica_installation_failing: AtomicBool,
+    /// While set, every node keeps the lists of branches it replicates of parametrizer partitions.
+    replicated_branch_lists_kept: AtomicBool,
+    /// While set, every node refuses what the owners of parametrizer partitions tell it about their
+    /// branches.
+    branch_news_refused: AtomicBool,
     /// While set, every node that starts skips draining its admitted work when it shuts down.
     shutdown_drain_skipped: AtomicBool,
     listener_bind_ips: DashMap<ClusterNodeName, IpAddr, RandomState>,
@@ -585,6 +643,8 @@ struct ConsensusProbeState {
     probe: Option<ConsensusProbe>,
     test_probe: nervix_consensus::ConsensusTestProbe,
     cluster_identity_proposals: Option<BootstrapProposals>,
+    fail_first_key_import: bool,
+    admission_gossip: Option<crate::cluster::AdmissionGossipObservation>,
 }
 
 impl std::fmt::Debug for ConsensusProbe {
@@ -603,6 +663,13 @@ struct RemoteRelayAdmissionPauseKey {
 struct HealthResponsePauseKey {
     probing_node: ClusterNodeName,
     responding_node: ClusterNodeName,
+}
+
+/// The direction one node's gossip exchanges travel to another node.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct GossipLink {
+    sending_node: ClusterNodeName,
+    receiving_node: ClusterNodeName,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -634,33 +701,6 @@ enum HandoffEngagementTransportFailure {
     Delivered,
 }
 
-/// How far one WASM guest-state checkpoint has come when a scenario holds it.
-///
-/// Every window lies after the callback's output was dispatched and before the success
-/// acknowledgements the callback decided are released, so each names one crash window of the
-/// checkpoint's completion boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::EnumString, strum::AsRefStr)]
-#[strum(serialize_all = "snake_case")]
-pub enum WasmCheckpointWindow {
-    /// The callback's output is dispatched and the guest has not saved its state yet.
-    BeforeCapture,
-    /// The guest saved its state and the checkpoint has its revision, but none of it is on stable
-    /// storage.
-    AfterCapture,
-    /// The checkpoint is on this node's stable storage and its replicas have not confirmed it.
-    AfterLocalDurability,
-    /// The checkpoint reached its whole boundary, and is neither committed nor has it released the
-    /// acknowledgements it holds.
-    BeforeAcknowledgement,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct WasmCheckpointPausePoint {
-    domain: DomainName,
-    processor: ModelName,
-    window: WasmCheckpointWindow,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct LeadershipTransferRequest {
     pub from_node_id: ClusterNodeName,
@@ -685,6 +725,7 @@ impl Default for FaultInjection {
                 processor_forward_faults: DashMap::default(),
                 fake_emitter_topics: DashMap::default(),
                 observed_emitter_opens: DashMap::default(),
+                iceberg_staging_removals: Default::default(),
                 failed_ingestors: DashMap::default(),
                 unavailable_emitter_clients: DashMap::default(),
                 stalled_emitter_connectors: DashMap::default(),
@@ -698,14 +739,15 @@ impl Default for FaultInjection {
                 refused_clock_attachments: DashMap::default(),
                 wasm_reset_publication_authority_losses: DashMap::default(),
                 failed_wasm_reset_publications: DashMap::default(),
+                failed_wasm_reset_readiness_publications: DashMap::default(),
                 failed_entity_gate_engagements: DashMap::default(),
                 handoff_engagement_transport_failures: DashMap::default(),
                 lost_handoff_gate_engagements: DashMap::default(),
                 refused_relocation_commits: DashMap::default(),
+                partition_observation: PartitionObservationFaults::default(),
                 refused_model_publications: DashMap::default(),
                 entity_drain: EntityDrainFaults::default(),
                 domain_drain: DomainDrainFaults::default(),
-                stale_owner_buffer_drain_reports: DashMap::default(),
                 entity_swap_replacement_failures: DashMap::default(),
                 window_swaps_on_relay_capacity: DashMap::default(),
                 entity_swap_replacement_pauses: EntitySwapPauses::default(),
@@ -730,6 +772,7 @@ impl Default for FaultInjection {
                 failed_restore_state_publications: DashMap::default(),
                 native_metadata_interruptions: DashMap::default(),
                 guest_save_interruptions: DashMap::default(),
+                examined_state: DashMap::default(),
                 failed_https_listener_installations: DashMap::default(),
                 consensus_probes: DashMap::default(),
                 storage_keys: DashMap::default(),
@@ -739,7 +782,8 @@ impl Default for FaultInjection {
                 failed_health_responders: DashMap::default(),
                 failed_health_links: DashMap::default(),
                 blocked_gossip_nodes: DashMap::default(),
-                gossip_links: watch::channel(()).0,
+                gossip_links: watch::channel(BTreeSet::new()).0,
+                gossip_state_turns: watch::channel(BTreeMap::new()).0,
                 relayed_voter_gossip: DashMap::default(),
                 restarted_voter_judgement,
                 health_response_pauses: DashMap::default(),
@@ -752,6 +796,9 @@ impl Default for FaultInjection {
                 relay_before_grant_pauses: DashMap::default(),
                 interrupted_relay_bodies: DashMap::default(),
                 lost_remote_acknowledgements: DashMap::default(),
+                remote_acknowledgement_holds: DashMap::default(),
+                replica_acknowledgement_holds: DashMap::default(),
+                replica_copy_delays: DashMap::default(),
                 live_view_gaps: DashMap::default(),
                 published_live_targets,
                 withheld_gossip_peers: DashMap::default(),
@@ -765,6 +812,7 @@ impl Default for FaultInjection {
                 stop_delays: DashMap::default(),
                 emitter_swap_after_detach_pauses: DashMap::default(),
                 ingestor_dispatch_pauses: DashMap::default(),
+                ingestor_intake_pauses: DashMap::default(),
                 ingestor_holds: DashMap::default(),
                 payload_decoding_holds: DashMap::default(),
                 ownership_handoff_preparation_pauses: DashMap::default(),
@@ -775,15 +823,16 @@ impl Default for FaultInjection {
                 lowered_membership: Default::default(),
                 forced_recovery_pauses: DashMap::default(),
                 domain_clock_progress_pauses: DashMap::default(),
+                domain_clock_hooks: Default::default(),
                 domain_clock_authority_proposal_rejections: DashMap::default(),
                 clock_authority_proposal_probes: DashMap::default(),
-                wasm_checkpoint_pauses: DashMap::default(),
                 domain_clock_initial_elapsed: DashMap::default(),
-                state_replica_polling_paused: AtomicBool::new(false),
-                state_checkpoint_announcements_lost: AtomicBool::new(false),
-                wasm_checkpoint_storage_failing: AtomicBool::new(false),
+                state_replicas_skip_first_synchronization: AtomicBool::new(false),
+                state_replica_refusals: watch::Sender::new(StateReplicaRefusals::default()),
+                branch_state_writes_held: watch::Sender::new(false),
                 wasm_state_reset_fresh_initialization_failing: AtomicBool::new(false),
-                state_replica_installation_failing: AtomicBool::new(false),
+                replicated_branch_lists_kept: AtomicBool::new(false),
+                branch_news_refused: AtomicBool::new(false),
                 shutdown_drain_skipped: AtomicBool::new(false),
                 listener_bind_ips: DashMap::default(),
                 syslog_listener_faults,
@@ -1080,15 +1129,6 @@ impl FaultInjection {
         receiver.await.map_err(|_| {
             Report::new(WasmStateResetRequestError::ResponseDropped { node: node.clone() })
         })?
-    }
-
-    /// Gives back the observer `node` registered when it opened its consensus. A node gives its own
-    /// back once its consensus has stopped. The scenario harness gives back the one a node left
-    /// when its task panicked or was cancelled before that point.
-    pub fn unregister_consensus(&self, node: &ClusterNodeName) {
-        if let Some(mut state) = self.inner.consensus_probes.get_mut(node) {
-            state.probe = None;
-        }
     }
 
     pub(crate) fn register_consensus(
@@ -1419,18 +1459,6 @@ impl FaultInjection {
         *failure == HandoffEngagementTransportFailure::Delivered
     }
 
-    /// Simulates an incomplete drain observation so a scenario can exercise the local schedule
-    /// fence independently of the coordinator's normal quiescence check.
-    pub fn report_no_owner_buffered_batches_for_entity_drain(
-        &self,
-        domain: DomainName,
-        node: ClusterNodeName,
-    ) {
-        self.inner
-            .stale_owner_buffer_drain_reports
-            .insert((domain, node), ());
-    }
-
     pub fn drop_transaction_bindings_on(&self, node_id: ClusterNodeName) {
         self.inner.transaction_binding_drops.insert(node_id, ());
     }
@@ -1460,8 +1488,8 @@ impl FaultInjection {
 
     /// Makes every snapshot task that writes the state of `node` wait `delay` before the last
     /// write it makes as that state stops, as storage slow to take a large checkpoint would: the
-    /// snapshot task of every branch of a deduplicator or window processor, after its branch
-    /// stopped, and the checkpoint writer of the state `node`'s placement keeps, such as a
+    /// snapshot task of every branch of a deduplicator, window processor or WASM processor, after its
+    /// branch stopped, and the checkpoint writer of the state `node`'s placement keeps, such as a
     /// materialized relay's records, on each cluster node that keeps it, after its domain's stop
     /// told it to write. A branch that stops gracefully waits for that write; an enforced stop
     /// leaves it running after the task that owned the state was ended.
@@ -1591,21 +1619,6 @@ impl FaultInjection {
             node_id: node_id.clone(),
             step: step.clone(),
         });
-    }
-
-    /// Holds the next backup archive download on `node_id`, once, after the node opened the
-    /// retained archive and before it streams any frame of it, so the archive is not collected.
-    pub fn pause_backup_download_on(&self, node_id: ClusterNodeName) {
-        self.arm_command_pause(CommandPausePoint::BackupDownload(node_id));
-    }
-
-    pub async fn wait_for_backup_download_pause(&self, node_id: &ClusterNodeName) {
-        self.wait_for_command_pause(&CommandPausePoint::BackupDownload(node_id.clone()))
-            .await;
-    }
-
-    pub fn release_backup_download_pause(&self, node_id: &ClusterNodeName) {
-        self.release_command_pause(&CommandPausePoint::BackupDownload(node_id.clone()));
     }
 
     pub fn pause_transaction_commit_after(
@@ -2073,74 +2086,17 @@ impl FaultInjection {
         pause.release();
     }
 
-    /// Hold the next guest-state checkpoint of `processor` at `window`, on whichever node and branch
-    /// reaches it first. The pause is one-shot: every later checkpoint passes the window, including
-    /// the checkpoints of a node that restarted while the first one was held.
-    pub fn pause_wasm_checkpoint(
-        &self,
-        domain: DomainName,
-        processor: ModelName,
-        window: WasmCheckpointWindow,
-    ) {
-        self.inner.wasm_checkpoint_pauses.insert(
-            WasmCheckpointPausePoint {
-                domain,
-                processor,
-                window,
-            },
-            Arc::new(TestPause::default()),
-        );
+    /// Hold every write of branch-local state back on every node, as a disk does that takes no
+    /// writes for a while without failing one, until [`Self::release_branch_state_writes`]: the
+    /// periodic and the last write of each branch, and the write that stores what a replica asks
+    /// for.
+    pub fn hold_branch_state_writes(&self) {
+        self.inner.branch_state_writes_held.send_replace(true);
     }
 
-    pub async fn wait_for_wasm_checkpoint_pause(
-        &self,
-        domain: DomainName,
-        processor: ModelName,
-        window: WasmCheckpointWindow,
-    ) {
-        let point = WasmCheckpointPausePoint {
-            domain,
-            processor,
-            window,
-        };
-        let pause = self.wasm_checkpoint_pause(&point);
-        pause.wait_until_reached().await;
-    }
-
-    /// Release every held WASM guest-state checkpoint, so a checkpoint whose node still runs
-    /// continues from its window.
-    pub fn release_all_wasm_checkpoint_pauses(&self) {
-        for pause in self.inner.wasm_checkpoint_pauses.iter() {
-            pause.value().release();
-        }
-    }
-
-    pub fn pause_state_replica_polling(&self) {
-        self.inner
-            .state_replica_polling_paused
-            .store(true, Ordering::Release);
-    }
-
-    /// Make every node drop every runtime-state checkpoint announcement it receives, so replicas
-    /// learn of new checkpoints only through their own catch-up rounds.
-    pub fn lose_state_checkpoint_announcements(&self) {
-        self.inner
-            .state_checkpoint_announcements_lost
-            .store(true, Ordering::Release);
-    }
-
-    /// Make every node's WASM guest-state checkpoint fail to reach its stable storage, as a failing
-    /// disk would, until [`Self::restore_wasm_checkpoint_storage`].
-    pub fn fail_wasm_checkpoint_storage(&self) {
-        self.inner
-            .wasm_checkpoint_storage_failing
-            .store(true, Ordering::Release);
-    }
-
-    pub fn restore_wasm_checkpoint_storage(&self) {
-        self.inner
-            .wasm_checkpoint_storage_failing
-            .store(false, Ordering::Release);
+    /// Let every write [`Self::hold_branch_state_writes`] holds back go on.
+    pub fn release_branch_state_writes(&self) {
+        self.inner.branch_state_writes_held.send_replace(false);
     }
 
     /// Make fresh guest construction fail before a reset publishes its new generation.
@@ -2157,17 +2113,20 @@ impl FaultInjection {
     }
 
     /// Make every node refuse to install the runtime-state checkpoints it replicates, until
-    /// [`Self::restore_state_replica_installation`].
+    /// [`Self::restore_state_replica_installation`]. A node that refuses one tells its owner it is
+    /// not ready for the placement's offers, as it does for a store that failed a write.
     pub fn fail_state_replica_installation(&self) {
         self.inner
-            .state_replica_installation_failing
-            .store(true, Ordering::Release);
+            .state_replica_refusals
+            .send_modify(|refusals| refusals.installation_failing = true);
     }
 
+    /// Let every node install the checkpoints it replicates again: each tells every owner it
+    /// declined that it is ready again.
     pub fn restore_state_replica_installation(&self) {
         self.inner
-            .state_replica_installation_failing
-            .store(false, Ordering::Release);
+            .state_replica_refusals
+            .send_modify(|refusals| refusals.installation_failing = false);
     }
 
     pub fn set_listener_bind_ip(&self, node_id: ClusterNodeName, host: IpAddr) {
@@ -2277,16 +2236,6 @@ impl FaultInjection {
         }
         *failure = HandoffEngagementTransportFailure::Delivered;
         true
-    }
-
-    pub(crate) fn report_no_owner_buffered_batches(
-        &self,
-        domain: &DomainName,
-        node: &ClusterNodeName,
-    ) -> bool {
-        self.inner
-            .stale_owner_buffer_drain_reports
-            .contains_key(&(domain.clone(), node.clone()))
     }
 
     /// Consumes an armed listener failure for `node_id` at its next HTTPS listener installation.
@@ -2407,11 +2356,6 @@ impl FaultInjection {
             step: step.clone(),
         })
         .await;
-    }
-
-    pub(crate) async fn pause_backup_download_if_armed(&self, node_id: &ClusterNodeName) {
-        self.pause_command_if_armed(CommandPausePoint::BackupDownload(node_id.clone()))
-            .await;
     }
 
     pub(crate) async fn pause_health_response_if_armed(
@@ -2576,43 +2520,6 @@ impl FaultInjection {
         pause.reach();
         pause.wait_until_released().await;
         self.inner.remote_relay_admission_pauses.remove(&key);
-    }
-
-    /// Hold a guest-state checkpoint of `processor` at `window` when a scenario armed that window
-    /// and no other checkpoint has claimed it.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            bounded,
-            reason = "one scenario-owned guest checkpoint window is claimed once",
-            key = "one test domain, processor and checkpoint window",
-            bound = "one keyed read; its guard ends before the test-controlled wait"
-        )
-    )]
-    pub(crate) async fn pause_wasm_checkpoint_if_armed(
-        &self,
-        domain: &DomainName,
-        processor: &ModelName,
-        window: WasmCheckpointWindow,
-    ) {
-        let point = WasmCheckpointPausePoint {
-            domain: domain.clone(),
-            processor: processor.clone(),
-            window,
-        };
-        let Some(pause) = self
-            .inner
-            .wasm_checkpoint_pauses
-            .get(&point)
-            .map(|pause| pause.value().clone())
-        else {
-            return;
-        };
-        if pause.claimed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        pause.reach();
-        pause.wait_until_released().await;
     }
 
     /// Whether the terminal record acknowledgement `resolver` is about to return to `registrar` is
@@ -2796,22 +2703,14 @@ impl FaultInjection {
         configured
     }
 
-    pub(crate) fn state_replica_polling_is_paused(&self) -> bool {
+    /// Waits while a scenario holds back the writes of branch-local state.
+    pub(crate) async fn wait_for_held_branch_state_writes(&self) {
         self.inner
-            .state_replica_polling_paused
-            .load(Ordering::Acquire)
-    }
-
-    pub(crate) fn state_checkpoint_announcements_are_lost(&self) -> bool {
-        self.inner
-            .state_checkpoint_announcements_lost
-            .load(Ordering::Acquire)
-    }
-
-    pub(crate) fn wasm_checkpoint_storage_fails(&self) -> bool {
-        self.inner
-            .wasm_checkpoint_storage_failing
-            .load(Ordering::Acquire)
+            .branch_state_writes_held
+            .subscribe()
+            .wait_for(|held| !held)
+            .await
+            .assured("the switch's sender lives as long as this handle");
     }
 
     pub(crate) fn wasm_state_reset_fresh_initialization_fails(&self) -> bool {
@@ -2822,8 +2721,9 @@ impl FaultInjection {
 
     pub(crate) fn state_replica_installation_fails(&self) -> bool {
         self.inner
-            .state_replica_installation_failing
-            .load(Ordering::Acquire)
+            .state_replica_refusals
+            .borrow()
+            .installation_failing
     }
 
     pub(crate) fn scheduler_mode(&self) -> SchedulerMode {
@@ -2979,13 +2879,6 @@ impl FaultInjection {
             .get(key)
         else {
             panic!("ownership handoff prepare response pause for domain '{key}' is not armed");
-        };
-        pause.value().clone()
-    }
-
-    fn wasm_checkpoint_pause(&self, point: &WasmCheckpointPausePoint) -> Arc<TestPause> {
-        let Some(pause) = self.inner.wasm_checkpoint_pauses.get(point) else {
-            panic!("WASM checkpoint pause at {point:?} is not armed");
         };
         pause.value().clone()
     }

@@ -17,6 +17,7 @@ use std::mem::ManuallyDrop;
 
 use nervix_client_host::{
     ClockEndReason, ClockEvent, ClockEventKind, ClockState, Failure, RestorationCause,
+    RestorationWaitKind,
 };
 use nervix_primitives::sync::Arc;
 
@@ -27,8 +28,10 @@ use crate::abi;
 /// `event` is a live event this library returned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_clock_event_kind_of(event: *const ClockEvent) -> ClockEventKind {
-    // SAFETY: the header requires a live event.
-    unsafe { abi::accessor(event) }.kind()
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live event.
+        unsafe { abi::accessor(event) }.kind()
+    })
 }
 
 /// # Safety
@@ -40,11 +43,13 @@ pub unsafe extern "C" fn nx_clock_event_domain(
     domain: *mut *const u8,
     domain_len: *mut usize,
 ) {
-    // SAFETY: the header requires a live event and writable out-parameters.
-    unsafe {
-        let event = abi::accessor(event);
-        abi::write_bytes(domain, domain_len, event.domain().as_str().as_bytes());
-    }
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live event and writable out-parameters.
+        unsafe {
+            let event = abi::accessor(event);
+            abi::write_bytes(domain, domain_len, event.domain().as_str().as_bytes());
+        }
+    })
 }
 
 /// # Safety
@@ -56,14 +61,45 @@ pub unsafe extern "C" fn nx_clock_event_restoration_message(
     message: *mut *const u8,
     message_len: *mut usize,
 ) -> *mut Failure {
-    // SAFETY: the caller guarantees a live event and writable out-parameters.
-    abi::outcome((|| unsafe {
-        abi::require_out(message, "message")?;
-        abi::require_out(message_len, "message_len")?;
-        let value = abi::handle(event, "event")?.restoration_message()?;
-        abi::write_bytes(message, message_len, value.as_bytes());
-        Ok(())
-    })())
+    abi::guarded(None, || {
+        // SAFETY: the caller guarantees a live event and writable out-parameters.
+        abi::outcome((|| unsafe {
+            abi::require_out(message, "message")?;
+            abi::require_out(message_len, "message_len")?;
+            let value = abi::handle(event, "event")?.restoration_message()?;
+            abi::write_bytes(message, message_len, value.as_bytes());
+            Ok(())
+        })())
+    })
+}
+
+/// # Safety
+///
+/// `event` is a live event; a non-null `wait` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nx_clock_event_restoration_wait(
+    event: *const ClockEvent,
+    wait: *mut RestorationWaitKind,
+) -> *mut Failure {
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_restoration_wait(event, wait) })
+    })
+}
+
+/// # Safety
+///
+/// As [`nx_clock_event_restoration_wait`].
+unsafe fn write_restoration_wait(
+    event: *const ClockEvent,
+    wait: *mut RestorationWaitKind,
+) -> Result<(), Failure> {
+    abi::require_out(wait, "wait")?;
+    // SAFETY: the caller guarantees a live event.
+    let value = unsafe { abi::handle(event, "event") }?.restoration_wait()?;
+    // SAFETY: `wait` is non-null, and the caller guarantees it is writable.
+    unsafe { abi::write(wait, value) };
+    Ok(())
 }
 
 /// # Safety
@@ -74,19 +110,21 @@ pub unsafe extern "C" fn nx_clock_event_restoration_retry_after(
     event: *const ClockEvent,
     retry_after_nanos: *mut u64,
 ) -> *mut Failure {
-    // SAFETY: the caller guarantees a live event and a writable out-parameter.
-    abi::outcome((|| unsafe {
-        abi::require_out(retry_after_nanos, "retry_after_nanos")?;
-        let value = abi::handle(event, "event")?.restoration_retry_after()?;
-        let nanos = u64::try_from(value.as_nanos()).map_err(|_| {
-            Failure::new(
-                nervix_client_host::FailureKind::Protocol,
-                "restoration wait exceeds u64 nanoseconds",
-            )
-        })?;
-        abi::write(retry_after_nanos, nanos);
-        Ok(())
-    })())
+    abi::guarded(None, || {
+        // SAFETY: the caller guarantees a live event and a writable out-parameter.
+        abi::outcome((|| unsafe {
+            abi::require_out(retry_after_nanos, "retry_after_nanos")?;
+            let value = abi::handle(event, "event")?.restoration_retry_after()?;
+            let nanos = u64::try_from(value.as_nanos()).map_err(|_| {
+                Failure::new(
+                    nervix_client_host::FailureKind::Protocol,
+                    "restoration wait exceeds u64 nanoseconds",
+                )
+            })?;
+            abi::write(retry_after_nanos, nanos);
+            Ok(())
+        })())
+    })
 }
 
 /// # Safety
@@ -97,8 +135,10 @@ pub unsafe extern "C" fn nx_clock_event_generation(
     event: *const ClockEvent,
     generation: *mut u64,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_generation(event, generation) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_generation(event, generation) })
+    })
 }
 
 /// # Safety
@@ -121,8 +161,10 @@ pub unsafe extern "C" fn nx_clock_event_state(
     event: *const ClockEvent,
     state: *mut ClockState,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_state(event, state) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_state(event, state) })
+    })
 }
 
 /// # Safety
@@ -149,16 +191,18 @@ pub unsafe extern "C" fn nx_clock_event_paced(
     utc_anchor: *mut i64,
     time_rate: *mut f64,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe {
-        write_paced(
-            event,
-            period_nanos,
-            skew_nanos,
-            logical_origin,
-            utc_anchor,
-            time_rate,
-        )
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe {
+            write_paced(
+                event,
+                period_nanos,
+                skew_nanos,
+                logical_origin,
+                utc_anchor,
+                time_rate,
+            )
+        })
     })
 }
 
@@ -197,15 +241,17 @@ pub unsafe extern "C" fn nx_clock_event_tick(
     authority_utc: *mut i64,
     serving_logical: *mut i64,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe {
-        write_tick(
-            event,
-            tick_id,
-            logical_boundary,
-            authority_utc,
-            serving_logical,
-        )
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe {
+            write_tick(
+                event,
+                tick_id,
+                logical_boundary,
+                authority_utc,
+                serving_logical,
+            )
+        })
     })
 }
 
@@ -239,8 +285,10 @@ pub unsafe extern "C" fn nx_clock_event_end_reason(
     event: *const ClockEvent,
     reason: *mut ClockEndReason,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_end_reason(event, reason) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_end_reason(event, reason) })
+    })
 }
 
 /// # Safety
@@ -266,8 +314,10 @@ pub unsafe extern "C" fn nx_clock_event_restoration_cause(
     event: *const ClockEvent,
     cause: *mut RestorationCause,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_restoration_cause(event, cause) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_restoration_cause(event, cause) })
+    })
 }
 
 /// # Safety
@@ -290,10 +340,12 @@ unsafe fn write_restoration_cause(
 /// `event` is a live reference to an event this library returned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_clock_event_retain(event: *mut ClockEvent) -> *mut ClockEvent {
-    // SAFETY: the header requires a live reference, which `into_shared` or this function made
-    // from an `Arc`. Wrapping it in `ManuallyDrop` leaves the caller's reference in place.
-    let shared = ManuallyDrop::new(unsafe { Arc::from_raw(event.cast_const()) });
-    Arc::into_raw(Arc::clone(&shared)).cast_mut()
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live reference, which `into_shared` or this function made
+        // from an `Arc`. Wrapping it in `ManuallyDrop` leaves the caller's reference in place.
+        let shared = ManuallyDrop::new(unsafe { Arc::from_raw(event.cast_const()) });
+        Arc::into_raw(Arc::clone(&shared)).cast_mut()
+    })
 }
 
 /// # Safety
@@ -301,10 +353,12 @@ pub unsafe extern "C" fn nx_clock_event_retain(event: *mut ClockEvent) -> *mut C
 /// A non-null `event` is a reference this library returned that has not been released.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_clock_event_release(event: *mut ClockEvent) {
-    if event.is_null() {
-        return;
-    }
-    // SAFETY: the header requires an unreleased reference, which `into_shared` or
-    // `nx_clock_event_retain` made from an `Arc`.
-    drop(unsafe { Arc::from_raw(event.cast_const()) });
+    abi::guarded_value(None, || {
+        if event.is_null() {
+            return;
+        }
+        // SAFETY: the header requires an unreleased reference, which `into_shared` or
+        // `nx_clock_event_retain` made from an `Arc`.
+        drop(unsafe { Arc::from_raw(event.cast_const()) });
+    })
 }

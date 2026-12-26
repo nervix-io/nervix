@@ -15,13 +15,16 @@
     )
 )]
 
-use std::{collections::BTreeSet, future::Future, marker::PhantomData, pin::Pin, time::Duration};
+use std::{
+    collections::BTreeSet, future::Future, marker::PhantomData, num::NonZeroUsize, pin::Pin,
+    time::Duration,
+};
 
 use ahash::HashMap;
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use futures_util::{Stream, StreamExt as _};
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{ChargedBytes, CpuSemaphore, Executor, Reservation};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeName, CoordinationIdentity, DomainClockAuthorityRevision,
@@ -29,7 +32,7 @@ use nervix_models::{
 };
 use nervix_primitives::{
     publication::{ArcSwap, ArcSwapOption},
-    sync::{Arc, Notify, StdArc},
+    sync::{Arc, Notify, StdArc, watch},
     time::Instant,
 };
 use rkyv::{
@@ -59,7 +62,7 @@ use crate::{
         StreamLease,
     },
     observation::{ConnectionDirection, RequestAnswer, RequestOutcome, TransportObservations},
-    settings::within,
+    settings::{StreamRequestWait, within},
 };
 
 #[doc(hidden)]
@@ -160,7 +163,7 @@ impl RemoteRequestFailure {
         }
         match error.downcast_ref::<ExecutionError>() {
             Some(ExecutionError::PoolClosed { .. }) => return Self::ExecutionPoolClosed { class },
-            Some(ExecutionError::JobPanicked { .. }) | None => {}
+            None => {}
         }
         Self::InvalidPayload(format!("{error:#}"))
     }
@@ -186,6 +189,7 @@ pub struct RequestContext {
     peer_node_id: ClusterNodeName,
     peer_advertised_host: String,
     peer_process_epoch: u64,
+    wait: Option<StreamRequestWait>,
 }
 
 impl RequestContext {
@@ -203,6 +207,13 @@ impl RequestContext {
         &self.peer_advertised_host
     }
 
+    /// How long the peer lets this request wait for others here, when it named a time. Only a
+    /// stream request names one. Its handler keeps to it, and answers
+    /// [`StreamHandlerError::WaitOver`] when it has nothing to answer with by then.
+    pub fn wait(&self) -> Option<StreamRequestWait> {
+        self.wait
+    }
+
     /// Whether this connection's authenticated process owns the coordination identity.
     pub fn authenticates(&self, identity: &CoordinationIdentity) -> bool {
         identity.coordinator() == &self.peer_node_id
@@ -212,6 +223,13 @@ impl RequestContext {
 
 /// A value that the transport can validate and encode as bounded rkyv. A small message is encoded or
 /// decoded inline, a larger one behind the data-path semaphore.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "every request and every answer between nodes is encoded once and decoded once"
+    )
+)]
 #[doc(hidden)]
 pub trait RkyvMessage: Archive + Sized + Send + 'static {
     fn encode_rkyv(
@@ -349,9 +367,19 @@ pub enum RequestSubquota {
     Progress,
     Admission,
     Cancellation,
-    Terminal,
+    /// The one ordered stream that carries this node's relay acknowledgements to a peer, and its
+    /// replacement while the previous one closes.
+    Acknowledgements,
     /// A branch-table page needed to answer a placement that holds a command stream.
     BranchTable,
+    /// What a partition's owner tells its followers while placements and activity reports that
+    /// wait for it hold command streams.
+    BranchPublication,
+    /// What a partition's owner asks another partition's owner about a moved key while placements
+    /// that wait for that key hold command streams.
+    BranchClaim,
+    /// What a processor's or a materialized relay's unit asks another unit about a moved key.
+    StateClaim,
 }
 
 impl RequestSubquota {
@@ -367,8 +395,11 @@ impl RequestSubquota {
             Self::Progress => 6,
             Self::Admission => 7,
             Self::Cancellation => 8,
-            Self::Terminal => 9,
+            Self::Acknowledgements => 9,
             Self::BranchTable => 10,
+            Self::BranchPublication => 11,
+            Self::BranchClaim => 12,
+            Self::StateClaim => 13,
         }
     }
 }
@@ -404,6 +435,31 @@ impl RequestFitError {
     }
 }
 
+/// Which stream of its peer's connection carries a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestStream {
+    /// One of its own, which the request keeps until it is answered. As many requests of a kind wait
+    /// for an answer as its subquota has streams, and the next one waits for a stream.
+    Own,
+    /// The one that all of this node's requests of the kind to the peer share. It is for a kind whose
+    /// answers wait for something that needs a stream too: on streams of their own, the waiting
+    /// requests could hold every one of them. One task answers the requests of a stream, so a handler
+    /// of such a kind waits for its work rather than doing it.
+    Joint(UnansweredRequests),
+}
+
+/// How many requests of a kind may wait for their answers on the stream they share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnansweredRequests {
+    /// As many as callers ask. It is for a kind whose answer can wait for the answer to another
+    /// request of the kind, which must then reach the peer whatever waits there before it. The peer
+    /// holds a handler for each, so the kind says what bounds its callers.
+    AsManyAsAsked,
+    /// At most this many, and the next caller waits on its own node until one of them is answered.
+    /// It is for a kind for whose answer no other request waits.
+    AtMost(NonZeroUsize),
+}
+
 /// One typed request message and the response type its handler produces.
 pub trait InterconnectRequest: RkyvMessage {
     type Response: RkyvMessage;
@@ -421,6 +477,9 @@ pub trait InterconnectRequest: RkyvMessage {
     /// When the receiving node answers: at once, or once what it would answer changes. A request
     /// whose answer may be held counts apart from the latency of the requests answered at once.
     const ANSWER: RequestAnswer = RequestAnswer::Immediate;
+
+    /// Whether a request has a stream of its own or shares one with the others of its kind.
+    const STREAM: RequestStream = RequestStream::Own;
 
     /// Coordination requests name their issuer so the transport can bind the identity to the
     /// authenticated connection before application code sees the request.
@@ -443,279 +502,8 @@ impl InterconnectRequest for ApplicationHealthProbe {
     const REQUIRES_LIVE_TARGET: bool = false;
 }
 
-/// The application progress one process incarnation has reached for control-plane completion.
-///
-/// Each phase holds the newest revision the incarnation reached in it, and is absent until the
-/// incarnation reaches one. A phase only advances, and a new incarnation starts with every phase
-/// absent, so no incarnation reports progress its predecessor made.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ApplicationProgress {
-    pub identity: ClusterNodeIdentity,
-    /// The authoritative revision the incarnation applied.
-    pub authoritative: Option<u64>,
-    /// The runtime revision the incarnation prepared.
-    pub runtime_prepared: Option<u64>,
-    /// The runtime revision the incarnation made ready.
-    pub runtime_ready: Option<u64>,
-    /// The runtime revision every domain clock of the incarnation matches.
-    pub domain_clock_installed: Option<u64>,
-    /// The newest runtime revision the incarnation failed to prepare, until it prepares that
-    /// revision or a later one.
-    pub runtime_failure: Option<RuntimeApplicationFailure>,
-}
-
-/// A runtime revision one process incarnation failed to prepare, and why.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RuntimeApplicationFailure {
-    pub revision: u64,
-    /// The failing incarnation's own description of the failure, because the application ran
-    /// inside that incarnation. It names the domain and the entities, never the records they
-    /// carry.
-    pub reason: String,
-}
-
-/// One phase of [`ApplicationProgress`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApplicationProgressPhase {
-    Authoritative,
-    RuntimePrepared,
-    RuntimeReady,
-    DomainClockInstalled,
-}
-
-impl ApplicationProgress {
-    /// The progress of an incarnation that has reached no phase.
-    pub const fn new(identity: ClusterNodeIdentity) -> Self {
-        Self {
-            identity,
-            authoritative: None,
-            runtime_prepared: None,
-            runtime_ready: None,
-            domain_clock_installed: None,
-            runtime_failure: None,
-        }
-    }
-
-    /// The newest revision the incarnation reached in `phase`, absent until it reached one.
-    pub const fn reached(&self, phase: ApplicationProgressPhase) -> Option<u64> {
-        match phase {
-            ApplicationProgressPhase::Authoritative => self.authoritative,
-            ApplicationProgressPhase::RuntimePrepared => self.runtime_prepared,
-            ApplicationProgressPhase::RuntimeReady => self.runtime_ready,
-            ApplicationProgressPhase::DomainClockInstalled => self.domain_clock_installed,
-        }
-    }
-
-    /// Records that the incarnation reached `revision` in `phase`, and answers whether that
-    /// advanced the phase. A revision at or before the one already reached changes nothing.
-    pub fn advance(&mut self, phase: ApplicationProgressPhase, revision: u64) -> bool {
-        let reached = match phase {
-            ApplicationProgressPhase::Authoritative => &mut self.authoritative,
-            ApplicationProgressPhase::RuntimePrepared => &mut self.runtime_prepared,
-            ApplicationProgressPhase::RuntimeReady => &mut self.runtime_ready,
-            ApplicationProgressPhase::DomainClockInstalled => &mut self.domain_clock_installed,
-        };
-        if let Some(current) = *reached
-            && current >= revision
-        {
-            return false;
-        }
-        *reached = Some(revision);
-        if let ApplicationProgressPhase::RuntimePrepared = phase
-            && let Some(failure) = &self.runtime_failure
-            && failure.revision <= revision
-        {
-            // Preparing the failed revision, or a later one, ends that failure.
-            self.runtime_failure = None;
-        }
-        true
-    }
-
-    /// Records that the incarnation failed to prepare runtime revision `revision` for `reason`,
-    /// and answers whether that changed the progress. A failure of a revision the incarnation
-    /// prepared since, or of one before the failure it already reports, changes nothing.
-    pub fn fail_runtime(&mut self, revision: u64, reason: String) -> bool {
-        if let Some(prepared) = self.runtime_prepared
-            && prepared >= revision
-        {
-            return false;
-        }
-        if let Some(failure) = &self.runtime_failure
-            && (failure.revision > revision
-                || (failure.revision == revision && failure.reason == reason))
-        {
-            return false;
-        }
-        self.runtime_failure = Some(RuntimeApplicationFailure { revision, reason });
-        true
-    }
-
-    /// The runtime revision the incarnation failed to prepare and has not prepared since.
-    pub const fn runtime_failure(&self) -> Option<&RuntimeApplicationFailure> {
-        self.runtime_failure.as_ref()
-    }
-
-    /// Takes every phase `report`, a later report of the same incarnation, reached beyond this
-    /// progress, and answers whether any phase advanced. A report that arrives late moves no
-    /// phase back.
-    pub fn absorb(&mut self, report: &Self) -> bool {
-        let mut advanced = false;
-        for phase in [
-            ApplicationProgressPhase::Authoritative,
-            ApplicationProgressPhase::RuntimePrepared,
-            ApplicationProgressPhase::RuntimeReady,
-            ApplicationProgressPhase::DomainClockInstalled,
-        ] {
-            let Some(revision) = report.reached(phase) else {
-                continue;
-            };
-            if self.advance(phase, revision) {
-                advanced = true;
-            }
-        }
-        if let Some(failure) = &report.runtime_failure
-            && self.fail_runtime(failure.revision, failure.reason.clone())
-        {
-            advanced = true;
-        }
-        advanced
-    }
-}
-
-/// Requests the application progress record of the incarnation one authenticated node runs, once
-/// that record differs from the one the asker holds.
-///
-/// The node answers at once when its record already differs from `held`, and otherwise holds the
-/// request until its record changes: a phase advances or a runtime failure is recorded. An asker
-/// follows an incarnation by asking again after every answer, naming the record it was answered.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ApplicationRevisionRequest {
-    /// The record the asker holds for the incarnation the node runs, absent when it holds none.
-    pub held: Option<ApplicationProgress>,
-}
-
-impl InterconnectRequest for ApplicationRevisionRequest {
-    type Response = ApplicationProgress;
-
-    const NAME: &'static str = "application_revision";
-    const CLASS: PoolClass = PoolClass::Management;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Progress;
-    const ANSWER: RequestAnswer = RequestAnswer::Held;
-}
-
-/// One process incarnation's application progress, reported to the Raft leader it observes.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ApplicationProgressReport {
-    pub progress: ApplicationProgress,
-    /// The leader the reporting incarnation addressed.
-    pub leader: ClusterNodeName,
-    /// The Raft term in which the reporting incarnation observed that leader.
-    pub term: u64,
-}
-
-/// What a node did with an application progress report.
-#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub enum ApplicationProgressReceipt {
-    /// The node leads the addressed term and holds the report.
-    Accepted,
-    /// The node does not lead the addressed term, so it holds nothing.
-    NotLeader,
-    /// The report names another node than the one that sent it, so the node holds nothing.
-    ForeignReporter,
-}
-
-impl InterconnectRequest for ApplicationProgressReport {
-    type Response = ApplicationProgressReceipt;
-
-    const NAME: &'static str = "application_progress";
-    const CLASS: PoolClass = PoolClass::Management;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Progress;
-}
-
-/// The live process incarnations a leader currently requires for command completion, and the
-/// application progress it holds for them.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ApplicationCompletionPeersResponse {
-    pub leader: ClusterNodeIdentity,
-    pub term: u64,
-    pub peers: Vec<ClusterNodeIdentity>,
-    /// The leader's own progress and the latest progress each other peer reported to it. A peer
-    /// that has reported nothing to this leader has no entry.
-    pub progress: Vec<ApplicationProgress>,
-}
-
-/// Requests the effective application-health view of the leader of `term`, once that view differs
-/// from the one the asking follower holds. A follower must fence the response against its Raft
-/// leader and term before using it for a completion barrier.
-///
-/// A node that leads `term` answers its view when that view differs from `held`, and otherwise
-/// holds the request until its participants or the progress it holds for them change. It answers
-/// nothing once it observes `term`, or a later term, without leading it. A node that has not
-/// observed `term` yet holds the request until it does, since a follower learns of a leader only
-/// from that leader, which may lead before it observes that it does.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ApplicationCompletionPeersRequest {
-    /// The Raft term in which the asking follower observes this node leading.
-    pub term: u64,
-    /// The view the asking follower holds from this leader, absent when it holds none.
-    pub held: Option<ApplicationCompletionPeersResponse>,
-}
-
-impl InterconnectRequest for ApplicationCompletionPeersRequest {
-    type Response = Option<ApplicationCompletionPeersResponse>;
-
-    const NAME: &'static str = "application_completion_peers";
-    const CLASS: PoolClass = PoolClass::Management;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Progress;
-    const ANSWER: RequestAnswer = RequestAnswer::Held;
-}
-
-/// Where one process incarnation's HTTPS listener stands against a requested runtime revision.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub enum HttpsListenerInstallation {
-    /// The listener has not yet installed the TLS VHOSTs of the requested revision or a later one.
-    Pending,
-    /// The listener serves the TLS VHOSTs of `revision`, which is at or after the requested one.
-    Installed { revision: u64 },
-    /// The TLS VHOSTs of `revision`, at or after the requested one, could not be installed, so the
-    /// listener still presents the certificates it presented before. The reason names the VHOST
-    /// and the resource version, never the contents of their files.
-    Failed { revision: u64, reason: String },
-}
-
-impl HttpsListenerInstallation {
-    /// The runtime revision an installation attempt was made for, absent while one is pending.
-    pub const fn revision(&self) -> Option<u64> {
-        match self {
-            Self::Pending => None,
-            Self::Installed { revision } | Self::Failed { revision, .. } => Some(*revision),
-        }
-    }
-}
-
-/// The HTTPS listener installation one process incarnation reports.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HttpsListenerInstallationResponse {
-    pub identity: ClusterNodeIdentity,
-    pub installation: HttpsListenerInstallation,
-}
-
-/// Asks one authenticated node whether its HTTPS listener installed the TLS VHOSTs of a runtime
-/// revision.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HttpsListenerInstallationRequest {
-    pub revision: u64,
-}
-
-impl InterconnectRequest for HttpsListenerInstallationRequest {
-    type Response = HttpsListenerInstallationResponse;
-
-    const NAME: &'static str = "https_listener_installation";
-    const CLASS: PoolClass = PoolClass::Management;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Progress;
-}
-
-/// Opens progress delivery after this receiver installed the addressed clock authority.
+/// Opens progress delivery after this receiver installed the addressed clock authority. A receiver
+/// sends each request once; only a failure on the way sends it again.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DomainClockAttachRequest {
     pub domain_id: DomainName,
@@ -726,13 +514,23 @@ pub struct DomainClockAttachRequest {
     pub authority: ClusterNodeIdentity,
 }
 
-/// The addressed authority's evaluation of one receiver attachment.
+/// The addressed authority's answer to one receiver attachment. Every answer but `Registered` is
+/// final for the request, and `Registered` asks nothing more of the receiver either.
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DomainClockAttachReceipt {
+    /// The authority delivers the addressed clock's progress to the receiver.
     Accepted,
+    /// The request names a revision the authority has not installed yet. The authority keeps it
+    /// and accepts it once it installs that revision with the addressed clock; the first progress
+    /// is the receiver's confirmation.
+    Registered,
+    /// The request names another node than the authenticated sender.
     ForeignTarget,
-    UnavailableTarget,
+    /// A newer run of the receiver's node is attached or kept.
+    SupersededTarget,
+    /// The authority does not hold, or no longer holds, the addressed authority fence.
     SupersededAuthority,
+    /// The installed revision precedes the one the authority requires.
     StaleRevision,
 }
 
@@ -768,17 +566,24 @@ pub trait InterconnectDuplexRequest: RkyvMessage {
     const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
     /// How long opening the stream may take. It is not a bound on the stream's lifetime.
     const SETUP_DEADLINE: crate::DuplexSetupDeadline;
+    /// Whether membership must list the target live. Its opening ends when the target leaves.
     const REQUIRES_LIVE_TARGET: bool = true;
 }
 
 /// A typed request whose response is an incrementally flow-controlled byte stream.
+///
+/// Answering one only reads what the peer holds. A requester whose connection was lost cannot tell
+/// how much of its request the peer took, so it may ask for the whole stream again, as
+/// [`crate::Transport::retry_stream`] does. A request whose answer has an effect at the peer is a
+/// duplex stream.
 pub trait InterconnectStreamRequest: RkyvMessage {
     const NAME: &'static str;
     const CLASS: PoolClass = PoolClass::Bulk;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
+    /// Whether membership must list the target live. Its opening ends when the target leaves.
     const REQUIRES_LIVE_TARGET: bool = true;
-    /// A bulk request whose opening waits for a receiver slot before the producer is called.
-    /// An opening that requires a live target stops waiting if the target leaves.
+    /// Whether the opening of a bulk request waits for a receiver slot before the producer is
+    /// called.
     const WAIT_FOR_INBOUND_SLOT: bool = false;
 
     /// Bind a coordinated stream to the authenticated peer process before its handler runs.
@@ -793,6 +598,9 @@ pub enum StreamHandlerError {
     Failed { message: String },
     #[error("the producer's described state changed before the transfer opened")]
     PreconditionChanged,
+    /// The time the request's sender lets it wait is over, and there is nothing to answer it with.
+    #[error("the request has waited as long as its sender allows, and nothing answers it")]
+    WaitOver,
 }
 
 impl StreamHandlerError {
@@ -916,6 +724,17 @@ pub enum RequestError {
         request: &'static str,
         reason: String,
     },
+    /// The connection under a one-way stream was lost while the stream opened or arrived. The
+    /// stream is incomplete, and it can be requested again, from its start, over another
+    /// connection.
+    #[error(
+        "the connection to node '{node}' was lost before its streamed response for '{request}' \
+         was complete"
+    )]
+    StreamConnectionLost {
+        node: ClusterNodeName,
+        request: &'static str,
+    },
     #[error("the producer's described state changed while opening '{request}' on node '{node}'")]
     StreamPreconditionChanged {
         node: ClusterNodeName,
@@ -989,12 +808,37 @@ impl RequestError {
         if cause.downcast_ref::<StreamPreconditionRefusal>().is_some() {
             return cause.change_context(Self::StreamPreconditionChanged { node, request });
         }
+        if let Some(super::TransportError::DeadlinePassed { deadline, .. }) =
+            cause.downcast_ref::<super::TransportError>()
+        {
+            let deadline = *deadline;
+            return cause.change_context(Self::DeadlinePassed {
+                node,
+                request,
+                deadline,
+            });
+        }
         let reason = cause.to_string();
         cause.change_context(Self::Stream {
             node,
             request,
             reason,
         })
+    }
+
+    /// The request failure a transport failure means for a one-way stream that opens or arrives:
+    /// the loss of its connection, or what [`Self::stream_with_cause`] makes of any other failure.
+    /// The opening of a duplex stream can have an effect at the peer, so a duplex stream never
+    /// takes this path: its caller decides what a lost connection means.
+    pub(crate) fn one_way_stream_with_cause(
+        cause: Report<super::TransportError>,
+        node: ClusterNodeName,
+        request: &'static str,
+    ) -> Report<Self> {
+        if cause.current_context().is_connection_loss() {
+            return cause.change_context(Self::StreamConnectionLost { node, request });
+        }
+        Self::stream_with_cause(cause, node, request)
     }
 
     /// A changed stream precondition may be retried only within its original opening deadline.
@@ -1017,6 +861,7 @@ impl RequestError {
             | Self::Transport { .. }
             | Self::ResponseMismatch { .. }
             | Self::Stream { .. }
+            | Self::StreamConnectionLost { .. }
             | Self::StreamPreconditionChanged { .. }
             | Self::StreamLengthMismatch { .. } => false,
             Self::StreamChunkBound { .. } => false,
@@ -1109,6 +954,9 @@ pub(crate) struct RequestState {
     /// target counts as live so bootstrap discovery can reach its peers.
     live_nodes: ArcSwapOption<BTreeSet<ClusterNodeName>>,
     membership_changed: Notify,
+    /// Counts the live memberships that list a node the one before them did not. Discovery
+    /// publishes a membership with every round of its probes, and most of them bring nobody back.
+    member_returns: watch::Sender<u64>,
     /// The admission of the requests this node sends.
     outbound: Arc<RequestAdmissions>,
     /// The admission of the requests this node serves.
@@ -1123,13 +971,16 @@ fn subquota_belongs_to_class(subquota: RequestSubquota, class: PoolClass) -> boo
         RequestSubquota::Shared => true,
         RequestSubquota::Append => class == PoolClass::Replication,
         RequestSubquota::Resource | RequestSubquota::Snapshot => class == PoolClass::Bulk,
-        RequestSubquota::BranchTable => class == PoolClass::Commands,
+        RequestSubquota::BranchTable
+        | RequestSubquota::BranchPublication
+        | RequestSubquota::BranchClaim
+        | RequestSubquota::StateClaim => class == PoolClass::Commands,
         RequestSubquota::Discovery
         | RequestSubquota::Liveness
         | RequestSubquota::Progress
         | RequestSubquota::Admission
         | RequestSubquota::Cancellation
-        | RequestSubquota::Terminal => class == PoolClass::Management,
+        | RequestSubquota::Acknowledgements => class == PoolClass::Management,
     }
 }
 
@@ -1139,6 +990,7 @@ impl RequestState {
             handlers: ArcSwap::from_pointee(HandlerTable::default()),
             live_nodes: ArcSwapOption::empty(),
             membership_changed: Notify::new(),
+            member_returns: watch::channel(0).0,
             outbound: Arc::new(RequestAdmissions::new()),
             inbound: Arc::new(RequestAdmissions::new()),
             observations,
@@ -1198,15 +1050,19 @@ pub(crate) enum StreamOpeningFailure {
         kind: RemoteOperationFailureKind,
         report: Report<StreamHandlerError>,
     },
+    /// The time the request's sender lets it wait is over, and there is nothing to answer it with.
+    #[error("the request has waited as long as its sender allows, and nothing answers it")]
+    WaitOver,
 }
 
 impl StreamOpeningFailure {
     fn handler(error: Report<StreamHandlerError>) -> Self {
-        if matches!(
-            error.current_context(),
-            StreamHandlerError::PreconditionChanged
-        ) {
-            return Self::Request(RemoteRequestFailure::PreconditionChanged);
+        match error.current_context() {
+            StreamHandlerError::PreconditionChanged => {
+                return Self::Request(RemoteRequestFailure::PreconditionChanged);
+            }
+            StreamHandlerError::WaitOver => return Self::WaitOver,
+            StreamHandlerError::Failed { .. } => {}
         }
         match error.downcast_ref::<RemoteOperationFailure>() {
             Some(failure) => Self::Operation {
@@ -1356,9 +1212,14 @@ where
     ) -> StreamHandlerFuture {
         let handler = self.handler.clone();
         Box::pin(async move {
-            let (request, request_reservation) = M::decode_rkyv(executor, M::CLASS, payload)
-                .await
-                .map_err(|error| RemoteRequestFailure::decode(error, M::CLASS))?;
+            let waits_until = context.wait().map(StreamRequestWait::deadline);
+            let decoding = M::decode_rkyv(executor, M::CLASS, payload);
+            let (request, request_reservation) = match within(waits_until, decoding).await {
+                Ok(decoded) => {
+                    decoded.map_err(|error| RemoteRequestFailure::decode(error, M::CLASS))?
+                }
+                Err(_) => return Err(StreamOpeningFailure::WaitOver),
+            };
             // The handler owns the request from here, and its own work takes charges of this
             // class, so the request's charge is given back before it runs: no handler waits for
             // room behind the request it serves. The connection's stream places bound it meanwhile.
@@ -1584,6 +1445,7 @@ impl RequestState {
                     peer_node_id,
                     peer_advertised_host,
                     peer_process_epoch,
+                    wait: None,
                 },
                 request.payload,
                 frames,
@@ -1601,6 +1463,7 @@ impl RequestState {
         peer_node_id: ClusterNodeName,
         peer_advertised_host: String,
         peer_process_epoch: u64,
+        wait: Option<StreamRequestWait>,
         request: RequestEnvelope,
     ) -> Result<HandledByteStream, StreamOpeningFailure> {
         let handler = self
@@ -1639,6 +1502,7 @@ impl RequestState {
                     peer_node_id,
                     peer_advertised_host,
                     peer_process_epoch,
+                    wait,
                 },
                 request.payload,
             )
@@ -1684,6 +1548,7 @@ impl RequestState {
                             peer_node_id,
                             peer_advertised_host,
                             peer_process_epoch,
+                            wait: None,
                         },
                         request.payload,
                     )
@@ -1735,7 +1600,23 @@ impl RequestState {
                 }
             }
         }
+        if !returned.is_empty() {
+            // The membership published above lists the nodes already, so whoever this wakes finds
+            // them live.
+            self.member_returns.send_modify(|returns| {
+                *returns = returns
+                    .checked_add(1)
+                    .assured("discovery publishes fewer than 2^64 live memberships");
+            });
+        }
         returned
+    }
+
+    /// Subscribes to the live memberships that list a node the one before them did not.
+    fn subscribe_member_returns(&self) -> MemberReturns {
+        MemberReturns {
+            subscription: self.member_returns.subscribe(),
+        }
     }
 
     pub(crate) async fn target_left(&self, node: &ClusterNodeName) {
@@ -1769,6 +1650,24 @@ impl RequestState {
     pub(crate) fn shutdown(&self) {
         self.release_handlers();
         self.membership_changed.notify_waiters();
+    }
+}
+
+/// A subscription to the members that return: it wakes when its transport is given a live
+/// membership that lists a node the one before it did not, a node that joins for the first time
+/// included. The first membership a transport is given returns nobody.
+pub struct MemberReturns {
+    subscription: watch::Receiver<u64>,
+}
+
+impl MemberReturns {
+    /// Resolves once a member returned after the subscription was taken or last resolved, and
+    /// never once the transport is gone. Returns that came together resolve it once, and membership
+    /// lists each of those members as live by then, unless it left again.
+    pub async fn returned(&mut self) {
+        if self.subscription.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -1855,27 +1754,56 @@ impl Transport {
         Ok(receiver)
     }
 
-    async fn open_frame_stream<M>(
+    async fn open_frame_stream<M: InterconnectDuplexRequest>(
         &self,
         node: &ClusterNodeName,
         message: M,
         end_with_opening: bool,
-    ) -> Result<(DuplexSender<M>, DuplexReceiver<M>), Report<RequestError>>
-    where
-        M: InterconnectDuplexRequest,
-    {
+    ) -> Result<(DuplexSender<M>, DuplexReceiver<M>), Report<RequestError>> {
+        let opening = self.open_admitted_frame_stream(node, message, end_with_opening);
+        self.open_while_target_lives(node, M::NAME, M::REQUIRES_LIVE_TARGET, opening)
+            .await
+    }
+
+    /// Opens a stream to `node` for `request` through `opening`, which waits for a connection, a
+    /// stream on it and the peer's acceptance however long they take. A request that requires a
+    /// live target ends when its target leaves, since nothing else ends a wait for a connection to
+    /// a member that is gone.
+    async fn open_while_target_lives<T>(
+        &self,
+        node: &ClusterNodeName,
+        request: &'static str,
+        requires_live_target: bool,
+        opening: impl Future<Output = Result<T, Report<RequestError>>>,
+    ) -> Result<T, Report<RequestError>> {
         if self.inner.is_shutting_down() {
             return Err(Report::new(RequestError::ShuttingDown {
                 node: node.clone(),
-                request: M::NAME,
+                request,
             }));
         }
-        if M::REQUIRES_LIVE_TARGET && !self.inner.requests().target_is_live(node) {
-            return Err(Report::new(RequestError::TargetLeft {
+        let left = || {
+            Report::new(RequestError::TargetLeft {
                 node: node.clone(),
-                request: M::NAME,
-            }));
+                request,
+            })
+        };
+        if requires_live_target && !self.target_is_live(node) {
+            return Err(left());
         }
+        nervix_primitives::select! {
+            biased;
+            result = opening => result,
+            () = self.target_left(node), if requires_live_target => Err(left()),
+        }
+    }
+
+    async fn open_admitted_frame_stream<M: InterconnectDuplexRequest>(
+        &self,
+        node: &ClusterNodeName,
+        message: M,
+        end_with_opening: bool,
+    ) -> Result<(DuplexSender<M>, DuplexReceiver<M>), Report<RequestError>> {
         let admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
         let EncodedMessage {
             bytes: payload,
@@ -1938,6 +1866,12 @@ impl Transport {
         self.inner.requests().target_returned(node).await;
     }
 
+    /// Subscribes to the members that return, whichever they are. Subscribe before reading what a
+    /// return changes, so one that comes in between counts.
+    pub fn subscribe_member_returns(&self) -> MemberReturns {
+        self.inner.requests().subscribe_member_returns()
+    }
+
     /// The process epoch of `node`'s run that this transport's relay protocol is bound to: the run
     /// its latest connection with the node authenticated. `None` before any connection bound one,
     /// and once membership removed the node.
@@ -1993,6 +1927,12 @@ impl Transport {
         M: InterconnectRequest
             + for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RkyvError>>,
     {
+        const {
+            assert!(
+                matches!(M::STREAM, RequestStream::Own),
+                "this measures the body of a stream that carries one request"
+            );
+        }
         let executor = self.inner.executor();
         let payload = rkyv::to_bytes::<RkyvError>(message)
             .map_err(|error| RequestFitError::archive(error, M::NAME))?
@@ -2057,7 +1997,7 @@ impl Transport {
         self.inner
             .lease(node, M::CLASS, M::SUBQUOTA, deadline)
             .await
-            .map_err(|error| RequestError::stream_with_cause(error, node.clone(), M::NAME))
+            .map_err(|error| RequestError::one_way_stream_with_cause(error, node.clone(), M::NAME))
     }
 
     /// Open a typed request's response stream and wait for it for as long as its peer and
@@ -2070,94 +2010,95 @@ impl Transport {
     where
         M: InterconnectStreamRequest,
     {
-        self.open_request_stream(node, message, None).await
+        self.open_request_stream(node, None, || message).await
     }
 
-    /// Open the same admitted stream, ending the opening at `deadline`, the deadline its caller
-    /// names and says the kind of.
-    pub async fn request_stream_by<M>(
+    /// Open the response stream of a request that waits for others no longer than `waits_until`,
+    /// the deadline its caller names and says the kind of.
+    ///
+    /// Until then the request may wait on this node, for a stream, its receive window and room to
+    /// encode it, and on its receiver, for room to read it and for whatever its handler waits for.
+    /// The request carries what is left of that time, and the opening ends as past its deadline once
+    /// it is over and nothing answers the request. `message` is built when the stream is leased, so
+    /// it can name what is left of other times too.
+    ///
+    /// A receiver that works on the request, or has something to answer it with, is not cut off.
+    /// Its answer is waited for as long as the peer and its connection live, like that of
+    /// [`Self::request_stream`].
+    pub async fn request_stream_waiting_until<M>(
         &self,
         node: &ClusterNodeName,
-        message: M,
-        deadline: crate::ExchangeDeadline,
+        waits_until: crate::ExchangeDeadline,
+        message: impl FnOnce() -> M,
     ) -> Result<super::IncomingByteStream, Report<RequestError>>
     where
         M: InterconnectStreamRequest,
     {
-        self.open_request_stream(node, message, Some(deadline))
+        const {
+            assert!(
+                !M::WAIT_FOR_INBOUND_SLOT,
+                "a receiver counts a request's time only once it has a slot for the request, so a \
+                 request that waits for a slot names none"
+            );
+        }
+        self.open_request_stream(node, Some(waits_until), message)
             .await
     }
 
-    async fn open_request_stream<M>(
+    async fn open_request_stream<M: InterconnectStreamRequest>(
         &self,
         node: &ClusterNodeName,
-        message: M,
-        deadline: Option<crate::ExchangeDeadline>,
-    ) -> Result<super::IncomingByteStream, Report<RequestError>>
-    where
-        M: InterconnectStreamRequest,
-    {
-        if self.inner.is_shutting_down() {
-            return Err(Report::new(RequestError::ShuttingDown {
-                node: node.clone(),
-                request: M::NAME,
-            }));
-        }
-        if M::REQUIRES_LIVE_TARGET && !self.inner.requests().target_is_live(node) {
-            return Err(Report::new(RequestError::TargetLeft {
-                node: node.clone(),
-                request: M::NAME,
-            }));
-        }
-        let opening = self.open_admitted_byte_stream(node, message, deadline);
-        if M::WAIT_FOR_INBOUND_SLOT && M::REQUIRES_LIVE_TARGET {
-            nervix_primitives::select! {
-                biased;
-                result = opening => result,
-                () = self.target_left(node) => Err(Report::new(RequestError::TargetLeft {
-                    node: node.clone(),
-                    request: M::NAME,
-                })),
-            }
-        } else {
-            opening.await
-        }
+        waits_until: Option<crate::ExchangeDeadline>,
+        message: impl FnOnce() -> M,
+    ) -> Result<super::IncomingByteStream, Report<RequestError>> {
+        let opening = self.open_admitted_byte_stream(node, waits_until, message);
+        self.open_while_target_lives(node, M::NAME, M::REQUIRES_LIVE_TARGET, opening)
+            .await
     }
 
     async fn open_admitted_byte_stream<M: InterconnectStreamRequest>(
         &self,
         node: &ClusterNodeName,
-        message: M,
-        deadline: Option<crate::ExchangeDeadline>,
+        waits_until: Option<crate::ExchangeDeadline>,
+        message: impl FnOnce() -> M,
     ) -> Result<super::IncomingByteStream, Report<RequestError>> {
         let admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
         // The payload's copy goes uncharged while the envelope's encoding waits for room, so the
         // request leases its stream before it encodes its payload: the streams of its class and
         // kind on the peer's connection bound that copy, and a request finding them all held waits
         // for one until its deadline.
-        let lease = self.lease_byte_stream::<M>(node, deadline).await?;
-        let (payload, payload_reservation) = message
-            .encode_rkyv(
-                self.inner.executor().clone(),
-                M::CLASS,
-                M::CLASS.payload_limit(self.inner.executor()),
-            )
-            .await
-            .map_err(|error| error.change_context(RequestError::Encode { request: M::NAME }))?;
-        let request = StreamRequestEnvelope {
-            receive: self.inner.local_receive_bounds(),
-            request: RequestEnvelope {
-                class: M::CLASS,
-                request: M::NAME.to_string(),
-                payload,
-            },
+        let lease = self.lease_byte_stream::<M>(node, waits_until).await?;
+        let executor = self.inner.executor();
+        let encoding = async {
+            let (payload, payload_reservation) = message()
+                .encode_rkyv(executor.clone(), M::CLASS, M::CLASS.payload_limit(executor))
+                .await?;
+            let request = StreamRequestEnvelope {
+                receive: self.inner.local_receive_bounds(),
+                request: RequestEnvelope {
+                    class: M::CLASS,
+                    request: M::NAME.to_string(),
+                    payload,
+                },
+            };
+            // The envelope's encoding copies the payload, whose charge is given back first so the
+            // encoding never waits for room while holding it.
+            drop(payload_reservation);
+            wire::encode_stream_request(executor, request).await
         };
-        // The envelope's encoding copies the payload, whose charge is given back first so the
-        // encoding never waits for room while holding it.
-        drop(payload_reservation);
-        let body = wire::encode_stream_request(self.inner.executor(), request)
-            .await
-            .map_err(|error| error.change_context(RequestError::Encode { request: M::NAME }))?;
+        // Nothing has been sent yet, so the request gives up its wait for room as it gives up its
+        // wait for a stream.
+        let body = match within(waits_until, encoding).await {
+            Ok(encoded) => encoded
+                .map_err(|error| error.change_context(RequestError::Encode { request: M::NAME }))?,
+            Err(deadline) => {
+                return Err(Report::new(RequestError::DeadlinePassed {
+                    node: node.clone(),
+                    request: M::NAME,
+                    deadline,
+                }));
+            }
+        };
         self.inner
             .open_byte_stream(
                 node,
@@ -2165,14 +2106,14 @@ impl Transport {
                     class: M::CLASS,
                     name: M::NAME,
                     body,
-                    deadline,
                     admission,
                     lease,
                     wait_for_inbound_slot: M::WAIT_FOR_INBOUND_SLOT,
+                    waits_until,
                 },
             )
             .await
-            .map_err(|error| RequestError::stream_with_cause(error, node.clone(), M::NAME))
+            .map_err(|error| RequestError::one_way_stream_with_cause(error, node.clone(), M::NAME))
     }
 
     /// Send one typed request that also ends at `deadline`, the deadline its caller names and says
@@ -2214,6 +2155,14 @@ impl Transport {
         M: InterconnectRequest,
         F: PeerProcessFence,
     {
+        const {
+            assert!(
+                matches!(M::STREAM, RequestStream::Own)
+                    || !(M::CAPACITY_NOTICE || F::NAMES_PROCESS),
+                "a joint stream holds no capacity refusal open and outlives any one request, so \
+                 it is not bound to the process a single request names"
+            );
+        }
         if self.inner.is_shutting_down() {
             return Err(Report::new(RequestError::ShuttingDown {
                 node: node.clone(),
@@ -2229,6 +2178,9 @@ impl Transport {
         let operation = async {
             // Counted in flight until the request resolves.
             let _admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
+            if let RequestStream::Joint(unanswered) = M::STREAM {
+                return self.inner.request_jointly(node, message, unanswered).await;
+            }
             // The payload's copy goes uncharged while the envelope's encoding waits for room, and so
             // does the answer's payload while its typed decoding waits. The request therefore
             // leases its stream before it encodes its payload and keeps it until its answer is
@@ -2442,138 +2394,12 @@ mod clock_attachment_properties;
 mod progress_properties;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_checks;
+#[cfg(test)]
+mod stream_request_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stream_precondition_refusals_are_marked_and_retain_their_transport_cause() {
-        let node = ClusterNodeName::parse("owner").assured("the fixture node name is valid");
-        let refused = Report::new(TransportError::RemoteRejected {
-            status: http::StatusCode::PRECONDITION_FAILED.as_u16(),
-            message: "the producer's precondition changed".to_owned(),
-        });
-        let refused = StreamPreconditionRefusal::attach(refused);
-        let error = RequestError::stream_with_cause(refused, node.clone(), "fetch_state_snapshot");
-        assert!(error.current_context().is_stream_precondition_change());
-        assert!(error.contains::<TransportError>());
-        assert!(!error.current_context().is_capacity_exhaustion());
-
-        for status in [
-            http::StatusCode::BAD_REQUEST,
-            http::StatusCode::SERVICE_UNAVAILABLE,
-        ] {
-            let refused = Report::new(TransportError::RemoteRejected {
-                status: status.as_u16(),
-                message: "the producer's precondition changed".to_owned(),
-            });
-            let refused = StreamPreconditionRefusal::attach(refused);
-            let error =
-                RequestError::stream_with_cause(refused, node.clone(), "fetch_state_snapshot");
-            assert!(matches!(
-                error.current_context(),
-                RequestError::Stream { .. }
-            ));
-            assert!(!error.current_context().is_stream_precondition_change());
-        }
-    }
-
-    #[derive(Debug, Archive, Serialize, Deserialize)]
-    struct BulkDecodeRequest {
-        payload: Vec<u8>,
-    }
-
-    impl InterconnectStreamRequest for BulkDecodeRequest {
-        const NAME: &'static str = "test_bulk_decode";
-        const CLASS: PoolClass = PoolClass::Bulk;
-        const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
-    }
-
-    /// A stream request whose class has no room to decode it now waits for room instead of being
-    /// refused, reaches its handler once room frees, and has given its own charge back by then.
-    #[nervix_primitives::test]
-    async fn a_stream_request_a_full_class_cannot_decode_now_waits_and_reaches_its_handler() {
-        use futures_util::FutureExt as _;
-        use nervix_primitives::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-        let executor = Executor::default();
-        let payload = rkyv::to_bytes::<RkyvError>(&BulkDecodeRequest {
-            payload: vec![7; 1024],
-        })
-        .assured("the current request serializes")
-        .to_vec();
-        let held = executor
-            .try_reserve(
-                nervix_execution::MemoryClass::Bulk,
-                executor
-                    .memory(nervix_execution::MemoryClass::Bulk)
-                    .capacity_bytes,
-            )
-            .assured("the fixture occupies the untouched bulk class");
-        let reached = Arc::new(AtomicBool::new(false));
-        let reserved_in_handler = Arc::new(AtomicU64::new(u64::MAX));
-        let handler = TypedStreamHandler::<BulkDecodeRequest, _> {
-            handler: Arc::new({
-                let reached = Arc::clone(&reached);
-                let reserved_in_handler = Arc::clone(&reserved_in_handler);
-                let executor = executor.clone();
-                move |_context, _request| {
-                    reached.store(true, Ordering::Release);
-                    reserved_in_handler.store(
-                        executor
-                            .memory(nervix_execution::MemoryClass::Bulk)
-                            .reserved_bytes,
-                        Ordering::Release,
-                    );
-                    async {
-                        Err(Report::new(StreamHandlerError::new(
-                            "the test's handler ran",
-                        )))
-                    }
-                }
-            }),
-            request: PhantomData,
-        };
-        let node = ClusterNodeName::parse("node-b").assured("the fixture node name is valid");
-        let mut handling = Box::pin(handler.handle(
-            executor.clone(),
-            RequestContext {
-                peer_node_id: node,
-                peer_advertised_host: "node-b".to_owned(),
-                peer_process_epoch: 1,
-            },
-            payload,
-        ));
-        assert!(
-            handling.as_mut().now_or_never().is_none(),
-            "a full class holds the request's decoding back instead of refusing it"
-        );
-        assert!(!reached.load(Ordering::Acquire));
-        drop(held);
-        let outcome = nervix_primitives::time::timeout(Duration::from_secs(30), handling)
-            .await
-            .assured("the request is decoded once its class has room");
-        assert!(
-            outcome.is_err(),
-            "the test's handler answers with its own error"
-        );
-        assert!(
-            reached.load(Ordering::Acquire),
-            "the request reaches its handler once its class has room"
-        );
-        assert_eq!(
-            reserved_in_handler.load(Ordering::Acquire),
-            0,
-            "the request's charge is given back before its handler runs"
-        );
-        assert_eq!(
-            executor
-                .memory(nervix_execution::MemoryClass::Bulk)
-                .reserved_bytes,
-            0
-        );
-    }
 
     #[test]
     fn application_health_probe_uses_reserved_management_capacity_and_returns_identity() {
@@ -2587,175 +2413,6 @@ mod tests {
         assert_eq!(ApplicationHealthProbe::NAME, "application_health_probe");
         assert_eq!(ApplicationHealthProbe::CLASS, PoolClass::Management);
         assert_eq!(ApplicationHealthProbe::SUBQUOTA, RequestSubquota::Liveness);
-    }
-
-    #[test]
-    fn https_listener_installation_uses_reserved_management_progress_capacity() {
-        fn assert_installation_response<M>()
-        where
-            M: InterconnectRequest<Response = HttpsListenerInstallationResponse>,
-        {
-        }
-
-        assert_installation_response::<HttpsListenerInstallationRequest>();
-        assert_eq!(
-            HttpsListenerInstallationRequest::NAME,
-            "https_listener_installation"
-        );
-        assert_eq!(
-            HttpsListenerInstallationRequest::CLASS,
-            PoolClass::Management
-        );
-        assert_eq!(
-            HttpsListenerInstallationRequest::SUBQUOTA,
-            RequestSubquota::Progress
-        );
-    }
-
-    #[test]
-    fn application_progress_requests_use_reserved_management_progress_capacity() {
-        fn assert_progress_response<M>()
-        where
-            M: InterconnectRequest<Response = ApplicationProgress>,
-        {
-        }
-        fn assert_receipt_response<M>()
-        where
-            M: InterconnectRequest<Response = ApplicationProgressReceipt>,
-        {
-        }
-
-        assert_progress_response::<ApplicationRevisionRequest>();
-        assert_eq!(ApplicationRevisionRequest::NAME, "application_revision");
-        assert_eq!(ApplicationRevisionRequest::CLASS, PoolClass::Management);
-        assert_eq!(
-            ApplicationRevisionRequest::SUBQUOTA,
-            RequestSubquota::Progress
-        );
-
-        assert_receipt_response::<ApplicationProgressReport>();
-        assert_eq!(ApplicationProgressReport::NAME, "application_progress");
-        assert_eq!(ApplicationProgressReport::CLASS, PoolClass::Management);
-        assert_eq!(
-            ApplicationProgressReport::SUBQUOTA,
-            RequestSubquota::Progress
-        );
-    }
-
-    #[test]
-    fn application_progress_phases_only_advance() {
-        let identity = ClusterNodeIdentity::new(
-            ClusterNodeName::parse("node-a")
-                .assured("the test node name follows the public node-name grammar"),
-            nervix_models::ClusterNodeIncarnation::new(7),
-        );
-        let mut progress = ApplicationProgress::new(identity.clone());
-        assert_eq!(
-            progress.reached(ApplicationProgressPhase::RuntimePrepared),
-            None
-        );
-        assert!(progress.advance(ApplicationProgressPhase::RuntimePrepared, 0));
-        assert_eq!(
-            progress.reached(ApplicationProgressPhase::RuntimePrepared),
-            Some(0),
-            "runtime revision 0 is a revision the incarnation reached, not an absent phase"
-        );
-        assert!(progress.advance(ApplicationProgressPhase::RuntimePrepared, 5));
-        assert!(
-            !progress.advance(ApplicationProgressPhase::RuntimePrepared, 5),
-            "reaching the same revision again advances nothing"
-        );
-        assert!(
-            !progress.advance(ApplicationProgressPhase::RuntimePrepared, 3),
-            "an earlier revision moves no phase back"
-        );
-        assert_eq!(
-            progress.reached(ApplicationProgressPhase::RuntimePrepared),
-            Some(5)
-        );
-        assert_eq!(
-            progress.reached(ApplicationProgressPhase::RuntimeReady),
-            None,
-            "advancing one phase reaches no other"
-        );
-
-        let late = ApplicationProgress {
-            identity: identity.clone(),
-            authoritative: Some(9),
-            runtime_prepared: Some(4),
-            runtime_ready: None,
-            domain_clock_installed: Some(2),
-            runtime_failure: None,
-        };
-        assert!(progress.absorb(&late));
-        assert_eq!(
-            progress,
-            ApplicationProgress {
-                identity,
-                authoritative: Some(9),
-                runtime_prepared: Some(5),
-                runtime_ready: None,
-                domain_clock_installed: Some(2),
-                runtime_failure: None,
-            },
-            "a report takes every phase it reached further and keeps every phase it reached less"
-        );
-        assert!(
-            !progress.absorb(&late),
-            "absorbing the same report again advances nothing"
-        );
-    }
-
-    #[test]
-    fn a_runtime_failure_holds_until_its_revision_or_a_later_one_is_prepared() {
-        let identity = ClusterNodeIdentity::new(
-            ClusterNodeName::parse("node-b")
-                .assured("the test node name follows the public node-name grammar"),
-            nervix_models::ClusterNodeIncarnation::new(3),
-        );
-        let mut progress = ApplicationProgress::new(identity.clone());
-        assert!(progress.advance(ApplicationProgressPhase::RuntimePrepared, 4));
-        assert!(
-            !progress.fail_runtime(4, "late".to_owned()),
-            "a revision the incarnation prepared cannot fail afterwards"
-        );
-        assert!(progress.fail_runtime(5, "first".to_owned()));
-        assert!(
-            !progress.fail_runtime(5, "first".to_owned()),
-            "the same failure again changes nothing"
-        );
-        assert!(
-            progress.fail_runtime(5, "retried".to_owned()),
-            "a later attempt at the same revision reports its own reason"
-        );
-        assert!(
-            !progress.fail_runtime(4, "earlier".to_owned()),
-            "an earlier revision's failure never replaces a later one"
-        );
-        assert_eq!(
-            progress.runtime_failure(),
-            Some(&RuntimeApplicationFailure {
-                revision: 5,
-                reason: "retried".to_owned(),
-            })
-        );
-
-        let mut held = ApplicationProgress::new(identity);
-        assert!(held.absorb(&progress), "a held report takes the failure");
-        assert_eq!(held.runtime_failure(), progress.runtime_failure());
-
-        assert!(progress.advance(ApplicationProgressPhase::RuntimePrepared, 5));
-        assert_eq!(
-            progress.runtime_failure(),
-            None,
-            "preparing the failed revision ends its failure"
-        );
-        assert!(held.absorb(&progress));
-        assert_eq!(
-            held.runtime_failure(),
-            None,
-            "a later report that prepared the revision ends the failure it held"
-        );
     }
 
     #[test]
@@ -2876,6 +2533,44 @@ mod tests {
         assert!(
             !requests.target_is_live(&node_a),
             "a published empty membership has no live target"
+        );
+    }
+
+    #[test]
+    fn only_a_membership_that_lists_another_node_announces_a_return() {
+        use futures_util::FutureExt as _;
+
+        let requests = RequestState::new(Arc::new(TransportObservations::default()));
+        let node_a = ClusterNodeName::parse("node-a")
+            .assured("the test node name follows the public node-name grammar");
+        let node_b = ClusterNodeName::parse("node-b")
+            .assured("the test node name follows the public node-name grammar");
+        let both = BTreeSet::from([node_a.clone(), node_b.clone()]);
+        let without_b = BTreeSet::from([node_a]);
+        let mut returns = requests.subscribe_member_returns();
+
+        requests.replace_live_nodes(&both);
+        requests.replace_live_nodes(&both);
+        requests.replace_live_nodes(&without_b);
+        assert!(
+            returns.returned().now_or_never().is_none(),
+            "neither the first membership, one that repeats it nor one that lost a node returns \
+             anybody"
+        );
+
+        requests.replace_live_nodes(&both);
+        assert!(
+            requests.target_is_live(&node_b),
+            "the membership lists the returned node before it announces the return"
+        );
+        assert!(
+            returns.returned().now_or_never().is_some(),
+            "node-b is listed again"
+        );
+        requests.replace_live_nodes(&both);
+        assert!(
+            returns.returned().now_or_never().is_none(),
+            "one return is announced once"
         );
     }
 }

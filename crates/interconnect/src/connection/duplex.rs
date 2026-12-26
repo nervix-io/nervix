@@ -4,14 +4,18 @@
 //!
 //! - **Owns.** Opening one ordered frame stream per caller, frame length validation, per-frame
 //!   memory admission, the bounded codec every message of a stream is encoded and decoded with,
-//!   the decoding of a frame a receive took off the stream, when the peer last accepted a sender's
-//!   bytes, and the half-close that ends a stream.
+//!   what a receive took off the stream and has not finished, when the peer last accepted a
+//!   sender's bytes, and the half-close that ends a stream.
 //!
-//! Receiving is cancel-safe. A receive that took its frame off the stream waits for the frame's
-//! decoding, and a caller that selects the receive against a timer or a command drops it whenever
-//! another arm wins. The decoding therefore stays with the receiving half, and the next receive
-//! finishes that frame before it reads another, so an abandoned receive loses no frame and
-//! reorders none.
+//! Receiving is cancel-safe. After a receive took bytes off the stream it can wait twice: for room
+//! for the chunk they came in, and for the decoding of the frame they complete. A caller that
+//! selects the receive against a timer or a command drops it whenever another arm wins. Both waits
+//! therefore stay with the receiving half, with their bytes and their place in the queue of their
+//! memory class, and the next receive finishes them before it reads on. So an abandoned receive
+//! loses no frame and no part of one, and reorders none, however full the class is.
+//!
+//! What a kept wait is granted stays granted to it. A caller that abandoned a receive therefore
+//! goes back to it, or drops the receiving half, before it waits for room in the same class itself.
 //!
 //! A decoded frame is handed to its caller together with the charge that covers it. How long a
 //! decoded frame stays resident is the caller's contract, not this module's, so the charge travels
@@ -28,16 +32,22 @@
     )
 )]
 
-use std::{future::poll_fn, marker::PhantomData, pin::Pin, time::Duration};
+use std::{
+    future::poll_fn,
+    marker::PhantomData,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
 
 use arch_into::ArchInto as _;
 use bytes::Bytes;
 use error_stack::Report;
 use futures_util::{Stream, StreamExt as _};
-use h2::{Reason, RecvStream, SendStream, server};
+use h2::{Reason, RecvStream, SendStream, client::ResponseFuture, server};
 use http::{Method, Request, Response, StatusCode, Version};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Charge, ChargedBytes, Executor, Reservation};
+use nervix_execution::{AdmissionError, Charge, ChargedBytes, Executor, Reservation};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::{
     sync::{
@@ -52,6 +62,12 @@ use super::{
     declared_length, read_body, send_decode_refusal, send_static_error, until_reset,
 };
 
+#[cfg(test)]
+mod ended_stream_tests;
+#[cfg(test)]
+mod small_frame_tests;
+#[cfg(test)]
+mod waiting_chunk_tests;
 #[cfg(test)]
 mod write_progress_tests;
 use crate::{
@@ -98,6 +114,17 @@ const INITIAL_FRAME_CHARGE: u64 = 4 * 1024;
 type FrameDecoding<T> =
     Pin<Box<dyn Future<Output = Result<ChargedItem<T>, Report<TransportError>>> + Send>>;
 
+/// The wait for the charge of one chunk, kept until a receive finishes it.
+type ChunkCharge =
+    Pin<Box<dyn Future<Output = Result<Reservation, Report<AdmissionError>>> + Send>>;
+
+/// A chunk a receive took off the stream when the class had no room for it. The stream's flow
+/// control counts its bytes until its charge is granted and the reader buffers it.
+struct WaitingChunk {
+    chunk: Bytes,
+    charge: ChunkCharge,
+}
+
 fn carry_limit(frame_limit: u64) -> u64 {
     frame_limit
         .checked_add(FRAME_CARRY_SLACK_BYTES)
@@ -113,9 +140,13 @@ fn carry_limit(frame_limit: u64) -> u64 {
 /// allows. A stream carrying small frames therefore holds a small charge for its whole life, and
 /// only a stream that really receives a large frame grows to it. A frame handed over takes its
 /// bytes out of the charge, so its decoding never waits for room behind the reader.
+///
+/// A chunk that arrives while the class is full stays here with its wait, so a receive dropped
+/// meanwhile leaves both to the next one. Nothing is read off the stream behind it.
 pub(crate) struct FrameReader {
     body: RecvStream,
     carry: Vec<u8>,
+    waiting: Option<WaitingChunk>,
     frame_limit: u64,
     charge: Reservation,
     executor: Executor,
@@ -137,6 +168,7 @@ impl FrameReader {
         Ok(Self {
             body,
             carry: Vec::new(),
+            waiting: None,
             frame_limit,
             charge,
             executor: executor.clone(),
@@ -145,9 +177,12 @@ impl FrameReader {
         })
     }
 
-    /// The next complete frame, or `None` once the peer half-closed its direction.
+    /// The next complete frame, or `None` once the peer half-closed its direction. It is
+    /// cancel-safe: what a dropped receive took off the stream stays here, and the next receive
+    /// goes on with it.
     pub(crate) async fn next_frame(&mut self) -> Result<Option<Vec<u8>>, Report<TransportError>> {
         loop {
+            self.finish_waiting_chunk().await?;
             nervix_primitives::task::consume_budget().await;
             if let Some(frame) = self.take_buffered_frame()? {
                 return Ok(Some(frame));
@@ -165,21 +200,59 @@ impl FrameReader {
                 continue;
             };
             let chunk = chunk.map_err(TransportError::from)?;
-            self.charge_for(chunk.len()).await?;
-            self.body
-                .flow_control()
-                .release_capacity(chunk.len())
-                .map_err(TransportError::from)?;
-            self.carry.extend_from_slice(&chunk);
+            match self.charge_for(chunk.len())? {
+                None => self.buffer(&chunk)?,
+                Some(charge) => self.waiting = Some(WaitingChunk { chunk, charge }),
+            }
         }
     }
 
-    /// Charge the room the arriving chunk needs before it is buffered. A class with no room for the
-    /// larger charge now holds the chunk back: the reader gives back what it holds and waits for
-    /// the whole charge, so it never waits for room while holding part of its class. Only a charge
-    /// larger than the whole class fails. The chunk and the partial frame it extends are already
-    /// in memory meanwhile, bounded by the stream's HTTP/2 receive window.
-    async fn charge_for(&mut self, additional: usize) -> Result<(), Report<TransportError>> {
+    /// Finishes the chunk that waits for its charge, if there is one: waits until the class has
+    /// room and buffers it. A receive dropped during the wait leaves the chunk and its wait here.
+    async fn finish_waiting_chunk(&mut self) -> Result<(), Report<TransportError>> {
+        let Some(waiting) = &mut self.waiting else {
+            return Ok(());
+        };
+        let charge = waiting.charge.as_mut().await;
+        let chunk = std::mem::take(&mut waiting.chunk);
+        // The wait has ended, granted or refused, so no later receive may poll it again.
+        self.waiting = None;
+        self.charge =
+            charge.map_err(|error| TransportError::with_cause(error, TransportError::Decode))?;
+        self.make_charged_room();
+        self.buffer(&chunk)
+    }
+
+    /// Buffers a chunk the charge covers and gives its bytes back to the stream's flow control.
+    fn buffer(&mut self, chunk: &Bytes) -> Result<(), Report<TransportError>> {
+        self.body
+            .flow_control()
+            .release_capacity(chunk.len())
+            .map_err(TransportError::from)?;
+        self.carry.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    /// Makes the buffer as large as a charge that just grew.
+    fn make_charged_room(&mut self) {
+        let charged: usize = usize::try_from(self.charge.bytes())
+            .assured("a charge bounded by the class limit fits the address space");
+        let room = charged
+            .checked_sub(self.carry.len())
+            .verified("the new charge covers everything already carried");
+        self.carry.reserve(room);
+    }
+
+    /// Charge the room the arriving chunk needs before it is buffered: `None` once the charge
+    /// covers it. A class with no room for the larger charge now holds the chunk back: the reader
+    /// gives back what it holds and answers with the wait for the whole charge, so it never waits
+    /// for room while holding part of its class. Only a charge larger than the whole class fails.
+    /// The chunk and the partial frame it extends are already in memory meanwhile, the chunk within
+    /// the stream's HTTP/2 receive window and the partial frame within the frame limit.
+    fn charge_for(
+        &mut self,
+        additional: usize,
+    ) -> Result<Option<ChunkCharge>, Report<TransportError>> {
         let carried = u64::try_from(self.carry.len())
             .assured("supported targets have a pointer width no larger than u64");
         let additional = u64::try_from(additional)
@@ -196,36 +269,30 @@ impl FrameReader {
             ))));
         }
         if target <= self.charge.bytes() {
-            return Ok(());
+            return Ok(None);
         }
         // Grow geometrically so a large frame takes the budget a logarithmic number of times, and
         // a stream carrying small frames never holds room it will not use.
         let doubled = self.charge.bytes().checked_mul(2).unwrap_or(ceiling);
         let charged = target.max(doubled).min(ceiling);
-        if let Err(refusal) = self.charge.grow_to(charged) {
-            if !matches!(
-                refusal.current_context(),
-                nervix_execution::AdmissionError::BudgetExhausted { .. }
-            ) {
-                return Err(TransportError::with_cause(refusal, TransportError::Decode));
-            }
-            drop(std::mem::replace(
-                &mut self.charge,
-                self.executor.charge_nothing(self.class),
-            ));
-            self.charge = self
-                .executor
-                .reserve(self.class, charged)
-                .await
-                .map_err(|error| TransportError::with_cause(error, TransportError::Decode))?;
+        let Err(refusal) = self.charge.grow_to(charged) else {
+            self.make_charged_room();
+            return Ok(None);
+        };
+        if !matches!(
+            refusal.current_context(),
+            AdmissionError::BudgetExhausted { .. }
+        ) {
+            return Err(TransportError::with_cause(refusal, TransportError::Decode));
         }
-        let charged: usize = usize::try_from(charged)
-            .assured("a charge bounded by the class limit fits the address space");
-        let room = charged
-            .checked_sub(self.carry.len())
-            .verified("the new charge covers everything already carried");
-        self.carry.reserve(room);
-        Ok(())
+        drop(std::mem::replace(
+            &mut self.charge,
+            self.executor.charge_nothing(self.class),
+        ));
+        let executor = self.executor.clone();
+        let class = self.class;
+        let wait = async move { executor.reserve(class, charged).await };
+        Ok(Some(Box::pin(wait)))
     }
 
     fn take_buffered_frame(&mut self) -> Result<Option<Vec<u8>>, Report<TransportError>> {
@@ -268,26 +335,37 @@ impl FrameReader {
 }
 
 /// Writes whole frames into one direction of a duplex stream.
-struct FrameWriter {
-    stream: SendStream<Bytes>,
+pub(super) struct FrameWriter {
+    pub(super) stream: SendStream<Bytes>,
     send_progress: DuplexSendProgress,
 }
 
+/// A frame stream this node opened: the direction it writes, and the peer's coming answer to the
+/// opening, which carries the other direction.
+pub(super) struct OpeningFrameStream {
+    pub(super) writer: FrameWriter,
+    pub(super) response: ResponseFuture,
+}
+
 /// The two directions of a duplex stream the peer has accepted.
-struct OpenedDuplexStream {
-    writer: FrameWriter,
-    body: RecvStream,
+pub(super) struct OpenedDuplexStream {
+    pub(super) writer: FrameWriter,
+    pub(super) body: RecvStream,
 }
 
 impl FrameWriter {
-    fn new(stream: SendStream<Bytes>) -> Self {
+    pub(super) fn new(stream: SendStream<Bytes>) -> Self {
         Self {
             stream,
             send_progress: DuplexSendProgress::new(),
         }
     }
 
-    async fn send_frame(
+    /// Write one frame, its length prefix first. A frame that fits one DATA frame beside its prefix
+    /// crosses in exactly one when this writer holds its only handle, so a small frame costs both
+    /// nodes one DATA frame rather than two. Any other frame sends its prefix in a DATA frame of its
+    /// own and its bytes, uncopied, in DATA frames of at most one body chunk.
+    pub(super) async fn send_frame(
         &mut self,
         payload: ChargedBytes,
         end_stream: bool,
@@ -297,8 +375,13 @@ impl FrameWriter {
                 "duplex frame exceeds u32 bytes".to_string(),
             ))
         })?;
+        let prefix = length.to_be_bytes();
+        let payload = match Self::behind_prefix(prefix, payload) {
+            Ok(framed) => return self.send_all(Bytes::from_owner(framed), end_stream).await,
+            Err(payload) => payload,
+        };
         self.send_all(
-            Bytes::copy_from_slice(&length.to_be_bytes()),
+            Bytes::copy_from_slice(&prefix),
             end_stream && payload.is_empty(),
         )
         .await?;
@@ -322,6 +405,46 @@ impl FrameWriter {
         Ok(())
     }
 
+    /// Writes the opening of a stream and waits for the peer's answer to it. A peer can answer, or
+    /// end the stream, before it took the whole opening. What it said then is the outcome, not
+    /// that the rest of the opening went nowhere.
+    async fn send_opening(
+        &mut self,
+        opening: ChargedBytes,
+        end_stream: bool,
+        mut answer: ResponseFuture,
+    ) -> Result<Response<RecvStream>, Report<TransportError>> {
+        if let Err(unsent) = self.send_frame(opening, end_stream).await {
+            let Poll::Ready(answered) = futures_util::poll!(&mut answer) else {
+                return Err(unsent);
+            };
+            return Ok(answered.map_err(TransportError::from)?);
+        }
+        Ok(answer.await.map_err(TransportError::from)?)
+    }
+
+    /// The frame's bytes moved behind its length prefix into one allocation under the frame's own
+    /// charge, when the two fit one DATA frame and this writer holds the frame's only handle; the
+    /// frame back, untouched, otherwise. The prefix's few bytes stay outside the charge, as a prefix
+    /// sent on its own does.
+    fn behind_prefix(
+        prefix: [u8; FRAME_HEADER_BYTES],
+        payload: ChargedBytes,
+    ) -> Result<ChargedBytes, ChargedBytes> {
+        let Some(framed_bytes) = FRAME_HEADER_BYTES.checked_add(payload.len()) else {
+            return Err(payload);
+        };
+        if framed_bytes > BODY_CHUNK_BYTES {
+            return Err(payload);
+        }
+        let (bytes, charge) = payload.try_into_parts()?;
+        let mut framed = Vec::with_capacity(framed_bytes);
+        framed.extend_from_slice(&prefix);
+        framed.extend_from_slice(&bytes);
+        drop(bytes);
+        Ok(ChargedBytes::from_owned(framed, charge))
+    }
+
     async fn send_all(
         &mut self,
         mut body: Bytes,
@@ -333,14 +456,11 @@ impl FrameWriter {
             // A receiver that grants no capacity is applying backpressure: the frame waits for it
             // for as long as the connection lives. Zero-capacity notifications are no grant.
             let assigned = loop {
-                let assigned = poll_fn(|context| self.stream.poll_capacity(context))
-                    .await
-                    .ok_or_else(|| {
-                        Report::new(TransportError::Decode(
-                            "HTTP/2 stream closed while assigning send capacity".to_string(),
-                        ))
-                    })?
-                    .map_err(TransportError::from)?;
+                let Some(assigned) = poll_fn(|context| self.stream.poll_capacity(context)).await
+                else {
+                    return Err(Report::new(self.ended()));
+                };
+                let assigned = assigned.map_err(TransportError::from)?;
                 if assigned > 0 {
                     break assigned;
                 }
@@ -348,9 +468,7 @@ impl FrameWriter {
             };
             let ready = assigned.min(body.len());
             let data = body.split_to(ready);
-            self.stream
-                .send_data(data, end_stream && body.is_empty())
-                .map_err(TransportError::from)?;
+            self.send_granted(data, end_stream && body.is_empty())?;
             // Capacity is assigned only once the peer's flow-control window has room for these
             // bytes, so this records the peer accepting them rather than this side wanting to send.
             self.send_progress.record_accepted();
@@ -361,8 +479,34 @@ impl FrameWriter {
         Ok(())
     }
 
+    /// Hands the stream `data`, which fits the capacity it was assigned. Only a stream that ended
+    /// after that assignment refuses it, so the report names what ended it above the refusal.
+    fn send_granted(
+        &mut self,
+        data: Bytes,
+        end_stream: bool,
+    ) -> Result<(), Report<TransportError>> {
+        match self.stream.send_data(data, end_stream) {
+            Ok(()) => Ok(()),
+            Err(refusal) => Err(Report::new(refusal).change_context(self.ended())),
+        }
+    }
+
+    /// What ended this direction before it took all of a frame. HTTP/2 only says that the direction
+    /// takes no more, and keeps the peer's reset or the connection's failure beside it.
+    fn ended(&mut self) -> TransportError {
+        let mut context = Context::from_waker(Waker::noop());
+        match self.stream.poll_reset(&mut context) {
+            Poll::Ready(Ok(reason)) => TransportError::from(h2::Error::from(reason)),
+            Poll::Ready(Err(error)) => TransportError::from(error),
+            Poll::Pending => TransportError::Decode(
+                "HTTP/2 stream closed while assigning send capacity".to_string(),
+            ),
+        }
+    }
+
     /// Half-close this direction. The peer sees the frame sequence end here.
-    fn finish(&mut self) -> Result<(), Report<TransportError>> {
+    pub(super) fn finish(&mut self) -> Result<(), Report<TransportError>> {
         self.stream
             .send_data(Bytes::new(), true)
             .map_err(TransportError::from)?;
@@ -557,7 +701,7 @@ impl<M: InterconnectDuplexRequest> DuplexReceiver<M> {
     /// This waits as long as the stream stays open. A caller with work outstanding owns the
     /// deadline for that work and applies it here, and [`DuplexSender::progress`] tells it whether
     /// the peer still accepts what it sends. It is cancel-safe: an answer a dropped receive took
-    /// off the stream is the next receive's.
+    /// off the stream, whole or in part, is the next receive's.
     pub async fn next(&mut self) -> Result<Option<M::Response>, Report<RequestError>> {
         if self.decoding.is_none() {
             let frame = self.reader.next_frame().await.map_err(|error| {
@@ -619,8 +763,8 @@ pub struct ChargedItem<T> {
 
 impl<T: RkyvMessage> DuplexItems<T> {
     /// The next frame and the charge covering it, or `None` once the peer half-closed its
-    /// direction. It is cancel-safe: a frame a dropped read took off the stream is the next
-    /// read's.
+    /// direction. It is cancel-safe: a frame a dropped read took off the stream, whole or in part,
+    /// is the next read's.
     pub async fn next(&mut self) -> Result<Option<ChargedItem<T>>, Report<StreamHandlerError>> {
         if self.decoding.is_none() {
             let frame = self
@@ -673,9 +817,46 @@ impl<T> DuplexResponses<T> {
 }
 
 impl ClientConnection {
+    /// Opens a frame stream at `path` without waiting for the peer to answer the opening.
+    pub(super) async fn open_frame_stream(
+        &self,
+        path: &str,
+    ) -> Result<OpeningFrameStream, Report<TransportError>> {
+        if self.closed.is_cancelled() {
+            return Err(Report::new(TransportError::Closed(
+                self.key.endpoint.clone(),
+            )));
+        }
+        let mut sender = self.stream_opener().await?;
+        let mut request_url = url::Url::parse("https://localhost/")
+            .assured("the fixed HTTPS request base is a valid URL");
+        request_url
+            .set_host(Some(&self.request_host))
+            .map_err(|error| {
+                Report::new(error)
+                    .change_context(TransportError::InvalidServerName(self.request_host.clone()))
+            })?;
+        request_url.set_path(path);
+        let request = Request::builder()
+            .method(Method::POST)
+            .version(Version::HTTP_2)
+            .uri(request_url.as_str())
+            .body(())
+            .map_err(|error| {
+                TransportError::with_cause(Report::new(error), TransportError::Http)
+            })?;
+        let (response, stream) = sender
+            .send_request(request, false)
+            .map_err(TransportError::from)?;
+        Ok(OpeningFrameStream {
+            writer: FrameWriter::new(stream),
+            response,
+        })
+    }
+
     /// Open one ordered bidirectional frame stream. Both directions stay open until their owner
     /// half-closes them, so an idle stream is a live stream, not a stalled request.
-    async fn open_duplex_raw(
+    pub(super) async fn open_duplex_raw(
         &self,
         state: &TransportState,
         path: &str,
@@ -684,67 +865,16 @@ impl ClientConnection {
         end_with_opening: bool,
         deadline: Option<crate::ExchangeDeadline>,
     ) -> Result<OpenedDuplexStream, Report<TransportError>> {
-        if self.closed.is_cancelled() {
-            return Err(Report::new(TransportError::Closed(
-                self.key.endpoint.clone(),
-            )));
-        }
         let operation = async {
-            let sender = self
-                .sender
-                .clone()
-                .ready()
-                .await
-                .map_err(TransportError::from)?;
-            let mut request_url = url::Url::parse("https://localhost/")
-                .assured("the fixed HTTPS request base is a valid URL");
-            request_url
-                .set_host(Some(&self.request_host))
-                .map_err(|error| {
-                    Report::new(error).change_context(TransportError::InvalidServerName(
-                        self.request_host.clone(),
-                    ))
-                })?;
-            request_url.set_path(path);
-            let request = Request::builder()
-                .method(Method::POST)
-                .version(Version::HTTP_2)
-                .uri(request_url.as_str())
-                .body(())
-                .map_err(|error| {
-                    TransportError::with_cause(Report::new(error), TransportError::Http)
-                })?;
-            let (response, stream) = {
-                let mut sender = sender;
-                sender
-                    .send_request(request, false)
-                    .map_err(TransportError::from)?
-            };
-            let mut writer = FrameWriter::new(stream);
-            writer.send_frame(opening, end_with_opening).await?;
-            let response = response.await.map_err(TransportError::from)?;
-            let status = response.status();
-            if !status.is_success() {
-                let declared = declared_length(
-                    response.headers(),
-                    class.control_body_limit(&state.executor),
-                )?;
-                let message = read_body(
-                    &state.executor,
-                    class.charge(),
-                    declared,
-                    response.into_body(),
-                )
+            let OpeningFrameStream {
+                mut writer,
+                response,
+            } = self.open_frame_stream(path).await?;
+            let response = writer
+                .send_opening(opening, end_with_opening, response)
                 .await?;
-                return Err(Report::new(TransportError::RemoteRejected {
-                    status: status.as_u16(),
-                    message: String::from_utf8_lossy(message.as_ref()).into_owned(),
-                }));
-            }
-            Ok(OpenedDuplexStream {
-                writer,
-                body: response.into_body(),
-            })
+            let body = state.accepted_frames(class, response).await?;
+            Ok(OpenedDuplexStream { writer, body })
         };
         match crate::settings::within(deadline, operation).await {
             Ok(result) => result,
@@ -757,6 +887,31 @@ impl ClientConnection {
 }
 
 impl TransportState {
+    /// The frames a peer writes on a stream it accepted, or its refusal of the opening.
+    pub(super) async fn accepted_frames(
+        &self,
+        class: PoolClass,
+        response: Response<RecvStream>,
+    ) -> Result<RecvStream, Report<TransportError>> {
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response.into_body());
+        }
+        let declared =
+            declared_length(response.headers(), class.control_body_limit(&self.executor))?;
+        let message = read_body(
+            &self.executor,
+            class.charge(),
+            declared,
+            response.into_body(),
+        )
+        .await?;
+        Err(Report::new(TransportError::RemoteRejected {
+            status: status.as_u16(),
+            message: String::from_utf8_lossy(message.as_ref()).into_owned(),
+        }))
+    }
+
     pub(crate) async fn open_duplex_stream<M: InterconnectDuplexRequest>(
         &self,
         node_id: &ClusterNodeName,

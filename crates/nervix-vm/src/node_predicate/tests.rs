@@ -14,7 +14,8 @@ use meticulous::ResultExt as _;
 use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_models::{
     BinaryOperator, BuiltinFunctionName, ClusterNodeIdentity, CudaProviderRegistration,
-    ExecutionProviders, GpuDevice, GpuDevices, GpuInventory, NodeTags, UndetectedReason,
+    ExecutionProviders, GpuDevice, GpuDevices, GpuInventory, NodeTags, OnnxRuntime,
+    UndetectedReason,
 };
 use nervix_plexus::parse_expression;
 use nonzero_ext::nonzero;
@@ -30,8 +31,11 @@ fn record(name: &ClusterNodeName, tags: &[&str]) -> CommittedNodeRecord {
     record.record.claim.capabilities.memory_bytes = None;
     record.record.properties.cpu_model = Detected::Undetected(UndetectedReason::NotReported);
     record.record.properties.gpus = GpuInventory::NoDevice;
-    record.record.properties.onnx =
-        OnnxRuntimeDetection::Undetected(UndetectedReason::LibraryUnavailable);
+    record.record.properties.onnx = OnnxRuntime {
+        version: Detected::Undetected(UndetectedReason::NotReported),
+        providers: Detected::Undetected(UndetectedReason::QueryFailed),
+        cuda: CudaProviderRegistration::NotInLibrary,
+    };
     record.record.tags =
         NodeTags::from_assignments(tags.iter().copied()).assured("the fixture has valid tags");
     record
@@ -57,9 +61,10 @@ fn selector_rows_keep_full_width_facts_nulls_and_original_error_indices() {
     })
     .collect();
     let evaluation = predicate(
-        "(tag('rank') AS I64) = 2 AND node.cpu.count = ('18446744073709551615' AS U64)
+        "(PARSE::<I64>(tag('rank'))) = 2 AND node.cpu.count = \
+         (PARSE::<U64>('18446744073709551615'))
         AND is_null(node.cpu.model) AND is_null(node.memory.limit)
-        AND node.gpu.count = (0 AS U64) AND is_null(node.gpu.memory)
+        AND node.gpu.count = (CAST::<U64>(0)) AND is_null(node.gpu.memory)
         AND is_null(node.gpu.driver) AND is_null(node.onnx.version) AND \
          is_null(node.onnx.providers)
         AND NOT node.onnx.cuda AND NOT node.cuda.available",
@@ -103,7 +108,7 @@ fn selector_reads_detected_gpu_and_runtime_facts() {
         .assured("two GPU records are within the inventory bound"),
         driver: Detected::Value(text("550.54.15")),
     };
-    row.record.properties.onnx = OnnxRuntimeDetection::Loaded(OnnxRuntime {
+    row.record.properties.onnx = OnnxRuntime {
         version: Detected::Value(text("1.30.0")),
         providers: Detected::Value(
             ExecutionProviders::try_from(vec![
@@ -113,9 +118,9 @@ fn selector_reads_detected_gpu_and_runtime_facts() {
             .assured("two providers are within the inventory bound"),
         ),
         cuda: CudaProviderRegistration::Registered,
-    });
+    };
     let evaluation = predicate(
-        "node.gpu.count = (2 AS U64) AND node.gpu.memory = (512 AS U64)
+        "node.gpu.count = (CAST::<U64>(2)) AND node.gpu.memory = (CAST::<U64>(512))
         AND node.gpu.driver = '550.54.15' AND first(node.gpu.models) = 'Accelerator A'
         AND is_null(last(node.gpu.models)) AND node.onnx.version = '1.30.0'
         AND last(node.onnx.providers) = 'CPUExecutionProvider' AND node.cuda.available",
@@ -200,6 +205,7 @@ fn bolero_node_tag_matches_exact_values_and_absence() {
             arguments: vec![Expression::Literal(Literal::String(
                 key.as_str().to_string(),
             ))],
+            result_type: None,
         };
         let equal = Expression::Binary {
             operator: BinaryOperator::Equal,
@@ -212,6 +218,7 @@ fn bolero_node_tag_matches_exact_values_and_absence() {
             function: BuiltinFunctionName::parse("is_null")
                 .assured("the null-check builtin name is valid"),
             arguments: vec![read],
+            result_type: None,
         };
         for (expression, expected) in [(equal, expected_match), (absent, expected_absent)] {
             let result = NodePredicate::compile(&expression)

@@ -65,7 +65,9 @@ use crate::{
     application::{
         session_service::SessionServiceImpl, transaction::restored::RestoredDomainInputs,
     },
-    registry::{ArchiveToRestore, ExistingState, PlannedDomain, RestorePlan},
+    registry::{
+        ArchiveToRestore, ExistingState, PlannedDomain, RestorePlan, deduplicator_skip_reason,
+    },
     runtime::{
         Runtime, SnapshotStagingError, StagedArtifact, StagedSnapshotWriter,
         restored_keyspace_bytes,
@@ -205,15 +207,9 @@ impl VerifiedArchive {
                 else {
                     continue;
                 };
-                // The key columns are followed by the time each key was seen.
-                let parts = schema
-                    .fields()
-                    .len()
-                    .checked_sub(1)
-                    .verified("every key schema ends with its seen-at column");
                 let keyspace = restored_keyspace_bytes(
                     descriptor.keys,
-                    parts,
+                    schema,
                     groups.iter().map(|group| group.length),
                 );
                 let keyspace = match keyspace {
@@ -465,8 +461,8 @@ impl SessionServiceImpl {
         let reader_artifact = artifact.clone();
         let read = executor
             .run_blocking(description, move |charge, cancellation| {
-                let file = std::fs::File::open(reader_artifact.path())
-                    .map_err(Report::new)
+                let file = reader_artifact
+                    .open_at(0)
                     .change_context(ArchiveReadError::Read)?;
                 let contents = read_archive_contents(CancellableRead {
                     inner: BufReader::new(file),
@@ -855,6 +851,9 @@ impl SessionServiceImpl {
                     else {
                         continue;
                     };
+                    if deduplicator_skip_reason(descriptor, lifecycles.iter().copied()).is_some() {
+                        continue;
+                    }
                     super::branch_state::prepare_deduplicator_checkpoint(
                         &self.inner.runtime,
                         archive,

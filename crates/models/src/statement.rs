@@ -48,9 +48,9 @@ use crate::{
     ParametrizerName, ParametrizerPartitions, PlacementName, ProcessorOutput, ProcessorOutputs,
     RebindResource, RefreshLicense, ReingestorName, RelayName, ReleaseLicense, ReordererName,
     RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions, ResourceName,
-    Restore, RotateLicenseClusterKey, SchemaName, ShowWasmProcessorState, SignalingProtocolName,
-    SubscriptionName, Timestamp, TransactionInspectionRequest, UdfName, Unit, UserName, VhostName,
-    WindowProcessorName, WireSchemaName,
+    Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName, ShowWasmProcessorState,
+    SignalingProtocolName, SubscriptionName, Timestamp, TransactionInspectionRequest, UdfName,
+    Unit, UserName, VhostName, WindowProcessorName, WireSchemaName,
 };
 
 #[derive(
@@ -64,6 +64,7 @@ pub enum Statement {
     RefreshLicense(RefreshLicense),
     ReleaseLicense(ReleaseLicense),
     RotateLicenseClusterKey(RotateLicenseClusterKey),
+    RotateContinuationSecret(RotateContinuationSecret),
     CreateDomain(CreateStatement<CreateDomain>),
     CreateUser(CreateStatement<CreateUser>),
     CreateResource(CreateStatement<CreateResource>),
@@ -127,6 +128,7 @@ pub enum Statement {
     ShowRelayMaterializedState(ShowRelayMaterializedState),
     ShowProcessorState(ShowProcessorState),
     ShowWasmProcessorState(ShowWasmProcessorState),
+    ChangeState(crate::ChangeState),
     ShowClusterStatus(ShowClusterStatus),
     ShowTransactions(ShowTransactions),
     DescribeTransaction(DescribeTransaction),
@@ -195,6 +197,7 @@ impl Statement {
             | Self::RefreshLicense(_)
             | Self::ReleaseLicense(_)
             | Self::RotateLicenseClusterKey(_)
+            | Self::RotateContinuationSecret(_)
             | Self::CreateDomain(_)
             | Self::CreateUser(_)
             | Self::CreateResource(_)
@@ -238,6 +241,7 @@ impl Statement {
             | Self::ShowRelayMaterializedState(_)
             | Self::ShowProcessorState(_)
             | Self::ShowWasmProcessorState(_)
+            | Self::ChangeState(_)
             | Self::ShowClusterStatus(_)
             | Self::ShowNodes(_)
             | Self::ShowTransactions(_)
@@ -421,6 +425,42 @@ impl ModelKind {
         )
     }
 
+    /// Whether a processor of this kind starts results of its own as time passes, from state for
+    /// which no record waits any more: a window whose time runs out, and a WASM guest whose
+    /// requested timeout comes. A domain whose records are all finished can still have such a result
+    /// begin.
+    ///
+    /// The match names every kind and has no arm for the rest, so a new kind does not compile until
+    /// it declares this.
+    pub fn starts_results_in_time(self) -> bool {
+        match self {
+            Self::WindowProcessor | Self::WasmProcessor => true,
+            Self::Inferencer
+            | Self::Junction
+            | Self::Deduplicator
+            | Self::Correlator
+            | Self::Reorderer => false,
+            Self::Schema
+            | Self::WireJsonSchema
+            | Self::WireCborSchema
+            | Self::WireAvroSchema
+            | Self::Codec
+            | Self::Client
+            | Self::Vhost
+            | Self::Parametrizer
+            | Self::Endpoint
+            | Self::SignalingProtocol
+            | Self::Generator
+            | Self::Ingestor
+            | Self::Reingestor
+            | Self::Relay
+            | Self::Lookup
+            | Self::Emitter
+            | Self::Placement
+            | Self::Udf => false,
+        }
+    }
+
     /// Whether the schedule places entities of this kind on nodes, which run them: a relay, a
     /// hash map, a source, a processor or an emitter. Every other kind is configuration that
     /// runs nowhere by itself.
@@ -530,26 +570,38 @@ pub struct ShowEmitters;
 )]
 pub struct ShowRelayMaterializedState {
     pub relay: RelayName,
-    pub selection: Option<crate::StateBranchSelection>,
+    pub table: FieldName,
+    pub where_clause: Option<crate::Expression>,
     pub page: Option<StateInspectionPageRequest>,
     pub format: InspectionFormat,
 }
 
-/// `SHOW REORDERER <name> STATE` or `SHOW CORRELATOR <name> STATE`: a bounded read of the rows a
-/// processor's branch tasks hold, with the clauses every state inspection takes.
+/// `SHOW <processor kind> <name> STATE <table>`: a bounded read of one state table of a stateful
+/// processor, optionally filtered with `WHERE`.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct ShowProcessorState {
     pub processor: StateInspectedProcessor,
-    pub selection: Option<crate::StateBranchSelection>,
+    pub table: FieldName,
+    pub where_clause: Option<crate::Expression>,
     pub page: Option<StateInspectionPageRequest>,
     pub format: InspectionFormat,
 }
 
-/// A stateful processor that `SHOW <kind> <name> STATE` reads, named with its kind.
+/// A stateful processor whose state tables a statement reads or changes as `<kind> <name> STATE`,
+/// named with its kind.
 #[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
 )]
 pub enum StateInspectedProcessor {
     Inferencer(InferencerName),
@@ -557,6 +609,28 @@ pub enum StateInspectedProcessor {
     Correlator(CorrelatorName),
     Deduplicator(DeduplicatorName),
     WindowProcessor(WindowProcessorName),
+}
+
+impl StateInspectedProcessor {
+    pub const fn model_kind(&self) -> ModelKind {
+        match self {
+            Self::Inferencer(_) => ModelKind::Inferencer,
+            Self::Reorderer(_) => ModelKind::Reorderer,
+            Self::Correlator(_) => ModelKind::Correlator,
+            Self::Deduplicator(_) => ModelKind::Deduplicator,
+            Self::WindowProcessor(_) => ModelKind::WindowProcessor,
+        }
+    }
+
+    pub fn node_ref(&self) -> NodeRef {
+        match self {
+            Self::Inferencer(name) => NodeRef::new(ModelKind::Inferencer, name.clone()),
+            Self::Reorderer(name) => NodeRef::new(ModelKind::Reorderer, name.clone()),
+            Self::Correlator(name) => NodeRef::new(ModelKind::Correlator, name.clone()),
+            Self::Deduplicator(name) => NodeRef::new(ModelKind::Deduplicator, name.clone()),
+            Self::WindowProcessor(name) => NodeRef::new(ModelKind::WindowProcessor, name.clone()),
+        }
+    }
 }
 
 #[derive(
@@ -1522,16 +1596,18 @@ impl Model {
         }
     }
 
-    /// Whether this model keeps durable state per branch key: a deduplicator, window or WASM
-    /// processor, an inferencer that declares state, or a materialized relay. A change of its
-    /// parametrizer's partition count moves that state between the model's units.
+    /// Whether this model keeps durable state per branch key that a change of its parametrizer's
+    /// partition count moves between the model's units: a deduplicator, window or WASM processor,
+    /// an inferencer that declares state, or a materialized relay. The rows a reorderer holds are
+    /// durable too, but such a change cuts them, as every planned operation does until Graceful
+    /// Lifecycle 05 (<https://app.clickup.com/t/86bd1jrzn>) carries them along.
     pub fn keeps_state_per_key(&self) -> bool {
         match self {
             Self::Deduplicator(_)
             | Self::WindowProcessor(_)
             | Self::WasmProcessor(_)
             | Self::Parametrizer(_) => true,
-            Self::Inferencer(inferencer) => !inferencer.state.is_empty(),
+            Self::Inferencer(inferencer) => inferencer.state.is_some(),
             Self::Relay(relay) => relay.materialized_state.is_some(),
             _ => false,
         }
@@ -1540,23 +1616,11 @@ impl Model {
     /// The relays this model reads as materialized state. State is resolved by key rather than
     /// delivered as records, so these are dependencies and not record inputs.
     pub fn materialized_state_relays(&self) -> Vec<&RelayName> {
-        let dependencies = match self {
-            Self::Generator(generator) => return vec![&generator.materialized_relay],
-            Self::Emitter(model) => &model.materialized_state,
-            Self::Reingestor(model) => &model.materialized_state,
-            Self::Inferencer(model) => &model.materialized_state,
-            Self::WasmProcessor(model) => &model.materialized_state,
-            Self::Junction(model) => &model.materialized_state,
-            Self::Deduplicator(model) => &model.materialized_state,
-            Self::Correlator(model) => &model.materialized_state,
-            Self::Reorderer(model) => &model.materialized_state,
-            Self::WindowProcessor(model) => &model.materialized_state,
-            _ => return Vec::new(),
-        };
-        dependencies
-            .iter()
-            .map(|dependency| &dependency.relay)
-            .collect()
+        let mut relays = Vec::new();
+        for read in self.relay_access().state_reads {
+            relays.push(read.relay);
+        }
+        relays
     }
 
     /// The declared output routes of a producing model, in written order.
@@ -2417,8 +2481,8 @@ pub struct CreateEndpoint {
 
 /// The endpoint head and the signaling data that head permits.
 ///
-/// `Protocol` is a name in a Model, a selected reference in an editor, and the
-/// prepared protocol in an execution route. Each stage preserves the same kind.
+/// `Protocol` is a name in a Model and a selected reference in an editor.
+/// An installed WebSockets route resolves the name to a compiled protocol.
 ///
 /// ```
 /// use nervix_models::{EndpointKind, EndpointType, SignalingProtocolName};
@@ -2430,7 +2494,7 @@ pub struct CreateEndpoint {
 /// assert_eq!(websocket.endpoint_type(), EndpointType::Websockets);
 /// ```
 ///
-/// The HTTP kind has no signaling field:
+/// Only the WebSockets kind has a signaling field.
 ///
 /// ```compile_fail
 /// use nervix_models::{EndpointKind, SignalingProtocolName};
@@ -2446,6 +2510,7 @@ pub enum EndpointKind<Protocol = SignalingProtocolName> {
     Websockets {
         signaling_protocol: Option<Protocol>,
     },
+    Prometheus,
 }
 
 impl<Protocol> EndpointKind<Protocol> {
@@ -2454,13 +2519,14 @@ impl<Protocol> EndpointKind<Protocol> {
         match self {
             Self::Http => EndpointType::Http,
             Self::Websockets { .. } => EndpointType::Websockets,
+            Self::Prometheus => EndpointType::Prometheus,
         }
     }
 
     /// The signaling data carried only by a WebSockets endpoint.
     pub fn signaling_protocol(&self) -> Option<&Protocol> {
         match self {
-            Self::Http => None,
+            Self::Http | Self::Prometheus => None,
             Self::Websockets { signaling_protocol } => signaling_protocol.as_ref(),
         }
     }
@@ -2491,6 +2557,7 @@ impl<Protocol> std::fmt::Display for EndpointKind<Protocol> {
 pub enum EndpointType {
     Websockets,
     Http,
+    Prometheus,
 }
 
 impl EndpointType {
@@ -2500,6 +2567,7 @@ impl EndpointType {
         match self {
             Self::Websockets => ConnectorKind::Websockets,
             Self::Http => ConnectorKind::Http,
+            Self::Prometheus => ConnectorKind::Prometheus,
         }
     }
 }

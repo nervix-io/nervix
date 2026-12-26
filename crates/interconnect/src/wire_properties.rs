@@ -30,9 +30,10 @@ use rkyv::{rancor::Error as RkyvError, util::AlignedVec};
 use strum::{EnumCount as _, IntoEnumIterator as _};
 
 use super::{
-    ConnectionAccepted, ConnectionAnswer, ConnectionHello, Decoded, RelayAdmissionRequest,
-    RelayAdmissionResponse, RelayGrantDisposition, RelayGrantRequest, RelayGrantResponse,
-    RelayMetadata, decode_aligned, decode_rkyv_within, encode_rkyv, validation_depth,
+    AcknowledgementReceipt, ConnectionAccepted, ConnectionAnswer, ConnectionHello, Decoded,
+    RelayAdmissionRequest, RelayAdmissionResponse, RelayGrantDisposition, RelayGrantRequest,
+    RelayGrantResponse, RelayMetadata, decode_aligned, decode_rkyv_within, encode_rkyv,
+    validation_depth,
 };
 use crate::{
     PoolClass, RelayAdmissionStatus, RelayDelivery, RelayGrantRefusal, RelayMessagePosition,
@@ -195,7 +196,7 @@ fn bolero_bulk_request_envelopes_preserve_payload_and_release_charges() {
         });
 }
 
-fn property_runtime() -> nervix_primitives::runtime::Runtime {
+pub(super) fn property_runtime() -> nervix_primitives::runtime::Runtime {
     nervix_primitives::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -218,6 +219,7 @@ enum ExactValue {
     String(String),
     Datetime(String),
     Duration(i64),
+    Decimal(nervix_models::RemoteDecimal),
     F32(u32),
     F64(u64),
     Array(Vec<ExactValue>),
@@ -239,6 +241,7 @@ impl ExactValue {
             RemoteRuntimeValue::String(v) => Self::String(v.clone()),
             RemoteRuntimeValue::Datetime(v) => Self::Datetime(v.clone()),
             RemoteRuntimeValue::Duration(v) => Self::Duration(*v),
+            RemoteRuntimeValue::Decimal(v) => Self::Decimal(**v),
             RemoteRuntimeValue::F32(v) => Self::F32(v.to_bits()),
             RemoteRuntimeValue::F64(v) => Self::F64(v.to_bits()),
             RemoteRuntimeValue::Array(values) => {
@@ -264,6 +267,7 @@ impl ExactValue {
             RemoteRuntimeElementValue::String(v) => Self::String(v.clone()),
             RemoteRuntimeElementValue::Datetime(v) => Self::Datetime(v.clone()),
             RemoteRuntimeElementValue::Duration(v) => Self::Duration(*v),
+            RemoteRuntimeElementValue::Decimal(v) => Self::Decimal(**v),
             RemoteRuntimeElementValue::F32(v) => Self::F32(v.to_bits()),
             RemoteRuntimeElementValue::F64(v) => Self::F64(v.to_bits()),
             RemoteRuntimeElementValue::Array(values) => {
@@ -344,6 +348,7 @@ struct WireCase {
     disposition: RelayGrantDisposition,
     status: RelayAdmissionStatus,
     resolution: RemoteAckResolution,
+    receipt: AcknowledgementReceipt,
     hello: ConnectionHello,
     answer: ConnectionAnswer,
 }
@@ -402,7 +407,13 @@ impl WireCase {
                 delivery.sequence,
             )),
             RelayPayloadKind::SubscriptionFanout => RelayPayloadRoute::SubscriptionFanout,
-            RelayPayloadKind::Ingress => RelayPayloadRoute::Ingress,
+            RelayPayloadKind::Ingress => RelayPayloadRoute::Ingress {
+                installed_by: if arbitrary.entropy().flag() {
+                    Some(arbitrary.entropy().any_u64())
+                } else {
+                    None
+                },
+            },
         };
         let payload = RelayPayload {
             ack_timing,
@@ -455,6 +466,9 @@ impl WireCase {
             _ => RemoteAckOutcome::NoAck(reason),
         };
         let resolution = registration(arbitrary).resolution(outcome);
+        let receipt = AcknowledgementReceipt {
+            applied: arbitrary.entropy().any_u64(),
+        };
         let hello = ConnectionHello {
             class,
             slot,
@@ -482,6 +496,7 @@ impl WireCase {
             disposition,
             status,
             resolution,
+            receipt,
             hello,
             answer,
         }
@@ -524,8 +539,8 @@ fn registration(arbitrary: &mut Arbitrary<'_>) -> RemoteAckRegistration {
 }
 
 /// A branch key as the wire carries it, or none. The wire carries whatever a peer wrote, so a
-/// field may hold any name, any datetime text and any float bit pattern; the receiving runtime
-/// validates the key against what a branch is.
+/// field may hold any name, any datetime text, any decimal digits and any float bit pattern; the
+/// receiving runtime validates the key against what a branch is.
 fn branch_key(arbitrary: &mut Arbitrary<'_>) -> nervix_models::RemoteBranchKey {
     if !arbitrary.entropy().flag() {
         return nervix_models::RemoteBranchKey::Unparametrized;
@@ -559,7 +574,7 @@ fn branch_key(arbitrary: &mut Arbitrary<'_>) -> nervix_models::RemoteBranchKey {
 
 fn remote_value(arbitrary: &mut Arbitrary<'_>, depth: u8) -> RemoteRuntimeValue {
     let collections = if depth == 0 { 0 } else { 2 };
-    let choice = arbitrary.entropy().byte() % (14 + collections);
+    let choice = arbitrary.entropy().byte() % (15 + collections);
     match choice {
         0 => RemoteRuntimeValue::U8(arbitrary.entropy().byte()),
         1 => RemoteRuntimeValue::I8(i8::from_le_bytes([arbitrary.entropy().byte()])),
@@ -577,7 +592,8 @@ fn remote_value(arbitrary: &mut Arbitrary<'_>, depth: u8) -> RemoteRuntimeValue 
         )))),
         12 => RemoteRuntimeValue::F64(f64::from_bits(arbitrary.entropy().any_u64())),
         13 => RemoteRuntimeValue::Duration(arbitrary.entropy().any_i64()),
-        14 => RemoteRuntimeValue::Array(elements(arbitrary, depth)),
+        14 => RemoteRuntimeValue::Decimal(Box::new(remote_decimal(arbitrary.entropy()))),
+        15 => RemoteRuntimeValue::Array(elements(arbitrary, depth)),
         _ => RemoteRuntimeValue::Vec(elements(arbitrary, depth)),
     }
 }
@@ -596,7 +612,7 @@ fn elements(arbitrary: &mut Arbitrary<'_>, depth: u8) -> Vec<RemoteRuntimeElemen
 
 fn remote_element(arbitrary: &mut Arbitrary<'_>, depth: u8) -> RemoteRuntimeElementValue {
     let collections = if depth == 0 { 0 } else { 2 };
-    let choice = arbitrary.entropy().byte() % (14 + collections);
+    let choice = arbitrary.entropy().byte() % (15 + collections);
     match choice {
         0 => RemoteRuntimeElementValue::U8(arbitrary.entropy().byte()),
         1 => RemoteRuntimeElementValue::I8(i8::from_le_bytes([arbitrary.entropy().byte()])),
@@ -614,8 +630,18 @@ fn remote_element(arbitrary: &mut Arbitrary<'_>, depth: u8) -> RemoteRuntimeElem
         )))),
         12 => RemoteRuntimeElementValue::F64(f64::from_bits(arbitrary.entropy().any_u64())),
         13 => RemoteRuntimeElementValue::Duration(arbitrary.entropy().any_i64()),
-        14 => RemoteRuntimeElementValue::Array(elements(arbitrary, depth)),
+        14 => RemoteRuntimeElementValue::Decimal(Box::new(remote_decimal(arbitrary.entropy()))),
+        15 => RemoteRuntimeElementValue::Array(elements(arbitrary, depth)),
         _ => RemoteRuntimeElementValue::Vec(elements(arbitrary, depth)),
+    }
+}
+
+/// A decimal as a peer may write it: any precision, scale and unscaled bytes.
+fn remote_decimal(entropy: &mut Entropy<'_>) -> nervix_models::RemoteDecimal {
+    nervix_models::RemoteDecimal {
+        precision: entropy.byte(),
+        scale: entropy.byte(),
+        unscaled: bytes(entropy),
     }
 }
 
@@ -702,6 +728,10 @@ fn bolero_relay_messages_reach_the_receiver_whole() {
                     case.resolution
                 );
                 assert_eq!(
+                    management_round_trip(&executor, management_limit, case.receipt).await,
+                    case.receipt
+                );
+                assert_eq!(
                     management_round_trip(&executor, management_limit, case.hello.clone()).await,
                     case.hello
                 );
@@ -749,17 +779,19 @@ enum ReadAs {
     AdmissionRequest,
     AdmissionResponse,
     Resolution,
+    Receipt,
     Hello,
     Answer,
 }
 
 impl ReadAs {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::GrantRequest,
         Self::GrantResponse,
         Self::AdmissionRequest,
         Self::AdmissionResponse,
         Self::Resolution,
+        Self::Receipt,
         Self::Hello,
         Self::Answer,
     ];
@@ -782,7 +814,7 @@ enum MessageDamageKind {
 /// with its place as a share of the message's length, so that an input that runs out while the
 /// message is generated still damages it somewhere.
 #[derive(Debug, Clone)]
-struct MessageDamage {
+pub(super) struct MessageDamage {
     kind: MessageDamageKind,
     /// Where the damage lands, as a share of the message's bytes out of 65536.
     place: u16,
@@ -798,7 +830,7 @@ impl MessageDamage {
     /// The most bytes arbitrary damage replaces a message with.
     const ARBITRARY_BYTES: usize = 256;
 
-    fn draw(entropy: &mut Entropy<'_>) -> Self {
+    pub(super) fn draw(entropy: &mut Entropy<'_>) -> Self {
         let kind = entropy.pick([
             MessageDamageKind::Truncate,
             MessageDamageKind::FlipBit,
@@ -825,7 +857,7 @@ impl MessageDamage {
     }
 
     /// `message` with this damage applied.
-    fn apply(&self, mut message: Vec<u8>) -> Vec<u8> {
+    pub(super) fn apply(&self, mut message: Vec<u8>) -> Vec<u8> {
         let position = self.place_in(message.len());
         match self.kind {
             MessageDamageKind::Truncate => message.truncate(position),
@@ -1110,6 +1142,15 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
                         )
                         .await
                     }
+                    ReadAs::Receipt => {
+                        encode_rkyv(
+                            &executor,
+                            nervix_execution::DataKind::Transfer.into(),
+                            limit,
+                            case.receipt,
+                        )
+                        .await
+                    }
                     ReadAs::Hello => {
                         encode_rkyv(
                             &executor,
@@ -1186,6 +1227,16 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
                         )
                         .await;
                     }
+                    ReadAs::Receipt => {
+                        check_damaged::<AcknowledgementReceipt>(
+                            &executor,
+                            damaged,
+                            |decoded, again| {
+                                assert_eq!(again, decoded);
+                            },
+                        )
+                        .await;
+                    }
                     ReadAs::Hello => {
                         check_damaged::<ConnectionHello>(&executor, damaged, |decoded, again| {
                             assert_eq!(again, decoded);
@@ -1209,8 +1260,11 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
         });
 }
 
-async fn check_damaged<T>(executor: &Executor, damaged: ChargedBytes, same: impl Fn(&T, &T))
-where
+pub(super) async fn check_damaged<T>(
+    executor: &Executor,
+    damaged: ChargedBytes,
+    same: impl Fn(&T, &T),
+) where
     T: rkyv::Archive
         + Clone
         + Send

@@ -132,14 +132,14 @@ pub use crate::{
         ExecutorSnapshot, INLINE_JOB_BYTES,
     },
     growing::Attempt,
-    held::{HeldBytes, HeldClaim, HeldLine, HeldMemory},
+    held::{HeldBytes, HeldClaim, HeldGrowth, HeldLine, HeldMemory},
     limits::{
         CpuPermitCounts, ExecutionConfig, ExecutionConfigError, MemoryBudgets, MemoryClass,
         OperationLimits,
     },
     memory::{
         AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded, Charge,
-        ChargedBytes, GrowingCharge, MemoryBudgetSnapshot, Reservation, Shortfall,
+        ChargeReturn, ChargedBytes, GrowingCharge, MemoryBudgetSnapshot, Reservation, Shortfall,
     },
     workers::{ExecutionError, OrderedConsensusIo, OrderedLaneSnapshot},
 };

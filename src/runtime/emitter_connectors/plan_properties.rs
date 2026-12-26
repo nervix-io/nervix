@@ -330,6 +330,7 @@ fn bolero_postgres_conflict_plan() {
                 let PostgresTableEmitterConfig {
                     table: opened_table,
                     columns: opened_columns,
+                    decimals,
                     conflict_action,
                     batch: opened_batch,
                 } = PostgresTableEmitterPlan {
@@ -340,9 +341,10 @@ fn bolero_postgres_conflict_plan() {
                     conflict_action: policy.clone(),
                     batch,
                 }
-                .connector_config();
+                .connector_config(Vec::new());
                 assert_eq!(opened_table, table);
                 assert_eq!(opened_columns, mapping.columns);
+                assert!(decimals.is_empty());
                 assert_eq!(opened_batch, batch);
                 let read_back = match conflict_action {
                     PgAction::None => Declared::None,
@@ -436,9 +438,10 @@ fn bolero_mysql_conflict_plan() {
                 let MySqlTableEmitterConfig {
                     table,
                     columns,
+                    decimals,
                     conflict_action,
                     batch,
-                } = plan.connector_config();
+                } = plan.connector_config(Vec::new());
                 let read_back = match conflict_action {
                     MySqlAction::None => Declared::None,
                     MySqlAction::DoNothing => Declared::DoNothing,
@@ -446,6 +449,7 @@ fn bolero_mysql_conflict_plan() {
                 };
                 assert_eq!(table, plan.table);
                 assert_eq!(columns, plan.mapping.columns);
+                assert!(decimals.is_empty());
                 assert_eq!(batch, plan.batch);
                 assert_eq!(read_back, plan.conflict_action);
             }
@@ -742,6 +746,68 @@ async fn bolero_otel_emitter_plan() {
                         });
                     }
                 }
+            }
+        });
+}
+
+#[test]
+fn bolero_prometheus_exposition_emitter_plan() {
+    let emitter: nervix_models::EmitterName = named("orders_total");
+    let domain: nervix_models::DomainName = named("shop");
+    let endpoint: nervix_models::EndpointName = named("orders_metrics");
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Plexus);
+            let metric = generator.prometheus_exposition_metric();
+            let max_series =
+                std::num::NonZeroU64::new(generator.entropy().boundary_biased(1..=u64::MAX))
+                    .expect("positive max series");
+            let label_mappings = generator.prometheus_label_mappings(0);
+            let label_names: Vec<_> = label_mappings
+                .iter()
+                .map(|mapping| {
+                    nervix_models::PrometheusLabelName::parse(&mapping.column)
+                        .expect("valid generated Prometheus label name")
+                })
+                .collect();
+            let mut combined = vec![EmitterValueMapping {
+                column: "value".to_owned(),
+                expression: expression("input.id"),
+            }];
+            combined.extend(label_names.iter().map(|label| EmitterValueMapping {
+                column: label.as_str().to_owned(),
+                expression: expression("input.label"),
+            }));
+            let mapping = MappedValuesPlan::decide(
+                &emitter,
+                &crate::emitter_start_plan::EmitterPlanLabel::new(
+                    nervix_models::ConnectorKind::Prometheus,
+                ),
+                &combined,
+                None,
+            )
+            .expect("Prometheus exposition mapping lowers");
+            let start = PrometheusExpositionStartPlan {
+                endpoint: endpoint.clone(),
+                metric: metric.clone(),
+                max_series,
+                label_names: label_names.clone(),
+                mapping,
+            };
+            let opened = start.connector_config(&domain, &emitter);
+            assert_eq!(opened.domain, domain);
+            assert_eq!(opened.emitter, emitter);
+            assert_eq!(opened.metric, metric);
+            assert_eq!(opened.max_series, max_series);
+            assert_eq!(opened.value_column, 0);
+            assert_eq!(opened.label_columns.len(), label_names.len());
+            for (index, (actual, expected)) in
+                opened.label_columns.iter().zip(&label_names).enumerate()
+            {
+                assert_eq!(&actual.name, expected);
+                assert_eq!(actual.column, index + 1);
             }
         });
 }

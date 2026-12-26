@@ -8,14 +8,14 @@
 use std::{collections::VecDeque, num::NonZeroUsize, time::Duration};
 
 use ahash::HashMap;
+use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
-    CorrelatorMatchPolicy, FieldName, FieldPath, InferencerExecutionMode,
-    InferencerTensorDeclaration, InferencerTensorMapping, MessageErrorClass, MessageErrorOperation,
-    ModelKind, ModelName, NodeUnitRef, ParametrizerName, RaisedMessageError, RelayName,
-    ResourceName, RouteConstruction, Timestamp,
+    CorrelatorMatchPolicy, FieldName, InferencerExecutionMode, InferencerTensorDeclaration,
+    MessageErrorClass, MessageErrorOperation, ModelKind, ModelName, NodeUnitRef, ParametrizerName,
+    RaisedMessageError, RelayName, ResourceName, RouteConstruction, Timestamp, UnitKind, i256,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_roto::UdfExecutor;
@@ -24,22 +24,21 @@ use nervix_vm::{
     CompiledProgram as VmCompiledProgram, OutputMode as VmOutputMode,
     SchemaSensitivity as VmSchemaSensitivity, SemanticScopePolicy,
     compile_program_with_options_for_bindings_with_sensitivity as compile_vm_program,
-    lower_route_construction,
+    lower_declared_route_construction,
     window::{CompiledWindowRoute, WindowAggregateProgram, WindowRouteSchemas},
 };
 use nervix_wasm::CompiledWasmProcessor;
 use ordered_float::OrderedFloat;
-use sorted_vec::SortedSet;
 
 use super::{
-    BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchRuntime, BranchScope,
-    CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest, CorrelatorBranchState,
-    DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot, HeldReordererBatch,
-    HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors, PendingMaterializedBatch,
-    RelayBoundaryServices, RelayMessage, RelayRecordBatch, ReplicatedWasmProcessorState,
-    ReplicatedWindowProcessorState, RuntimeFlushPolicy, RuntimeInputCollectPolicy,
-    RuntimeInputCollector, SharedRemoteAckTiming, WasmGuestStateResetFence, WasmLiveInstance,
-    WindowAccumulatorPlan, WindowProcessorState,
+    BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchKey, BranchRuntime,
+    BranchScope, CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest,
+    CorrelatorBranchState, DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot,
+    HeldReordererBatch, HeldRowSchemas, HeldRowsCopy, HeldRowsJournal, HeldRowsSnapshot,
+    KeyPartErrors, PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
+    ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RuntimeFlushPolicy,
+    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming, UnitCourse,
+    WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
@@ -151,8 +150,7 @@ impl NewRowRoots {
 
     /// The acknowledgement set of one new row.
     pub(super) fn start(&self) -> AckSet {
-        let (acks, _unobserved) = AckSet::tracked_root(Arc::clone(&self.tracker));
-        acks
+        AckSet::new_row(&self.tracker)
     }
 }
 
@@ -192,6 +190,12 @@ impl WasmHeldInputs {
             inputs: WasmAckMap::default(),
             ending: WasmBranchEnded { processor, branch },
         }
+    }
+
+    /// Whether one of the held inputs still owes its source an answer. An input that a `DETACHED`
+    /// consumer took in owes none. This goes through every input the guest holds.
+    pub(super) fn owe_an_answer(&self) -> bool {
+        self.inputs.values().any(|input| !input.acks.is_empty())
     }
 }
 
@@ -239,6 +243,45 @@ pub(super) struct BranchTemplate {
     pub(super) partition_transition: Option<super::partition_claims::UnitPartitionTransition>,
 }
 
+impl BranchTemplate {
+    /// Whether `key` left this processor unit for good, so that a stored lifecycle which still
+    /// names it is outdated.
+    ///
+    /// The unit stored a lifecycle without a moved key before it confirmed that it forgot the key,
+    /// but it can start from an older one: the copy of a replica that was promoted before it had
+    /// fetched the newest, or the one a host kept that lost power. A partition transition ends only
+    /// once no unit holds a key its partition count places in another one. Outside a transition
+    /// such a key therefore goes on in that unit, or has ended there. An inherited parametrizer's
+    /// keys are placed by their external producer, so its partition count tells nothing about them.
+    pub(super) fn has_moved_away(&self, key: &Option<BranchKey>) -> bool {
+        if self.partition_transition.is_some() {
+            return false;
+        }
+        // Every relay the processor feeds has its exact parametrizer, and the unit's plan binds the
+        // services of those relays under the partition count the unit runs with.
+        let Some(relay) = self.relays.values().next() else {
+            return false;
+        };
+        let partitioning = relay.services.partitioning;
+        !partitioning.is_inherited() && partitioning.places_outside(self.owner.unit, key)
+    }
+
+    /// Whether other units of the processor may have had this one forget keys, during the partition
+    /// transition its parametrizer is in or during an earlier one.
+    ///
+    /// A single unit has given none away: it is the only one, or it takes keys over from the units
+    /// of a previous count, unless a transition is under way.
+    pub(super) fn may_have_given_keys_away(&self) -> bool {
+        if self.partition_transition.is_some() {
+            return true;
+        }
+        match self.owner.unit.kind() {
+            UnitKind::Partition(_) => true,
+            UnitKind::Single | UnitKind::Instance(_) => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct IngestorRouteTemplate {
     pub(super) branch: BranchTemplate,
@@ -269,7 +312,7 @@ pub(super) struct RelayProcessorTemplate {
 pub(super) enum RelayProcessorOperationTemplate {
     Deduplicator {
         output_routes: RelayProcessorOutputsTemplate,
-        deduplicate_on: Vec<nervix_models::Expression>,
+        deduplicate_on: crate::registry::ProcessorKeyPlan,
         max_time: Duration,
         compiled_key_program: Option<CompiledDeduplicatorKeyProgram>,
     },
@@ -290,7 +333,9 @@ pub(super) enum RelayProcessorOperationTemplate {
     },
     Reorderer {
         output_routes: RelayProcessorOutputsTemplate,
-        order_by: Vec<nervix_models::Expression>,
+        order_by: crate::registry::ProcessorKeyPlan,
+        /// What the rows a branch holds are, for the copy it keeps of them.
+        held_schemas: Arc<HeldRowSchemas>,
         max_time: Duration,
         compiled_program: Option<CompiledReordererProgram>,
     },
@@ -298,11 +343,11 @@ pub(super) enum RelayProcessorOperationTemplate {
         output_routes: RelayProcessorOutputsTemplate,
         left_relays: Vec<RelayName>,
         right_relays: Vec<RelayName>,
-        correlate_where: nervix_models::Expression,
+        correlate_by: crate::registry::CorrelationKeyPlan,
         match_policy: CorrelatorMatchPolicy,
         max_time: Duration,
         timeout_policy: CorrelationTimeoutPolicy,
-        compiled_where_program: Option<CompiledCorrelatorWhereProgram>,
+        compiled_key_programs: Option<CompiledCorrelatorKeyPrograms>,
         compiled_output_programs: Vec<Option<CompiledCorrelatorOutputProgram>>,
     },
     Junction {
@@ -315,7 +360,9 @@ pub(super) enum RelayProcessorOperationTemplate {
         resource: ResourceName,
         resource_version: u64,
         file: String,
-        inputs: Vec<InferencerTensorMapping>,
+        /// The model inputs the VM evaluates for every message; a state field reaches the model
+        /// through `state`.
+        inputs: Vec<crate::registry::InferencerMessageInputPlan>,
         output_schema: Vec<InferencerTensorDeclaration>,
         mode: InferencerExecutionMode,
         /// What every branch's session keeps of a model run's working memory for its next run.
@@ -377,7 +424,7 @@ pub(super) struct RelayProcessorNode {
 pub(super) enum RelayProcessorOperationNode {
     Deduplicator {
         output_routes: RelayProcessorOutputsNode,
-        deduplicate_on: Vec<nervix_models::Expression>,
+        deduplicate_on: crate::registry::ProcessorKeyPlan,
         max_time: Duration,
         compiled_key_program: Option<Box<CompiledDeduplicatorKeyProgram>>,
         keyspace: DeduplicatorKeyspace,
@@ -400,23 +447,30 @@ pub(super) enum RelayProcessorOperationNode {
     },
     Reorderer {
         output_routes: RelayProcessorOutputsNode,
-        order_by: Vec<nervix_models::Expression>,
+        order_by: crate::registry::ProcessorKeyPlan,
         max_time: Duration,
         compiled_program: Option<Box<CompiledReordererProgram>>,
+        /// What each route holds. Every batch the branch takes reaches every route, and a route
+        /// releases everything it holds at once, so each route holds the newest batches of the
+        /// route that holds the most.
         output_buffers: Vec<ReordererOutputBuffer>,
         arrival_sequence: u64,
+        /// The copy of what the routes hold that outlives this branch task.
+        held_copy: HeldRowsCopy,
     },
     Correlator {
         output_routes: RelayProcessorOutputsNode,
         left_relays: Vec<RelayName>,
         right_relays: Vec<RelayName>,
-        correlate_where: nervix_models::Expression,
+        correlate_by: crate::registry::CorrelationKeyPlan,
         match_policy: CorrelatorMatchPolicy,
         max_time: Duration,
         timeout_policy: CorrelationTimeoutPolicy,
-        compiled_where_program: Option<Box<CompiledCorrelatorWhereProgram>>,
+        compiled_key_programs: Option<Box<CompiledCorrelatorKeyPrograms>>,
         compiled_output_programs: Vec<Option<Box<CompiledCorrelatorOutputProgram>>>,
-        state: CorrelatorBranchState,
+        /// Behind its own allocation, as the index of waiting records by key is much larger than
+        /// what any other kind keeps inline.
+        state: Box<CorrelatorBranchState>,
     },
     Junction {
         output_routes: RelayProcessorOutputsNode,
@@ -476,18 +530,17 @@ pub(super) enum ProcessorCompileError {
     #[error("window aggregate route to '{}' failed to compile", .relay.as_str())]
     WindowRoute { relay: RelayName },
     #[error(
-        "deduplicator '{}' requires at least one DEDUPLICATE ON expression",
+        "deduplicator '{}' requires at least one field in its key schema",
         .processor.as_str()
     )]
     DeduplicatorWithoutKeys { processor: ModelName },
     #[error("deduplicator '{}' DEDUPLICATE ON program is invalid", .processor.as_str())]
     DeduplicatorKeyProgram { processor: ModelName },
-    #[error("correlator '{}' CORRELATE WHERE is invalid", .processor.as_str())]
-    CorrelateWhereInvalid { processor: ModelName },
-    #[error("correlator '{}' requires both LEFT and RIGHT inputs", .processor.as_str())]
-    CorrelatorSides { processor: ModelName },
-    #[error("correlator '{}' CORRELATE WHERE compile failed", .processor.as_str())]
-    CorrelateWhereCompile { processor: ModelName },
+    #[error("correlator '{}' CORRELATE BY {side} program is invalid", .processor.as_str())]
+    CorrelatorKeyProgram {
+        processor: ModelName,
+        side: nervix_models::CorrelatorSide,
+    },
     #[error(
         "correlator '{}' TO output '{}' is invalid",
         .processor.as_str(),
@@ -554,7 +607,7 @@ pub(super) struct CompiledInferencerInputProgram {
 impl CompiledInferencerInputProgram {
     pub(super) fn compile(
         processor: &ModelName,
-        mappings: &[InferencerTensorMapping],
+        mappings: &[crate::registry::InferencerMessageInputPlan],
         input_schema: &CompiledSchema,
         udfs: Option<&UdfExecutor>,
         vm_settings: nervix_vm::VmSettings,
@@ -572,16 +625,6 @@ impl CompiledInferencerInputProgram {
                 value: mapping.expression.clone(),
             });
         }
-        let parsed = lower_route_construction(
-            &RouteConstruction {
-                assignments,
-                ..RouteConstruction::default()
-            },
-            SemanticScopePolicy::read_write("input", "mapped_input"),
-        )
-        .change_context_lazy(|| ProcessorCompileError::InferencerInputsMapping {
-            processor: processor.clone(),
-        })?;
         let output_schema = StdArc::new(arrow_schema::Schema::new(
             mappings
                 .iter()
@@ -594,6 +637,17 @@ impl CompiledInferencerInputProgram {
                 })
                 .collect::<Vec<_>>(),
         ));
+        let parsed = lower_declared_route_construction(
+            &RouteConstruction {
+                assignments,
+                ..RouteConstruction::default()
+            },
+            SemanticScopePolicy::read_write("input", "mapped_input"),
+            &output_schema,
+        )
+        .change_context_lazy(|| ProcessorCompileError::InferencerInputsMapping {
+            processor: processor.clone(),
+        })?;
         let input_sensitivity = input_schema.vm_sensitivity();
         let output_sensitivity = VmSchemaSensitivity::from_sensitive_fields(
             mappings
@@ -674,6 +728,61 @@ impl RelayProcessorOperationNode {
         }
     }
 
+    /// Whether the operation holds a record that waits for what only other input brings, while its
+    /// source waits for the answer: a correlator until the partner arrives, or a WASM guest that has
+    /// not decided its input. A resting unit can have left that other input, so a paused domain's
+    /// drain needs to know. What a reorderer holds leaves at its own time, whatever else arrives.
+    ///
+    /// A guest is only looked at on the courses its unit can be on while a paused domain drains,
+    /// because that goes through every input it holds.
+    pub(super) fn holds_waiting_record(&self, course: UnitCourse) -> bool {
+        match self {
+            Self::Correlator { state, .. } => state.owes_an_answer(),
+            Self::WasmProcessor { ack_map, .. } => match course {
+                UnitCourse::Rests | UnitCourse::Ends => ack_map.owe_an_answer(),
+                UnitCourse::RunsOn
+                | UnitCourse::Replaced
+                | UnitCourse::HandedOver
+                | UnitCourse::Dropped => false,
+            },
+            Self::Deduplicator { .. }
+            | Self::WindowProcessor { .. }
+            | Self::Junction { .. }
+            | Self::Reorderer { .. }
+            | Self::Inferencer { .. } => false,
+        }
+    }
+
+    /// Whether the operation's WASM guest took input in since it was last asked to flush, so it can
+    /// hold rows that nothing else of the operation shows.
+    pub(super) fn has_unflushed_guest(&self) -> bool {
+        match self.live_guest() {
+            Some(live) => live.took_input_since_its_flush(),
+            None => false,
+        }
+    }
+
+    /// Whether anything ran the operation's WASM guest since it was last asked to flush, so a flush
+    /// can release something.
+    pub(super) fn guest_ran_since_its_flush(&self) -> bool {
+        match self.live_guest() {
+            Some(live) => live.ran_since_its_flush(),
+            None => false,
+        }
+    }
+
+    fn live_guest(&self) -> Option<&WasmLiveInstance> {
+        match self {
+            Self::WasmProcessor { instance, .. } => instance.as_deref(),
+            Self::Deduplicator { .. }
+            | Self::WindowProcessor { .. }
+            | Self::Junction { .. }
+            | Self::Reorderer { .. }
+            | Self::Correlator { .. }
+            | Self::Inferencer { .. } => None,
+        }
+    }
+
     pub(super) fn output_routes(&self) -> &RelayProcessorOutputsNode {
         match self {
             Self::Deduplicator { output_routes, .. }
@@ -730,6 +839,19 @@ pub(super) struct CompiledWindowAggregateProgram {
 }
 
 impl CompiledWindowAggregateProgram {
+    pub(super) fn output_schema<'a>(
+        relay: &RelayName,
+        schemas: &'a HashMap<RelayName, Arc<CompiledSchema>>,
+    ) -> error_stack::Result<&'a CompiledSchema, ProcessorCompileError> {
+        let schema = schemas.get(relay).ok_or_else(|| {
+            Report::new(ProcessorCompileError::WindowOutputSchema {
+                relay: relay.clone(),
+            })
+        })?;
+        Ok(schema)
+    }
+
+    #[cfg(any(test, feature = "benchmarks"))]
     pub(super) fn compile(
         aggregate: &WindowAggregateProgram,
         input_relays: &[RelayName],
@@ -738,11 +860,27 @@ impl CompiledWindowAggregateProgram {
         udfs: Option<&UdfExecutor>,
         vm_options: VmCompileOptions,
     ) -> error_stack::Result<Self, ProcessorCompileError> {
-        let output_schema = relay_schemas.get(output_relay).ok_or_else(|| {
-            Report::new(ProcessorCompileError::WindowOutputSchema {
-                relay: output_relay.clone(),
-            })
-        })?;
+        let output_schema = Self::output_schema(output_relay, relay_schemas)?;
+        Self::compile_for_output(
+            aggregate,
+            input_relays,
+            output_relay,
+            output_schema,
+            relay_schemas,
+            udfs,
+            vm_options,
+        )
+    }
+
+    pub(super) fn compile_for_output(
+        aggregate: &WindowAggregateProgram,
+        input_relays: &[RelayName],
+        output_relay: &RelayName,
+        output_schema: &CompiledSchema,
+        relay_schemas: &HashMap<RelayName, Arc<CompiledSchema>>,
+        udfs: Option<&UdfExecutor>,
+        vm_options: VmCompileOptions,
+    ) -> error_stack::Result<Self, ProcessorCompileError> {
         let input_relay = input_relays
             .first()
             .ok_or_else(|| Report::new(ProcessorCompileError::WindowWithoutInput))?;
@@ -892,18 +1030,37 @@ pub(super) struct CompiledReordererProgram {
     pub(super) program: Arc<VmCompiledProgram>,
     pub(super) key_column_offset: usize,
     pub(super) key_count: usize,
-    /// What each `BY` part reports when it cannot be computed for a row.
+    /// What each `SET` assignment of the key reports when it cannot be computed for a row.
     pub(super) part_errors: KeyPartErrors,
 }
 
-/// A correlator's compiled `CORRELATE WHERE`, with what a comparison it cannot compute reports.
+/// The key one side of a correlator constructs for the records that arrive on it: the program that
+/// computes the key's fields in schema order, and what each written assignment reports when it
+/// cannot be computed for a record.
 #[derive(Debug, Clone)]
-pub(super) struct CompiledCorrelatorWhereProgram {
-    /// The correlator that compares, which a failed comparison names.
-    pub(super) processor: ModelName,
+pub(super) struct CompiledCorrelatorKeyProgram {
     pub(super) program: Arc<VmCompiledProgram>,
-    /// The `left` and `right` fields `CORRELATE WHERE` reads, which a failed comparison names.
-    pub(super) fields: SortedSet<FieldPath>,
+    pub(super) key_count: usize,
+    pub(super) part_errors: KeyPartErrors,
+}
+
+/// A correlator's compiled `CORRELATE BY`: the key program of each side.
+#[derive(Debug, Clone)]
+pub(super) struct CompiledCorrelatorKeyPrograms {
+    pub(super) left: CompiledCorrelatorKeyProgram,
+    pub(super) right: CompiledCorrelatorKeyProgram,
+}
+
+impl CompiledCorrelatorKeyPrograms {
+    pub(super) fn side(
+        &self,
+        side: nervix_models::CorrelatorSide,
+    ) -> &CompiledCorrelatorKeyProgram {
+        match side {
+            nervix_models::CorrelatorSide::Left => &self.left,
+            nervix_models::CorrelatorSide::Right => &self.right,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1055,6 +1212,11 @@ impl ReordererOutputBuffer {
 
     pub(super) fn is_empty(&self) -> bool {
         self.pending.is_empty()
+    }
+
+    /// How many batches this route holds.
+    pub(super) fn held_batches(&self) -> usize {
+        self.pending.len()
     }
 
     pub(super) fn first_received_at(&self) -> Option<Timestamp> {
@@ -1225,21 +1387,35 @@ pub(super) enum ReorderKeyPart {
     Boolean(bool),
     Int64(i64),
     UInt64(u64),
+    Float32(OrderedFloat<f32>),
     Float64(OrderedFloat<f64>),
     Utf8(String),
     Bytes(Vec<u8>),
     Datetime(i64),
     /// A `DURATION`, as its signed count of nanoseconds.
     Duration(i64),
+    List(Vec<ReorderKeyPart>),
+    /// A `DECIMAL`, as its unscaled integer, boxed so every other part keeps its size. A key column
+    /// has one decimal type, so its scale is the column's, and equal numbers are equal integers
+    /// that order as the numbers do.
+    Decimal(Box<i256>),
 }
 
 impl ReorderKeyPart {
-    /// The bytes of the text or byte value this part owns on the heap, and nothing for a part held
-    /// inline.
+    /// Bytes of the value and descendants this part owns on the heap.
     pub(super) fn private_heap_bytes(&self) -> u64 {
         let capacity = match self {
             Self::Utf8(value) => value.capacity(),
             Self::Bytes(value) => value.capacity(),
+            Self::Decimal(_) => return super::state_memory::slots::<i256>(1),
+            Self::List(values) => {
+                let slots = super::state_memory::slots::<Self>(values.capacity());
+                return values
+                    .iter()
+                    .map(Self::private_heap_bytes)
+                    .try_fold(slots, u64::checked_add)
+                    .assured("every part owns only addressable allocations");
+            }
             _ => 0,
         };
         super::state_memory::slots::<u8>(capacity)
@@ -1252,13 +1428,51 @@ impl ReorderKeyPart {
             }
             Self::Bytes(value) => u64::try_from(value.len())
                 .assured("an addressable byte string's length fits 64 bits"),
+            Self::List(values) => values
+                .iter()
+                .map(Self::value_bytes)
+                .try_fold(0, u64::checked_add)
+                .assured("the parts' strings and bytes reside in addressable memory"),
             Self::Null
             | Self::Boolean(_)
             | Self::Int64(_)
             | Self::UInt64(_)
+            | Self::Float32(_)
             | Self::Float64(_)
             | Self::Datetime(_)
-            | Self::Duration(_) => 0,
+            | Self::Duration(_)
+            | Self::Decimal(_) => 0,
+        }
+    }
+
+    pub(super) fn part_count(&self) -> usize {
+        match self {
+            Self::List(values) => values
+                .iter()
+                .map(Self::part_count)
+                .try_fold(1, usize::checked_add)
+                .assured("the parts belong to an addressable list"),
+            _ => 1,
+        }
+    }
+
+    /// What a present decimal adds to the estimated Arrow payload of archived keys. A part does not
+    /// know its column's digits, so the wider column's bytes bound the narrower one's.
+    pub(super) fn projected_decimal_bytes() -> u64 {
+        nervix_models::DecimalWidth::Bits256.bytes().arch_into()
+    }
+
+    /// A field's contribution to the estimated Arrow payload when grouping archived keys.
+    pub(super) fn projected_bytes(&self) -> u64 {
+        match self {
+            Self::Utf8(_) | Self::Bytes(_) => self.value_bytes(),
+            Self::Decimal(_) => Self::projected_decimal_bytes(),
+            Self::List(values) => values
+                .iter()
+                .map(Self::projected_bytes)
+                .try_fold(8, u64::checked_add)
+                .assured("the key's list values fit the projected group size"),
+            _ => 8,
         }
     }
 }
@@ -1541,15 +1755,17 @@ mod tests {
     #[test]
     fn tensor_mappings_keep_the_sensitivity_of_negated_and_converted_fields() {
         let sensitivity = VmSchemaSensitivity::from_sensitive_fields(["secret"]);
-        let converted = |name: &str| Expression::TryCast {
+        let converted = |name: &str| Expression::Conversion {
             expression: Box::new(input_field(name)),
-            target: ParseAsType::F32,
+            function: nervix_models::ConversionFunction::TryCast,
+            target: Some(ParseAsType::F32),
         };
         let negated_cast = Expression::Unary {
             operator: UnaryOperator::Negate,
-            expression: Box::new(Expression::Cast {
+            expression: Box::new(Expression::Conversion {
                 expression: Box::new(input_field("secret")),
-                target: ParseAsType::F32,
+                function: nervix_models::ConversionFunction::Cast,
+                target: Some(ParseAsType::F32),
             }),
         };
 
@@ -1577,12 +1793,12 @@ mod tests {
                 Expression::JsonValue {
                     document: Box::new(input_field(document)),
                     path: path.clone(),
-                    target: ParseAsType::F32,
+                    target: None,
                 },
                 Expression::TryJsonValue {
                     document: Box::new(input_field(document)),
                     path: path.clone(),
-                    target: ParseAsType::F32,
+                    target: Some(ParseAsType::F32),
                 },
                 Expression::JsonExists {
                     document: Box::new(input_field(document)),

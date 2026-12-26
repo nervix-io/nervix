@@ -21,7 +21,7 @@ use nervix_primitives::{
         mpsc::{self, error::TrySendError},
         oneshot,
     },
-    task::{AbortOnDropHandle, JoinError},
+    task::{AbortOnDropHandle, Cancelled},
     time::{Instant, timeout},
 };
 use tokio::io::AsyncReadExt as _;
@@ -141,11 +141,6 @@ async fn answer_signaling(mut socket: WebSocketStream<TcpStream>) -> io::Result<
 /// Answers an opening upgrade with `status`. A client that gives up before the answer arrives ends
 /// without a failure.
 async fn refuse_upgrade(stream: TcpStream, status: StatusCode) -> io::Result<()> {
-    #[expect(
-        clippy::result_large_err,
-        reason = "tungstenite requires an unboxed HTTP rejection response in its handshake \
-                  callback"
-    )]
     let refuse = |_: &Request, _: Response| -> Result<Response, ErrorResponse> {
         let mut answer = ErrorResponse::new(Some("refused by the fixture".to_string()));
         *answer.status_mut() = status;
@@ -413,7 +408,6 @@ impl WebsocketPeer {
             loop {
                 nervix_primitives::task::consume_budget().await;
                 let (stream, _) = listener.accept().await?;
-                #[expect(clippy::result_large_err, reason = "tungstenite requires an unboxed HTTP rejection response in its handshake callback")]
                 let verify_upgrade = |request: &tokio_tungstenite::tungstenite::handshake::server::Request, mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
                     if request.headers().get("authorization") != Some(&tokio_tungstenite::tungstenite::http::HeaderValue::from_static("Bearer fixture")) {
                         return Err(tokio_tungstenite::tungstenite::http::Response::builder().status(401).body(Some("missing fixture authorization".to_string())).assured("401 and a string body form a response"));
@@ -559,7 +553,7 @@ impl WebsocketPeer {
             .assured("the peer waits for its payload to be released");
     }
 
-    pub(super) async fn join(self) -> Result<io::Result<()>, JoinError> {
+    pub(super) async fn join(self) -> Result<io::Result<()>, Cancelled> {
         self.task.await
     }
 
@@ -569,8 +563,7 @@ impl WebsocketPeer {
             .await
             .assured("the peer task observes cancellation")
         {
-            Err(error) if error.is_cancelled() => {}
-            Ok(Ok(())) => {}
+            Err(Cancelled) | Ok(Ok(())) => {}
             outcome => panic!("the WebSocket fixture failed: {outcome:?}"),
         }
     }
@@ -908,11 +901,6 @@ impl WebsocketPeer {
                 nervix_primitives::task::consume_budget().await;
                 let (stream, _) = listener.accept().await?;
                 let mut offer = None;
-                #[expect(
-                    clippy::result_large_err,
-                    reason = "tungstenite requires an unboxed HTTP rejection response in its \
-                              handshake callback"
-                )]
                 let answer_upgrade = |request: &Request,
                                       mut response: Response|
                  -> Result<Response, ErrorResponse> {

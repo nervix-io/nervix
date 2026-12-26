@@ -31,8 +31,9 @@ use nervix_models::{
     CanonicalImpactSet, CommandExecutionReference, DomainLifecycleCommand, DomainName, DomainState,
     DomainStatus, ExecutionStepImpactReport, ImpactNodeCoverage, ImpactPlanningBasis, Model,
     ModelIndex, OwnershipMoveImpact, ResourceId, ResourceName, ResourceUploads, ScheduledDomain,
-    Statement, Timestamp, TransactionOperationAdmission, TransactionOperationNumber,
-    TransactionPosition, TransactionPreviewIdentity, TransactionStatus, UserName,
+    StateChangeOperation, Statement, Timestamp, TransactionOperationAdmission,
+    TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity, TransactionStatus,
+    UserName,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use nervix_primitives::{
@@ -254,20 +255,20 @@ pub(in crate::application) enum TransactionCommitError {
     MissingProgress { id: String },
     #[error("transaction '{id}' has invalid recorded commit progress")]
     InvalidProgress { id: String },
-    #[error("failed to synchronize registry before resuming transaction '{id}'")]
-    SynchronizeRegistry { id: String },
     #[error("failed to recover transaction '{id}' domain quiescence")]
     RecoverQuiescence { id: String },
     #[error("transaction '{id}' planning inputs changed: {reason}")]
     PlanningInputsChanged { id: String, reason: String },
-    #[error("transaction '{id}' commit task failed")]
-    TaskJoin { id: String },
     #[error("failed to prepare the complete commit plan for transaction '{id}'")]
     PreparePlan { id: String },
     #[error("failed to archive the complete commit report for transaction '{id}'")]
     ArchiveReport { id: String },
     #[error("transaction '{id}' commit was cancelled because the node's shutdown deadline passed")]
     ShutdownCancelled { id: String },
+    /// The transaction finished, but the wait for its outcome on every live node failed in a way no
+    /// further round waits out. The completion failure beneath says why.
+    #[error("transaction '{id}' finished, but its outcome could not be awaited on every live node")]
+    OutcomeVisibility { id: String },
 }
 
 impl TransactionCommitError {
@@ -699,11 +700,16 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::RefreshLicense(_) => "REFRESH LICENSE",
         Statement::ReleaseLicense(_) => "RELEASE LICENSE",
         Statement::RotateLicenseClusterKey(_) => "ROTATE LICENSE CLUSTER KEY",
+        Statement::RotateContinuationSecret(_) => "ROTATE CONTINUATION SECRET",
         Statement::CreateUser(_) => "CREATE USER",
         Statement::UploadResource(_) => "UPLOAD RESOURCE",
         Statement::Backup(_) => "BACKUP",
         Statement::Restore(_) => "RESTORE",
         Statement::ResetWasmState(_) => "RESET WASM PROCESSOR STATE",
+        Statement::ChangeState(change) => match change.change.operation() {
+            StateChangeOperation::Delete => "DELETE STATE",
+            StateChangeOperation::Update => "UPDATE STATE",
+        },
         Statement::DropNode(_) => "DROP NODE",
         Statement::CordonNode(_) => "CORDON",
         Statement::UncordonNode(_) => "UNCORDON",
@@ -1213,6 +1219,7 @@ impl SessionServiceImpl {
             schedule: control.planning_inputs.scheduled().cloned(),
             basis,
             operation_references: operation_references.to_vec(),
+            hostname_owners: control.hostname_owners.clone(),
         };
         let planning_domain = domain.clone();
         let (plan, inspected) = Registry::plan_transaction_captured(
@@ -1717,13 +1724,15 @@ impl SessionServiceImpl {
                         }
                     })
                     .await;
+                // The node began turning off before the commit task finished, or its runtime
+                // ended the task as it shut down. The task's panic ends the process.
                 match commit {
                     Ok(Some(result)) => result,
-                    Ok(None) => Err(Report::new(TransactionCommitError::ShutdownCancelled {
-                        id: id.clone(),
-                    })),
-                    Err(error) => Err(Report::new(error)
-                        .change_context(TransactionCommitError::TaskJoin { id: id.clone() })),
+                    Ok(None) | Err(nervix_primitives::task::Cancelled) => {
+                        Err(Report::new(TransactionCommitError::ShutdownCancelled {
+                            id: id.clone(),
+                        }))
+                    }
                 }
             }
         };
@@ -1875,10 +1884,6 @@ impl SessionServiceImpl {
     ) -> Result<ReplicatedTransaction, Report<TransactionCommitError>> {
         // Each commit phase has its own state machine. Poll them indirectly so this recovery loop
         // does not embed every phase's future state in its own debug poll frame.
-        self.inner
-            .registry
-            .synchronize_cluster_schedule(&Box::pin(self.inner.consensus.current_schedule()).await)
-            .change_context(TransactionCommitError::SynchronizeRegistry { id: id.to_string() })?;
         loop {
             nervix_primitives::task::consume_budget().await;
             let leader_id = Box::pin(self.inner.consensus.current_leader()).await;
@@ -1949,10 +1954,9 @@ impl SessionServiceImpl {
             )
             .await;
             let expected_schedule = current_inputs.scheduled().cloned();
-            let current_models = self
-                .inner
-                .registry
-                .transaction_planning_models(&transaction.domain);
+            // The step is restored against the Models the same committed inputs hold, which every
+            // earlier step of this commit already changed.
+            let current_models = current_inputs.committed_models();
             let planned_step = match Registry::restore_transaction_commit_step(
                 &transaction.domain,
                 current_models,
@@ -2537,8 +2541,7 @@ impl SessionServiceImpl {
                         error!(
                             transaction_id = id,
                             error = %format_args!("{error:#}"),
-                            "failed to expire inactive Plexus transaction; not retried until a \
-                             later tenure or a restart"
+                            "failed to expire inactive Plexus transaction"
                         );
                     } else {
                         warn!(
@@ -2574,8 +2577,7 @@ impl SessionServiceImpl {
                 if failure.is_fatal() {
                     error!(
                         error = %format_args!("{error:#}"),
-                        "failed to remove expired transaction tombstones; not retried until a \
-                         later tenure or a restart"
+                        "failed to remove expired transaction tombstones"
                     );
                 } else {
                     warn!(error = %format_args!("{error:#}"), "failed to remove expired transaction tombstones");
@@ -2649,8 +2651,7 @@ impl SessionServiceImpl {
                     error!(
                         transaction_id = id,
                         error = %format_args!("{error:#}"),
-                        "failed to resume replicated Plexus commit; not retried until a later \
-                         tenure or a restart"
+                        "failed to resume replicated Plexus commit"
                     );
                 } else {
                     warn!(

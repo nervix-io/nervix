@@ -3,10 +3,8 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Starting an ingestor: preparing its quiescence, refusing a second start, compiling
-//!   its dependencies, and handing its input plan to the composition path that opens a transport's
-//!   connector, or to the client ingestor the node hosts.
-//! - **Depends on.** Ingestor start plans, the composition path, the host ingestor launcher, and the
-//!   client ingestor the server keeps.
+//!   its dependencies, and handing its input plan to the composition path that opens its connector.
+//! - **Depends on.** Ingestor start plans, the composition path and the host ingestor launcher.
 //! - **Must not know.** Plexus parsing, registry validation, or placement computation.
 
 #![cfg_attr(
@@ -21,8 +19,11 @@
     )
 )]
 
-use super::{ingestor_start::RetiringIngestorInput, *};
+use super::{
+    client_ingestor::ClientProducerConnectorPlan, ingestor_start::RetiringIngestorInput, *,
+};
 
+mod client;
 mod composition;
 #[cfg(test)]
 mod composition_fixture;
@@ -30,12 +31,20 @@ mod composition_fixture;
 mod composition_shuttle_tests;
 #[cfg(test)]
 mod composition_tests;
-mod connector;
+pub(in crate::runtime) mod connector;
 mod connector_host;
 mod domain_offsets;
 pub(in crate::runtime) mod endpoint;
+#[cfg(all(test, feature = "shuttle"))]
+mod enforced_stop_shuttle_tests;
 pub(in crate::runtime) mod http;
+#[cfg(all(test, feature = "shuttle"))]
+mod intake_drain_shuttle_tests;
 pub(in crate::runtime) mod kafka;
+#[cfg(all(test, feature = "shuttle"))]
+mod kept_payload_shuttle_tests;
+#[cfg(test)]
+mod kept_payload_tests;
 pub(in crate::runtime) mod mqtt;
 pub(in crate::runtime) mod nats;
 pub(in crate::runtime) mod prometheus;
@@ -102,6 +111,24 @@ pub(crate) enum IngestorConnectorStartError {
     DomainOffsetsNotAuthoritative {
         connector: nervix_models::ConnectorKind,
     },
+}
+
+impl IngestorConnectorPlan {
+    /// A live push listener remains useful to a new graph copy with the same input plan.
+    pub(super) fn retains_listener_during_replacement(&self) -> bool {
+        match self {
+            Self::Nats(NatsIngestorStartPlan::Subject(_))
+            | Self::Redis(RedisIngestorStartPlan::PubSub(_))
+            | Self::Syslog(SyslogIngestorStartPlan::Listener(_))
+            | Self::Websockets(WebsocketsIngestorStartPlan::Connection(_))
+            | Self::ZeroMq(ZeroMqIngestorStartPlan::Pull(_)) => true,
+            Self::Mqtt(MqttIngestorStartPlan::Topic(plan)) => {
+                plan.session == nervix_models::MqttSession::Clean
+                    || plan.qos == nervix_models::MqttQos::Qos0
+            }
+            _ => false,
+        }
+    }
 }
 
 impl RetiringIngestorInput {
@@ -321,7 +348,12 @@ impl Runtime {
     fn retire_endpoint_input(&self, retirement: &RetiringIngestorInput) {
         let ingestor = &retirement.previous.ingestor;
         for unit in &retirement.units {
-            self.remove_ingestor_quiescence(&ingestor.domain, &ingestor.name, *unit);
+            drop(self.remove_ingestor_quiescence(
+                &ingestor.domain,
+                &ingestor.name,
+                *unit,
+                IngestorQuiesceEnd::InputRetired,
+            ));
         }
     }
 
@@ -339,7 +371,6 @@ impl Runtime {
             input,
             suspended,
         } = plan;
-        let quiesce = self.prepare_ingestor_quiescence(&ingestor.domain, ingestor);
         if self.inner.ingestors.contains_key(&ingestor.runtime_key()) {
             return Err(Report::new(IngestorStartError::AlreadyRunning {
                 domain: ingestor.domain.clone(),
@@ -347,6 +378,20 @@ impl Runtime {
                 unit: ingestor.unit,
             }));
         }
+        let replacement_source = match (input, *suspended) {
+            (IngestorInputPlan::Transport(input), false) => Some(&input.source),
+            _ => None,
+        };
+        if let Some(previous) =
+            self.ingestor_quiesce_control(&ingestor.domain, &ingestor.name, ingestor.unit)
+            && previous
+                .listener_replacement
+                .close_if_changed(replacement_source)
+                .await
+        {
+            self.inner.ingestor_statuses.remove(&ingestor.runtime_key());
+        }
+        let quiesce = self.prepare_ingestor_quiescence(&ingestor.domain, ingestor);
 
         if *suspended {
             self.prepare_ingestor_readiness(&ingestor.domain, &ingestor.name, ingestor.unit);
@@ -361,8 +406,10 @@ impl Runtime {
                 ingestor.runtime_key(),
                 IngestorRuntime {
                     shutdown: StdArc::new(shutdown),
+                    cut: CancellationToken::new(),
                     parametrized: Vec::new(),
                     tasks: Vec::new(),
+                    endpoint_intake: None,
                     domain_offsets: None,
                 },
             );
@@ -372,15 +419,31 @@ impl Runtime {
             input,
             dependencies,
         } = self.ingestor_dependencies(ingestor, input).await?;
-        let (codec, entity) = match input {
-            BoundIngestorInput::Transport { codec, source } => (codec, source),
-            BoundIngestorInput::Client { plan, generation } => {
-                self.host_client_ingestor(ingestor, &plan, generation, quiesce, dependencies);
-                return Ok(());
+        match input {
+            BoundIngestorInput::Transport { codec, source } => {
+                let listener_source = source
+                    .retains_listener_during_replacement()
+                    .then(|| source.clone());
+                let connector = self.compose_transport(source, ingestor).await?;
+                self.host_ingestor(ingestor, quiesce, dependencies, connector, |host| {
+                    connector::RuntimeIngestorHost::new(host, codec)
+                        .with_listener_source(listener_source)
+                });
             }
-        };
-        let connector = self.compose_transport(entity, ingestor).await?;
-        self.host_ingestor(ingestor, quiesce, dependencies, codec, connector);
+            BoundIngestorInput::Client { plan, generation } => {
+                let plan = ClientProducerConnectorPlan { plan, generation };
+                let connector = self.compose_ingestor(plan, ingestor).await?;
+                self.host_ingestor(
+                    ingestor,
+                    quiesce,
+                    dependencies,
+                    connector,
+                    std::convert::identity,
+                );
+                // An opener woken by this announcement finds the installed execution.
+                self.inner.client_endpoint_starts.send_replace(());
+            }
+        }
         Ok(())
     }
 }
@@ -404,7 +467,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::runtime::resources::RuntimeResourceError;
+    use crate::{registry::EntrypointPlans, runtime::resources::RuntimeResourceError};
 
     fn named<T>(value: &str) -> T
     where
@@ -714,7 +777,13 @@ mod tests {
                     value: addr.to_string(),
                 },
                 nervix_models::ClientConfigEntry {
-                    key: nervix_models::PULSAR_MAX_MESSAGE_SIZE_KEY.to_string(),
+                    key: nervix_models::defined_names(nervix_models::ConnectorKind::Pulsar)
+                        .client_schema(nervix_models::ConnectorKind::Pulsar)
+                        .assured("Pulsar declares a client schema")
+                        .key("max_message_size")
+                        .assured("Pulsar declares 'max_message_size'")
+                        .name
+                        .to_string(),
                     value: "5242880".to_string(),
                 },
             ]
@@ -791,6 +860,9 @@ mod tests {
                 method: "GET".to_owned(),
                 headers: Vec::new(),
                 max_body_size: None,
+                responses: nervix_models::HttpResponseRules::every_status(
+                    nervix_models::HttpResponseOutcome::Retry,
+                ),
                 every: "1s"
                     .parse()
                     .assured("the fixture cadence is a positive duration"),
@@ -896,6 +968,9 @@ mod tests {
                     method: "GET".to_owned(),
                     headers: Vec::new(),
                     max_body_size: None,
+                    responses: nervix_models::HttpResponseRules::every_status(
+                        nervix_models::HttpResponseOutcome::Retry,
+                    ),
                     every: cadence,
                     mode: nervix_models::HttpRequestIngestMode::NoAck,
                     quiesce: IngestQuiesceMode::Suspend,
@@ -1031,7 +1106,11 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         let mut resolving = std::collections::BTreeSet::new();
         for kind in nervix_models::IngestorEntityKind::all() {
-            if kind.capabilities().host.resolver.is_required() {
+            if nervix_models::IngestorEntityCapabilities::of(kind)
+                .host
+                .resolver
+                .is_required()
+            {
                 resolving.insert(kind.phrase());
             }
         }

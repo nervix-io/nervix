@@ -411,6 +411,7 @@ fn compile_sql_values_program(
     emitter: &EmitterName,
     mapping: &MappedValuesPlan,
     input_schema: StdArc<arrow_schema::Schema>,
+    input_sensitivity: VmSchemaSensitivity,
     udfs: Option<&UdfExecutor>,
     vm_settings: nervix_vm::VmSettings,
 ) -> error_stack::Result<CompiledSqlValuesProgram, MappedValuesError> {
@@ -446,10 +447,13 @@ fn compile_sql_values_program(
             })
             .collect::<Vec<_>>(),
     ));
+    // The registry refused every mapping whose value is sensitive unless it leaks it, and the
+    // input's sensitivity still decides what a conversion error inside a mapping may show.
     let compile_bindings = vec![
         VmCompileBinding::writeonly(namespace, output_schema.clone()),
-        VmCompileBinding::readonly("input", input_schema.clone()),
-        VmCompileBinding::readonly("message", input_schema),
+        VmCompileBinding::readonly("input", input_schema.clone())
+            .with_sensitivity(input_sensitivity.clone()),
+        VmCompileBinding::readonly("message", input_schema).with_sensitivity(input_sensitivity),
     ];
     let mut error_sites = compiled_message_error_sites(
         parsed,
@@ -517,6 +521,9 @@ pub(in crate::runtime) struct MappedValuesProjectionInit<'a> {
     pub(in crate::runtime) emitter: &'a EmitterName,
     pub(in crate::runtime) mapping: &'a MappedValuesPlan,
     pub(in crate::runtime) input_schema: StdArc<arrow_schema::Schema>,
+    /// The sensitivity of the input's fields, which decides what a conversion error in a mapped
+    /// value may show.
+    pub(in crate::runtime) input_sensitivity: VmSchemaSensitivity,
     pub(in crate::runtime) udfs: Option<&'a UdfExecutor>,
 }
 
@@ -544,10 +551,17 @@ impl MappedValuesProjection {
             emitter,
             mapping,
             input_schema,
+            input_sensitivity,
             udfs,
         } = init;
-        let program =
-            compile_sql_values_program(emitter, mapping, input_schema, udfs, vm_settings)?;
+        let program = compile_sql_values_program(
+            emitter,
+            mapping,
+            input_schema,
+            input_sensitivity,
+            udfs,
+            vm_settings,
+        )?;
         let target_columns = mapping.columns.clone();
         let output_fields = program.program.output_schema.fields();
         if output_fields.len() != target_columns.len() {
@@ -816,7 +830,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        runtime::test_fixtures::{emitter_context, expression, input_schema, named, test_schema},
+        runtime::test_fixtures::{
+            emitter_context, expression, input_schema, named,
+            node_worker_stack::on_a_node_worker_stack, test_schema,
+        },
         runtime_schema::test_runtime_row,
     };
 
@@ -917,6 +934,7 @@ mod tests {
             emitter: &emitter,
             mapping: &mapping,
             input_schema: schema.arrow_schema(),
+            input_sensitivity: schema.vm_sensitivity(),
             udfs: None,
         })
         .expect("the test VALUES mapping should compile")
@@ -1029,6 +1047,7 @@ mod tests {
             emitter: &emitter,
             mapping: &mapping,
             input_schema: schema.arrow_schema(),
+            input_sensitivity: schema.vm_sensitivity(),
             udfs: None,
         })
         .expect("the test VALUES mapping should compile");
@@ -1071,6 +1090,7 @@ mod tests {
             emitter: &emitter,
             mapping: &mapping,
             input_schema: schema.arrow_schema(),
+            input_sensitivity: schema.vm_sensitivity(),
             udfs: None,
         })
         .expect("the test VALUES mapping should compile");
@@ -1252,6 +1272,7 @@ mod tests {
             emitter: &emitter,
             mapping: &mapping,
             input_schema: input_schema().arrow_schema(),
+            input_sensitivity: input_schema().vm_sensitivity(),
             udfs: None,
         })
         .expect("the test VALUES mapping should compile")
@@ -1355,8 +1376,12 @@ mod tests {
     /// A request the emitter divides ends its write. Its parts take its place and are sent at once,
     /// in the next write, ahead of the request after them, and each part's answer settles only the
     /// row it carries. Nothing is prepared again.
-    #[nervix_primitives::test]
-    async fn a_divided_request_is_sent_again_as_its_parts_at_once_ahead_of_the_requests_after_it() {
+    #[test]
+    fn a_divided_request_is_sent_again_as_its_parts_at_once_ahead_of_the_requests_after_it() {
+        on_a_node_worker_stack(sends_the_parts_of_a_divided_request());
+    }
+
+    async fn sends_the_parts_of_a_divided_request() {
         let context = emitter_context();
         let ScriptedRequests {
             mut connector,
@@ -1543,6 +1568,7 @@ mod tests {
             emitter: &emitter,
             mapping: &mapping,
             input_schema: schema.arrow_schema(),
+            input_sensitivity: schema.vm_sensitivity(),
             udfs: None,
         })
         .err()

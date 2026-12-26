@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::{hint::black_box, net::IpAddr};
 
 use arch_into::ArchInto as _;
 use arrow_array::{
@@ -8,7 +8,7 @@ use arrow_array::{
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use error_stack::ResultExt as _;
 use meticulous::ResultExt as _;
 use nervix_approx_into::ApproxInto as _;
@@ -36,6 +36,10 @@ mod list_arithmetic;
 #[path = "vm/list_shapes.rs"]
 mod list_shapes;
 
+#[path = "vm/conversions.rs"]
+mod conversions;
+#[path = "vm/decimal_arithmetic.rs"]
+mod decimal_arithmetic;
 #[path = "vm/list_conversions.rs"]
 mod list_conversions;
 #[path = "vm/node_selectors.rs"]
@@ -678,9 +682,12 @@ fn compile_float_arithmetic() -> Arc<CompiledProgram> {
 }
 
 fn compile_nullable_casts() -> Arc<CompiledProgram> {
-    let program =
-        parse_program("SET left_int = input.left AS INT64, right_f32 = input.right AS FLOAT32")
-            .expect("benchmark program must parse");
+    // The whole numbers of `divisor` convert to `I64`, so this measures the conversion kernels over
+    // nullable columns; the conversion benchmarks measure rows that fail.
+    let program = parse_program(
+        "SET left_int = CAST::<I64>(input.divisor), right_f32 = CAST::<F32>(input.right)",
+    )
+    .expect("benchmark program must parse");
     compile_program_with_options_for_bindings(
         &program,
         nullable_cast_output_schema(),
@@ -751,8 +758,8 @@ fn compile_numeric_compare() -> Arc<CompiledProgram> {
 fn compile_text_transform() -> Arc<CompiledProgram> {
     let program = parse_program(
         "SET trimmed = trim(input.text), characters = length(input.text), replaced = \
-         replace(input.text, input.needle, input.suffix), number_text = input.number AS STRING, \
-         parsed_number = input.numeric_text AS INT64",
+         replace(input.text, input.needle, input.suffix), number_text = \
+         CAST::<STRING>(input.number), parsed_number = PARSE::<I64>(input.numeric_text)",
     )
     .expect("benchmark program must parse");
     compile_program_with_options_for_bindings(
@@ -767,7 +774,7 @@ fn compile_text_transform() -> Arc<CompiledProgram> {
 
 fn compile_list() -> Arc<CompiledProgram> {
     let program = parse_program(
-        "SET total = sum(input.values), first_value = first(input.values), last_value = \
+        "SET total = sum::<I64>(input.values), first_value = first(input.values), last_value = \
          last(input.values), nth_value = nth(input.values, input.index), value_count = \
          count(input.values)",
     )
@@ -798,12 +805,13 @@ fn compile_fixed_collection() -> Arc<CompiledProgram> {
 fn compile_ragged_collection() -> Arc<CompiledProgram> {
     let item = StdArc::new(Field::new("item", DataType::Int64, false));
     compile_numeric_program(
-        "SET sliced = slice(input.values, 0, 2), member = contains(input.values, input.index), \
-         shared = overlap(input.values, input.values), least = min(input.values), average = \
-         mean(input.values), distance_value = distance(input.values, input.values)",
+        "SET ranged = list_range(input.values, 0, 2), member = contains(input.values, \
+         input.index), shared = overlap(input.values, input.values), least = min(input.values), \
+         average = mean::<F64>(input.values), distance_value = distance(input.values, \
+         input.values)",
         collection_schema(),
         &[
-            ("sliced", DataType::List(item)),
+            ("ranged", DataType::List(item)),
             ("member", DataType::Boolean),
             ("shared", DataType::Boolean),
             ("least", DataType::Int64),
@@ -1032,28 +1040,39 @@ fn compile_window_aggregate_input() -> Arc<CompiledProgram> {
     .expect("window aggregate input benchmark program must compile")
 }
 
-/// `CORRELATE WHERE` over one arriving record and the candidates retained for it. Its row count
-/// is the retained candidate count, so this is the stateful shape whose batches grow with the
-/// correlation window rather than with the arrival rate.
-fn compile_correlate_where() -> Arc<CompiledProgram> {
-    let program =
-        parse_program("WHERE left.tenant = right.tenant AND left.sequence = right.sequence")
-            .expect("correlate where benchmark program must parse");
+/// The key one correlator side constructs for every record of an arriving batch, read through
+/// that side's own scope. An arrival then looks only at the records waiting under an equal key, so
+/// this per-batch projection is the whole of the correlator's VM work before its pairs.
+fn compile_correlate_key() -> Arc<CompiledProgram> {
+    let program = parse_program(
+        "SET output.tenant = left.tenant, output.sequence = left.sequence, output.reference = \
+         lower(left.region)",
+    )
+    .expect("correlate key benchmark program must parse");
     compile_program_with_options_for_bindings(
         &program,
-        stateful_schema(),
+        correlation_key_schema(),
         [
-            CompileBinding::writable("left", stateful_schema()),
-            CompileBinding::readonly("right", stateful_schema()),
+            CompileBinding::readonly("left", stateful_schema()),
+            CompileBinding::writeonly("output", correlation_key_schema()),
         ],
-        CompileOptions::default(),
+        explicit_only_options(),
     )
     .map(Arc::new)
-    .expect("correlate where benchmark program must compile")
+    .expect("correlate key benchmark program must compile")
 }
 
-/// The set-only construction a correlator runs over the pairs `CORRELATE WHERE` matched, reading
-/// both sides through explicit `left` and `right` scopes.
+/// The fields of the key the correlate-key benchmark constructs.
+fn correlation_key_schema() -> StdArc<Schema> {
+    StdArc::new(Schema::new(vec![
+        Field::new("tenant", DataType::Utf8, true),
+        Field::new("sequence", DataType::Int64, true),
+        Field::new("reference", DataType::Utf8, true),
+    ]))
+}
+
+/// The set-only construction a correlator runs over the pairs its keys matched, reading both
+/// sides through explicit `left` and `right` scopes.
 fn compile_correlate_output() -> Arc<CompiledProgram> {
     let program = parse_program(
         "SET output.tenant = left.tenant, output.region = right.region, output.sequence = \
@@ -1801,13 +1820,15 @@ fn numeric_kernel_benches(c: &mut Criterion) {
         ConstantDivisionCase {
             name: "i16_constant_division",
             data_type: DataType::Int16,
-            source: "SET quotient = input.left / 7 AS I16, remainder = input.left % 7 AS I16",
+            source: "SET quotient = input.left / CAST::<I16>(7), remainder = input.left % \
+                     CAST::<I16>(7)",
             batch: i16_arithmetic_batch,
         },
         ConstantDivisionCase {
             name: "i32_constant_division",
             data_type: DataType::Int32,
-            source: "SET quotient = input.left / 7 AS I32, remainder = input.left % 7 AS I32",
+            source: "SET quotient = input.left / CAST::<I32>(7), remainder = input.left % \
+                     CAST::<I32>(7)",
             batch: i32_arithmetic_batch,
         },
         ConstantDivisionCase {
@@ -2692,28 +2713,28 @@ fn json_extraction_benches(c: &mut Criterion) {
     let programs = [
         JsonProgram {
             name: "one_field",
-            source: "SET customer_id = JSON_VALUE(input.doc, '$.customer.id' AS I64)",
+            source: "SET customer_id = JSON_VALUE::<I64>(input.doc, '$.customer.id')",
             outputs: vec![("customer_id", DataType::Int64)],
         },
         JsonProgram {
             name: "four_fields_one_column",
-            source: "SET customer_id = JSON_VALUE(input.doc, '$.customer.id' AS I64), amount = \
-                     JSON_VALUE(input.doc, '$.amount' AS F64), paid = JSON_VALUE(input.doc, \
-                     '$.paid' AS BOOL), country = JSON_VALUE(input.doc, '$.shipping.country' AS \
-                     STRING)",
+            source: "SET customer_id = JSON_VALUE::<I64>(input.doc, '$.customer.id'), amount = \
+                     JSON_VALUE::<F64>(input.doc, '$.amount'), paid = \
+                     JSON_VALUE::<BOOL>(input.doc, '$.paid'), country = \
+                     JSON_VALUE::<STRING>(input.doc, '$.shipping.country')",
             outputs: four_fields.to_vec(),
         },
         JsonProgram {
             name: "four_fields_four_columns",
-            source: "SET customer_id = JSON_VALUE(input.doc, '$.customer.id' AS I64), amount = \
-                     JSON_VALUE(input.doc_b, '$.amount' AS F64), paid = JSON_VALUE(input.doc_c, \
-                     '$.paid' AS BOOL), country = JSON_VALUE(input.doc_d, '$.shipping.country' AS \
-                     STRING)",
+            source: "SET customer_id = JSON_VALUE::<I64>(input.doc, '$.customer.id'), amount = \
+                     JSON_VALUE::<F64>(input.doc_b, '$.amount'), paid = \
+                     JSON_VALUE::<BOOL>(input.doc_c, '$.paid'), country = \
+                     JSON_VALUE::<STRING>(input.doc_d, '$.shipping.country')",
             outputs: four_fields.to_vec(),
         },
         JsonProgram {
             name: "string_vector",
-            source: "SET tags = JSON_VALUE(input.doc, '$.tags' AS VEC<STRING>)",
+            source: "SET tags = JSON_VALUE::<VEC<STRING>>(input.doc, '$.tags')",
             outputs: vec![("tags", tags_type)],
         },
     ];
@@ -2786,12 +2807,13 @@ const CONDITIONAL_PROGRAMS: [ConditionalProgram; 5] = [
     },
     ConditionalProgram {
         name: "parse_arm",
-        source: "SET parsed = CASE WHEN input.selected THEN (input.number_text AS I64) ELSE 0 END",
+        source: "SET parsed = CASE WHEN input.selected THEN (PARSE::<I64>(input.number_text)) \
+                 ELSE 0 END",
         output: ("parsed", DataType::Int64),
     },
     ConditionalProgram {
         name: "tolerant_parse_arm",
-        source: "SET parsed = CASE WHEN input.selected THEN TRY_CAST(input.number_text AS I64) \
+        source: "SET parsed = CASE WHEN input.selected THEN TRY_PARSE::<I64>(input.number_text) \
                  ELSE 0 END",
         output: ("parsed", DataType::Int64),
     },
@@ -2976,7 +2998,7 @@ fn batch_size_sweep_benches(c: &mut Criterion) {
     let ragged_collection_compiled = compile_ragged_collection();
     let key_projection_compiled = compile_key_projection();
     let window_aggregate_input_compiled = compile_window_aggregate_input();
-    let correlate_where_compiled = compile_correlate_where();
+    let correlate_key_compiled = compile_correlate_key();
     let correlate_output_compiled = compile_correlate_output();
     let literal_operands_compiled = compile_literal_operands();
     let regex_constant_compiled = compile_regex_constant_patterns();
@@ -3079,9 +3101,9 @@ fn batch_size_sweep_benches(c: &mut Criterion) {
             },
         );
 
-        let batch = correlation_batch(&correlate_where_compiled, rows);
-        group.bench_with_input(BenchmarkId::new("correlate_where", rows), &rows, |b, _| {
-            b.iter(|| runtime.execute(black_box(&correlate_where_compiled), black_box(&batch)))
+        let batch = stateful_batch(&correlate_key_compiled, rows);
+        group.bench_with_input(BenchmarkId::new("correlate_key", rows), &rows, |b, _| {
+            b.iter(|| runtime.execute(black_box(&correlate_key_compiled), black_box(&batch)))
         });
 
         let batch = correlation_batch(&correlate_output_compiled, rows);
@@ -3099,6 +3121,7 @@ criterion_group!(
     batch_size_sweep_benches,
     conditional_arm_benches,
     numeric_kernel_benches,
+    decimal_arithmetic::benches,
     datetime_kernel_benches,
     duration_kernel_benches,
     calendar_kernel_benches,
@@ -3110,6 +3133,7 @@ criterion_group!(
     list_statistics::list_statistic_benches,
     list_shapes::list_shape_benches,
     list_arithmetic::benches,
+    conversions::conversion_benches,
     list_conversions::list_conversion_benches,
     node_selectors::node_tag_benches
 );

@@ -90,6 +90,19 @@ fn emitter_stop_deadline_elapsed() -> Report<EmitterRuntimeError> {
         .attach_printable("emitter stop deadline elapsed while publishing or retrying")
 }
 
+/// How the backoff an emitter waits out inside a flush or a commit ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineBackoffEnd {
+    /// The next attempt is due, or the emitter gives up what it retries.
+    Due,
+    /// The emitter's task is shutting down.
+    ShutDown,
+    /// The domain began to stop. Its drain waits for no record a retry holds, so what is left goes
+    /// to the retry schedule of the emitter's task, and the task answers the drain and takes its
+    /// input meanwhile.
+    DomainStopping,
+}
+
 /// Why the host is asking an emitter to publish what it staged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EmitterCommitReason {
@@ -268,6 +281,11 @@ impl EmitterPublishFailure {
 
     pub(super) fn error(&self) -> &Report<EmitterRuntimeError> {
         &self.error
+    }
+
+    /// Whether the emitter's buffer never took the batch the attempt was given.
+    pub(super) fn leaves_batch_with_caller(&self) -> bool {
+        self.batch_owner == EmitterPublishBatchOwner::Caller
     }
 
     pub(super) fn into_parts(self) -> (Report<EmitterRuntimeError>, EmitterPublishBatchOwner) {
@@ -453,9 +471,24 @@ impl EmitterConnectorState {
         }
     }
 
-    /// Gives up what the open connector staged once the emitter has retried committing it for as
-    /// long as its `GIVE UP AFTER` allows. Answers whether it gave the staged rows up.
-    pub(super) async fn give_up_staged_if_due(
+    /// Gives up staged rows once their retry limit expires. A drop can end the cleanup, leaving
+    /// the connector to release its staged rows and returning `None` to the task.
+    pub(super) async fn give_up_staged_until_drop(
+        &mut self,
+        give_up: &mut EmitterGiveUp,
+        buffer: &mut EmitterBatchBuffer,
+        node_drop: &NodeDrop,
+    ) -> Option<bool> {
+        if !self.staged_give_up().has_run_out() {
+            return Some(false);
+        }
+        let abandonment = std::pin::pin!(self.give_up_staged_if_due(give_up, buffer));
+        node_drop.cut(abandonment).await
+    }
+
+    /// Gives up staged rows once their retry limit expires as part of an attempt whose caller
+    /// already ends its waits at a drop.
+    async fn give_up_staged_if_due(
         &mut self,
         give_up: &mut EmitterGiveUp,
         buffer: &mut EmitterBatchBuffer,
@@ -950,23 +983,15 @@ impl EmitterConnectorState {
                     context.report_flush_error(label, &reason);
                     let cause = error.current_context().retry_cause();
                     let acks = buffer.pending_acks();
-                    let retry_wait = async {
-                        context.interactions.record_retry(cause, wait);
-                        nervix_primitives::select! {
-                            waited = RuntimeReconnectBackoff::wait_duration_with_ack_alive(
-                                wait,
-                                &context.remote_ack_timing,
-                                control.shutdown_rx,
-                                &acks,
-                            ) => waited,
-                            () = GiveUpClock::until_run_out(give_up_at) => true,
+                    let backoff_end =
+                        Self::wait_out_backoff(context, control, &acks, cause, wait, give_up_at)
+                            .await?;
+                    match backoff_end {
+                        InlineBackoffEnd::Due => {}
+                        InlineBackoffEnd::ShutDown => {
+                            return Err(Report::new(EmitterRuntimeError::ShutdownWhileStalled));
                         }
-                    };
-                    let waited = await_until_emitter_stop_deadline(control.stop_rx, retry_wait)
-                        .await
-                        .map_err(|()| emitter_stop_deadline_elapsed())?;
-                    if !waited {
-                        return Err(Report::new(EmitterRuntimeError::ShutdownWhileStalled));
+                        InlineBackoffEnd::DomainStopping => return Err(error),
                     }
                     control.give_up.collect(buffer).await;
                     if buffer.is_empty() {
@@ -987,35 +1012,42 @@ impl EmitterConnectorState {
         Ok(PublishReport::merge_optional(flushed, committed))
     }
 
-    pub(super) async fn publish_batch(
+    /// Takes `batch` into `buffer` and publishes what the buffer's flush policy releases with it.
+    ///
+    /// The buffer takes the batch as this is called, before the publish is first polled. So whoever
+    /// ends the publish, at one of its waits or before it began, finds the batch in the buffer.
+    pub(super) fn publish_batch(
         &mut self,
         context: &EmitterConnectorContext,
         control: &mut EmitterPublishControl<'_>,
         buffer: &mut EmitterBatchBuffer,
         batch: EmitterPublishBatch,
-    ) -> EmitterPublishResult {
-        if !buffer
+    ) -> impl std::future::Future<Output = EmitterPublishResult> {
+        let releases = buffer
             .push(context, batch)
-            .map_err(EmitterPublishFailure::caller)?
-        {
-            return Ok(None);
+            .map_err(EmitterPublishFailure::caller);
+        async move {
+            if !releases? {
+                return Ok(None);
+            }
+            let flushed = self
+                .flush_buffer(context, control, buffer, EmitterPublishAttemptKind::Initial)
+                .await
+                .map_err(EmitterPublishFailure::buffer)?;
+            // The write may have reached the emitter's commit boundary, which publishes here rather
+            // than waiting for the next wake. Its failure belongs to the emitter: the rows it staged
+            // are no longer in this buffer.
+            let committed = self
+                .commit_staged_once(context, control, buffer, EmitterCommitReason::Cadence)
+                .await
+                .map_err(EmitterPublishFailure::connector)?;
+            Ok(PublishReport::merge_optional(flushed, committed))
         }
-        let flushed = self
-            .flush_buffer(context, control, buffer, EmitterPublishAttemptKind::Initial)
-            .await
-            .map_err(EmitterPublishFailure::buffer)?;
-        // The write may have reached the emitter's commit boundary, which publishes here rather than
-        // waiting for the next wake. Its failure belongs to the emitter: the rows it staged are no
-        // longer in this buffer.
-        let committed = self
-            .commit_staged_once(context, control, buffer, EmitterCommitReason::Cadence)
-            .await
-            .map_err(EmitterPublishFailure::connector)?;
-        Ok(PublishReport::merge_optional(flushed, committed))
     }
 
     /// Publishes what the emitter staged when its commit boundary is reached, retrying a failed
     /// commit on the emitter's declared backoff while the acknowledgements it holds stay alive.
+    /// In a stopping domain it makes one attempt and leaves the retry to the emitter's task.
     async fn commit_staged(
         &mut self,
         label: &str,
@@ -1042,27 +1074,38 @@ impl EmitterConnectorState {
                     return Err(error);
                 }
                 Err(error) if error.current_context().is_retryable_publish_failure() => {
+                    // A stopping domain's drain waits for no commit a retry holds, as it waits for
+                    // no such record: the task's retry schedule makes the next attempt.
+                    if context.clock.is_stopping() {
+                        return Err(error);
+                    }
                     self.reconnect_after(&error, context);
                     if self.give_up_staged_if_due(control.give_up, buffer).await {
                         return Ok(None);
                     }
                     let acks = self.pending_acks(buffer);
                     let give_up_at = self.staged_give_up().deadline();
-                    if !Self::wait_for_commit_retry(
+                    let backoff_end = Self::wait_for_commit_retry(
                         label, context, control, &acks, &error, give_up_at,
                     )
-                    .await?
-                    {
-                        return match reason {
-                            EmitterCommitReason::Drain => {
-                                Err(Report::new(EmitterRuntimeError::ShutdownWhileStalled)
-                                    .attach_printable(
-                                        "emitter drain stopped while a staged commit remained \
-                                         pending",
-                                    ))
-                            }
-                            EmitterCommitReason::Cadence | EmitterCommitReason::Retry => Ok(None),
-                        };
+                    .await?;
+                    match backoff_end {
+                        InlineBackoffEnd::Due => {}
+                        InlineBackoffEnd::ShutDown => {
+                            return match reason {
+                                EmitterCommitReason::Drain => {
+                                    Err(Report::new(EmitterRuntimeError::ShutdownWhileStalled)
+                                        .attach_printable(
+                                            "emitter drain stopped while a staged commit remained \
+                                             pending",
+                                        ))
+                                }
+                                EmitterCommitReason::Cadence | EmitterCommitReason::Retry => {
+                                    Ok(None)
+                                }
+                            };
+                        }
+                        InlineBackoffEnd::DomainStopping => return Err(error),
                     }
                     if self.give_up_staged_if_due(control.give_up, buffer).await {
                         return Ok(None);
@@ -1253,8 +1296,8 @@ impl EmitterConnectorState {
     }
 
     /// Waits out the backoff before the next commit attempt, or until the emitter gives the staged
-    /// rows up at `give_up_at`, whichever comes first, keeping `acks` alive meanwhile. Answers
-    /// whether the wait ended without a shutdown.
+    /// rows up at `give_up_at`, whichever comes first, keeping `acks` alive meanwhile, and answers
+    /// how the wait ended.
     async fn wait_for_commit_retry(
         connector: &str,
         context: &EmitterConnectorContext,
@@ -1262,7 +1305,7 @@ impl EmitterConnectorState {
         acks: &EmitterAcknowledgements,
         error: &Report<EmitterRuntimeError>,
         give_up_at: Option<PhysicalDeadline>,
-    ) -> EmitterRuntimeResult<bool> {
+    ) -> EmitterRuntimeResult<InlineBackoffEnd> {
         let reason = emitter_error_message(error);
         let wait = control.backoff.take_next_delay();
         context.record_retry(
@@ -1273,21 +1316,49 @@ impl EmitterConnectorState {
             None,
         );
         context.report_flush_error(connector, &reason);
-        let retry_wait = async {
-            context
-                .interactions
-                .record_retry(EmitterRetryCause::Commit, wait);
+        Self::wait_out_backoff(
+            context,
+            control,
+            acks,
+            EmitterRetryCause::Commit,
+            wait,
+            give_up_at,
+        )
+        .await
+    }
+
+    /// Waits `wait` before the next attempt of a flush or a commit, or until the emitter gives up
+    /// what it retries at `give_up_at`, keeping `acks` alive meanwhile. A stop of the domain ends
+    /// the wait as it begins: until this returns, the emitter's task neither answers the stop's
+    /// drain nor takes the input that waits for room.
+    async fn wait_out_backoff(
+        context: &EmitterConnectorContext,
+        control: &mut EmitterPublishControl<'_>,
+        acks: &(impl AcknowledgementKeepalive + ?Sized),
+        cause: EmitterRetryCause,
+        wait: Duration,
+        give_up_at: Option<PhysicalDeadline>,
+    ) -> EmitterRuntimeResult<InlineBackoffEnd> {
+        let backoff = async {
+            context.interactions.record_retry(cause, wait);
             nervix_primitives::select! {
                 waited = RuntimeReconnectBackoff::wait_duration_with_ack_alive(
                     wait,
                     &context.remote_ack_timing,
                     control.shutdown_rx,
                     acks,
-                ) => waited,
-                () = GiveUpClock::until_run_out(give_up_at) => true,
+                ) => {
+                    if waited {
+                        InlineBackoffEnd::Due
+                    } else {
+                        InlineBackoffEnd::ShutDown
+                    }
+                }
+                () = GiveUpClock::until_run_out(give_up_at) => InlineBackoffEnd::Due,
+                () = context.clock.stopping() => InlineBackoffEnd::DomainStopping,
             }
         };
-        await_until_emitter_stop_deadline(control.stop_rx, retry_wait)
+        await_until_emitter_stop_deadline(control.stop_rx, backoff)
             .await
             .map_err(|()| emitter_stop_deadline_elapsed())
     }
@@ -1380,9 +1451,10 @@ impl OpenEmitterConnector {
         if !self.staged_give_up.has_run_out() {
             return false;
         }
+        let staged = self.connector.lifecycle().staged_messages();
         let acks = self.connector.lifecycle_mut().abandon_staged().await;
         buffer.report_staged_messages(self.connector.lifecycle().staged_messages());
-        give_up.collect_staged(acks);
+        give_up.collect_staged(acks, staged);
         self.commit_cadence.clear();
         self.staged_give_up = GiveUpClock::NotStarted;
         true
@@ -1645,7 +1717,8 @@ pub(super) fn row_execution_time(
 
 /// Hands `error` to the emitter's error arms for the row at `position`, and resolves the row once
 /// the arms have handled it, however they end. Answers whether this resolved the row: a row an
-/// earlier answer resolved stays as it was.
+/// earlier answer resolved stays as it was. Once the domain's teardown keeps the emitter's failures
+/// from its arms, the row is refused to its source and counted among what the teardown cuts.
 pub(super) async fn route_row_error(
     context: &EmitterConnectorContext,
     batches: &mut [EmitterPublishBatch],
@@ -1687,6 +1760,17 @@ pub(super) async fn route_row_error(
                 "record rejection row {row_index} has no acknowledgment set"
             ))
         })?;
+    if context.cut_report.keeps_failures() {
+        let refusal = error.message;
+        let newly_rejected = batch
+            .mark_rejected_after_delivery(row_index, std::future::ready(()))
+            .await?;
+        if newly_rejected {
+            acks.no_ack(refusal);
+            context.cut_report.count_kept_failures(1);
+        }
+        return Ok(newly_rejected);
+    }
     batch
         .mark_rejected_after_delivery(row_index, async {
             // The arms resolve the row however they end, so every outcome rejects it here.
@@ -1720,6 +1804,7 @@ mod tests {
     use nervix_connector_fake::{FakeEmitter, PublishAnswer, PublishScript, Rows};
 
     mod interaction_metrics;
+    mod stopping;
 
     use super::*;
     use crate::runtime::test_fixtures::{
@@ -1791,6 +1876,7 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             client_stop: nervix_connector::ClientReceiveStop::default(),
+            cut_report: Arc::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
@@ -1863,6 +1949,7 @@ mod tests {
                 emitter: &emitter,
                 mapping: &mapping,
                 input_schema: crate::runtime::test_fixtures::input_schema().arrow_schema(),
+                input_sensitivity: crate::runtime::test_fixtures::input_schema().vm_sensitivity(),
                 udfs: None,
             },
         )

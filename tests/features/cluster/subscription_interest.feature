@@ -163,3 +163,73 @@ Feature: Gossip subscription interest
       """
       """
     When node "node-3" releases the room it filled
+
+  Scenario: A subscriber's node that gossip loses while it answers its probes misses no row
+    Given the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" eventually reports leader "node-1"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Then node "node-1" eventually reports interconnect to "node-2" as "connected"
+    And node "node-1" eventually reports interconnect to "node-3" as "connected"
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( id I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge subscription-interest-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT event_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor
+        FROM event_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      START;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      - domain={{domain}} kind=relay name=events owner=node-1
+      """
+    When these Plexus commands are executed on node "node-3"
+      """
+      CREATE SUBSCRIPTION remote_events TO events;
+      """
+    And http payload is posted to node "node-1" with host "subscription-interest-{{test_id}}.example.com" path "/events"
+      """
+      {"id":1}
+      """
+    Then within "5s" the relay subscription receives a payload
+      """
+      {"id":1}
+      """
+    # Node-3 stays connected and answers every probe, so it still belongs to the cluster, and its
+    # subscriber must receive what is published while gossip does not hear it.
+    When gossip exchanges involving node "node-3" are blocked with a "0s" send delay
+    Then within "90s" node "node-1" eventually reports status containing "raft member 'node-3' is not currently visible in gossip"
+    And node "node-1" eventually reports interconnect to "node-3" as "connected"
+    When http payload is posted to node "node-1" with host "subscription-interest-{{test_id}}.example.com" path "/events"
+      """
+      {"id":2}
+      """
+    And gossip exchanges involving node "node-3" are restored
+    Then node "node-1" sees node "node-3" live
+    When http payload is posted to node "node-1" with host "subscription-interest-{{test_id}}.example.com" path "/events"
+      """
+      {"id":3}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      {"id":2}
+      {"id":3}
+      """

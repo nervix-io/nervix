@@ -13,8 +13,8 @@
 //!   BSON size of what each carries, the upsert model of a conflict action, the server codes that
 //!   refuse a document for good, and the account a failed write gives of each document it carried.
 //!   The `checkout_wait` module beside it publishes the emitter's waits for a pooled connection.
-//! - **Depends on.** The `checkout_wait`, `offline_config` and `tls_identity` modules; the
-//!   connector contract's row emitter, host handle, pooled-client service and lease, division of
+//! - **Depends on.** The `checkout_wait`, `offline_config`, `tls_files` and `tls_identity` modules;
+//!   the connector contract's row emitter, host handle, pooled-client service and lease, division of
 //!   rows into requests and per-record outcomes; the node's bounded executor, which the
 //!   pooled-client host hands over; vocabulary values; the primitives boundary's shared ownership,
 //!   cooperative budget and instants; and `async-trait`, `error-stack`, `meticulous`, `thiserror`,
@@ -42,8 +42,8 @@
         metrics,
         pool,
         reason = "the MongoDB collection emitter writes through the client its host leased for \
-                  it, which opens through the node's bounded executor, and records the writes it \
-                  prepares"
+                  it, which opens and looks at refused TLS files through the node's bounded \
+                  executor, and records the writes it prepares"
     )
 )]
 
@@ -55,9 +55,9 @@ use std::{
 };
 
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray,
-    TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray, RecordBatch,
+    StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use async_trait::async_trait;
 use chrono::DateTime;
@@ -65,7 +65,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use mongodb::{
     Client as DriverClient, Collection, Namespace,
-    bson::{Binary, Bson, Document, RawDocumentBuf, doc, spec::BinarySubtype},
+    bson::{Binary, Bson, Decimal128, Document, RawDocumentBuf, doc, spec::BinarySubtype},
     error::{
         BulkWriteError, Error as DriverError, ErrorKind, InsertManyError, PartialBulkWriteResult,
         WriteConcernError, WriteFailure,
@@ -74,12 +74,13 @@ use mongodb::{
     options::{UpdateOneModel as MongoDbUpdateOneModel, WriteModel as MongoDbWriteModel},
 };
 use nervix_connector::{
-    EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterOpenError,
-    EmitterRecordPosition, EmitterStartResult, EmitterWriteError, EmitterWriteResult,
-    MappedEmitterMember, MappedEmitterRows, MeasuredRequest, MissingExternalEntity,
-    PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease, RejectedEmitterMember,
-    RowEmitter, RowRequest, RowRequestLimits,
+    ConnectorDeclarations, ConnectorDefinedNames, EmitterFinish, EmitterFinishResult, EmitterHost,
+    EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
+    EmitterWriteError, EmitterWriteResult, MappedEmitterMember, MappedEmitterRows, MeasuredRequest,
+    MissingExternalEntity, PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease,
+    RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits,
 };
+use nervix_connector_mongodb_declarations::MongoDbDeclarations;
 use nervix_execution::{Executor, MemoryClass};
 use nervix_models::{
     ClientConfigEntry, ClientPoolBounds, ConnectorKind, ConnectorOutcome, EmitterBatchPolicy,
@@ -95,7 +96,6 @@ use crate::{
     tls_identity::{MongoDbIdentity, PreparedMongoDbClient},
 };
 
-const MONGODB: &str = "mongodb";
 const COLLECTION: &str = "collection";
 
 /// The `_id` MongoDB gives a document that carries none: its element type, the name `_id` and its
@@ -110,6 +110,10 @@ const COLLECTION: &str = "collection";
     )
 )]
 const GENERATED_ID_BYTES: u64 = 17;
+
+impl ConnectorDeclarations for MongoDbCollectionEmitter {
+    const DEFINED_NAMES: ConnectorDefinedNames = MongoDbDeclarations::DEFINED_NAMES;
+}
 
 impl nervix_connector::EmitterConnector for MongoDbCollectionEmitter {
     const KIND: nervix_models::EmitterEntityKind = Self::KIND;
@@ -136,6 +140,10 @@ struct MongoDbClientInner {
     /// Every handle retains the private combined identity. The final drop releases it for
     /// removal through the node's executor.
     _identity: Option<MongoDbIdentity>,
+}
+
+impl ConnectorDeclarations for MongoDbClient {
+    const DEFINED_NAMES: ConnectorDefinedNames = MongoDbDeclarations::DEFINED_NAMES;
 }
 
 /// The node's shared client is the pooled client of a MongoDB `CLIENT`, which the host opens once
@@ -204,12 +212,17 @@ impl MongoDbClient {
         executor: &Executor,
     ) -> EmitterStartResult<Self> {
         let options = MongoDbClientConfiguration::parse(config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: MONGODB })?
+            .change_context(EmitterOpenError::InvalidConfiguration {
+                connector: MongoDbCollectionEmitter::connector_name(),
+            })?
             .into_options();
-        let mut prepared = options
-            .prepare(executor)
-            .await
-            .change_context(EmitterOpenError::Initialize { connector: MONGODB })?;
+        let mut prepared =
+            options
+                .prepare(executor)
+                .await
+                .change_context(EmitterOpenError::Initialize {
+                    connector: MongoDbCollectionEmitter::connector_name(),
+                })?;
         prepared.options.min_pool_size = Some(bounds.minimum());
         prepared.options.max_pool_size = Some(bounds.maximum().get());
         let client = Self::from_prepared(prepared, executor).await?;
@@ -236,25 +249,35 @@ impl MongoDbClient {
     ) -> EmitterStartResult<Self> {
         // Charge the prepared job envelope. The driver's client, TLS and pool allocations remain
         // driver-owned; this reservation is not a claim about the driver's internal working set.
-        let bytes = u64::try_from(std::mem::size_of::<PreparedMongoDbClient>())
-            .change_context(EmitterOpenError::Initialize { connector: MONGODB })?;
+        let bytes = u64::try_from(std::mem::size_of::<PreparedMongoDbClient>()).change_context(
+            EmitterOpenError::Initialize {
+                connector: MongoDbCollectionEmitter::connector_name(),
+            },
+        )?;
         let charge = executor
             .reserve(MemoryClass::Management, bytes)
             .await
-            .change_context(EmitterOpenError::Initialize { connector: MONGODB })?;
-        executor
+            .change_context(EmitterOpenError::Initialize {
+                connector: MongoDbCollectionEmitter::connector_name(),
+            })?;
+        let PreparedMongoDbClient {
+            mut options,
+            identity,
+            tls_files,
+        } = prepared;
+        let constructed: EmitterStartResult<Self> = executor
             .run_blocking(charge, move |_, cancellation| {
                 cancellation
                     .check()
-                    .change_context(EmitterOpenError::Initialize { connector: MONGODB })?;
-                let PreparedMongoDbClient {
-                    mut options,
-                    identity,
-                } = prepared;
+                    .change_context(EmitterOpenError::Initialize {
+                        connector: MongoDbCollectionEmitter::connector_name(),
+                    })?;
                 options.cmap_event_handler = Some(EventHandler::callback(checkout_wait::on_event));
                 // The native constructor synchronously reads CA/identity files and parses PEM.
                 let driver = DriverClient::with_options(options).change_context(
-                    EmitterOpenError::InvalidConfiguration { connector: MONGODB },
+                    EmitterOpenError::InvalidConfiguration {
+                        connector: MongoDbCollectionEmitter::connector_name(),
+                    },
                 )?;
                 Ok(Self(Arc::new(MongoDbClientInner {
                     driver,
@@ -262,7 +285,24 @@ impl MongoDbClient {
                 })))
             })
             .await
-            .change_context(EmitterOpenError::Initialize { connector: MONGODB })?
+            .change_context(EmitterOpenError::Initialize {
+                connector: MongoDbCollectionEmitter::connector_name(),
+            })?;
+        let failure = match constructed {
+            Ok(client) => return Ok(client),
+            Err(failure) => failure,
+        };
+        if let Some(tls_files) = tls_files
+            && let Some(driver) = failure.downcast_ref::<mongodb::error::Error>()
+            && let Some(refusal) = tls_files.refusal(driver).await
+        {
+            return Err(
+                refusal.change_context(EmitterOpenError::InvalidConfiguration {
+                    connector: MongoDbCollectionEmitter::connector_name(),
+                }),
+            );
+        }
+        Err(failure)
     }
 }
 
@@ -287,8 +327,10 @@ fn server_code(code: i32) -> Option<ExternalErrorCode> {
 }
 
 fn safe_infrastructure_error(operation: &str) -> Report<EmitterWriteError> {
-    Report::new(EmitterWriteError::Publish { connector: MONGODB })
-        .attach_printable(format!("MongoDB {operation} failed"))
+    Report::new(EmitterWriteError::Publish {
+        connector: MongoDbCollectionEmitter::connector_name(),
+    })
+    .attach_printable(format!("MongoDB {operation} failed"))
 }
 
 /// The driver remains available for typed inspection. Its free-form server and document text
@@ -363,9 +405,13 @@ impl MongoRequestFailure {
 
     fn open_report(self) -> Report<EmitterOpenError> {
         let context = if self.is_misconfigured() {
-            EmitterOpenError::DestinationMisconfigured { connector: MONGODB }
+            EmitterOpenError::DestinationMisconfigured {
+                connector: MongoDbCollectionEmitter::connector_name(),
+            }
         } else {
-            EmitterOpenError::Initialize { connector: MONGODB }
+            EmitterOpenError::Initialize {
+                connector: MongoDbCollectionEmitter::connector_name(),
+            }
         };
         Report::new(self).change_context(context)
     }
@@ -377,12 +423,16 @@ impl MongoRequestFailure {
         let missing = self.collection_missing();
         let (context, message) = if self.is_misconfigured() {
             (
-                EmitterWriteError::Misconfigured { connector: MONGODB },
+                EmitterWriteError::Misconfigured {
+                    connector: MongoDbCollectionEmitter::connector_name(),
+                },
                 self.to_string(),
             )
         } else {
             (
-                EmitterWriteError::Publish { connector: MONGODB },
+                EmitterWriteError::Publish {
+                    connector: MongoDbCollectionEmitter::connector_name(),
+                },
                 format!("MongoDB {} failed", self.operation),
             )
         };
@@ -467,12 +517,19 @@ impl MongoDbCollectionEmitter {
         // anything its configuration says.
         let client = host
             .pool::<MongoDbClient>()
-            .change_context(EmitterOpenError::Initialize { connector: MONGODB })?;
-        let configuration = MongoDbClientConfiguration::parse(&config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: MONGODB })?;
+            .change_context(EmitterOpenError::Initialize {
+                connector: Self::connector_name(),
+            })?;
+        let configuration = MongoDbClientConfiguration::parse(&config).change_context(
+            EmitterOpenError::InvalidConfiguration {
+                connector: Self::connector_name(),
+            },
+        )?;
         collection
             .validate_namespace(configuration.database())
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: MONGODB })?;
+            .change_context(EmitterOpenError::InvalidConfiguration {
+                connector: Self::connector_name(),
+            })?;
         // MAX MESSAGES never exceeds 65,536, below the 100,000 writes a server takes in one
         // command, so the emitter's limits are the only ones a write keeps to.
         Ok(Self {
@@ -703,8 +760,10 @@ impl MongoDbCollectionEmitter {
                 }
                 Err(error @ UnstorableDocument::InvalidFieldNames) => {
                     outcome.fail(
-                        Report::new(EmitterWriteError::Misconfigured { connector: MONGODB })
-                            .attach_printable(error.to_string()),
+                        Report::new(EmitterWriteError::Misconfigured {
+                            connector: Self::connector_name(),
+                        })
+                        .attach_printable(error.to_string()),
                     );
                     return documents;
                 }
@@ -1004,7 +1063,9 @@ impl UnsatisfiedWriteConcern {
             }
             None => format!("MongoDB {request} write concern failed with code {code}"),
         };
-        let mut report = Report::new(EmitterWriteError::Publish { connector: MONGODB });
+        let mut report = Report::new(EmitterWriteError::Publish {
+            connector: MongoDbCollectionEmitter::connector_name(),
+        });
         if let Some(code) = server_code(code) {
             report = report.attach(code);
         }
@@ -1126,10 +1187,10 @@ impl ConflictUpsert {
         let StorableDocument { row, document, .. } = document;
         let (filter, update) = match conflict_action {
             MongoDbConflictAction::None => {
-                return Err(
-                    Report::new(EmitterWriteError::Publish { connector: MONGODB })
-                        .attach_printable("MongoDB bulk update requires an ON CONFLICT action"),
-                );
+                return Err(Report::new(EmitterWriteError::Publish {
+                    connector: MongoDbCollectionEmitter::connector_name(),
+                })
+                .attach_printable("MongoDB bulk update requires an ON CONFLICT action"));
             }
             MongoDbConflictAction::DoNothing { target } => {
                 let filter = Self::conflict_filter(&document, target)?;
@@ -1151,13 +1212,13 @@ impl ConflictUpsert {
                     }
                 }
                 if set.is_empty() {
-                    return Err(
-                        Report::new(EmitterWriteError::Publish { connector: MONGODB })
-                            .attach_printable(
-                                "MongoDB ON CONFLICT DO UPDATE requires at least one non-conflict \
-                                 VALUES field to update",
-                            ),
-                    );
+                    return Err(Report::new(EmitterWriteError::Publish {
+                        connector: MongoDbCollectionEmitter::connector_name(),
+                    })
+                    .attach_printable(
+                        "MongoDB ON CONFLICT DO UPDATE requires at least one non-conflict VALUES \
+                         field to update",
+                    ));
                 }
                 (
                     filter,
@@ -1171,8 +1232,10 @@ impl ConflictUpsert {
         let mut measured_bytes = 0_u64;
         for part in [&filter, &update] {
             let raw = checked_document(part).map_err(|_| {
-                Report::new(EmitterWriteError::Misconfigured { connector: MONGODB })
-                    .attach_printable("MongoDB VALUES field names cannot be written as BSON")
+                Report::new(EmitterWriteError::Misconfigured {
+                    connector: MongoDbCollectionEmitter::connector_name(),
+                })
+                .attach_printable("MongoDB VALUES field names cannot be written as BSON")
             })?;
             let encoded = u64::try_from(raw.as_bytes().len())
                 .assured("Nervix builds for 64-bit targets only, where u64 holds usize");
@@ -1192,13 +1255,12 @@ impl ConflictUpsert {
         let mut filter = Document::new();
         for field in target {
             let Some(value) = document.get(field) else {
-                return Err(
-                    Report::new(EmitterWriteError::Publish { connector: MONGODB })
-                        .attach_printable(format!(
-                            "MongoDB ON CONFLICT target field '{field}' is missing from VALUES \
-                             document"
-                        )),
-                );
+                return Err(Report::new(EmitterWriteError::Publish {
+                    connector: MongoDbCollectionEmitter::connector_name(),
+                })
+                .attach_printable(format!(
+                    "MongoDB ON CONFLICT target field '{field}' is missing from VALUES document"
+                )));
             };
             filter.insert(field.clone(), value.clone());
         }
@@ -1219,6 +1281,12 @@ impl ConflictUpsert {
 impl MongoDbCollectionEmitter {
     pub const KIND: nervix_models::EmitterEntityKind =
         nervix_models::EmitterEntityKind::MongoDb(nervix_models::MongoDbEmitterEntity::Collection);
+
+    /// The one name every failure of this emitter carries, as the vocabulary displays the
+    /// connector of its entity.
+    fn connector_name() -> &'static str {
+        Self::KIND.connector().keyword()
+    }
 }
 
 #[async_trait]
@@ -1257,8 +1325,10 @@ impl RowEmitter for MongoDbCollectionEmitter {
                 Ok(columns) => carriers.push(columns),
                 Err(error) => {
                     outcome.fail(
-                        Report::new(EmitterWriteError::Publish { connector: MONGODB })
-                            .attach_printable(error.to_string()),
+                        Report::new(EmitterWriteError::Publish {
+                            connector: Self::connector_name(),
+                        })
+                        .attach_printable(error.to_string()),
                     );
                     return outcome;
                 }
@@ -1309,6 +1379,15 @@ enum UnencodableMappedValue {
          range"
     )]
     UnsignedIntegerRange { field: String },
+    #[error(
+        "{} VALUES field '{field}' has no exact BSON Decimal128 value",
+        MongoDbCollectionEmitter::KIND
+    )]
+    Decimal {
+        field: String,
+        #[source]
+        cause: mongodb::bson::decimal128::ParseError,
+    },
 }
 
 impl UnencodableMappedValue {
@@ -1323,9 +1402,11 @@ impl UnencodableMappedValue {
         occurred_at: Timestamp,
     ) -> RejectedEmitterMember<EmitterRecordPosition> {
         let field = match self {
-            Self::UnsupportedColumn { field, .. } | Self::UnsignedIntegerRange { field } => field,
+            Self::UnsupportedColumn { field, .. }
+            | Self::UnsignedIntegerRange { field }
+            | Self::Decimal { field, .. } => field,
         };
-        let connector = MongoDbCollectionEmitter::KIND.connector().keyword();
+        let connector = MongoDbCollectionEmitter::connector_name();
         let mut path = format!("{connector}.{field}");
         path.get_mut(..connector.len())
             .assured("the path starts with the connector keyword as written above")
@@ -1411,6 +1492,7 @@ enum MappedBsonColumn<'a> {
     /// Octets, written as generic BSON binary data.
     Bytes(&'a BinaryArray),
     Datetime(&'a TimestampNanosecondArray),
+    Decimal(&'a Decimal128Array),
     List {
         offsets: &'a ListArray,
         elements: Box<MappedBsonColumn<'a>>,
@@ -1481,12 +1563,15 @@ impl<'a> MappedBsonColumn<'a> {
                 elements: Box::new(elements),
             });
         }
-        let values = array.as_any().downcast_ref::<ListArray>()?;
-        let elements = Self::new(values.values())?;
-        Some(Self::List {
-            offsets: values,
-            elements: Box::new(elements),
-        })
+        if let Some(values) = array.as_any().downcast_ref::<ListArray>() {
+            let elements = Self::new(values.values())?;
+            return Some(Self::List {
+                offsets: values,
+                elements: Box::new(elements),
+            });
+        }
+        let values = array.as_any().downcast_ref::<Decimal128Array>()?;
+        Some(Self::Decimal(values))
     }
 
     /// The BSON value one row carries, read from the column that holds it.
@@ -1526,6 +1611,16 @@ impl<'a> MappedBsonColumn<'a> {
             Self::Datetime(values) => Bson::DateTime(mongodb::bson::DateTime::from_millis(
                 DateTime::from_timestamp_nanos(values.value(row)).timestamp_millis(),
             )),
+            Self::Decimal(values) => {
+                let text = values.value_as_string(row);
+                let decimal = text.parse::<Decimal128>().map_err(|cause| {
+                    UnencodableMappedValue::Decimal {
+                        field: field.to_owned(),
+                        cause,
+                    }
+                })?;
+                Bson::Decimal128(decimal)
+            }
             Self::List { offsets, elements } => {
                 let offsets = offsets.value_offsets();
                 let non_negative = "Arrow builds list offsets as non-negative element positions";
@@ -1578,6 +1673,7 @@ impl<'a> MappedBsonColumn<'a> {
             Self::String(values) => values.is_null(row),
             Self::Bytes(values) => values.is_null(row),
             Self::Datetime(values) => values.is_null(row),
+            Self::Decimal(values) => values.is_null(row),
             Self::List { offsets, .. } => offsets.is_null(row),
             Self::FixedList { list, .. } => list.is_null(row),
         }
@@ -2705,9 +2801,15 @@ mod tests {
         };
 
         // The failure is the host's, not the configuration's, so the host opens the emitter again.
+        // It names the connector as the vocabulary spells it, as every connector does.
+        let mongodb = ConnectorKind::MongoDb.keyword();
         assert_eq!(
             *error.current_context(),
-            EmitterOpenError::Initialize { connector: MONGODB }
+            EmitterOpenError::Initialize { connector: mongodb }
+        );
+        assert_eq!(
+            error.current_context().to_string(),
+            format!("failed to initialize {mongodb} emitter")
         );
         assert_eq!(
             error

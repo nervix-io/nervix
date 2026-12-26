@@ -38,7 +38,7 @@ use super::{
 };
 use crate::registry::{
     ActiveGraph, RelocationCoverage, RelocationMemberReason, RelocationUnit, UnitRuleState,
-    ownership_handoff_relays_for_schedule,
+    ownership_handoff_relays,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -402,16 +402,19 @@ impl SessionServiceImpl {
                 domain: domain.clone(),
             }));
         }
-        let Some(graph) = self.inner.registry.active_graph(domain) else {
-            return Err(Report::new(RelocationError::NoActiveSchedule {
-                domain: domain.clone(),
-            }));
-        };
         let Some(current) = inputs.scheduled() else {
             return Err(Report::new(RelocationError::NoActiveSchedule {
                 domain: domain.clone(),
             }));
         };
+        if current.schedule.nodes.is_empty() {
+            return Err(Report::new(RelocationError::NoActiveSchedule {
+                domain: domain.clone(),
+            }));
+        }
+        let graph = self
+            .committed_graph(&current.schedule)
+            .change_context(RelocationError::Graph)?;
         // An inherited parametrizer's entities have the units its published topology gives them.
         // The captured schedule holds that topology; the registry's graph still awaits it.
         let graph = graph
@@ -506,13 +509,7 @@ impl SessionServiceImpl {
             QuiesceLevel::Dynamic
         };
         let gated_relays = if let QuiesceLevel::EntityPause = level {
-            ownership_handoff_relays_for_schedule(
-                &current.schedule,
-                &moved
-                    .iter()
-                    .map(|member| member.node.clone())
-                    .collect::<Vec<_>>(),
-            )
+            ownership_handoff_relays(current, &moved)
         } else {
             Vec::new()
         };

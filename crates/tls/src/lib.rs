@@ -1,7 +1,9 @@
-//! Immutable outward algorithm snapshots captured by new TLS connections.
+//! Immutable outward algorithm snapshots captured by new TLS connections, and the certificates and
+//! private keys TLS files hold.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Publishing node-owned algorithm pairs and caching connection configurations.
+//! - **Owns.** Publishing node-owned algorithm pairs, caching connection configurations, and reading
+//!   the PEM text of a TLS file without showing what a damaged one holds.
 //! - **Depends on.** The crypto boundary, rustls and primitive publication/locks.
 //! - **Must not know.** Models, consensus, listeners or connector lifecycles.
 
@@ -17,6 +19,10 @@ use nervix_primitives::{
     sync::{Arc, StdArc, blocking::Mutex},
 };
 use rustls::{ClientConfig, ServerConfig, crypto::CryptoProvider};
+
+mod pem;
+
+pub use pem::{PemDamage, PemText};
 
 #[derive(Debug)]
 struct Algorithms {

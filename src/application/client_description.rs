@@ -12,7 +12,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use error_stack::Report;
 use meticulous::OptionExt as _;
 use nervix_models::{ClientConfigBlock, DescribeClient, DomainName, ModelKind, ModelName};
 
@@ -21,38 +20,25 @@ use super::{
     model_mutation::{command_error, command_ok},
     session_service::SessionServiceImpl,
 };
-use crate::registry::RegistryError;
 
 impl SessionServiceImpl {
-    pub(in crate::application) fn describe_client(
+    pub(in crate::application) async fn describe_client(
         &self,
         domain: &DomainName,
         describe: DescribeClient,
     ) -> CommandResult {
-        let model = match self.inner.registry.get_of_kind(
+        let Some(model) = self.read_view().await.get_of_kind(
             domain,
             ModelKind::Client,
             ModelName::from(&describe.name),
-        ) {
-            Ok(Some(model)) => model,
-            Ok(None) => {
-                return command_error(format!("client '{}' not found", describe.name.as_str()));
-            }
-            Err(error) => return command_error(format!("{error:#}")),
+        ) else {
+            return command_error(format!("client '{}' not found", describe.name.as_str()));
         };
         // Client is a shared Model kind, so its connector-specific variant is selected here.
-        let Some(client) = model.configured_client() else {
-            let error = Report::new(RegistryError::StoredModelKindMismatch {
-                domain: domain.as_str().to_string(),
-                identifier: describe.name.as_str().to_string(),
-                expected_kind: ModelKind::Client.as_str(),
-                stored_kind: model.kind().as_str(),
-            });
-            return command_error(format!("{error:#}"));
-        };
-        let schema = client
-            .connector
-            .client()
+        let client = model.configured_client().assured(
+            "the view keys this model under the client kind, which only client variants report",
+        );
+        let schema = nervix_models::ClientDeclaration::of(client.connector)
             .assured("every configured client has a connector declaration")
             .config;
         let mut lines = vec![

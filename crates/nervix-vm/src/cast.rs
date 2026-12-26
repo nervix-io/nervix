@@ -1,4 +1,4 @@
-//! What `AS` and `TRY_CAST` convert a value to, and the conversion of a list to another list type.
+//! The accepted source and result types for value casts and text parsing.
 //!
 //! Layer: engines and infrastructure.
 //!
@@ -13,7 +13,7 @@
 //! A list converts level by level, from its outermost container in. At each level an `ARRAY`
 //! becomes a `VEC` of the same elements, a `VEC` becomes an `ARRAY` when it holds exactly the
 //! `ARRAY`'s length, and a container that keeps its kind keeps its layout. The innermost elements
-//! convert by the conversion `AS` applies to a scalar of their type, with the same rule for every
+//! convert by the operation the expression applies to a scalar of their type, with the same rule for every
 //! value. A list holds no null element, so a row fails whole when any of its elements does not
 //! convert or any of its `VEC`s does not hold the length of the `ARRAY` it becomes. Pairs that can
 //! never convert are refused before the program runs: a list and a scalar, lists nested to
@@ -36,7 +36,7 @@
     )
 )]
 
-use std::{iter, ops::Range};
+use std::{iter, num::NonZeroUsize, ops::Range};
 
 use arch_into::ArchInto as _;
 use arrow_array::{
@@ -53,15 +53,32 @@ use thiserror::Error;
 
 use crate::{
     batch::TypedArray,
+    conversion::{self, ConversionFailure, Disclosure},
     error::{CollectionLimit, RowErrors, RuntimeError, SideError, SideErrorReason},
     ir::RegisterType,
     program::{CastFailure, Span},
-    runtime::cast_values,
     semantics::{ArmExecution, cast_arm_execution},
 };
 
 /// The operation a list conversion names in a runtime error.
 const LIST_CONVERSION: &str = "list conversion";
+
+/// How a conversion interprets its operand, before applying its failure policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConversionKind {
+    Cast,
+    Parse,
+}
+
+impl ConversionKind {
+    /// The function's name as Plexus writes it, which a conversion error names the operation by.
+    pub const fn plexus_name(self) -> &'static str {
+        match self {
+            Self::Cast => "CAST",
+            Self::Parse => "PARSE",
+        }
+    }
+}
 
 /// What a compiled cast converts its operand to.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,16 +92,20 @@ pub enum CastTarget {
 impl CastTarget {
     /// What a conversion of a value of type `value` to `target` converts it to, or why no value of
     /// that type ever converts to `target`.
-    pub(crate) fn between(value: &DataType, target: &DataType) -> Result<Self, CastRefusal> {
+    pub(crate) fn between(
+        value: &DataType,
+        target: &DataType,
+        kind: ConversionKind,
+    ) -> Result<Self, CastRefusal> {
         match (ListLevel::of(value), ListLevel::of(target)) {
             (None, None) => {
-                let target = scalar_target(value, target)?;
+                let target = kind.scalar_target(value, target)?;
                 Ok(Self::Scalar(target))
             }
             (Some(_), None) => Err(CastRefusal::ListToScalar),
             (None, Some(_)) => Err(CastRefusal::ScalarToList),
             (Some(_), Some(_)) => {
-                let plan = ListCast::between(value, target)?;
+                let plan = ListCast::between(value, target, kind)?;
                 Ok(Self::List(plan))
             }
         }
@@ -98,9 +119,8 @@ impl CastTarget {
         }
     }
 
-    /// How a conditional arm executes the cast of a value held in a register of type `value`: a
-    /// cast that reads or writes text, of a scalar or of every element of a list, parses or
-    /// formats each selected row, and every other cast converts the whole batch.
+    /// How a conditional arm executes the cast of a value held in a register of type `value`.
+    /// List elements follow the same rule as their scalar conversion.
     pub(crate) fn arm_execution(&self, value: RegisterType) -> ArmExecution {
         match self {
             Self::Scalar(target) => cast_arm_execution(value, *target),
@@ -119,12 +139,22 @@ impl CastTarget {
     )
 )]
 pub(crate) enum CastRefusal {
+    #[error("to read a {target:?} value from STRING, use PARSE")]
+    CastFromText { target: DataType },
+    #[error("PARSE requires a STRING operand, found {value:?}. To convert a typed value, use CAST")]
+    ParseFromValue { value: DataType },
+    #[error("PARSE cannot return STRING")]
+    ParseToText,
+    #[error("BOOL and DATETIME cannot be converted directly")]
+    BooleanDatetime,
     /// A `BYTES` value and a value of another type, which only the bytes functions convert.
     #[error("BYTES conversions require bytes_from_utf8, bytes_to_utf8, base64 or hex functions")]
     Bytes,
     /// A `DURATION` and a value of another type, which no conversion joins.
     #[error("a DURATION converts to no other type, and no other type converts to a DURATION")]
     Duration,
+    #[error("DECIMAL cannot convert directly to or from BOOL or DATETIME")]
+    DecimalBooleanDatetime,
     /// A list converted to a scalar type, `STRING` included.
     #[error("an ARRAY or VEC value converts only to an ARRAY or VEC type")]
     ListToScalar,
@@ -141,31 +171,78 @@ pub(crate) enum CastRefusal {
     #[error("an ARRAY of length {value} never converts to an ARRAY of length {target}")]
     ArrayLength { value: usize, target: usize },
     /// A type the VM holds no register for.
-    #[error(
-        "casts are only implemented for supported nervix VM types, found {value:?} AS {target:?}"
-    )]
+    #[error("conversion from {value:?} to {target:?} is unsupported")]
     Unsupported { value: DataType, target: DataType },
 }
 
-/// The scalar register type a scalar of type `value` converts to, or why it never converts.
-fn scalar_target(value: &DataType, target: &DataType) -> Result<RegisterType, CastRefusal> {
-    if (value == &DataType::Binary || target == &DataType::Binary) && value != target {
-        return Err(CastRefusal::Bytes);
-    }
-    let is_duration = |data_type: &DataType| matches!(data_type, DataType::Duration(_));
-    if (is_duration(value) || is_duration(target)) && value != target {
-        return Err(CastRefusal::Duration);
-    }
-    let (Some(_), Some(target_register)) = (
-        RegisterType::from_data_type(value),
-        RegisterType::from_data_type(target),
-    ) else {
-        return Err(CastRefusal::Unsupported {
+impl ConversionKind {
+    /// Check the same pair of types for a scalar conversion and for a list's innermost elements.
+    fn scalar_target(
+        self,
+        value: &DataType,
+        target: &DataType,
+    ) -> Result<RegisterType, CastRefusal> {
+        let unsupported = || CastRefusal::Unsupported {
             value: value.clone(),
             target: target.clone(),
-        });
-    };
-    Ok(target_register)
+        };
+        let value_register = RegisterType::from_data_type(value).ok_or_else(unsupported)?;
+        let target_register = RegisterType::from_data_type(target).ok_or_else(unsupported)?;
+        if self == Self::Cast && value_register == target_register {
+            return Ok(target_register);
+        }
+        if self == Self::Parse && value_register != RegisterType::Utf8 {
+            return Err(CastRefusal::ParseFromValue {
+                value: value.clone(),
+            });
+        }
+        if value_register == RegisterType::Binary || target_register == RegisterType::Binary {
+            return Err(CastRefusal::Bytes);
+        }
+        if value_register == RegisterType::Duration || target_register == RegisterType::Duration {
+            return Err(CastRefusal::Duration);
+        }
+        if matches!(
+            (value_register, target_register),
+            (
+                RegisterType::Decimal(_),
+                RegisterType::Boolean | RegisterType::Datetime
+            ) | (
+                RegisterType::Boolean | RegisterType::Datetime,
+                RegisterType::Decimal(_)
+            )
+        ) {
+            return Err(CastRefusal::DecimalBooleanDatetime);
+        }
+        let value_is_number = value.is_numeric();
+        let target_is_number = target.is_numeric();
+        match (self, value_register, target_register) {
+            (Self::Parse, _, RegisterType::Utf8) => Err(CastRefusal::ParseToText),
+            (Self::Parse, _, RegisterType::Boolean | RegisterType::Datetime) => Ok(target_register),
+            (Self::Parse, _, _) if target_is_number => Ok(target_register),
+            (Self::Cast, RegisterType::Utf8, _) => Err(CastRefusal::CastFromText {
+                target: target.clone(),
+            }),
+            (
+                Self::Cast,
+                RegisterType::Boolean | RegisterType::Datetime,
+                RegisterType::Boolean | RegisterType::Datetime,
+            ) => Err(CastRefusal::BooleanDatetime),
+            (Self::Cast, RegisterType::Boolean | RegisterType::Datetime, _) if target_is_number => {
+                Ok(target_register)
+            }
+            (
+                Self::Cast,
+                _,
+                RegisterType::Boolean | RegisterType::Datetime | RegisterType::Utf8,
+            ) if value_is_number => Ok(target_register),
+            (Self::Cast, RegisterType::Boolean | RegisterType::Datetime, RegisterType::Utf8) => {
+                Ok(target_register)
+            }
+            (Self::Cast, _, _) if value_is_number && target_is_number => Ok(target_register),
+            _ => Err(unsupported()),
+        }
+    }
 }
 
 /// The kind of container one level of a list type is.
@@ -239,6 +316,8 @@ impl ArrayLength {
 /// program compiles.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListCast {
+    /// The operation the conversion is, which an error names.
+    kind: ConversionKind,
     /// The type every value converts from, which a column the plan converts holds.
     value: DataType,
     /// The type every value converts to.
@@ -285,7 +364,7 @@ impl ContainerCast {
 enum ElementCast {
     /// The elements keep their type, so the converted list keeps their values.
     Keep,
-    /// Each element converts as `AS` converts a scalar of its type.
+    /// Each element converts as a scalar of its type.
     Convert {
         value: RegisterType,
         target: RegisterType,
@@ -294,8 +373,12 @@ enum ElementCast {
 
 impl ElementCast {
     /// How an element of type `value` converts to `target`, or why it never does.
-    fn between(value: &DataType, target: &DataType) -> Result<Self, CastRefusal> {
-        let target_register = scalar_target(value, target)?;
+    fn between(
+        value: &DataType,
+        target: &DataType,
+        kind: ConversionKind,
+    ) -> Result<Self, CastRefusal> {
+        let target_register = kind.scalar_target(value, target)?;
         let value_register = RegisterType::from_data_type(value)
             .verified("the scalar conversion above accepted only register types");
         if value == target {
@@ -314,22 +397,49 @@ impl ElementCast {
         }
     }
 
-    /// Every element of `elements` converted, with a null wherever one does not convert.
-    fn convert(self, elements: &ArrayRef) -> error_stack::Result<ArrayRef, RuntimeError> {
+    /// Every element of `elements` converted, with a null wherever one does not convert, and the
+    /// elements that did not. Each element stands for `rows_per_value` rows of the batch.
+    fn convert(
+        self,
+        elements: &ArrayRef,
+        rows_per_value: NonZeroUsize,
+    ) -> error_stack::Result<ConvertedElements, RuntimeError> {
         match self {
-            Self::Keep => Ok(StdArc::clone(elements)),
+            Self::Keep => Ok(ConvertedElements {
+                values: StdArc::clone(elements),
+                failures: None,
+            }),
             Self::Convert { target, .. } => {
                 let values = TypedArray::try_from_array_ref(StdArc::clone(elements))?;
-                cast_values(&values, target).map_err(list_arrow_error)
+                let converted = conversion::convert(&values, target, rows_per_value)?;
+                let failures = converted.failed().cloned().map(|failed| ElementFailures {
+                    failed,
+                    elements: values,
+                    target,
+                });
+                Ok(ConvertedElements {
+                    values: converted.column.into_array_ref(),
+                    failures,
+                })
             }
         }
     }
 }
 
+/// The innermost elements of a list column converted, and those that did not convert.
+struct ConvertedElements {
+    values: ArrayRef,
+    failures: Option<ElementFailures>,
+}
+
 impl ListCast {
     /// The plan converting a list of type `value` to the list type `target`, or why no value of
     /// `value` ever converts to it. Both types are lists.
-    fn between(value: &DataType, target: &DataType) -> Result<Self, CastRefusal> {
+    fn between(
+        value: &DataType,
+        target: &DataType,
+        kind: ConversionKind,
+    ) -> Result<Self, CastRefusal> {
         let value_depth = list_depth(value);
         let target_depth = list_depth(target);
         if value_depth != target_depth {
@@ -357,8 +467,9 @@ impl ListCast {
             converted_from = from.items.data_type();
             converted_to = to.items.data_type();
         }
-        let elements = ElementCast::between(converted_from, converted_to)?;
+        let elements = ElementCast::between(converted_from, converted_to, kind)?;
         Ok(Self {
+            kind,
             value: value.clone(),
             target: target.clone(),
             levels,
@@ -398,23 +509,76 @@ impl ContainerCast {
 #[derive(Debug, Clone, PartialEq)]
 struct RowFailure {
     row: usize,
-    reason: SideErrorReason,
+    defect: RowDefect,
 }
 
-/// The elements a conversion could not convert, and the type it converted them to.
+/// Why a row's list does not convert.
+#[derive(Debug, Clone, PartialEq)]
+enum RowDefect {
+    /// A `VEC` whose length is not that of the `ARRAY` it becomes.
+    Length { expected: usize, found: usize },
+    /// An element among `elements`, the row's innermost elements, that does not convert.
+    Element { elements: Range<usize> },
+}
+
+/// What the reasons of a list conversion's failed rows are built from: the elements that failed,
+/// what a reason may show of their values, and where the conversion sits in its program.
+struct FailureReports<'a> {
+    element_failures: Option<&'a ElementFailures>,
+    disclosure: Disclosure,
+    span: Span,
+}
+
+/// The elements a conversion could not convert, the elements it read, and the type it converted
+/// them to.
 struct ElementFailures {
     failed: BooleanBuffer,
+    elements: TypedArray,
     target: RegisterType,
+}
+
+impl ElementFailures {
+    /// Whether an element among `elements` did not convert.
+    fn any_in(&self, elements: &Range<usize>) -> bool {
+        self.failed
+            .slice(elements.start, elements.len())
+            .count_set_bits()
+            > 0
+    }
+
+    /// Why the first element among `elements` that did not convert fails its list, with the value
+    /// where `disclosure` shows it.
+    fn first_in(&self, elements: &Range<usize>, disclosure: Disclosure) -> ConversionFailure {
+        let first = self
+            .failed
+            .slice(elements.start, elements.len())
+            .set_indices()
+            .next()
+            .verified("a row's element defect names only elements among which one failed");
+        let element = elements
+            .start
+            .checked_add(first)
+            .assured("an index inside the row's elements is an index of the elements");
+        conversion::failure(&self.elements, self.target, element, disclosure)
+            .verified(
+                "the kernel reported this element failed, and only a type whose values can fail \
+                 reports one",
+            )
+            .in_list()
+    }
 }
 
 impl ListCast {
     /// Converts every row of `input`, a column of the type the plan converts from. A row whose
     /// list does not convert becomes null, and a cast that reports its failures records one for
-    /// that row, inside `span`.
+    /// that row, inside `span`, showing the failed element's value where `disclosure` allows it.
+    /// Each element stands for `rows_per_value` rows of the batch.
     pub(crate) fn convert(
         &self,
         input: TypedArray,
         on_failure: CastFailure,
+        disclosure: Disclosure,
+        rows_per_value: NonZeroUsize,
         row_errors: &mut RowErrors,
         span: Span,
     ) -> error_stack::Result<TypedArray, RuntimeError> {
@@ -431,57 +595,64 @@ impl ListCast {
             return Ok(TypedArray::Generic(input));
         }
         let column = ListColumn::of(&input, self.levels.len());
-        let converted = self.elements.convert(column.elements)?;
-        let element_failures = self.element_failures(column.elements, &converted);
+        let converted = self.elements.convert(column.elements, rows_per_value)?;
         let lengths_held = self.lengths_held(&column);
-        let failures = self.failures(&column, &lengths_held, element_failures.as_ref());
+        let failures = self.failures(&column, &lengths_held, converted.failures.as_ref());
         // An element that failed beneath a null row would leave a null element no list may hold, so
         // only a column whose every element converted keeps its layout.
         let keeps_layout = failures.is_empty()
-            && element_failures.is_none()
-            && self.keeps_layout(&column, &lengths_held, &converted);
+            && converted.failures.is_none()
+            && self.keeps_layout(&column, &lengths_held, &converted.values);
         let output = if keeps_layout {
-            self.rebuild(&column, converted)?
+            self.rebuild(&column, converted.values)?
         } else {
-            self.gather(&column, &converted, &failures)?
+            self.gather(&column, &converted.values, &failures)?
         };
-        if on_failure.reports_error() {
-            for failure in failures {
-                let error = SideError {
-                    reason: failure.reason,
-                    span,
-                };
-                row_errors.push(failure.row, error);
-            }
+        if on_failure.reports_error() && !failures.is_empty() {
+            let reports = FailureReports {
+                element_failures: converted.failures.as_ref(),
+                disclosure,
+                span,
+            };
+            self.report(failures, &reports, row_errors);
         }
         Ok(TypedArray::Generic(output))
     }
 
-    /// Where the converted elements hold a null for an element of the input that held a value,
-    /// which its conversion failed for. `None` when no element failed.
-    fn element_failures(
+    /// Records why each of `failures` does not convert. A failure is rare, so this stays out of
+    /// the conversion, whose loops over every row then stay as compact as without it.
+    #[cold]
+    #[inline(never)]
+    fn report(
         &self,
-        elements: &ArrayRef,
-        converted: &ArrayRef,
-    ) -> Option<ElementFailures> {
-        let ElementCast::Convert { target, .. } = self.elements else {
-            return None;
-        };
-        // A conversion keeps every null and adds one for each element it cannot convert, so equal
-        // counts prove that none failed without comparing the validity buffers.
-        if converted.null_count() == elements.null_count() {
-            return None;
+        failures: Vec<RowFailure>,
+        reports: &FailureReports<'_>,
+        row_errors: &mut RowErrors,
+    ) {
+        for failure in failures {
+            let reason = match failure.defect {
+                RowDefect::Length { expected, found } => SideErrorReason::ListCastLengthMismatch {
+                    operation: self.kind,
+                    expected,
+                    found,
+                },
+                RowDefect::Element { elements } => {
+                    let element_failures = reports
+                        .element_failures
+                        .verified("a row fails for an element only when an element failed");
+                    SideErrorReason::Conversion(
+                        element_failures.first_in(&elements, reports.disclosure),
+                    )
+                }
+            };
+            row_errors.push(
+                failure.row,
+                SideError {
+                    reason,
+                    span: reports.span,
+                },
+            );
         }
-        let converted_nulls = converted.nulls().verified(
-            "a conversion never removes a null, so the unequal counts above leave the converted \
-             elements with a null and therefore a null buffer",
-        );
-        let not_converted = !converted_nulls.inner();
-        let failed = match elements.nulls() {
-            Some(nulls) => nulls.inner() & &not_converted,
-            None => not_converted,
-        };
-        Some(ElementFailures { failed, target })
     }
 
     /// For every level, whether each of its values, a null or hidden one included, holds exactly
@@ -524,9 +695,9 @@ impl ListCast {
             if top.is_null(row) {
                 continue;
             }
-            let reason = self.row_failure(column, row, lengths_held, element_failures);
-            if let Some(reason) = reason {
-                failures.push(RowFailure { row, reason });
+            let defect = self.row_failure(column, row, lengths_held, element_failures);
+            if let Some(defect) = defect {
+                failures.push(RowFailure { row, defect });
             }
         }
         failures
@@ -540,7 +711,7 @@ impl ListCast {
         row: usize,
         lengths_held: &[bool],
         element_failures: Option<&ElementFailures>,
-    ) -> Option<SideErrorReason> {
+    ) -> Option<RowDefect> {
         let next_row = row
             .checked_add(1)
             .assured("a row below the column's length has a following position");
@@ -550,7 +721,7 @@ impl ListCast {
                 for value in values.clone() {
                     let found = input.elements_of(value).len();
                     if found != length.elements {
-                        return Some(SideErrorReason::ListCastLengthMismatch {
+                        return Some(RowDefect::Length {
                             expected: length.elements,
                             found,
                         });
@@ -560,16 +731,10 @@ impl ListCast {
             values = input.elements_of_values(values);
         }
         let failures = element_failures?;
-        let failed_elements = failures
-            .failed
-            .slice(values.start, values.len())
-            .count_set_bits();
-        if failed_elements == 0 {
+        if !failures.any_in(&values) {
             return None;
         }
-        Some(SideErrorReason::ListElementCastFailed {
-            target: failures.target,
-        })
+        Some(RowDefect::Element { elements: values })
     }
 
     /// Whether the converted column can reuse the input's layout: every level that becomes a

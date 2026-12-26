@@ -25,7 +25,7 @@ Feature: Postgres answers and table verification
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
       CREATE POSTGRES TABLE EMITTER checked FROM events TO db TABLE 'verified_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        VALUES { "postgres_user_id" = input.seq, "postgres_now" = NOW() AS STRING, "postgres_action" = input.action }
+        VALUES { "postgres_user_id" = input.seq, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -71,7 +71,7 @@ Feature: Postgres answers and table verification
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
       CREATE POSTGRES TABLE EMITTER checked FROM events TO db TABLE 'dropped_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        VALUES { "postgres_user_id" = input.seq, "postgres_now" = NOW() AS STRING, "postgres_action" = input.action }
+        VALUES { "postgres_user_id" = input.seq, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -126,7 +126,7 @@ Feature: Postgres answers and table verification
       };
       CREATE POSTGRES TABLE EMITTER checked FROM events TO db TABLE 'privileged_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        VALUES { "postgres_user_id" = input.seq, "postgres_now" = NOW() AS STRING, "postgres_action" = input.action }
+        VALUES { "postgres_user_id" = input.seq, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -174,7 +174,7 @@ Feature: Postgres answers and table verification
       };
       CREATE POSTGRES TABLE EMITTER checked FROM events TO db TABLE 'login_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        VALUES { "postgres_user_id" = input.seq, "postgres_now" = NOW() AS STRING, "postgres_action" = input.action }
+        VALUES { "postgres_user_id" = input.seq, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -224,7 +224,7 @@ Feature: Postgres answers and table verification
       };
       CREATE POSTGRES TABLE EMITTER checked FROM events TO db TABLE 'counted_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        VALUES { "postgres_user_id" = input.seq, "postgres_now" = NOW() AS STRING, "postgres_action" = input.action }
+        VALUES { "postgres_user_id" = input.seq, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -275,7 +275,7 @@ Feature: Postgres answers and table verification
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES {
           "postgres_user_id" = input.seq,
-          "postgres_now" = NOW() AS STRING,
+          "postgres_now" = CAST::< STRING >(NOW()),
           "postgres_action" = input.action,
           "postgres_value" = input.value
         }

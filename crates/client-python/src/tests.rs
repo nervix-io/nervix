@@ -10,11 +10,15 @@
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 
+#[path = "cluster_status_tests.rs"]
+mod cluster_status;
 #[path = "command_report_tests.rs"]
 mod command_reports;
 #[path = "inspection_tests.rs"]
 mod inspection;
 mod server;
+#[path = "state_change_tests.rs"]
+mod state_change;
 
 use std::{
     ffi::CStr,
@@ -33,11 +37,14 @@ use nervix_client_core::{
         EmitterBatchReceived, EmitterCloseDisposition, EmitterOpened, OpenEmitterDisposition,
         OpenEmitterOutcome, OpenIngestorDisposition, OpenIngestorOutcome, ProducerOpened,
         ReadEmitterBatchOutcome, ReadEmitterDisposition, ReplyBody, ServerEvent, ServerMessage,
-        SessionLimits, SubmissionOutcome, SubscriptionRowsEncoder,
+        SessionLimits, SubmissionOutcome, SubmissionRowsPart, SubscriptionRowsEncoder,
     },
 };
 use nervix_client_host as host;
-use nervix_models::{ClientConsumerLimits, ClientSubmissionOutcome, ParseAsType, RelayName};
+use nervix_models::{
+    ClientConsumerLimits, ClientProcessingFailure, ClientRowOutcome, ClientRowResult,
+    ClientSubmissionOutcome, ParseAsType, RelayName,
+};
 use nervix_primitives::sync::Arc;
 use pyo3::{prelude::*, types::PyDict};
 use uuid::Uuid;
@@ -133,6 +140,13 @@ fn field(raw: &str, ty: ParseAsType) -> SchemaField {
     }
 }
 
+fn decimal(precision: u64, scale: u64) -> ParseAsType {
+    ParseAsType::Decimal(
+        nervix_models::DecimalType::new(precision, scale)
+            .assured("the test's digits are within the bounds"),
+    )
+}
+
 fn list(element: ParseAsType) -> ParseAsType {
     ParseAsType::Vec {
         element: Box::new(element),
@@ -224,6 +238,7 @@ fn every_failure_kind_raises_its_exception() {
             "ReopenRequiredError",
             "REOPEN_REQUIRED",
         ),
+        (FailureKind::Fatal, "FatalError", "FATAL"),
     ];
     for (kind, class, member) in kinds {
         let reference = CommandExecutionReference::parse("cer-test-reference")
@@ -414,6 +429,63 @@ fn opened_producer() -> ReplyBody {
 }
 
 #[test]
+fn a_panic_in_a_call_poisons_its_session_and_raises_fatal_error() {
+    let mut server = TestServer::start();
+    let script = Script::new();
+    let address = server.address.to_string();
+    script.set("address", |py| {
+        Ok(address.into_pyobject(py)?.into_any().unbind())
+    });
+    script.run(c"session = nx.Session(f'http://{address}', domain='sim')");
+    let mut exchange = server.next_exchange();
+
+    // A panic in a call on the session, as the binding's boundary meets it.
+    let raised_fatal = Python::attach(|py| -> PyResult<bool> {
+        let globals = script.globals.bind(py);
+        let session = globals
+            .get_item("session")?
+            .assured("the script bound the session");
+        let boundary = session
+            .cast::<crate::session::Session>()?
+            .borrow()
+            .boundary();
+        let called = crate::errors::guarded(boundary, || -> PyResult<()> {
+            panic!("injected panic in a call on the session")
+        });
+        match called {
+            Ok(()) => Ok(false),
+            Err(error) => Ok(error.is_instance_of::<crate::errors::FatalError>(py)),
+        }
+    })
+    .assured("the script's globals hold the session");
+    assert!(raised_fatal, "a panic in a call raises FatalError");
+
+    // Every later call on the poisoned session raises it too, and another session still opens.
+    script.run(
+        c"
+try:
+    session.prepare('SHOW DOMAINS')
+except nx.FatalError as error:
+    assert error.kind == nx.FailureKind.FATAL, error.kind
+    assert 'a call of the Python binding' in error.message, error.message
+else:
+    raise AssertionError('a call on a poisoned session raised nothing')
+other = nx.Session(f'http://{address}', domain='sim')
+",
+    );
+    let mut other = server.next_exchange();
+    script.run(
+        c"
+import gc
+del session, other
+gc.collect()
+",
+    );
+    server.ends(&mut exchange);
+    server.ends(&mut other);
+}
+
+#[test]
 fn a_producer_outlives_its_session() {
     let mut server = TestServer::start();
     let script = Script::new();
@@ -486,6 +558,47 @@ submitting.start()
         c"
 submitting.join()
 assert outcomes.pop().result == nx.SubmissionResult.COMPLETED
+builder = nx.BatchBuilder(producer.schema, 3)
+builder.fixed(0, 0, b''.join(value.to_bytes(4, sys.byteorder) for value in (5, 6, 7)))
+builder.offsets(1, 0, [0, 1, 1, 1])
+builder.varlen(1, 1, [0, 5], b'tag-5')
+batch = builder.finish()
+submitting = threading.Thread(target=submit)
+submitting.start()
+",
+    );
+    let (request_id, request) = server.next_request(&mut exchange);
+    assert!(matches!(request, ClientRequest::SubmitBatch(_)));
+    for (offset, row, result) in [
+        (
+            0,
+            0,
+            ClientRowResult::failed(ClientProcessingFailure::Rejected),
+        ),
+        (1, 2, ClientRowResult::Interrupted),
+    ] {
+        server.answer(
+            &exchange,
+            request_id,
+            ReplyBody::SubmissionRowsPart(Box::new(SubmissionRowsPart {
+                row_count: NonZeroU32::new(3).assured("the Python batch has three rows"),
+                total_results: NonZeroU32::new(2).assured("the fixture reports two entries"),
+                offset,
+                incomplete: vec![ClientRowOutcome { row, result }],
+            })),
+        );
+    }
+    script.run(
+        c"
+submitting.join()
+outcome = outcomes.pop()
+assert outcome.result == nx.SubmissionResult.ROW_OUTCOMES
+assert outcome.row_count == 3
+assert [(row.row, row.result) for row in outcome.incomplete] == [
+    (0, nx.SubmissionRowResult.REJECTED), (2, nx.SubmissionRowResult.INTERRUPTED),
+]
+assert outcome.incomplete[0].message
+assert outcome.incomplete[1].message == ''
 closing = threading.Thread(target=producer.close)
 closing.start()
 ",
@@ -511,6 +624,61 @@ gc.collect()
 ",
     );
     server.ends(&mut exchange);
+}
+
+#[test]
+fn a_malformed_row_sequence_leaves_the_python_submission_unknown() {
+    let mut server = TestServer::start();
+    let script = Script::new();
+    let address = server.address.to_string();
+    script.set("address", |py| {
+        Ok(address.into_pyobject(py)?.into_any().unbind())
+    });
+    script.run(
+        c"
+import threading
+session = nx.Session(f'http://{address}', domain='sim')
+fields = nx.Fields()
+fields.add('id', nx.FieldType.U32)
+fields.add('tags', nx.FieldType.LIST)
+fields.element(nx.FieldType.STRING)
+outcomes = []
+def submit():
+    producer = session.open_ingestor('sim', 'orders_in', fields, batches=2, bytes=4096)
+    token = nx.Cancel(deadline=5)
+    outcomes.append(producer.rejoin(producer.submit(b'fixture batch', cancel=token), cancel=token))
+submitting = threading.Thread(target=submit)
+submitting.start()
+",
+    );
+    let mut exchange = server.next_exchange();
+    let (request, body) = server.next_request(&mut exchange);
+    assert!(matches!(body, ClientRequest::OpenIngestor(_)));
+    server.answer(&exchange, request, opened_producer());
+    let (request, body) = server.next_request(&mut exchange);
+    assert!(matches!(body, ClientRequest::SubmitBatch(_)));
+    server.answer(
+        &exchange,
+        request,
+        ReplyBody::SubmissionRowsPart(Box::new(SubmissionRowsPart {
+            row_count: NonZeroU32::new(2).assured("the fixture claims two rows"),
+            total_results: NonZeroU32::new(2).assured("the fixture claims two results"),
+            offset: 1,
+            incomplete: vec![ClientRowOutcome {
+                row: 1,
+                result: ClientRowResult::Interrupted,
+            }],
+        })),
+    );
+    script.run(
+        c"
+submitting.join()
+outcome, = outcomes
+assert outcome.result == nx.SubmissionResult.OUTCOME_UNKNOWN
+assert outcome.uncertainty == nx.Uncertainty.SESSION_LOST
+assert outcome.incomplete == []
+",
+    );
 }
 
 #[test]
@@ -541,6 +709,9 @@ fn a_pycapsule_round_trip_keeps_every_column_kind_at_its_bounds() {
         field("pair", pair),
         field("nested", list(list(ParseAsType::U8))),
         field("wait", ParseAsType::Duration),
+        field("price", decimal(10, 2)),
+        field("notional", decimal(76, 76)),
+        field("fees", list(decimal(39, 0))),
     ];
     let mut retyped = fields.clone();
     retyped[0].ty = ParseAsType::U16;
@@ -548,7 +719,11 @@ fn a_pycapsule_round_trip_keeps_every_column_kind_at_its_bounds() {
     let retyped = host::Schema::of_fields(retyped);
     run_with(
         c"
-import ctypes, struct
+import ctypes, struct, sys
+from decimal import Decimal
+
+def words(value, width):
+    return value.to_bytes(width, sys.byteorder, signed=True)
 
 builder = nx.BatchBuilder(schema, 2)
 fixed = [
@@ -578,6 +753,10 @@ builder.offsets(16, 0, [0, 2, 3])
 builder.offsets(16, 1, [0, 1, 1, 3])
 builder.fixed(16, 2, bytes([255, 0, 7]))
 builder.fixed(17, 0, struct.pack('=2q', -2**63, 2**63 - 1))
+builder.fixed(18, 0, words(1990, 16) + words(1 - 10**10, 16))
+builder.fixed(19, 0, words(10**76 - 1, 32) + words(-1, 32))
+builder.offsets(20, 0, [0, 0, 2])
+builder.fixed(20, 1, words(1 - 10**39, 32) + words(0, 32))
 batch = builder.finish()
 columns = len(schema.fields)
 expected = [batch.column(index) for index in range(columns)]
@@ -586,6 +765,11 @@ assert expected[14] == [['a', 'bc'], []], expected[14]
 assert expected[15] == [[-2**63, 2**63 - 1], [0, -1]], expected[15]
 assert expected[16] == [[[255], []], [[0, 7]]], expected[16]
 assert expected[17] == [-2**63, 2**63 - 1], expected[17]
+assert [str(value) for value in expected[18]] == ['19.90', '-99999999.99'], expected[18]
+largest = (Decimal('0.' + '9' * 76), Decimal((1, (1,), -76)))
+assert expected[19] == list(largest), expected[19]
+assert expected[19][1].as_tuple() == (1, (1,), -76), expected[19]
+assert expected[20] == [[], [Decimal(-(10**39 - 1)), Decimal(0)]], expected[20]
 
 # Every capsule carries the name the interface gives what it holds.
 is_valid = ctypes.pythonapi.PyCapsule_IsValid
@@ -853,7 +1037,7 @@ fn an_ended_restoration_and_a_refused_one_say_why() {
             subscription: handle,
             cause: nervix_client_core::SubscriptionRestorationCause::InTransaction,
             message: "the session holds a transaction".to_string(),
-            retry_after: std::time::Duration::from_secs(2),
+            wait: nervix_client_core::RestorationWait::TransactionEnd,
         });
     let clock_refused = nervix_client_core::DomainClockEvent::RestorationFailed(
         nervix_client_core::DomainClockRestorationFailure {
@@ -862,7 +1046,9 @@ fn an_ended_restoration_and_a_refused_one_say_why() {
                 nervix_client_core::wire::RequestRejection::TooManyRequestsInFlight,
             ),
             message: "the session already has 64 requests in flight".to_string(),
-            retry_after: std::time::Duration::from_secs(1),
+            wait: nervix_client_core::RestorationWait::Retry {
+                after: std::time::Duration::from_secs(1),
+            },
         },
     );
     run_with(
@@ -875,7 +1061,8 @@ assert refused.kind == nx.EventKind.RESTORATION_FAILED
 failure = refused.restoration_failure
 assert failure.cause == nx.RestorationCause.IN_TRANSACTION
 assert failure.message == 'the session holds a transaction'
-assert failure.retry_after_nanos == 2_000_000_000
+assert failure.wait == nx.RestorationWait.TRANSACTION_END
+assert failure.retry_after_nanos is None
 try:
     refused.end_reason
 except nx.TypeMismatchError:
@@ -885,6 +1072,8 @@ else:
 
 assert clock_refused.kind == nx.ClockEventKind.RESTORATION_FAILED
 assert clock_refused.restoration_failure.cause == nx.RestorationCause.REJECTED
+assert clock_refused.restoration_failure.wait == nx.RestorationWait.RETRY
+assert clock_refused.restoration_failure.retry_after_nanos == 1_000_000_000
 ",
         |py, globals| {
             let ended = host::Event::new(ended).assured("an end carries no rows");

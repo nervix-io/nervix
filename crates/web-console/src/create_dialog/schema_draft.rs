@@ -18,9 +18,10 @@ use std::{
 
 use error_stack::Report;
 use nervix_models::{
-    AvroType, CborType, CreateParametrizer, CreateSchema, CreateWireSchema, FieldName, JsonType,
-    Model, ModelKind, NodeRef, ParametrizerName, ParseAsType, SchemaField, SchemaName,
-    WireSchemaField, WireSchemaName, WireSchemaStrictness,
+    AvroType, CborType, CreateParametrizer, CreateSchema, CreateWireSchema, DecimalType, FieldName,
+    JsonType, Model, ModelKind, NodeRef, ParametrizerName, ParametrizerPartitions,
+    ParametrizerPartitionsKind, ParseAsType, ScalarKind, SchemaField, SchemaName, WireSchemaField,
+    WireSchemaName, WireSchemaStrictness,
 };
 use thiserror::Error;
 
@@ -60,9 +61,36 @@ pub(super) struct SchemaFieldDraft {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct SchemaTypeDraft {
-    pub(super) scalar: Option<ParseAsType>,
+    pub(super) scalar: Option<ScalarKind>,
+    /// The digits a `DECIMAL` scalar names, as written; read only when the scalar is one.
+    pub(super) decimal: DecimalDigitsDraft,
     /// Collection layers in inside-to-outside order. Adding a layer wraps the current type.
     pub(super) layers: Vec<CollectionLayer>,
+}
+
+/// A decimal's precision and scale as an editor holds them before the type is built.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct DecimalDigitsDraft {
+    pub(super) precision: String,
+    pub(super) scale: String,
+}
+
+impl DecimalDigitsDraft {
+    /// The decimal type the digits name, refused naming field `field` when either is not a whole
+    /// number or no decimal declares them.
+    fn build(&self, field: usize) -> error_stack::Result<DecimalType, SchemaDraftError> {
+        let refused = || Report::new(SchemaDraftError::DecimalDigits { field });
+        let precision = self.precision.trim().parse::<u64>().map_err(|cause| {
+            Report::new(cause).change_context(SchemaDraftError::DecimalDigits { field })
+        })?;
+        let scale = self.scale.trim().parse::<u64>().map_err(|cause| {
+            Report::new(cause).change_context(SchemaDraftError::DecimalDigits { field })
+        })?;
+        match DecimalType::new(precision, scale) {
+            Ok(decimal) => Ok(decimal),
+            Err(cause) => Err(refused().attach_printable(cause.to_string())),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,8 +101,12 @@ pub(super) enum CollectionLayer {
 
 impl SchemaTypeDraft {
     pub(super) fn build(&self, field: usize) -> error_stack::Result<ParseAsType, SchemaDraftError> {
-        let Some(mut ty) = self.scalar.clone() else {
+        let Some(kind) = self.scalar else {
             return Err(Report::new(SchemaDraftError::FieldTypeRequired { field }));
+        };
+        let mut ty = match kind.parameterless() {
+            Some(ty) => ty,
+            None => ParseAsType::Decimal(self.decimal.build(field)?),
         };
         for (position, layer) in self.layers.iter().enumerate() {
             ty = match layer {
@@ -124,9 +156,9 @@ impl SchemaDraft {
         }
     }
 
-    pub(super) fn set_field_scalar(&mut self, index: usize, ty: ParseAsType) {
+    pub(super) fn set_field_scalar(&mut self, index: usize, kind: ScalarKind) {
         if let Some(field) = self.fields.get_mut(index) {
-            field.ty.scalar = Some(ty);
+            field.ty.scalar = Some(kind);
         }
     }
 
@@ -198,6 +230,10 @@ pub(super) enum WireFieldType {
     Cbor(CborType),
     /// The complete AVRO type, the arrays that wrap the picked item type included.
     Avro(AvroType),
+    AvroDecimal {
+        digits: DecimalDigitsDraft,
+        arrays: usize,
+    },
 }
 
 impl WireFieldType {
@@ -217,11 +253,14 @@ impl WireFieldType {
         }
     }
 
-    fn avro(&self) -> Option<AvroType> {
-        if let Self::Avro(ty) = self {
-            Some(ty.clone())
-        } else {
-            None
+    fn avro(&self, field: usize) -> error_stack::Result<Option<AvroType>, SchemaDraftError> {
+        match self {
+            Self::Avro(ty) => Ok(Some(ty.clone())),
+            Self::AvroDecimal { digits, arrays } => {
+                let item = AvroType::Decimal(digits.build(field)?);
+                Ok(Some(wrap_avro_item(item, *arrays)))
+            }
+            _ => Ok(None),
         }
     }
 
@@ -231,8 +270,18 @@ impl WireFieldType {
         if let (Self::Avro(ty), Self::Avro(item)) = (self, choice) {
             return ty.innermost() == item;
         }
-        self == choice
+        matches!(
+            (self, choice),
+            (Self::AvroDecimal { .. }, Self::AvroDecimal { .. })
+        ) || self == choice
     }
+}
+
+fn wrap_avro_item(mut item: AvroType, depth: usize) -> AvroType {
+    for _ in 0..depth {
+        item = AvroType::array_of(item);
+    }
+    item
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -240,6 +289,16 @@ pub(super) struct WireFieldDraft {
     pub(super) name: String,
     pub(super) ty: Option<WireFieldType>,
     pub(super) optional: bool,
+}
+
+impl WireFieldDraft {
+    fn array_depth(&self) -> usize {
+        match &self.ty {
+            Some(WireFieldType::Avro(ty)) => ty.array_depth(),
+            Some(WireFieldType::AvroDecimal { arrays, .. }) => *arrays,
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -275,6 +334,42 @@ impl StructuredDrafts {
             WireFormat::Avro => &mut self.wire_avro,
         }
     }
+
+    pub(super) fn decimal_digits(
+        &self,
+        index: usize,
+        format: Option<WireFormat>,
+    ) -> Option<&DecimalDigitsDraft> {
+        let Some(format) = format else {
+            return self.schema.fields.get(index).map(|field| &field.ty.decimal);
+        };
+        let WireFieldType::AvroDecimal { digits, .. } =
+            self.wire(format).fields.get(index)?.ty.as_ref()?
+        else {
+            return None;
+        };
+        Some(digits)
+    }
+
+    pub(super) fn decimal_digits_mut(
+        &mut self,
+        index: usize,
+        format: Option<WireFormat>,
+    ) -> Option<&mut DecimalDigitsDraft> {
+        let Some(format) = format else {
+            return self
+                .schema
+                .fields
+                .get_mut(index)
+                .map(|field| &mut field.ty.decimal);
+        };
+        let WireFieldType::AvroDecimal { digits, .. } =
+            self.wire_mut(format).fields.get_mut(index)?.ty.as_mut()?
+        else {
+            return None;
+        };
+        Some(digits)
+    }
 }
 
 impl WireSchemaDraft {
@@ -302,18 +397,22 @@ impl WireSchemaDraft {
         let Some(field) = self.fields.get_mut(index) else {
             return;
         };
-        let depth = match &field.ty {
-            Some(WireFieldType::Avro(current)) => current.array_depth(),
-            _ => 0,
-        };
+        if matches!(
+            (&field.ty, &ty),
+            (
+                Some(WireFieldType::AvroDecimal { .. }),
+                WireFieldType::AvroDecimal { .. }
+            )
+        ) {
+            return;
+        }
+        let depth = field.array_depth();
         let ty = match ty {
-            WireFieldType::Avro(item) => {
-                let mut wrapped = item;
-                for _ in 0..depth {
-                    wrapped = AvroType::array_of(wrapped);
-                }
-                WireFieldType::Avro(wrapped)
-            }
+            WireFieldType::Avro(item) => WireFieldType::Avro(wrap_avro_item(item, depth)),
+            WireFieldType::AvroDecimal { digits, .. } => WireFieldType::AvroDecimal {
+                digits,
+                arrays: depth,
+            },
             other => other,
         };
         field.ty = Some(ty);
@@ -337,10 +436,7 @@ impl WireSchemaDraft {
         let Some(field) = self.fields.get(index) else {
             return 0;
         };
-        match &field.ty {
-            Some(WireFieldType::Avro(ty)) => ty.array_depth(),
-            _ => 0,
-        }
+        field.array_depth()
     }
 
     /// Whether the field has an AVRO type its next array layer can wrap.
@@ -348,7 +444,10 @@ impl WireSchemaDraft {
         let Some(field) = self.fields.get(index) else {
             return false;
         };
-        matches!(field.ty, Some(WireFieldType::Avro(_)))
+        matches!(
+            field.ty,
+            Some(WireFieldType::Avro(_) | WireFieldType::AvroDecimal { .. })
+        )
     }
 
     /// Wraps an AVRO field's type in one more array; the other formats' arrays are bare.
@@ -356,6 +455,12 @@ impl WireSchemaDraft {
         if let Some(field) = self.fields.get_mut(index) {
             field.ty = match field.ty.take() {
                 Some(WireFieldType::Avro(ty)) => Some(WireFieldType::Avro(AvroType::array_of(ty))),
+                Some(WireFieldType::AvroDecimal { digits, mut arrays }) => {
+                    if let Some(next) = arrays.checked_add(1) {
+                        arrays = next;
+                    }
+                    Some(WireFieldType::AvroDecimal { digits, arrays })
+                }
                 other => other,
             };
         }
@@ -367,6 +472,12 @@ impl WireSchemaDraft {
             field.ty = match field.ty.take() {
                 Some(WireFieldType::Avro(AvroType::Array(item))) => {
                     Some(WireFieldType::Avro(*item))
+                }
+                Some(WireFieldType::AvroDecimal { digits, mut arrays }) => {
+                    if let Some(next) = arrays.checked_sub(1) {
+                        arrays = next;
+                    }
+                    Some(WireFieldType::AvroDecimal { digits, arrays })
                 }
                 other => other,
             };
@@ -393,13 +504,13 @@ impl WireSchemaDraft {
                 labels: Default::default(),
                 name,
                 strictness,
-                fields: self.build_fields(WireFieldType::json)?,
+                fields: self.build_fields(|ty, _| Ok(ty.json()))?,
             })),
             WireFormat::Cbor => Ok(Model::WireCborSchema(CreateWireSchema {
                 labels: Default::default(),
                 name,
                 strictness,
-                fields: self.build_fields(WireFieldType::cbor)?,
+                fields: self.build_fields(|ty, _| Ok(ty.cbor()))?,
             })),
             WireFormat::Avro => Ok(Model::WireAvroSchema(CreateWireSchema {
                 labels: Default::default(),
@@ -412,7 +523,7 @@ impl WireSchemaDraft {
 
     fn build_fields<T>(
         &self,
-        extract: impl Fn(&WireFieldType) -> Option<T>,
+        extract: impl Fn(&WireFieldType, usize) -> error_stack::Result<Option<T>, SchemaDraftError>,
     ) -> error_stack::Result<Vec<WireSchemaField<T>>, SchemaDraftError> {
         let mut names = BTreeSet::new();
         let mut fields = Vec::with_capacity(self.fields.len());
@@ -426,7 +537,7 @@ impl WireSchemaDraft {
             let Some(written) = &draft.ty else {
                 return Err(Report::new(SchemaDraftError::FieldTypeRequired { field }));
             };
-            let Some(ty) = extract(written) else {
+            let Some(ty) = extract(written, field)? else {
                 return Err(Report::new(SchemaDraftError::FieldTypeRequired { field }));
             };
             fields.push(WireSchemaField {
@@ -466,20 +577,26 @@ pub(super) struct ParametrizerDraft {
     /// A changed domain keeps the prior reference visible until it is reselected.
     pub(super) schema: Option<SelectedReference<SchemaName>>,
     pub(super) ttl: String,
-    /// The partition count as typed; a new draft starts at the single partition every parametrizer
-    /// has when its declaration writes no count.
+    /// The kind of partition declaration chosen. A new draft declares the single direct partition
+    /// every parametrizer has when its declaration writes no count.
+    pub(super) partitions_kind: ParametrizerPartitionsKind,
+    /// The partition count as typed. Only a kind that writes a count reads it, and choosing
+    /// another kind keeps it for the next kind that does.
     pub(super) partitions: String,
     pub(super) max_branches: String,
 }
 
 impl Default for ParametrizerDraft {
     fn default() -> Self {
+        let partitions = ParametrizerPartitions::ONE;
         Self {
             name: String::new(),
             if_not_exists: false,
             schema: None,
             ttl: String::new(),
-            partitions: nervix_models::ParametrizerPartitions::ONE.to_string(),
+            partitions_kind: ParametrizerPartitionsKind::from(partitions),
+            // A direct declaration is written as its count.
+            partitions: partitions.to_string(),
             max_branches: String::new(),
         }
     }
@@ -522,21 +639,21 @@ impl ParametrizerDraft {
         if ttl.is_empty() {
             return Err(Report::new(SchemaDraftError::TtlRequired));
         }
-        let partitions = self
-            .partitions
-            .trim()
-            .parse::<NonZeroU16>()
-            .map_err(|cause| Report::new(cause).change_context(SchemaDraftError::Partitions))?;
+        let partitions = self.partitions_kind.declare(|| self.partition_count())?;
         let max_branches = self
             .max_branches
             .trim()
             .parse::<NonZeroU64>()
             .map_err(|cause| Report::new(cause).change_context(SchemaDraftError::MaxBranches))?;
-        // The partitions divide the parametrizer's maximum into their shares, and every partition
-        // needs room for one branch, as registry validation also requires.
-        if max_branches.get() < u64::from(partitions.get()) {
+        // A count the declaration writes, direct or grouped, divides the parametrizer's maximum
+        // into the shares of its partitions, and every partition needs room for one branch. An
+        // inherited count is observed after the commit, so nothing checks it here, as registry
+        // validation also decides.
+        if let Some(count) = partitions.declared_count()
+            && max_branches.get() < u64::from(count.get())
+        {
             return Err(Report::new(SchemaDraftError::MaxBranchesBelowPartitions {
-                partitions,
+                partitions: count,
             }));
         }
         Ok(CreateParametrizer {
@@ -544,9 +661,17 @@ impl ParametrizerDraft {
             name,
             schema: schema.clone(),
             ttl: ttl.to_string(),
-            partitions: nervix_models::ParametrizerPartitions::Direct(partitions),
+            partitions,
             max_branches,
         })
+    }
+
+    /// The typed partition count, read only for a declaration kind that writes one.
+    fn partition_count(&self) -> error_stack::Result<NonZeroU16, SchemaDraftError> {
+        self.partitions
+            .trim()
+            .parse::<NonZeroU16>()
+            .map_err(|cause| Report::new(cause).change_context(SchemaDraftError::Partitions))
     }
 }
 
@@ -568,6 +693,10 @@ pub(super) enum SchemaDraftError {
     DuplicateField { name: FieldName },
     #[error("Field {field} has an invalid fixed-array length at layer {layer}")]
     ArrayLength { field: usize, layer: usize },
+    #[error(
+        "Field {field} needs a DECIMAL precision from 1 to 76 and a scale from 0 to the precision"
+    )]
+    DecimalDigits { field: usize },
     #[error("Choose STRICT or LOOSE mode")]
     WireModeRequired,
     #[error("Choose a schema for the parametrizer")]
@@ -624,11 +753,15 @@ mod tests {
     #[test]
     fn all_scalar_and_nested_types_keep_order_and_exact_modifiers() {
         let mut fields = Vec::new();
-        for (index, ty) in ParseAsType::scalar_variants().iter().enumerate() {
+        for (index, kind) in ScalarKind::ALL.into_iter().enumerate() {
             fields.push(SchemaFieldDraft {
                 name: format!("field_{index}"),
                 ty: SchemaTypeDraft {
-                    scalar: Some(ty.clone()),
+                    scalar: Some(kind),
+                    decimal: DecimalDigitsDraft {
+                        precision: "40".to_string(),
+                        scale: " 4 ".to_string(),
+                    },
                     layers: Vec::new(),
                 },
                 optional: index % 2 == 0,
@@ -638,7 +771,8 @@ mod tests {
         fields.push(SchemaFieldDraft {
             name: "nested".to_string(),
             ty: SchemaTypeDraft {
-                scalar: Some(ParseAsType::F32),
+                scalar: Some(ScalarKind::F32),
+                decimal: DecimalDigitsDraft::default(),
                 layers: vec![
                     CollectionLayer::Array {
                         length: "6".to_string(),
@@ -659,7 +793,18 @@ mod tests {
         }
         .build()
         .assured("every test field has a distinct valid name and a complete type");
-        assert_eq!(built.fields.len(), ParseAsType::scalar_variants().len() + 1);
+        assert_eq!(built.fields.len(), ScalarKind::ALL.len() + 1);
+        let decimal = built
+            .fields
+            .iter()
+            .find(|field| ScalarKind::of(&field.ty) == Some(ScalarKind::Decimal))
+            .assured("the DECIMAL kind built a field");
+        assert_eq!(
+            decimal.ty,
+            ParseAsType::Decimal(
+                DecimalType::new(40, 4).assured("forty digits, four after the point")
+            )
+        );
         assert_eq!(built.fields[0].name.as_str(), "field_0");
         assert!(built.fields[0].optional && built.fields[0].sensitive);
         assert_eq!(
@@ -882,6 +1027,10 @@ mod tests {
             max_branches: "10".to_string(),
             ..ParametrizerDraft::default()
         };
+        assert_eq!(
+            parametrizer.partitions_kind,
+            ParametrizerPartitionsKind::Direct
+        );
         assert_eq!(parametrizer.partitions, "1");
         let model = parametrizer
             .build()
@@ -911,14 +1060,171 @@ mod tests {
     }
 
     #[test]
+    fn every_partition_declaration_builds_its_model_and_canonical_text() {
+        let schema = SchemaName::parse("tenant_key").assured("the test name is valid");
+        let mut parametrizer = ParametrizerDraft {
+            name: "by_tenant".to_string(),
+            schema: Some(SelectedReference::chosen(schema)),
+            ttl: "5m".to_string(),
+            partitions: "65535".to_string(),
+            max_branches: "65535".to_string(),
+            ..ParametrizerDraft::default()
+        };
+        let largest = NonZeroU16::MAX;
+        for (kind, declaration, written) in [
+            (
+                ParametrizerPartitionsKind::Direct,
+                ParametrizerPartitions::Direct(largest),
+                "PARTITIONS 65535",
+            ),
+            (
+                ParametrizerPartitionsKind::Inherited,
+                ParametrizerPartitions::Inherited,
+                "PARTITIONS INHERITED",
+            ),
+            (
+                ParametrizerPartitionsKind::InheritedGrouped,
+                ParametrizerPartitions::InheritedGrouped(largest),
+                "PARTITIONS 65535 INHERITED",
+            ),
+        ] {
+            parametrizer.partitions_kind = kind;
+            let model = parametrizer
+                .build()
+                .assured("the largest count fits an equal maximum");
+            assert_eq!(model.partitions, declaration);
+            assert_eq!(
+                model
+                    .to_canonical_plexus()
+                    .assured("a complete parametrizer has a canonical command"),
+                format!(
+                    "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m {written} MAX \
+                     BRANCHES 65535 EVICT LRU;"
+                )
+            );
+            assert_canonical_round_trip(Model::Parametrizer(model), false);
+        }
+
+        // A grouped declaration of one partition still writes its count, unlike the direct one.
+        parametrizer.partitions = "1".to_string();
+        let grouped = parametrizer
+            .build()
+            .assured("one partition fits any maximum");
+        assert_eq!(
+            grouped
+                .to_canonical_plexus()
+                .assured("a complete parametrizer has a canonical command"),
+            "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 1 INHERITED MAX \
+             BRANCHES 65535 EVICT LRU;"
+        );
+    }
+
+    #[test]
+    fn only_a_count_the_declaration_writes_is_held_to_the_branch_maximum() {
+        let schema = SchemaName::parse("tenant_key").assured("the test name is valid");
+        let mut parametrizer = ParametrizerDraft {
+            name: "by_tenant".to_string(),
+            schema: Some(SelectedReference::chosen(schema)),
+            ttl: "5m".to_string(),
+            partitions: "8".to_string(),
+            max_branches: "3".to_string(),
+            ..ParametrizerDraft::default()
+        };
+        let eight = NonZeroU16::new(8).assured("positive test count");
+        for kind in [
+            ParametrizerPartitionsKind::Direct,
+            ParametrizerPartitionsKind::InheritedGrouped,
+        ] {
+            parametrizer.partitions_kind = kind;
+            assert_eq!(
+                draft_error(parametrizer.build()),
+                SchemaDraftError::MaxBranchesBelowPartitions { partitions: eight },
+                "{kind:?} declares eight partitions for three branches"
+            );
+        }
+
+        parametrizer.partitions_kind = ParametrizerPartitionsKind::Inherited;
+        let inherited = parametrizer
+            .build()
+            .assured("an inherited count is observed after the commit");
+        assert_eq!(inherited.partitions, ParametrizerPartitions::Inherited);
+        assert_eq!(
+            inherited.max_branches,
+            NonZeroU64::new(3).assured("positive test maximum")
+        );
+        // The inherited declaration never reads the typed count, so no count can refuse it.
+        for unread in ["0", "65536", "", "four"] {
+            parametrizer.partitions = unread.to_string();
+            assert_eq!(
+                parametrizer
+                    .build()
+                    .assured("an inherited declaration writes no count"),
+                inherited,
+                "{unread:?} is not read"
+            );
+        }
+        parametrizer.partitions_kind = ParametrizerPartitionsKind::InheritedGrouped;
+        assert_eq!(
+            draft_error(parametrizer.build()),
+            SchemaDraftError::Partitions,
+            "a grouped declaration reads the count it writes"
+        );
+    }
+
+    #[test]
+    fn bolero_parametrizer_drafts_preserve_every_partition_declaration() {
+        bolero::check!()
+            .with_iterations(256)
+            .with_max_len(1024)
+            .for_each(|bytes: &[u8]| {
+                let mut arbitrary =
+                    nervix_arbitrary::Arbitrary::new(bytes, nervix_arbitrary::Domain::Plexus);
+                let parametrizer = arbitrary.create_parametrizer();
+                let declared = parametrizer.partitions.declared_count();
+                // A declaration that writes no count leaves whatever was typed unread.
+                let partitions = match declared {
+                    Some(count) => count.to_string(),
+                    None => arbitrary.positive_u64().to_string(),
+                };
+                let draft = ParametrizerDraft {
+                    name: parametrizer.name.as_str().to_string(),
+                    if_not_exists: arbitrary.entropy().flag(),
+                    schema: Some(SelectedReference::chosen(parametrizer.schema.clone())),
+                    ttl: parametrizer.ttl.clone(),
+                    partitions_kind: ParametrizerPartitionsKind::from(parametrizer.partitions),
+                    partitions,
+                    max_branches: parametrizer.max_branches.to_string(),
+                };
+                if let Some(count) = declared
+                    && parametrizer.max_branches.get() < u64::from(count.get())
+                {
+                    assert_eq!(
+                        draft_error(draft.build()),
+                        SchemaDraftError::MaxBranchesBelowPartitions { partitions: count },
+                        "a declared count above the maximum is refused, as registry validation \
+                         refuses it"
+                    );
+                    return;
+                }
+                assert_eq!(
+                    draft
+                        .build()
+                        .assured("valid names, a TTL and a count within its maximum complete it"),
+                    parametrizer
+                );
+                assert_canonical_round_trip(Model::Parametrizer(parametrizer), draft.if_not_exists);
+            });
+    }
+
+    #[test]
     fn missing_types_modes_and_duplicate_names_do_not_become_models() {
         let mut schema = SchemaDraft {
             name: "record".to_string(),
             fields: vec![SchemaFieldDraft {
                 name: "same".to_string(),
                 ty: SchemaTypeDraft {
-                    scalar: Some(ParseAsType::U32),
-                    layers: Vec::new(),
+                    scalar: Some(ScalarKind::U32),
+                    ..SchemaTypeDraft::default()
                 },
                 ..SchemaFieldDraft::default()
             }],
@@ -954,9 +1260,50 @@ mod tests {
     }
 
     #[test]
+    fn a_decimal_type_needs_digits_a_decimal_declares() {
+        let mut decimal = SchemaTypeDraft {
+            scalar: Some(ScalarKind::Decimal),
+            decimal: DecimalDigitsDraft::default(),
+            layers: vec![CollectionLayer::Vector],
+        };
+        for (precision, scale) in [
+            ("", ""),
+            ("0", "0"),
+            ("77", "0"),
+            ("10", "11"),
+            ("ten", "2"),
+        ] {
+            decimal.decimal = DecimalDigitsDraft {
+                precision: precision.to_string(),
+                scale: scale.to_string(),
+            };
+            assert_eq!(
+                draft_error(decimal.build(3)),
+                SchemaDraftError::DecimalDigits { field: 3 },
+                "DECIMAL<{precision}, {scale}>"
+            );
+        }
+        decimal.decimal = DecimalDigitsDraft {
+            precision: "76".to_string(),
+            scale: "76".to_string(),
+        };
+        assert_eq!(
+            decimal
+                .build(3)
+                .assured("76 digits, all after the point, are digits"),
+            ParseAsType::Vec {
+                element: Box::new(ParseAsType::Decimal(
+                    DecimalType::new(76, 76).assured("valid digits")
+                )),
+            }
+        );
+    }
+
+    #[test]
     fn incomplete_collection_wire_and_branch_choices_remain_explicit_errors() {
         let mut collection = SchemaTypeDraft {
-            scalar: Some(ParseAsType::U32),
+            scalar: Some(ScalarKind::U32),
+            decimal: DecimalDigitsDraft::default(),
             layers: vec![CollectionLayer::Array {
                 length: "0".to_string(),
             }],
@@ -1034,7 +1381,7 @@ mod tests {
         };
         for (index, name) in ["first", "second", "third"].into_iter().enumerate() {
             draft.set_field_name(index, name.to_string());
-            draft.set_field_scalar(index, ParseAsType::U32);
+            draft.set_field_scalar(index, ScalarKind::U32);
         }
         draft.move_field_up(2);
         draft.move_field_down(0);
@@ -1057,7 +1404,7 @@ mod tests {
         draft.move_field_down(usize::MAX);
         draft.remove_field(usize::MAX);
         draft.set_field_name(usize::MAX, "stale".to_string());
-        draft.set_field_scalar(usize::MAX, ParseAsType::String);
+        draft.set_field_scalar(usize::MAX, ScalarKind::String);
         draft.push_field_layer(usize::MAX, CollectionLayer::Vector);
         draft.set_array_length(0, 0, "99".to_string());
         draft.remove_field_layer(0, usize::MAX);

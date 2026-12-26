@@ -1,13 +1,22 @@
-use std::time::Duration;
+use std::{pin::pin, time::Duration};
 
+use futures_util::FutureExt as _;
 use nervix_models::{
     CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy, ParseAsType,
+    WasmProcessorLimits, WasmRejectedStatePolicy,
 };
 use nervix_primitives::sync::broadcast;
+use nonzero_ext::nonzero;
 
 use super::*;
 use crate::{
-    runtime::RuntimeEvent,
+    runtime::{
+        RuntimeEvent,
+        test_fixtures::{
+            counting_guest::{CountingGuest, GuestBodies},
+            node_worker_stack::on_a_node_worker_stack,
+        },
+    },
     runtime_ack::{AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -39,7 +48,10 @@ impl OneProcessorBranch {
             .get_mut(&node)
             .assured("the fixture declares its one processor");
         shape(processor);
-        if processor.kind == ModelKind::Deduplicator {
+        if matches!(
+            processor.kind,
+            ModelKind::Deduplicator | ModelKind::Reorderer | ModelKind::WasmProcessor
+        ) {
             publish_state_identity(
                 &runtime,
                 &domain,
@@ -103,6 +115,16 @@ impl OneProcessorBranch {
             .await;
     }
 
+    /// The operation of the branch's one processor.
+    fn operation(&mut self) -> &mut RelayProcessorOperationNode {
+        let node = self
+            .branch
+            .processors
+            .get_mut(&named::<ModelName>("node"))
+            .assured("a branch holds its processor between two events");
+        &mut node.operation
+    }
+
     async fn reported(&mut self) -> String {
         let RuntimeEvent::Error(message) = self
             .events
@@ -133,12 +155,11 @@ async fn accepted_work_deduplicator_retains_keys_without_reporting_worker_pressu
     .assured("the test executor is valid");
     let mut node = OneProcessorBranch::with_runtime(runtime, |processor| {
         processor.kind = ModelKind::Deduplicator;
-        let keys = vec![expression("input.value")];
+        let keys = test_inherited_key_plan("value", ParseAsType::I64);
         let program = compile_deduplicator_key_program(
             &named("node"),
-            &[named("incoming")],
             &keys,
-            test_schema(&[("value", ParseAsType::I64)]).arrow_schema(),
+            &test_schema(&[("value", ParseAsType::I64)]),
             None,
             offloaded_vm_settings(),
         )
@@ -197,11 +218,24 @@ struct KeyedRow {
 
 /// The key parts of every key test, in written order: a field that may hold null, and a
 /// division that fails on a zero divisor.
-fn keyed_row_keys() -> Vec<nervix_models::Expression> {
-    vec![
-        expression("input.region"),
-        expression("input.value / input.divisor"),
-    ]
+/// The reorderer key of `keyed_row_schema` rows: their region, then their value divided by their
+/// divisor, which fails a row whose divisor is zero.
+fn keyed_row_key_plan() -> crate::registry::ProcessorKeyPlan {
+    test_key_plan(
+        "SET region = input.region, quotient = input.value / input.divisor",
+        &[
+            OptionalTestField {
+                name: "region",
+                ty: ParseAsType::String,
+                optional: true,
+            },
+            OptionalTestField {
+                name: "quotient",
+                ty: ParseAsType::I64,
+                optional: false,
+            },
+        ],
+    )
 }
 
 fn keyed_row_schema() -> Arc<CompiledSchema> {
@@ -282,12 +316,25 @@ fn refused_for_division_by_zero(outcome: &AckOutcome, program: &str) -> bool {
 async fn a_row_whose_deduplication_key_fails_is_refused_alone_and_a_null_key_part_stays_a_key() {
     let mut node = OneProcessorBranch::new(|processor| {
         processor.kind = ModelKind::Deduplicator;
-        let keys = keyed_row_keys();
+        let keys = test_key_plan(
+            "SET region = input.region, value = input.value / input.divisor",
+            &[
+                OptionalTestField {
+                    name: "region",
+                    ty: ParseAsType::String,
+                    optional: true,
+                },
+                OptionalTestField {
+                    name: "value",
+                    ty: ParseAsType::I64,
+                    optional: false,
+                },
+            ],
+        );
         let program = compile_deduplicator_key_program(
             &named("node"),
-            &[named("incoming")],
             &keys,
-            keyed_row_schema().arrow_schema(),
+            &keyed_row_schema(),
             None,
             nervix_vm::VmSettings::default(),
         )
@@ -403,12 +450,11 @@ async fn a_row_whose_deduplication_key_fails_is_refused_alone_and_a_null_key_par
 async fn a_row_whose_order_key_fails_is_refused_alone_and_never_held() {
     let mut node = OneProcessorBranch::new(|processor| {
         processor.kind = ModelKind::Reorderer;
-        let order_by = keyed_row_keys();
+        let order_by = keyed_row_key_plan();
         let program = compile_reorderer_program(
             &named("node"),
-            &[named("incoming")],
             &order_by,
-            keyed_row_schema().arrow_schema(),
+            &keyed_row_schema(),
             None,
             nervix_vm::VmSettings::default(),
         )
@@ -426,6 +472,7 @@ async fn a_row_whose_order_key_fails_is_refused_alone_and_never_held() {
                     compiled_program: None,
                 }],
             },
+            held_schemas: Arc::new(HeldRowSchemas::new(keyed_row_schema(), &order_by)),
             order_by,
             max_time: Duration::from_secs(3600),
             compiled_program: Some(program),
@@ -537,16 +584,18 @@ fn reorderer_held_rows(node: &OneProcessorBranch) -> u64 {
         .sum::<u64>()
 }
 
+/// A key that ends with its unit leaves nothing held: the branch's finalizing flush releases every
+/// row its reorderer holds, though neither MAX TIME nor the route's flush is due, and answers each
+/// row's acknowledgement as the release dispatches it.
 #[nervix_primitives::test]
-async fn reorderer_deadline_failure_removes_the_rows_whose_acks_it_answers() {
+async fn rows_held_under_an_ending_key_are_released_by_the_finalizing_flush() {
     let mut node = OneProcessorBranch::new(|processor| {
         processor.kind = ModelKind::Reorderer;
-        let order_by = vec![expression("input.value")];
+        let order_by = test_inherited_key_plan("value", ParseAsType::I64);
         let program = compile_reorderer_program(
             &named("node"),
-            &[named("incoming")],
             &order_by,
-            test_schema(&[("value", ParseAsType::I64)]).arrow_schema(),
+            &test_schema(&[("value", ParseAsType::I64)]),
             None,
             nervix_vm::VmSettings::default(),
         )
@@ -560,6 +609,68 @@ async fn reorderer_deadline_failure_removes_the_rows_whose_acks_it_answers() {
             output_routes: RelayProcessorOutputsTemplate {
                 routes: vec![route],
             },
+            held_schemas: Arc::new(HeldRowSchemas::new(
+                test_schema(&[("value", ParseAsType::I64)]),
+                &order_by,
+            )),
+            order_by,
+            max_time: Duration::from_secs(3600),
+            compiled_program: Some(program),
+        };
+    })
+    .await;
+    let (acks, completion) = AckSet::root();
+    node.hand(value_batch(acks)).await;
+    assert_eq!(reorderer_held_rows(&node), 1);
+    let snapshot = node
+        .branch
+        .domain_clock
+        .snapshot()
+        .assured("the test domain is running");
+    // A force flush that keeps the key keeps the row: it is due neither by MAX TIME nor by the
+    // route's flush.
+    node.branch.force_flush(UnitCourse::RunsOn, &snapshot).await;
+    assert_eq!(reorderer_held_rows(&node), 1);
+
+    node.branch.force_flush(UnitCourse::Ends, &snapshot).await;
+    assert_eq!(
+        reorderer_held_rows(&node),
+        0,
+        "the ending key releases the row"
+    );
+    let outcome = completion.wait().await;
+    assert!(
+        !matches!(outcome, AckOutcome::NoAck(ref reason) if reason.contains("cut")),
+        "the released row is dispatched, not cut: {outcome:?}"
+    );
+}
+
+#[nervix_primitives::test]
+async fn reorderer_deadline_failure_removes_the_rows_whose_acks_it_answers() {
+    let mut node = OneProcessorBranch::new(|processor| {
+        processor.kind = ModelKind::Reorderer;
+        let order_by = test_inherited_key_plan("value", ParseAsType::I64);
+        let program = compile_reorderer_program(
+            &named("node"),
+            &order_by,
+            &test_schema(&[("value", ParseAsType::I64)]),
+            None,
+            nervix_vm::VmSettings::default(),
+        )
+        .assured("the reorderer key compiles");
+        let mut route = pass_through_route("ordered");
+        route.flush_policy = Some(RuntimeFlushPolicy::Each {
+            interval: Duration::from_secs(3600),
+            max_batch_size: 1024 * 1024,
+        });
+        processor.operation = RelayProcessorOperationTemplate::Reorderer {
+            output_routes: RelayProcessorOutputsTemplate {
+                routes: vec![route],
+            },
+            held_schemas: Arc::new(HeldRowSchemas::new(
+                test_schema(&[("value", ParseAsType::I64)]),
+                &order_by,
+            )),
             order_by,
             max_time: Duration::from_secs(3600),
             compiled_program: Some(program),
@@ -575,10 +686,106 @@ async fn reorderer_deadline_failure_removes_the_rows_whose_acks_it_answers() {
         .snapshot()
         .assured("the test domain is running before its clock stops");
     node.stop_clock();
-    node.branch.tick(&snapshot).await;
+    node.branch.tick(UnitCourse::RunsOn, &snapshot).await;
 
     assert_eq!(reorderer_held_rows(&node), 0);
     assert!(matches!(completion.wait().await, AckOutcome::NoAck(_)));
+}
+
+/// A branch whose guest keeps every input it takes in and fails from its second flush on, so the
+/// answer of an input it keeps tells how often the guest was asked to flush.
+async fn branch_of_a_keeping_guest() -> OneProcessorBranch {
+    // The guest notes its first flush in memory that no envelope of the host reaches.
+    let bodies = GuestBodies {
+        load: "i32.const 0",
+        dump: "i32.const 0",
+        flush: "(if (i32.load (i32.const 65000)) (then unreachable)) (i32.store (i32.const 65000) \
+                (i32.const 1)) (i32.const 0)",
+    };
+    let CountingGuest { compiled, .. } =
+        CountingGuest::compile_bodies(&Executor::default(), bodies).await;
+    let node = OneProcessorBranch::new(|processor| {
+        processor.kind = ModelKind::WasmProcessor;
+        processor.operation = RelayProcessorOperationTemplate::WasmProcessor {
+            output_routes: RelayProcessorOutputsTemplate {
+                routes: vec![pass_through_route("kept")],
+            },
+            resource: named("guests"),
+            resource_version: 1,
+            file: "keeping.wasm".to_string(),
+            limits: WasmProcessorLimits {
+                max_fuel: nonzero!(1_000_000u64),
+                max_memory_bytes: nonzero!(1_048_576u64),
+                max_table_elements: 0,
+            },
+            rejected_state_policy: WasmRejectedStatePolicy::Preserve,
+            compiled: Some(compiled),
+        };
+    })
+    .await;
+    let schema = test_schema(&[("value", ParseAsType::I64)]);
+    node.route_schemas(vec![("incoming", schema.clone()), ("kept", schema)]);
+    node
+}
+
+/// Once a unit moved away, its guest's saved state is the last word of it, so the last flush of the
+/// unit leaves the guest alone. It asks the guest only if input or a timeout ran it after its last
+/// flush, because the guest can then hold rows nobody else has.
+#[test]
+fn the_guest_of_a_moved_unit_is_asked_to_flush_only_if_it_ran_since_its_last_flush() {
+    on_a_node_worker_stack(async {
+        let mut node = branch_of_a_keeping_guest().await;
+        let snapshot = node
+            .branch
+            .domain_clock
+            .snapshot()
+            .assured("the test domain is running");
+        let (acks, completion) = AckSet::root();
+        let mut answer = pin!(completion.wait());
+        node.hand(value_batch(acks)).await;
+        assert!(
+            node.operation().has_unflushed_guest(),
+            "the guest took a row in and was not asked to flush since"
+        );
+
+        node.branch
+            .force_flush(UnitCourse::HandedOver, &snapshot)
+            .await;
+        assert!(
+            !node.operation().has_unflushed_guest(),
+            "the guest was asked, whatever it kept"
+        );
+        node.branch
+            .force_flush(UnitCourse::HandedOver, &snapshot)
+            .await;
+        assert!(
+            answer.as_mut().now_or_never().is_none(),
+            "nothing ran the guest since its first flush, so it was not asked a second time"
+        );
+
+        let RelayProcessorOperationNode::WasmProcessor {
+            instance: Some(live),
+            ..
+        } = node.operation()
+        else {
+            panic!("the branch keeps the guest it started for the row");
+        };
+        live.runs_a_timeout();
+        assert!(
+            !node.operation().has_unflushed_guest(),
+            "a move waits for no guest that only a timeout ran"
+        );
+        node.branch
+            .force_flush(UnitCourse::HandedOver, &snapshot)
+            .await;
+        let AckOutcome::NoAck(reason) = answer.await else {
+            panic!("the guest's second flush fails the row it keeps");
+        };
+        assert!(
+            reason.contains("node"),
+            "the answer names the processor whose guest failed: {reason}"
+        );
+    });
 }
 
 fn text_batch(acks: AckSet) -> RelayRecordBatch {
@@ -625,16 +832,29 @@ fn correlator(left: &str, right: &str) -> RelayProcessorOperationTemplate {
         output_routes: RelayProcessorOutputsTemplate { routes: Vec::new() },
         left_relays: vec![named(left)],
         right_relays: vec![named(right)],
-        correlate_where: expression("left.value = right.value"),
+        correlate_by: value_correlation_key(),
         match_policy: CorrelatorMatchPolicy::Latest,
         max_time: Duration::from_secs(60),
         timeout_policy: CorrelationTimeoutPolicy {
             left: CorrelationTimeoutAction::Drop,
             right: CorrelationTimeoutAction::Drop,
         },
-        compiled_where_program: None,
+        compiled_key_programs: None,
         compiled_output_programs: Vec::new(),
     }
+}
+
+/// The key every correlator fixture pairs by: both sides inherit `value`.
+fn value_correlation_key() -> crate::registry::CorrelationKeyPlan {
+    test_correlation_key_plan(
+        "INHERIT value",
+        "INHERIT value",
+        &[OptionalTestField {
+            name: "value",
+            ty: ParseAsType::I64,
+            optional: false,
+        }],
+    )
 }
 
 #[nervix_primitives::test]
@@ -656,9 +876,14 @@ async fn an_input_filter_without_its_program_fails_the_batch_as_an_internal_erro
 async fn a_reorderer_without_its_by_program_fails_the_batch_as_an_internal_error() {
     let (message, outcome) = report_of_one_batch(|processor| {
         processor.kind = ModelKind::Reorderer;
+        let order_by = test_inherited_key_plan("value", ParseAsType::I64);
         processor.operation = RelayProcessorOperationTemplate::Reorderer {
             output_routes: RelayProcessorOutputsTemplate { routes: Vec::new() },
-            order_by: Vec::new(),
+            held_schemas: Arc::new(HeldRowSchemas::new(
+                test_schema(&[("value", ParseAsType::I64)]),
+                &order_by,
+            )),
+            order_by,
             max_time: Duration::from_secs(60),
             compiled_program: None,
         };
@@ -686,14 +911,14 @@ async fn a_correlator_input_from_neither_side_fails_the_batch_as_an_internal_err
 }
 
 #[nervix_primitives::test]
-async fn a_correlator_without_its_match_program_fails_the_batch_as_an_internal_error() {
+async fn a_correlator_without_its_key_programs_fails_the_batch_as_an_internal_error() {
     let (message, outcome) = report_of_one_batch(|processor| {
         processor.kind = ModelKind::Correlator;
         processor.operation = correlator("incoming", "right_profiles");
     })
     .await;
 
-    let expected = "correlator 'node' internal error in domain 'default': the CORRELATE WHERE \
+    let expected = "correlator 'node' internal error in domain 'default': the CORRELATE BY LEFT \
                     program is not prepared";
     assert_eq!(message, expected);
     assert_eq!(outcome, AckOutcome::NoAck(expected.to_string()));
@@ -804,7 +1029,7 @@ async fn a_buffered_route_refused_during_force_flush_answers_its_input() {
         .domain_clock
         .snapshot()
         .assured("the test domain clock is running");
-    node.branch.force_flush(&snapshot).await;
+    node.branch.force_flush(UnitCourse::RunsOn, &snapshot).await;
 
     let expected = "junction 'node' internal error in domain 'default': failed to forward output \
                     to relay 'outgoing': this branch holds no part of the relay";
@@ -1024,22 +1249,15 @@ fn correlator_with_timeout_relays(
     timeout_policy: CorrelationTimeoutPolicy,
 ) {
     let value_schema = test_schema(&[("value", ParseAsType::I64)]);
-    let where_program = compile_correlator_where_program(
+    let key_programs = compile_correlator_key_programs(
         &named("node"),
-        &expression("left.value = right.value"),
-        &[named("incoming")],
-        value_schema.arrow_schema(),
-        &[named("right_profiles")],
-        value_schema.arrow_schema(),
-        runtime_udf_compile_options(
-            None,
-            VmCompileOptions {
-                settings: nervix_vm::VmSettings::default(),
-                ..VmCompileOptions::default()
-            },
-        ),
+        &value_correlation_key(),
+        &value_schema,
+        &value_schema,
+        None,
+        nervix_vm::VmSettings::default(),
     )
-    .assured("the fixture's CORRELATE WHERE compiles");
+    .assured("the fixture's CORRELATE BY compiles");
     processor.kind = ModelKind::Correlator;
     processor.operation = RelayProcessorOperationTemplate::Correlator {
         output_routes: RelayProcessorOutputsTemplate {
@@ -1047,11 +1265,11 @@ fn correlator_with_timeout_relays(
         },
         left_relays: vec![named("incoming")],
         right_relays: vec![named("right_profiles")],
-        correlate_where: expression("left.value = right.value"),
+        correlate_by: value_correlation_key(),
         match_policy: CorrelatorMatchPolicy::Latest,
         max_time: Duration::ZERO,
         timeout_policy,
-        compiled_where_program: Some(where_program),
+        compiled_key_programs: Some(key_programs),
         compiled_output_programs: vec![None],
     };
 }
@@ -1084,6 +1302,49 @@ async fn a_correlator_branch_resolves_sent_metrics_for_its_timeout_relays_beside
     assert_eq!(relays, ["expired", "paired", "unclaimed"]);
 }
 
+/// The share of a record that waits for its partner stays active, so the drain of a paused domain
+/// learns only from the branch that the record waits. A resting window can have left the partner.
+#[nervix_primitives::test]
+async fn a_correlator_branch_shows_its_unit_the_record_that_waits_for_a_partner() {
+    let mut node = OneProcessorBranch::new(|processor| {
+        correlator_with_timeout_relays(
+            processor,
+            CorrelationTimeoutPolicy {
+                left: CorrelationTimeoutAction::Drop,
+                right: CorrelationTimeoutAction::Drop,
+            },
+        );
+    })
+    .await;
+    let counters = Arc::new(NodeQuiesceCounters::default());
+    let mut gauges = BranchQuiesceGauges::new(counters.clone());
+
+    node.hand(value_batch(AckSet::empty())).await;
+    gauges.observe(&node.branch, &named("node"), UnitCourse::RunsOn);
+    assert!(
+        !counters.holds_waiting_record(),
+        "nobody waits for a record of a DETACHED input"
+    );
+
+    let (acks, completion) = AckSet::root();
+    node.hand(value_batch(acks)).await;
+    gauges.observe(&node.branch, &named("node"), UnitCourse::RunsOn);
+    assert!(counters.holds_waiting_record());
+
+    let snapshot = node
+        .branch
+        .domain_clock
+        .snapshot()
+        .assured("the test domain's clock is running");
+    node.branch.tick(UnitCourse::RunsOn, &snapshot).await;
+    gauges.observe(&node.branch, &named("node"), UnitCourse::RunsOn);
+    assert!(
+        !counters.holds_waiting_record(),
+        "both records waited as long as they may"
+    );
+    assert_eq!(completion.wait().await, AckOutcome::Ack);
+}
+
 #[nervix_primitives::test]
 async fn a_correlator_timeout_its_branch_cannot_deliver_fails_as_an_internal_error() {
     let value_schema = test_schema(&[("value", ParseAsType::I64)]);
@@ -1108,7 +1369,7 @@ async fn a_correlator_timeout_its_branch_cannot_deliver_fails_as_an_internal_err
         .snapshot()
         .assured("the test domain's clock is running");
 
-    node.branch.tick(&snapshot).await;
+    node.branch.tick(UnitCourse::RunsOn, &snapshot).await;
 
     let expected = "correlator 'node' internal error in domain 'default': failed to forward the \
                     timeout message to relay 'expired': this branch holds no part of the relay";

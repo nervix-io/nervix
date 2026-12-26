@@ -18,12 +18,14 @@ shuttle = [
 ]
 
 [dependencies]
+arch-into = { workspace = true }
 async-nats = { workspace = true }
 async-trait = { workspace = true }
 error-stack = { workspace = true }
 futures-util = { workspace = true }
 meticulous = { workspace = true }
 nervix-connector = { workspace = true }
+nervix-connector-nats-declarations = { workspace = true }
 nervix-crypto = { workspace = true }
 nervix-execution = { workspace = true }
 nervix-models = { workspace = true }
@@ -42,4 +44,5 @@ nervix-arbitrary = { workspace = true }
 nervix-connector-fake = { workspace = true }
 nkeys = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["io-util"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "process"] }

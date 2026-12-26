@@ -71,8 +71,9 @@ Feature: A node is lost only by the leader's recorded verdict
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -215,8 +216,9 @@ Feature: A node is lost only by the leader's recorded verdict
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -297,8 +299,9 @@ Feature: A node is lost only by the leader's recorded verdict
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -391,6 +394,22 @@ Feature: A node is lost only by the leader's recorded verdict
     And within "30s" node "node-1" reports node "node-3" not lost
     When application health probes from node "node-1" to node "node-3" are restored
     Then node "node-1" eventually reports interconnect to "node-3" as "connected"
+
+  # Node-1 still leads but cannot confirm its lease, so consensus refuses every write it proposes,
+  # while node-3 stops answering its probes. Each probe round changes what the judge judges by and
+  # none can let the write through: the judge proposes the verdict once, and again only once a
+  # majority confirms its lease.
+  Scenario: A leader that cannot write proposes a verdict once and again only once it can write
+    Given a 3 node nervix cluster is started
+    And node "node-1" eventually reports leader "node-1"
+    And on three nodes, node "node-1" stops receiving fresh majority confirmation
+    When application health probes from node "node-1" to node "node-3" fail
+    Then within "60s" node "node-1" counts 1 refused node loss proposal
+    And node "node-1" sends no node loss proposal over 5 rounds of its health probes
+    When on three nodes, majority replies to node "node-1" resume in the same term
+    Then within "30s" node "node-1" reports node "node-3" lost
+    And within "10s" node "node-1" counts 1 applied node loss proposal
+    And within "10s" node "node-1" counts 1 refused node loss proposal
 
   @placement_input_waits
   Scenario: A cordoned node gets its new transport claim and the new leader judges without another probe

@@ -149,17 +149,24 @@ fn a_client_tls_file_that_cannot_be_read_stops_the_emitter_naming_its_client() {
         key: "tls_ca_file".to_string(),
         value: missing.display().to_string(),
     }];
-    for client in [
-        IcebergClientTlsError::Catalog,
-        IcebergClientTlsError::ObjectStore,
+    for (client, connector) in [
+        (IcebergClientTlsError::Catalog, ConnectorKind::IcebergRest),
+        (IcebergClientTlsError::ObjectStore, ConnectorKind::S3),
     ] {
+        let reader = ClientConfigReader::for_client::<IcebergDeclarations>(connector, &config);
         let refusal = client
-            .client_config(&config, &Default::default())
+            .client_config(reader, &Default::default())
             .expect_err("an unreadable CA file cannot configure a client");
-        assert!(matches!(
+        // The refusal names the connector as the vocabulary spells it, as every connector does.
+        let iceberg = nervix_models::ConnectorKind::Iceberg.keyword();
+        assert_eq!(
             refusal.current_context(),
-            EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
-        ));
+            &EmitterOpenError::InvalidConfiguration { connector: iceberg }
+        );
+        assert_eq!(
+            refusal.current_context().to_string(),
+            format!("invalid {iceberg} emitter configuration")
+        );
         assert_eq!(
             refusal.downcast_ref::<IcebergClientTlsError>(),
             Some(&client)
@@ -170,8 +177,10 @@ fn a_client_tls_file_that_cannot_be_read_stops_the_emitter_naming_its_client() {
                 if *path == missing
         ));
     }
+    let empty_catalog =
+        ClientConfigReader::for_client::<IcebergDeclarations>(ConnectorKind::IcebergRest, &[]);
     IcebergClientTlsError::Catalog
-        .client_config(&[], &Default::default())
+        .client_config(empty_catalog, &Default::default())
         .assured("a client without TLS files trusts the bundled and platform roots");
 }
 
@@ -343,8 +352,12 @@ async fn iceberg_catalog_authentication_uses_the_node_dns_client() {
             value: format!("http://{AUTH}:{auth_port}/token"),
         },
     ];
+    let catalog_reader = ClientConfigReader::for_client::<IcebergDeclarations>(
+        ConnectorKind::IcebergRest,
+        &catalog_config,
+    );
     let tls = IcebergClientTlsError::Catalog
-        .client_config(&catalog_config, &Default::default())
+        .client_config(catalog_reader, &Default::default())
         .assured("a catalog client without TLS files trusts the default roots");
     let storage_root = Url::parse("s3://bucket/table").assured("the fixture storage root is a URL");
     let storage =
@@ -667,8 +680,12 @@ async fn fixture_catalog_with_config(
     dns: &DnsResolver,
     catalog_config: &[ClientConfigEntry],
 ) -> RestCatalog {
+    let catalog_reader = ClientConfigReader::for_client::<IcebergDeclarations>(
+        ConnectorKind::IcebergRest,
+        catalog_config,
+    );
     let tls = IcebergClientTlsError::Catalog
-        .client_config(catalog_config, &Default::default())
+        .client_config(catalog_reader, &Default::default())
         .assured("a catalog client without TLS files trusts the default roots");
     let storage_root = Url::parse("s3://bucket/table").assured("the fixture storage root is a URL");
     let storage = DnsStorageFactory::new(IcebergStorageBackend::S3, dns, &storage_root, None, &tls)
@@ -722,6 +739,7 @@ fn table_emitter_config() -> IcebergTableEmitterConfig {
         batch: None,
         commit: commit_policy(100, 1_024),
         writer: "fixture".to_string(),
+        staging_removal_hold: ConfiguredStagingRemovalHold::default(),
     }
 }
 
@@ -740,7 +758,9 @@ async fn an_emitter_on_a_node_without_its_resolver_fails_to_open_and_names_the_r
     // The failure is the node's, not the configuration's, so the host opens the emitter again.
     assert_eq!(
         *error.current_context(),
-        EmitterOpenError::Initialize { connector: ICEBERG }
+        EmitterOpenError::Initialize {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
     assert_eq!(
         error
@@ -804,7 +824,9 @@ async fn a_catalog_build_failure_keeps_its_typed_cause_and_leaves_the_table_unve
         .expect_err("the driver requires a catalog URI");
     assert_eq!(
         *report.current_context(),
-        EmitterLifecycleError::Resume { connector: ICEBERG }
+        EmitterLifecycleError::Resume {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
     assert!(matches!(
         report.downcast_ref::<IcebergEmitterError>(),
@@ -826,7 +848,9 @@ fn a_staging_directory_failure_keeps_the_filesystem_error() {
         .expect_err("the staging root is a file");
     assert_eq!(
         report.current_context(),
-        &EmitterOpenError::Initialize { connector: ICEBERG }
+        &EmitterOpenError::Initialize {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
     let failure = report
         .downcast_ref::<IcebergEmitterError>()
@@ -1194,7 +1218,9 @@ fn iceberg_staged_schema_rejects_a_column_mapped_twice() {
 
     assert_eq!(
         *error.current_context(),
-        EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
+        EmitterOpenError::InvalidConfiguration {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
 }
 
@@ -1500,7 +1526,9 @@ fn iceberg_nested_container_shapes_keep_values_offsets_and_nulls() {
         .expect_err("an unplanned staged type must fail publication");
     assert_eq!(
         *error.current_context(),
-        EmitterWriteError::Publish { connector: ICEBERG }
+        EmitterWriteError::Publish {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
 }
 

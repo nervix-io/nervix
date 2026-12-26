@@ -1,5 +1,5 @@
 //! Layer: test harness.
-//! - **Owns.** Empty, failed and staged-attempt metric witnesses beside delivery assertions.
+//! - **Owns.** Metric and lifecycle checks for empty, failed and staged publish attempts.
 //! - **Depends on.** The production emitter owner and its existing scripted connectors.
 //! - **Must not know.** Metric storage or external driver implementations.
 
@@ -7,6 +7,8 @@
     nervix_lint,
     nervix::layer(harness, reason = "tests own metric witnesses")
 )]
+
+use nervix_connector::EmitterRecordAcknowledgements;
 
 use super::*;
 
@@ -31,6 +33,105 @@ fn encoded_driver(
             batch: None,
         },
     ))
+}
+
+struct EmitterWaitingToAbandon {
+    staged: Option<(u64, AckSet)>,
+}
+
+#[async_trait::async_trait]
+impl EmitterLifecycle for EmitterWaitingToAbandon {
+    fn kind(&self) -> nervix_models::EmitterEntityKind {
+        nervix_models::EmitterEntityKind::Iceberg(nervix_models::IcebergEmitterEntity::Table)
+    }
+
+    async fn finish(&mut self, _deadline: Instant) -> EmitterFinishResult {
+        assert!(
+            self.staged.is_none(),
+            "the host finishes after releasing staged rows"
+        );
+        Ok(EmitterFinish::NothingHeld)
+    }
+
+    fn staged_messages(&self) -> u64 {
+        self.staged.as_ref().map_or(0, |(rows, _)| *rows)
+    }
+
+    fn release_staged_as_done(&mut self) -> u64 {
+        self.staged.take().map_or(0, |(rows, acks)| {
+            acks.ack_success();
+            rows
+        })
+    }
+
+    async fn abandon_staged(&mut self) -> Option<EmitterRecordAcknowledgements> {
+        std::future::pending().await
+    }
+}
+
+#[async_trait::async_trait]
+impl EmitterConnector for EmitterWaitingToAbandon {
+    fn lifecycle(&self) -> &dyn EmitterLifecycle {
+        self
+    }
+
+    fn lifecycle_mut(&mut self) -> &mut dyn EmitterLifecycle {
+        self
+    }
+
+    async fn publish_batches(
+        &mut self,
+        _context: &EmitterConnectorContext,
+        _publication: EmitterPublication<'_>,
+    ) -> EmitterRuntimeResult<()> {
+        Ok(())
+    }
+}
+
+/// A drop ends the task's direct give-up wait and lets the connector account for rows still staged.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_drop_interrupts_staged_cleanup_and_the_connector_releases_the_rows() {
+    use std::task::Poll;
+
+    let (acks, completion) = AckSet::root();
+    let mut connector = EmitterConnectorState::opened(Box::new(EmitterWaitingToAbandon {
+        staged: Some((3, acks)),
+    }));
+    let EmitterConnectorState::Open(open) = &mut connector else {
+        panic!("the staged connector is open");
+    };
+    open.staged_give_up = GiveUpClock::RanOut;
+    let requested = CancellationToken::new();
+    let node_drop = NodeDrop::new(
+        requested.clone(),
+        nervix_models::DiscardedWorkKind::UndeliveredRecords,
+    );
+    let mut give_up = EmitterGiveUp::new(Some(Duration::ZERO));
+    let mut buffer = EmitterBatchBuffer::default();
+
+    {
+        let mut cleanup = std::pin::pin!(connector.give_up_staged_until_drop(
+            &mut give_up,
+            &mut buffer,
+            &node_drop
+        ));
+        let first =
+            std::future::poll_fn(|context| Poll::Ready(cleanup.as_mut().poll(context))).await;
+        assert!(
+            first.is_pending(),
+            "the connector is still cleaning up its rows"
+        );
+        requested.cancel();
+        let outcome = nervix_primitives::time::timeout(Duration::from_secs(10), cleanup)
+            .await
+            .assured("drop ends the cleanup wait");
+        assert_eq!(outcome, None);
+    }
+
+    assert_eq!(connector.release_staged_as_done(), 3);
+    assert_eq!(connector.release_staged_as_done(), 0);
+    assert_eq!(give_up.release_as_done(), 0);
+    assert_eq!(completion.wait().await, crate::runtime_ack::AckOutcome::Ack);
 }
 
 #[nervix_primitives::test]
@@ -408,18 +509,17 @@ async fn a_failed_commit_retains_staged_rows_and_counts_its_successful_retry_sep
     metrics.durations("commit", 1.0);
     let wait = control.backoff.next_delay();
     let acknowledgements = connector.pending_acks(&buffer);
-    assert!(
-        EmitterConnectorState::wait_for_commit_retry(
-            "scripted",
-            &context,
-            &mut control,
-            &acknowledgements,
-            &failure,
-            None,
-        )
-        .await
-        .assured("the declared commit delay completes")
-    );
+    let backoff_end = EmitterConnectorState::wait_for_commit_retry(
+        "scripted",
+        &context,
+        &mut control,
+        &acknowledgements,
+        &failure,
+        None,
+    )
+    .await
+    .assured("the declared commit delay completes");
+    assert_eq!(backoff_end, InlineBackoffEnd::Due);
     metrics.event("nervix_emitter_retries_total", &[("cause", "commit")], 1.0);
     metrics.event(
         "nervix_emitter_retry_wait_seconds_total",

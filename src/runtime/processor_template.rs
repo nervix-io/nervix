@@ -59,6 +59,8 @@ pub(super) enum ProcessorTemplateError {
     CorrelatorInputSides,
     #[error("dynamic correlator update changed its timeout wiring")]
     CorrelatorTimeoutWiring,
+    #[error("dynamic correlator update changed its key")]
+    CorrelatorKey,
     #[error("dynamic inferencer update changed its inference session")]
     InferencerSession,
     #[error("dynamic WASM update changed its guest binding or limits")]
@@ -97,6 +99,14 @@ pub(super) enum ProcessorTemplateError {
         .processor.as_str()
     )]
     WindowRestore {
+        processor: ModelName,
+        branch: BranchScope,
+    },
+    #[error(
+        "failed to restore the rows reorderer '{}' held ({branch})",
+        .processor.as_str()
+    )]
+    HeldRowsRestore {
         processor: ModelName,
         branch: BranchScope,
     },
@@ -241,6 +251,7 @@ impl RelayProcessorOperationNode {
                     order_by: desired_order_by,
                     max_time: desired_max_time,
                     compiled_program: desired_compiled_program,
+                    ..
                 },
             ) => {
                 if order_by != desired_order_by {
@@ -256,11 +267,11 @@ impl RelayProcessorOperationNode {
                     output_routes,
                     left_relays,
                     right_relays,
-                    correlate_where,
+                    correlate_by,
                     match_policy,
                     max_time,
                     timeout_policy,
-                    compiled_where_program,
+                    compiled_key_programs,
                     compiled_output_programs,
                     ..
                 },
@@ -268,11 +279,11 @@ impl RelayProcessorOperationNode {
                     output_routes: desired_outputs,
                     left_relays: desired_left_relays,
                     right_relays: desired_right_relays,
-                    correlate_where: desired_correlate_where,
+                    correlate_by: desired_correlate_by,
                     match_policy: desired_match_policy,
                     max_time: desired_max_time,
                     timeout_policy: desired_timeout_policy,
-                    compiled_where_program: desired_where_program,
+                    compiled_key_programs: desired_key_programs,
                     compiled_output_programs: desired_output_programs,
                 },
             ) => {
@@ -282,11 +293,15 @@ impl RelayProcessorOperationNode {
                 if timeout_policy != desired_timeout_policy {
                     return Err(Report::new(ProcessorTemplateError::CorrelatorTimeoutWiring));
                 }
+                // The records waiting in the branch wait under keys the current definition
+                // computed, so a changed key never applies to them in place.
+                if correlate_by != desired_correlate_by {
+                    return Err(Report::new(ProcessorTemplateError::CorrelatorKey));
+                }
                 output_routes.apply_template(desired_outputs)?;
-                *correlate_where = desired_correlate_where.clone();
                 *match_policy = *desired_match_policy;
                 *max_time = *desired_max_time;
-                *compiled_where_program = desired_where_program.clone().map(Box::new);
+                *compiled_key_programs = desired_key_programs.clone().map(Box::new);
                 *compiled_output_programs = desired_output_programs
                     .iter()
                     .cloned()
@@ -448,6 +463,15 @@ pub(super) fn wasm_instance_next_deadline(
     next_deadline
 }
 
+/// What a starting branch of a reorderer holds: the rows of its newest copy, or nothing.
+struct StartedHeldRows {
+    /// What each output route holds, in the order of the routes.
+    output_buffers: Vec<ReordererOutputBuffer>,
+    /// The arrival sequence the branch's next row takes.
+    arrival_sequence: u64,
+    held_copy: HeldRowsCopy,
+}
+
 impl RelayProcessorTemplate {
     /// An output route whose pending batches count in `held`, the line for route and collect
     /// buffers.
@@ -477,6 +501,82 @@ impl RelayProcessorTemplate {
                 .map(|output| Self::instantiate_output(output, held))
                 .collect(),
         }
+    }
+
+    /// Start what `branch` of a reorderer holds: the rows of its newest copy, each in the route of
+    /// `routes` that held it, or nothing.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the rows a branch held are opened once, as the branch is created"
+        )
+    )]
+    async fn start_held_rows(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        branch: ProcessorNodeBranch<'_>,
+        held_schemas: &Arc<HeldRowSchemas>,
+        executor: &Executor,
+        routes: &mut [RelayProcessorOutputNode],
+    ) -> error_stack::Result<StartedHeldRows, ProcessorTemplateError> {
+        let ProcessorNodeBranch {
+            unit,
+            key,
+            incarnation,
+        } = branch;
+        let context = || ProcessorTemplateError::HeldRowsRestore {
+            processor: self.processor.clone(),
+            branch: BranchScope::from(key),
+        };
+        let placement = runtime
+            .run_state_placement_for_unit(
+                domain,
+                RuntimeStateKind::Reorderer,
+                self.kind,
+                &self.processor,
+                unit,
+                key.clone(),
+            )
+            .change_context_lazy(context)?;
+        let publication = runtime
+            .replicated_reorderer_state(placement, held_schemas, executor)
+            .await
+            .change_context_lazy(context)?;
+        let (mut held_copy, continued) =
+            HeldRowsCopy::open(publication, held_schemas.clone(), incarnation);
+        let line = super::state_memory::line(runtime.executor());
+        let mut output_buffers = Vec::with_capacity(routes.len());
+        for _ in routes.iter() {
+            output_buffers.push(ReordererOutputBuffer::counted(&line));
+        }
+        let mut arrival_sequence = 0;
+        if let Some(continued) = continued {
+            let clock = runtime
+                .bind_domain_clock(domain)
+                .change_context(ProcessorTemplateError::BindDomainClock)?;
+            let snapshot = clock
+                .snapshot()
+                .change_context(ProcessorTemplateError::BindDomainClock)?;
+            let target = ResumedRowTarget {
+                key,
+                clock: &clock,
+                snapshot: &snapshot,
+                roots: &NewRowRoots::new(runtime.domain_ack_root_tracker(domain)),
+                routes,
+                buffers: &mut output_buffers,
+            };
+            arrival_sequence = held_copy
+                .resume(continued, target)
+                .await
+                .change_context_lazy(context)?;
+        }
+        Ok(StartedHeldRows {
+            output_buffers,
+            arrival_sequence,
+            held_copy,
+        })
     }
 
     #[cfg_attr(
@@ -537,7 +637,7 @@ impl RelayProcessorTemplate {
                     compiled_key_program,
                 } => {
                     let placement = runtime
-                        .state_placement_for_unit(
+                        .run_state_placement_for_unit(
                             domain,
                             RuntimeStateKind::Deduplicator,
                             self.kind,
@@ -575,7 +675,7 @@ impl RelayProcessorTemplate {
                         deduplicate_on: deduplicate_on.clone(),
                         max_time: *max_time,
                         compiled_key_program: compiled_key_program.clone().map(Box::new),
-                        keyspace: ReplicatedDeduplicatorState::keyspace(&state),
+                        keyspace: ReplicatedDeduplicatorState::keyspace(&state, incarnation),
                     }
                 }
                 RelayProcessorOperationTemplate::WindowProcessor {
@@ -590,7 +690,7 @@ impl RelayProcessorTemplate {
                     compiled_aggregates,
                 } => {
                     let placement = runtime
-                        .state_placement_for_unit(
+                        .run_state_placement_for_unit(
                             domain,
                             RuntimeStateKind::WindowProcessor,
                             self.kind,
@@ -646,32 +746,40 @@ impl RelayProcessorTemplate {
                 RelayProcessorOperationTemplate::Reorderer {
                     output_routes,
                     order_by,
+                    held_schemas,
                     max_time,
                     compiled_program,
                 } => {
-                    let output_routes = Self::instantiate_outputs(output_routes, &held_outputs);
-                    let line = super::state_memory::line(runtime.executor());
-                    let output_buffers = (0..output_routes.routes.len())
-                        .map(|_| ReordererOutputBuffer::counted(&line))
-                        .collect();
+                    let mut output_routes = Self::instantiate_outputs(output_routes, &held_outputs);
+                    let held = self
+                        .start_held_rows(
+                            runtime,
+                            domain,
+                            branch,
+                            held_schemas,
+                            opening.executor(runtime),
+                            &mut output_routes.routes,
+                        )
+                        .await?;
                     RelayProcessorOperationNode::Reorderer {
                         output_routes,
                         order_by: order_by.clone(),
                         max_time: *max_time,
                         compiled_program: compiled_program.clone().map(Box::new),
-                        output_buffers,
-                        arrival_sequence: 0,
+                        output_buffers: held.output_buffers,
+                        arrival_sequence: held.arrival_sequence,
+                        held_copy: held.held_copy,
                     }
                 }
                 RelayProcessorOperationTemplate::Correlator {
                     output_routes,
                     left_relays,
                     right_relays,
-                    correlate_where,
+                    correlate_by,
                     match_policy,
                     max_time,
                     timeout_policy,
-                    compiled_where_program,
+                    compiled_key_programs,
                     compiled_output_programs,
                 } => {
                     let output_routes = Self::instantiate_outputs(output_routes, &held_outputs);
@@ -679,18 +787,18 @@ impl RelayProcessorTemplate {
                         output_routes,
                         left_relays: left_relays.clone(),
                         right_relays: right_relays.clone(),
-                        correlate_where: correlate_where.clone(),
+                        correlate_by: correlate_by.clone(),
                         match_policy: *match_policy,
                         max_time: *max_time,
                         timeout_policy: timeout_policy.clone(),
-                        compiled_where_program: compiled_where_program.clone().map(Box::new),
+                        compiled_key_programs: compiled_key_programs.clone().map(Box::new),
                         compiled_output_programs: compiled_output_programs
                             .iter()
                             .cloned()
                             .map(|program| program.map(Box::new))
                             .collect(),
-                        state: CorrelatorBranchState::counted(&super::state_memory::line(
-                            runtime.executor(),
+                        state: Box::new(CorrelatorBranchState::counted(
+                            &super::state_memory::line(runtime.executor()),
                         )),
                     }
                 }
@@ -711,6 +819,7 @@ impl RelayProcessorTemplate {
                     let prepared = prepared
                         .as_ref()
                         .ok_or_else(|| Report::new(ProcessorTemplateError::InferencerSession))?;
+                    let metrics = runtime.inferencer_state_metrics(domain, &self.processor, unit);
                     let carried = match &prepared.state {
                         Some(state) => {
                             let context = || ProcessorTemplateError::ReplicatedState {
@@ -719,7 +828,7 @@ impl RelayProcessorTemplate {
                                 branch: BranchScope::from(key),
                             };
                             let placement = runtime
-                                .state_placement_for_unit(
+                                .run_state_placement_for_unit(
                                     domain,
                                     RuntimeStateKind::Inferencer,
                                     self.kind,
@@ -736,8 +845,6 @@ impl RelayProcessorTemplate {
                                 )
                                 .await
                                 .change_context_lazy(context)?;
-                            let metrics =
-                                runtime.inferencer_state_metrics(domain, &self.processor, unit);
                             let snapshot_bytes =
                                 state.plan.snapshot_bytes().change_context_lazy(context)?;
                             Some(inferencer::CarriedState::restore(
@@ -745,7 +852,7 @@ impl RelayProcessorTemplate {
                                 state,
                                 incarnation,
                                 snapshot_bytes,
-                                metrics,
+                                metrics.clone(),
                             ))
                         }
                         None => None,
@@ -757,7 +864,7 @@ impl RelayProcessorTemplate {
                         file: file.clone(),
                         compiled_input_program: compiled_input_program.clone(),
                         prepared: prepared.clone(),
-                        session: Box::new(inferencer::InferenceSession::new(carried)),
+                        session: Box::new(inferencer::InferenceSession::new(carried, metrics)),
                     }
                 }
                 RelayProcessorOperationTemplate::WasmProcessor {
@@ -770,7 +877,7 @@ impl RelayProcessorTemplate {
                     compiled,
                 } => {
                     let placement = runtime
-                        .state_placement_for_unit(
+                        .run_state_placement_for_unit(
                             domain,
                             RuntimeStateKind::WasmProcessor,
                             self.kind,
@@ -784,7 +891,7 @@ impl RelayProcessorTemplate {
                             branch: BranchScope::from(key),
                         })?;
                     let resumed = runtime
-                        .read_transferred_copy(&placement)
+                        .read_guest_copy(&placement)
                         .await
                         .change_context_lazy(|| ProcessorTemplateError::ReplicatedState {
                             kind: self.kind,
@@ -1065,6 +1172,7 @@ impl BranchTemplate {
             key,
             remote_ack_timing: runtime.remote_ack_timing().clone(),
             executor,
+            unit_tenure: None,
             runtime: runtime.clone(),
             domain: domain.clone(),
             routing: runtime.domain_routing_cache(domain),
@@ -1153,7 +1261,7 @@ mod tests {
                         compiled_program: None,
                     }],
                 },
-                deduplicate_on: vec![expression("input.event_id")],
+                deduplicate_on: test_inherited_key_plan("event_id", ParseAsType::I64),
                 max_time: Duration::from_secs(600),
                 compiled_key_program: None,
             },
@@ -1211,7 +1319,8 @@ mod tests {
         else {
             panic!("test template must remain a deduplicator");
         };
-        *deduplicate_on = vec![expression("input.other_id")];
+        deduplicate_on.declaration =
+            test_key_declaration("test_key", "SET event_id = input.other_id");
         let error = node
             .apply_node_template(incompatible)
             .expect_err("a keyspace change must not hot-refresh");
@@ -1336,6 +1445,42 @@ mod tests {
             ended
         );
         other_holder.ack_success();
+    }
+
+    /// A guest can keep an input until another one arrives, and a resting unit can have left that other
+    /// one. So a paused domain's drain learns of an input that its source waits for, on the two
+    /// courses the unit can be on meanwhile. On every other course nobody asks, and the answer costs a
+    /// look at each input the guest holds.
+    #[nervix_primitives::test]
+    async fn a_wasm_branch_shows_the_undecided_input_of_a_source_only_while_its_domain_drains() {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        let template = wasm_test_template(&runtime, &domain);
+        let mut node = instantiate_wasm_test_node(&runtime, &domain, &template).await;
+        let draining = [UnitCourse::Rests, UnitCourse::Ends];
+        let otherwise = [
+            UnitCourse::RunsOn,
+            UnitCourse::Replaced,
+            UnitCourse::HandedOver,
+            UnitCourse::Dropped,
+        ];
+
+        hold_wasm_inputs(&mut node, [AckSet::empty(), AckSet::empty()]).await;
+        for course in draining {
+            assert!(
+                !node.operation.holds_waiting_record(course),
+                "nobody waits for the inputs of a DETACHED consumer: {course:?}"
+            );
+        }
+
+        let (acks, _source) = AckSet::root();
+        hold_wasm_inputs(&mut node, [AckSet::empty(), acks]).await;
+        for course in draining {
+            assert!(node.operation.holds_waiting_record(course), "{course:?}");
+        }
+        for course in otherwise {
+            assert!(!node.operation.holds_waiting_record(course), "{course:?}");
+        }
     }
 
     /// A branch that keeps running keeps the inputs its guest holds undecided, here across a
@@ -1517,7 +1662,7 @@ mod tests {
                         compiled_program: None,
                     }],
                 },
-                deduplicate_on: vec![expression("input.event_id")],
+                deduplicate_on: test_inherited_key_plan("event_id", ParseAsType::I64),
                 max_time: Duration::from_secs(600),
                 compiled_key_program: None,
             },

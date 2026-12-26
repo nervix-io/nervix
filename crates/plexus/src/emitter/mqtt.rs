@@ -65,7 +65,11 @@ fn paired_mode<'src>()
     ));
     let refused = with_qos_context(mode()).try_map_with(|mode: MqttTopicPublishingMode, extra| {
         let qos: MqttQos = *extra.ctx();
-        match unmet_pairing(mode.publishing().kind(), qos) {
+        let kind = mode
+            .publishing()
+            .kind()
+            .assured("MQTT TOPIC emitters declare a publishing mode");
+        match unmet_pairing(kind, qos) {
             Some(unmet) => Err(Rich::custom(extra.span(), unmet.to_string())),
             None => Ok(mode),
         }
@@ -150,9 +154,9 @@ mod tests {
     fn retained_publish_properties_use_the_shared_envelope_in_written_order() {
         let source = statement("devices/orders", QOS_1).replace(
             " INHERIT ALL",
-            " RETAIN PROPERTIES {'content_type' = 'application/json', 'message_expiry' = (600 AS \
-             U32), 'response_topic' = 'replies', 'correlation_data' = hex_decode('00ff')} INHERIT \
-             ALL",
+            " RETAIN PROPERTIES {'content_type' = 'application/json', 'message_expiry' = \
+             (CAST::<U32>(600)), 'response_topic' = 'replies', 'correlation_data' = \
+             hex_decode('00ff')} INHERIT ALL",
         );
         let Some(Model::Emitter(emitter)) = created_model(&source) else {
             panic!("the MQTT declaration admits its retained publication properties");

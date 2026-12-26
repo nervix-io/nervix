@@ -13,6 +13,18 @@
 )]
 
 use super::*;
+use crate::runtime::parametrizer_partition::BranchOwnershipError;
+
+/// What the route does with a batch once it knows about the batch's branch.
+enum AdmittedBatch {
+    /// The route buffers the batch for its branch, or for the unparametrized execution.
+    Buffer(RelayRecordBatch),
+    /// The batch failed or was refused, and its acknowledgements are answered.
+    Answered,
+    /// An enforced stop ends the route, which refuses the batch, held in these parts, and everything
+    /// else.
+    Enforced(Vec<RelayRecordBatch>),
+}
 
 /// Leave every later row in the route's existing input while only the current record and its
 /// acknowledgement wait for a branch. A batch has one branch key, but can have several rows.
@@ -29,11 +41,30 @@ pub(super) fn split_first_record_for_place(
     Ok((first, remainder))
 }
 
-fn refuse_accepted_batches_for_stop(batches: impl IntoIterator<Item = RelayRecordBatch>) {
-    for batch in batches {
-        for ack in &batch.acks {
-            ack.no_ack(ENFORCED_ROUTE_STOP);
-        }
+/// Refuses `batch` for an enforced stop, so that its source sends it again.
+pub(super) fn refuse_batch_for_stop(batch: &RelayRecordBatch) {
+    for ack in &batch.acks {
+        ack.no_ack(ENFORCED_ROUTE_STOP);
+    }
+}
+
+/// Refuses `batch`, whose branch the ending route `ingestor` could not learn, so that its source
+/// sends it again.
+pub(super) fn refuse_unnamed_batch(
+    domain: &DomainName,
+    ingestor: &IngestorName,
+    batch: &RelayRecordBatch,
+    error: &Report<BranchOwnershipError>,
+) {
+    debug!(
+        domain = domain.as_str(),
+        ingestor = ingestor.as_str(),
+        scope = %BranchScope::from(&batch.key),
+        error = %format_args!("{error:#}"),
+        "an ending route refused a batch of a branch it does not know"
+    );
+    for ack in &batch.acks {
+        ack.no_ack(UNNAMED_BRANCH_AT_ROUTE_STOP);
     }
 }
 
@@ -108,6 +139,9 @@ impl IngestorRouteTask {
         let Some(pending) = self.pending.remove(key) else {
             return;
         };
+        // The hand-over counts the batch before the route stops counting it, so the node holds it
+        // as work until its branch has dispatched it into the root relay.
+        let work = NodeQuiesceWorkGuard::begin(self.quiesce.counters());
         self.quiesce.remove_batches(pending.batches.len());
         let acks = pending
             .batches
@@ -126,231 +160,153 @@ impl IngestorRouteTask {
                 return;
             }
         };
-        if let Err(error) = self.branch_sender.send(batch).await {
-            let batch = error.0;
+        if let Err(error) = self
+            .branch_sender
+            .send(BranchHandOver { batch, work })
+            .await
+        {
+            let BranchHandOver { batch, work } = error.0;
             self.handle_batch_failure(
                 &batch.acks,
                 &Report::new(RouteOutputError::Forward {
                     relay: self.template.branch.root_relay.clone(),
                 }),
             );
+            // The refused batch leaves the node's count only once its refusal is reported.
+            drop(work);
         }
     }
 
+    /// Takes `input` into the route's branch buffers, once the branch of each of its batches is
+    /// known. Returns whether the route goes on: an enforced stop that ended it meanwhile refused
+    /// what was left of the input.
     pub(super) async fn accept(
         &mut self,
         input: EntrypointInput,
         domain_clock: &DomainClock,
-        mut stop_rx: Option<&mut watch::Receiver<Option<RouteStop>>>,
+        ending: &watch::Receiver<RouteEnding>,
     ) -> bool {
         let mut prepared = self.prepare_input(input).await.into_iter();
-        'batch: while let Some(batch) = prepared.next() {
+        while let Some(batch) = prepared.next() {
             nervix_primitives::task::consume_budget().await;
-            let branch_key = batch.key.clone();
-            if let (Some(parametrizer), Some(key)) = (
-                self.template.branch.parametrizer.as_ref(),
-                branch_key.as_ref(),
-            ) {
-                let accepted_at = match domain_clock.snapshot() {
-                    Ok(snapshot) => snapshot.now(),
-                    Err(error) => {
-                        self.handle_batch_failure(
-                            &batch.acks,
-                            &error.change_context(BranchEntrypointError::AcceptedInputClock),
-                        );
-                        continue;
+            match self.admit(batch, domain_clock, ending).await {
+                AdmittedBatch::Buffer(batch) => self.accept_prepared(batch, domain_clock).await,
+                AdmittedBatch::Answered => {}
+                AdmittedBatch::Enforced(held) => {
+                    for refused in held.into_iter().chain(prepared) {
+                        refuse_batch_for_stop(&refused);
                     }
-                };
-                let mut decision = self.runtime_handle.entrypoint_branch_incarnation(
-                    &self.domain,
-                    parametrizer,
-                    key,
-                );
-                'resolve: loop {
-                    match decision {
-                        Ok(Some(incarnation)) => {
-                            let mut reported = false;
-                            let mut changed = false;
-                            loop {
-                                let result = nervix_primitives::select! {
-                                    result = self.runtime_handle.report_branch_activity(
-                                        &self.domain, parametrizer, key, incarnation,
-                                        nervix_interconnect::BranchActivitySource::EntrypointInput,
-                                        accepted_at,
-                                    ) => Some(result),
-                                    () = wait_for_enforced_route_stop(&mut stop_rx) => None,
-                                };
-                                match result {
-                                    Some(Ok(())) => {
-                                        reported = true;
-                                        break;
-                                    }
-                                    Some(Err(error)) => {
-                                        if self
-                                            .runtime_handle
-                                            .refresh_branch_partition_view(
-                                                &self.domain,
-                                                parametrizer,
-                                                key,
-                                            )
-                                            .await
-                                            .is_ok()
-                                        {
-                                            decision =
-                                                self.runtime_handle.entrypoint_branch_incarnation(
-                                                    &self.domain,
-                                                    parametrizer,
-                                                    key,
-                                                );
-                                            if decision.as_ref().ok().copied().flatten()
-                                                != Some(incarnation)
-                                            {
-                                                changed = true;
-                                                break;
-                                            }
-                                        }
-                                        self.runtime_handle.events().report_error(format!(
-                                            "branch activity for '{}' in domain '{}' will retry: \
-                                             {error:#}",
-                                            self.ingestor.as_str(),
-                                            self.domain.as_str(),
-                                        ));
-                                        nervix_primitives::select! {
-                                            () = nervix_primitives::declare_timer!(
-                                                retry,
-                                                "Retry reporting branch activity after an owner or transport failure",
-                                                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
-                                                    self.runtime_handle.branch_follow_retry_interval()
-                                                )
-                                            ) => {},
-                                            () = wait_for_enforced_route_stop(&mut stop_rx) => break,
-                                        }
-                                    }
-                                    None => break,
-                                }
-                            }
-                            if changed {
-                                continue 'resolve;
-                            }
-                            if !reported {
-                                refuse_accepted_batches_for_stop(
-                                    std::iter::once(batch).chain(prepared),
-                                );
-                                return false;
-                            }
-                            break 'resolve;
-                        }
-                        Ok(None) | Err(_) => {
-                            // The source may have delivered several records in one input. Only the
-                            // first record and its acknowledgement enter this wait; the remainder
-                            // stays behind it in the input already held by this route.
-                            let (first, remainder) = match split_first_record_for_place(&batch) {
-                                Ok(parts) => parts,
-                                Err(error) => {
-                                    self.handle_batch_failure(
-                                        &batch.acks,
-                                        &error.change_context(
-                                            BranchEntrypointError::PrepareBranchBatch,
-                                        ),
-                                    );
-                                    continue 'batch;
-                                }
-                            };
-                            drop(batch);
-                            let request = self.runtime_handle.next_branch_place_request();
-                            loop {
-                                let result = nervix_primitives::select! {
-                                    result = self.runtime_handle.place_entrypoint_branch(
-                                        &self.domain, parametrizer, key, accepted_at, request,
-                                    ) => Some(result),
-                                    () = wait_for_enforced_route_stop(&mut stop_rx) => None,
-                                };
-                                match result {
-                                    Some(Ok(_)) => break,
-                                    Some(Err(error)) => {
-                                        self.runtime_handle.events().report_error(format!(
-                                            "branch place for '{}' in domain '{}' will retry: \
-                                             {error:#}",
-                                            self.ingestor.as_str(),
-                                            self.domain.as_str(),
-                                        ));
-                                        nervix_primitives::select! {
-                                            () = nervix_primitives::declare_timer!(
-                                                retry,
-                                                "Retry placing a branch after an owner or transport failure",
-                                                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
-                                                    self.runtime_handle.branch_follow_retry_interval()
-                                                )
-                                            ) => {},
-                                            () = wait_for_enforced_route_stop(&mut stop_rx) => {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    None => break,
-                                }
-                                continue;
-                            }
-                            if stop_rx
-                                .as_ref()
-                                .is_some_and(|rx| *rx.borrow() == Some(RouteStop::Now))
-                            {
-                                if let Err(error) = self
-                                    .runtime_handle
-                                    .withdraw_entrypoint_branch(
-                                        &self.domain,
-                                        parametrizer,
-                                        key,
-                                        request,
-                                    )
-                                    .await
-                                {
-                                    self.runtime_handle.events().report_error(format!(
-                                        "branch place withdrawal for '{}' in domain '{}' failed: \
-                                         {error:#}",
-                                        self.ingestor.as_str(),
-                                        self.domain.as_str(),
-                                    ));
-                                }
-                                refuse_accepted_batches_for_stop(
-                                    std::iter::once(first).chain(remainder).chain(prepared),
-                                );
-                                return false;
-                            }
-                            // The owner waited for only the first record. Once it answers, keep
-                            // the existing branch batch together so downstream processors and
-                            // emitters see the same batch shape they saw before this wait.
-                            let resumed = if let Some(remainder) = remainder {
-                                let acks = first
-                                    .acks
-                                    .iter()
-                                    .chain(remainder.acks.iter())
-                                    .cloned()
-                                    .collect::<Vec<_>>();
-                                match RelayRecordBatch::concat(vec![first, remainder]) {
-                                    Ok(batch) => batch,
-                                    Err(error) => {
-                                        self.handle_batch_failure(
-                                            &acks,
-                                            &error.change_context(
-                                                BranchEntrypointError::PrepareBranchBatch,
-                                            ),
-                                        );
-                                        continue 'batch;
-                                    }
-                                }
-                            } else {
-                                first
-                            };
-                            self.accept_prepared(resumed, domain_clock).await;
-                            continue 'batch;
-                        }
-                    }
+                    return false;
                 }
             }
-            self.accept_prepared(batch, domain_clock).await;
         }
         true
+    }
+
+    /// Learns the branch of `batch` before the route buffers it: a branch this node knows is told
+    /// that it took input, and any other key is placed by the owner of its partition first.
+    async fn admit(
+        &self,
+        batch: RelayRecordBatch,
+        domain_clock: &DomainClock,
+        ending: &watch::Receiver<RouteEnding>,
+    ) -> AdmittedBatch {
+        let branch_key = batch.key.clone();
+        let (Some(parametrizer), Some(key)) = (
+            self.template.branch.parametrizer.as_ref(),
+            branch_key.as_ref(),
+        ) else {
+            return AdmittedBatch::Buffer(batch);
+        };
+        let accepted_at = match domain_clock.snapshot() {
+            Ok(snapshot) => snapshot.now(),
+            Err(error) => {
+                self.handle_batch_failure(
+                    &batch.acks,
+                    &error.change_context(BranchEntrypointError::AcceptedInputClock),
+                );
+                return AdmittedBatch::Answered;
+            }
+        };
+        let question = OwnerQuestion {
+            runtime_handle: &self.runtime_handle,
+            domain: &self.domain,
+            ingestor: &self.ingestor,
+            parametrizer,
+            key,
+            accepted_at,
+            ending,
+        };
+        let mut decision =
+            self.runtime_handle
+                .entrypoint_branch_incarnation(&self.domain, parametrizer, key);
+        while let Ok(Some(incarnation)) = decision {
+            nervix_primitives::task::consume_budget().await;
+            match question.report(incarnation).await {
+                ReportedActivity::Settled(branch) => return self.settle(batch, None, branch),
+                ReportedActivity::Changed(current) => decision = current,
+            }
+        }
+        // The source may have delivered several records in one input. Only the first record and its
+        // acknowledgement enter this wait; the remainder stays behind it in the input already held
+        // by this route.
+        let (first, remainder) = match split_first_record_for_place(&batch) {
+            Ok(parts) => parts,
+            Err(error) => {
+                self.handle_batch_failure(
+                    &batch.acks,
+                    &error.change_context(BranchEntrypointError::PrepareBranchBatch),
+                );
+                return AdmittedBatch::Answered;
+            }
+        };
+        drop(batch);
+        let branch = question.place().await;
+        self.settle(first, remainder, branch)
+    }
+
+    /// What the route does with a batch, held as `first` and `remainder`, once `branch` settled the
+    /// question about its branch.
+    fn settle(
+        &self,
+        first: RelayRecordBatch,
+        remainder: Option<RelayRecordBatch>,
+        branch: RouteBranch,
+    ) -> AdmittedBatch {
+        match branch {
+            RouteBranch::Held(_) => {}
+            RouteBranch::Unnamed(error) => {
+                for refused in std::iter::once(&first).chain(&remainder) {
+                    refuse_unnamed_batch(&self.domain, &self.ingestor, refused, &error);
+                }
+                return AdmittedBatch::Answered;
+            }
+            RouteBranch::Enforced => {
+                return AdmittedBatch::Enforced(std::iter::once(first).chain(remainder).collect());
+            }
+        }
+        let Some(remainder) = remainder else {
+            return AdmittedBatch::Buffer(first);
+        };
+        // The owner waited for only the first record. Once it answers, keep the existing branch
+        // batch together so downstream processors and emitters see the same batch shape they saw
+        // before this wait.
+        let acks = first
+            .acks
+            .iter()
+            .chain(remainder.acks.iter())
+            .cloned()
+            .collect::<Vec<_>>();
+        match RelayRecordBatch::concat(vec![first, remainder]) {
+            Ok(batch) => AdmittedBatch::Buffer(batch),
+            Err(error) => {
+                self.handle_batch_failure(
+                    &acks,
+                    &error.change_context(BranchEntrypointError::PrepareBranchBatch),
+                );
+                AdmittedBatch::Answered
+            }
+        }
     }
 
     async fn accept_prepared(&mut self, mut batch: RelayRecordBatch, domain_clock: &DomainClock) {
@@ -472,7 +428,7 @@ impl IngestorRouteTask {
         &mut self,
         input: &mut mpsc::Receiver<EntrypointInput>,
         domain_clock: &DomainClock,
-        stop_rx: &mut watch::Receiver<Option<RouteStop>>,
+        ending: &watch::Receiver<RouteEnding>,
     ) -> bool {
         let ready = input.len();
         for _ in 0..ready {
@@ -480,7 +436,7 @@ impl IngestorRouteTask {
             let Ok(message) = input.try_recv() else {
                 break;
             };
-            if !self.accept(message, domain_clock, Some(stop_rx)).await {
+            if !self.accept(message, domain_clock, ending).await {
                 return false;
             }
         }
@@ -492,16 +448,21 @@ impl IngestorRouteTask {
     ///
     /// Closing the channel first is what bounds the drain. A source that publishes afterwards
     /// sees a closed route and reports the failure through its own error policy, rather than
-    /// adding to a buffer that nothing will publish.
+    /// adding to a buffer that nothing will publish. An enforced stop that arrives meanwhile ends
+    /// the drain and refuses what is left.
     async fn drain_and_flush(
         &mut self,
         input: &mut mpsc::Receiver<EntrypointInput>,
         domain_clock: &DomainClock,
+        ending: &watch::Receiver<RouteEnding>,
     ) {
         input.close();
         while let Some(message) = input.recv().await {
             nervix_primitives::task::consume_budget().await;
-            self.accept(message, domain_clock, None).await;
+            if !self.accept(message, domain_clock, ending).await {
+                self.refuse_held(input).await;
+                return;
+            }
         }
         self.flush_all().await;
     }
@@ -533,11 +494,21 @@ impl IngestorRouteTask {
         stop: RouteStop,
         input: &mut mpsc::Receiver<EntrypointInput>,
         domain_clock: &DomainClock,
+        ending: &watch::Receiver<RouteEnding>,
     ) {
         match stop {
-            RouteStop::Finish => self.drain_and_flush(input, domain_clock).await,
+            RouteStop::Finish | RouteStop::FinishWithDomain => {
+                self.drain_and_flush(input, domain_clock, ending).await;
+            }
             RouteStop::Now => self.refuse_held(input).await,
         }
+    }
+
+    /// Whether a route buffer holds a batch no flush has published yet.
+    fn holds_output(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| !pending.batches.is_empty())
     }
 
     pub(super) fn flush_deadlines(&self) -> Vec<BranchBufferDeadline> {
@@ -558,7 +529,7 @@ impl IngestorRouteTask {
     pub(super) async fn run(
         mut self,
         mut input: mpsc::Receiver<EntrypointInput>,
-        mut stop_rx: watch::Receiver<Option<RouteStop>>,
+        mut ending: watch::Receiver<RouteEnding>,
         mut force_flush: DomainForceFlushParticipant,
     ) {
         let domain_clock = match self.runtime_handle.bind_domain_clock(&self.domain) {
@@ -597,43 +568,59 @@ impl IngestorRouteTask {
             let ownership_frozen = freeze.is_frozen();
             let flush_deadlines = self.flush_deadlines();
             let has_flush_deadlines = !flush_deadlines.is_empty();
+            // A planned move freezes an ingestor's unit only once its routes hold nothing, so a
+            // frozen route that has nothing buffered and nothing handed to it answers a force flush
+            // at once, releasing nothing. A later step of the same move can need the domain's next
+            // flush, which starts only once every participant answered this one.
+            let answers_flush_frozen = ownership_frozen && input.is_empty() && !self.holds_output();
             nervix_primitives::select! {
                 biased;
-                changed = stop_rx.changed() => {
+                changed = ending.changed() => {
                     let stop = match changed {
                         // The runtime that owned this route is gone without asking for an ending,
                         // so the route finishes what it holds.
                         Err(_) => RouteStop::Finish,
-                        Ok(()) => match *stop_rx.borrow_and_update() {
-                            Some(stop) => stop,
-                            None => continue,
+                        Ok(()) => match *ending.borrow_and_update() {
+                            RouteEnding::Ending(stop) => stop,
+                            // What feeds the route ends first, and the route takes what it is
+                            // handed meanwhile.
+                            RouteEnding::Running | RouteEnding::Announced(_) => continue,
                         },
                     };
-                    self.end(stop, &mut input, &domain_clock).await;
+                    self.end(stop, &mut input, &domain_clock, &ending).await;
                     break;
                 }
-                completion = force_flush.changed(), if !ownership_frozen => {
+                completion = force_flush.changed(), if !ownership_frozen || answers_flush_frozen => {
                     let Ok(completion) = completion else {
                         // The domain's coordinator is gone, so this domain is being torn down and
                         // no later generation can arrive. Release everything this route holds
                         // rather than leaving it for a generation that cannot be requested.
-                        self.drain_and_flush(&mut input, &domain_clock).await;
+                        self.drain_and_flush(&mut input, &domain_clock, &ending).await;
                         break;
                     };
-                    if !self.force_flush(&mut input, &domain_clock, &mut stop_rx).await {
-                        self.end(RouteStop::Now, &mut input, &domain_clock).await;
+                    if ownership_frozen {
+                        // A message handed over since the loop looked makes the route answer once
+                        // it thawed, as a flush takes in what the channel holds first. Dropping the
+                        // completion gives the generation's claim back.
+                        if input.is_empty() {
+                            completion.complete();
+                        }
+                        continue;
+                    }
+                    if !self.force_flush(&mut input, &domain_clock, &ending).await {
+                        self.refuse_held(&mut input).await;
                         break;
                     }
                     completion.complete();
-                    let pending_stop = *stop_rx.borrow();
-                    if let Some(stop) = pending_stop {
-                        self.end(stop, &mut input, &domain_clock).await;
+                    let told = *ending.borrow();
+                    if let RouteEnding::Ending(stop) = told {
+                        self.end(stop, &mut input, &domain_clock, &ending).await;
                         break;
                     }
                 }
-                // A frozen entity keeps its obligation outstanding rather than publishing into a
-                // branch runtime whose state is being captured. Waking on the freeze change is
-                // what re-enables the arm above.
+                // A frozen entity that still holds output keeps its obligation outstanding rather
+                // than publishing into a branch runtime whose state is being captured. Waking on
+                // the freeze change is what re-enables the arm above.
                 _ = freeze.changed(), if ownership_frozen => {}
                 result = wait_for_branch_buffer_deadlines(&domain_clock, flush_deadlines),
                     if has_flush_deadlines =>
@@ -663,13 +650,13 @@ impl IngestorRouteTask {
                         self.flush_all().await;
                         break;
                     };
-                    if !self.accept(message, &domain_clock, Some(&mut stop_rx)).await {
-                        self.end(RouteStop::Now, &mut input, &domain_clock).await;
+                    if !self.accept(message, &domain_clock, &ending).await {
+                        self.refuse_held(&mut input).await;
                         break;
                     }
-                    let pending_stop = *stop_rx.borrow();
-                    if let Some(stop) = pending_stop {
-                        self.end(stop, &mut input, &domain_clock).await;
+                    let told = *ending.borrow();
+                    if let RouteEnding::Ending(stop) = told {
+                        self.end(stop, &mut input, &domain_clock, &ending).await;
                         break;
                     }
                 }
@@ -694,10 +681,10 @@ impl IngestorRouteRuntime {
             expiration_scan_interval,
         );
         let (sender, input) = mpsc::channel(BRANCH_HANDOFF_CAPACITY);
-        let (stop, stop_rx) = watch::channel(None);
+        let (ending, ending_rx) = watch::channel(RouteEnding::Running);
         let runtime = Arc::new(Self {
             sender,
-            stop,
+            ending,
             task: nervix_primitives::sync::blocking::Mutex::new(None),
             branch_runtime: branch_runtime.clone(),
         });
@@ -724,7 +711,7 @@ impl IngestorRouteRuntime {
                 pending: HashMap::default(),
                 quiesce,
             }
-            .run(input, stop_rx, force_flush),
+            .run(input, ending_rx, force_flush),
         );
         *runtime.task.lock() = Some(task);
         runtime
@@ -734,6 +721,17 @@ impl IngestorRouteRuntime {
         self.sender.clone()
     }
 
+    /// Tells this route that the operation which will stop it as `stop` says has begun. The route
+    /// still takes what it is handed, but waits for the owner of a branch's partition only as
+    /// `stop` lets it.
+    ///
+    /// Whoever waits for what feeds the route calls this first: a route that waits for an owner
+    /// takes no input, so a feeder with input for it does not end either.
+    pub(in crate::runtime) fn begin_stop(&self, stop: RouteStop) {
+        self.branch_runtime.begin_stop(stop);
+        RouteEnding::announce(&self.ending, stop);
+    }
+
     /// Stops this route as `stop` asks and waits until it and its branches have ended, with no
     /// limit of its own.
     ///
@@ -741,10 +739,11 @@ impl IngestorRouteRuntime {
     /// the route task ends first. An enforced stop tells the branches first, so their deliveries
     /// end while the route task refuses what it held.
     pub(in crate::runtime) async fn stop(&self, stop: RouteStop) {
-        if stop == RouteStop::Now {
-            self.branch_runtime.request_stop(stop);
+        match stop {
+            RouteStop::Finish | RouteStop::FinishWithDomain => self.branch_runtime.begin_stop(stop),
+            RouteStop::Now => self.branch_runtime.request_stop(stop),
         }
-        self.stop.send_replace(Some(stop));
+        self.ending.send_replace(RouteEnding::Ending(stop));
         let task = self.task.lock().take();
         if let Some(task) = task {
             task.join_after_shutdown("branch entrypoint").await;

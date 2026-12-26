@@ -28,14 +28,15 @@ use error_stack::ResultExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
     ClusterObserved, DomainEntity, DomainInfo, DomainSnapshotObserved, DomainsObserved,
-    EncodedFrame, LeaderRedirect as WireLeaderRedirect, Leadership, LeadershipObserved, NoticeKind,
-    NoticeLevel, ServerFrame, ServerNotice, SessionEndReason, SessionLimits,
+    EncodedFrame, LeaderRedirect as WireLeaderRedirect, LeaderWriteReady, Leadership,
+    LeadershipObserved, NoticeKind, NoticeLevel, ServerFrame, ServerNotice, SessionEndReason,
+    SessionLimits,
 };
 use nervix_dataflow_graph::DataflowGraph;
 use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
 use nervix_models::{DomainName, DomainStatus, RelayName, RequestedResourceVersion};
 use nervix_primitives::{
-    sync::{Arc, broadcast::error::RecvError},
+    sync::{Arc, broadcast::error::RecvError, watch},
     time::{MissedTickBehavior, interval},
 };
 use tracing::{debug, warn};
@@ -43,17 +44,22 @@ use tracing::{debug, warn};
 use super::{SessionShared, SessionTransport};
 use crate::{
     application::{observation::dataflow_metric_target, session_service::SessionServiceImpl},
+    registry::RegistryView,
     runtime::RuntimeEvent,
 };
 
 /// Sends a session its unsolicited events until the session ends.
-pub(super) async fn run_session_events(shared: Arc<SessionShared>) {
+pub(super) async fn run_session_events(
+    shared: Arc<SessionShared>,
+    mut write_ready: watch::Receiver<()>,
+) {
     let service = shared.service.clone();
     let mut notices = service.inner.events.subscribe();
     let mut runtime_events = service.inner.runtime.subscribe_events();
     let mut domains = service.inner.consensus.subscribe_domains();
     let mut selection = shared.selection.subscribe();
     let mut leadership = service.inner.leadership.follow();
+    let native = shared.transport == SessionTransport::Grpc;
     let mut told = ToldLeadership::new(shared.transport);
     let mut snapshots = nervix_primitives::declare_timer!(
         measurement,
@@ -83,6 +89,11 @@ pub(super) async fn run_session_events(shared: Arc<SessionShared>) {
         nervix_primitives::select! {
             biased;
             _ = shared.ended() => return,
+            ready = write_ready.changed(), if native => {
+                if ready.is_err() || !shared.announce_write_readiness().await {
+                    return;
+                }
+            }
             notice = notices.recv() => match notice {
                 Ok(notice) => {
                     if !shared.send_notice(notice).await {
@@ -170,6 +181,16 @@ impl SessionShared {
         }
     }
 
+    async fn announce_write_readiness(&self) -> bool {
+        match LeaderWriteReady.encode(self.limits()) {
+            Ok(frame) => self.send_event(frame).await,
+            Err(error) => {
+                warn!(error = %format_args!("{error:#}"), "a write readiness notice does not fit a session frame");
+                true
+            }
+        }
+    }
+
     /// Takes the step the leadership this node observed now takes for the session: tells it, tells
     /// it nothing, or ends a console session with a redirect. `false` means the session ended.
     async fn announce_leadership(&self, told: &mut ToldLeadership, observed: Leadership) -> bool {
@@ -223,7 +244,12 @@ impl SessionShared {
         let Some(domain) = selected else {
             return true;
         };
-        let summary = self.service.cluster_observation().await;
+        // A node that has not installed an admitted revision yet has no graph to summarize or
+        // show, and sends neither until a later tick finds one.
+        let Some(view) = self.service.inner.runtime_admission.registry_view() else {
+            return true;
+        };
+        let summary = self.service.cluster_observation(&view).await;
         match summary.encode(self.limits()) {
             Ok(frame) => {
                 if !self.send_event(frame).await {
@@ -234,7 +260,10 @@ impl SessionShared {
                 warn!(error = %format_args!("{error:#}"), "a cluster summary does not fit a session frame")
             }
         }
-        let snapshot = self.service.domain_snapshot(&domain, *self.limits()).await;
+        let snapshot = self
+            .service
+            .domain_snapshot(&view, &domain, *self.limits())
+            .await;
         match snapshot {
             Some(frame) => self.send_event(frame).await,
             None => true,
@@ -254,8 +283,7 @@ struct ToldLeadership {
 enum LeadershipStep {
     /// The session is told this leadership.
     Tell(Leadership),
-    /// The session is told nothing: it was told this leadership last, or it is a console session
-    /// waiting for an election's outcome.
+    /// The session is told nothing: it was told this leadership last.
     Nothing,
     /// The console session ends with this redirect.
     Redirect(WireLeaderRedirect),
@@ -269,28 +297,24 @@ impl ToldLeadership {
         }
     }
 
-    /// The step `observed` takes. A session is told a leadership unless it was told that one
-    /// last. A console session is served only by the leader: it is redirected when its node
-    /// observes that another node leads, and when it opens while its node knows no leader. One
-    /// that its node serves stays open while no leader is known and is told nothing, so an
-    /// election ends it with one redirect, straight to the node that won, and leaves it served
-    /// when its node leads again.
+    /// The step `observed` takes. The publication gives native sessions every distinct tenure
+    /// and endpoint observation. Two tenures may carry the same leader and endpoints.
+    ///
+    /// A console session is served only by the leader, so it is redirected once its node can name
+    /// the console of another node that leads. Until then it stays open, whether it was served
+    /// before or opened without a leader, and is told what its node knows: that no leader is known,
+    /// or that the leader's console is not. An election therefore ends it with one redirect,
+    /// straight to the node that won, or tells it that its own node leads again.
     fn step(&mut self, observed: Leadership) -> LeadershipStep {
-        if let SessionTransport::Console = self.transport {
-            match &observed {
-                Leadership::ServingNode(_) => {}
-                Leadership::Remote(leader) => {
-                    return LeadershipStep::Redirect(WireLeaderRedirect {
-                        leader: Some(leader.clone()),
-                    });
-                }
-                Leadership::Unknown => {
-                    if self.last.is_some() {
-                        return LeadershipStep::Nothing;
-                    }
-                    return LeadershipStep::Redirect(WireLeaderRedirect { leader: None });
-                }
-            }
+        if let SessionTransport::Grpc = self.transport {
+            return LeadershipStep::Tell(observed);
+        }
+        if let Leadership::Remote(leader) = &observed
+            && leader.web_console_uri.is_some()
+        {
+            return LeadershipStep::Redirect(WireLeaderRedirect {
+                leader: Some(leader.clone()),
+            });
         }
         if self.last.as_ref() == Some(&observed) {
             return LeadershipStep::Nothing;
@@ -321,7 +345,7 @@ impl SessionServiceImpl {
         infos
     }
 
-    async fn cluster_observation(&self) -> ClusterObserved {
+    async fn cluster_observation(&self, view: &RegistryView) -> ClusterObserved {
         let domains = self.inner.consensus.current_domains().await;
         let mut running_domains = 0_u64;
         for state in domains.values() {
@@ -333,7 +357,7 @@ impl SessionServiceImpl {
         }
         let mut graph_nodes = 0_u64;
         let mut relays = 0_u64;
-        for (_, graph) in self.inner.registry.active_graphs() {
+        for (_, graph) in view.active_graphs() {
             let counts = graph.dataflow_graph_counts();
             let nodes: u64 = counts.nodes.arch_into();
             let graph_relays: u64 = counts.relays.arch_into();
@@ -357,12 +381,13 @@ impl SessionServiceImpl {
     /// prepared or does not fit a frame.
     async fn domain_snapshot(
         &self,
+        view: &RegistryView,
         domain: &DomainName,
         limits: SessionLimits,
     ) -> Option<EncodedFrame<ServerFrame>> {
         self.inner.consensus.current_domain(domain).await?;
-        let graph = self.domain_graph(domain).await;
-        let entities = self.domain_entities(domain).await;
+        let graph = self.domain_graph(view, domain).await;
+        let entities = self.domain_entities(view, domain).await;
         let executor = self.inner.runtime.executor();
         let chunk_bytes = executor.limits().bulk_chunk_bytes.as_u64();
         let reservation = match executor.reserve(MemoryClass::Bulk, chunk_bytes).await {
@@ -401,8 +426,8 @@ impl SessionServiceImpl {
 
     /// The live graph of one domain, with the runtime statistics and node health a snapshot
     /// shows. A domain without an active graph is an empty graph.
-    async fn domain_graph(&self, domain: &DomainName) -> DataflowGraph {
-        let mut graph = match self.inner.registry.active_graph(domain) {
+    async fn domain_graph(&self, view: &RegistryView, domain: &DomainName) -> DataflowGraph {
+        let mut graph = match view.active_graph(domain) {
             Some(active) => active.to_dataflow_graph(domain.as_str()),
             None => DataflowGraph::new(domain.as_str()),
         };
@@ -445,9 +470,9 @@ impl SessionServiceImpl {
     }
 
     /// The models and resources one domain declares, models first.
-    async fn domain_entities(&self, domain: &DomainName) -> Vec<DomainEntity> {
+    async fn domain_entities(&self, view: &RegistryView, domain: &DomainName) -> Vec<DomainEntity> {
         let mut entities = Vec::new();
-        for node in self.inner.registry.active_domain_entities(domain) {
+        for node in view.active_domain_entities(domain) {
             entities.push(DomainEntity::Model(node));
         }
         let resources = self.inner.consensus.current_resources().await;

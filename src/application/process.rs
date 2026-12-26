@@ -1,7 +1,8 @@
 //! Process and caller-owned runtime entry points at the server edge.
 //!
 //! Layer: edges.
-//! - **Owns.** Command-line startup, native runtime construction and application supervision.
+//! - **Owns.** Command-line startup, native runtime construction and application supervision, and
+//!   in a testing build the controls that make one of the process's owners panic.
 //! - **Depends on.** Parsed arguments, resolved runtime settings, tracing and termination signals.
 //! - **Must not know.** Graph planning, branch routing, connector internals or stored shapes.
 
@@ -9,6 +10,12 @@
     nervix_lint,
     nervix::layer(edge, reason = "owns process startup at the server edge")
 )]
+
+#[cfg(all(
+    feature = "testing",
+    not(any(feature = "shuttle", feature = "turmoil"))
+))]
+pub(super) mod panic_testing;
 
 #[cfg(not(feature = "shuttle"))]
 use clap::Parser as _;
@@ -18,9 +25,9 @@ use error_stack::ResultExt as _;
 use meticulous::ResultExt as _;
 
 #[cfg(not(feature = "shuttle"))]
-use super::process_exit::{ExitBound, ExitStep, ServerProcess};
+use super::process_exit::{ExitBound, ExitStep, ProcessExit as _, ServerProcess, fatal};
 use super::{
-    AppError, Application, Args, Command, TerminationSignals, TracingGuard,
+    AppError, Application, Args, Command, ProcessSignals, TracingGuard,
     cli_completions::print_completions,
 };
 #[cfg(not(feature = "shuttle"))]
@@ -42,6 +49,10 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
     // thread exists yet; every thread of the process, the termination-signal thread first, starts
     // below.
     unsafe { OnnxRuntimeTelemetry::disable_before_any_thread() };
+    // From here on a panic on any thread ends the process with one record, before anything
+    // unwinds: the endpoint's watchdog is the first thread this process starts.
+    #[cfg(not(feature = "loom"))]
+    nervix_primitives::panic_endpoint::install().change_context(AppError::InstallPanicEndpoint)?;
     // Reading the module starts no thread and needs no runtime, signal, setting or node option.
     if Args::requests_crypto_module(std::env::args_os()) {
         return report_crypto_module();
@@ -49,7 +60,7 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
     let args = Args::parse();
     // Registered before any other thread exists, so neither SIGINT nor SIGTERM can end the process
     // by its default action at any later point in its life.
-    let termination_signals = TerminationSignals::register()?;
+    let termination_signals = ProcessSignals::register()?;
     // A diagnostic node installs its deadlock detector before any tracked lock or runtime worker
     // exists, and after the signals, so the detector's threads never see one by its default action.
     #[cfg(feature = "deloxide")]
@@ -90,6 +101,9 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
         return Ok(());
     }
     let mut application = Application::try_from(args)?;
+    fatal::supervise(&application.shutdown)?;
+    #[cfg(feature = "testing")]
+    fatal::inject_startup_failure_if_asked();
     let cpus = application
         .settings
         .capacity
@@ -137,11 +151,29 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
             execution_thread_stack_bytes = %runtime_settings.thread_stack_size(),
             "the native runtime capacity was resolved"
         );
-        termination_signals.supervise(application.shutdown.clone())?;
-        application
-            .run_with_tracing(Some(&tracing_guard), Some(protected_blocking.clone()))
-            .await
+        tracing::info!(
+            shutdown_fatal_timeout = %humantime::format_duration(application.settings.shutdown.fatal_shutdown_timeout()),
+            "the fatal shutdown timeout was resolved"
+        );
+        termination_signals.supervise(
+            application.shutdown.clone(),
+            application.file_reloads.clone(),
+        )?;
+        let running =
+            application.run_with_tracing(Some(&tracing_guard), Some(protected_blocking.clone()));
+        #[cfg(feature = "testing")]
+        let running = async {
+            nervix_primitives::select! {
+                biased;
+                ran = running => ran,
+                never = panic_testing::panic_main_thread_when_asked() => match never {},
+            }
+        };
+        running.await
     });
+    if shutdown.fatal_report().is_some() {
+        ServerProcess.exit(libc::EXIT_FAILURE);
+    }
     // The node has stopped. Whatever the process still waits for shares the exit bound, which
     // ends the process with the status this run chose once the task grace period has passed.
     let exit = ExitBound::arm(
@@ -165,7 +197,7 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
 /// ([`OnnxRuntimeTelemetry`](crate::runtime::OnnxRuntimeTelemetry)), as the native one does.
 pub async fn run_cli(
     args: Args,
-    termination_signals: TerminationSignals,
+    termination_signals: ProcessSignals,
     tracing: &TracingGuard,
 ) -> Result<(), Report<AppError>> {
     match args.subcommand.clone() {
@@ -177,7 +209,10 @@ pub async fn run_cli(
         None => {}
     }
     let application = Application::try_from(args)?;
-    termination_signals.supervise(application.shutdown.clone())?;
+    termination_signals.supervise(
+        application.shutdown.clone(),
+        application.file_reloads.clone(),
+    )?;
     application.run_with_tracing(Some(tracing), None).await
 }
 

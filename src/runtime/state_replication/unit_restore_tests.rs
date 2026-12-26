@@ -73,6 +73,7 @@ impl PartitionedRelay {
     fn placement(&self, unit: Unit) -> RuntimeStatePlacement {
         let start = unpaced_domain_state(self.domain.as_str()).start_version;
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: self.domain.clone(),
             state: RuntimeState::MaterializedRelay {
                 schema: unchanged_schema_fingerprint().materialized_at(start),
@@ -111,7 +112,7 @@ impl PartitionedRelay {
             .encode_resident_container(&Executor::default())
             .await
             .assured("a bounded generation encodes")
-            .bytes
+            .as_ref()
             .to_vec()
     }
 
@@ -271,6 +272,7 @@ impl PartitionedRelay {
             .persist_latest_snapshot(placement, revision, &payload)
             .assured("the transferred copy is stored");
         CheckpointMetadata {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: revision,
             length: u64::try_from(payload.len()).assured("a test payload length fits u64"),
             digest: *blake3::hash(&payload).as_bytes(),
@@ -580,10 +582,12 @@ async fn prepared_units_that_never_started_go_with_their_relay_their_domain_or_t
     let first = relay.placement(Unit::partition(0));
     let second = relay.placement(Unit::partition(1));
     let other_domain = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: crate::runtime::domain("other"),
         ..first.clone()
     };
     let branch = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         branch_key: string_branch_key("tenant", "acme"),
         ..second.clone()
     };
@@ -610,6 +614,20 @@ async fn prepared_units_that_never_started_go_with_their_relay_their_domain_or_t
     relay.prepare(&runtime, &first).await;
     runtime.clear_runtime_state_for_domain(&relay.domain);
     assert!(!prepared(&first), "a domain's units go with it");
+    assert!(prepared(&other_domain));
+
+    let local = node("node-1");
+    runtime.install_schedule_state_identities(&relay.schedule([&local, &local]));
+    relay.prepare(&runtime, &first).await;
+    runtime.install_schedule_state_identities(&ScheduledDomain::new(
+        relay.domain.clone(),
+        Vec::new(),
+        Vec::new(),
+    ));
+    assert!(
+        !prepared(&first),
+        "a relay's units go with it when the schedule no longer names it"
+    );
     assert!(prepared(&other_domain));
 
     relay.prepare(&runtime, &first).await;
@@ -684,6 +702,7 @@ mod shuttle_checks {
                 let mut units = Vec::new();
                 for unit in relay_units {
                     let placement = RuntimeStatePlacement {
+                        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                         domain: crate::runtime::domain(domain),
                         ..relay.placement(unit)
                     };
@@ -704,9 +723,8 @@ mod shuttle_checks {
                             .install_materialized_stream_restore(
                                 unit,
                                 &rows,
-                                RelayContainerSource::Sealed(SealedSource::borrowed(
-                                    &executor, container,
-                                )),
+                                unit.checkpoint_lineage.current(),
+                                SealedSource::borrowed(&executor, container),
                             )
                             .await
                             .assured("a unit the class holds is prepared");

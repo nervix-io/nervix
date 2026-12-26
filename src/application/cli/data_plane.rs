@@ -30,12 +30,8 @@ pub struct DataPlaneArgs {
     pub reconnect_max: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, id = nervix_models::RuntimeBranchExpirationScan::NAME, long = nervix_models::RuntimeBranchExpirationScan::NAME, env = "NERVIX_RUNTIME_BRANCH_EXPIRATION_SCAN", help = super::settings::capability_help::<nervix_models::RuntimeBranchExpirationScan>("Cadence of branch lifetime expiration scans", HumanDuration(<nervix_models::RuntimeBranchExpirationScan as nervix_models::SettingDefinition>::default_value(&()))))]
     pub branch_expiration_scan: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, id = nervix_models::RuntimeReplicationPoll::NAME, long = nervix_models::RuntimeReplicationPoll::NAME, env = "NERVIX_RUNTIME_REPLICATION_POLL", help = super::settings::capability_help::<nervix_models::RuntimeReplicationPoll>("Cadence of state replication polls", HumanDuration(<nervix_models::RuntimeReplicationPoll as nervix_models::SettingDefinition>::default_value(&()))))]
-    pub replication_poll: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, id = nervix_models::RuntimeCheckpointAnnouncementRetry::NAME, long = nervix_models::RuntimeCheckpointAnnouncementRetry::NAME, env = "NERVIX_RUNTIME_CHECKPOINT_ANNOUNCEMENT_RETRY", help = super::settings::capability_help::<nervix_models::RuntimeCheckpointAnnouncementRetry>("Delay before a checkpoint owner repeats an offer to lagging replicas", HumanDuration(<nervix_models::RuntimeCheckpointAnnouncementRetry as nervix_models::SettingDefinition>::default_value(&()))))]
-    pub checkpoint_announcement_retry: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, id = nervix_models::RuntimeReplicaConfirmationRecheck::NAME, long = nervix_models::RuntimeReplicaConfirmationRecheck::NAME, env = "NERVIX_RUNTIME_REPLICA_CONFIRMATION_RECHECK", help = super::settings::capability_help::<nervix_models::RuntimeReplicaConfirmationRecheck>("Delay before a WASM checkpoint or reset checks its replica assignment again", HumanDuration(<nervix_models::RuntimeReplicaConfirmationRecheck as nervix_models::SettingDefinition>::default_value(&()))))]
-    pub replica_confirmation_recheck: Option<HumanDuration>,
+    #[arg(value_name = super::value_kind::DURATION, id = nervix_models::RuntimeStatePublicationInterval::NAME, long = nervix_models::RuntimeStatePublicationInterval::NAME, env = "NERVIX_RUNTIME_STATE_PUBLICATION_INTERVAL", help = super::settings::capability_help::<nervix_models::RuntimeStatePublicationInterval>("How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state, a processor or parametrizer partition offers the lifecycle that names its new branches and a node's metric totals are offered", HumanDuration(<nervix_models::RuntimeStatePublicationInterval as nervix_models::SettingDefinition>::default_value(&()))))]
+    pub state_publication_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, id = nervix_models::RuntimeStopReportAfter::NAME, long = nervix_models::RuntimeStopReportAfter::NAME, env = "NERVIX_RUNTIME_STOP_REPORT_AFTER", help = super::settings::capability_help::<nervix_models::RuntimeStopReportAfter>("How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop", HumanDuration(<nervix_models::RuntimeStopReportAfter as nervix_models::SettingDefinition>::default_value(&()))))]
     pub stop_report_after: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::COUNT, id = nervix_models::RuntimeCatchUpConcurrency::NAME, long = nervix_models::RuntimeCatchUpConcurrency::NAME, env = "NERVIX_STATE_REPLICA_CATCH_UP_CONCURRENCY", help = super::settings::capability_help::<nervix_models::RuntimeCatchUpConcurrency>("Checkpoint fetches admitted in one catch-up round", <nervix_models::RuntimeCatchUpConcurrency as nervix_models::SettingDefinition>::default_value(&())))]
@@ -76,9 +72,7 @@ impl DataPlaneArgs {
             reconnect_initial: self.reconnect_initial.map(|value| value.0),
             reconnect_max: self.reconnect_max.map(|value| value.0),
             branch_expiration_scan: self.branch_expiration_scan.map(|value| value.0),
-            replication_poll: self.replication_poll.map(|value| value.0),
-            checkpoint_announcement_retry: self.checkpoint_announcement_retry.map(|value| value.0),
-            replica_confirmation_recheck: self.replica_confirmation_recheck.map(|value| value.0),
+            state_publication_interval: self.state_publication_interval.map(|value| value.0),
             stop_report_after: self.stop_report_after.map(|value| value.0),
             catch_up_concurrency: self.catch_up_concurrency,
             catch_up_pages: self.catch_up_pages,
@@ -105,13 +99,7 @@ impl DataPlaneArgs {
             reconnect_initial: Some(HumanDuration(settings.reconnect_initial())),
             reconnect_max: Some(HumanDuration(settings.reconnect_max())),
             branch_expiration_scan: Some(HumanDuration(settings.branch_expiration_scan())),
-            replication_poll: Some(HumanDuration(settings.replication_poll())),
-            checkpoint_announcement_retry: Some(HumanDuration(
-                settings.checkpoint_announcement_retry(),
-            )),
-            replica_confirmation_recheck: Some(HumanDuration(
-                settings.replica_confirmation_recheck(),
-            )),
+            state_publication_interval: Some(HumanDuration(settings.state_publication_interval())),
             stop_report_after: Some(HumanDuration(settings.stop_report_after())),
             catch_up_concurrency: Some(settings.catch_up_concurrency()),
             catch_up_pages: Some(settings.catch_up_pages()),
@@ -165,16 +153,8 @@ impl DataPlaneArgs {
             self.branch_expiration_scan,
         );
         command_line.optional(
-            nervix_models::RuntimeReplicationPoll::NAME,
-            self.replication_poll,
-        );
-        command_line.optional(
-            nervix_models::RuntimeCheckpointAnnouncementRetry::NAME,
-            self.checkpoint_announcement_retry,
-        );
-        command_line.optional(
-            nervix_models::RuntimeReplicaConfirmationRecheck::NAME,
-            self.replica_confirmation_recheck,
+            nervix_models::RuntimeStatePublicationInterval::NAME,
+            self.state_publication_interval,
         );
         command_line.optional(
             nervix_models::RuntimeStopReportAfter::NAME,

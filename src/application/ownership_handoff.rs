@@ -42,9 +42,9 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     ChangeDependencies, ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity, DomainName,
-    NodePlacement, NodeRef, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset,
-    OwnershipStateResetCause, OwnershipTransition, PlacedNode, ScheduledDomain, ScheduledNode,
-    Unit,
+    EntityGateTargets, NodePlacement, NodeRef, NodeUnitRef, OwnershipStateRecoveryOutcome,
+    OwnershipStateResetCause, OwnershipTransition, PlacedNode, RelayName, ScheduledDomain,
+    ScheduledNode, Unit,
 };
 use nervix_primitives::{
     sync::StdArc,
@@ -429,12 +429,13 @@ impl AssignmentRelocation {
             Self::Failure if promoted_replica => OwnershipStateRecoveryOutcome::Unverified,
             Self::Failure => OwnershipStateRecoveryOutcome::Reset,
         };
+        // A promoted replica's preparation reports what its destination could not continue, the
+        // state no replica keeps included, before the recovery is published.
         let resets = if state_recovery == OwnershipStateRecoveryOutcome::Reset {
             node.ownership_state_components()
                 .into_iter()
-                .map(|component| OwnershipStateReset {
-                    component,
-                    cause: OwnershipStateResetCause::MissingCheckpoint,
+                .map(|component| {
+                    component.failover_reset(OwnershipStateResetCause::MissingCheckpoint)
                 })
                 .collect()
         } else {
@@ -920,7 +921,7 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
             .verified("the forced recovery move was derived from this target schedule")
             .ownership_state_components()
             .into_iter()
-            .map(|component| OwnershipStateReset { component, cause })
+            .map(|component| component.failover_reset(cause))
             .collect();
         Self::record_transition(
             target,
@@ -1300,6 +1301,29 @@ impl SessionServiceImpl {
             .await
     }
 
+    /// Drains the whole hold of a planned move of `targets` that holds `relays`, and then ends the
+    /// hold's phases: the drain of the whole hold froze everything the phases had frozen.
+    async fn drain_planned_move_hold(
+        &self,
+        gate: &mut ClusterEntityGate,
+        relays: &[RelayName],
+        targets: &EntityGateTargets,
+        former_owners: &[ClusterNodeName],
+        preparation_deadline: nervix_primitives::time::Instant,
+        recorder: Option<&TransactionStepImpactRecorder>,
+    ) -> Result<(), Report<DomainAlterError>> {
+        self.wait_for_cluster_entity_drain(
+            gate,
+            relays,
+            targets,
+            EntityGatePurpose::OwnershipHandoff,
+            former_owners,
+            preparation_deadline,
+        )
+        .await?;
+        self.end_hold_phases(gate, recorder).await
+    }
+
     async fn release_failed_ownership_gate(
         &self,
         gate: ClusterEntityGate,
@@ -1490,6 +1514,13 @@ impl SessionServiceImpl {
         }
     }
 
+    /// Resolves once this node no longer leads under `tenure`, as far as it observes: another
+    /// leadership followed it, or this node stopped observing the leadership.
+    pub(in crate::application) async fn leadership_ended(&self, tenure: &LeaderTenure) {
+        let mut topology = self.inner.consensus.subscribe_topology();
+        topology.changed_tenure(Some(tenure)).await;
+    }
+
     async fn begin_planned_ownership_handoff_with_gate(
         &self,
         domain: &DomainName,
@@ -1644,25 +1675,51 @@ impl SessionServiceImpl {
                     .to_string(),
             })
         })?;
-        let gate = nervix_primitives::declare_timer!(
+        // A moved node that delivers into a relay the hold fences drains and freezes before that
+        // relay closes.
+        let hold_order = gate_plan.hold_order(Some(current));
+        // The hold waits until the records of every moved ingestor are finished, and a node that takes
+        // no other part in the move can hold them.
+        let carriers = gate_plan.record_carriers(Some(current));
+        // A node that hands batches to the owner of a relay the hold fences engages before that
+        // owner, so that the batches it still sends enter the relay.
+        let engagement_order = gate_plan.engagement_order(Some(current));
+        let engagement = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
             nervix_primitives::time::timeout_at(
                 preparation_deadline,
-                self.engage_cluster_entity_gates(
+                self.engage_cluster_entity_gates_in_order(
                     ClusterEntityGateScope {
                         domain,
                         relays,
                         targets,
                         purpose: EntityGatePurpose::OwnershipHandoff,
                         participants: EntityGateParticipants::AvailableAmong(&participants),
+                        carriers: &carriers,
+                        engagement_order: &engagement_order,
                     },
+                    &hold_order,
                     preparation_deadline,
                     impact.clone(),
                 ),
             )
-        )
-        .await
+        );
+        // A participant answers only the node it sees leading, and waits for that. A coordinator
+        // whose leadership ended takes its requests back itself, so no participant waits for it.
+        let mut gate = nervix_primitives::select! {
+            biased;
+            engaged = engagement => engaged,
+            () = self.leadership_ended(&tenure) => {
+                return Err(Report::new(DomainAlterError::EntityGate {
+                    domain: domain.clone(),
+                    operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
+                    reason: "this node stopped leading the cluster before every participant held \
+                             the planned move"
+                        .to_string(),
+                }));
+            }
+        }
         .map_err(|_| {
             Report::new(DomainAlterError::EntityGate {
                 domain: domain.clone(),
@@ -1673,23 +1730,20 @@ impl SessionServiceImpl {
         let coordination = gate.coordination.clone();
         #[cfg(feature = "testing")]
         self.inner.runtime.pause_entity_gate_if_armed(domain).await;
+        let recorder = impact.as_ref().map(|(impact, _)| *impact);
         if let Err(error) = self
-            .wait_for_cluster_entity_drain(
-                &gate,
+            .drain_planned_move_hold(
+                &mut gate,
                 relays,
                 targets,
-                EntityGatePurpose::OwnershipHandoff,
                 &former_owners,
                 preparation_deadline,
+                recorder,
             )
             .await
         {
-            self.release_failed_ownership_gate(
-                gate,
-                impact.as_ref().map(|(impact, _)| *impact),
-                &error,
-            )
-            .await;
+            self.release_failed_ownership_gate(gate, recorder, &error)
+                .await;
             return Err(error);
         }
         let mut preparations = ClusterOwnershipHandoffPreparations::new(
@@ -1926,6 +1980,7 @@ impl SessionServiceImpl {
             &current_incarnations,
         )?;
         if request.recipient().0 == self.inner.consensus.local_node_id() {
+            self.wait_for_holds_of_former_coordinators(&request).await?;
             let _operation = self.inner.ownership_handoff_operations.lock().await;
             self.verify_ownership_handoff_coordinator(&request.coordination)
                 .await?;
@@ -1943,6 +1998,31 @@ impl SessionServiceImpl {
             .await
             .map_err(|error| OwnershipHandoffError::transport(error.to_string()))?;
         response.map_err(OwnershipHandoffError::of_remote_rejection)
+    }
+
+    /// Waits, once the coordinator of `request` is the node that leads, until no hold that another
+    /// coordinator process keeps over the unit it prepares is left on this node.
+    ///
+    /// A leader prepares a move again after its predecessor's move left this node holding the same
+    /// unit, and this node refuses a second preparation while that hold lasts. The leader's
+    /// reconciliation ends the hold once this node has applied its barrier, so the preparation
+    /// waits for that, before it takes the lock the reconciliation needs. The coordinator's
+    /// preparation deadline ends the wait with its request.
+    async fn wait_for_holds_of_former_coordinators(
+        &self,
+        request: &RemotePrepareOwnershipHandoffStateRequest,
+    ) -> OwnershipHandoffResult<()> {
+        self.verify_ownership_handoff_coordinator(&request.coordination)
+            .await?;
+        self.inner
+            .runtime
+            .wait_for_other_ownership_holds_to_end(
+                &request.coordination,
+                &request.domain,
+                &NodeUnitRef::new(request.entity.clone(), request.unit),
+            )
+            .await;
+        Ok(())
     }
 
     /// Confirms every prepared move of `handoff`, the moves at the same time. A confirmation only
@@ -2412,7 +2492,7 @@ impl SessionServiceImpl {
         )
         .await;
         let schedule = self.inner.consensus.current_schedule().await;
-        let revision_plan = PlannedClusterRevision::between(None, &schedule)
+        let revision_plan = PlannedClusterRevision::of(&schedule)
             .map_err(|error| OwnershipHandoffError::schedule(format!("{error:#}")))?;
         let discarded = self
             .inner
@@ -2490,6 +2570,9 @@ impl SessionServiceImpl {
                             &scheduled.placement,
                             &current_incarnations,
                         )?;
+                        service
+                            .wait_for_holds_of_former_coordinators(&request)
+                            .await?;
                         let _operation = service.inner.ownership_handoff_operations.lock().await;
                         service
                             .verify_ownership_handoff_coordinator(&request.coordination)

@@ -12,7 +12,10 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    task::{Context, Wake, Waker},
+};
 
 use nervix_interconnect::domain_stop::StopReportAnswer;
 use nervix_models::{
@@ -22,6 +25,7 @@ use nervix_models::{
     ProcessorOutputs, RelayName, RelayParametrization, ScheduledDomain, SchemaField, SchemaName,
     StopEnding, StopRequestId, Timestamp,
 };
+use nervix_primitives::sync::blocking;
 use nonzero_ext::nonzero;
 
 use super::*;
@@ -155,7 +159,7 @@ async fn a_stopping_domain_runs_its_tasks_until_its_stop_ends() {
     }
     assert_eq!(
         runtime.stop_report(&domain, 1),
-        StopReportAnswer::Pending,
+        None,
         "a node whose execution still runs has nothing to report yet"
     );
 
@@ -193,7 +197,9 @@ async fn a_stopping_domain_runs_its_tasks_until_its_stop_ends() {
     );
     assert_eq!(
         runtime.stop_report(&domain, 1),
-        StopReportAnswer::Reported(nervix_models::StopCuts::default()),
+        Some(StopReportAnswer::Reported(
+            nervix_models::StopCuts::default()
+        )),
         "the teardown recorded what it cut, here nothing"
     );
 }
@@ -208,26 +214,110 @@ async fn a_node_reports_what_its_stop_cut_only_once_its_teardown_ended() {
         enforced: false,
     };
 
+    // The node's answer waits for its teardown to end, woken by each change of its ledger.
+    let mut answer = std::pin::pin!(runtime.stop_report_once_torn_down(&domain, 1));
+    assert!(futures_util::poll!(answer.as_mut()).is_pending());
+
     runtime.begin_stop_ledger(&domain, teardown);
-    assert_eq!(runtime.stop_report(&domain, 1), StopReportAnswer::Pending);
+    assert_eq!(runtime.stop_report(&domain, 1), None);
+    assert!(futures_util::poll!(answer.as_mut()).is_pending());
     runtime.record_stop_cuts(&domain, teardown);
     assert_eq!(
         runtime.stop_report(&domain, 1),
-        StopReportAnswer::Pending,
+        None,
         "the cuts are recorded, but the teardown still ends the tasks and writes the final \
          snapshot"
     );
-    runtime.complete_stop_ledger(&domain, teardown);
+    assert!(futures_util::poll!(answer.as_mut()).is_pending());
+    // The domain's emitters answer what they still held only as the teardown ends them.
+    let mut held_by_emitters = nervix_models::StopCuts::default();
+    held_by_emitters.add(
+        NodeRef::new(
+            nervix_models::ModelKind::Emitter,
+            named::<nervix_models::EmitterName>("published"),
+        ),
+        nervix_models::StopCutKind::EmitterUndelivered,
+        3,
+    );
+    runtime.complete_stop_ledger(&domain, teardown, &held_by_emitters);
     assert_eq!(
         runtime.stop_report(&domain, 1),
-        StopReportAnswer::Reported(nervix_models::StopCuts::default())
+        Some(StopReportAnswer::Reported(held_by_emitters.clone()))
+    );
+    assert_eq!(
+        futures_util::poll!(answer.as_mut()),
+        std::task::Poll::Ready(StopReportAnswer::Reported(held_by_emitters)),
+        "the teardown's end answers the held report at once"
+    );
+}
+
+/// An emitter's answer joins what the node recorded as the teardown began, and an emitter that runs
+/// as several units has one count of each kind.
+#[nervix_primitives::test]
+async fn a_completed_stop_reports_what_it_recorded_and_what_its_emitters_answered() {
+    use nervix_models::{EmitterName, JunctionName, ModelKind, StopCut, StopCutKind, StopCuts};
+
+    use super::super::{NodeQuiesceWorkGuard, emitter_task::cut_report::EmitterCut};
+
+    let runtime = Runtime::default();
+    let domain = domain(DOMAIN);
+    apply(&runtime, 1, state(DomainStatus::Running, None)).await;
+    let teardown = StopTeardown {
+        start_version: 1,
+        enforced: false,
+    };
+    let junction = NodeRef::new(ModelKind::Junction, named::<JunctionName>("forwarding"));
+    let counters = runtime.node_quiesce_counters(&domain, junction.clone());
+    let step = NodeQuiesceWorkGuard::begin(counters);
+    runtime.begin_stop_ledger(&domain, teardown);
+    runtime.record_stop_cuts(&domain, teardown);
+    // The step ends after the node recorded it, which changes nothing of what it recorded.
+    drop(step);
+
+    let emitter = NodeRef::new(ModelKind::Emitter, named::<EmitterName>("published"));
+    let mut held_by_emitters = StopCuts::default();
+    for unit in [
+        EmitterCut {
+            undelivered: 3,
+            required_wait: 2,
+            in_hand: 0,
+            on_the_wire: false,
+        },
+        EmitterCut {
+            undelivered: 4,
+            required_wait: 1,
+            in_hand: 1,
+            on_the_wire: true,
+        },
+    ] {
+        unit.list(&emitter, &mut held_by_emitters);
+    }
+    runtime.complete_stop_ledger(&domain, teardown, &held_by_emitters);
+
+    let Some(StopReportAnswer::Reported(reported)) = runtime.stop_report(&domain, 1) else {
+        panic!("the ended teardown reports what it cut");
+    };
+    let expected = [
+        (&emitter, StopCutKind::NodeBatches, 1),
+        (&emitter, StopCutKind::RequiredWaitMessages, 3),
+        (&emitter, StopCutKind::EmitterUndelivered, 7),
+        (&emitter, StopCutKind::PublishOnTheWire, 1),
+        (&junction, StopCutKind::NodeBatches, 1),
+    ]
+    .map(|(entity, kind, items)| StopCut {
+        entity: entity.clone(),
+        kind,
+        items,
+    });
+    assert_eq!(
+        reported,
+        StopCuts::from(expected.to_vec()),
+        "the report names each entity's work once"
     );
 }
 
 #[nervix_primitives::test]
 async fn a_node_takes_no_drain_step_before_it_applied_the_stop() {
-    use nervix_interconnect::domain_stop::StopDrainAction;
-
     let runtime = Runtime::default();
     let domain = domain(DOMAIN);
     apply(&runtime, 1, state(DomainStatus::Running, None)).await;
@@ -241,7 +331,7 @@ async fn a_node_takes_no_drain_step_before_it_applied_the_stop() {
     // The stop's owner can ask before this node applied the stop. The node answers with its view
     // and releases nothing: an emitter that still sees the domain running would take the flush for
     // an ordinary drain's and wait out an unavailable destination.
-    let early = runtime.stop_drain_status(&domain, StopDrainAction::Confirm);
+    let early = runtime.confirm_stopping_domain(&domain);
     let early_generation = flush
         .pending_completion()
         .assured("the domain's flush coordinator stays open while the domain runs");
@@ -281,7 +371,7 @@ async fn a_node_takes_no_drain_step_before_it_applied_the_stop() {
         completion.complete();
     }
 
-    let applied = runtime.stop_drain_status(&domain, StopDrainAction::Confirm);
+    let applied = runtime.confirm_stopping_domain(&domain);
     let confirming = flush
         .pending_completion()
         .assured("the domain's flush coordinator stays open while the domain stops");
@@ -290,6 +380,11 @@ async fn a_node_takes_no_drain_step_before_it_applied_the_stop() {
         "once it applied the stop, the node starts the confirming generation its owner asks for"
     );
     assert!(!applied.moving(), "the node still holds nothing in motion");
+    assert_eq!(
+        applied.flush_obligations, 0,
+        "the node reads its view before it starts the generation, so a participant at work on it \
+         is not taken for work that moved"
+    );
 }
 
 #[test]
@@ -346,25 +441,40 @@ fn a_teardown_cuts_each_kind_of_work_by_how_its_stop_ended() {
             Some(StopCutKind::NodeBatches),
             Some(StopCutKind::NodeWorkInMotion),
         ),
-        case(
-            StopWaitKind::EmitterBuffer,
-            ModelKind::Emitter,
-            Some(StopCutKind::EmitterUndelivered),
-            Some(StopCutKind::EmitterRecordsInMotion),
-        ),
-        // A publish on the wire and a relay admitting a batch are in motion as the teardown reads
-        // them, so each is cut under its own name either way.
+        // A relay admitting a batch is in motion as the teardown reads it, so it is cut under its
+        // own name either way.
         case(
             StopWaitKind::AdmittingRelay,
             ModelKind::Relay,
             Some(StopCutKind::RelayAdmitting),
             Some(StopCutKind::RelayAdmitting),
         ),
+        // The emitters of a completed stop go on until its teardown ends them, and then answer for
+        // themselves, so the view it reads before that counts none of their work. An enforced stop
+        // ends them wherever they are, and the view is all it knows.
+        case(
+            StopWaitKind::NodeWork,
+            ModelKind::Emitter,
+            None,
+            Some(StopCutKind::NodeWorkInMotion),
+        ),
+        case(
+            StopWaitKind::EmitterBuffer,
+            ModelKind::Emitter,
+            None,
+            Some(StopCutKind::EmitterRecordsInMotion),
+        ),
         case(
             StopWaitKind::PublishOnTheWire,
             ModelKind::Emitter,
+            None,
             Some(StopCutKind::PublishOnTheWire),
-            Some(StopCutKind::PublishOnTheWire),
+        ),
+        case(
+            StopWaitKind::EmitterRetry,
+            ModelKind::Emitter,
+            None,
+            Some(StopCutKind::EmitterUndelivered),
         ),
         // Held work keeps its own kind either way.
         case(
@@ -372,12 +482,6 @@ fn a_teardown_cuts_each_kind_of_work_by_how_its_stop_ended() {
             ModelKind::Junction,
             Some(StopCutKind::RequiredWaitMessages),
             Some(StopCutKind::RequiredWaitMessages),
-        ),
-        case(
-            StopWaitKind::EmitterRetry,
-            ModelKind::Emitter,
-            Some(StopCutKind::EmitterUndelivered),
-            Some(StopCutKind::EmitterUndelivered),
         ),
         case(
             StopWaitKind::RelayBatchesHeld,
@@ -443,14 +547,20 @@ fn a_teardown_cuts_each_kind_of_work_by_how_its_stop_ended() {
         }
     }
 
-    // A count of the whole domain names no entity, and no teardown cuts it.
-    let domain_wide = StopWaitEntry {
-        entity: None,
-        kind: StopWaitKind::NodeWork,
-        items: 1,
-    };
-    assert_eq!(completed.cut_of(&domain_wide), None);
-    assert_eq!(enforced.cut_of(&domain_wide), None);
+    // A count of the whole domain names no entity, and no teardown cuts it. An acknowledgement on
+    // its way is such a count, and the record it answers for was delivered.
+    for kind in [
+        StopWaitKind::NodeWork,
+        StopWaitKind::AcknowledgementOnTheWay,
+    ] {
+        let domain_wide = StopWaitEntry {
+            entity: None,
+            kind,
+            items: 1,
+        };
+        assert_eq!(completed.cut_of(&domain_wide), None);
+        assert_eq!(enforced.cut_of(&domain_wide), None);
+    }
 }
 
 /// The unit of `emitter` a node counts its publishing under.
@@ -526,19 +636,15 @@ async fn an_entity_has_one_count_of_each_kind_across_its_units() {
         kind,
         items,
     };
-    let teardown = |enforced| StopTeardown {
+    let enforced = StopTeardown {
         start_version: 1,
-        enforced,
+        enforced: true,
     };
 
-    // A completed stop's drain rested before either moved, so both are undelivered records, and
-    // they are different records: they add up.
-    let completed = runtime.teardown_cuts(&domain(DOMAIN), teardown(false));
-    assert_eq!(completed.list(), [cut(StopCutKind::EmitterUndelivered, 7)]);
     // An enforced stop names the records still to publish apart from the ones a retry holds.
-    let enforced = runtime.teardown_cuts(&domain(DOMAIN), teardown(true));
+    let cuts = runtime.teardown_cuts(&domain(DOMAIN), enforced);
     assert_eq!(
-        enforced.list(),
+        cuts.list(),
         [
             cut(StopCutKind::EmitterRecordsInMotion, 4),
             cut(StopCutKind::EmitterUndelivered, 3),
@@ -547,9 +653,9 @@ async fn an_entity_has_one_count_of_each_kind_across_its_units() {
 }
 
 /// A record its connector confirmed is no record the emitter holds, whatever else of its batch is
-/// left: neither ending of a stop counts it as cut.
+/// left, so an enforced stop does not count it as cut.
 #[nervix_primitives::test]
-async fn a_stop_counts_only_the_records_an_emitter_has_not_delivered() {
+async fn an_enforced_stop_counts_only_the_records_an_emitter_has_not_delivered() {
     use nervix_models::{EmitterName, StopCut, StopCutKind};
 
     use super::super::emitter_supervision::EmitterRetryKind;
@@ -566,12 +672,12 @@ async fn a_stop_counts_only_the_records_an_emitter_has_not_delivered() {
         kind,
         items: 2,
     };
-    let teardown = |enforced| StopTeardown {
+    let enforced = StopTeardown {
         start_version: 1,
-        enforced,
+        enforced: true,
     };
 
-    let moving = runtime.teardown_cuts(&domain(DOMAIN), teardown(true));
+    let moving = runtime.teardown_cuts(&domain(DOMAIN), enforced);
     assert_eq!(moving.list(), [cut(StopCutKind::EmitterRecordsInMotion)]);
 
     runtime.record_emitter_retry_with_backoff(
@@ -581,10 +687,139 @@ async fn a_stop_counts_only_the_records_an_emitter_has_not_delivered() {
         std::time::Duration::from_secs(60),
         EmitterRetryKind::Infrastructure,
     );
+    let held = runtime.teardown_cuts(&domain(DOMAIN), enforced);
+    assert_eq!(held.list(), [cut(StopCutKind::EmitterUndelivered)]);
+}
+
+/// A record is finished once its source knows it is. While an acknowledgement is on its way to the
+/// source, the domain holds its stop's drain open though nothing holds the record any more, and a
+/// view taken before the acknowledgement set out differs from every later one.
+#[nervix_primitives::test]
+async fn an_acknowledgement_on_its_way_holds_the_drain_open_until_its_source_confirms_it() {
+    use nervix_interconnect::domain_stop::{StopWaitEntry, StopWaitKind};
+
+    let runtime = Runtime::default();
+    let domain = domain(DOMAIN);
+    let source = named::<IngestorName>("source");
+    let (root, mut completion) = runtime
+        .ingestor_ack_root_trackers(&domain, &source, Unit::SINGLE)
+        .confirmed_root();
+
+    // The record is still on its way through the graph. Whatever holds it shows it, so the root
+    // adds nothing: a record a retry holds must not hold the stop.
+    let unresolved = runtime.observe_stopping_domain(&domain);
+    assert!(!unresolved.moving());
+    assert!(unresolved.entries.is_empty());
+
+    root.ack_success();
+    let on_its_way = [StopWaitEntry {
+        entity: None,
+        kind: StopWaitKind::AcknowledgementOnTheWay,
+        items: 1,
+    }];
+    let set_out = runtime.observe_stopping_domain(&domain);
+    assert!(set_out.moving(), "the source has not confirmed the record");
+    assert_eq!(set_out.entries, on_its_way);
+    assert_ne!(
+        set_out.motion, unresolved.motion,
+        "an acknowledgement that sets out moves"
+    );
+
+    // The source learned the outcome and tells its transport, which has yet to answer.
+    assert_eq!(
+        completion.wait_for_progress().await,
+        AckProgress::Complete(AckOutcome::Ack)
+    );
+    assert_eq!(
+        runtime.observe_stopping_domain(&domain).entries,
+        on_its_way,
+        "the source knows the outcome, and its transport does not"
+    );
     for enforced in [false, true] {
-        let held = runtime.teardown_cuts(&domain(DOMAIN), teardown(enforced));
-        assert_eq!(held.list(), [cut(StopCutKind::EmitterUndelivered)]);
+        let cuts = runtime.teardown_cuts(
+            &domain,
+            StopTeardown {
+                start_version: 1,
+                enforced,
+            },
+        );
+        assert!(
+            cuts.is_empty(),
+            "the record was delivered, so nothing is cut"
+        );
     }
+
+    drop(completion);
+    let confirmed = runtime.observe_stopping_domain(&domain);
+    assert!(!confirmed.moving());
+    assert!(confirmed.entries.is_empty());
+    assert_eq!(
+        confirmed.motion, set_out.motion,
+        "the end of a confirmation is no motion of its own"
+    );
+}
+
+/// A question about a stopping domain that looks in the very moment a count it waits on falls. No
+/// question of a stop can look earlier.
+struct LooksAsACountFalls {
+    runtime: Runtime,
+    domain: DomainName,
+    views: blocking::Mutex<Vec<StopDrainStatus>>,
+}
+
+impl Wake for LooksAsACountFalls {
+    fn wake(self: StdArc<Self>) {
+        let view = self.runtime.observe_stopping_domain(&self.domain);
+        self.views.lock().push(view);
+    }
+}
+
+/// The delivery of a row that another node forwarded holds a share of the row's acknowledgement, and
+/// answers it before the relay lets go of the row. So a stop that finds the row gone from the relay
+/// finds the answer on its way. Here a drop removed the consumers the row was routed to, so nobody
+/// but the delivery answers for it.
+#[nervix_primitives::test]
+async fn a_delivery_answers_for_its_row_before_the_relay_lets_go_of_it() {
+    let runtime = Runtime::default();
+    let domain = domain(DOMAIN);
+    let relay = named::<RelayName>("received");
+    let services = receiving_relay(&runtime, &domain, &relay);
+    let consumer = services.add_local_runtime_consumer(AckMode::Attached);
+    services.remove_dropped_unit_runtime_consumer(AckMode::Attached, Unit::SINGLE);
+    drop(consumer);
+    let row = forwarded_row(&runtime, &domain, &relay).await;
+
+    let looking = StdArc::new(LooksAsACountFalls {
+        runtime: runtime.clone(),
+        domain,
+        views: blocking::Mutex::new(Vec::new()),
+    });
+    let waker = Waker::from(looking.clone());
+    let held = services.fanout.transit().drain_count().observe();
+    let mut let_go = std::pin::pin!(held.signal().notified());
+    let registered = let_go.as_mut().poll(&mut Context::from_waker(&waker));
+    assert!(registered.is_pending(), "the relay holds no row yet");
+
+    runtime
+        .handle_remote_stream_payload_with_owner_ingress(row, false)
+        .await
+        .expect("a row routed to consumers a drop removed counts as done");
+    let views = looking.views.lock();
+    let [view] = views.as_slice() else {
+        panic!(
+            "the relay let go of one row, and {} looks followed",
+            views.len()
+        );
+    };
+    assert_eq!(
+        view.entries,
+        [StopWaitEntry {
+            entity: None,
+            kind: StopWaitKind::AcknowledgementOnTheWay,
+            items: 1,
+        }],
+        "the relay let go of the row before the delivery answered for it"
+    );
 }
 
 /// An emitter whose batch has no undelivered record left still has to finish it. Until then it

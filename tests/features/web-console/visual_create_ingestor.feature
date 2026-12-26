@@ -338,8 +338,9 @@ Feature: Web console visual ingestor creation
       CREATE HTTP CLIENT visual_http_client CONFIG {
         'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
         'timeout_ms' = 5000,
-        'secret.visual_token' = 'Bearer visual-fixture-token'
-      } INGESTOR { 'idle_timeout_ms' = 5000 };
+        'secret.visual_token' = 'Bearer visual-fixture-token',
+        'idle_timeout_ms' = 5000
+      };
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -360,6 +361,12 @@ Feature: Web console visual ingestor creation
     And selector ".create-ingestor-request-headers > div:nth-of-type(2) .create-ingestor-request-header-value" is filled with "secret.visual_token"
     And selector ".create-ingestor-request-headers > div:nth-of-type(2) .create-ingestor-request-header-secret" is clicked
     And selector ".create-ingestor-max-body-size" is filled with "1MiB"
+    And selector ".create-ingestor-option [data-choice='WHERE JAQ']" is clicked
+    Then selector ".create-ingestor-response-arms .create-response-body-format [data-format='JSON'].active" exists
+    When selector ".create-ingestor-response-arms .create-response-arms-add" is clicked
+    And selector ".create-ingestor-response-arms > div:nth-of-type(2) .create-response-arm-statuses" is filled with "503"
+    And selector ".create-ingestor-response-arms > div:nth-of-type(2) .create-response-arm-matcher" is filled with ".busy"
+    And selector ".create-ingestor-response-arms > div:nth-of-type(2) [data-outcome='RETRY']" is clicked
     And selector ".create-ingestor-every" is filled with "1s"
     And selector ".create-ingestor-quiesce [data-quiesce='suspend']" is clicked
     And selector ".create-ingestor-codec .create-choice-search" is filled with "visual_http_codec"
@@ -373,7 +380,7 @@ Feature: Web console visual ingestor creation
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP REQUEST INGESTOR visual_http_ingestor FROM visual_http_client METHOD 'GET'"
-    And selector ".create-preview" contains "HEADERS { 'x-nervix-poll' = 'visual', 'authorization' = CLIENT SECRET 'secret.visual_token' } MAX BODY SIZE 1MiB"
+    And selector ".create-preview" contains "HEADERS { 'x-nervix-poll' = 'visual', 'authorization' = CLIENT SECRET 'secret.visual_token' } MAX BODY SIZE 1MiB RESPONSE FORMAT JSON ON RESPONSE 2xx OK ON RESPONSE 503 WHERE JAQ '.busy' RETRY ON RESPONSE ANY RETRY EVERY 1s"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked

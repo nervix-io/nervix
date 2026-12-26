@@ -74,7 +74,7 @@ impl ActiveGraph {
         scheduled: &ScheduledDomain,
     ) -> Result<Self, Report<RegistryError>> {
         let schedule = &scheduled.schedule;
-        let graph = Self::from_model_definitions(schedule)?;
+        let graph = Self::of_committed_models(schedule)?;
         graph
             .resolve_partition_topology(
                 &schedule.domain,
@@ -111,7 +111,7 @@ impl ActiveGraph {
         if self.has_model_definitions(schedule) {
             return Ok(self);
         }
-        Self::from_model_definitions(schedule)
+        Self::of_committed_models(schedule)
     }
 
     fn has_model_definitions(&self, schedule: &DomainSchedule) -> bool {
@@ -129,13 +129,11 @@ impl ActiveGraph {
         true
     }
 
-    fn from_model_definitions(schedule: &DomainSchedule) -> Result<Self, Report<RegistryError>> {
-        let models = schedule
-            .nodes
-            .values()
-            .map(|node| node.config.as_ref().clone())
-            .collect::<ModelIndex>();
-        Ok(DomainState::build(&schedule.domain, &models)?.graph)
+    /// The graph the committed Models of `schedule` validate into, built from them.
+    pub(crate) fn of_committed_models(
+        schedule: &DomainSchedule,
+    ) -> Result<Self, Report<RegistryError>> {
+        Ok(DomainState::build(&schedule.domain, &schedule.models())?.graph)
     }
 
     pub(in crate::registry) fn placement_plan(&self) -> PlacementPlan {
@@ -435,7 +433,7 @@ impl ActiveGraph {
     }
 
     /// The fingerprint of every schema model the node at `index` depends on through its
-    /// configuration, together with the window definition when the node is a window processor.
+    /// configuration, together with the definition that gives processor state its meaning.
     /// The runtime keys the node's schema-bound state by this identity.
     /// Non-security BLAKE3: identifies admitted schema/configuration state; validation is separate.
     pub(in crate::registry) fn schema_fingerprint_for_index(
@@ -450,17 +448,28 @@ impl ActiveGraph {
             encoded: Vec<u8>,
         }
 
-        let window_definition = self.graph.node_weight(index).and_then(|node| {
-            if let Model::WindowProcessor(_) = node.config.as_ref() {
-                Some(
-                    serde_json::to_vec(node.config.execution_configuration().as_ref()).assured(
-                        "registry window models are plain serde structures with string keys",
-                    ),
-                )
-            } else {
-                None
-            }
-        });
+        let model = self
+            .graph
+            .node_weight(index)
+            .map(|node| node.config.as_ref());
+        let processor_state = match model {
+            Some(Model::WindowProcessor(window)) => Some((
+                b"nervix/window-state/model".as_slice(),
+                serde_json::to_vec(&window.state_definition())
+                    .assured("registry window models are plain serde structures with string keys"),
+            )),
+            Some(Model::Deduplicator(deduplicator)) => Some((
+                b"nervix/deduplicator-state/key".as_slice(),
+                serde_json::to_vec(&deduplicator.deduplicate_on)
+                    .assured("processor keys are plain serde structures with string keys"),
+            )),
+            Some(Model::Reorderer(reorderer)) => Some((
+                b"nervix/reorderer-state/order".as_slice(),
+                serde_json::to_vec(&reorderer.order_by)
+                    .assured("processor keys are plain serde structures with string keys"),
+            )),
+            _ => None,
+        };
         let mut pending = vec![index];
         let mut visited = HashSet::default();
         let mut schemas = Vec::<FingerprintedSchema>::new();
@@ -514,8 +523,8 @@ impl ActiveGraph {
             hasher.update(&schema.encoded);
             hasher.update(&[0]);
         }
-        if let Some(encoded) = window_definition {
-            hasher.update(b"nervix/window-state/model");
+        if let Some((kind, encoded)) = processor_state {
+            hasher.update(kind);
             hasher.update(&encoded);
         }
         SchemaFingerprint::from_digest(*hasher.finalize().as_bytes())
@@ -730,6 +739,9 @@ pub(crate) struct ActiveNode {
     pub(crate) resolved_parametrization: Option<ResolvedParametrization>,
     pub(in crate::registry) ingestor_units: Option<super::ingestor_units::IngestorUnits>,
     pub(in crate::registry) emitter_units: Option<super::emitter_units::EmitterUnits>,
+    /// The units the node's declarations give it under every count they allow, which its hop
+    /// classes follow. Resolving an observed topology leaves it unchanged.
+    pub(in crate::registry) declared_units: super::unit_placement::DeclaredUnits,
 }
 
 impl ActiveNode {
@@ -1102,6 +1114,7 @@ fn parse_as_to_dataflow_label(ty: &ParseAsType) -> String {
         ParseAsType::Bytes => "BYTES".to_string(),
         ParseAsType::Datetime => "DATETIME".to_string(),
         ParseAsType::Duration => "DURATION".to_string(),
+        ParseAsType::Decimal(decimal) => decimal.to_string(),
         ParseAsType::F32 => "F32".to_string(),
         ParseAsType::F64 => "F64".to_string(),
         ParseAsType::Array { element, len } => {
@@ -1159,6 +1172,17 @@ impl EdgeKind {
         match self {
             Self::RequiredBy | Self::MaterializedState => false,
             Self::SendsTo | Self::CorrelationTimeout | Self::MessageError => true,
+        }
+    }
+
+    /// Whether placement rules follow this edge: a route or a correlation timeout that delivers
+    /// rows to the node it names. A route from error arms to their error relay is no placement
+    /// hop, so no rule covers it and no corridor runs through it. A materialized-state read is a
+    /// placement hop of its own, which placement adds from the reader's declaration.
+    pub(in crate::registry) const fn is_placement_hop_edge(self) -> bool {
+        match self {
+            Self::SendsTo | Self::CorrelationTimeout => true,
+            Self::RequiredBy | Self::MessageError | Self::MaterializedState => false,
         }
     }
 
@@ -1298,74 +1322,31 @@ pub(in crate::registry) fn has_required_by_cycle(graph: &DiGraph<ActiveNode, Edg
     is_cyclic_directed(&required_by_graph)
 }
 
-pub(in crate::registry) fn ensure_drop_targets_are_not_in_use(
-    domain: &DomainName,
-    graph: &ActiveGraph,
-    drops_in_batch: &HashSet<NodeRef>,
-) -> Result<(), Report<RegistryError>> {
-    for key in drops_in_batch {
-        let Some(index) = graph.indices.get(key).copied() else {
-            continue;
-        };
-
-        let mut blockers = Vec::new();
-        for blocker_index in graph.graph.edges_directed(index, Direction::Outgoing) {
-            if !blocker_index.weight().is_configuration_dependency() {
-                continue;
-            }
-            let blocker = graph
-                .graph
-                .node_weight(blocker_index.target())
-                .verified("this endpoint comes from an edge of the same graph")
-                .clone();
-            if !drops_in_batch.contains(&blocker.node_ref()) {
-                blockers.push(blocker.identifier);
-            }
-        }
-        blockers.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        blockers.dedup_by(|a, b| a.as_str() == b.as_str());
-
-        if !blockers.is_empty() {
-            return Err(Report::new(RegistryError::DeleteInUse {
-                domain: domain.as_str().to_string(),
-                identifier: key.identifier.as_str().to_string(),
-                blockers: blockers
-                    .iter()
-                    .map(|name| name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            }));
-        }
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::{collections::BTreeSet, fs};
+    use std::collections::BTreeSet;
 
     use nervix_models::{
-        CorrelationTimeoutAction, CorrelationTimeoutPolicy, MaterializedRelayState,
-        MaterializedStateDependency, MaterializedStatePolicy, NodeParametrization,
-        RouteParametrization,
+        CorrelationTimeoutAction, CorrelationTimeoutPolicy, CreateWindowProcessor,
+        MaterializedRelayState, MaterializedStateDependency, MaterializedStatePolicy,
+        NodeParametrization, RouteParametrization,
     };
 
     use super::*;
     use crate::registry::{
-        storage::Registry,
         test_fixtures::{
             branch_schema, client_model, codec, emitter, error_arms,
-            explicitly_unparametrized_relay, full_graph_batch, ingestor_with_params, junction,
-            materialized_relay, named, parametrizer_for_relay, processor,
-            relay_parametrized_by_relay_parametrizer, relay_parametrized_like, schema,
-            temp_db_path, unparametrized_correlator, unparametrized_ingestor, wasm_processor,
-            window_processor, wire_schema,
+            explicitly_unparametrized_relay, full_graph_batch, inferencer_from_plexus,
+            ingestor_with_params, junction, materialized_relay, named, parametrizer_for_relay,
+            processor, relay_parametrized_by_relay_parametrizer, relay_parametrized_like, schema,
+            unparametrized_correlator, unparametrized_ingestor, wasm_processor, window_processor,
+            wire_schema,
         },
+        view::Registry,
     };
 
     #[test]
@@ -1446,8 +1427,7 @@ mod tests {
     #[test]
     fn window_model_change_changes_its_state_fingerprint() {
         fn fingerprint(width: u64) -> SchemaFingerprint {
-            let path = temp_db_path();
-            let registry = Registry::open(&path).expect("registry should open");
+            let registry = Registry::new();
             let domain = DomainName::parse("default").expect("valid domain");
             let mut window = window_processor(
                 "window",
@@ -1475,18 +1455,189 @@ mod tests {
             let graph = registry.active_graph(&domain).expect("graph should exist");
             let node = NodeRef::new(ModelKind::WindowProcessor, named::<ModelName>("window"));
             let index = graph.indices[&node];
-            let fingerprint = graph.schema_fingerprint_for_index(index);
-            let _ = fs::remove_dir_all(path);
-            fingerprint
+            graph.schema_fingerprint_for_index(index)
         }
 
         assert_ne!(fingerprint(10), fingerprint(12));
     }
 
+    /// What becomes of an error says nothing about the rows a window retains, so a window that
+    /// changes only its error arms, its own or a route's, goes on from the rows it holds. Another
+    /// construction gives them another meaning.
+    #[test]
+    fn a_windows_error_arms_are_no_part_of_its_state_fingerprint() {
+        fn fingerprint(change: impl FnOnce(&mut CreateWindowProcessor)) -> SchemaFingerprint {
+            let registry = Registry::new();
+            let domain = DomainName::parse("default").expect("valid domain");
+            let mut window = window_processor(
+                "window",
+                "notifications",
+                "summaries",
+                "SET value = FIRST(input.value)",
+            );
+            let Model::WindowProcessor(processor) = &mut window else {
+                unreachable!("the fixture constructs a window processor");
+            };
+            change(processor);
+            registry
+                .apply_batch(
+                    &domain,
+                    vec![
+                        schema("event_schema"),
+                        relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
+                        relay_parametrized_like("summaries", "event_schema", "notifications"),
+                        branch_schema("value_branch", &["value"]),
+                        parametrizer_for_relay("notifications", "value_branch"),
+                        window,
+                    ],
+                )
+                .expect("window graph should validate");
+            let graph = registry.active_graph(&domain).expect("graph should exist");
+            let node = NodeRef::new(ModelKind::WindowProcessor, named::<ModelName>("window"));
+            let index = graph.indices[&node];
+            graph.schema_fingerprint_for_index(index)
+        }
+
+        let declared = fingerprint(|_| {});
+        assert_eq!(
+            declared,
+            fingerprint(|window| window.error_arms = error_arms("ON ANY ERROR LOG"))
+        );
+        assert_eq!(
+            declared,
+            fingerprint(|window| {
+                window.output_routes.routes[0].error_arms = error_arms("ON ANY ERROR LOG");
+            })
+        );
+        assert_ne!(
+            declared,
+            fingerprint(|window| {
+                window.output_routes.routes[0].construction =
+                    nervix_plexus::parse_route_construction("SET value = LAST(input.value)")
+                        .expect("window route construction must parse");
+            })
+        );
+    }
+
+    /// The rows a reorderer saved carry the keys its ordering gave them, so another construction of
+    /// the same key schema starts a new state lifetime rather than merging rows ordered two ways.
+    /// How long it holds a row is no part of what the saved rows mean.
+    #[test]
+    fn another_ordering_changes_its_reorderers_state_fingerprint() {
+        fn fingerprint(order: &str, max_time: &str) -> SchemaFingerprint {
+            let registry = Registry::new();
+            let domain = DomainName::parse("default").expect("valid domain");
+            let two_strings = |name: &str| {
+                let Model::Schema(mut event) = schema(name) else {
+                    unreachable!("the schema fixture constructs a schema");
+                };
+                let mut second = event.fields[0].clone();
+                second.name = named("second");
+                event.fields.push(second);
+                Model::Schema(event)
+            };
+            let reorderer = nervix_plexus::reorderer::parse_create_reorderer(&format!(
+                "CREATE REORDERER release FROM incoming BY SCHEMA release_order SET value = \
+                 {order} MAX TIME {max_time} UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH \
+                 IMMEDIATE;"
+            ))
+            .expect("the fixture reorderer parses")
+            .body;
+            registry
+                .apply_batch(
+                    &domain,
+                    vec![
+                        two_strings("event"),
+                        schema("release_order"),
+                        explicitly_unparametrized_relay("incoming", "event"),
+                        explicitly_unparametrized_relay("outgoing", "event"),
+                        Model::Reorderer(reorderer),
+                    ],
+                )
+                .expect("reorderer graph should validate");
+            let graph = registry.active_graph(&domain).expect("graph should exist");
+            let node = NodeRef::new(ModelKind::Reorderer, named::<ModelName>("release"));
+            let index = graph.indices[&node];
+            graph.schema_fingerprint_for_index(index)
+        }
+
+        let declared = fingerprint("input.value", "1h");
+        assert_ne!(declared, fingerprint("input.second", "1h"));
+        assert_eq!(declared, fingerprint("input.value", "2h"));
+    }
+
+    /// The state schema lays out an inferencer's carried record field by field in its declared
+    /// order, so the same inferencer over a reordered state schema starts a new state lifetime
+    /// rather than reading one field's tensor as another's.
+    #[test]
+    fn a_reordered_state_schema_changes_its_inferencers_state_fingerprint() {
+        fn array(len: u32) -> nervix_models::ParseAsType {
+            nervix_models::ParseAsType::Array {
+                element: Box::new(nervix_models::ParseAsType::F32),
+                len: std::num::NonZeroU32::new(len).expect("a fixture length is positive"),
+            }
+        }
+        fn typed_schema(name: &str, fields: Vec<(&str, nervix_models::ParseAsType)>) -> Model {
+            Model::Schema(nervix_models::CreateSchema {
+                labels: Default::default(),
+                name: named(name),
+                fields: fields
+                    .into_iter()
+                    .map(|(field, ty)| nervix_models::SchemaField {
+                        name: named(field),
+                        ty,
+                        optional: false,
+                        sensitive: false,
+                    })
+                    .collect(),
+            })
+        }
+        fn fingerprint(state_fields: Vec<(&str, nervix_models::ParseAsType)>) -> SchemaFingerprint {
+            let registry = Registry::new();
+            let domain = DomainName::parse("default").expect("valid domain");
+            let inferencer = inferencer_from_plexus(
+                "CREATE INFERENCER running FROM features USING RESOURCE inference VERSION 1 FILE \
+                 'models/paired_running_sum.onnx' WORKING MEMORY RELEASED INPUTS { 'features' \
+                 DENSE TENSOR<F32>[2] = input.vector, 'carry_total' DENSE TENSOR<F32>[2] = \
+                 state.total, 'carry-count' DENSE TENSOR<F32>[] = state.count } STATE SCHEMA \
+                 paired_state INITIALIZE { total = ZEROS, count = ZEROS } SAVE { total = \
+                 'next_total' DENSE TENSOR<F32>[2], count = 'next-count' DENSE TENSOR<F32>[] } \
+                 OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] } UNPARAMETRIZED TO scored SET \
+                 score = score FLUSH IMMEDIATE;",
+            );
+            registry
+                .apply_batch(
+                    &domain,
+                    vec![
+                        typed_schema("features", vec![("vector", array(2))]),
+                        typed_schema("scored", vec![("score", array(1))]),
+                        typed_schema("paired_state", state_fields),
+                        explicitly_unparametrized_relay("features", "features"),
+                        explicitly_unparametrized_relay("scored", "scored"),
+                        Model::Inferencer(inferencer),
+                    ],
+                )
+                .expect("inferencer graph should validate");
+            let graph = registry.active_graph(&domain).expect("graph should exist");
+            let node = NodeRef::new(ModelKind::Inferencer, named::<ModelName>("running"));
+            let index = graph.indices[&node];
+            graph.schema_fingerprint_for_index(index)
+        }
+
+        let declared = fingerprint(vec![
+            ("total", array(2)),
+            ("count", nervix_models::ParseAsType::F32),
+        ]);
+        let reordered = fingerprint(vec![
+            ("count", nervix_models::ParseAsType::F32),
+            ("total", array(2)),
+        ]);
+        assert_ne!(declared, reordered);
+    }
+
     #[test]
     fn apply_batch_builds_full_graph_in_single_batch() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1497,15 +1648,12 @@ mod tests {
             .active_graph(&domain)
             .expect("graph should be installed");
         assert_eq!(graph.node_count(), 12);
-        assert_eq!(graph.edge_count(), 21);
-
-        let _ = fs::remove_dir_all(path);
+        assert_eq!(graph.edge_count(), 22);
     }
 
     #[test]
     fn impact_traversal_distinguishes_flow_state_and_configuration_dependencies() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         let mut state_model = explicitly_unparametrized_relay("state", "event_schema");
         let Model::Relay(state) = &mut state_model else {
@@ -1589,14 +1737,11 @@ mod tests {
         ));
         assert_eq!(configuration_impact.nodes.len(), 1);
         assert!(configuration_impact.edges.is_empty());
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn dataflow_graph_includes_deduplicator_between_two_relays() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1690,14 +1835,11 @@ mod tests {
                 ("deduplicator:dedup_events", "relay:deduped_events"),
             ])
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn dataflow_graph_includes_wasm_processor_between_two_relays() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1757,13 +1899,11 @@ mod tests {
                 ("wasm_processor:filter_events", "relay:filtered_events"),
             ])
         );
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn dataflow_graph_keeps_reused_ingest_and_emit_client_nodes_separate() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1820,14 +1960,11 @@ mod tests {
             .and_then(|edge| edge.metric.as_ref())
             .expect("single-input emitter edge must carry a metric");
         assert_eq!(emitter_metric.relay.as_deref(), Some("raw_events"));
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn dataflow_graph_includes_correlator_between_input_and_output_relays() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1933,14 +2070,11 @@ mod tests {
         assert!(impact_kinds.contains(&nervix_models::ImpactEdgeKind::Dataflow));
         assert!(impact_kinds.contains(&nervix_models::ImpactEdgeKind::CorrelationTimeout));
         assert!(impact_kinds.contains(&nervix_models::ImpactEdgeKind::MessageError));
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn dataflow_graph_represents_materialized_state_with_the_relay_node() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1995,14 +2129,11 @@ mod tests {
                 ("ingestor:state_txns_ingestor", "relay:state_txns")
             ])
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn dataflow_graph_draws_a_relay_nothing_reads_or_writes() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -2036,7 +2167,5 @@ mod tests {
             "a relay nothing reads or writes has no edges, found {:?}",
             dataflow_graph.edges
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 }

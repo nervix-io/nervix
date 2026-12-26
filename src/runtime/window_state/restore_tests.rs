@@ -127,14 +127,9 @@ impl StoredWindow {
     /// restore admits; the opened window keeps no more than it.
     async fn share_on(&self, executor: &Executor) -> u64 {
         let layout = || {
-            layout::WindowCheckpointLayout::parse(
-                &self.payload,
-                executor,
-                WindowSnapshotLifetime::Recorded,
-                None,
-            )
-            .assured("the stored window's layout parses")
-            .assured("the stored window has a lifetime")
+            layout::WindowCheckpointLayout::parse(&self.payload, executor, None)
+                .assured("the stored window's layout parses")
+                .assured("the stored window has a lifetime")
         };
         let input = self.input.arrow_schema();
         let arguments = WindowArgumentColumns::snapshot_schema(&self.plan);
@@ -176,6 +171,7 @@ impl StoredWindow {
     /// The state a branch restores this window from after a restart.
     fn state(&self) -> ReplicatedWindowProcessorState {
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: crate::runtime::domain("default"),
             state: RuntimeState::WindowProcessor {
                 schema: nervix_models::SchemaFingerprint::from_digest([5; 32]),
@@ -188,6 +184,7 @@ impl StoredWindow {
         ReplicatedWindowProcessorState::new(
             placement,
             Some(PersistedRuntimeStateEntry {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 3,
                 payload: self.payload.clone(),
             }),

@@ -29,7 +29,10 @@ pub(super) trait PacedIngestorLoopServices: IngestorLoopServices {
         poll: IngestorPoll,
         intake_batch: NonZeroUsize,
     ) -> IngestorIntakeResult<PollIntake>;
-    fn should_skip_poll(&self) -> bool;
+    /// Begins the loop's next poll, as [`begin_read`](IngestorLoopServices::begin_read) begins a
+    /// broker's read, and answers whether the loop may send it. A pause can also skip the polls of
+    /// an ingestor it does not suspend.
+    fn begin_poll(&mut self) -> bool;
     /// What a scenario's test peer answers the next resume, absent while it refuses nothing.
     #[cfg(feature = "testing")]
     fn resume_fault(&self) -> Option<crate::fault_injection::IngestorResumeFault> {
@@ -53,11 +56,13 @@ impl PacedIngestorLoopServices for RuntimeIngestorHost {
         poll: IngestorPoll,
         intake_batch: NonZeroUsize,
     ) -> IngestorIntakeResult<PollIntake> {
-        RuntimeIngestorHost::intake_poll(self, poll, intake_batch).await
+        let cut = self.cut.clone();
+        let intake = RuntimeIngestorHost::intake_poll(self, poll, intake_batch);
+        unless_cut(cut, std::pin::pin!(intake)).await
     }
 
-    fn should_skip_poll(&self) -> bool {
-        self.quiesce.should_skip_poll()
+    fn begin_poll(&mut self) -> bool {
+        self.loop_read.begin_poll()
     }
 
     #[cfg(feature = "testing")]
@@ -248,15 +253,22 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
         }
 
         match host.replay_buffered().await {
-            Ok(true) => {
-                flush_paced_ingestor(&mut host).await;
-                continue;
-            }
+            Ok(true) => continue,
             Ok(false) => {}
-            Err(error) => host.report_error(format!("{error:#}")),
+            // An enforced stop, or the end of the node's executor, cut the delivery, which is no
+            // failure, and it ends the loop.
+            Err(error) if error.current_context().stopped() => break,
+            Err(error) => {
+                host.report_error(format!("{error:#}"));
+                flush_paced_ingestor(&mut host).await;
+            }
         }
 
+        // A beat is spent once the cadence hands it out, and any quiesce change the loop has yet to
+        // look at ends the poll for it. So the loop looks at a change first, such as the end of a
+        // pause the beat fell due in.
         let due_at = nervix_primitives::select! {
+            biased;
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -289,13 +301,14 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
             DeferredPoll::Restart => continue,
             DeferredPoll::Stop => break,
         };
-        if host.should_skip_poll() {
+        if !host.begin_poll() {
             continue;
         }
 
         let started_at = Instant::now();
         let poll = nervix_primitives::select! {
             changed = shutdown.changed() => {
+                host.end_read();
                 host.record_poll(IngestorReadOutcome::Interrupted, started_at.elapsed());
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -303,6 +316,7 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
                 continue;
             }
             _ = host.wait_for_quiesce_change() => {
+                host.end_read();
                 host.record_poll(IngestorReadOutcome::Interrupted, started_at.elapsed());
                 continue;
             }
@@ -325,6 +339,7 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
                 poll
             }
             Err(error) => {
+                host.end_read();
                 host.record_poll(IngestorReadOutcome::Failed, elapsed);
                 failed_poll = true;
                 if error.current_context().outcome() == ConnectorOutcome::Misconfiguration {
@@ -353,7 +368,9 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
         if !poll.answer.arrives() {
             host.clear_transient_error();
         }
-        match host.intake_poll(poll, intake_batch).await {
+        let taken = host.intake_poll(poll, intake_batch).await;
+        host.end_read();
+        match taken {
             Ok(intake) => {
                 if let Some(end) = intake.arriving {
                     failed_poll =
@@ -366,7 +383,11 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
             // The ingestor stopped while the poll waited, which is no failure; the loop sees the
             // stop at its next turn.
             Err(error) if error.current_context().stopped() => {}
-            Err(error) => host.report_error(format!("{error:#}")),
+            Err(error) => {
+                host.report_error(format!("{error:#}"));
+                // What the poll delivered before it failed does not wait for the next one.
+                flush_paced_ingestor(&mut host).await;
+            }
         }
     }
 
@@ -418,11 +439,14 @@ where
     }
 }
 
+/// Hands the open group's rows on. A flush the stop ended is no failure to report.
 async fn flush_paced_ingestor<H>(host: &mut H)
 where
     H: IngestorLoopServices,
 {
-    if let Err(error) = host.flush().await {
+    if let Err(error) = host.flush().await
+        && !error.current_context().stopped()
+    {
         host.report_error(format!("{error:#}"));
     }
 }

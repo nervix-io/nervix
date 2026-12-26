@@ -7,14 +7,21 @@
 //! - **Depends on.** The public wire views and the server's benchmark-only Arrow fixture.
 //! - **Must not know.** Session scheduling, registry state or transport implementation internals.
 
-use std::{collections::BTreeMap, fs, hint::black_box, num::NonZeroUsize, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs,
+    hint::black_box,
+    num::{NonZeroU64, NonZeroUsize},
+    path::PathBuf,
+};
 
 use bytes::{Bytes, BytesMut};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
-    CellView, EncodedFrame, RowSchema, ServerEvent, ServerFrame, ServerMessage, SessionLimits,
-    SubscriptionRows, VerifiedFrame,
+    CellView, EncodedFrame, Reply, ReplyBody, ReplyDelivery, RequestId, RowSchema, ServerEvent,
+    ServerFrame, ServerMessage, SessionLimits, SubmissionOutcome, SubscriptionRows, VerifiedFrame,
 };
+use nervix_models::ClientSubmissionOutcome;
 use nervix_primitives::time::Instant;
 use nervix_server::subscription_row::benchmark::SubscriptionRowBenchmark;
 use serde::Serialize;
@@ -63,6 +70,14 @@ struct Report {
     rustc: String,
     samples_per_stage: usize,
     cases: Vec<Case>,
+    completed_submission: CompletedSubmission,
+}
+
+#[derive(Serialize)]
+struct CompletedSubmission {
+    wire_bytes: usize,
+    encode: Stage,
+    verify_and_decode: Stage,
 }
 
 fn measure(mut operation: impl FnMut()) -> Stage {
@@ -73,8 +88,13 @@ fn measure(mut operation: impl FnMut()) -> Stage {
     let mut allocated_bytes_samples = Vec::with_capacity(SAMPLES);
     let allocated =
         thread::allocatedp::read().assured("the benchmark uses jemalloc as its global allocator");
+    let allocated_bytes = || {
+        // SAFETY: The counter is acquired and read within this synchronous measurement on one
+        // live thread, before thread cleanup.
+        unsafe { allocated.get() }
+    };
     for _ in 0..SAMPLES {
-        let allocated_before = allocated.get();
+        let allocated_before = allocated_bytes();
         let start = Instant::now();
         operation();
         samples.push(
@@ -82,8 +102,7 @@ fn measure(mut operation: impl FnMut()) -> Stage {
                 .assured("a benchmark iteration is shorter than 584 years"),
         );
         allocated_bytes_samples.push(
-            allocated
-                .get()
+            allocated_bytes()
                 .checked_sub(allocated_before)
                 .assured("the jemalloc thread allocation counter does not wrap during one sample"),
         );
@@ -360,6 +379,36 @@ fn command_output(program: &str, args: &[&str]) -> String {
         .to_owned()
 }
 
+fn completed_submission() -> CompletedSubmission {
+    let limits = SessionLimits::DEFAULT;
+    let reply = Reply {
+        request_id: RequestId::new(NonZeroU64::MIN),
+        body: ReplyBody::Submission(SubmissionOutcome {
+            outcome: ClientSubmissionOutcome::Completed,
+            message: String::new(),
+        }),
+    };
+    let encode = || {
+        reply
+            .encode(&limits)
+            .assured("a completed submission encodes")
+    };
+    let ReplyDelivery::Frame(frame) = encode() else {
+        panic!("a completed submission fits a single frame");
+    };
+    CompletedSubmission {
+        wire_bytes: frame.bytes().len(),
+        encode: measure(|| {
+            black_box(encode());
+        }),
+        verify_and_decode: measure(|| {
+            let verified = VerifiedFrame::verify(frame.bytes().clone(), &limits)
+                .assured("a completed submission frame verifies");
+            black_box(ServerMessage::decode(&verified).assured("verified submission decodes"));
+        }),
+    }
+}
+
 fn main() {
     let output = std::env::args_os()
         .nth(1)
@@ -410,6 +459,7 @@ fn main() {
         rustc: command_output("rustc", &["-Vv"]),
         samples_per_stage: SAMPLES,
         cases,
+        completed_submission: completed_submission(),
     };
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent).assured("the benchmark output directory is writable");

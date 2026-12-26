@@ -15,11 +15,12 @@ async fn registrations_before_the_next_deadline_do_not_repeat_the_registry_scan(
         task::{Context, Waker},
     };
 
-    let owners = RemoteDispatchRegistry::with_capacity(2);
+    let owners = RemoteDispatchRegistry::new(2);
+    let executor = Executor::default();
     let receiver = ClusterNodeName::parse("receiver").assured("valid fixture name");
     let (first, _first_completion) = AckSet::root();
     owners
-        .register_ack(receiver.clone(), first)
+        .register_ack(&executor, receiver.clone(), first)
         .assured("first free position");
     let scans = Cell::new(0_usize);
     let membership = TestMembership::default();
@@ -37,7 +38,7 @@ async fn registrations_before_the_next_deadline_do_not_repeat_the_registry_scan(
     let before = scans.get();
     let (second, _second_completion) = AckSet::root();
     let second = owners
-        .register_ack(receiver.clone(), second)
+        .register_ack(&executor, receiver.clone(), second)
         .assured("second free position");
     for _ in 0..4 {
         assert!(driver.as_mut().poll(&mut context).is_pending());
@@ -57,7 +58,7 @@ async fn registrations_before_the_next_deadline_do_not_repeat_the_registry_scan(
     owners.install_timing(faster);
     let (arriving, _arriving_completion) = AckSet::root();
     owners
-        .register_ack(receiver, arriving)
+        .register_ack(&executor, receiver, arriving)
         .assured("the returned position is free");
     for _ in 0..4 {
         assert!(driver.as_mut().poll(&mut context).is_pending());
@@ -82,19 +83,20 @@ async fn registrations_before_the_next_deadline_do_not_repeat_the_registry_scan(
 #[cfg(not(feature = "shuttle"))]
 #[test]
 fn deliveries_sharing_an_interval_keep_one_registry_scan_per_tick() {
-    let owners = RemoteDispatchRegistry::with_capacity(2);
+    let owners = RemoteDispatchRegistry::new(2);
+    let executor = Executor::default();
     let receiver = ClusterNodeName::parse("receiver").assured("valid fixture name");
     let start = Instant::now();
     let interval = owners.timing().remote_ack_sweep_interval;
     let (first, _first_completion) = AckSet::root();
     owners
-        .register_ack_with_clock(receiver.clone(), first, || start)
+        .register_ack_with_clock(&executor, receiver.clone(), first, || start)
         .assured("first free position");
     let first_tick = owners.next_sweep.lock().assured("first sweep is armed");
     let (second, _second_completion) = AckSet::root();
     let second_arrival = start + first_tick.duration_since(start) / 2;
     owners
-        .register_ack_with_clock(receiver, second, || second_arrival)
+        .register_ack_with_clock(&executor, receiver, second, || second_arrival)
         .assured("second free position");
 
     let (_, next) = owners.sweep_acks(Some(first_tick), &TestMembership::default());
@@ -136,13 +138,14 @@ pub(in crate::runtime) fn assert_announced_deadline_covers_retained_records(
 }
 
 pub(in crate::runtime) fn policy_epochs() {
-    let owners = RemoteDispatchRegistry::with_capacity(2);
+    let owners = RemoteDispatchRegistry::new(2);
+    let executor = Executor::default();
     let membership = TestMembership::default();
     let start = Instant::now();
     let receiver = ClusterNodeName::parse("receiver").assured("valid fixture name");
     let (prior, _prior_completion) = AckSet::root();
     let prior = owners
-        .register_ack_with_clock(receiver.clone(), prior, || start)
+        .register_ack_with_clock(&executor, receiver.clone(), prior, || start)
         .assured("free slot");
     let timing = RemoteAckTiming {
         remote_ack_alive_interval: std::time::Duration::from_millis(1),
@@ -153,7 +156,7 @@ pub(in crate::runtime) fn policy_epochs() {
     owners.install_timing(timing);
     let (current, _current_completion) = AckSet::root();
     let current = owners
-        .register_ack_with_clock(receiver, current, || start)
+        .register_ack_with_clock(&executor, receiver, current, || start)
         .assured("free slot");
     // Neither delivery reports its admission: each is given up at the admission bound it captured.
     for tick in 1..=51 {
@@ -199,7 +202,8 @@ fn retained_deliveries_keep_their_policy_and_late_sweeps_skip_missed_ticks() {
 #[nervix_primitives::test(start_paused = true)]
 async fn an_idle_sweeper_wakes_for_a_new_cohort_and_releases_its_charge() {
     use futures_util::FutureExt as _;
-    let owners = Arc::new(RemoteDispatchRegistry::with_capacity(1));
+    let owners = Arc::new(RemoteDispatchRegistry::new(1));
+    let executor = Executor::default();
     let sweeping = owners.clone();
     let task = nervix_primitives::task::spawn(async move {
         sweeping
@@ -219,6 +223,7 @@ async fn an_idle_sweeper_wakes_for_a_new_cohort_and_releases_its_charge() {
     let (acks, completion) = AckSet::root();
     let id = owners
         .register_ack(
+            &executor,
             ClusterNodeName::parse("receiver").assured("valid name"),
             acks,
         )
@@ -232,19 +237,19 @@ async fn an_idle_sweeper_wakes_for_a_new_cohort_and_releases_its_charge() {
         Some(AckOutcome::NoAck(_))
     ));
     assert!(!owners.holds_ack(id));
-    assert_eq!(owners.executor.data_memory().total_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
     task.abort();
-    assert!(
-        task.await
-            .expect_err("the idle sweep task was cancelled")
-            .is_cancelled()
+    assert_eq!(
+        task.await.err(),
+        Some(nervix_primitives::task::Cancelled),
+        "the idle sweep task was cancelled"
     );
 }
 
 #[cfg(not(feature = "shuttle"))]
 #[nervix_primitives::test(start_paused = true)]
 async fn departed_admission_waiters_are_reaped_without_any_record_deliveries() {
-    let owners = Arc::new(RemoteDispatchRegistry::with_capacity(1));
+    let owners = Arc::new(RemoteDispatchRegistry::new(1));
     let sweeping = owners.clone();
     let task = nervix_primitives::task::spawn(async move {
         sweeping
@@ -264,9 +269,9 @@ async fn departed_admission_waiters_are_reaped_without_any_record_deliveries() {
         .assured("the idle sweeper reclaims departed admission waiters");
     drop(replacement);
     task.abort();
-    assert!(
-        task.await
-            .expect_err("the sweep task was cancelled")
-            .is_cancelled()
+    assert_eq!(
+        task.await.err(),
+        Some(nervix_primitives::task::Cancelled),
+        "the sweep task was cancelled"
     );
 }

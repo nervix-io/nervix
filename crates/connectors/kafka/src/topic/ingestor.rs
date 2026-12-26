@@ -67,6 +67,10 @@ use nervix_connector::{
     IngestorMessage, IngestorReadCancellation, IngestorReadHold, IngestorResult, IngestorResume,
     PartitionInspectorHost,
 };
+use nervix_connector_kafka_declarations::{
+    KafkaDeclarations, RESERVED_AUTO_OFFSET_RESET, RESERVED_ENABLE_AUTO_COMMIT,
+    RESERVED_ENABLE_PARTITION_EOF, RESERVED_GROUP_ID,
+};
 use nervix_models::{
     ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalPartition,
     ExternalPartitionAssignment, ExternalPartitionSet, IngestStartPosition, IngestorMetadataType,
@@ -138,7 +142,7 @@ impl KafkaTopicIngestorOffsetMode {
             Self::ConsumerGroup { group_id, .. } | Self::Domain { group_id, .. } => group_id,
         };
         let mut config = consumer_config(entries, group_id, self.driver_commits());
-        config.set("auto.offset.reset", self.offset_reset());
+        config.set(RESERVED_AUTO_OFFSET_RESET, self.offset_reset());
         if matches!(
             self,
             Self::ConsumerGroup {
@@ -318,6 +322,8 @@ pub enum KafkaTopicIngestorError {
     PausePartition { topic: String, partition: i32 },
     #[error("failed to pause {connector} topic '{topic}' while the host holds the ingestor's reads", connector = ConnectorKind::Kafka)]
     PauseForAllowance { topic: String },
+    #[error("failed to pause the {connector} partitions a consumer group assigned while the host holds the ingestor's reads", connector = ConnectorKind::Kafka)]
+    PauseHeldAssignment,
     #[error("failed to resume {connector} topic '{topic}' once the host stopped holding the ingestor's reads", connector = ConnectorKind::Kafka)]
     ResumeAfterAllowance { topic: String },
     #[error("failed to store a {connector} group's next unread offset", connector = ConnectorKind::Kafka)]
@@ -700,6 +706,10 @@ pub struct KafkaTopicIngestor {
     pending_read_error: Option<Report<KafkaTopicIngestorError>>,
 }
 
+impl nervix_connector::ConnectorDeclarations for KafkaTopicIngestor {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames = KafkaDeclarations::DEFINED_NAMES;
+}
+
 #[async_trait]
 impl IngestorConnector for KafkaTopicIngestor {
     const KIND: nervix_models::IngestorEntityKind =
@@ -792,7 +802,8 @@ impl IngestorConnector for KafkaTopicIngestor {
     }
 
     async fn suspend(&mut self) -> IngestorResult<()> {
-        self.finish_read_control()
+        self.control
+            .finish_rebalance(&self.consumer)
             .await
             .change_context(IngestorError::Suspend {
                 connector: ConnectorKind::Kafka.keyword(),
@@ -824,7 +835,8 @@ impl IngestorConnector for KafkaTopicIngestor {
 
     async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
         if let InstanceOffsetMode::ConsumerGroup { .. } = &self.offset_mode {
-            self.finish_read_control()
+            self.control
+                .finish_rebalance(&self.consumer)
                 .await
                 .change_context(IngestorError::Resume {
                     connector: ConnectorKind::Kafka.keyword(),
@@ -876,7 +888,8 @@ impl IngestorConnector for KafkaTopicIngestor {
     }
 
     async fn close(&mut self) -> IngestorResult<()> {
-        self.finish_read_control()
+        self.control
+            .finish_rebalance(&self.consumer)
             .await
             .change_context(IngestorError::Close {
                 connector: ConnectorKind::Kafka.keyword(),
@@ -942,7 +955,7 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
         if self
             .allowance_hold
             .as_ref()
-            .is_some_and(KafkaAllowanceHold::is_paused)
+            .is_some_and(KafkaAllowanceHold::may_be_paused)
         {
             let Some(resumed) = cancellation
                 .unless_cancelled(self.resume_after_allowance())
@@ -1065,7 +1078,8 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
     }
 
     async fn acknowledge(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
-        self.finish_read_control()
+        self.control
+            .finish_rebalance(&self.consumer)
             .await
             .change_context(IngestorError::Acknowledge {
                 connector: ConnectorKind::Kafka.keyword(),
@@ -1123,7 +1137,8 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
     }
 
     async fn reject(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
-        self.finish_read_control()
+        self.control
+            .finish_rebalance(&self.consumer)
             .await
             .change_context(IngestorError::Reject {
                 connector: ConnectorKind::Kafka.keyword(),
@@ -1900,9 +1915,9 @@ fn consumer_config(
 ) -> ClientConfig {
     let mut config = super::driver_config(entries, nervix_models::ClientConfigBlock::Ingestor);
     let auto_commit = if enable_auto_commit { "true" } else { "false" };
-    config.set("group.id", group_id);
-    config.set("enable.partition.eof", "false");
-    config.set("enable.auto.commit", auto_commit);
+    config.set(RESERVED_GROUP_ID, group_id);
+    config.set(RESERVED_ENABLE_PARTITION_EOF, "false");
+    config.set(RESERVED_ENABLE_AUTO_COMMIT, auto_commit);
     config
 }
 
@@ -2086,6 +2101,14 @@ fn assign_offsets_for_instance(
 pub struct TopicPartitionInspector {
     control: KafkaControl,
     consumer: KafkaConsumerHandle,
+}
+
+impl nervix_connector::ConnectorDeclarations for TopicPartitionInspector {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames = KafkaDeclarations::DEFINED_NAMES;
+}
+
+impl nervix_connector::PartitionInspector for TopicPartitionInspector {
+    const CONNECTOR: ConnectorKind = ConnectorKind::Kafka;
 }
 
 #[cfg_attr(
@@ -2340,9 +2363,10 @@ mod tests {
                 Value::Bool(false),
             ]
         );
-        let declared = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic)
-            .capabilities()
-            .metadata;
+        let declared = nervix_models::IngestorEntityCapabilities::of(IngestorEntityKind::Kafka(
+            KafkaIngestorEntity::Topic,
+        ))
+        .metadata;
         let declared_types = declared
             .fields()
             .iter()

@@ -59,14 +59,14 @@ const WRITERS: [Writer; 11] = [
     },
     Writer {
         kind: "deduplicator",
-        before: "CREATE DEDUPLICATOR node FROM incoming DEDUPLICATE ON input.id MAX TIME 10m \
-                 UNPARAMETRIZED TO out INHERIT ALL FLUSH IMMEDIATE",
+        before: "CREATE DEDUPLICATOR node FROM incoming DEDUPLICATE ON SCHEMA remembered INHERIT \
+                 id MAX TIME 10m UNPARAMETRIZED TO out INHERIT ALL FLUSH IMMEDIATE",
         after: ";",
     },
     Writer {
         kind: "reorderer",
-        before: "CREATE REORDERER node FROM incoming BY input.id MAX TIME 10s UNPARAMETRIZED TO \
-                 out INHERIT ALL FLUSH IMMEDIATE",
+        before: "CREATE REORDERER node FROM incoming BY SCHEMA ordering INHERIT id MAX TIME 10s \
+                 UNPARAMETRIZED TO out INHERIT ALL FLUSH IMMEDIATE",
         after: ";",
     },
     Writer {
@@ -77,9 +77,10 @@ const WRITERS: [Writer; 11] = [
     },
     Writer {
         kind: "correlator",
-        before: "CREATE CORRELATOR node LEFT FROM incoming RIGHT FROM settlements CORRELATE WHERE \
-                 left.id = right.id MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
-                 UNPARAMETRIZED TO out SET id = left.id FLUSH IMMEDIATE",
+        before: "CREATE CORRELATOR node LEFT FROM incoming RIGHT FROM settlements CORRELATE BY \
+                 SCHEMA id_key LEFT INHERIT id RIGHT INHERIT id MATCH EARLIEST MAX TIME 5s ON \
+                 CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO out SET id = left.id FLUSH \
+                 IMMEDIATE",
         after: ";",
     },
     Writer {

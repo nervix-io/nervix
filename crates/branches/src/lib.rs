@@ -1,12 +1,12 @@
-//! Branch lifetimes for the tasks that own them, and the branch membership an
-//! owner publishes for its observers.
+//! Branch lifetimes for the parametrizer partition that owns them.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Branch identity, incarnation assignment, activity order, TTL expiry and
-//!   LRU eviction, and the immutable branch membership one owner publishes whenever it changes.
-//! - **Depends on.** Vocabulary timestamps, the primitive publication boundary, and indexed and
-//!   persistent collections.
+//! - **Owns.** Branch identity, incarnation assignment, activity order, TTL expiry and LRU
+//!   eviction, the rule by which the state a branch keeps under its key follows the
+//!   incarnations of that key, and the rule by which a change of that state reaches it once
+//!   while the key moves between units.
+//! - **Depends on.** Vocabulary timestamps, unit and start identities, and indexed collections.
 //! - **Must not know.** What a branch holds, relays, processors, payloads, metrics,
 //!   persistence, Plexus, or control-plane transactions.
 
@@ -15,14 +15,12 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-mod membership;
+mod lifetime;
+mod moved_key;
 mod registry;
 
-pub use membership::{BranchAdmission, BranchMembership, BranchPresence, OwnedBranches};
+pub use lifetime::{BranchLifetime, PublishedLifetime, StateOpening, StateRemoval};
+pub use moved_key::{
+    ClaimOrigin, HolderCopy, KeyHold, KeyStep, KeyVisits, StateOrigin, VisitedInHolder,
+};
 pub use registry::{BranchRegistry, BranchSnapshotEntry, GetOrCreateBranch};
-
-// Counts allocations per thread, so the tests can hold admission to the allocations a membership
-// change actually needs.
-#[cfg(test)]
-#[global_allocator]
-static ALLOCATOR: alloc_count::AllocCounter = alloc_count::AllocCounter(std::alloc::System);

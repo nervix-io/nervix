@@ -31,7 +31,6 @@ mod upgrade_headers;
 #[cfg(test)]
 mod upgrade_headers_tests;
 
-use config::CLIENT_CONFIG;
 pub use config::{WebsocketsClientConfig, WebsocketsClientConfigError};
 pub use frame::WebsocketsFrameType;
 pub use outcomes::WEBSOCKETS_TLS_FAILURE;
@@ -53,20 +52,20 @@ pub const WEBSOCKETS_CONTROL_FRAME_BUDGET: Duration = Duration::from_secs(1);
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DEFAULT_CONNECT_TIMEOUT, DeadlineKey,
-        DeclaredBounds, DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
+        OmittedDeadline, WaitBound,
     },
     entity_union::connector_ingestors,
 };
 use crate::{
-    AcknowledgementConfirmation, ClientConfigEntry, ClientDeclaration, ClientName, ClientPooling,
-    ClientResourceMount, ConnectorKind, DeclaredDelivery, DeclaredQuiesce, EndpointIngestMode,
-    EndpointName, EndpointType, ExternalOutcomeDeclaration, HeaderLayout, HeaderModel,
-    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
-    IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
-    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, IntakeFlush, NodeResolverUse, OptionDeclaration, OptionForm,
-    OptionPresence, OptionValue, PositionClass, SignalingProtocolName,
+    AcknowledgementConfirmation, ClientConfigEntry, ClientConfigKey, ClientDeclaration, ClientName,
+    ClientPooling, ClientResourceMount, ConnectorKind, DEFAULT_CONNECT_TIMEOUT, DeclaredDelivery,
+    DeclaredQuiesce, EndpointIngestMode, EndpointName, EndpointType, ExternalOutcomeDeclaration,
+    HeaderLayout, HeaderModel, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration,
+    IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution,
+    IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType,
+    IngestorReference, IngestorReferenceKind, IntakeFlush, NodeResolverUse, OptionDeclaration,
+    OptionForm, OptionPresence, OptionValue, PositionClass, SignalingProtocolName,
 };
 
 #[derive(
@@ -89,7 +88,12 @@ impl<Version> CreateClientWebsockets<Version> {
     /// What every WebSockets client declares: the signaling protocol its connection may speak.
     pub const DECLARATION: ClientDeclaration = ClientDeclaration {
         pooling: ClientPooling::Unpooled,
-        config: CLIENT_CONFIG,
+        config: match crate::defined_names(ConnectorKind::Websockets)
+            .client_schema(ConnectorKind::Websockets)
+        {
+            Some(schema) => schema,
+            None => panic!("WEBSOCKETS client connector must declare a client schema"),
+        },
         options: &[OptionDeclaration {
             keywords: "WITH SIGNALING PROTOCOL",
             presence: OptionPresence::Optional { default: None },
@@ -168,7 +172,7 @@ const WEBSOCKETS_CONNECTION_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredWait {
             wait: "connection: name resolution, address attempts, TLS and the opening upgrade",
             bound: WaitBound::Key {
-                key: DeadlineKey::ConnectTimeout,
+                key: ClientConfigKey::CONNECT_TIMEOUT,
                 omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
             },
         },
@@ -180,7 +184,7 @@ const WEBSOCKETS_CONNECTION_BOUNDS: DeclaredBounds = DeclaredBounds {
             wait: "reading the next frame, including one catch-up response window after a missed \
                    client ping",
             bound: WaitBound::Key {
-                key: DeadlineKey::IdleTimeout,
+                key: ClientConfigKey::IDLE_TIMEOUT,
                 omitted: OmittedDeadline::Derived(
                     "three ping_interval_ms intervals, or 30 s without configured pings",
                 ),
@@ -260,13 +264,23 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
-            holds: "a data frame waiting for admission under RESPOND AFTER RESUME",
+            holds: "a data frame under MODE ACK waiting for its paused or restarting ingestor",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 1,
                     unit: "frame per connection",
                 },
                 overflow: BufferOverflow::CloseSession,
+            },
+        },
+        DeclaredBuffer {
+            holds: "a data frame under MODE NO ACK waiting for its restarting ingestor",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Items {
+                    count: 1,
+                    unit: "frame per connection",
+                },
+                overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
@@ -304,6 +318,10 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Clause(
                 "ACK TIMEOUT from complete frame arrival, client disconnect, or intake ending",
             ),
+        },
+        DeclaredWait {
+            wait: "a data frame under MODE NO ACK for its restarting ingestor",
+            bound: WaitBound::Clause("the ingestor's next run, or intake ending"),
         },
     ],
     driver_limits: &[],

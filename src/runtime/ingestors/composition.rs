@@ -45,7 +45,7 @@ use super::{
     IngestorConnectorStartError, IngestorStartError,
     connector::{
         BrokerIngestorInstance, BrokerIngestorPolicy, IngestorInstance, IngestorIntakePolicy,
-        IngestorStart, PacedIngestorInstance, cadence::IngestorRetryCadence,
+        IngestorStart, PacedIngestorInstance, RuntimeIngestorHost, cadence::IngestorRetryCadence,
     },
     connector_host::IngestorEntityServices,
     domain_offsets::UnitDomainOffsets,
@@ -57,11 +57,13 @@ use crate::registry::BrokerAcknowledgement;
 /// A plan supplies only what its statement decided and what is particular to its connector: the
 /// client it reads through, the services it reaches beyond the ones every connector shares, and the
 /// conversion to its connector's own plan.
-pub(super) trait IngestorComposition: Sized + Send + Sync {
+pub(super) trait IngestorComposition<Host = RuntimeIngestorHost>:
+    Sized + Send + Sync
+{
     /// The connector that serves the entity.
     type Connector: IngestorConnector;
     /// The host loop that drives the connector.
-    type Loop: IngestorLoop<Self>;
+    type Loop: IngestorLoop<Self, Host>;
     /// The client the connector reads through, as this node renders it for a unit.
     type Client: IngestorClient<Self>;
 
@@ -218,9 +220,9 @@ where
 }
 
 /// The host loop that drives the connectors of one family.
-pub(super) trait IngestorLoop<P>: Sized + Send
+pub(super) trait IngestorLoop<P, Host = RuntimeIngestorHost>: Sized + Send
 where
-    P: IngestorComposition,
+    P: IngestorComposition<Host>,
 {
     /// The loop of one unit of `plan`, as the entity of `P` declares it. Pairing a loop with an
     /// entity that declares another one fails to compile.
@@ -231,7 +233,17 @@ where
         self,
         connector: P::Connector,
         unit: &ComposedUnit<'_>,
-    ) -> error_stack::Result<Box<dyn IngestorInstance>, IngestorStartError>;
+    ) -> error_stack::Result<Box<dyn IngestorInstance<Host>>, IngestorStartError>;
+}
+
+/// Proves at compile time that a composed ingestor connector exposes the exact same declaration
+/// that the vocabulary reaches through its `ConnectorKind`.
+const fn assert_ingestor_declarations<C: IngestorConnector>() {
+    assert!(
+        C::DEFINED_NAMES.const_eq(&nervix_models::defined_names(C::KIND.connector())),
+        "composed ingestor connector declarations must match the vocabulary declaration for its \
+         connector"
+    );
 }
 
 /// The loop that reads one batch after another.
@@ -246,7 +258,9 @@ where
         const {
             assert!(
                 matches!(
-                    P::Connector::KIND.capabilities().host.drive,
+                    nervix_models::IngestorEntityCapabilities::of(P::Connector::KIND)
+                        .host
+                        .drive,
                     IngestorDrive::Reads { .. }
                 ),
                 "the broker loop runs an entity whose declared policy has the host read it"
@@ -262,7 +276,7 @@ where
     ) -> error_stack::Result<Box<dyn IngestorInstance>, IngestorStartError> {
         let policy = BrokerIngestorPolicy::new(
             unit.acknowledgement,
-            P::Connector::KIND.capabilities().position_class,
+            nervix_models::IngestorEntityCapabilities::of(P::Connector::KIND).position_class,
             unit.runtime.inner.data_plane,
         );
         Ok(Box::new(BrokerIngestorInstance { connector, policy }))
@@ -288,7 +302,10 @@ where
 {
     fn of(plan: &P) -> Self {
         let declared = const {
-            match P::Connector::KIND.capabilities().host.drive {
+            match nervix_models::IngestorEntityCapabilities::of(P::Connector::KIND)
+                .host
+                .drive
+            {
                 IngestorDrive::Polls(polls) => {
                     assert!(
                         polls.batch.most_messages(u64::MAX) > 0,
@@ -336,23 +353,24 @@ where
     }
 }
 
-/// The loop of an entity whose input this node's listeners hand to the host on each request's own
-/// path, so the loop itself reads nothing.
+/// The loop of an entity whose requests arrive through the node's listeners or client sessions.
 pub(super) struct RequestLoop;
 
-impl<P> IngestorLoop<P> for RequestLoop
+impl<P, Host: 'static> IngestorLoop<P, Host> for RequestLoop
 where
-    P: IngestorComposition,
-    P::Connector: IngestorInstance,
+    P: IngestorComposition<Host>,
+    P::Connector: IngestorInstance<Host>,
 {
     fn of(_plan: &P) -> Self {
         const {
             assert!(
                 matches!(
-                    P::Connector::KIND.capabilities().host.drive,
-                    IngestorDrive::Requests
+                    nervix_models::IngestorEntityCapabilities::of(P::Connector::KIND)
+                        .host
+                        .drive,
+                    IngestorDrive::Requests | IngestorDrive::Sessions
                 ),
-                "the request loop runs an entity whose declared policy has listeners feed it"
+                "the request loop runs an entity fed by listeners or client sessions"
             );
         }
         Self
@@ -362,7 +380,7 @@ where
         self,
         connector: P::Connector,
         _unit: &ComposedUnit<'_>,
-    ) -> error_stack::Result<Box<dyn IngestorInstance>, IngestorStartError> {
+    ) -> error_stack::Result<Box<dyn IngestorInstance<Host>>, IngestorStartError> {
         Ok(Box::new(connector))
     }
 }
@@ -371,15 +389,18 @@ impl Runtime {
     /// Composes the unit of `ingestor` that `plan` starts, and opens its connector.
     ///
     /// Nothing is registered here, so a unit that cannot start leaves nothing running behind it.
-    pub(super) async fn compose_ingestor<P>(
+    pub(super) async fn compose_ingestor<P, Host>(
         &self,
         plan: P,
         ingestor: &IngestorSpec,
-    ) -> error_stack::Result<IngestorStart, IngestorStartError>
+    ) -> error_stack::Result<IngestorStart<Host>, IngestorStartError>
     where
-        P: IngestorComposition,
+        P: IngestorComposition<Host>,
     {
-        let declared = P::Connector::KIND.capabilities();
+        const {
+            assert_ingestor_declarations::<P::Connector>();
+        }
+        let declared = nervix_models::IngestorEntityCapabilities::of(P::Connector::KIND);
         let acknowledgement = plan.acknowledgement();
         let unit = ComposedUnit {
             runtime: self,

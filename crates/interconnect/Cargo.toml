@@ -75,10 +75,13 @@ arrow-schema = { workspace = true }
 blake3 = { workspace = true }
 bolero = { workspace = true }
 faster-hex = { workspace = true }
+# The reset-stream tests expire locally reset streams on the paused clock.
+h2 = { workspace = true, features = ["tokio-time"] }
 nervix-arbitrary = { workspace = true }
 nervix-model-harness = { workspace = true }
 # The retry and redial tests advance a paused clock.
 nervix-primitives = { workspace = true, features = ["native", "test-util"] }
+nervix-relay-slicing = { workspace = true }
 rcgen = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

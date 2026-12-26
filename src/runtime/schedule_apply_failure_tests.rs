@@ -59,7 +59,7 @@ fn deduplicating_revision(domain: &DomainName) -> Arc<ExecutionRevision> {
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
                 name: named("unique_events"),
-                schema: event_schema,
+                schema: event_schema.clone(),
                 buffer: nonzero!(2usize),
                 parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
@@ -74,7 +74,7 @@ fn deduplicating_revision(domain: &DomainName) -> Arc<ExecutionRevision> {
                         max_batch_size: "1MiB".to_string(),
                     }),
                 parametrized_by: NodeParametrization::unparametrized(),
-                deduplicate_on: vec![expression("input.event_id")],
+                deduplicate_on: test_key_declaration(event_schema.as_str(), "INHERIT ALL"),
                 max_time: "10m".to_string(),
                 mode: AckMode::Attached,
                 filter_where: None,
@@ -98,6 +98,7 @@ fn swap_of(entity: NodeRef) -> EntitySwapExecution {
         gate_relays: Vec::new(),
         forced_recovery_relays: Vec::new(),
         stop_order: crate::registry::SwapStopOrder::default(),
+        state_left_behind: crate::registry::StateLeftBehind::default(),
     }
 }
 
@@ -358,7 +359,7 @@ async fn a_materialized_relay_transition_needs_the_local_cluster_node() {
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
                 name: named("latest_events"),
-                schema: event_schema,
+                schema: event_schema.clone(),
                 buffer: nonzero!(2usize),
                 parametrization: RelayParametrization::unparametrized(),
                 materialized_state: Some(MaterializedRelayState::LastByTimestamp),
@@ -704,6 +705,7 @@ async fn a_flush_change_names_the_emitter_whose_task_did_not_take_it() {
             ),
             ScheduledEmitterTask {
                 client_stop: nervix_connector::ClientReceiveStop::default(),
+                cut_report: Arc::default(),
                 commands,
                 flush_policy: watch::channel(FlushPolicy::Immediate).0,
                 stop_signal,
@@ -863,6 +865,7 @@ async fn an_emitter_swap_keeps_the_task_that_did_not_stop() {
             emitter.clone(),
             ScheduledEmitterTask {
                 client_stop: nervix_connector::ClientReceiveStop::default(),
+                cut_report: Arc::default(),
                 commands,
                 flush_policy: watch::channel(FlushPolicy::Immediate).0,
                 stop_signal,
@@ -891,7 +894,7 @@ async fn an_emitter_swap_keeps_the_task_that_did_not_stop() {
     let result = runtime
         .apply_schedule_delta(
             &revision,
-            &ExecutionDelta::EntitySwap(swap_of(emitter.node.clone())),
+            &ExecutionDelta::EntitySwap(Box::new(swap_of(emitter.node.clone()))),
         )
         .await;
     let Err(error) = result else {

@@ -19,6 +19,16 @@ pub enum AppError {
     InvalidListenerSettings,
     #[error("invalid cluster parameters")]
     InvalidClusterParameters,
+    #[error("the source of the cluster parameters stopped during startup")]
+    ClusterParameterSourceStopped,
+    #[error("failed to create the first cluster signing identity")]
+    SeedClusterIdentity,
+    #[error("failed to seed the cluster parameters")]
+    SeedClusterParameters,
+    #[error("failed to reconcile cluster membership")]
+    ReconcileMembership,
+    #[error("consensus stopped while coordinating cluster membership")]
+    MembershipConsensusStopped,
     #[error("invalid --initial-user-password")]
     InvalidInitialUserPassword,
     #[error("{parameter} is a first-bootstrap seed; use ALTER CLUSTER SET")]
@@ -123,8 +133,8 @@ pub enum AppError {
         "--web-console-tls-cert and --web-console-tls-key require --web-console-https-listen-addr"
     )]
     MissingWebConsoleHttpsListenAddress,
-    #[error("failed to open registry")]
-    OpenRegistry,
+    #[error("failed to open the node database")]
+    OpenNodeDatabase,
     #[error("failed to open resource store")]
     OpenResourceStore,
     #[error("failed to start consensus")]
@@ -170,8 +180,8 @@ pub enum AppError {
     InvalidNodeTags,
     #[error("invalid --cluster-id")]
     InvalidClusterId,
-    #[error("the gossip server stopped")]
-    GossipStopped,
+    #[error("the node stopped after a fatal failure")]
+    FatalShutdown,
     #[error("invalid database capacity settings")]
     InvalidDatabaseSettings,
     #[error("invalid DNS settings")]
@@ -208,13 +218,19 @@ pub enum AppError {
     Serve,
     #[error("failed to initialize tracing")]
     InitTracing,
-    #[error("failed to register termination signal handlers")]
-    RegisterTerminationSignals,
+    #[error("failed to register process signal handlers")]
+    RegisterProcessSignals,
     #[cfg(feature = "deloxide")]
     #[error("failed to start the diagnostic node's deadlock diagnostics")]
     StartDeadlockDiagnostics,
-    #[error("failed to start termination signal supervision")]
-    SuperviseTerminationSignals,
+    #[error("failed to start process signal supervision")]
+    SuperviseProcessSignals,
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+    #[error("failed to start process fatal shutdown supervision")]
+    SuperviseFatalShutdown,
+    #[cfg(not(any(feature = "loom", feature = "shuttle", feature = "turmoil")))]
+    #[error("failed to install the process's panic endpoint")]
+    InstallPanicEndpoint,
     #[error("the AWS-LC module this executable runs failed its verification")]
     CryptoModule,
     #[error("the task running the public listeners failed")]

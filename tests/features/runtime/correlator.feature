@@ -29,6 +29,9 @@ Feature: Relay correlation
         tenant STRING,
         audit_name STRING
       );
+        CREATE SCHEMA profile_name_key (
+        first_name STRING
+      );
         CREATE WIRE JSON SCHEMA left_profile_wire MODE STRICT (
         tenant string,
         first_name string,
@@ -103,7 +106,9 @@ Feature: Relay correlation
                   left_profile_aliases WHERE left.marker > 0
         RIGHT FROM right_profiles WHERE right.tenant = 'acme',
                    right_profile_aliases WHERE right.tenant = 'acme'
-        CORRELATE WHERE lower(left.first_name) = lower(right.first_name)
+        CORRELATE BY SCHEMA profile_name_key
+          LEFT SET first_name = lower(left.first_name)
+          RIGHT SET first_name = lower(right.first_name)
         MATCH <match_policy>
         MAX TIME 2m
         ON CORRELATION TIMEOUT DROP, DROP
@@ -111,7 +116,7 @@ Feature: Relay correlation
         TO correlated_profiles
         SET tenant = left.tenant,
           normalized_name = lower(left.first_name),
-          left_marker = left.marker,
+          left_marker = CAST(left.marker),
           surname = upper(right.surname),
           memo = NULL
         FLUSH IMMEDIATE
@@ -216,6 +221,7 @@ Feature: Relay correlation
       CREATE SCHEMA settle_payment (tenant STRING, order_id STRING, amount I64);
       CREATE SCHEMA settled_order (tenant STRING, order_id STRING, item STRING, amount I64);
       CREATE SCHEMA settle_tenant (tenant STRING);
+      CREATE SCHEMA settle_order_key (order_id STRING);
       CREATE PARAMETRIZER settle_by_tenant SCHEMA settle_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE JAQ JSON CODEC settle_order_codec TO SCHEMA settle_order
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
@@ -241,7 +247,7 @@ Feature: Relay correlation
         LEFT FROM settle_orders
         RIGHT FROM settle_payments
         ATTACHED
-        CORRELATE WHERE left.order_id = right.order_id
+        CORRELATE BY SCHEMA settle_order_key LEFT INHERIT order_id RIGHT INHERIT order_id
         MATCH EARLIEST
         MAX TIME 2s
         ON CORRELATION TIMEOUT SEND TO unpaid_orders, SEND TO unclaimed_payments

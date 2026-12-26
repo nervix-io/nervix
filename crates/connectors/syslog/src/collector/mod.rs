@@ -2,14 +2,15 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The Syslog sender a client's transport configures, DNS-backed UDP, TCP and TLS
-//!   connections opened within the client's `connect_timeout_ms`, frame writes bounded by its
-//!   `timeout_ms`, RFC 6587 stream framing, the payload limits each transport enforces, and which
-//!   frames of a write a broken TCP or TLS connection leaves lost in flight.
-//! - **Depends on.** The connector contract, this crate's shared client configuration,
-//!   the node resolver, `error-stack`, Tokio, `rustls` and `tokio-rustls`.
-//! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
-//!   connector implementation.
+//! - **Owns.** Reading a collector's configuration at `open` and setting up its UDP, TCP or TLS
+//!   sender at `resume` within `connect_timeout_ms`. It owns RFC 6587 framing, the payload bounds,
+//!   writes bounded by `timeout_ms`, and the frames a broken stream leaves lost in flight.
+//! - **Depends on.** The emitter contract and its DNS and TLS host services, typed vocabulary
+//!   configuration, this crate's TLS configuration, `nervix-dns`, `nervix-primitives`, `bytes`,
+//!   `tokio` I/O traits, `rustls-pki-types`, `tokio-rustls`, `arch-into`, `async-trait`,
+//!   `error-stack`, `meticulous` and `thiserror`.
+//! - **Must not know.** Host retry policy, runtime batches, relays, branches, schedules, registry
+//!   state, or another connector implementation.
 
 #![cfg_attr(
     nervix_lint,
@@ -32,18 +33,23 @@
     )
 )]
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
 
 use arch_into::ArchInto as _;
 use async_trait::async_trait;
 use bytes::Buf as _;
-use error_stack::{Report, ResultExt as _};
+use error_stack::{Context, Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle,
-    EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError,
-    EmitterWriteResult, PerRecordOutcome, RecordEmitter, RejectedEmitterMember,
+    ClientConfigReader, ConfiguredDeadline, ConnectorDeclarations, ConnectorDefinedNames,
+    EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterOpenError,
+    EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError, EmitterWriteResult,
+    PerRecordOutcome, RecordEmitter, RejectedEmitterMember,
 };
+use nervix_connector_syslog_declarations as syslog_decl;
 use nervix_dns::{DnsResolver, LookupShare, OperationBudget};
 use nervix_models::{
     ClientConfigEntry, SYSLOG_FRAME_LIMITS, SyslogCollectorClient, SyslogCollectorTransport,
@@ -59,8 +65,6 @@ use tokio::io::AsyncWriteExt;
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use crate::config::{SyslogConfigError, tls_client_config};
-
-const SYSLOG: &str = "syslog";
 
 /// What one Syslog emitter sends through: the entries its client declares its transport with.
 ///
@@ -112,6 +116,44 @@ enum FrameTransfer {
     /// that connection before it may or may not have reached the server, and so may this one once
     /// the socket accepted any byte of it.
     Stream { partly_written: bool },
+}
+
+/// Why one address of the collector's server took no connection.
+///
+/// The failure names its address, because a host can resolve to several and each fails for a
+/// reason of its own.
+#[derive(Debug, Error)]
+enum AddressAttemptFailure {
+    /// The address refused the connection, or the connection broke while it opened. A TLS
+    /// handshake that failed is one of these: its I/O error holds the error of rustls.
+    #[error("{address}: {failure}")]
+    Failed {
+        address: SocketAddr,
+        failure: std::io::Error,
+    },
+    /// The address opened no connection, a TLS client's handshake included, within its share of the
+    /// client's `connect_timeout_ms`.
+    #[error("{address}: no connection within {share:?}")]
+    Silent {
+        address: SocketAddr,
+        share: Duration,
+    },
+}
+
+/// The step a frame's write failed at. The error the socket answered the step with stays beneath
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+enum SyslogWriteError {
+    #[error("failed to send the datagram")]
+    Send,
+    /// A server reads a datagram as one whole frame, so one the socket took in part carries another
+    /// frame than the record's.
+    #[error("the UDP socket accepted {accepted} of {size} bytes")]
+    ShortDatagram { accepted: usize, size: usize },
+    #[error("failed to write the frame")]
+    Write,
+    #[error("failed to flush the frame")]
+    Flush,
 }
 
 /// One frame a stream connection carries: the RFC 6587 framing the client's `framing` wraps the
@@ -189,35 +231,22 @@ impl SyslogCollectorEmitter {
     ) -> EmitterStartResult<Self> {
         // A node without its resolver cannot open the emitter at all, so that is reported before
         // anything its configuration says.
-        let dns = host
-            .dns()
-            .change_context(EmitterOpenError::Initialize { connector: SYSLOG })?;
+        let dns = host.dns().change_context(EmitterOpenError::Initialize {
+            connector: Self::connector_name(),
+        })?;
         let tls_policy = host.tls_policy();
+        let reader =
+            ClientConfigReader::for_connector::<syslog_decl::SyslogDeclarations>(&config.config);
         let client = Self::client_config(&config.config)?;
-        let connect_timeout = Self::connect_timeout(&config.config)?;
-        let write_timeout = Self::write_timeout(&config.config)?;
+        let connect_timeout = Self::connect_timeout(reader)?;
+        let write_timeout = Self::write_timeout(reader)?;
         let tls = if client.transport == SyslogCollectorTransport::Tls {
-            let server_name = client.target.host();
-            let name = match ServerName::try_from(server_name.clone()) {
-                Ok(name) => name,
-                Err(error) => {
-                    let description = format!(
-                        "invalid Syslog client config key 'addr' TLS server name '{server_name}': \
-                         {error}"
-                    );
-                    return Err(Report::new(error)
-                        .change_context(EmitterOpenError::InvalidConfiguration {
-                            connector: SYSLOG,
-                        })
-                        .attach_printable(description));
-                }
-            };
-            Some((
-                TlsConnector::from(
-                    tls_client_config(&config.config, &tls_policy).map_err(Self::config_error)?,
-                ),
-                name,
-            ))
+            let host = client.target.host();
+            let name = ServerName::try_from(host.clone())
+                .change_context_lazy(|| SyslogConfigError::ServerName { name: host })
+                .map_err(Self::config_error)?;
+            let tls_client = tls_client_config(reader, &tls_policy).map_err(Self::config_error)?;
+            Some((TlsConnector::from(tls_client), name))
         } else {
             None
         };
@@ -232,46 +261,47 @@ impl SyslogCollectorEmitter {
     }
 
     /// The deadline the client's `connect_timeout_ms` sets on opening the emitter's connection.
-    fn connect_timeout(config: &[ClientConfigEntry]) -> EmitterStartResult<ConfiguredDeadline> {
-        ConfiguredDeadline::connect(config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: SYSLOG })
+    fn connect_timeout(reader: ClientConfigReader<'_>) -> EmitterStartResult<ConfiguredDeadline> {
+        ConfiguredDeadline::connect(reader).change_context(EmitterOpenError::InvalidConfiguration {
+            connector: Self::connector_name(),
+        })
     }
 
     /// The deadline the client's `timeout_ms` sets on writing and flushing each frame, where it
     /// sets one.
     fn write_timeout(
-        config: &[ClientConfigEntry],
+        reader: ClientConfigReader<'_>,
     ) -> EmitterStartResult<Option<ConfiguredDeadline>> {
-        ConfiguredDeadline::timeout(config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: SYSLOG })
+        ConfiguredDeadline::timeout(reader).change_context(EmitterOpenError::InvalidConfiguration {
+            connector: Self::connector_name(),
+        })
     }
 
-    /// Why no connection was opened, with each address attempt's failure. When the attempts ran
-    /// out of the client's `connect_timeout_ms`, the failure names it beneath the emitter's, and its
-    /// message is attached last, so it leads the report the emitter shows.
+    /// Why no address of the server took a connection. The client's `connect_timeout_ms` is the
+    /// cause once the attempts ran out of it, and the last attempt's failure otherwise. The other
+    /// attempts stay attached to that cause in the order they were made.
     fn unconnected(
         budget: &OperationBudget,
         connect_timeout: ConfiguredDeadline,
         step: &'static str,
-        failures: Vec<String>,
+        mut attempts: Vec<AddressAttemptFailure>,
     ) -> Report<EmitterOpenError> {
-        let initialize = EmitterOpenError::Initialize { connector: SYSLOG };
-        let elapsed = if budget.remaining().is_zero() {
-            Some(connect_timeout.elapsed(step))
-        } else {
-            None
-        };
-        let mut report = match elapsed {
-            Some(elapsed) => Report::new(elapsed).change_context(initialize),
-            None => Report::new(initialize),
-        };
-        for failure in failures {
-            report = report.attach_printable(failure);
+        if budget.remaining().is_zero() {
+            let elapsed = Report::new(connect_timeout.elapsed(step));
+            return Self::start_error(Self::beside(elapsed, attempts));
         }
-        if let Some(elapsed) = elapsed {
-            report = report.attach_printable(elapsed.to_string());
+        let last = attempts
+            .pop()
+            .assured("a lookup answers at least one address, and every address tried here failed");
+        Self::start_error(Self::beside(Report::new(last), attempts))
+    }
+
+    /// `cause` with the failures of the other `attempts` attached.
+    fn beside<C>(mut cause: Report<C>, attempts: Vec<AddressAttemptFailure>) -> Report<C> {
+        for attempt in attempts {
+            cause = cause.attach_printable(attempt);
         }
-        report
+        cause
     }
 
     /// The Syslog transport a resolved client configuration declares.
@@ -289,20 +319,10 @@ impl SyslogCollectorEmitter {
     ) -> EmitterStartResult<SyslogSender> {
         let budget = OperationBudget::start(connect_timeout.bound(), LookupShare::Whole);
         let server_name = client.target.host();
-        let addresses = {
-            let mapping_input = dns
-                .resolve(&server_name, client.target.port(), budget.lookup())
-                .await;
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err({
-                    let reason = error.current_context().to_string();
-                    error
-                        .change_context(EmitterOpenError::Initialize { connector: SYSLOG })
-                        .attach_printable(reason)
-                }),
-            }
-        }?;
+        let addresses = dns
+            .resolve(&server_name, client.target.port(), budget.lookup())
+            .await
+            .map_err(Self::start_error)?;
         match client.transport {
             SyslogCollectorTransport::Udp => {
                 let mut failures = Vec::new();
@@ -335,11 +355,14 @@ impl SyslogCollectorEmitter {
                                 peer: attempt.address,
                             });
                         }
-                        Ok(Err(error)) => failures.push(format!("{}: {error}", attempt.address)),
-                        Err(_) => failures.push(format!(
-                            "{}: no UDP setup within {:?}",
-                            attempt.address, attempt.budget
-                        )),
+                        Ok(Err(failure)) => failures.push(AddressAttemptFailure::Failed {
+                            address: attempt.address,
+                            failure,
+                        }),
+                        Err(_) => failures.push(AddressAttemptFailure::Silent {
+                            address: attempt.address,
+                            share: attempt.budget,
+                        }),
                     }
                 }
                 Err(Self::unconnected(
@@ -353,22 +376,26 @@ impl SyslogCollectorEmitter {
                 let mut failures = Vec::new();
                 for attempt in budget.attempts(&addresses) {
                     nervix_primitives::task::consume_budget().await;
-                    let stream = nervix_primitives::declare_timer!(
+                    let connected = nervix_primitives::declare_timer!(
                         deadline,
                         "Bounds the wait by the operation's deadline",
-                        timeout(attempt.budget, TcpStream::connect(attempt.address))
+                        timeout(attempt.budget, async {
+                            let stream = TcpStream::connect(attempt.address).await?;
+                            stream.set_nodelay(true)?;
+                            Ok::<TcpStream, std::io::Error>(stream)
+                        })
                     )
                     .await;
-                    match stream {
-                        Ok(Ok(stream)) => {
-                            stream.set_nodelay(true).map_err(Self::start_error)?;
-                            return Ok(SyslogSender::Tcp { stream, framing });
-                        }
-                        Ok(Err(error)) => failures.push(format!("{}: {error}", attempt.address)),
-                        Err(_) => failures.push(format!(
-                            "{}: no connection within {:?}",
-                            attempt.address, attempt.budget
-                        )),
+                    match connected {
+                        Ok(Ok(stream)) => return Ok(SyslogSender::Tcp { stream, framing }),
+                        Ok(Err(failure)) => failures.push(AddressAttemptFailure::Failed {
+                            address: attempt.address,
+                            failure,
+                        }),
+                        Err(_) => failures.push(AddressAttemptFailure::Silent {
+                            address: attempt.address,
+                            share: attempt.budget,
+                        }),
                     }
                 }
                 Err(Self::unconnected(
@@ -397,11 +424,14 @@ impl SyslogCollectorEmitter {
                     .await;
                     match connected {
                         Ok(Ok(stream)) => return Ok(SyslogSender::Tls(Box::new(stream))),
-                        Ok(Err(error)) => failures.push(format!("{}: {error}", attempt.address)),
-                        Err(_) => failures.push(format!(
-                            "{}: no TLS connection within {:?}",
-                            attempt.address, attempt.budget
-                        )),
+                        Ok(Err(failure)) => failures.push(AddressAttemptFailure::Failed {
+                            address: attempt.address,
+                            failure,
+                        }),
+                        Err(_) => failures.push(AddressAttemptFailure::Silent {
+                            address: attempt.address,
+                            share: attempt.budget,
+                        }),
                     }
                 }
                 Err(Self::unconnected(
@@ -463,7 +493,9 @@ impl SyslogCollectorEmitter {
     async fn publish_payload(&mut self, payload: &[u8]) -> Result<(), FrameWriteFailure> {
         let Some(mut sender) = self.sender.take() else {
             return Err(FrameWriteFailure {
-                error: Report::new(EmitterWriteError::NotInitialized { connector: SYSLOG }),
+                error: Report::new(EmitterWriteError::NotInitialized {
+                    connector: Self::connector_name(),
+                }),
                 transfer: FrameTransfer::Separate,
             });
         };
@@ -520,10 +552,10 @@ impl SyslogCollectorEmitter {
     /// `write`, failed once it has taken longer than the client's `timeout_ms` where it sets one.
     async fn bounded(
         &self,
-        write: impl std::future::Future<Output = EmitterWriteResult<()>>,
+        write: impl std::future::Future<Output = error_stack::Result<(), SyslogWriteError>>,
     ) -> EmitterWriteResult<()> {
         let Some(deadline) = self.write_timeout else {
-            return write.await;
+            return write.await.map_err(Self::publish_error);
         };
         match nervix_primitives::declare_timer!(
             deadline,
@@ -532,19 +564,12 @@ impl SyslogCollectorEmitter {
         )
         .await
         {
-            Ok(written) => written,
-            Err(_) => Err(Self::write_elapsed(deadline)),
+            Ok(written) => written.map_err(Self::publish_error),
+            Err(_) => {
+                let elapsed = deadline.elapsed("writing a frame to the Syslog server");
+                Err(Self::publish_error(Report::new(elapsed)))
+            }
         }
-    }
-
-    /// The failure of a frame write that ran out of the client's `timeout_ms`, with the elapsed
-    /// deadline beneath it. Its message is attached last, so it leads the report the emitter shows.
-    fn write_elapsed(deadline: ConfiguredDeadline) -> Report<EmitterWriteError> {
-        let elapsed = deadline.elapsed("writing a frame to the Syslog server");
-        let message = elapsed.to_string();
-        Report::new(elapsed)
-            .change_context(EmitterWriteError::Publish { connector: SYSLOG })
-            .attach_printable(message)
     }
 
     async fn write_datagram(
@@ -553,12 +578,12 @@ impl SyslogCollectorEmitter {
         send: impl std::future::Future<Output = std::io::Result<usize>>,
     ) -> Result<(), FrameWriteFailure> {
         self.bounded(async {
-            let written = send.await.map_err(Self::publish_error)?;
-            if written != payload.len() {
-                return Err(Self::publish_error(format!(
-                    "Syslog UDP socket accepted {written} of {} bytes",
-                    payload.len()
-                )));
+            let accepted = send.await.change_context(SyslogWriteError::Send)?;
+            if accepted != payload.len() {
+                return Err(Report::new(SyslogWriteError::ShortDatagram {
+                    accepted,
+                    size: payload.len(),
+                }));
             }
             Ok(())
         })
@@ -569,36 +594,53 @@ impl SyslogCollectorEmitter {
         })
     }
 
-    fn config_error(error: Report<crate::config::SyslogConfigError>) -> Report<EmitterOpenError> {
-        // A configuration value that does not parse keeps its parser's error as the frame beneath
-        // it, so the reason is the whole chain.
-        let reason = format!("{error:#}");
-        error
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: SYSLOG })
-            .attach_printable(reason)
+    /// A client configuration that makes no collector, which only an operator repairs.
+    fn config_error(failure: Report<SyslogConfigError>) -> Report<EmitterOpenError> {
+        Self::reported(
+            failure,
+            EmitterOpenError::InvalidConfiguration {
+                connector: Self::connector_name(),
+            },
+        )
     }
 
-    fn start_error(error: std::io::Error) -> Report<EmitterOpenError> {
-        let description = error.to_string();
-        Report::new(error)
-            .change_context(EmitterOpenError::Initialize { connector: SYSLOG })
-            .attach_printable(description)
+    /// A connection that did not open, which the host tries again.
+    fn start_error<C: Context>(failure: Report<C>) -> Report<EmitterOpenError> {
+        Self::reported(
+            failure,
+            EmitterOpenError::Initialize {
+                connector: Self::connector_name(),
+            },
+        )
     }
 
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "the generic external writer and driver error formatter own \
-                                   their effects; local callbacks remain analyzed")
-    )]
-    fn publish_error(error: impl std::fmt::Display) -> Report<EmitterWriteError> {
-        Report::new(EmitterWriteError::Publish { connector: SYSLOG })
-            .attach_printable(error.to_string())
+    /// A frame that was not written whole, which the host settles by the emitter's statement.
+    fn publish_error<C: Context>(failure: Report<C>) -> Report<EmitterWriteError> {
+        Self::reported(
+            failure,
+            EmitterWriteError::Publish {
+                connector: Self::connector_name(),
+            },
+        )
+    }
+
+    /// `failure` beneath `outcome`, the contract's failure its host acts on. The host shows the
+    /// message attached last, so that is the chain of `failure`: what failed, and then its cause.
+    fn reported<C: Context, O: Context>(failure: Report<C>, outcome: O) -> Report<O> {
+        let message = format!("{failure:#}");
+        failure.change_context(outcome).attach_printable(message)
     }
 }
 
 impl SyslogCollectorEmitter {
     pub const KIND: nervix_models::EmitterEntityKind =
         nervix_models::EmitterEntityKind::Syslog(nervix_models::SyslogEmitterEntity::Collector);
+
+    /// The one name every failure of this emitter carries, as the vocabulary displays the
+    /// connector of its entity.
+    fn connector_name() -> &'static str {
+        Self::KIND.connector().keyword()
+    }
 }
 
 #[async_trait]
@@ -625,7 +667,7 @@ impl EmitterLifecycle for SyslogCollectorEmitter {
                     Self::connect(&self.client, &self.tls, self.connect_timeout, &self.dns)
                         .await
                         .change_context(nervix_connector::EmitterLifecycleError::Resume {
-                            connector: SYSLOG,
+                            connector: Self::connector_name(),
                         })?,
                 );
             }
@@ -691,8 +733,7 @@ impl RecordEmitter for SyslogCollectorEmitter {
 #[cfg_attr(
     nervix_lint,
     nervix::dispatch(
-        reason = "the generic external writer and driver error formatter own their effects; local \
-                  callbacks remain analyzed"
+        reason = "the generic external writer owns its effects; local callbacks remain analyzed"
     )
 )]
 /// Writes every byte of a frame `unwritten` holds and flushes the stream. Each byte the socket
@@ -701,15 +742,16 @@ impl RecordEmitter for SyslogCollectorEmitter {
 async fn write_stream_frame(
     stream: &mut (impl tokio::io::AsyncWrite + Unpin),
     unwritten: &mut impl bytes::Buf,
-) -> EmitterWriteResult<()> {
+) -> error_stack::Result<(), SyslogWriteError> {
     stream
         .write_all_buf(unwritten)
         .await
-        .map_err(SyslogCollectorEmitter::publish_error)?;
-    stream
-        .flush()
-        .await
-        .map_err(SyslogCollectorEmitter::publish_error)
+        .change_context(SyslogWriteError::Write)?;
+    stream.flush().await.change_context(SyslogWriteError::Flush)
+}
+
+impl ConnectorDeclarations for SyslogCollectorEmitter {
+    const DEFINED_NAMES: ConnectorDefinedNames = syslog_decl::SyslogDeclarations::DEFINED_NAMES;
 }
 
 impl nervix_connector::EmitterConnector for SyslogCollectorEmitter {
@@ -721,23 +763,32 @@ impl nervix_connector::EmitterConnector for SyslogCollectorEmitter {
 }
 
 #[cfg(all(test, not(feature = "turmoil")))]
+mod failure_tests;
+#[cfg(all(test, not(feature = "turmoil")))]
+mod framing_tests;
+#[cfg(all(test, not(feature = "turmoil")))]
+mod publish_tests;
+
+#[cfg(all(test, not(feature = "turmoil")))]
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::{net::Ipv6Addr, time::Duration};
+    use std::{net::Ipv6Addr, path::PathBuf};
 
     use error_stack::{AttachmentKind, FrameKind};
     use meticulous::ResultExt as _;
-    use nervix_connector::DeadlineElapsed;
+    use nervix_connector::{ClientConfigKey, DeadlineElapsed};
     use nervix_dns::{DnsConfiguration, NameServers};
-    use nervix_models::{ClientConfigSchemaError, DeadlineKey};
+    use nervix_models::{ClientConfigSchemaError, SyslogListenerTls};
     use nervix_test_environment::dns_authority::{DnsAnswer, DnsAuthority};
     use tempfile::TempDir;
     use tokio::io::AsyncReadExt as _;
+    use tokio_rustls::TlsAcceptor;
 
     use super::*;
+    use crate::config::tls_server_config;
 
     #[test]
     fn startup_keeps_the_typed_syslog_configuration_failure() {
@@ -749,9 +800,15 @@ mod tests {
             report.downcast_ref::<ClientConfigSchemaError>(),
             Some(&ClientConfigSchemaError::MissingRequired { key: "addr" })
         );
+        // The refusal names the connector as the vocabulary spells it, as every connector does.
+        let syslog = nervix_models::ConnectorKind::Syslog.keyword();
         assert_eq!(
             report.current_context(),
-            &EmitterOpenError::InvalidConfiguration { connector: SYSLOG }
+            &EmitterOpenError::InvalidConfiguration { connector: syslog }
+        );
+        assert_eq!(
+            report.current_context().to_string(),
+            format!("invalid {syslog} emitter configuration")
         );
     }
 
@@ -777,7 +834,7 @@ mod tests {
         assert_eq!(
             descriptions,
             [
-                "invalid Syslog client configuration: invalid client config key 'addr': expected \
+                "invalid SYSLOG client configuration: invalid client config key 'addr': expected \
                  host:port: the address does not parse: invalid port number"
             ]
         );
@@ -816,7 +873,7 @@ mod tests {
         }
     }
 
-    async fn udp_connector() -> SyslogCollectorEmitter {
+    pub(super) async fn udp_connector() -> SyslogCollectorEmitter {
         let receiver = UdpSocket::bind("127.0.0.1:0")
             .await
             .expect("test UDP receiver must bind");
@@ -849,14 +906,14 @@ mod tests {
         (connector, listener)
     }
 
-    struct DnsFixture {
-        authority: DnsAuthority,
-        resolver: DnsResolver,
+    pub(super) struct DnsFixture {
+        pub(super) authority: DnsAuthority,
+        pub(super) resolver: DnsResolver,
         _files: TempDir,
     }
 
     impl DnsFixture {
-        async fn start(hosts: &str) -> Self {
+        pub(super) async fn start(hosts: &str) -> Self {
             let authority = DnsAuthority::start_on_loopback()
                 .await
                 .assured("a loopback UDP port is available");
@@ -887,9 +944,61 @@ mod tests {
         }
     }
 
+    /// A TLS server for `127.0.0.1` whose certificate only a client that names it trusts.
+    pub(super) struct SelfSignedServer {
+        pub(super) acceptor: TlsAcceptor,
+        /// The PEM file of its certificate, for a client's `tls_ca_file`.
+        pub(super) certificate: PathBuf,
+        _files: TempDir,
+    }
+
+    impl SelfSignedServer {
+        pub(super) fn generate() -> Self {
+            let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])
+                .assured("a self-signed identity for a fixed address can be generated");
+            let files = TempDir::new().assured("a temporary directory opens");
+            let certificate = files.path().join("server.crt");
+            let key = files.path().join("server.key");
+            std::fs::write(&certificate, identity.cert.pem())
+                .assured("the certificate is writable");
+            std::fs::write(&key, identity.key_pair.serialize_pem()).assured("the key is writable");
+            let config = tls_server_config(
+                &SyslogListenerTls {
+                    cert_file: certificate.clone(),
+                    key_file: key,
+                    client_ca_file: None,
+                },
+                &Default::default(),
+            )
+            .assured("a generated identity serves");
+            Self {
+                acceptor: TlsAcceptor::from(config),
+                certificate,
+                _files: files,
+            }
+        }
+    }
+
+    /// A client's entries as its declaration renders them.
+    pub(super) fn entries(pairs: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
+        let mut entries = Vec::with_capacity(pairs.len());
+        for (key, value) in pairs {
+            entries.push(ClientConfigEntry {
+                key: (*key).to_string(),
+                value: (*value).to_string(),
+            });
+        }
+        entries
+    }
+
+    fn reader(entries: &[ClientConfigEntry]) -> ClientConfigReader<'_> {
+        ClientConfigReader::for_connector::<syslog_decl::SyslogDeclarations>(entries)
+    }
+
     /// The deadline an emitter's client that leaves `connect_timeout_ms` out connects within.
     fn default_connect_timeout() -> ConfiguredDeadline {
-        ConfiguredDeadline::connect(&[]).assured("a client without the key takes the default")
+        ConfiguredDeadline::connect(reader(&[]))
+            .assured("a client without the key takes the default")
     }
 
     fn endpoint_config(protocol: &str, addr: &str) -> SyslogCollectorClient {
@@ -1037,7 +1146,9 @@ mod tests {
         // The failure is the node's, not the configuration's, so the host opens the emitter again.
         assert_eq!(
             *error.current_context(),
-            EmitterOpenError::Initialize { connector: SYSLOG }
+            EmitterOpenError::Initialize {
+                connector: SyslogCollectorEmitter::connector_name()
+            }
         );
         assert_eq!(
             error.downcast_ref::<nervix_connector::HostServiceError>(),
@@ -1107,10 +1218,12 @@ mod tests {
         .await
         .err()
         .assured("the fixture name has no address");
-        assert!(matches!(
+        assert_eq!(
             failure.current_context(),
-            EmitterOpenError::Initialize { connector: SYSLOG }
-        ));
+            &EmitterOpenError::Initialize {
+                connector: SyslogCollectorEmitter::connector_name()
+            }
+        );
         assert!(format!("{failure:?}").contains("the name does not exist"));
     }
 
@@ -1143,11 +1256,12 @@ mod tests {
         ];
         let config =
             SyslogCollectorClient::read(&entries).assured("the test endpoint is a valid client");
-        let connect_timeout =
-            SyslogCollectorEmitter::connect_timeout(&entries).assured("200 ms is a valid deadline");
+        let connect_timeout = SyslogCollectorEmitter::connect_timeout(reader(&entries))
+            .assured("200 ms is a valid deadline");
         let tls = Some((
             TlsConnector::from(
-                tls_client_config(&entries, &Default::default()).assured("fixture TLS prepares"),
+                tls_client_config(reader(&entries), &Default::default())
+                    .assured("fixture TLS prepares"),
             ),
             ServerName::try_from(config.target.host()).assured("fixture server name is valid"),
         ));
@@ -1159,15 +1273,17 @@ mod tests {
         .assured("connect_timeout_ms bounds the connection")
         .err()
         .assured("a server that never answers cannot be connected");
-        assert!(matches!(
+        assert_eq!(
             failure.current_context(),
-            EmitterOpenError::Initialize { connector: SYSLOG }
-        ));
+            &EmitterOpenError::Initialize {
+                connector: SyslogCollectorEmitter::connector_name()
+            }
+        );
         let elapsed = failure
             .frames()
             .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
             .assured("the elapsed deadline stays beneath the start failure");
-        assert_eq!(elapsed.key, DeadlineKey::ConnectTimeout);
+        assert_eq!(elapsed.key, &ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(200));
         assert!(format!("{failure:#}").contains("within connect_timeout_ms 200ms"));
         // The emitter shows the last message an emitter attached, and the deadline leads.
@@ -1184,7 +1300,9 @@ mod tests {
     }
 
     /// Opens a collector for `config` as its host does, on a node with a resolver.
-    async fn opened(config: Vec<ClientConfigEntry>) -> EmitterStartResult<SyslogCollectorEmitter> {
+    pub(super) async fn opened(
+        config: Vec<ClientConfigEntry>,
+    ) -> EmitterStartResult<SyslogCollectorEmitter> {
         let fixture = DnsFixture::start("").await;
         let host = nervix_connector_fake::FakeEmitterHost::default()
             .with_dns(fixture.resolver.clone())
@@ -1218,11 +1336,11 @@ mod tests {
                     .await
                     .err()
                     .assured("an invalid deadline fails the open");
-                assert!(
-                    matches!(
-                        failure.current_context(),
-                        EmitterOpenError::InvalidConfiguration { connector: SYSLOG }
-                    ),
+                assert_eq!(
+                    failure.current_context(),
+                    &EmitterOpenError::InvalidConfiguration {
+                        connector: SyslogCollectorEmitter::connector_name()
+                    },
                     "{key} {value:?}: {failure:?}"
                 );
             }
@@ -1263,7 +1381,9 @@ mod tests {
             .assured("an unreadable trust root fails the open");
         assert_eq!(
             failure.current_context(),
-            &EmitterOpenError::InvalidConfiguration { connector: SYSLOG }
+            &EmitterOpenError::InvalidConfiguration {
+                connector: SyslogCollectorEmitter::connector_name()
+            }
         );
     }
 
@@ -1290,12 +1410,13 @@ mod tests {
             .assured("the listener accepts connections");
         // The server accepts the connection and never reads from it.
         let (_unread, _) = server.accept().await.assured("the connection arrives");
-        let write_timeout = ConfiguredDeadline::timeout(&[ClientConfigEntry {
+        let timeout_entries = [ClientConfigEntry {
             key: "timeout_ms".to_string(),
             value: "2000".to_string(),
-        }])
-        .assured("two seconds is a valid deadline")
-        .assured("the entry sets timeout_ms");
+        }];
+        let write_timeout = ConfiguredDeadline::timeout(reader(&timeout_entries))
+            .assured("two seconds is a valid deadline")
+            .assured("the entry sets timeout_ms");
         let mut connector = sender_fixture(
             SyslogSender::Tcp {
                 stream,
@@ -1323,15 +1444,17 @@ mod tests {
                 partly_written: true
             }
         );
-        assert!(matches!(
+        assert_eq!(
             failure.current_context(),
-            EmitterWriteError::Publish { connector: SYSLOG }
-        ));
+            &EmitterWriteError::Publish {
+                connector: SyslogCollectorEmitter::connector_name()
+            }
+        );
         let elapsed = failure
             .frames()
             .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
             .assured("the elapsed deadline stays beneath the publish failure");
-        assert_eq!(elapsed.key, DeadlineKey::Timeout);
+        assert_eq!(elapsed.key, &ClientConfigKey::TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_secs(2));
         // The emitter shows the last message an emitter attached, and the deadline leads.
         let leading = failure
@@ -1370,12 +1493,13 @@ mod tests {
             .assured("the listener accepts connections");
         // The server accepts the connection and never reads from it.
         let (_unread, _) = server.accept().await.assured("the connection arrives");
-        let write_timeout = ConfiguredDeadline::timeout(&[ClientConfigEntry {
+        let timeout_entries = [ClientConfigEntry {
             key: "timeout_ms".to_string(),
             value: "2000".to_string(),
-        }])
-        .assured("two seconds is a valid deadline")
-        .assured("the entry sets timeout_ms");
+        }];
+        let write_timeout = ConfiguredDeadline::timeout(reader(&timeout_entries))
+            .assured("two seconds is a valid deadline")
+            .assured("the entry sets timeout_ms");
         let mut connector = sender_fixture(
             SyslogSender::Tcp {
                 stream,
@@ -1464,9 +1588,9 @@ mod tests {
 
     /// A stream that takes `accepted` bytes and then refuses every write, and whose flush fails
     /// unless `flushes`.
-    struct BreakingWriter {
-        accepted: usize,
-        flushes: bool,
+    pub(super) struct BreakingWriter {
+        pub(super) accepted: usize,
+        pub(super) flushes: bool,
     }
 
     impl tokio::io::AsyncWrite for BreakingWriter {
@@ -1557,12 +1681,13 @@ mod tests {
             .await
             .assured("the listener accepts connections");
         let (mut server, _) = listener.accept().await.assured("the connection arrives");
-        let write_timeout = ConfiguredDeadline::timeout(&[ClientConfigEntry {
+        let timeout_entries = [ClientConfigEntry {
             key: "timeout_ms".to_string(),
             value: "30000".to_string(),
-        }])
-        .assured("thirty seconds is a valid deadline")
-        .assured("the entry sets timeout_ms");
+        }];
+        let write_timeout = ConfiguredDeadline::timeout(reader(&timeout_entries))
+            .assured("thirty seconds is a valid deadline")
+            .assured("the entry sets timeout_ms");
         let mut connector = sender_fixture(
             SyslogSender::Tcp {
                 stream,

@@ -15,6 +15,10 @@ every option `nervix-server` accepts. Every setting option has an environment va
 `NERVIX_NODE_CPU_COUNT` for `--node-cpu-count`. Each name starts with the service or operation it
 configures, as [Option Names](node-settings.md#option-names) describes.
 
+Membership reconciliation runs when an admission input changes, so there is no periodic membership
+work to size on an idle cluster. Gossip keeps its own configured round for peer discovery and for
+carrying admission verdicts and cluster parameters.
+
 Resource replication has no idle polling rate to size. A node checks for a missing copy when the
 catalog, source availability or leadership changes. Only a copy whose fetch or local installation
 failed is retried on `--control-plane-resource-replication-retry-interval`, which defaults to one
@@ -23,11 +27,10 @@ work; changing the interval changes their retry pace, not the work of healthy co
 
 The leader's maintenance, archive retention and restore staging maintenance have no polling rate
 either: each runs when what it reads changes and at the exact instant something it keeps becomes
-due. A failed registry synchronization after a leadership change is retried on
-`--control-plane-leadership-sync-retry`, 250 milliseconds by default. A restore staging round that
-finds no room for its working set in the `bulk` memory class is skipped and retried on
-`--control-plane-restore-staging-memory-retry-interval`, one second by default; a larger `bulk`
-class makes such skips rarer, and the interval changes only how soon a skipped round runs again.
+due. A restore staging round that finds no room for its working set in the `bulk` memory class is
+skipped and retried on `--control-plane-restore-staging-memory-retry-interval`, one second by
+default; a larger `bulk` class makes such skips rarer, and the interval changes only how soon a
+skipped round runs again.
 
 ## The Two Inputs
 
@@ -47,9 +50,9 @@ quantity such as `3GiB`. An override changes only what the node sizes itself fro
 announces. It limits nothing: the container's own limits still apply to the process. Set one when
 the detected value is not the capacity the node should be sized and placed for.
 
-A value the operating system does not report is unknown. Derivation then counts one CPU, and uses
-the fixed defaults below for every memory budget. A node with unknown memory checks no budget
-against memory, and runs no memory-pressure supervisor unless both watermarks are given.
+A CPU count the operating system does not report is unknown, and derivation then counts one CPU. A
+node whose memory the operating system does not report refuses to start unless `--node-memory-limit`
+names it.
 
 Both values are part of the capability claim the node commits for every run.
 `DESCRIBE CLUSTER` shows them as `node-cpu-count=` and `memory-bytes=`, or `unknown`, and
@@ -172,8 +175,9 @@ encoded limit and the relay batch bound must each carry one frame of a producer 
 forwarded between nodes, at least 144 bytes, or the node refuses to start
 ([The Startup Preflight](node-settings.md#the-startup-preflight)). The watermarks
 are given together or not at all, the low one below the high one, and the high one within known memory; an explicit pair keeps its exact values.
-They govern the bytes the node's allocator reports allocated, pausing every ingestor at the high
-watermark until allocation falls to the low one, and reserve nothing.
+They govern the bytes the node's allocator reports allocated, the models its inferencers loaded and
+the memory of the server's other C libraries included, pausing every ingestor at the high watermark
+until allocation falls to the low one, and reserve nothing.
 [Execution Capabilities](node-settings.md#execution-capabilities) owns these relationships.
 
 A 1 GiB node lets its graphs hold 716.8 MiB: Data 573.44 MiB and 35.84 MiB for each extra. Its
@@ -194,10 +198,14 @@ memory. The eight pools keep their own budgets until their removal and are not c
 Client producers and consumers add nothing to this total. A producer's credit is reserved in Data,
 as new work from a source, for each batch it is about to send, and a consumer's deliveries are held
 in the `bulk` pool until the application settles them, so they wait for room there rather than
-being refused ([Client Session Protocol](client-session-protocol.md)). A consumer attached through
-another node holds no window on that node: the node holds at most one delivery the client has not
-read, at most the emitter's batch maximum (`BATCH … MAX SIZE`), outside every pool, so it serves any
-number of such consumers, and their deliveries wait on the emitter's node until each client reads.
+being refused ([Client Session Protocol](client-session-protocol.md)). Both show in the node's held
+memory. A credit counts in the `ingest` line of the node serving the producer, and of the node
+running its ingestor when that is another node, until its batch's outcome. A delivery counts once in
+the `emitters` line of the emitter's node until the application settles it. A consumer attached
+through another node holds no window on that node: the node holds at most one delivery the client
+has not read, at most the emitter's batch maximum (`BATCH … MAX SIZE`), outside every pool, so it
+serves any number of such consumers, and their deliveries wait on the emitter's node until each
+client reads.
 
 These are ceilings that admission charges work against, not memory allocated at startup. Graph
 state, engines and thread stacks need memory beside them; the 8 MiB `--execution-thread-stack-bytes`
@@ -317,7 +325,6 @@ node-unavailability-timeout (1s) must exceed node 'node-1' control-plane-health-
 | --- | --- | --- | --- |
 | `DOMAIN_DRAIN_TIMEOUT` | `30s` | Within every admitted node's shutdown timeout | How long a domain drain waits for the domain's admitted work |
 | `ENTITY_GATE_DEADLINE` | `30s` | Within every admitted node's shutdown timeout | How long a coordinated entity gate may take to engage and drain |
-| `DOMAIN_DRAIN_POLL_INTERVAL` | `50ms` | | How often a stopping domain's drain, its teardown reports and a node's local save observe the work they wait for |
 | `OWNERSHIP_HANDOFF_POLL_INTERVAL` | `250ms` | | How often planned ownership handoffs are reconciled |
 | `OWNERSHIP_FORCED_RECOVERY_BUDGET` | `5s` | | How long a forced ownership recovery gives its destination to prepare; an attempt that passes it is not published, every replica keeps its state, and the next scheduling pass prepares the recovery again |
 | `RUNTIME_READINESS_PROPAGATION_BOUND` | `30s` | | How long a live node has to report an applied revision ready; a completion barrier waits at most the node-unavailability timeout plus this bound |
@@ -332,7 +339,7 @@ its claim until `DROP NODE` removes it, so it counts too.
 
 | Parameter | Default | What the cluster promises |
 | --- | --- | --- |
-| `REMOTE_ACK_ALIVE_INTERVAL` | `100ms` | How often a receiver reports on a remote delivery it retains, and held local work reports the acknowledgements it holds alive; a delivery's retries start at a quarter of it and back off to twenty-five of it |
+| `REMOTE_ACK_ALIVE_INTERVAL` | `100ms` | How often a receiver reports on a remote delivery it retains, and held local work reports the acknowledgements it holds alive; a relay delivery's retries start at a quarter of it and back off to twenty-five of it, while a report or an outcome another node needs goes again when the link to that node returns |
 | `REMOTE_ACK_SWEEP_INTERVAL` | `1s` | How often a sender applies membership and the admission bound to the remote deliveries and acknowledgements it waits for |
 | `REMOTE_RELAY_TOTAL_TIMEOUT` | `5m` | The whole budget of one remote admission, from storing its records to its admission |
 
@@ -434,7 +441,7 @@ them.
 | Prerequisite | Comes from | Two nodes run together when the values are | How to change it |
 | --- | --- | --- | --- |
 | Cluster identity | `--cluster-id`, `default` unless given, which the node's certificate also names | Equal | Provision it with the cluster; a node with another identity is refused |
-| Trust root | The trust anchors in `--interconnect-tls-ca` | Equal | Replace the anchors on every node; a node reloads its credentials without a restart, every `--interconnect-tls-reload-interval` (`1s`), and connections between nodes that hold different anchors are refused until both ends hold the same ones |
+| Trust root | The trust anchors in `--interconnect-tls-ca` | Equal | Replace the anchors on every node and send each node SIGHUP, which [reloads its credentials](node-file-reload.md) without a restart; connections between nodes that hold different anchors are refused until both ends hold the same ones |
 | Wire contract | The build | Equal | Run every node on a build that speaks the same contract |
 | Largest command and largest management event | The build: 1 MiB and 68 KiB | Equal | Run every node on a build with the same floors |
 | Durability promise | The build: `fsync every append` | Equal | Run every node on a build with the same promise |
@@ -500,7 +507,7 @@ leader: node-1
 timing drift: node-3
 node: node-3
   incarnation: 1763747012882043911
-  held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0
+  held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0
   capabilities: awaiting this incarnation; retained node-3#1763746870315562047
   raft-heartbeat-interval: 400ms, the leader's 250ms
   record: revision 41 (incarnation 1763746870315562047)
@@ -514,7 +521,7 @@ node=node-3 cluster parameters running=not installed
 | Line | What it tells you |
 | --- | --- |
 | `timing drift: node-3` | The nodes whose Raft heartbeat, gossip interval or clock-skew tolerance differs from the leader's; `none` when none does, or `unknown, no leader record is published` |
-| `held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0` | What the node's graphs hold, in bytes, read from the node when the command asked it: the total, with every buffer that batches share counted once, and what the holders of each kind hold now. A batch that two kinds hold counts in both lines, so the lines need not add up to the total. `held memory: not available: <reason>` when the node did not answer. The same figures are `nervix_held_memory_bytes` and `nervix_held_memory_by_holder_bytes` |
+| `held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0` | What the node's graphs hold, in bytes, read from the node when the command asked it: the total, with every buffer that batches share counted once, and what the holders of each kind hold now. A batch that two kinds hold counts in both lines, so the lines need not add up to the total. `held memory: not available: <reason>` when the node did not answer. The same figures are `nervix_held_memory_bytes` and `nervix_held_memory_by_holder_bytes` |
 | `capabilities: committed node-3#1763747012882043911 node-cpu-count=8 memory-bytes=8589934592 database-volume-bytes=107374182400 execution-data-path-permits=8 execution-password-permits=1 execution-control-permits=1` | The claim committed for the node's current run: its CPU count, memory, database volume and CPU semaphore permits, followed on the same line by its receive bounds, engine, connector host and runtime capabilities, its shutdown timeout and task grace period, listener bounds and operational capabilities. The lines after it give its interconnect, membership, DNS, database and consensus capacities |
 | `capabilities: awaiting this incarnation; retained node-3#1763746870315562047` | The node has restarted and its new claim has not committed yet; the retained claim is its previous run's |
 | `capabilities: awaiting committed claim` | The node has no committed claim at all, as when it joins for the first time |
@@ -534,7 +541,7 @@ binary units instead, as `largest command: 1MiB` and `largest management event: 
 lines under `[cluster parameters]`, and reports the answering node's `node.initialization`,
 `initializing` until its initialization completes and then `ready`. A node's `/readyz`, on its
 observability listener, answers 200 only once its initialization has completed with the committed
-record installed and it knows a leader.
+record installed, it has loaded the committed graphs and it knows a leader.
 
 Before you restart the next node, check that the restarted node's capability line reads `committed`
 for its new incarnation, that every node's parameter lines show the committed revision, that its

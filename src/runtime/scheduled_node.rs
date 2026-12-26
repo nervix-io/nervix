@@ -1,4 +1,4 @@
-use super::*;
+use super::{partition_holdings::ClaimStepTurn, state_change::ChangeTurn, *};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub(super) enum ScheduledNodeHandoffError {
@@ -6,7 +6,8 @@ pub(super) enum ScheduledNodeHandoffError {
     CommandUnavailable,
     #[error("scheduled node task dropped its handoff response")]
     ResponseDropped,
-    #[error("scheduled node task failed while stopping for handoff")]
+    /// The task was cancelled before it ended. Its panic ends the process.
+    #[error("scheduled node task was cancelled while stopping for handoff")]
     TaskJoin,
 }
 
@@ -54,6 +55,7 @@ pub(super) struct EmitterTaskBuildDeps<'a> {
     pub(super) domain: &'a DomainName,
     pub(super) shutdown_tx: &'a watch::Sender<bool>,
     pub(super) codecs: &'a HashMap<CodecName, Arc<CompiledCodec>>,
+    pub(super) endpoint_routes: &'a HashMap<EndpointName, EndpointRoute>,
     pub(super) deps: EmitterTaskDeps,
 }
 
@@ -67,34 +69,21 @@ pub(super) enum PlacedNodeState {
 }
 
 impl PlacedNodeState {
-    /// The state the placement of `node` replicates, as the plans decided from its schedule
-    /// describe it.
+    /// The state the placement of `node` replicates, as the state it declares says. A materialized
+    /// relay's snapshots take their schema from the domain's activation plan.
     pub(super) fn of(node: &ExecutionNode, revision: &ExecutionRevision) -> Option<Self> {
-        match node.kind() {
-            ModelKind::Relay => {
-                let relay = revision
-                    .activation
-                    .relays
-                    .get(&RelayName::from(&node.identifier))
-                    .assured("the activation plan holds every relay of the schedule it came from");
-                if relay.materialized {
-                    Some(Self::MaterializedRelay(relay.schema.arrow_schema()))
-                } else {
-                    None
-                }
-            }
-            ModelKind::Ingestor => {
-                if revision.entrypoints.ingestors().any(|plan| {
-                    ModelName::from(&plan.ingestor.name) == node.identifier
-                        && plan.keeps_domain_offsets()
-                }) {
-                    Some(Self::KafkaDomainOffsets)
-                } else {
-                    None
-                }
-            }
-            _ => None,
+        if node.keeps(OwnershipStateComponent::MaterializedRelay) {
+            let relay = revision
+                .activation
+                .relays
+                .get(&RelayName::from(&node.identifier))
+                .assured("the activation plan holds every relay of the schedule it came from");
+            return Some(Self::MaterializedRelay(relay.schema.arrow_schema()));
         }
+        if node.keeps(OwnershipStateComponent::KafkaOffsets) {
+            return Some(Self::KafkaDomainOffsets);
+        }
+        None
     }
 }
 
@@ -115,6 +104,11 @@ pub(super) struct PlacementTasks {
     /// The tasks that replicate the node's state or poll its owner for it. A domain's stop waits
     /// for each of them to end, or ends them at once when it is enforced.
     pub(super) replication: Vec<JoinHandle<()>>,
+    /// The task that keeps this node's copies of the unit's list of branches and of its branches'
+    /// states current, where the node only keeps those copies. It follows the identity the unit had
+    /// when it started, so a swap that gives the unit another one in place replaces it. A domain's
+    /// stop ends it as it ends `replication`.
+    pub(super) branch_copies: Option<JoinHandle<()>>,
     /// The writers of the checkpoints of the node's state. The runtime owns them, so a domain's
     /// stop tells each to make its last write once every task that changes that state has ended,
     /// and waits for it with no limit of its own.
@@ -125,7 +119,7 @@ impl PlacementTasks {
     /// Ends every task without a last write, as a reassignment that replaces the placement's
     /// runtime does.
     pub(super) async fn abort(self) {
-        for task in self.replication {
+        for task in self.replication.into_iter().chain(self.branch_copies) {
             nervix_primitives::task::consume_budget().await;
             task.abort();
             task.join_after_shutdown("placement").await;
@@ -141,10 +135,40 @@ pub(super) struct ScheduledNodeTask {
     pub(super) commands: mpsc::Sender<ProcessorNodeCommand>,
     /// The unit's reads, answered beside its lifecycle commands and its data work.
     pub(super) reads: mpsc::Sender<ProcessorUnitRead>,
+    /// Whether the unit runs every branch it restores. The channel closes as the task ends.
+    pub(super) restore: watch::Receiver<UnitRestore>,
+    /// Where the statements that change the unit's state take turns.
+    pub(super) change_turn: ChangeTurn,
+    /// Where the claimants of the unit's keys take turns for a place among its commands.
+    pub(super) claim_turn: ClaimStepTurn,
+    /// What becomes of the unit, for its branches to read.
+    pub(super) course: watch::Sender<UnitCourse>,
+    /// What the unit knows of its own end and of its state, which it reads where it cannot take a
+    /// command.
+    pub(super) tenure: watch::Sender<UnitTenure>,
     pub(super) task: JoinHandle<()>,
 }
 
 impl ScheduledNodeTask {
+    /// Tells the unit's branches what becomes of the unit, before whatever makes it so: they stop,
+    /// or their node reads the work they hold, only afterwards.
+    pub(super) fn put_on_course(&self, course: UnitCourse) {
+        course.publish(&self.course);
+    }
+
+    /// Tells the unit that it ends, beside the command that ends it: the command reaches the unit
+    /// only after the input it holds, and that input may wait for the move of its partition, whose
+    /// next owner this node can install only once the unit has ended. A stop needs no such signal,
+    /// because the domain's shutdown reaches the wait of that input itself.
+    fn tell_to_end(&self) {
+        UnitTenure::leave(&self.tenure);
+    }
+
+    /// The course the unit is on.
+    pub(super) fn current_course(&self) -> UnitCourse {
+        *self.course.borrow()
+    }
+
     pub(super) async fn abort_and_join(&mut self) {
         self.task.abort();
         (&mut self.task).join_after_shutdown("scheduled node").await;
@@ -154,9 +178,14 @@ impl ScheduledNodeTask {
     /// until it has: the task takes no further input, every branch releases what it holds as
     /// done, and the task answers what was released and ends. Only a task that can no longer
     /// answer fails it, and it is aborted then.
+    ///
+    /// The unit's course says so first. The task answers a drop only once its running steps have
+    /// ended, and one of them can wait for a relay to take what a removed branch still sends.
     pub(super) async fn discard(
         mut self,
     ) -> error_stack::Result<entity_drop::DiscardedWorkCounts, ScheduledNodeHandoffError> {
+        self.put_on_course(UnitCourse::Dropped);
+        self.tell_to_end();
         let (response, receiver) = oneshot::channel();
         if self
             .commands
@@ -184,9 +213,13 @@ impl ScheduledNodeTask {
     /// ends. A handover is waited for however many branches it takes, because a limit belongs to
     /// one operation, never to a batch of them. Only a task that can no longer answer fails it,
     /// and it is aborted then.
+    ///
+    /// The unit takes the command only after the batch in its hands, whose partition may be
+    /// changing hands together with the unit. So the unit first learns that it leaves.
     pub(super) async fn handoff(
         mut self,
     ) -> error_stack::Result<Vec<ProcessorBranchHandoff>, ScheduledNodeHandoffError> {
+        self.tell_to_end();
         let (response, receiver) = oneshot::channel();
         if self
             .commands
@@ -266,6 +299,41 @@ mod tests {
             error_arms: nervix_models::ErrorArms::NONE,
             filter_where: None,
         })
+    }
+
+    /// A unit answers a drop only once its running steps have ended, and one of them can wait for a
+    /// relay to take what a removed branch still sends. The unit's course ends that wait, so it says
+    /// that the unit is dropped by the time the command reaches the unit.
+    #[nervix_primitives::test]
+    async fn a_drop_puts_its_unit_on_its_course_before_it_commands_the_unit() {
+        let (commands, mut commanded) = mpsc::channel(1);
+        let (reads, _unread) = mpsc::channel(1);
+        let (_restoring, restore) = watch::channel(UnitRestore::Finished);
+        let (course, observed) = watch::channel(UnitCourse::RunsOn);
+        let task = nervix_primitives::task::spawn(async move {
+            let Some(ProcessorNodeCommand::Discard { response }) = commanded.recv().await else {
+                panic!("a drop has its unit discard what it holds");
+            };
+            assert_eq!(UnitCourse::current(&observed), UnitCourse::Dropped);
+            response
+                .send(entity_drop::DiscardedWorkCounts::default())
+                .assured("the drop waits for its unit's answer");
+        });
+        let unit = ScheduledNodeTask {
+            commands,
+            reads,
+            restore,
+            change_turn: ChangeTurn::default(),
+            claim_turn: ClaimStepTurn::default(),
+            course,
+            tenure: watch::channel(UnitTenure::Stays).0,
+            task,
+        };
+        let released = unit
+            .discard()
+            .await
+            .assured("the unit answers the drop and ends");
+        assert_eq!(released, entity_drop::DiscardedWorkCounts::default());
     }
 
     #[test]

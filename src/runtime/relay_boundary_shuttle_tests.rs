@@ -25,6 +25,7 @@ use crate::{
         branch_buffering::RuntimeWake,
         processor_branch_task::ProcessorNodeCommand,
         relay_interaction::{RelayInteraction, RelayInteractionEvent, RelayInteractionInput},
+        relay_owner_order::RelayOwnerHandOnOutcome,
     },
     runtime_ack::AckOutcome,
 };
@@ -139,7 +140,7 @@ fn shuttle_a_detached_consumer_joins_during_attached_backpressure() {
                             0,
                             Vec::new(),
                             None,
-                            RelayBranchPresences::fresh(partitioning),
+                            partitioning,
                             Arc::new(crate::runtime_ack::AckRootTracker::default()),
                         ));
                         let mut batch = quiesce_test_batch();
@@ -150,21 +151,13 @@ fn shuttle_a_detached_consumer_joins_during_attached_backpressure() {
                         let mut attached =
                             services.add_local_unit_runtime_consumer(AckMode::Attached, unit);
                         services
-                            .dispatch_local_runtime_consumers(
-                                RuntimeConsumerDispatch::Owner,
-                                unit,
-                                &batch,
-                            )
+                            .dispatch_local_runtime_consumers(unit, &batch)
                             .await
                             .assured("the initial delivery fills the attached queue");
                         let publishing = services.clone();
                         let owner = nervix_primitives::task::spawn(async move {
                             publishing
-                                .dispatch_local_runtime_consumers(
-                                    RuntimeConsumerDispatch::Owner,
-                                    unit,
-                                    &batch,
-                                )
+                                .dispatch_local_runtime_consumers(unit, &batch)
                                 .await
                         });
                         let registering = services.clone();
@@ -213,7 +206,7 @@ fn shuttle_a_partition_handoff_fences_its_delivery_and_materialized_reads_while_
                     0,
                     Vec::new(),
                     None,
-                    RelayBranchPresences::fresh(partitioning),
+                    partitioning,
                     Arc::new(crate::runtime_ack::AckRootTracker::default()),
                 ));
                 let first = Unit::partition(0);
@@ -232,7 +225,7 @@ fn shuttle_a_partition_handoff_fences_its_delivery_and_materialized_reads_while_
                 let (root, first_completion) = AckSet::root();
                 before.acks = vec![root];
                 let first_services = services.clone();
-                let (_owner_runs, owner_stop) = watch::channel(false);
+                let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
                 let owner = nervix_primitives::task::spawn(async move {
                     first_services
                         .fanout_owner_batch(
@@ -241,10 +234,7 @@ fn shuttle_a_partition_handoff_fences_its_delivery_and_materialized_reads_while_
                             first,
                             &before,
                             &ConfiguredFaultInjection::default(),
-                            &OwnerHandOn {
-                                stop: owner_stop.clone(),
-                                executor: nervix_execution::Executor::default(),
-                            },
+                            &orders,
                         )
                         .await
                 });
@@ -257,18 +247,27 @@ fn shuttle_a_partition_handoff_fences_its_delivery_and_materialized_reads_while_
                         .unit_dispatch_gate(first)
                         .assured("a partition has a dispatch gate");
                     let mut lease = RelayDispatchGateLease::engage(
-                        gate,
+                        gate.clone(),
                         Instant::now() + Duration::from_secs(86_400),
                         "move partition zero",
                     );
                     assert!(lease.wait_quiescent().await);
                     assert!(moving_services.dispatch_is_fenced(first));
                     assert!(!moving_services.dispatch_is_fenced(second));
+                    // The parts that stop here may still read the state, until it changes hands.
+                    assert!(!moving_services.holds_state_reads(first));
+                    let state = RelayDispatchGateLease::engage_state_reads(
+                        gate,
+                        "move the state of partition zero",
+                    );
+                    assert!(moving_services.holds_state_reads(first));
+                    assert!(!moving_services.holds_state_reads(second));
                     held.send(())
                         .assured("the sibling waits for the selected partition fence");
                     may_release
                         .await
                         .assured("the sibling releases the hold after delivery");
+                    drop(state);
                     drop(lease);
                 });
                 is_held
@@ -291,10 +290,7 @@ fn shuttle_a_partition_handoff_fences_its_delivery_and_materialized_reads_while_
                         second,
                         &after,
                         &ConfiguredFaultInjection::default(),
-                        &OwnerHandOn {
-                            stop: watch::channel(false).1,
-                            executor: nervix_execution::Executor::default(),
-                        },
+                        &watch::channel(RelayOwnerOrder::Serve).1,
                     )
                     .await
                     .assured("the sibling is never fenced by the moving partition");
@@ -378,7 +374,7 @@ fn shuttle_emitter_instances_receive_only_their_partitions_while_a_sibling_moves
                     0,
                     Vec::new(),
                     None,
-                    RelayBranchPresences::fresh(RelayPartitioning::of_partitions(partitions)),
+                    RelayPartitioning::of_partitions(partitions),
                     Arc::new(crate::runtime_ack::AckRootTracker::default()),
                 ));
                 let instances = nonzero!(2u64);
@@ -410,7 +406,7 @@ fn shuttle_emitter_instances_receive_only_their_partitions_while_a_sibling_moves
                     batches.push((*unit, batch));
                 }
                 let owner_services = services.clone();
-                let (_owner_runs, owner_stop) = watch::channel(false);
+                let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
                 let owner = nervix_primitives::task::spawn(async move {
                     let mut results = Vec::new();
                     for (unit, batch) in batches {
@@ -421,10 +417,7 @@ fn shuttle_emitter_instances_receive_only_their_partitions_while_a_sibling_moves
                                 unit,
                                 &batch,
                                 &ConfiguredFaultInjection::default(),
-                                &OwnerHandOn {
-                                    stop: owner_stop.clone(),
-                                    executor: nervix_execution::Executor::default(),
-                                },
+                                &orders,
                             )
                             .await;
                         results.push((unit, result.is_ok()));
@@ -546,7 +539,7 @@ fn shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged(
                 let mut batch = quiesce_test_batch();
                 batch.acks = vec![root];
                 let owner_services = services.clone();
-                let (_owner_runs, owner_stop) = watch::channel(false);
+                let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
                 let owner = nervix_primitives::task::spawn(async move {
                     owner_services
                         .fanout_owner_batch(
@@ -555,10 +548,7 @@ fn shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged(
                             Unit::SINGLE,
                             &batch,
                             &ConfiguredFaultInjection::default(),
-                            &OwnerHandOn {
-                                stop: owner_stop.clone(),
-                                executor: nervix_execution::Executor::default(),
-                            },
+                            &orders,
                         )
                         .await
                 });
@@ -618,10 +608,7 @@ fn shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged(
                         Unit::SINGLE,
                         &retry,
                         &ConfiguredFaultInjection::default(),
-                        &OwnerHandOn {
-                            stop: watch::channel(false).1,
-                            executor: nervix_execution::Executor::default(),
-                        },
+                        &watch::channel(RelayOwnerOrder::Serve).1,
                     )
                     .await
                     .assured("a released gate admits a retry to its live sibling");
@@ -693,6 +680,91 @@ fn shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_d
                         "the source was acknowledged although a consumer that received the batch \
                          failed it"
                     );
+                }
+            });
+        },
+        1_000,
+    );
+}
+
+/// Two batches owners on another node routed here race a swap that replaces the relay's one
+/// attached reader, whose queue holds one batch. The swap closes the relay's routed gate, lets the
+/// reader finish what it has, ends it and registers the replacement, and opens the gate again. A
+/// batch can be waiting for room at the reader by then, which takes nothing more before the gate
+/// has closed. Whatever the interleaving, the gate closes, each batch reaches one of the two
+/// readers exactly once, and none is refused.
+#[test]
+fn shuttle_routed_batches_racing_the_replacement_of_their_reader_reach_one_of_the_two_once() {
+    const BATCHES: usize = 2;
+    check_random(
+        || {
+            shuttle::future::block_on(async {
+                let services = Arc::new(RelayBoundaryServices::new(
+                    RelayBoundaryFanout::direct_with_capacity(nonzero!(1usize)),
+                    0,
+                    0,
+                    Vec::new(),
+                    None,
+                    RelayPartitioning::Whole,
+                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
+                ));
+                let mut previous = services.add_local_runtime_consumer(AckMode::Attached);
+                let mut completions = Vec::with_capacity(BATCHES);
+                let mut deliveries = Vec::with_capacity(BATCHES);
+                for _ in 0..BATCHES {
+                    let (root, completion) = AckSet::root();
+                    completions.push(completion);
+                    let mut batch = quiesce_test_batch();
+                    batch.acks = vec![root];
+                    let receiving = services.clone();
+                    deliveries.push(nervix_primitives::task::spawn(async move {
+                        let handed_on = receiving
+                            .inject_remote_message(Unit::SINGLE, &batch)
+                            .await
+                            .is_ok();
+                        // The receiver's own share, which it resolves once the consumers here have
+                        // the batch, as remote dispatch does.
+                        if handed_on {
+                            batch.ack_success();
+                        }
+                        handed_on
+                    }));
+                }
+
+                let mut hold = RelayDispatchGateLease::engage_producers(
+                    services.fanout.routed_gate().clone(),
+                    Instant::now() + Duration::from_secs(86_400),
+                    "local scheduled node swap",
+                );
+                assert!(
+                    hold.wait_quiescent().await,
+                    "the gate closes while a batch waits for room at the reader"
+                );
+                let finished = received_batches(&mut previous);
+                drop(previous);
+                services.remove_local_runtime_consumer(AckMode::Attached);
+                let mut replacement = services.add_local_runtime_consumer(AckMode::Attached);
+                drop(hold);
+
+                for _ in finished..BATCHES {
+                    replacement
+                        .recv()
+                        .await
+                        .assured("each batch the previous reader did not get reaches the next one")
+                        .ack_success();
+                }
+                for delivery in deliveries {
+                    assert!(
+                        delivery.await.assured("every delivery finishes"),
+                        "the swap refuses no batch"
+                    );
+                }
+                assert!(
+                    matches!(replacement.try_recv(), RelayTryRecv::Empty),
+                    "each batch reaches one of the two readers exactly once"
+                );
+                for completion in completions {
+                    assert_eq!(completion.wait().await, AckOutcome::Ack);
                 }
             });
         },
@@ -821,7 +893,7 @@ fn shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once
                             0,
                             Vec::new(),
                             None,
-                            RelayBranchPresences::fresh(partitioning),
+                            partitioning,
                             Arc::new(crate::runtime_ack::AckRootTracker::default()),
                         ));
                         let mut batch = quiesce_test_batch();
@@ -842,7 +914,7 @@ fn shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once
                         let previous =
                             services.add_local_unit_runtime_consumer(AckMode::Attached, unit);
                         let publishing = services.clone();
-                        let (owner_runs, owner_stop) = watch::channel(false);
+                        let (owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
                         let owner = nervix_primitives::task::spawn(async move {
                             publishing
                                 .fanout_owner_batch(
@@ -851,10 +923,7 @@ fn shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once
                                     unit,
                                     &batch,
                                     &ConfiguredFaultInjection::default(),
-                                    &OwnerHandOn {
-                                        stop: owner_stop.clone(),
-                                        executor: nervix_execution::Executor::default(),
-                                    },
+                                    &orders,
                                 )
                                 .await
                         });
@@ -921,7 +990,7 @@ fn shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buff
                     0,
                     Vec::new(),
                     None,
-                    RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+                    RelayPartitioning::Whole,
                     Arc::new(crate::runtime_ack::AckRootTracker::default()),
                 ));
                 let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
@@ -955,7 +1024,7 @@ fn shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buff
                 // The owner takes one batch at a time from its buffer and hands it on, as its task
                 // does, waiting while the swap holds its hand-on back.
                 let handing_on = services.clone();
-                let (_owner_runs, owner_stop) = watch::channel(false);
+                let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
                 let owner = nervix_primitives::task::spawn(async move {
                     for _ in 0..BATCHES {
                         let batch = owner_receiver
@@ -969,10 +1038,7 @@ fn shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buff
                                 Unit::SINGLE,
                                 &batch,
                                 &ConfiguredFaultInjection::default(),
-                                &OwnerHandOn {
-                                    stop: owner_stop.clone(),
-                                    executor: nervix_execution::Executor::default(),
-                                },
+                                &orders,
                             )
                             .await
                             .assured("the relay keeps its one attached consumer");
@@ -1016,6 +1082,231 @@ fn shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buff
                 for completion in completions {
                     assert_eq!(completion.wait().await, AckOutcome::Ack);
                 }
+            });
+        },
+        1_000,
+    );
+}
+
+/// A swap holds a relay whose owner leaves this node with it, has the owner hand on what it holds
+/// and ends it, all while the hold stays engaged. The owner has accepted batches by then: one can
+/// be in its hands or wait at the hold, and the others rest in its buffer. Whatever the
+/// interleaving, the swap's fence completes, and the owner answers only once every batch is with
+/// the relay's consumer. An owner that went on waiting for the hold would never answer, one that
+/// answered too early would leave a batch behind, and one that gave a batch up would fail the
+/// batch's acknowledgement. Each batch reaches the relay's consumer exactly once.
+#[test]
+fn shuttle_an_owner_a_swap_ends_under_its_hold_hands_on_every_batch_it_accepted() {
+    const BATCHES: usize = 3;
+    check_random(
+        || {
+            shuttle::future::block_on(async {
+                let runtime = Runtime::default();
+                let services = Arc::new(RelayBoundaryServices::new(
+                    RelayBoundaryFanout::direct_with_capacity(nonzero!(3usize)),
+                    0,
+                    0,
+                    Vec::new(),
+                    None,
+                    RelayPartitioning::Whole,
+                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
+                ));
+                let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+                let owner = runtime
+                    .spawn_relay_owner_task(
+                        &domain("default"),
+                        &named("events"),
+                        Unit::SINGLE,
+                        services.clone(),
+                        None,
+                    )
+                    .assured("a whole relay declares its one unit");
+                let mut completions = Vec::with_capacity(BATCHES);
+                for _ in 0..BATCHES {
+                    let (root, completion) = AckSet::root();
+                    completions.push(completion);
+                    let mut batch = quiesce_test_batch();
+                    batch.acks = vec![root];
+                    services
+                        .enqueue_owner_batch(&batch, Unit::SINGLE)
+                        .await
+                        .assured("the owner's buffer has room for every batch");
+                    // The producer's own share, as a route resolves it after its dispatch.
+                    batch.ack_success();
+                }
+
+                let swapping = services.clone();
+                let swap = nervix_primitives::task::spawn(async move {
+                    let mut hold = RelayDispatchGateLease::engage(
+                        swapping.fanout.dispatch_gate(),
+                        Instant::now() + Duration::from_secs(86_400),
+                        "local scheduled node swap",
+                    );
+                    assert!(
+                        hold.wait_quiescent().await,
+                        "the swap's fence completes while the owner has batches to hand on"
+                    );
+                    let owned = RelayUnitRef::new(named("events"), Unit::SINGLE);
+                    let (order, mut answers) =
+                        RelayOwnerOrder::to_hand_on(std::collections::BTreeSet::from([owned]));
+                    owner.follow(order);
+                    assert_eq!(
+                        answers.until_emptied(Duration::from_secs(86_400)).await,
+                        RelayOwnerHandOnOutcome::Emptied,
+                        "the owner hands on all it holds under the swap's hold"
+                    );
+                    assert_eq!(
+                        swapping.fanout.owner_buffer_len(Unit::SINGLE),
+                        Some((0, BATCHES)),
+                        "an owner that answered holds nothing any more"
+                    );
+                    owner
+                        .stop(TaskStopWait::Finish {
+                            report_after: Duration::from_secs(86_400),
+                        })
+                        .await
+                        .assured("the owner's task ends under the swap's hold");
+                    hold
+                });
+
+                for _ in 0..BATCHES {
+                    consumer
+                        .recv()
+                        .await
+                        .assured("each batch reaches the relay's consumer")
+                        .ack_success();
+                }
+                let hold = swap.await.assured("the swap ends the owner");
+                assert!(
+                    matches!(consumer.try_recv(), RelayTryRecv::Empty),
+                    "every batch reaches the relay's consumer exactly once"
+                );
+                // Every batch is acknowledged while the swap still holds the relay.
+                for completion in completions {
+                    assert_eq!(completion.wait().await, AckOutcome::Ack);
+                }
+                drop(hold);
+            });
+        },
+        1_000,
+    );
+}
+
+/// A batch another node delivered to the relay's owner here is the relay's work from before this
+/// node reports its admission, which ends the sender's count of it. A hold that waits for the relay
+/// to empty, as each phase of an alteration engages one, lets the batch into the owner's buffer as
+/// what the relay already accepted. Whatever the interleaving of the delivery, the hold's
+/// engagement and the owner's hand-on, a drain reading the relay after the report counts the batch
+/// until the relay's consumer has taken it, and the consumer takes it while the hold stays engaged.
+#[test]
+fn shuttle_an_owner_delivery_counts_from_its_admission_and_enters_under_a_drain_hold() {
+    check_random(
+        || {
+            shuttle::future::block_on(async {
+                let owner_domain = domain("default");
+                let relay = named::<RelayName>("events");
+                let services = Arc::new(RelayBoundaryServices::new(
+                    RelayBoundaryFanout::direct_with_capacity(nervix_models::default_relay_buffer()),
+                    0,
+                    0,
+                    Vec::new(),
+                    None,
+                    RelayPartitioning::Whole,
+                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
+                ));
+                let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+                let metrics = crate::metrics::RuntimeMetrics::default().resolve_relay_metrics(
+                    &owner_domain,
+                    &relay,
+                    Unit::SINGLE,
+                    None,
+                    RELAY_BUFFER_DIRECTION_CONCRETE,
+                    None,
+                );
+                let (mut owner_receiver, _owner_buffer) =
+                    services.activate_owner_buffer(Unit::SINGLE, metrics);
+
+                // The owner takes the batch from its buffer and hands it on, as its task does: the
+                // relay counts the batch until the owner has fanned it out.
+                let handing_on = services.clone();
+                let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
+                let owner = nervix_primitives::task::spawn(async move {
+                    let batch = owner_receiver
+                        .recv()
+                        .await
+                        .assured("the owner buffer outlives the owner's loop");
+                    let _completion = handing_on.begin_owner_batch_completion(Unit::SINGLE);
+                    handing_on
+                        .fanout_owner_batch(
+                            &domain("default"),
+                            &named("events"),
+                            Unit::SINGLE,
+                            &batch,
+                            &ConfiguredFaultInjection::default(),
+                            &orders,
+                        )
+                        .await
+                        .assured("the relay keeps its one attached consumer");
+                });
+
+                // The alteration's hold engages among the delivery's steps and stays engaged until
+                // the consumer has the batch.
+                let holding = services.clone();
+                let (release_hold, released) = oneshot::channel::<()>();
+                let hold = nervix_primitives::task::spawn(async move {
+                    let mut hold = RelayDispatchGateLease::engage_producers(
+                        holding.fanout.dispatch_gate(),
+                        Instant::now() + Duration::from_secs(86_400),
+                        "a phase of an alteration's hold",
+                    );
+                    let fenced = hold.wait_quiescent().await;
+                    released.await.assured("the check releases the hold");
+                    drop(hold);
+                    fenced
+                });
+
+                let (root, completion) = AckSet::root();
+                let mut batch = quiesce_test_batch();
+                batch.acks = vec![root];
+                let receiving = services.clone();
+                let (reported, report) = oneshot::channel();
+                let delivery = nervix_primitives::task::spawn(async move {
+                    let entering = receiving.inject_owner_delivery(Unit::SINGLE, &batch);
+                    // This node reports admission to the sender, which counts the batch no longer.
+                    reported.send(()).assured("the check waits for the report");
+                    let entered = entering.await;
+                    // The sender's own share, as its delivery resolves it once admitted.
+                    batch.ack_success();
+                    entered.is_ok()
+                });
+
+                report.await.assured("the delivery reports its admission");
+                assert!(
+                    services.fanout.outstanding_work_len() >= 1,
+                    "a drain reading the relay after the report counts the batch until its \
+                     consumer has taken it"
+                );
+                consumer
+                    .recv()
+                    .await
+                    .assured("the batch reaches the relay's consumer under the hold")
+                    .ack_success();
+                // The hold is released only now, so a batch the hold kept out of the owner's buffer
+                // would leave the consumer waiting for good.
+                release_hold
+                    .send(())
+                    .assured("the hold waits for its release");
+                assert!(
+                    hold.await.assured("the hold ends"),
+                    "the hold's fence completes"
+                );
+                assert!(
+                    delivery.await.assured("the delivery finishes"),
+                    "the owner's buffer takes the delivery"
+                );
+                owner.await.assured("the owner hands the batch on");
+                assert_eq!(completion.wait().await, AckOutcome::Ack);
+                assert_eq!(services.fanout.outstanding_work_len(), 0);
             });
         },
         1_000,

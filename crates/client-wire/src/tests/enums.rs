@@ -27,9 +27,10 @@ use crate::{
     },
     operation::ALL_WAITING_OPERATION_KINDS,
     producer::{
-        ALL_OUTCOME_UNCERTAINTIES, ALL_PROCESSING_FAILURES, ALL_PRODUCER_ADMISSIONS,
-        ALL_PRODUCER_CREDIT_REFUSALS, ALL_PRODUCER_END_REASONS, ALL_PRODUCER_REFUSALS,
+        ALL_OUTCOME_UNCERTAINTIES, ALL_PRODUCER_ADMISSIONS, ALL_PRODUCER_CREDIT_REFUSALS,
+        ALL_PRODUCER_END_REASONS, ALL_PRODUCER_REFUSALS,
     },
+    refused_open::{ALL_REFUSAL_RECOVERIES, ALL_REFUSED_OPEN_KINDS},
     reply::{
         ALL_CANCEL_STATES, ALL_CANCELLATION_STAGES, ALL_INSPECTION_REJECTIONS,
         ALL_REQUEST_REJECTIONS, ALL_SUGGESTION_KINDS,
@@ -39,6 +40,9 @@ use crate::{
         ALL_RESTORE_UPLOAD_FAILURES,
     },
     row::ALL_SCALAR_TYPES,
+    state_change::{
+        ALL_STATE_CHANGE_CANCELLATIONS, ALL_STATE_CHANGE_FAILURES, ALL_STATE_CHANGE_OPERATIONS,
+    },
     subscription::{ALL_ROWS_SKIPPED_CAUSES, ALL_SUBSCRIPTION_END_REASONS, ALL_SUBSCRIPTION_TYPES},
     upload::ALL_UPLOAD_FAILURES,
     wire,
@@ -118,6 +122,18 @@ fn every_enum_maps_exactly_to_its_schema_enum() {
         wire::DiscardedWorkKind::ENUM_VALUES,
     );
     assert_exact_mapping(ALL_STOP_CUT_KINDS, wire::StopCutKind::ENUM_VALUES);
+    assert_exact_mapping(
+        ALL_STATE_CHANGE_OPERATIONS,
+        wire::StateChangeOperation::ENUM_VALUES,
+    );
+    assert_exact_mapping(
+        ALL_STATE_CHANGE_CANCELLATIONS,
+        wire::StateChangeCancellation::ENUM_VALUES,
+    );
+    assert_exact_mapping(
+        ALL_STATE_CHANGE_FAILURES,
+        wire::StateChangeFailure::ENUM_VALUES,
+    );
     assert_exact_mapping(ALL_DOMAIN_STATUSES, wire::DomainStatus::ENUM_VALUES);
     assert_exact_mapping(
         ALL_WAITING_OPERATION_KINDS,
@@ -175,6 +191,8 @@ fn every_enum_maps_exactly_to_its_schema_enum() {
         wire::ProducerAdmission::ENUM_VALUES,
     );
     assert_exact_mapping(ALL_PRODUCER_REFUSALS, wire::ProducerRefusal::ENUM_VALUES);
+    assert_exact_mapping(ALL_REFUSAL_RECOVERIES, wire::RefusalRecovery::ENUM_VALUES);
+    assert_exact_mapping(ALL_REFUSED_OPEN_KINDS, wire::RefusedOpenKind::ENUM_VALUES);
     assert_exact_mapping(
         ALL_EMITTER_OPEN_REFUSALS,
         wire::EmitterOpenRefusal::ENUM_VALUES,
@@ -186,10 +204,6 @@ fn every_enum_maps_exactly_to_its_schema_enum() {
     assert_exact_mapping(
         ALL_EMITTER_CLOSE_DISPOSITIONS,
         wire::EmitterCloseDisposition::ENUM_VALUES,
-    );
-    assert_exact_mapping(
-        ALL_PROCESSING_FAILURES,
-        wire::ProcessingFailure::ENUM_VALUES,
     );
     assert_exact_mapping(
         ALL_OUTCOME_UNCERTAINTIES,
@@ -370,9 +384,13 @@ fn every_undeclared_enum_byte_is_refused() {
         wire::ProducerRefusal::ENUM_MAX,
         wire::ProducerRefusal,
     );
-    assert_undeclared_refused::<nervix_models::ClientProcessingFailure, _>(
-        wire::ProcessingFailure::ENUM_MAX,
-        wire::ProcessingFailure,
+    assert_undeclared_refused::<crate::RefusalRecovery, _>(
+        wire::RefusalRecovery::ENUM_MAX,
+        wire::RefusalRecovery,
+    );
+    assert_undeclared_refused::<crate::RefusedOpenKind, _>(
+        wire::RefusedOpenKind::ENUM_MAX,
+        wire::RefusedOpenKind,
     );
     assert_undeclared_refused::<nervix_models::ClientOutcomeUncertainty, _>(
         wire::OutcomeUncertainty::ENUM_MAX,

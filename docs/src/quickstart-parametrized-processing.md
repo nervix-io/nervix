@@ -48,9 +48,11 @@ A [deduplicator](processors.md#deduplicator) drops records whose key it has alre
 time window. Declared `PARAMETRIZED BY by_customer`, its history is branch-local:
 
 ```plexus
+CREATE SCHEMA order_key (order_id STRING);
+
 CREATE DEDUPLICATOR dedupe_orders
   FROM orders_by_customer
-  DEDUPLICATE ON input.order_id
+  DEDUPLICATE ON SCHEMA order_key INHERIT order_id
   MAX TIME 5m
   PARAMETRIZED BY by_customer
   TO orders_deduped

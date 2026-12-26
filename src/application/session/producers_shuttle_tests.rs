@@ -52,6 +52,7 @@ async fn waiting_credit() -> WaitingCredit {
     let (commands, pump) = mpsc::unbounded_channel();
     let reserving = ReservingCredit {
         route: CreditRoute::Local,
+        ingest: executor.held_memory().line(HeldMemoryHolder::Ingest),
         commands,
         released: credit.released.clone(),
     };

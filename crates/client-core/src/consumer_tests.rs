@@ -18,7 +18,7 @@ use nervix_primitives::sync::{
 
 use super::{
     ConsumerAttachment, ConsumerHandle, ConsumerLifecycle, ConsumerPhase, EmitterConsumer,
-    ParkedReads,
+    ParkedReads, ReadStart,
 };
 use crate::{
     ClientError,
@@ -92,6 +92,7 @@ impl AttachedConsumer {
                 limits: nervix_client_wire::SessionLimits::DEFAULT,
                 frames,
                 pending: Arc::new(SyncMutex::new(PendingReplies::new())),
+                poison: crate::poison::Poison::default(),
             }),
             generation: generation.clone(),
             closed: AtomicBool::new(false),
@@ -139,6 +140,23 @@ async fn a_read_whose_exchange_ends_before_it_attaches_reports_the_gap_before_re
     assert!(
         !handle.lifecycle.take_interruption(),
         "the gap was left for a later read after this read reported it"
+    );
+}
+
+/// Losing a replacement exchange before its consumer opens continues the already reported gap.
+#[nervix_primitives::test]
+async fn losing_a_restoration_exchange_does_not_report_the_consumer_gap_again() {
+    let AttachedConsumer { handle, generation } = AttachedConsumer::new();
+    handle.exchange_ended(&generation);
+    assert!(matches!(handle.lifecycle.read_start(), ReadStart::Gap));
+
+    let replacement = Arc::new(());
+    assert!(handle.begin_restore(&replacement).is_some());
+    handle.exchange_ended(&replacement);
+
+    assert!(
+        matches!(handle.lifecycle.read_start(), ReadStart::Unattached),
+        "the next read must continue restoration after the first gap was reported"
     );
 }
 

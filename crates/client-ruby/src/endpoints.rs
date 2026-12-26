@@ -65,64 +65,68 @@ impl OpenArguments {
 
 impl Session {
     fn open_ingestor(&self, args: &[Value]) -> Result<Value, Error> {
-        let OpenArguments {
-            domain,
-            entity,
-            fields,
-            batches,
-            bytes,
-            cancel,
-        } = OpenArguments::parse(args)?;
-        let (batches, bytes) = host::credit(batches, bytes).map_err(errors::raise)?;
-        let limits = ClientProducerLimits { batches, bytes };
-        let ruby = Ruby::get().assured("a native Ruby callback holds the GVL");
-        let cleanup = ruby
-            .block_given()
-            .then(|| cancel.as_ref().map(host::Cancel::child));
-        let token = cancel;
-        let session = self.held()?;
-        let producer = gvl::without_gvl(token, |cancel| {
-            host::Producer::open(&session, &domain, &entity, &fields, limits, Some(cancel))
-        })?;
-        let producer = ruby.obj_wrap(Producer {
-            producer: Arc::new(producer),
-        });
-        let Some(cleanup) = cleanup else {
-            return Ok(producer.as_value());
-        };
-        let result = ruby.yield_value(producer);
-        producer.close_with_cancel(cleanup)?;
-        result
+        crate::errors::guarded(self.boundary(), || {
+            let OpenArguments {
+                domain,
+                entity,
+                fields,
+                batches,
+                bytes,
+                cancel,
+            } = OpenArguments::parse(args)?;
+            let (batches, bytes) = host::credit(batches, bytes).map_err(errors::raise)?;
+            let limits = ClientProducerLimits { batches, bytes };
+            let ruby = Ruby::get().assured("a native Ruby callback holds the GVL");
+            let cleanup = ruby
+                .block_given()
+                .then(|| cancel.as_ref().map(host::Cancel::child));
+            let token = cancel;
+            let session = self.held()?;
+            let producer = gvl::without_gvl(self.boundary(), token, |cancel| {
+                host::Producer::open(&session, &domain, &entity, &fields, limits, Some(cancel))
+            })?;
+            let producer = ruby.obj_wrap(Producer {
+                producer: Arc::new(producer),
+            });
+            let Some(cleanup) = cleanup else {
+                return Ok(producer.as_value());
+            };
+            let result = ruby.yield_value(producer);
+            producer.close_with_cancel(cleanup)?;
+            result
+        })
     }
     fn subscribe_emitter(&self, args: &[Value]) -> Result<Value, Error> {
-        let OpenArguments {
-            domain,
-            entity,
-            fields,
-            batches,
-            bytes,
-            cancel,
-        } = OpenArguments::parse(args)?;
-        let (batches, bytes) = host::credit(batches, bytes).map_err(errors::raise)?;
-        let limits = ClientConsumerLimits { batches, bytes };
-        let ruby = Ruby::get().assured("a native Ruby callback holds the GVL");
-        let cleanup = ruby
-            .block_given()
-            .then(|| cancel.as_ref().map(host::Cancel::child));
-        let token = cancel;
-        let session = self.held()?;
-        let consumer = gvl::without_gvl(token, |cancel| {
-            host::Consumer::open(&session, &domain, &entity, &fields, limits, Some(cancel))
-        })?;
-        let consumer = ruby.obj_wrap(Consumer {
-            consumer: Arc::new(consumer),
-        });
-        let Some(cleanup) = cleanup else {
-            return Ok(consumer.as_value());
-        };
-        let result = ruby.yield_value(consumer);
-        consumer.close_with_cancel(cleanup)?;
-        result
+        crate::errors::guarded(self.boundary(), || {
+            let OpenArguments {
+                domain,
+                entity,
+                fields,
+                batches,
+                bytes,
+                cancel,
+            } = OpenArguments::parse(args)?;
+            let (batches, bytes) = host::credit(batches, bytes).map_err(errors::raise)?;
+            let limits = ClientConsumerLimits { batches, bytes };
+            let ruby = Ruby::get().assured("a native Ruby callback holds the GVL");
+            let cleanup = ruby
+                .block_given()
+                .then(|| cancel.as_ref().map(host::Cancel::child));
+            let token = cancel;
+            let session = self.held()?;
+            let consumer = gvl::without_gvl(self.boundary(), token, |cancel| {
+                host::Consumer::open(&session, &domain, &entity, &fields, limits, Some(cancel))
+            })?;
+            let consumer = ruby.obj_wrap(Consumer {
+                consumer: Arc::new(consumer),
+            });
+            let Some(cleanup) = cleanup else {
+                return Ok(consumer.as_value());
+            };
+            let result = ruby.yield_value(consumer);
+            consumer.close_with_cancel(cleanup)?;
+            result
+        })
     }
 }
 
@@ -136,17 +140,17 @@ struct Grant {
 }
 impl ValueObject for Grant {}
 impl Grant {
-    fn batches(&self) -> u32 {
-        self.batches
+    fn batches(&self) -> Result<u32, Error> {
+        crate::errors::guarded_value(None, || self.batches)
     }
-    fn bytes(&self) -> u64 {
-        self.bytes
+    fn bytes(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.bytes)
     }
-    fn max_batch_rows(&self) -> u32 {
-        self.max_batch_rows
+    fn max_batch_rows(&self) -> Result<u32, Error> {
+        crate::errors::guarded_value(None, || self.max_batch_rows)
     }
-    fn max_batch_bytes(&self) -> u64 {
-        self.max_batch_bytes
+    fn max_batch_bytes(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.max_batch_bytes)
     }
 }
 
@@ -160,8 +164,8 @@ struct Policy {
 }
 impl Hash for Policy {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.window().hash(state);
-        self.outstanding().hash(state);
+        enums::WindowKind::code(self.window.kind).hash(state);
+        self.window.outstanding.hash(state);
         self.ack_timeout.hash(state);
         self.retry_backoff.hash(state);
         self.retry_max_backoff.hash(state);
@@ -182,20 +186,20 @@ impl Policy {
             retry_max_backoff: host::nanos(retry_max_backoff),
         }
     }
-    fn window(&self) -> i32 {
-        enums::WindowKind::code(self.window.kind)
+    fn window(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || enums::WindowKind::code(self.window.kind))
     }
-    fn outstanding(&self) -> u64 {
-        self.window.outstanding
+    fn outstanding(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.window.outstanding)
     }
-    fn ack_timeout_nanos(&self) -> u64 {
-        self.ack_timeout
+    fn ack_timeout_nanos(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.ack_timeout)
     }
-    fn retry_backoff_nanos(&self) -> u64 {
-        self.retry_backoff
+    fn retry_backoff_nanos(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.retry_backoff)
     }
-    fn retry_max_backoff_nanos(&self) -> u64 {
-        self.retry_max_backoff
+    fn retry_max_backoff_nanos(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.retry_max_backoff)
     }
 }
 
@@ -208,11 +212,11 @@ impl Reopen {
     fn new(reopen: host::Reopen) -> Self {
         Self { reopen }
     }
-    fn reason(&self) -> i32 {
-        enums::ReopenReason::code(self.reopen.reason())
+    fn reason(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || enums::ReopenReason::code(self.reopen.reason()))
     }
-    fn refusal(&self) -> Option<i32> {
-        self.reopen.refusal().map(enums::OpenRefusal::code)
+    fn refusal(&self) -> Result<Option<i32>, Error> {
+        crate::errors::guarded_value(None, || self.reopen.refusal().map(enums::OpenRefusal::code))
     }
 }
 
@@ -223,11 +227,11 @@ struct PendingSubmission {
     resolved: bool,
 }
 impl PendingSubmission {
-    fn id(&self) -> u64 {
-        self.id
+    fn id(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.id)
     }
-    fn resolved(&self) -> bool {
-        self.resolved
+    fn resolved(&self) -> Result<bool, Error> {
+        crate::errors::guarded_value(None, || self.resolved)
     }
 }
 
@@ -236,35 +240,82 @@ impl PendingSubmission {
 struct SubmissionOutcome {
     outcome: host::SubmissionOutcome,
 }
+
+#[derive(DataTypeFunctions, TypedData)]
+#[magnus(class = "Nervix::Client::SubmissionRow", free_immediately)]
+struct SubmissionRow {
+    row: u32,
+    result: host::SubmissionRowResult,
+    message: String,
+}
+
+impl SubmissionRow {
+    fn row(&self) -> Result<u32, Error> {
+        crate::errors::guarded_value(None, || self.row)
+    }
+
+    fn result(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || enums::SubmissionRowResult::code(self.result))
+    }
+
+    fn message(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.message.as_str())
+    }
+
+    fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
+        let row = crate::class(ruby, module, "SubmissionRow")?;
+        row.define_method("row", method!(SubmissionRow::row, 0))?;
+        row.define_method("result", method!(SubmissionRow::result, 0))?;
+        row.define_method("message", method!(SubmissionRow::message, 0))?;
+        Ok(())
+    }
+}
+
 impl SubmissionOutcome {
     fn new(outcome: host::SubmissionOutcome) -> Self {
         Self { outcome }
     }
-    fn result(&self) -> i32 {
-        enums::SubmissionResult::code(self.outcome.result())
+    fn result(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || {
+            enums::SubmissionResult::code(self.outcome.result())
+        })
     }
-    fn message(&self) -> &str {
-        self.outcome.message()
+    fn message(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.outcome.message())
     }
     fn refusal(&self) -> Result<i32, Error> {
-        Ok(enums::SubmissionRefusal::code(
-            self.outcome.refusal().map_err(errors::raise)?,
-        ))
+        crate::errors::guarded(None, || {
+            Ok(enums::SubmissionRefusal::code(
+                self.outcome.refusal().map_err(errors::raise)?,
+            ))
+        })
     }
     fn defect(&self) -> Result<i32, Error> {
-        Ok(enums::BatchDefect::code(
-            self.outcome.defect().map_err(errors::raise)?,
-        ))
+        crate::errors::guarded(None, || {
+            Ok(enums::BatchDefect::code(
+                self.outcome.defect().map_err(errors::raise)?,
+            ))
+        })
     }
-    fn failure(&self) -> Result<i32, Error> {
-        Ok(enums::ProcessingFailure::code(
-            self.outcome.failure().map_err(errors::raise)?,
-        ))
+    fn row_count(&self) -> Result<Option<u32>, Error> {
+        crate::errors::guarded_value(None, || self.outcome.row_count())
+    }
+    fn incomplete(&self) -> Result<RArray, Error> {
+        crate::errors::guarded_value(None, || {
+            let ruby = Ruby::get().assured("a native Ruby method holds the GVL");
+            ruby.ary_from_iter(self.outcome.incomplete().map(|entry| SubmissionRow {
+                row: entry.row,
+                result: entry.result,
+                message: entry.message.to_owned(),
+            }))
+        })
     }
     fn uncertainty(&self) -> Result<i32, Error> {
-        Ok(enums::Uncertainty::code(
-            self.outcome.uncertainty().map_err(errors::raise)?,
-        ))
+        crate::errors::guarded(None, || {
+            Ok(enums::Uncertainty::code(
+                self.outcome.uncertainty().map_err(errors::raise)?,
+            ))
+        })
     }
 }
 
@@ -275,95 +326,132 @@ pub(crate) struct Producer {
     producer: Arc<host::Producer>,
 }
 impl Producer {
-    fn schema(&self) -> Schema {
-        Schema::new(self.producer.schema().clone())
+    /// The session a call on the producer is made on.
+    fn boundary(&self) -> Option<host::SessionBoundary> {
+        Some(self.producer.boundary())
     }
-    fn state(&self) -> i32 {
-        enums::EndpointState::code(self.producer.state())
+
+    fn schema(&self) -> Result<Schema, Error> {
+        crate::errors::guarded_value(self.boundary(), || {
+            Schema::new(self.producer.schema().clone())
+        })
     }
-    fn admission(&self) -> i32 {
-        enums::Admission::code(self.producer.admission())
+    fn state(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(self.boundary(), || {
+            enums::EndpointState::code(self.producer.state())
+        })
     }
-    fn generation(&self) -> u64 {
-        self.producer.description().generation
+    fn admission(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(self.boundary(), || {
+            enums::Admission::code(self.producer.admission())
+        })
     }
-    fn contract(&self) -> RString {
-        Ruby::get()
-            .assured("a native Ruby method holds the GVL")
-            .str_from_slice(self.producer.description().contract.as_digest())
+    fn generation(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(self.boundary(), || self.producer.description().generation)
     }
-    fn grant(&self) -> Grant {
-        let grant = self.producer.description().grant;
-        Grant {
-            batches: grant.batches.get(),
-            bytes: grant.bytes.get(),
-            max_batch_rows: grant.max_batch_rows.get(),
-            max_batch_bytes: grant.max_batch_bytes.get(),
-        }
+    fn contract(&self) -> Result<RString, Error> {
+        crate::errors::guarded_value(self.boundary(), || {
+            Ruby::get()
+                .assured("a native Ruby method holds the GVL")
+                .str_from_slice(self.producer.description().contract.as_digest())
+        })
     }
-    fn policy(&self) -> Policy {
-        let policy = self.producer.description().policy;
-        Policy::new(
-            policy.window,
-            policy.ack_timeout,
-            policy.retry_backoff,
-            policy.retry_max_backoff,
-        )
+    fn grant(&self) -> Result<Grant, Error> {
+        crate::errors::guarded_value(self.boundary(), || {
+            let grant = self.producer.description().grant;
+            Grant {
+                batches: grant.batches.get(),
+                bytes: grant.bytes.get(),
+                max_batch_rows: grant.max_batch_rows.get(),
+                max_batch_bytes: grant.max_batch_bytes.get(),
+            }
+        })
     }
-    fn reopen(&self) -> Option<Reopen> {
-        self.producer.reopen().map(Reopen::new)
+    fn policy(&self) -> Result<Policy, Error> {
+        crate::errors::guarded_value(self.boundary(), || {
+            let policy = self.producer.description().policy;
+            Policy::new(
+                policy.window,
+                policy.ack_timeout,
+                policy.retry_backoff,
+                policy.retry_max_backoff,
+            )
+        })
+    }
+    fn reopen(&self) -> Result<Option<Reopen>, Error> {
+        crate::errors::guarded_value(self.boundary(), || self.producer.reopen().map(Reopen::new))
     }
     fn submit(&self, args: &[Value]) -> Result<u64, Error> {
-        let args = scan_args::<(Obj<Batch>,), (), (), (), RHash, ()>(args)?;
-        let (batch,) = args.required;
-        let batch = batch.batch.clone();
-        let token = Cancel::keyword(args.keywords)?;
-        let producer = self.producer.clone();
-        gvl::without_gvl(token, |cancel| producer.submit(&batch, Some(cancel)))
+        crate::errors::guarded(self.boundary(), || {
+            let args = scan_args::<(Obj<Batch>,), (), (), (), RHash, ()>(args)?;
+            let (batch,) = args.required;
+            let batch = batch.batch.clone();
+            let token = Cancel::keyword(args.keywords)?;
+            let producer = self.producer.clone();
+            gvl::without_gvl(self.boundary(), token, |cancel| {
+                producer.submit(&batch, Some(cancel))
+            })
+        })
     }
     fn submit_ipc(&self, args: &[Value]) -> Result<u64, Error> {
-        let args = scan_args::<(RString,), (), (), (), RHash, ()>(args)?;
-        let (ipc,) = args.required;
-        let bytes = values::bytes(ipc);
-        let token = Cancel::keyword(args.keywords)?;
-        let producer = self.producer.clone();
-        gvl::without_gvl(token, |cancel| producer.submit_ipc(&bytes, Some(cancel)))
+        crate::errors::guarded(self.boundary(), || {
+            let args = scan_args::<(RString,), (), (), (), RHash, ()>(args)?;
+            let (ipc,) = args.required;
+            let bytes = values::bytes(ipc);
+            let token = Cancel::keyword(args.keywords)?;
+            let producer = self.producer.clone();
+            gvl::without_gvl(self.boundary(), token, |cancel| {
+                producer.submit_ipc(&bytes, Some(cancel))
+            })
+        })
     }
     fn rejoin(&self, args: &[Value]) -> Result<SubmissionOutcome, Error> {
-        let args = scan_args::<(u64,), (), (), (), RHash, ()>(args)?;
-        let (id,) = args.required;
-        let token = Cancel::keyword(args.keywords)?;
-        let producer = self.producer.clone();
-        let outcome = gvl::without_gvl(token, |cancel| producer.rejoin(id, Some(cancel)))?;
-        Ok(SubmissionOutcome::new(outcome))
+        crate::errors::guarded(self.boundary(), || {
+            let args = scan_args::<(u64,), (), (), (), RHash, ()>(args)?;
+            let (id,) = args.required;
+            let token = Cancel::keyword(args.keywords)?;
+            let producer = self.producer.clone();
+            let outcome = gvl::without_gvl(self.boundary(), token, |cancel| {
+                producer.rejoin(id, Some(cancel))
+            })?;
+            Ok(SubmissionOutcome::new(outcome))
+        })
     }
     fn release(&self, id: u64) -> Result<Option<SubmissionOutcome>, Error> {
-        Ok(self
-            .producer
-            .release(id)
-            .map_err(errors::raise)?
-            .map(SubmissionOutcome::new))
+        crate::errors::guarded(self.boundary(), || {
+            Ok(self
+                .producer
+                .release(id)
+                .map_err(errors::raise)?
+                .map(SubmissionOutcome::new))
+        })
     }
-    fn pending(&self) -> RArray {
-        let ruby = Ruby::get().assured("a native Ruby method holds the GVL");
-        ruby.ary_from_iter(
-            self.producer
-                .pending_submissions()
-                .iter()
-                .map(|submission| PendingSubmission {
-                    id: submission.id.get().get(),
-                    resolved: submission.outcome.is_some(),
-                }),
-        )
+    fn pending(&self) -> Result<RArray, Error> {
+        crate::errors::guarded_value(self.boundary(), || {
+            let ruby = Ruby::get().assured("a native Ruby method holds the GVL");
+            ruby.ary_from_iter(
+                self.producer
+                    .pending_submissions()
+                    .iter()
+                    .map(|submission| PendingSubmission {
+                        id: submission.id.get().get(),
+                        resolved: submission.outcome.is_some(),
+                    }),
+            )
+        })
     }
     fn close(&self, args: &[Value]) -> Result<(), Error> {
-        let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
-        let token = Cancel::keyword(args.keywords)?;
-        self.close_with_cancel(token)
+        crate::errors::guarded(self.boundary(), || {
+            let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
+            let token = Cancel::keyword(args.keywords)?;
+            self.close_with_cancel(token)
+        })
     }
     fn close_with_cancel(&self, token: Option<host::Cancel>) -> Result<(), Error> {
         let producer = self.producer.clone();
-        gvl::without_gvl(token, |cancel| producer.close(Some(cancel)))
+        gvl::without_gvl(self.boundary(), token, |cancel| {
+            producer.close(Some(cancel))
+        })
     }
 }
 
@@ -373,58 +461,80 @@ pub(crate) struct Consumer {
     consumer: Arc<host::Consumer>,
 }
 impl Consumer {
-    fn schema(&self) -> Schema {
-        Schema::new(self.consumer.schema().clone())
+    /// The session a call on the consumer is made on.
+    fn boundary(&self) -> Option<host::SessionBoundary> {
+        Some(self.consumer.boundary())
     }
-    fn state(&self) -> i32 {
-        enums::EndpointState::code(self.consumer.state())
+
+    fn schema(&self) -> Result<Schema, Error> {
+        crate::errors::guarded_value(self.boundary(), || {
+            Schema::new(self.consumer.schema().clone())
+        })
     }
-    fn generation(&self) -> u64 {
-        self.consumer.description().generation
+    fn state(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(self.boundary(), || {
+            enums::EndpointState::code(self.consumer.state())
+        })
     }
-    fn contract(&self) -> RString {
-        Ruby::get()
-            .assured("a native Ruby method holds the GVL")
-            .str_from_slice(self.consumer.description().contract.as_digest())
+    fn generation(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(self.boundary(), || self.consumer.description().generation)
     }
-    fn grant(&self) -> Grant {
-        let description = self.consumer.description();
-        Grant {
-            batches: description.granted.batches.get(),
-            bytes: description.granted.bytes.get(),
-            max_batch_rows: description.max_batch_rows,
-            max_batch_bytes: description.max_batch_bytes,
-        }
+    fn contract(&self) -> Result<RString, Error> {
+        crate::errors::guarded_value(self.boundary(), || {
+            Ruby::get()
+                .assured("a native Ruby method holds the GVL")
+                .str_from_slice(self.consumer.description().contract.as_digest())
+        })
     }
-    fn policy(&self) -> Policy {
-        let description = self.consumer.description();
-        Policy::new(
-            description.window,
-            description.ack_timeout,
-            description.retry_backoff,
-            description.retry_max_backoff,
-        )
+    fn grant(&self) -> Result<Grant, Error> {
+        crate::errors::guarded_value(self.boundary(), || {
+            let description = self.consumer.description();
+            Grant {
+                batches: description.granted.batches.get(),
+                bytes: description.granted.bytes.get(),
+                max_batch_rows: description.max_batch_rows,
+                max_batch_bytes: description.max_batch_bytes,
+            }
+        })
     }
-    fn reopen(&self) -> Option<Reopen> {
-        self.consumer.reopen().map(Reopen::new)
+    fn policy(&self) -> Result<Policy, Error> {
+        crate::errors::guarded_value(self.boundary(), || {
+            let description = self.consumer.description();
+            Policy::new(
+                description.window,
+                description.ack_timeout,
+                description.retry_backoff,
+                description.retry_max_backoff,
+            )
+        })
+    }
+    fn reopen(&self) -> Result<Option<Reopen>, Error> {
+        crate::errors::guarded_value(self.boundary(), || self.consumer.reopen().map(Reopen::new))
     }
     fn next(&self, args: &[Value]) -> Result<Delivery, Error> {
-        let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
-        let token = Cancel::keyword(args.keywords)?;
-        let consumer = self.consumer.clone();
-        let delivery = gvl::without_gvl(token, |cancel| consumer.next(Some(cancel)))?;
-        Ok(Delivery {
-            delivery: Arc::new(delivery),
+        crate::errors::guarded(self.boundary(), || {
+            let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
+            let token = Cancel::keyword(args.keywords)?;
+            let consumer = self.consumer.clone();
+            let delivery =
+                gvl::without_gvl(self.boundary(), token, |cancel| consumer.next(Some(cancel)))?;
+            Ok(Delivery {
+                delivery: Arc::new(delivery),
+            })
         })
     }
     fn close(&self, args: &[Value]) -> Result<(), Error> {
-        let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
-        let token = Cancel::keyword(args.keywords)?;
-        self.close_with_cancel(token)
+        crate::errors::guarded(self.boundary(), || {
+            let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
+            let token = Cancel::keyword(args.keywords)?;
+            self.close_with_cancel(token)
+        })
     }
     fn close_with_cancel(&self, token: Option<host::Cancel>) -> Result<(), Error> {
         let consumer = self.consumer.clone();
-        gvl::without_gvl(token, |cancel| consumer.close(Some(cancel)))
+        gvl::without_gvl(self.boundary(), token, |cancel| {
+            consumer.close(Some(cancel))
+        })
     }
 }
 
@@ -434,64 +544,90 @@ struct Delivery {
     delivery: Arc<host::Delivery>,
 }
 impl Delivery {
-    fn identity(&self) -> RString {
-        Ruby::get()
-            .assured("a native Ruby method holds the GVL")
-            .str_from_slice(self.delivery.identity())
+    /// The session a call on the delivery is made on.
+    fn boundary(&self) -> Option<host::SessionBoundary> {
+        Some(self.delivery.boundary())
     }
-    fn reference(&self) -> RString {
-        Ruby::get()
-            .assured("a native Ruby method holds the GVL")
-            .str_from_slice(self.delivery.reference())
-    }
-    fn source_relay(&self) -> &str {
-        self.delivery.source_relay()
-    }
-    fn branch_fingerprint(&self) -> Option<RString> {
-        let fingerprint = self.delivery.branch_fingerprint()?;
-        Some(
+
+    fn identity(&self) -> Result<RString, Error> {
+        crate::errors::guarded_value(self.boundary(), || {
             Ruby::get()
                 .assured("a native Ruby method holds the GVL")
-                .str_from_slice(fingerprint),
-        )
+                .str_from_slice(self.delivery.identity())
+        })
     }
-    fn members(&self) -> u32 {
-        self.delivery.members()
+    fn reference(&self) -> Result<RString, Error> {
+        crate::errors::guarded_value(self.boundary(), || {
+            Ruby::get()
+                .assured("a native Ruby method holds the GVL")
+                .str_from_slice(self.delivery.reference())
+        })
     }
-    fn execution_now(&self) -> i64 {
-        self.delivery.execution_now()
+    fn source_relay(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(self.boundary(), || self.delivery.source_relay())
+    }
+    fn branch_fingerprint(&self) -> Result<Option<RString>, Error> {
+        crate::errors::guarded_value(self.boundary(), || {
+            let fingerprint = self.delivery.branch_fingerprint()?;
+            Some(
+                Ruby::get()
+                    .assured("a native Ruby method holds the GVL")
+                    .str_from_slice(fingerprint),
+            )
+        })
+    }
+    fn members(&self) -> Result<u32, Error> {
+        crate::errors::guarded_value(self.boundary(), || self.delivery.members())
+    }
+    fn execution_now(&self) -> Result<i64, Error> {
+        crate::errors::guarded_value(self.boundary(), || self.delivery.execution_now())
     }
     fn ipc(this: Obj<Self>) -> Result<Value, Error> {
-        // SAFETY: Delivery has no explicit release operation. This exact Ruby object owns the
-        // immutable attempt until the buffer and its slices release their reference to it.
-        unsafe { values::buffer(this.as_value(), this.delivery.ipc()) }
+        crate::errors::guarded(this.boundary(), || {
+            // SAFETY: Delivery has no explicit release operation. This exact Ruby object owns the
+            // immutable attempt until the buffer and its slices release their reference to it.
+            unsafe { values::buffer(this.as_value(), this.delivery.ipc()) }
+        })
     }
     fn batch(&self) -> Result<Batch, Error> {
-        let delivery = self.delivery.clone();
-        let batch = gvl::without_gvl(None, |_| delivery.batch().cloned())?;
-        Ok(Batch::new(batch))
+        crate::errors::guarded(self.boundary(), || {
+            let delivery = self.delivery.clone();
+            let batch = gvl::without_gvl(self.boundary(), None, |_| delivery.batch().cloned())?;
+            Ok(Batch::new(batch))
+        })
     }
     fn ack(&self, args: &[Value]) -> Result<i32, Error> {
-        let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
-        let token = Cancel::keyword(args.keywords)?;
-        let delivery = self.delivery.clone();
-        let result = gvl::without_gvl(token, |cancel| delivery.ack(Some(cancel)))?;
-        Ok(enums::Settlement::code(result))
+        crate::errors::guarded(self.boundary(), || {
+            let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
+            let token = Cancel::keyword(args.keywords)?;
+            let delivery = self.delivery.clone();
+            let result =
+                gvl::without_gvl(self.boundary(), token, |cancel| delivery.ack(Some(cancel)))?;
+            Ok(enums::Settlement::code(result))
+        })
     }
     fn retry(&self, args: &[Value]) -> Result<i32, Error> {
-        let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
-        let token = Cancel::keyword(args.keywords)?;
-        let delivery = self.delivery.clone();
-        let result = gvl::without_gvl(token, |cancel| delivery.retry(Some(cancel)))?;
-        Ok(enums::Settlement::code(result))
+        crate::errors::guarded(self.boundary(), || {
+            let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
+            let token = Cancel::keyword(args.keywords)?;
+            let delivery = self.delivery.clone();
+            let result = gvl::without_gvl(self.boundary(), token, |cancel| {
+                delivery.retry(Some(cancel))
+            })?;
+            Ok(enums::Settlement::code(result))
+        })
     }
     fn reject(&self, args: &[Value]) -> Result<i32, Error> {
-        let args = scan_args::<(String,), (), (), (), RHash, ()>(args)?;
-        let (reason,) = args.required;
-        let token = Cancel::keyword(args.keywords)?;
-        let delivery = self.delivery.clone();
-        let result = gvl::without_gvl(token, |cancel| delivery.reject(&reason, Some(cancel)))?;
-        Ok(enums::Settlement::code(result))
+        crate::errors::guarded(self.boundary(), || {
+            let args = scan_args::<(String,), (), (), (), RHash, ()>(args)?;
+            let (reason,) = args.required;
+            let token = Cancel::keyword(args.keywords)?;
+            let delivery = self.delivery.clone();
+            let result = gvl::without_gvl(self.boundary(), token, |cancel| {
+                delivery.reject(&reason, Some(cancel))
+            })?;
+            Ok(enums::Settlement::code(result))
+        })
     }
 }
 
@@ -503,6 +639,7 @@ pub(crate) fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
     Policy::register(ruby, module)?;
     Reopen::register(ruby, module)?;
     PendingSubmission::register(ruby, module)?;
+    SubmissionRow::register(ruby, module)?;
     SubmissionOutcome::register(ruby, module)?;
     Producer::register(ruby, module)?;
     Consumer::register(ruby, module)?;
@@ -572,7 +709,8 @@ impl SubmissionOutcome {
         outcome.define_method("message", method!(SubmissionOutcome::message, 0))?;
         outcome.define_method("refusal", method!(SubmissionOutcome::refusal, 0))?;
         outcome.define_method("defect", method!(SubmissionOutcome::defect, 0))?;
-        outcome.define_method("failure", method!(SubmissionOutcome::failure, 0))?;
+        outcome.define_method("row_count", method!(SubmissionOutcome::row_count, 0))?;
+        outcome.define_method("incomplete", method!(SubmissionOutcome::incomplete, 0))?;
         outcome.define_method("uncertainty", method!(SubmissionOutcome::uncertainty, 0))?;
         Ok(())
     }

@@ -16,6 +16,8 @@
 //! that moves listens on `127.0.3.<n>` instead. Nothing listens on `127.0.4.<n>`, which is the
 //! address a zone lists first when a scenario needs an answer that cannot connect. Every answer
 //! carries a one-second TTL, so a scenario that changes the zone observes the change within seconds.
+//! One addressing lets every answer be kept for an hour instead, so a node that was given one asks
+//! nothing more while the scenario runs, and no change of the zone reaches it.
 //! A literal addressing needs no name resolution, and its nodes load the host's own resolver
 //! configuration as a node in production does.
 
@@ -35,8 +37,10 @@ use crate::common::port_pool::{next_ports, release_test_ports};
 
 /// The domain every fixture name belongs to and the resolver's search domain.
 pub(crate) const FIXTURE_DOMAIN: &str = "nervix.test";
-/// The TTL of every fixture answer, positive or negative.
+/// The TTL of a fixture answer, positive or negative, that a change of the zone soon replaces.
 const FIXTURE_TTL: Duration = Duration::from_secs(1);
+/// The TTL of a fixture answer, positive or negative, that outlasts every scenario.
+const KEPT_ANSWER_TTL: Duration = Duration::from_secs(3_600);
 /// One-second queries with one retry, completed by the fixture domain.
 const FIXTURE_RESOLVER_CONFIGURATION: &str =
     "search nervix.test\noptions ndots:1 timeout:1 attempts:2\n";
@@ -54,6 +58,9 @@ pub(crate) enum PeerAddressing {
     /// Fully qualified names the scenario's DNS authority answers.
     #[strum(serialize = "DNS names")]
     DnsNames,
+    /// Fully qualified names whose every answer, a negative one included, may be kept for an hour.
+    #[strum(serialize = "DNS names kept for an hour")]
+    DnsNamesKeptForAnHour,
     /// Fully qualified names whose first answer is an address nothing listens on.
     #[strum(serialize = "DNS names behind an unreachable address")]
     DnsNamesBehindUnreachableAddress,
@@ -78,9 +85,23 @@ impl PeerAddressing {
         match self {
             Self::LiteralIpv4 | Self::LiteralIpv6 => false,
             Self::DnsNames
+            | Self::DnsNamesKeptForAnHour
             | Self::DnsNamesBehindUnreachableAddress
             | Self::SingleLabelDnsNames
             | Self::HostsFileNames => true,
+        }
+    }
+
+    /// How long a resolver may keep an answer of the scenario's DNS fixture.
+    fn answer_ttl(self) -> Duration {
+        match self {
+            Self::DnsNamesKeptForAnHour => KEPT_ANSWER_TTL,
+            Self::LiteralIpv4
+            | Self::LiteralIpv6
+            | Self::DnsNames
+            | Self::DnsNamesBehindUnreachableAddress
+            | Self::SingleLabelDnsNames
+            | Self::HostsFileNames => FIXTURE_TTL,
         }
     }
 
@@ -90,15 +111,17 @@ impl PeerAddressing {
             Self::LiteralIpv4 => IpAddr::V4(Ipv4Addr::LOCALHOST),
             Self::LiteralIpv6 => IpAddr::V6(Ipv6Addr::LOCALHOST),
             Self::DnsNames
+            | Self::DnsNamesKeptForAnHour
             | Self::DnsNamesBehindUnreachableAddress
             | Self::SingleLabelDnsNames
             | Self::HostsFileNames => IpAddr::V4(Ipv4Addr::new(127, 0, 2, index)),
         };
         let advertised_host = match self {
             Self::LiteralIpv4 | Self::LiteralIpv6 => listen_ip.to_string(),
-            Self::DnsNames | Self::DnsNamesBehindUnreachableAddress | Self::HostsFileNames => {
-                qualified_name(node_id)
-            }
+            Self::DnsNames
+            | Self::DnsNamesKeptForAnHour
+            | Self::DnsNamesBehindUnreachableAddress
+            | Self::HostsFileNames => qualified_name(node_id),
             Self::SingleLabelDnsNames => node_id.to_string(),
         };
         InterconnectAddress {
@@ -219,17 +242,46 @@ impl ClusterDns {
             PeerAddressing::HostsFileNames => DnsAnswer::Silent,
             PeerAddressing::DnsNamesBehindUnreachableAddress => DnsAnswer::Addresses {
                 addresses: vec![PeerAddressing::unreachable_ip(index), listen_ip],
-                ttl: FIXTURE_TTL,
+                ttl: self.addressing.answer_ttl(),
             },
             PeerAddressing::LiteralIpv4
             | PeerAddressing::LiteralIpv6
             | PeerAddressing::DnsNames
+            | PeerAddressing::DnsNamesKeptForAnHour
             | PeerAddressing::SingleLabelDnsNames => DnsAnswer::Addresses {
                 addresses: vec![listen_ip],
-                ttl: FIXTURE_TTL,
+                ttl: self.addressing.answer_ttl(),
             },
         };
         self.authority.set(&name, answer);
+    }
+
+    /// Rewrite the hosts file so it gives `node_id`'s name `listen_ip`, as an administrator edits
+    /// the file the nodes read. The file is replaced by one rename, so a reader sees the old file or
+    /// the new one. A node reads it again only when it is asked to reload its files.
+    pub(crate) fn name_in_hosts_file(&self, node_id: &str, listen_ip: IpAddr) -> io::Result<()> {
+        let name = qualified_name(node_id);
+        let current = std::fs::read_to_string(&self.configuration.hosts_file)?;
+        let mut renamed = false;
+        let mut lines = Vec::new();
+        for line in current.lines() {
+            if line.split_whitespace().nth(1) == Some(name.as_str()) {
+                lines.push(format!("{listen_ip} {name}"));
+                renamed = true;
+            } else {
+                lines.push(line.to_owned());
+            }
+        }
+        if !renamed {
+            return Err(io::Error::other(format!(
+                "the hosts file lists no '{name}'"
+            )));
+        }
+        let mut contents = lines.join("\n");
+        contents.push('\n');
+        let staged = self.configuration.hosts_file.with_extension("staged");
+        std::fs::write(&staged, contents)?;
+        std::fs::rename(staged, &self.configuration.hosts_file)
     }
 
     /// Answer `node_id`'s name with `answer` from the next question on.
@@ -241,10 +293,10 @@ impl ClusterDns {
     pub(crate) fn answer_name(&self, name: &str, answer: FixtureAnswer) {
         let answer = match answer {
             FixtureAnswer::NameNotFound => DnsAnswer::NameNotFound {
-                negative_ttl: FIXTURE_TTL,
+                negative_ttl: self.addressing.answer_ttl(),
             },
             FixtureAnswer::NoAddresses => DnsAnswer::NoAddresses {
-                negative_ttl: FIXTURE_TTL,
+                negative_ttl: self.addressing.answer_ttl(),
             },
             FixtureAnswer::Silence => DnsAnswer::Silent,
         };
@@ -258,7 +310,7 @@ impl ClusterDns {
             name,
             DnsAnswer::Addresses {
                 addresses,
-                ttl: FIXTURE_TTL,
+                ttl: self.addressing.answer_ttl(),
             },
         );
     }

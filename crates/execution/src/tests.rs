@@ -8,8 +8,8 @@ use ubyte::ByteUnit;
 
 use crate::{
     ADMISSION_TOKEN_BYTES, AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded,
-    CpuPermitCounts, CpuSemaphore, DataKind, DataLimits, ExecutionConfig, ExecutionConfigError,
-    Executor, MemoryBudgets, MemoryClass, OperationLimits,
+    Charge, CpuPermitCounts, CpuSemaphore, DataKind, DataLimits, ExecutionConfig,
+    ExecutionConfigError, Executor, MemoryBudgets, MemoryClass, OperationLimits,
 };
 
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
@@ -167,6 +167,207 @@ fn charged_bytes_keep_their_own_size_and_the_room_their_only_holder_keeps() {
         "keeping more room than the charge holds returns nothing and takes nothing"
     );
     drop(body);
+    assert_eq!(executor.data_memory().total_bytes, 0);
+}
+
+/// Bytes that arrived under a charge for more than themselves lend the rest to work on them. The
+/// total counts the lent part once, and has to hold nothing more for it, so a full budget cannot
+/// hold the work back.
+#[test]
+fn charged_bytes_lend_the_room_beyond_their_own_size_while_their_class_is_full() {
+    let executor = Executor::default();
+    let total = || executor.data_memory().total_bytes;
+    let ceiling = executor
+        .data_limits()
+        .ceiling(DataKind::Arriving)
+        .expect("default Data limits fit u64");
+    let operation = executor
+        .try_reserve(DataKind::Arriving, 1000)
+        .expect("an empty Data budget takes a small operation");
+    let mut body = crate::ChargedBytes::from_owned(vec![7; 100], operation);
+    let others = executor
+        .try_reserve(DataKind::Arriving, ceiling - total())
+        .expect("other work takes all the room the operation left");
+
+    let lent = body
+        .lend(900)
+        .expect("a body lends all the room its own charge holds");
+    assert_eq!(lent.bytes(), 900);
+    assert_eq!(total(), ceiling);
+    let refusal = body
+        .lend(1)
+        .expect_err("the charge for the bytes themselves is never lent");
+    assert_eq!(
+        refusal.current_context(),
+        &AdmissionError::ExceedsBudget {
+            class: Charge::Data(DataKind::Arriving).as_str(),
+            requested: 1,
+            capacity: 0,
+        }
+    );
+
+    body.take_back(lent)
+        .expect("the lent part joins the charge it came from");
+    assert_eq!(total(), ceiling);
+    assert_eq!(&*body, &[7; 100][..]);
+    body.keep_charge_for(250);
+    assert_eq!(
+        ceiling - total(),
+        650,
+        "the body keeps its bytes and the room asked for, the lent part included"
+    );
+
+    drop(others);
+    drop(body);
+    assert_eq!(total(), 0);
+}
+
+#[test]
+fn charged_bytes_another_handle_shares_lend_nothing_and_take_nothing_back() {
+    let executor = Executor::default();
+    let total = || executor.data_memory().total_bytes;
+    let operation = executor
+        .try_reserve(DataKind::Arriving, 1000)
+        .expect("an empty Data budget takes a small operation");
+    let mut body = crate::ChargedBytes::from_owned(vec![7; 100], operation);
+
+    let shared = body.clone();
+    let refusal = body
+        .lend(1)
+        .expect_err("another handle may still need the room");
+    assert!(matches!(
+        refusal.current_context(),
+        AdmissionError::ExceedsBudget {
+            requested: 1,
+            capacity: 0,
+            ..
+        }
+    ));
+    assert_eq!(total(), 1000);
+    drop(shared);
+
+    let lent = body
+        .lend(400)
+        .expect("the only handle lends its room again");
+    let shared = body.clone();
+    let refusal = body
+        .take_back(lent)
+        .expect_err("a charge another handle shares does not change");
+    assert!(matches!(
+        refusal.current_context(),
+        AdmissionError::ExceedsBudget {
+            requested: 400,
+            capacity: 0,
+            ..
+        }
+    ));
+    assert_eq!(
+        total(),
+        600,
+        "a part that cannot join its charge returns to the total"
+    );
+    drop(shared);
+
+    let foreign = executor
+        .try_reserve(MemoryClass::Bulk, 10)
+        .expect("an empty bulk budget takes a small charge");
+    let refusal = body
+        .take_back(foreign)
+        .expect_err("a charge of another budget never joins");
+    assert!(matches!(
+        refusal.current_context(),
+        AdmissionError::DifferentBudget { .. }
+    ));
+    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(total(), 600);
+}
+
+/// Bytes whose charge has an owner give all of it back to the owner, the room beyond the bytes
+/// included, once their last handle drops, wherever it drops, and never to the total meanwhile. An
+/// owner that stopped waiting leaves the charge to the total, and such bytes are never taken apart.
+#[test]
+fn charged_bytes_with_an_owner_give_their_whole_charge_back_to_it_once_the_last_handle_drops() {
+    use futures_util::FutureExt as _;
+
+    let executor = Executor::default();
+    let reserved = || executor.data_memory().total_bytes;
+    let charge = executor
+        .try_reserve(DataKind::Transfer, 1_000)
+        .expect("an empty Data budget takes a small room");
+    let (body, returning) = crate::ChargedBytes::from_owned_returning(vec![7; 100], charge);
+    let sent = body.slice(0, 50).expect("the window lies inside the body");
+    let body = body
+        .try_into_parts()
+        .expect_err("bytes whose charge has an owner are never taken apart");
+    drop(body);
+    let mut returned = std::pin::pin!(returning.returned());
+    assert!(
+        returned.as_mut().now_or_never().is_none(),
+        "a handle another holder keeps holds the charge"
+    );
+    assert_eq!(reserved(), 1_000, "the total keeps counting the held bytes");
+
+    drop(sent);
+    let room = returned
+        .now_or_never()
+        .expect("the last handle's drop hands the charge back at once");
+    assert_eq!(
+        room.bytes(),
+        1_000,
+        "the room beyond the bytes comes back too"
+    );
+    assert_eq!(reserved(), 1_000, "the owner holds the room, not the total");
+    drop(room);
+    assert_eq!(reserved(), 0);
+
+    let charge = executor
+        .try_reserve(DataKind::Transfer, 100)
+        .expect("an empty Data budget takes a small body");
+    let (body, returning) = crate::ChargedBytes::from_owned_returning(vec![7; 100], charge);
+    drop(returning);
+    assert_eq!(reserved(), 100, "the bytes still hold their charge");
+    drop(body);
+    assert_eq!(
+        reserved(),
+        0,
+        "an owner that stopped waiting leaves the charge to the total"
+    );
+}
+
+#[test]
+fn charged_bytes_hand_back_their_allocation_and_charge_only_to_their_only_whole_holder() {
+    let executor = Executor::default();
+    let charge = executor
+        .try_reserve(DataKind::Transfer, 100)
+        .expect("an empty Data budget takes a small body");
+    let body = crate::ChargedBytes::from_owned(vec![7; 100], charge);
+
+    let shared = body.clone();
+    let body = body
+        .try_into_parts()
+        .expect_err("an allocation another handle shares stays shared");
+    assert!(body.shares_allocation_with(&shared));
+    drop(shared);
+
+    let part = body.slice(10, 20).expect("the window lies inside the body");
+    let part = part
+        .try_into_parts()
+        .expect_err("a window onto part of an allocation does not own it");
+    assert_eq!(&*part, &[7; 10][..]);
+    drop(part);
+
+    let (bytes, charge) = body
+        .try_into_parts()
+        .expect("the only handle spanning its whole allocation owns it");
+    assert_eq!(bytes, vec![7; 100]);
+    assert_eq!(charge.bytes(), 100);
+    assert_eq!(
+        executor.data_memory().total_bytes,
+        100,
+        "the charge leaves with the allocation"
+    );
+    drop(bytes);
+    drop(charge);
     assert_eq!(executor.data_memory().total_bytes, 0);
 }
 
@@ -1275,6 +1476,51 @@ async fn a_job_runs_inline_or_behind_its_semaphore_as_its_form_says() {
     assert_eq!((control.admitted, control.completed), (1, 1));
 }
 
+/// A cooperative loop lets the other tasks of its worker run once it has gone through a unit of
+/// items or of their bytes, whichever comes first.
+#[nervix_primitives::test]
+async fn a_cooperative_loop_yields_after_a_unit_of_items_or_of_bytes() {
+    let half = crate::COOPERATIVE_UNIT_BYTES / 2;
+    for (bytes, items) in [
+        (0, crate::COOPERATIVE_UNIT_ITEMS),
+        (1, crate::COOPERATIVE_UNIT_ITEMS),
+        (half, 2),
+        (half + 1, 2),
+        (crate::COOPERATIVE_UNIT_BYTES, 1),
+        (u64::MAX, 1),
+    ] {
+        let mut units = crate::CooperativeUnits::new();
+        for round in 0..3 {
+            for item in 1..=items {
+                let mut step = std::pin::pin!(units.item_of_bytes(bytes));
+                let yielded = futures_util::poll!(step.as_mut()).is_pending();
+                let what = format!("item {item} of round {round} with {bytes} bytes");
+                assert_eq!(yielded, item == items, "{what}");
+                if yielded {
+                    assert!(step.await, "{what} ends a unit and says so");
+                }
+            }
+        }
+    }
+}
+
+/// A job whose time follows the items it visits runs inline for as many as one cooperative unit
+/// holds, and behind its semaphore for one more.
+#[test]
+fn a_job_of_items_runs_inline_for_one_cooperative_unit() {
+    let form = |items| crate::CpuForm::for_items(items, CpuSemaphore::Control);
+    for items in [0, 1, crate::COOPERATIVE_UNIT_ITEMS] {
+        assert_eq!(form(items), crate::CpuForm::Inline, "{items} items");
+    }
+    for items in [crate::COOPERATIVE_UNIT_ITEMS + 1, usize::MAX] {
+        assert_eq!(
+            form(items),
+            crate::CpuForm::Behind(CpuSemaphore::Control),
+            "{items} items"
+        );
+    }
+}
+
 #[cfg(not(feature = "turmoil"))]
 async fn connector_blocking_isolation() {
     let executor = small_executor();
@@ -1346,26 +1592,32 @@ mod simulation_checks {
     }
 }
 
+/// A driver's panic is never the outcome of its connector call. A process's panic endpoint ends it
+/// first; where none is installed, as in this test, the caller's join re-raises the panic with its
+/// payload, and the test catches it.
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
 #[nervix_primitives::test]
-async fn a_panicking_connector_call_returns_its_permit_and_charge() {
+async fn a_panicking_connector_call_re_raises_in_its_caller() {
+    use futures_util::FutureExt as _;
+
     let executor = small_executor();
     let charge = executor
         .reserve(MemoryClass::Commands, 64)
         .await
         .expect("the test job fits its budget");
-    let failure = executor
-        .connector_blocking_permit()
-        .await
-        .run::<()>(charge, |_, _| panic!("the test simulates a driver panic"))
-        .await
-        .expect_err("the caller receives a typed failure");
-    assert!(matches!(
-        failure.current_context(),
-        crate::ExecutionError::JobPanicked { .. }
-    ));
-    assert_eq!(executor.connector_blocking().available, 1);
-    assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
+    let permit = executor.connector_blocking_permit().await;
+    let outcome = std::panic::AssertUnwindSafe(permit.run::<()>(charge, |_, _| {
+        std::panic::panic_any("the test simulates a driver panic")
+    }))
+    .catch_unwind()
+    .await;
+    let Err(payload) = outcome else {
+        panic!("a driver's panic never becomes the call's outcome");
+    };
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"the test simulates a driver panic")
+    );
 }
 
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
@@ -2033,6 +2285,11 @@ async fn an_operation_limit_stops_a_writer_before_its_class_does() {
     let mut buffer = crate::BudgetedBuffer::with_limit(reservation, 100 * 1024);
     let chunk = vec![3_u8; 64 * 1024];
     buffer.write_all(&chunk).expect("the first chunk fits");
+    assert_eq!(
+        buffer.limit_exceeded(),
+        None,
+        "a writer within its limit has nothing to report"
+    );
     let error = buffer
         .write_all(&chunk)
         .expect_err("the second chunk crosses the operation limit");
@@ -2044,6 +2301,19 @@ async fn an_operation_limit_stops_a_writer_before_its_class_does() {
     assert!(
         error.to_string().contains("102400"),
         "the failure names the operation limit: {error}"
+    );
+    assert_eq!(
+        buffer.limit_exceeded(),
+        Some(BufferLimitExceeded {
+            limit: 100 * 1024,
+            required: 128 * 1024,
+        }),
+        "a serializer that drops its writer's error leaves the cause on the buffer"
+    );
+    assert_eq!(
+        buffer.shortfall(),
+        None,
+        "no larger charge would let the write through"
     );
     assert!(
         executor.snapshot().data.total_bytes < 100 * 1024,
@@ -2094,6 +2364,11 @@ async fn a_typed_append_tells_a_full_class_from_an_operation_limit() {
         "an io::Write writer reports the class's own refusal: {error}"
     );
     assert_eq!(buffer.len(), 4096, "a refused write keeps nothing");
+    assert_eq!(
+        buffer.limit_exceeded(),
+        None,
+        "a full class is not the operation's limit"
+    );
 
     drop(occupied);
     buffer

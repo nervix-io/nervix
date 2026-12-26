@@ -13,12 +13,12 @@
 use std::num::NonZeroU32;
 
 use chumsky::prelude::*;
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AlterSchema, AlterSchemaOperation, AlterWireSchema, AlterWireSchemaOperation, AvroType,
     CborType, CreateAvroWireSchema, CreateCborWireSchema, CreateJsonWireSchema, CreateSchema,
-    CreateStatement, CreateWireSchema, JsonType, Model, ParseAsType, SchemaField, Statement,
-    WireSchemaField, WireSchemaStrictness,
+    CreateStatement, CreateWireSchema, DecimalDigits, DecimalType, JsonType, Model, ParseAsType,
+    SchemaField, Statement, WireSchemaField, WireSchemaStrictness,
 };
 
 pub use crate::parser_support::{Diagnostic, LexedInput, ParseFromSourceError};
@@ -51,15 +51,16 @@ fn cbor_type<'src>()
         kw(Identifier::Text).to(CborType::Text),
         kw(Identifier::Bytes).to(CborType::Bytes),
         kw(Identifier::Array).to(CborType::Array),
+        kw(Identifier::Decimal).to(CborType::Decimal),
     )
 }
 
-/// An AVRO field type: a primitive type, or `array<item>` whose item is any AVRO type, arrays
-/// included, because an Avro array schema always names its items.
+/// An AVRO field type: a scalar, including `decimal<p, s>`, or `array<item>` whose item is any
+/// AVRO field type.
 fn avro_type<'src>()
 -> impl Parser<'src, &'src [Token], AvroType, extra::Err<ParseError<'src>>> + Clone {
     recursive(|ty| {
-        let primitive = boxed_choice!(
+        let scalar = boxed_choice!(
             kw(Identifier::Boolean).to(AvroType::Boolean),
             kw(Identifier::Int).to(AvroType::Int),
             kw(Identifier::Long).to(AvroType::Long),
@@ -67,35 +68,103 @@ fn avro_type<'src>()
             kw(Identifier::Double).to(AvroType::Double),
             kw(Identifier::Bytes).to(AvroType::Bytes),
             kw(Identifier::String).to(AvroType::String),
+            decimal_type().map(AvroType::Decimal),
         );
         let array = kw(Identifier::Array)
             .ignore_then(ty.delimited_by(tok(Token::Lt), tok(Token::Gt)))
             .map(AvroType::array_of);
-        choice((array, primitive)).boxed()
+        choice((array, scalar)).boxed()
     })
+}
+
+pub(crate) fn nervix_scalar_type<'src>()
+-> impl Parser<'src, &'src [Token], ParseAsType, extra::Err<ParseError<'src>>> + Clone {
+    boxed_choice!(
+        kw(Identifier::U8).to(ParseAsType::U8),
+        kw(Identifier::I8).to(ParseAsType::I8),
+        kw(Identifier::U16).to(ParseAsType::U16),
+        kw(Identifier::I16).to(ParseAsType::I16),
+        kw(Identifier::U32).to(ParseAsType::U32),
+        kw(Identifier::I32).to(ParseAsType::I32),
+        kw(Identifier::U64).to(ParseAsType::U64),
+        kw(Identifier::I64).to(ParseAsType::I64),
+        kw(Identifier::Bool).to(ParseAsType::Bool),
+        kw(Identifier::String).to(ParseAsType::String),
+        kw(Identifier::Bytes).to(ParseAsType::Bytes),
+        kw(Identifier::Datetime).to(ParseAsType::Datetime),
+        kw(Identifier::Duration).to(ParseAsType::Duration),
+        decimal_type().map(ParseAsType::Decimal),
+        kw(Identifier::F32).to(ParseAsType::F32),
+        kw(Identifier::F64).to(ParseAsType::F64),
+    )
+}
+
+/// A `DECIMAL<p, s>` type: its precision, from 1 to 76 digits, then its scale, from 0 to the
+/// precision, both written.
+///
+/// A number outside its bound is reported at its own token, naming the bound, and the type goes on
+/// with the smallest digits in its place: once `DECIMAL <` is read the words belong to a decimal
+/// type, so failing it would bury the refusal behind an error about what follows.
+fn decimal_type<'src>()
+-> impl Parser<'src, &'src [Token], DecimalType, extra::Err<ParseError<'src>>> + Clone {
+    let precision = select! { Token::NumberLiteral(raw) => raw }
+        .labelled("decimal_precision")
+        .validate(|raw: String, extra, emitter| {
+            let refusal = match crate::parser_support::integer_literal::<u64>(&raw) {
+                Ok(precision) => match DecimalDigits::new(precision, 0) {
+                    Ok(digits) => return digits.precision(),
+                    Err(refusal) => refusal.to_string(),
+                },
+                Err(_) => format!(
+                    "a precision is a whole number from 1 to {}",
+                    DecimalDigits::MAX_PRECISION
+                ),
+            };
+            emitter.emit(Rich::custom(
+                extra.span(),
+                format!("invalid DECIMAL precision '{raw}': {refusal}"),
+            ));
+            1
+        });
+    let scale = select! { Token::NumberLiteral(raw) => raw }
+        .labelled("decimal_scale")
+        .map_with(|raw: String, extra| (raw, extra.span()));
+    kw(Identifier::Decimal)
+        .ignore_then(
+            precision
+                .then_ignore(tok(Token::Comma))
+                .then(scale)
+                .delimited_by(tok(Token::Lt), tok(Token::Gt)),
+        )
+        .validate(|(precision, (raw, span)), _, emitter| {
+            let refusal = match crate::parser_support::integer_literal::<u64>(&raw) {
+                Ok(scale) => match DecimalType::new(u64::from(precision), scale) {
+                    Ok(decimal) => return decimal,
+                    Err(refusal) => refusal.to_string(),
+                },
+                Err(_) => format!("a scale is a whole number from 0 to the precision {precision}"),
+            };
+            emitter.emit(Rich::custom(
+                span,
+                format!("invalid DECIMAL scale '{raw}': {refusal}"),
+            ));
+            DecimalType::from(
+                DecimalDigits::new(u64::from(precision), 0)
+                    .verified("the precision above is within the bounds"),
+            )
+        })
+        .boxed()
 }
 
 pub(crate) fn nervix_type<'src>()
 -> impl Parser<'src, &'src [Token], ParseAsType, extra::Err<ParseError<'src>>> + Clone {
-    recursive(|ty| {
-        let scalar = boxed_choice!(
-            kw(Identifier::U8).to(ParseAsType::U8),
-            kw(Identifier::I8).to(ParseAsType::I8),
-            kw(Identifier::U16).to(ParseAsType::U16),
-            kw(Identifier::I16).to(ParseAsType::I16),
-            kw(Identifier::U32).to(ParseAsType::U32),
-            kw(Identifier::I32).to(ParseAsType::I32),
-            kw(Identifier::U64).to(ParseAsType::U64),
-            kw(Identifier::I64).to(ParseAsType::I64),
-            kw(Identifier::Bool).to(ParseAsType::Bool),
-            kw(Identifier::String).to(ParseAsType::String),
-            kw(Identifier::Bytes).to(ParseAsType::Bytes),
-            kw(Identifier::Datetime).to(ParseAsType::Datetime),
-            kw(Identifier::Duration).to(ParseAsType::Duration),
-            kw(Identifier::F32).to(ParseAsType::F32),
-            kw(Identifier::F64).to(ParseAsType::F64),
-        );
+    declared_type(nervix_scalar_type())
+}
 
+pub(crate) fn declared_type<'src>(
+    scalar: impl Parser<'src, &'src [Token], ParseAsType, extra::Err<ParseError<'src>>> + Clone + 'src,
+) -> impl Parser<'src, &'src [Token], ParseAsType, extra::Err<ParseError<'src>>> + Clone {
+    recursive(|ty| {
         // The label goes on the number itself, not on the checked parser: labelling the check
         // would rewrite the messages below into a bare expectation and lose the explanation.
         let array_len = select! { Token::NumberLiteral(raw) => raw }
@@ -588,7 +657,6 @@ pub fn suggest_alter_wire_schema(input: &str, cursor: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use meticulous::ResultExt as _;
     use nonzero_ext::nonzero;
 
     use super::*;
@@ -666,6 +734,131 @@ mod tests {
         let named = parse_create_schema("CREATE SCHEMA waits (duration DURATION);")
             .assured("a field may be named like the type it holds");
         assert_eq!(named.body.fields[0].name.as_str(), "duration");
+    }
+
+    fn decimal(precision: u64, scale: u64) -> ParseAsType {
+        ParseAsType::Decimal(
+            DecimalType::new(precision, scale).assured("the test digits are within the bounds"),
+        )
+    }
+
+    #[test]
+    fn decimal_schema_fields_name_their_digits_at_every_depth() {
+        let parsed = parse_create_schema(
+            "CREATE SCHEMA payment (id STRING, price DECIMAL<10, 2>, rates VEC<decimal<5,4>>, \
+             pair ARRAY<DECIMAL<76, 76>, 2> OPTIONAL, decimal DECIMAL<1, 0>, wide \
+             VEC<ARRAY<DECIMAL<39, 0>, 3>>);",
+        )
+        .assured("decimal fields follow the internal schema grammar");
+        let types: Vec<_> = parsed
+            .body
+            .fields
+            .iter()
+            .map(|field| field.ty.clone())
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                ParseAsType::String,
+                decimal(10, 2),
+                ParseAsType::Vec {
+                    element: Box::new(decimal(5, 4)),
+                },
+                ParseAsType::Array {
+                    element: Box::new(decimal(76, 76)),
+                    len: NonZeroU32::new(2).assured("two is positive"),
+                },
+                decimal(1, 0),
+                ParseAsType::Vec {
+                    element: Box::new(ParseAsType::Array {
+                        element: Box::new(decimal(39, 0)),
+                        len: NonZeroU32::new(3).assured("three is positive"),
+                    }),
+                },
+            ]
+        );
+        assert!(parsed.body.fields[3].optional);
+        // A field may be named like the type it holds.
+        assert_eq!(parsed.body.fields[4].name.as_str(), "decimal");
+    }
+
+    #[test]
+    fn a_decimal_type_outside_its_bounds_is_refused_naming_the_bound() {
+        for (input, refusal) in [
+            (
+                "CREATE SCHEMA p (price DECIMAL<77, 0>);",
+                "invalid DECIMAL precision '77': precision 77 is outside 1 to 76",
+            ),
+            (
+                "CREATE SCHEMA p (price DECIMAL<0, 0>);",
+                "invalid DECIMAL precision '0': precision 0 is outside 1 to 76",
+            ),
+            (
+                "CREATE SCHEMA p (price DECIMAL<300, 0>);",
+                "precision 300 is outside 1 to 76",
+            ),
+            (
+                "CREATE SCHEMA p (price DECIMAL<10, 11>);",
+                "invalid DECIMAL scale '11': scale 11 is above precision 10",
+            ),
+            (
+                "CREATE SCHEMA p (price VEC<DECIMAL<5, 6>>);",
+                "scale 6 is above precision 5",
+            ),
+            (
+                "CREATE SCHEMA p (price DECIMAL<10.5, 2>);",
+                "a precision is a whole number from 1 to 76",
+            ),
+            (
+                "CREATE SCHEMA p (price DECIMAL<10, 2.5>);",
+                "a scale is a whole number from 0 to the precision 10",
+            ),
+        ] {
+            let error = parse_create_schema(input).expect_err("the digits are out of bounds");
+            assert!(error.to_string().contains(refusal), "{input}: {error}");
+        }
+        for input in [
+            "CREATE SCHEMA p (price DECIMAL);",
+            "CREATE SCHEMA p (price DECIMAL<10>);",
+            "CREATE SCHEMA p (price DECIMAL<10, 2, 3>);",
+            "CREATE SCHEMA p (price DECIMAL<-1, 0>);",
+            "CREATE SCHEMA p (price DECIMAL<, 2>);",
+            "CREATE SCHEMA p (price DECIMAL(10, 2));",
+            "CREATE SCHEMA p (price DECIMAL<STRING>);",
+        ] {
+            assert!(parse_create_schema(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn completion_offers_decimal_and_then_its_digits() {
+        let input = "CREATE SCHEMA payment (price ";
+        let suggestions = crate::statement::suggest_statement(input, input.len());
+        assert!(
+            suggestions.contains(&"DECIMAL".to_string()),
+            "{suggestions:?}"
+        );
+        let input = "CREATE SCHEMA payment (price VEC<";
+        let suggestions = crate::statement::suggest_statement(input, input.len());
+        assert!(
+            suggestions.contains(&"DECIMAL".to_string()),
+            "{suggestions:?}"
+        );
+        // A cursor that still touches a word completes that word; the next token follows a space.
+        for (input, expected) in [
+            ("CREATE SCHEMA payment (price DECIM", "DECIMAL"),
+            ("CREATE SCHEMA payment (price DECIMAL ", "<"),
+            ("CREATE SCHEMA payment (price DECIMAL<", "decimal_precision"),
+            ("CREATE SCHEMA payment (price DECIMAL<10 ", ","),
+            ("CREATE SCHEMA payment (price DECIMAL<10, ", "decimal_scale"),
+            ("CREATE SCHEMA payment (price DECIMAL<10, 2 ", ">"),
+        ] {
+            let suggestions = crate::statement::suggest_statement(input, input.len());
+            assert!(
+                suggestions.iter().any(|suggestion| suggestion == expected),
+                "{input}: {suggestions:?}"
+            );
+        }
     }
 
     #[test]
@@ -1049,6 +1242,63 @@ mod tests {
     }
 
     #[test]
+    fn renders_avro_decimal_fields_and_nested_items_with_their_digits() {
+        let rendered = canonical_avro_wire_schema(
+            "CREATE WIRE AVRO SCHEMA amounts MODE STRICT (price DecImAl<10,2>, history \
+             array<array<decimal<76,4>>>);",
+        );
+        assert!(rendered.contains("price DECIMAL<10, 2>"), "{rendered}");
+        assert!(
+            rendered.contains("history ARRAY<ARRAY<DECIMAL<76, 4>>>"),
+            "{rendered}"
+        );
+        assert_eq!(canonical_avro_wire_schema(&rendered), rendered);
+    }
+
+    #[test]
+    fn wire_decimal_syntax_and_completion_follow_each_formats_vocabulary() {
+        for input in [
+            "CREATE WIRE JSON SCHEMA amounts MODE STRICT (price decimal);",
+            "CREATE WIRE CBOR SCHEMA amounts MODE STRICT (price decimal<10, 2>);",
+            "CREATE WIRE AVRO SCHEMA amounts MODE STRICT (price decimal);",
+            "CREATE WIRE AVRO SCHEMA amounts MODE STRICT (price decimal<77, 2>);",
+            "CREATE WIRE AVRO SCHEMA amounts MODE STRICT (price decimal<10, 11>);",
+        ] {
+            assert!(parse_create_wire_schema(input).is_err(), "{input}");
+        }
+        for (input, expected) in [
+            (
+                "CREATE WIRE AVRO SCHEMA amounts MODE STRICT (price decimal ",
+                "<",
+            ),
+            (
+                "CREATE WIRE AVRO SCHEMA amounts MODE STRICT (price decimal<",
+                "decimal_precision",
+            ),
+            (
+                "CREATE WIRE AVRO SCHEMA amounts MODE STRICT (price decimal<10, ",
+                "decimal_scale",
+            ),
+            (
+                "CREATE WIRE CBOR SCHEMA amounts MODE STRICT (price ",
+                "DECIMAL",
+            ),
+        ] {
+            let suggestions = crate::statement::suggest_statement(input, input.len());
+            assert!(
+                suggestions.iter().any(|item| item == expected),
+                "{input}: {suggestions:?}"
+            );
+        }
+        let input = "CREATE WIRE CBOR SCHEMA amounts MODE STRICT (price decimal ";
+        let suggestions = crate::statement::suggest_statement(input, input.len());
+        assert!(
+            !suggestions.iter().any(|item| item == "<"),
+            "{suggestions:?}"
+        );
+    }
+
+    #[test]
     fn alters_an_avro_field_to_an_array_of_its_item_type() {
         let parsed = parse_alter_wire_schema(
             "ALTER WIRE AVRO SCHEMA lists ADD FIELD added array<long> OPTIONAL, ALTER FIELD \
@@ -1099,7 +1349,8 @@ mod tests {
             assert_eq!(
                 suggestions,
                 [
-                    "ARRAY", "BOOLEAN", "BYTES", "DOUBLE", "FLOAT", "INT", "LONG", "STRING"
+                    "ARRAY", "BOOLEAN", "BYTES", "DECIMAL", "DOUBLE", "FLOAT", "INT", "LONG",
+                    "STRING"
                 ],
                 "{input}"
             );
@@ -1242,7 +1493,7 @@ mod tests {
         assert_eq!(
             suggestions,
             [
-                "ARRAY", "BOOLEAN", "BYTES", "DOUBLE", "FLOAT", "INT", "LONG", "STRING"
+                "ARRAY", "BOOLEAN", "BYTES", "DECIMAL", "DOUBLE", "FLOAT", "INT", "LONG", "STRING"
             ]
         );
     }
@@ -1289,8 +1540,10 @@ mod tests {
     fn suggests_types_from_cbor_wire_schema_grammar() {
         let input = "CREATE WIRE CBOR SCHEMA s MODE LOOSE (id ";
         let suggestions = suggest_create_wire_schema(input, input.len());
-        assert_eq!(suggestions.len(), 6);
-        for ty in ["INTEGER", "FLOAT", "BOOLEAN", "TEXT", "BYTES", "ARRAY"] {
+        assert_eq!(suggestions.len(), 7);
+        for ty in [
+            "INTEGER", "FLOAT", "BOOLEAN", "TEXT", "BYTES", "ARRAY", "DECIMAL",
+        ] {
             assert!(suggestions.contains(&ty.to_string()), "missing {ty}");
         }
     }
@@ -1298,9 +1551,9 @@ mod tests {
     #[test]
     fn parses_each_cbor_wire_representation() {
         let input = "CREATE WIRE CBOR SCHEMA values MODE STRICT (a integer, b float, c boolean, d \
-                     text, e bytes, f array);";
+                     text, e bytes, f array, g DeCiMaL);";
         let Statement::Create(create) =
-            parse_create_wire_schema(input).expect("all six CBOR types parse")
+            parse_create_wire_schema(input).expect("every CBOR type parses")
         else {
             panic!("the statement creates a wire schema");
         };
@@ -1317,6 +1570,7 @@ mod tests {
                 CborType::Text,
                 CborType::Bytes,
                 CborType::Array,
+                CborType::Decimal,
             ]
         );
     }

@@ -4,8 +4,9 @@ use std::num::{NonZeroU32, NonZeroUsize};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    BinaryOperator, CaseBranch, Expression, FieldReference, FieldScope, Float64Literal, JsonPath,
-    JsonPathStep, Literal, MembershipOperator, ParseAsType, RangeOperator, UnaryOperator,
+    BinaryOperator, CaseBranch, ConversionFunction, Expression, FieldReference, FieldScope,
+    Float64Literal, JsonPath, JsonPathStep, Literal, MembershipOperator, ParseAsType,
+    RangeOperator, TotalFunction, UnaryOperator,
 };
 
 use crate::{Arbitrary, Domain};
@@ -24,29 +25,12 @@ const LIST_ITEMS: usize = 4;
 /// Built-in functions a call names beside generated names. Several share their spelling with a
 /// statement keyword, and `max`, `right` and `replace` with one that begins the clause after an
 /// expression: `MAX TIME`, a correlator's `RIGHT FROM` and an `ALTER` list's `, REPLACE ROUTE`.
-/// A statement reads each of them as a call wherever an expression is written.
-const FUNCTIONS: [&str; 20] = [
+/// A statement reads each of them as a call wherever an expression is written. `sum`, `avg` and
+/// `mean` are the totals, whose calls may write their result type.
+const FUNCTIONS: [&str; 22] = [
     "lower", "upper", "now", "coalesce", "abs", "concat", "length", "greatest", "least", "clamp",
-    "min", "max", "sum", "count", "first", "last", "left", "right", "replace", "log",
-];
-
-/// Every scalar type a conversion names.
-const SCALAR_TYPES: [ParseAsType; 15] = [
-    ParseAsType::U8,
-    ParseAsType::I8,
-    ParseAsType::U16,
-    ParseAsType::I16,
-    ParseAsType::U32,
-    ParseAsType::I32,
-    ParseAsType::U64,
-    ParseAsType::I64,
-    ParseAsType::Bool,
-    ParseAsType::String,
-    ParseAsType::Datetime,
-    ParseAsType::Duration,
-    ParseAsType::F32,
-    ParseAsType::F64,
-    ParseAsType::Bytes,
+    "min", "max", "sum", "avg", "mean", "count", "first", "last", "left", "right", "replace",
+    "log",
 ];
 
 const BINARY_OPERATORS: [BinaryOperator; 15] = [
@@ -83,6 +67,8 @@ pub enum ExpressionForm {
     Membership,
     Range,
     TryCast,
+    Parse,
+    TryParse,
     JsonValue,
     TryJsonValue,
     JsonExists,
@@ -97,7 +83,12 @@ impl ExpressionForm {
             Expression::Field(_) => Self::Field,
             Expression::Unary { .. } => Self::Unary,
             Expression::Binary { .. } => Self::Binary,
-            Expression::Cast { .. } => Self::Cast,
+            Expression::Conversion { function, .. } => match function {
+                ConversionFunction::Cast => Self::Cast,
+                ConversionFunction::TryCast => Self::TryCast,
+                ConversionFunction::Parse => Self::Parse,
+                ConversionFunction::TryParse => Self::TryParse,
+            },
             Expression::Call { .. } => Self::Call,
             Expression::UdfCall { .. } => Self::UdfCall,
             Expression::Array(_) => Self::Array,
@@ -105,7 +96,6 @@ impl ExpressionForm {
             Expression::Case { .. } => Self::Case,
             Expression::Membership { .. } => Self::Membership,
             Expression::Range { .. } => Self::Range,
-            Expression::TryCast { .. } => Self::TryCast,
             Expression::JsonValue { .. } => Self::JsonValue,
             Expression::TryJsonValue { .. } => Self::TryJsonValue,
             Expression::JsonExists { .. } => Self::JsonExists,
@@ -113,7 +103,7 @@ impl ExpressionForm {
     }
 
     /// Every form, in declaration order.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::Literal,
         Self::Field,
         Self::Unary,
@@ -127,6 +117,8 @@ impl ExpressionForm {
         Self::Membership,
         Self::Range,
         Self::TryCast,
+        Self::Parse,
+        Self::TryParse,
         Self::JsonValue,
         Self::TryJsonValue,
         Self::JsonExists,
@@ -165,14 +157,21 @@ impl Arbitrary<'_> {
                 left: Box::new(self.expression_within(below)),
                 right: Box::new(self.expression_within(below)),
             },
-            ExpressionForm::Cast => Expression::Cast {
-                expression: Box::new(self.expression_within(below)),
-                target: self.declared_type(),
-            },
-            ExpressionForm::Call => Expression::Call {
-                function: self.function_name(),
-                arguments: self.expression_list(below, 0),
-            },
+            ExpressionForm::Cast => self.conversion(ConversionFunction::Cast, below),
+            ExpressionForm::Call => {
+                let function = self.function_name();
+                let arguments = self.expression_list(below, 0);
+                let result_type = if TotalFunction::of(&function).is_some() && self.entropy.flag() {
+                    Some(self.declared_type())
+                } else {
+                    None
+                };
+                Expression::Call {
+                    function,
+                    arguments,
+                    result_type,
+                }
+            }
             ExpressionForm::UdfCall => Expression::UdfCall {
                 function: self.expression_name(),
                 arguments: self.expression_list(below, 0),
@@ -227,24 +226,56 @@ impl Arbitrary<'_> {
                 low: Box::new(self.expression_within(below)),
                 high: Box::new(self.expression_within(below)),
             },
-            ExpressionForm::TryCast => Expression::TryCast {
-                expression: Box::new(self.expression_within(below)),
-                target: self.declared_type(),
-            },
+            ExpressionForm::TryCast => self.conversion(ConversionFunction::TryCast, below),
+            ExpressionForm::Parse => self.conversion(ConversionFunction::Parse, below),
+            ExpressionForm::TryParse => self.conversion(ConversionFunction::TryParse, below),
             ExpressionForm::JsonValue => Expression::JsonValue {
                 document: Box::new(self.expression_within(below)),
                 path: self.json_path(),
-                target: self.declared_type(),
+                target: self.written_type(),
             },
             ExpressionForm::TryJsonValue => Expression::TryJsonValue {
                 document: Box::new(self.expression_within(below)),
                 path: self.json_path(),
-                target: self.declared_type(),
+                target: self.written_type(),
             },
             ExpressionForm::JsonExists => Expression::JsonExists {
                 document: Box::new(self.expression_within(below)),
                 path: self.json_path(),
             },
+        }
+    }
+
+    fn conversion(&mut self, function: ConversionFunction, depth: u8) -> Expression {
+        if matches!(
+            function,
+            ConversionFunction::Parse | ConversionFunction::TryParse
+        ) && self.entropy.byte().is_multiple_of(4)
+        {
+            let decimal = self.decimal_type();
+            let text = self.decimal_value(decimal).to_string();
+            return Expression::Conversion {
+                expression: Box::new(Expression::Literal(Literal::String(text))),
+                function,
+                target: Some(ParseAsType::Decimal(decimal)),
+            };
+        }
+        let expression = Box::new(self.expression_within(depth));
+        let target = self.written_type();
+        Expression::Conversion {
+            expression,
+            function,
+            target,
+        }
+    }
+
+    /// The type argument a conversion or a JSON value read writes, or none, where a declared
+    /// assignment supplies the type.
+    fn written_type(&mut self) -> Option<ParseAsType> {
+        if self.entropy.flag() {
+            Some(self.declared_type())
+        } else {
+            None
         }
     }
 
@@ -370,7 +401,7 @@ impl Arbitrary<'_> {
 
     /// A reference to a field in any scope.
     pub fn field_reference(&mut self) -> FieldReference {
-        let scope = match self.entropy.byte() % 13 {
+        let scope = match self.entropy.byte() % 16 {
             0 => FieldScope::Bare,
             1 => FieldScope::Message,
             2 => FieldScope::Input,
@@ -385,7 +416,10 @@ impl Arbitrary<'_> {
             9 => FieldScope::Payload,
             10 => FieldScope::PartialOutput,
             11 => FieldScope::Error,
-            _ => FieldScope::Node,
+            12 => FieldScope::Node,
+            13 => FieldScope::State,
+            14 => FieldScope::OrderingKey,
+            _ => FieldScope::CorrelationKey,
         };
         FieldReference {
             scope,
@@ -414,7 +448,7 @@ impl Arbitrary<'_> {
 
     fn declared_type_within(&mut self, depth: u8) -> ParseAsType {
         if depth == 0 {
-            return self.entropy.pick(SCALAR_TYPES);
+            return self.scalar_type();
         }
         let below = operand_depth(depth);
         match self.entropy.byte() % 4 {
@@ -430,7 +464,7 @@ impl Arbitrary<'_> {
                     len: NonZeroU32::new(len).verified("the range above starts at one"),
                 }
             }
-            _ => self.entropy.pick(SCALAR_TYPES),
+            _ => self.scalar_type(),
         }
     }
 

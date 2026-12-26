@@ -19,14 +19,14 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, ModelVariant};
 use nervix_models::{
     ChangeDependencies, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
-    ClusterParameterChange, ClusterParameterUpdates, CodecName, CreateRelay, DomainConfig,
-    DomainName, DomainPace, DomainStartPoint, DomainState, DomainStatus, DomainWrites,
-    EndpointIngestMode, EndpointName, EntityLabels, HttpEndpointIngestor, HttpIngestor,
-    IngestQuiesceMode, IngestorEntity, IngestorInput, IngestorName, Model, ModelKind, ModelName,
-    ModelsWrite, NodeLoss, NodeRef, NodeSchedule, NodeUnitRef, OwnershipTransition,
+    ClusterParameterChange, ClusterParameterUpdates, CodecName, CreateRelay, CreateVhost,
+    DomainConfig, DomainName, DomainPace, DomainStartPoint, DomainState, DomainStatus,
+    DomainWrites, EndpointIngestMode, EndpointName, EntityLabels, HttpEndpointIngestor,
+    HttpIngestor, IngestQuiesceMode, IngestorEntity, IngestorInput, IngestorName, Model, ModelKind,
+    ModelName, ModelsWrite, NodeLoss, NodeRef, NodeSchedule, NodeUnitRef, OwnershipTransition,
     PartitionSourceFingerprint, PlacementGroup, RecordGeneration, RelayName, RelayParametrization,
     ResourceName, ScheduledDomain, SchemaFingerprint, SchemaName, SourcePartitionObservation,
-    Timestamp, TransportIngestorInput, Unit, UnitWrite,
+    Timestamp, TransportIngestorInput, Unit, UnitWrite, VhostName,
 };
 
 use super::{DomainChange, DomainPlanningInputs, DomainReadConflict, validate_same_reads};
@@ -34,6 +34,8 @@ use crate::{
     ConsensusCommand, ConsensusConflict, ConsensusResponse, StateMachineData,
     apply_consensus_command, schedule_records::DomainWriteError,
 };
+
+mod domain_records;
 
 /// The nodes of the test cluster. The domain runs on the first two.
 const NODES: [&str; 4] = ["node-1", "node-2", "node-3", "node-4"];
@@ -265,6 +267,41 @@ fn label_edit(state: &StateMachineData) -> DomainChange {
                 .assured("the label is one valid key");
     }
     inputs.model_change(Some(&after))
+}
+
+/// The other domain of the test cluster.
+fn orders() -> DomainName {
+    DomainName::parse("orders").assured("the other test domain is an identifier-shaped literal")
+}
+
+fn vhost_name(raw: &str) -> VhostName {
+    VhostName::parse(raw).assured("the test vhost is an identifier-shaped literal")
+}
+
+/// The vhost `raw`, which serves `hostnames`.
+fn vhost(raw: &str, hostnames: &[&str]) -> NodeSchedule {
+    let model = Model::Vhost(CreateVhost {
+        labels: EntityLabels::default(),
+        name: vhost_name(raw),
+        hostnames: hostnames
+            .iter()
+            .map(|hostname| hostname.to_string())
+            .collect(),
+        tls: None,
+    });
+    NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]))
+}
+
+/// The change that gives `domain` exactly the Models `nodes`, planned from `state`.
+fn models_change(
+    state: &StateMachineData,
+    domain: &DomainName,
+    nodes: impl IntoIterator<Item = NodeSchedule>,
+) -> DomainChange {
+    let after = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
+    state
+        .domain_planning_inputs(domain)
+        .model_change(Some(&after))
 }
 
 /// One thing that happens in the cluster while a change is in flight.
@@ -597,6 +634,33 @@ fn a_label_edit_writes_the_models_and_no_unit() {
 }
 
 #[test]
+fn the_committed_models_are_the_schedule_models_and_none_without_a_schedule() {
+    let state = cluster([
+        relay("events", "node-1", &[]),
+        relay("audit", "node-3", &[]),
+    ]);
+
+    let committed = inputs(&state).committed_models();
+
+    assert_eq!(committed.len(), 2);
+    assert_eq!(
+        committed,
+        scheduled([
+            relay("events", "node-1", &[]),
+            relay("audit", "node-3", &[])
+        ])
+        .schedule
+        .models(),
+        "a scheduled domain's committed Models are its schedule's"
+    );
+    let unscheduled = StateMachineData::default().domain_planning_inputs(&tenant());
+    assert!(
+        unscheduled.committed_models().is_empty(),
+        "a domain without a committed schedule has no committed Models"
+    );
+}
+
+#[test]
 fn a_move_of_a_hard_group_reads_every_member() {
     let mut state = cluster([
         relay("events", "node-1", &[]),
@@ -800,6 +864,36 @@ fn a_change_answered_by_owners_reads_the_runs_that_answered() {
             node: node("node-3"),
         }
     );
+}
+
+#[test]
+fn answers_read_alike_until_their_units_or_the_runs_that_gave_them_change() {
+    let state = cluster([
+        relay("events", "node-1", &[]),
+        relay("audit", "node-3", &[]),
+    ]);
+    let asked = inputs(&state);
+    let answered = asked.answered_by([relay_unit("audit")]);
+
+    // Another node's new run, a cordon of the node that answered and a move of another unit leave
+    // the answers as good as they were.
+    let mut uninvolved = state.clone();
+    announce(&mut uninvolved, "node-1", 2);
+    cordon(&mut uninvolved, "node-3");
+    let moved = relocation(&uninvolved, "events", "node-2");
+    assert_eq!(commit(&mut uninvolved, &moved), ConsensusResponse::Applied);
+    assert!(inputs(&uninvolved).reads_alike(&asked, &answered));
+
+    // A new run of the node that answered ends them.
+    let mut restarted = state.clone();
+    announce(&mut restarted, "node-3", 2);
+    assert!(!inputs(&restarted).reads_alike(&asked, &answered));
+
+    // So does a move of a unit they answered for.
+    let mut relocated = state;
+    let moved = relocation(&relocated, "audit", "node-2");
+    assert_eq!(commit(&mut relocated, &moved), ConsensusResponse::Applied);
+    assert!(!inputs(&relocated).reads_alike(&asked, &answered));
 }
 
 /// The change that gives the relay `raw` a larger buffer and leaves every unit where it is, planned
@@ -1385,4 +1479,84 @@ fn an_observation_of_a_source_reads_the_units_of_the_ingestor_that_reads_it() {
         ["intake", "intake"],
         "what its units deal among themselves never changes behind a move of one of them"
     );
+}
+
+#[test]
+fn a_change_that_claims_a_hostname_another_domain_serves_is_refused_whole() {
+    let mut state = cluster([]);
+    let served = models_change(&state, &orders(), [vhost("web", &["shop.example.com"])]);
+    assert_eq!(commit(&mut state, &served), ConsensusResponse::Applied);
+    let before = state.schedule.clone();
+    let claim = models_change(
+        &state,
+        &tenant(),
+        [vhost("edge", &["api.example.com", "SHOP.example.com"])],
+    );
+
+    let refused = commit(&mut state, &claim);
+
+    assert_eq!(
+        read_conflict(&refused),
+        &DomainReadConflict::Hostname {
+            domain: tenant(),
+            vhost: vhost_name("edge"),
+            hostname: "SHOP.example.com".to_string(),
+            owner_domain: orders(),
+            owner_vhost: vhost_name("web"),
+        }
+    );
+    assert_eq!(state.schedule, before, "a refused claim writes nothing");
+}
+
+#[test]
+fn a_claim_planned_before_another_domain_took_the_hostname_is_refused_when_it_commits() {
+    let mut state = cluster([]);
+    let claim = models_change(&state, &tenant(), [vhost("edge", &["shop.example.com"])]);
+    let taken = models_change(&state, &orders(), [vhost("web", &["shop.example.com"])]);
+    assert_eq!(commit(&mut state, &taken), ConsensusResponse::Applied);
+
+    let refused = commit(&mut state, &claim);
+
+    assert!(matches!(
+        read_conflict(&refused),
+        DomainReadConflict::Hostname { owner_domain, owner_vhost, .. }
+            if owner_domain == &orders() && owner_vhost == &vhost_name("web")
+    ));
+    state
+        .validate_domain_reads(&claim.reads)
+        .assured("nothing the claim read of its own domain changed: only the hostname refuses it");
+}
+
+#[test]
+fn a_hostname_is_claimed_once_the_domain_that_served_it_released_it() {
+    let mut state = cluster([]);
+    let served = models_change(&state, &orders(), [vhost("web", &["shop.example.com"])]);
+    assert_eq!(commit(&mut state, &served), ConsensusResponse::Applied);
+    let released = models_change(&state, &orders(), []);
+    assert_eq!(commit(&mut state, &released), ConsensusResponse::Applied);
+
+    let claim = models_change(&state, &tenant(), [vhost("edge", &["shop.example.com"])]);
+
+    assert_eq!(commit(&mut state, &claim), ConsensusResponse::Applied);
+}
+
+#[test]
+fn a_hostname_the_domain_served_before_is_no_claim() {
+    let mut state = cluster([vhost("edge", &["shop.example.com"])]);
+    // State committed before a hostname belonged to one domain: the other domain serves it too.
+    let shared = ScheduledDomain::new(orders(), [vhost("web", &["shop.example.com"])], Vec::new());
+    state.schedule = state
+        .schedule
+        .after(&orders(), &DomainWrites::between(None, Some(&shared)), 1)
+        .assured("the other domain's Models are its own");
+    let kept = models_change(
+        &state,
+        &tenant(),
+        [
+            vhost("edge", &["Shop.Example.com"]),
+            vhost("api", &["api.example.com"]),
+        ],
+    );
+
+    assert_eq!(commit(&mut state, &kept), ConsensusResponse::Applied);
 }

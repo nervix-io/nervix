@@ -1,15 +1,11 @@
-//! What each step of encoding a sealed container takes and where it takes it from, and what
-//! opening one takes.
+//! What each step of encoding a sealed container takes, and what opening one takes.
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** The charge of every step that encodes or opens a sealed container, each derived from
 //!   what the step builds: a group's identity seal from its records' keys, its column seal from
 //!   its rows' buffer layout and the framing of the schema's empty section, the header from its
 //!   archive, and each opening step from the section's length and the representation it decodes
-//!   into. Also the plan a page that carries a container sets aside by, the two places the encoding
-//!   steps draw their memory from (the node's pools, or memory taken one step ahead), and what
-//!   opening a container takes: a relay container of a given layout, which a reader admits before
-//!   it receives the container, or a container held in memory, which its opener admits before it
+//!   into. Also what opening a container held in memory takes, which its opener admits before it
 //!   opens the container.
 //! - **Depends on.** The sealed container's frames, header and sections, the representation of
 //!   branch keys and their remote form, the Arrow body codec's encoding and decoding charges and
@@ -33,19 +29,18 @@ use std::mem::size_of;
 use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{ChargedBytes, CpuSemaphore, Executor, MemoryClass, Reservation};
+use meticulous::OptionExt as _;
+use nervix_execution::{Executor, Reservation};
 use nervix_models::{InheritedRemoteBranchKey, RemoteRuntimeElementValue, RemoteRuntimeField};
 
 use super::{
-    BranchKey, CONTAINER_FRAME_BYTES, DecodedIdentity, MaterializedGenerationRecord,
-    MaterializedRecordLayout, MaterializedSnapshotError, RestoredMaterializedRecord, RestoredRows,
-    SECTION_FRAME_BYTES, SealedRecordIdentities, SealedRecordIdentity, SealedSnapshotHeader,
-    SliceCursor,
+    BranchKey, DecodedIdentity, MaterializedGenerationRecord, MaterializedRecordLayout,
+    MaterializedSnapshotError, RestoredMaterializedRecord, RestoredRows, SealedRecordIdentities,
+    SealedRecordIdentity, SealedSnapshotHeader, SliceCursor,
 };
 use crate::{
     runtime_schema::{
-        REMOTE_DATETIME_TEXT_CAPACITY, REMOTE_DATETIME_WRITER_CAPACITY, RowsLayout,
-        RuntimeRecordBatch, SectionDecoding, SectionEncoding, alignment_padding,
+        RowsLayout, RuntimeRecordBatch, SectionDecoding, SectionEncoding, alignment_padding,
     },
     std_collection_memory::{hash_set_bytes, shared_allocation_bytes},
 };
@@ -98,12 +93,6 @@ struct IdentityExpansion {
     /// The remote identities a section decodes into: each part's remote value, the inline texts
     /// it holds on the heap, and one byte of heap for each byte of text out of line.
     decoded: u64,
-    /// The remote identities a section is archived from: as `decoded`, with a datetime's text at
-    /// the capacity its RFC 3339 writer holds.
-    archived_from: u64,
-    /// The serializer resolvers archiving a section holds: one for each identity, field and list
-    /// element, behind the padding that aligns each list of them.
-    resolvers: u64,
     /// The branch keys the decoded identities convert into, by
     /// [`BranchKey::decoded_parts`]: a key's own part beside its first field's, each further
     /// field's, each list element's, and each byte of text out of line.
@@ -117,8 +106,6 @@ impl IdentityExpansion {
         let archived = ArchivedParts::of_representation();
         Some(Self {
             decoded: archived.decoded()?,
-            archived_from: archived.archived_from()?,
-            resolvers: archived.resolvers()?,
             kept: archived.kept()?,
         })
     }
@@ -162,50 +149,6 @@ impl ArchivedParts {
                 self.origin,
             )?);
         Some(most.max(1))
-    }
-
-    /// What the remote identities a section is archived from take for each archived byte: as
-    /// [`Self::decoded`], with a datetime's text at the capacity its RFC 3339 writer holds.
-    fn archived_from(&self) -> Option<u64> {
-        let datetime = usize::try_from(REMOTE_DATETIME_TEXT_CAPACITY).ok()?;
-        let text = datetime.max(INLINE_TEXT_BYTES);
-        let most = per_archived_byte(size_of::<SealedRecordIdentity>(), self.identity)?
-            .max(per_archived_byte(
-                size_of::<RemoteRuntimeField>()
-                    .checked_add(INLINE_TEXT_BYTES)?
-                    .checked_add(text)?,
-                self.field,
-            )?)
-            .max(per_archived_byte(
-                size_of::<RemoteRuntimeElementValue>().checked_add(text)?,
-                self.element,
-            )?)
-            .max(per_archived_byte(
-                size_of::<InheritedRemoteBranchKey>(),
-                self.origin,
-            )?);
-        Some(most.max(1))
-    }
-
-    /// The serializer resolvers archiving a section holds for each archived byte: one for each
-    /// identity, field and list element, behind the padding that aligns each list of them.
-    fn resolvers(&self) -> Option<u64> {
-        let identity = per_archived_byte(
-            size_of::<rkyv::Resolver<SealedRecordIdentity>>()
-                .checked_add(alignment_padding::<rkyv::Resolver<SealedRecordIdentity>>())?,
-            self.identity,
-        )?;
-        let field = per_archived_byte(
-            size_of::<rkyv::Resolver<RemoteRuntimeField>>()
-                .checked_add(alignment_padding::<rkyv::Resolver<RemoteRuntimeField>>())?,
-            self.field,
-        )?;
-        let element = per_archived_byte(
-            size_of::<rkyv::Resolver<RemoteRuntimeElementValue>>()
-                .checked_add(alignment_padding::<rkyv::Resolver<RemoteRuntimeElementValue>>())?,
-            self.element,
-        )?;
-        Some(identity.max(field).max(element))
     }
 
     /// What the branch keys a section's identities convert into keep for each archived byte, by
@@ -301,32 +244,6 @@ pub(super) struct IdentitySeal {
     pub(super) section: u64,
     /// The capacity the serializer's arena is built with, which its one block holds.
     pub(super) arena: usize,
-}
-
-impl IdentitySeal {
-    /// What sealing an identity section of `section` bytes takes at most, from its length alone,
-    /// by the expansion of its representation: the remote identities it is archived from with the
-    /// string one datetime's writer frees as it grows, and the arena block that holds every
-    /// resolver its archive takes.
-    fn bound(section: u64) -> Result<Self, Report<MaterializedSnapshotError>> {
-        let too_large = || Report::new(MaterializedSnapshotError::Admission);
-        let expansion = IdentityExpansion::of_representation().ok_or_else(too_large)?;
-        let remote = section
-            .checked_mul(expansion.archived_from)
-            .ok_or_else(too_large)?
-            .checked_add(REMOTE_DATETIME_WRITER_CAPACITY)
-            .ok_or_else(too_large)?;
-        let resolvers = section
-            .checked_mul(expansion.resolvers)
-            .ok_or_else(too_large)?;
-        let arena = usize::try_from(resolvers).map_err(|_| too_large())?;
-        let block = arena_block_bytes(arena)?;
-        Ok(Self {
-            working: remote.checked_add(block).ok_or_else(too_large)?,
-            section,
-            arena,
-        })
-    }
 }
 
 /// The block an arena of capacity `arena` allocates: the power of two that holds the capacity
@@ -440,26 +357,11 @@ fn section_bound(
     SectionEncoding::encoded_bound(body, framing).ok_or_else(too_large)
 }
 
-/// The shape of a sealed container that a reader admits memory for before it holds any of the
-/// container: how many records it carries, and the exact length of each group's sections, in
-/// container order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::runtime) struct SealedContainerLayout {
-    pub(in crate::runtime) records: u64,
-    pub(in crate::runtime) groups: Vec<SealedGroupLayout>,
-}
-
 /// The exact lengths of one group's record identity section and its Arrow column section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::runtime) struct SealedGroupLayout {
-    pub(in crate::runtime) identities: u64,
-    pub(in crate::runtime) columns: u64,
-}
-
-/// A resident container and its layout.
-pub(in crate::runtime) struct ResidentContainer {
-    pub(in crate::runtime) bytes: ChargedBytes,
-    pub(in crate::runtime) layout: SealedContainerLayout,
+pub(super) struct SealedGroupLayout {
+    pub(super) identities: u64,
+    pub(super) columns: u64,
 }
 
 impl MaterializedRecordLayout {
@@ -558,13 +460,13 @@ pub(super) fn column_decoding(
 /// before any of it is spent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) struct ContainerOpening {
-    /// The scratch the container's decoders draw from, one section at a time, giving it back after
-    /// each: the most the header's or any one section's decoding takes.
-    pub(in crate::runtime) scratch: u64,
     /// What each group's branch keys and decoded columns keep at most, by their section lengths.
     pub(in crate::runtime) sections: u64,
     /// The opened rows' views and uniqueness table.
     pub(in crate::runtime) metadata: u64,
+    /// The most an opener that copies the container's sections one after another holds of the bulk
+    /// class at once: the header or one section, beside its decoder's scratch.
+    pub(in crate::runtime) working: u64,
 }
 
 impl ContainerOpening {
@@ -595,17 +497,9 @@ impl ContainerOpening {
             .checked_add(self.metadata)
             .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))
     }
-
-    /// All of it, which a reader admits as one charge.
-    pub(in crate::runtime) fn need(&self) -> Result<u64, Report<MaterializedSnapshotError>> {
-        self.kept()?
-            .checked_add(self.scratch)
-            .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))
-    }
 }
 
-/// What opening a container takes, added up one group at a time by the opener's own charge rules,
-/// so that a declared layout and a container held in memory count alike.
+/// What opening a container takes, added up one group at a time by the opener's own charge rules.
 struct OpeningCount<'a> {
     schema: &'a ArrowSchema,
     rows: RestoredRows,
@@ -616,10 +510,10 @@ struct OpeningCount<'a> {
     metadata: u64,
     /// `metadata` with what the identity sections added so far keep beside it.
     kept_metadata: u64,
-    /// The most the header's or any one section added so far takes as scratch.
-    scratch: u64,
     /// What the opened rows keep of the sections added so far.
     sections: u64,
+    /// The most the header or any one section added so far takes beside its scratch.
+    working: u64,
 }
 
 impl<'a> OpeningCount<'a> {
@@ -644,8 +538,10 @@ impl<'a> OpeningCount<'a> {
             relay_budget,
             metadata,
             kept_metadata: metadata,
-            scratch: header_bytes(),
             sections: 0,
+            working: header_bytes()
+                .checked_mul(2)
+                .assured("two copies of a header of a few words fit u64"),
         })
     }
 
@@ -676,48 +572,27 @@ impl<'a> OpeningCount<'a> {
         {
             return Err(too_large());
         }
-        self.scratch = self
-            .scratch
-            .max(opening.identity_scratch)
-            .max(opening.column_scratch);
         self.sections = self
             .sections
             .checked_add(opening.kept)
             .ok_or_else(too_large)?;
+        for (section, scratch) in [
+            (group.identities, opening.identity_scratch),
+            (group.columns, opening.column_scratch),
+        ] {
+            let working = section.max(1).checked_add(scratch).ok_or_else(too_large)?;
+            self.working = self.working.max(working);
+        }
         Ok(())
     }
 
     /// What opening the counted container takes.
     fn finish(self) -> ContainerOpening {
         ContainerOpening {
-            scratch: self.scratch,
             sections: self.sections,
             metadata: self.metadata,
+            working: self.working,
         }
-    }
-}
-
-impl SealedContainerLayout {
-    /// What opening a relay container of this layout, of `schema`'s records, takes on
-    /// `executor`: the most one section's decoding takes as scratch, and the share the opened rows
-    /// keep, which [`RestoredMaterializedSnapshot::open_relay`] draws every step of the opening
-    /// from. A layout whose sections pass their bounds, or whose row views pass the relay's budget,
-    /// is refused as opening the container would refuse it.
-    ///
-    /// [`RestoredMaterializedSnapshot::open_relay`]: super::RestoredMaterializedSnapshot::open_relay
-    pub(in crate::runtime) fn relay_opening(
-        &self,
-        executor: &Executor,
-        schema: &ArrowSchema,
-    ) -> Result<ContainerOpening, Report<MaterializedSnapshotError>> {
-        let groups = u32::try_from(self.groups.len())
-            .map_err(|_| Report::new(MaterializedSnapshotError::MetadataTooLarge))?;
-        let mut count =
-            OpeningCount::new(executor, schema, self.records, groups, RestoredRows::Relay)?;
-        for group in &self.groups {
-            count.add(*group)?;
-        }
-        Ok(count.finish())
     }
 }
 
@@ -826,384 +701,6 @@ impl GroupFill {
         self.open = true;
         Ok(())
     }
-
-    /// The open group's identities.
-    pub(super) fn identities(&self) -> &IdentityTally {
-        &self.identities
-    }
-
-    /// The open group's columns' layout.
-    pub(super) fn columns(&self) -> &RowsLayout {
-        &self.columns
-    }
-}
-
-/// Where encoding a resident container takes the memory each of its steps spends, and which
-/// semaphore a step that cannot yield waits behind.
-pub(super) enum EncodingCharges {
-    /// Each step takes its memory from the bulk pool as it reaches it. The container is data-plane
-    /// work, behind the data-path semaphore.
-    Pools,
-    /// Every step draws on `memory`, what a page set aside for its container as it selected the
-    /// records: what is left of it, absent only once a step failed. Its steps wait behind
-    /// `semaphore`, the semaphore of the work the page serves.
-    SetAside {
-        memory: Option<Reservation>,
-        semaphore: CpuSemaphore,
-    },
-}
-
-impl EncodingCharges {
-    /// Takes `bytes` for one step: from the bulk pool, waiting for room there, or from what the page
-    /// set aside.
-    pub(super) async fn take(
-        &mut self,
-        executor: &Executor,
-        bytes: u64,
-    ) -> Result<Reservation, Report<MaterializedSnapshotError>> {
-        match self {
-            Self::Pools => executor
-                .reserve(MemoryClass::Bulk, bytes.max(1))
-                .await
-                .change_context(MaterializedSnapshotError::Admission),
-            Self::SetAside { .. } => self.draw(executor, bytes).await,
-        }
-    }
-
-    /// Takes `bytes` from what the page set aside, and what that lacks as a charge the encoding
-    /// requires: the page encodes within its allowance, so a share without room for it runs the
-    /// page again within a larger one.
-    async fn draw(
-        &mut self,
-        executor: &Executor,
-        bytes: u64,
-    ) -> Result<Reservation, Report<MaterializedSnapshotError>> {
-        let Self::SetAside { memory, .. } = self else {
-            return Err(Report::new(MaterializedSnapshotError::Admission));
-        };
-        let left = memory
-            .take()
-            .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
-        let Some(lacking) = bytes.checked_sub(left.bytes()) else {
-            let (taken, rest) = left
-                .split(bytes)
-                .change_context(MaterializedSnapshotError::Admission)?;
-            *memory = Some(rest);
-            return Ok(taken);
-        };
-        // Everything set aside goes to this step; nothing is left for the next.
-        *memory = Some(executor.charge_nothing(MemoryClass::Bulk));
-        let more = executor
-            .reserve(MemoryClass::Bulk, lacking)
-            .await
-            .change_context(MaterializedSnapshotError::Admission)?;
-        left.merge(more)
-            .change_context(MaterializedSnapshotError::Admission)
-    }
-
-    /// Gives back what a step only borrowed: to the pool, or to what the page set aside.
-    pub(super) fn give_back(
-        &mut self,
-        charge: Reservation,
-    ) -> Result<(), Report<MaterializedSnapshotError>> {
-        match self {
-            Self::Pools => {
-                drop(charge);
-                Ok(())
-            }
-            Self::SetAside { memory, .. } => {
-                let left = memory
-                    .take()
-                    .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
-                let merged = left
-                    .merge(charge)
-                    .change_context(MaterializedSnapshotError::Admission)?;
-                *memory = Some(merged);
-                Ok(())
-            }
-        }
-    }
-
-    /// The semaphore a step of the encoding that cannot yield waits behind.
-    pub(super) const fn semaphore(&self) -> CpuSemaphore {
-        match self {
-            Self::Pools => CpuSemaphore::DataPath,
-            Self::SetAside { semaphore, .. } => *semaphore,
-        }
-    }
-
-    /// Encodes one group's columns, projected by `project`, under `charge`.
-    pub(super) async fn encode_columns<E: error_stack::Context>(
-        &mut self,
-        executor: &Executor,
-        charge: SectionEncoding,
-        project: impl FnMut() -> error_stack::Result<RuntimeRecordBatch, E> + Send + 'static,
-    ) -> Result<ChargedBytes, Report<MaterializedSnapshotError>> {
-        let unwritable = |error| {
-            MaterializedSnapshotError::arrow(
-                error,
-                MaterializedSnapshotError::Encode {
-                    reason: "the Arrow section could not be written".to_string(),
-                },
-            )
-        };
-        let body = if let Self::Pools = self {
-            RuntimeRecordBatch::encode_arrow_snapshot_projection(executor, charge, project)
-                .await
-                .map_err(unwritable)?
-        } else {
-            let limit = executor.limits().snapshot_section_bytes.as_u64();
-            let working_bytes = charge
-                .working()
-                .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
-            let working = self.take(executor, working_bytes).await?;
-            let encoded = self.take(executor, charge.encoded.min(limit)).await?;
-            let (body, working) = RuntimeRecordBatch::encode_arrow_snapshot_projection_within(
-                executor,
-                self.semaphore(),
-                working,
-                encoded,
-                project,
-            )
-            .await
-            .map_err(unwritable)?;
-            self.give_back(working)?;
-            body
-        };
-        let written: u64 = body.len().arch_into();
-        debug_assert!(
-            written <= charge.encoded,
-            "a column section of {written} bytes outgrew the {} bytes it was charged",
-            charge.encoded
-        );
-        Ok(body)
-    }
-
-    /// The container header's encoding, which takes exactly its archive. From the pool it waits
-    /// for room.
-    pub(super) async fn header(
-        &mut self,
-        executor: &Executor,
-    ) -> Result<Reservation, Report<MaterializedSnapshotError>> {
-        self.take(executor, header_bytes()).await
-    }
-
-    /// The container of `length` bytes. From the pool it waits for room. From what the page set
-    /// aside, a container whose sections came out larger than the plan bounded them takes the rest
-    /// as a charge it requires, within the page's allowance.
-    pub(super) async fn container(
-        &mut self,
-        executor: &Executor,
-        length: u64,
-    ) -> Result<Reservation, Report<MaterializedSnapshotError>> {
-        self.take(executor, length).await
-    }
-}
-
-/// What encoding the resident container of the records added so far takes, for a page that sets
-/// that memory aside as it selects the records: the most the encoding holds at once, step by step
-/// in the order [`super::MaterializedGeneration::encode_resident_container_within`] takes it. Each
-/// group borrows its identity seal's working memory and its column projection and writer for their
-/// steps alone and keeps its two sections, at most what their charges name; then the header keeps
-/// its archive and the container takes its sections and frames.
-#[derive(Debug, Clone)]
-pub(in crate::runtime) struct ResidentEncodingPlan {
-    fill: GroupFill,
-    identity_limit: u64,
-    section_limit: u64,
-    /// The length of the schema's empty column section.
-    framing: u64,
-    /// What the closed groups' sections keep, at most.
-    kept: u64,
-    /// The most the closed groups' steps held at once.
-    peak: u64,
-    /// The closed groups' framed sections in the container, at most.
-    framed: u64,
-}
-
-impl ResidentEncodingPlan {
-    /// The plan of an empty container of `schema`'s records under `executor`'s bounds.
-    pub(in crate::runtime) fn new(
-        executor: &Executor,
-        schema: &arrow_schema::SchemaRef,
-    ) -> Result<Self, Report<MaterializedSnapshotError>> {
-        let limits = executor.limits();
-        let identity_limit = limits.snapshot_record_bytes.as_u64();
-        let section_limit = limits.snapshot_section_bytes.as_u64();
-        let framing = empty_section_length(schema)?;
-        Ok(Self {
-            fill: GroupFill::new(schema, framing, identity_limit, section_limit)?,
-            identity_limit,
-            section_limit,
-            framing,
-            kept: 0,
-            peak: 0,
-            framed: 0,
-        })
-    }
-
-    /// The plan with `record` added as the container's next record. A record whose identity or
-    /// columns alone pass their section's bound can never be sealed and is refused.
-    pub(in crate::runtime) fn with(
-        &self,
-        record: &MaterializedGenerationRecord,
-    ) -> Result<Self, Report<MaterializedSnapshotError>> {
-        let mut next = self.clone();
-        if next.fill.open && next.fill.fits(record)? {
-            next.fill.join();
-            return Ok(next);
-        }
-        if next.fill.open {
-            next.close()?;
-        }
-        next.fill.start(record)?;
-        let identity = next.fill.identities().section()?;
-        if identity > next.identity_limit {
-            return Err(Report::new(MaterializedSnapshotError::RecordTooLarge {
-                size: identity,
-                limit: next.identity_limit,
-            }));
-        }
-        let columns = section_bound(next.fill.columns(), next.framing)?;
-        if columns > next.section_limit {
-            return Err(Report::new(MaterializedSnapshotError::SectionTooLarge {
-                size: columns,
-                limit: next.section_limit,
-            }));
-        }
-        Ok(next)
-    }
-
-    /// Closes the open group into what the closed groups take.
-    fn close(&mut self) -> Result<(), Report<MaterializedSnapshotError>> {
-        let steps = self.open_steps(self.kept)?;
-        self.kept = steps.kept;
-        self.peak = self.peak.max(steps.peak);
-        self.framed = self
-            .framed
-            .checked_add(steps.framed)
-            .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
-        Ok(())
-    }
-
-    /// The open group's steps after `kept` bytes of earlier sections.
-    fn open_steps(&self, kept: u64) -> Result<GroupSteps, Report<MaterializedSnapshotError>> {
-        let identities = self.fill.identities().seal()?;
-        let columns = column_encoding(self.fill.columns(), self.framing)?;
-        GroupSteps::of(kept, &identities, &columns, self.section_limit)
-    }
-
-    /// What encoding the container of every record added so far takes.
-    pub(in crate::runtime) fn need(&self) -> Result<u64, Report<MaterializedSnapshotError>> {
-        let too_large = || Report::new(MaterializedSnapshotError::Admission);
-        let mut peak = self.peak;
-        let mut kept = self.kept;
-        let mut framed = self.framed;
-        if self.fill.open {
-            let steps = self.open_steps(kept)?;
-            peak = peak.max(steps.peak);
-            kept = steps.kept;
-            framed = framed.checked_add(steps.framed).ok_or_else(too_large)?;
-        }
-        GroupSteps::with_container(peak, kept, framed)
-    }
-
-    /// What encoding a container of one group of at most `rows` of `schema`'s records whose
-    /// columns hold at most `bytes` bytes, as a page counts them, takes under `executor`'s bounds,
-    /// by this plan's own charges: the most a page that may return that much sets aside for its
-    /// container, when the group's identity section is at its bound.
-    pub(in crate::runtime) fn bound(
-        executor: &Executor,
-        schema: &arrow_schema::SchemaRef,
-        rows: u64,
-        bytes: u64,
-    ) -> Result<u64, Report<MaterializedSnapshotError>> {
-        let too_large = || Report::new(MaterializedSnapshotError::Admission);
-        let limits = executor.limits();
-        let section_limit = limits.snapshot_section_bytes.as_u64();
-        let identities = IdentitySeal::bound(limits.snapshot_record_bytes.as_u64())?;
-        let layout = RowsLayout::bound(schema, rows, bytes)
-            .change_context(MaterializedSnapshotError::Admission)?;
-        let framing = empty_section_length(schema)?;
-        let encoded = SectionEncoding::encoded_bound(layout.body, framing)
-            .ok_or_else(too_large)?
-            .min(section_limit);
-        let projection = layout
-            .projected
-            .checked_add(layout.gather)
-            .ok_or_else(too_large)?;
-        let columns =
-            SectionEncoding::with_growing_writer(projection, encoded).ok_or_else(too_large)?;
-        let steps = GroupSteps::of(0, &identities, &columns, section_limit)?;
-        GroupSteps::with_container(steps.peak, steps.kept, steps.framed)
-    }
-}
-
-impl GroupSteps {
-    /// One group's steps after `kept` bytes of earlier sections: its identity seal, which holds its
-    /// working memory and its section; then its column seal, which holds its projection and writer
-    /// and its section, within `section_limit`; the most they hold at once, what is kept after
-    /// them, and the group's framed sections in the container.
-    fn of(
-        kept: u64,
-        identities: &IdentitySeal,
-        columns: &SectionEncoding,
-        section_limit: u64,
-    ) -> Result<Self, Report<MaterializedSnapshotError>> {
-        let too_large = || Report::new(MaterializedSnapshotError::Admission);
-        let encoded = columns.encoded.min(section_limit);
-        let identity_step = kept
-            .checked_add(identities.working)
-            .ok_or_else(too_large)?
-            .checked_add(identities.section)
-            .ok_or_else(too_large)?;
-        let kept = kept.checked_add(identities.section).ok_or_else(too_large)?;
-        let column_step = kept
-            .checked_add(columns.working().ok_or_else(too_large)?)
-            .ok_or_else(too_large)?
-            .checked_add(encoded)
-            .ok_or_else(too_large)?;
-        let kept = kept.checked_add(encoded).ok_or_else(too_large)?;
-        let section_frames: u64 = SECTION_FRAME_BYTES.arch_into();
-        let framed = section_frames
-            .checked_mul(2)
-            .ok_or_else(too_large)?
-            .checked_add(identities.section)
-            .ok_or_else(too_large)?
-            .checked_add(encoded)
-            .ok_or_else(too_large)?;
-        Ok(GroupSteps {
-            peak: identity_step.max(column_step),
-            kept,
-            framed,
-        })
-    }
-
-    /// The most a container's encoding holds at once, from the most its groups' steps held at once,
-    /// `peak`, what their sections keep, `kept`, and their framed sections, `framed`: the header's
-    /// encoding keeps its archive beside the sections, and the container holds its frame, the
-    /// header and every framed section at once beside them.
-    fn with_container(
-        peak: u64,
-        kept: u64,
-        framed: u64,
-    ) -> Result<u64, Report<MaterializedSnapshotError>> {
-        let too_large = || Report::new(MaterializedSnapshotError::Admission);
-        let mut peak = peak;
-        let mut kept = kept;
-        // The header's encoding keeps its archive.
-        let header = header_bytes();
-        peak = peak.max(kept.checked_add(header).ok_or_else(too_large)?);
-        kept = kept.checked_add(header).ok_or_else(too_large)?;
-        // The container holds the frame, the header and every framed section at once.
-        let container_frame: u64 = CONTAINER_FRAME_BYTES.arch_into();
-        let container = container_frame
-            .checked_add(header)
-            .ok_or_else(too_large)?
-            .checked_add(framed)
-            .ok_or_else(too_large)?;
-        Ok(peak.max(kept.checked_add(container).ok_or_else(too_large)?))
-    }
 }
 
 /// The length of the column section an empty batch of `schema` encodes to, by Arrow's own writer.
@@ -1218,14 +715,6 @@ pub(super) fn empty_section_length(
             },
         )
     })
-}
-
-/// What one group's encoding steps hold: the most at once, what is kept after them, and the
-/// group's framed sections in the container.
-struct GroupSteps {
-    peak: u64,
-    kept: u64,
-    framed: u64,
 }
 
 #[cfg(test)]

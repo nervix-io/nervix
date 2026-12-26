@@ -12,9 +12,24 @@
 //! test needs before it can exercise anything. A fixture used by one module belongs in
 //! that module's own test module instead.
 
-use std::{collections::BTreeMap, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
+
+pub(super) use self::owner_questions::SilentOwner;
+
+pub(super) mod counting_guest;
+pub(super) mod node_worker_stack;
+mod owner_questions;
+pub(super) mod receiver_run;
+// The tests that change a running domain also fail and pause its swaps through the swap fault
+// injection, which only a test build carries.
+#[cfg(feature = "testing")]
+pub(super) mod running_domain;
+pub(super) mod scheduled_domains;
 
 pub(in crate::runtime) const STUPID_CHANNEL_CAPACITY_REMOVE_ME: NonZeroUsize = NonZeroUsize::MIN;
 
@@ -25,12 +40,14 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema as ArrowSchema;
 use nervix_models::{
-    Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIncarnation, ClusterNodeName,
-    CreateParametrizer, CreateSchema, DomainConfig, DomainName, DomainPace, DomainState,
-    DomainStatus, ErrorArms, Expression, FieldName, FieldReference, FieldScope, IngestQuiesceMode,
-    IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName, ParseAsType,
-    ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization, RouteParametrization,
-    SchemaField, SchemaFingerprint, SchemaName, Timestamp,
+    Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIdentity,
+    ClusterNodeIncarnation, ClusterNodeName, CreateParametrizer, CreateSchema, DomainConfig,
+    DomainName, DomainPace, DomainState, DomainStatus, DomainStop, DomainStopCause,
+    DomainStopEnding, ErrorArms, Expression, ExternalPartition, FieldName, FieldReference,
+    FieldScope, IngestQuiesceMode, IngestorName, InheritedPartitionOrigin, ModelKind, ModelName,
+    NodeParametrization, ParametrizerName, ParseAsType, PartitionEpochNumber, ProcessorOutput,
+    ProcessorOutputs, RelayName, ResolvedParametrization, RouteParametrization, SchemaField,
+    SchemaFingerprint, SchemaName, Statement, StopEnding, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -41,17 +58,27 @@ use nervix_wasm::{
     WasmAckSidecar, WasmEnvelope, WasmOutputColumnRef, WasmOutputRow, WasmRoutedOutput,
 };
 
+pub(super) use self::scheduled_domains::{scheduled_single_partition, scheduled_statements};
 use super::{
     wasm_output::{WasmMaterializedOutput, WasmOutputError, WasmOutputValidator},
     wasm_processor::wasm_envelope_from_relay_batch,
     *,
 };
 use crate::{
+    registry::EntrypointPlans,
     runtime_ack::AckSet,
     runtime_schema::{
         RuntimeRecordBatch, RuntimeRow, RuntimeValue, compile_schema, test_runtime_row,
     },
 };
+
+/// The start number `sequence` of a unit's part in a partition transition, under one owner run.
+pub(super) fn holder_start(sequence: u64) -> nervix_models::HolderStart {
+    nervix_models::HolderStart {
+        lineage: nervix_models::CheckpointLineage::new(1),
+        sequence,
+    }
+}
 
 /// A processor unit's scheduled handle around `commands` and `task` whose reads nothing takes, for
 /// a test of the unit's lifecycle commands alone.
@@ -61,11 +88,33 @@ pub(super) fn scheduled_unit_without_reads(
 ) -> ScheduledNodeTask {
     let (reads, _unread) =
         mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
+    let (_restoring, restore) = watch::channel(UnitRestore::Finished);
+    let (course, _unit) = watch::channel(UnitCourse::RunsOn);
+    let (tenure, _unit) = watch::channel(UnitTenure::Stays);
     ScheduledNodeTask {
         commands,
         reads,
+        restore,
+        change_turn: crate::runtime::state_change::ChangeTurn::default(),
+        claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
+        course,
+        tenure,
         task,
     }
+}
+
+/// The course of a unit that runs on for good, for a test that dispatches a unit's input without the
+/// unit's handle: nothing publishes on it, so a branch reads `RunsOn` and stops watching.
+pub(super) fn course_that_runs_on() -> watch::Receiver<UnitCourse> {
+    let (_unit, course) = watch::channel(UnitCourse::RunsOn);
+    course
+}
+
+/// The tenure of a unit that nobody asks to hand over, for a test that dispatches a unit's input
+/// without the unit's handle.
+pub(super) fn staying_unit() -> watch::Receiver<UnitTenure> {
+    let (_unit, tenure) = watch::channel(UnitTenure::Stays);
+    tenure
 }
 
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
@@ -117,6 +166,44 @@ pub(super) fn vm_input_from_test_rows(
         .collect::<Vec<_>>();
     let carrier = RuntimeRecordBatch::concat(&batches.iter().collect::<Vec<_>>())
         .map_err(|error| error.to_string())?;
+    let keys = vec![None; rows.len()];
+    let side_inputs = HashMap::default();
+    let lookup_columns = HashMap::default();
+    super::project_vm_input_batch(
+        schema,
+        &super::VmInputProjectionSources {
+            carrier: &carrier,
+            namespace_batches: &[],
+            strict_namespaces: &[],
+            keys: &keys,
+            side_inputs: &side_inputs,
+            ingest_metadata: None,
+            lookup_columns: &lookup_columns,
+            uninitialized: None,
+        },
+        None,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// The input `schema`'s program reads from `rows`, each the values of `input`'s fields in their
+/// declaration order, `None` for a null, built as one batch of `input` with its declared types, so
+/// a row may hold an empty list.
+pub(super) fn vm_input_from_schema_rows(
+    input: &super::CompiledSchema,
+    rows: &[Vec<Option<RuntimeValue>>],
+    schema: &StdArc<ArrowSchema>,
+) -> Result<super::VmTypedBatch, String> {
+    let mut builder = input.batch_builder(rows.len());
+    for row in rows {
+        for value in row {
+            builder
+                .append(value.as_ref())
+                .map_err(|error| format!("{error:#}"))?;
+        }
+        builder.finish_row().map_err(|error| format!("{error:#}"))?;
+    }
+    let carrier = builder.finish().map_err(|error| format!("{error:#}"))?;
     let keys = vec![None; rows.len()];
     let side_inputs = HashMap::default();
     let lookup_columns = HashMap::default();
@@ -225,8 +312,13 @@ pub(super) fn with_inherit_all(mut outputs: ProcessorOutputs) -> ProcessorOutput
     outputs
 }
 
-pub(super) fn window_aggregate(set: &str) -> nervix_vm::window::WindowAggregateProgram {
-    lower_window_assignments(&construction(set))
+/// The window program of `set`, whose `SUM` and `AVG` calls take their result types from the
+/// fields of `output` they fill.
+pub(super) fn window_aggregate(
+    set: &str,
+    output: &arrow_schema::Schema,
+) -> nervix_vm::window::WindowAggregateProgram {
+    lower_window_assignments(&construction(set), output)
         .expect("window route construction should lower")
         .inner
 }
@@ -270,9 +362,9 @@ pub(super) fn window_plan(
     input_type: ParseAsType,
     output_fields: &[(&str, ParseAsType)],
 ) -> super::WindowAccumulatorPlan {
-    let aggregate = window_aggregate(set);
-    let compiled =
-        compile_window_aggregate_for_test(&aggregate, input_type, &test_schema(output_fields));
+    let output = test_schema(output_fields);
+    let aggregate = window_aggregate(set, &output.arrow_schema());
+    let compiled = compile_window_aggregate_for_test(&aggregate, input_type, &output);
     super::WindowAccumulatorPlan::new([&compiled.route], None, None)
 }
 
@@ -286,6 +378,25 @@ pub(super) fn branch_key(
 
 pub(super) fn string_branch_key(field: &str, value: &str) -> Option<BranchKey> {
     branch_key([(named(field), RuntimeValue::String(value.to_string()))])
+}
+
+/// The branch of tenant `name` as a record names it in `epoch` that came from the external
+/// partition `partition`, which a parametrizer that inherits its partitions keeps in the unit of
+/// the same number.
+pub(super) fn inherited_tenant_key(
+    name: &str,
+    partition: u32,
+    epoch: PartitionEpochNumber,
+) -> BranchKey {
+    BranchKey::from_inherited_fields(
+        [(named("tenant"), RuntimeValue::String(name.to_string()))],
+        InheritedPartitionOrigin {
+            partition: ExternalPartition::new(partition),
+            epoch,
+            unit: Unit::partition(partition),
+        },
+    )
+    .expect("one field forms a branch key")
 }
 
 pub(super) fn u32_branch_key(field: &str, value: u32) -> Option<BranchKey> {
@@ -306,6 +417,7 @@ pub(super) fn branch_lifecycle_snapshot(
         });
     }
     PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm,
         payload: encode_branch_lru_snapshot(&entries)
             .expect("a current branch lifecycle checkpoint encodes"),
@@ -358,6 +470,31 @@ pub(super) fn branch_mappings(fields: &[&str]) -> Vec<Assignment> {
         .collect()
 }
 
+/// The domain revision that schedules the parametrizer `test_branch` and its key schema, as a
+/// node resolves a computed key's partition through it.
+pub(super) fn tenant_parametrizer_schedule() -> Vec<NodeSchedule> {
+    vec![
+        scheduled_model(nervix_models::Model::Schema(CreateSchema {
+            labels: Default::default(),
+            name: named("test_branch_schema"),
+            fields: vec![nervix_models::SchemaField {
+                name: named("tenant"),
+                ty: ParseAsType::String,
+                optional: false,
+                sensitive: false,
+            }],
+        })),
+        scheduled_model(nervix_models::Model::Parametrizer(CreateParametrizer {
+            labels: Default::default(),
+            name: named("test_branch"),
+            schema: named("test_branch_schema"),
+            ttl: "5m".to_string(),
+            partitions: nervix_models::ParametrizerPartitions::ONE,
+            max_branches: nonzero_ext::nonzero!(1024u64),
+        })),
+    ]
+}
+
 pub(super) fn parametrizer_model(schema: &str, relay: &str, _fields: &[&str]) -> PlannedModel {
     let parametrizer = named::<ParametrizerName>(&format!("by_{relay}"));
     PlannedModel {
@@ -381,9 +518,7 @@ pub(super) fn test_relay_boundary_services() -> Arc<super::RelayBoundaryServices
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::single(nervix_primitives::sync::Arc::new(
-            super::BranchPresence::new(),
-        )),
+        RelayPartitioning::Whole,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ))
 }
@@ -434,6 +569,129 @@ pub(super) async fn attach_loopback_cluster_over(
     let incarnation = cluster.local_incarnation();
     runtime.attach_remote_dispatcher(Arc::new(cluster), interconnect);
     incarnation
+}
+
+/// Makes each of two loopback transports dial the other, as membership does for the nodes of one
+/// cluster.
+pub(super) fn connect_transports(first: &Transport, second: &Transport) {
+    for (dialing, dialled) in [(first, second), (second, first)] {
+        dialing.register_outbound_target(
+            dialled.node_id().clone(),
+            nervix_models::NodeEndpoint::from(dialled.local_addr()),
+        );
+    }
+}
+
+/// What a materialized relay offers its replicas, read in the place of the announcer that would send
+/// it to them. While this holds the relay's announcement, an offer joins it instead of starting an
+/// announcer, so a test sees each offer as soon as it is made.
+pub(super) struct RelayOffers {
+    read: MaterializedRelayStateRead,
+    announcer: Announcer,
+    replicas: BTreeSet<ClusterNodeName>,
+}
+
+impl RelayOffers {
+    /// Reads the offers made from here on of the state `read` reads.
+    pub(super) fn of(read: &MaterializedRelayStateRead) -> Self {
+        let mut offers = Self {
+            read: read.clone(),
+            announcer: Self::announcer(read),
+            replicas: BTreeSet::from([named("node-2")]),
+        };
+        // What came before, the revision this reader itself began with included, is not reported.
+        offers.newest();
+        offers
+    }
+
+    /// Takes the relay's announcement, for revision 0, which no replica lacks.
+    fn announcer(read: &MaterializedRelayStateRead) -> Announcer {
+        read.replication()
+            .offer(0)
+            .assured("no other announcer of the relay runs beside this reader")
+    }
+
+    /// The newest revision offered since this was last asked, or `None` when nothing newer was.
+    pub(super) fn newest(&mut self) -> Option<u64> {
+        let mut newest = None;
+        while let AnnouncerStep::Offer { revision, .. } = self.announcer.next(&self.replicas) {
+            newest = Some(revision);
+        }
+        // An announcement ends once nobody is left to offer it to.
+        self.announcer = Self::announcer(&self.read);
+        newest
+    }
+}
+
+/// A planned move of a partition whose owner is on this node, from the copy of the owner's registry
+/// on. The owner rests until the move ends.
+pub(super) struct RestingOwner {
+    runtime: Runtime,
+    domain: DomainName,
+    /// What the move holds: the partition's unit alone.
+    targets: EntityGateTargets,
+    coordination: CoordinationIdentity,
+}
+
+impl RestingOwner {
+    /// Holds the only partition of `parametrizer` and copies its owner's registry, as the leader of
+    /// the move asks this node to.
+    pub(super) async fn copied_from(
+        runtime: &Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+    ) -> Self {
+        let partition = NodeRef::new(ModelKind::Parametrizer, ModelName::from(parametrizer));
+        let targets =
+            EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), Unit::SINGLE)]);
+        let coordination = CoordinationIdentity::new(named("node-1"), 1, 1);
+        let held = runtime.freeze_drained_ownership_handoff(&coordination, domain, &[], &targets);
+        assert!(
+            held.is_drained(),
+            "no relay feeds a parametrizer, so its hold has nothing to wait for"
+        );
+        runtime
+            .copy_parametrizer_partition_for_move(&coordination, domain, &partition, Unit::SINGLE)
+            .await
+            .expect("the move holds the partition it copies");
+        Self {
+            runtime: runtime.clone(),
+            domain: domain.clone(),
+            targets,
+            coordination,
+        }
+    }
+
+    /// Whether a question on this node watches for the end of the move.
+    pub(super) fn is_waited_for(&self) -> bool {
+        self.runtime
+            .inner
+            .handoff_releases
+            .is_awaited(nervix_interconnect::HandoffRelease::ServicesChanged)
+    }
+
+    /// Waits until a question on this node watches for the end of the move.
+    pub(super) async fn until_waited_for(&self) {
+        timeout(Duration::from_secs(30), async {
+            while !self.is_waited_for() {
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a question meets the owner that rests");
+    }
+
+    /// Ends the move without another owner, as this node does once the move is given up.
+    pub(super) fn give_up(self) {
+        let node = &self.runtime.inner;
+        Runtime::lift_ownership_freeze(
+            &node.frozen_ownership_handoff_entities,
+            &node.handoff_releases,
+            &self.domain,
+            &self.targets,
+            &self.coordination,
+        );
+    }
 }
 
 pub(super) fn test_ingestor_quiesce_control(
@@ -504,6 +762,78 @@ pub(super) fn install_unpaced_test_domain(runtime: &super::Runtime, domain: &Dom
     );
 }
 
+/// Applies the committed `revision`, in which `domain` has `status`, as the node does when a change,
+/// a backup or an operator brings the domain to rest or has it go on.
+#[cfg(feature = "shuttle")]
+pub(super) fn apply_test_domain_status(
+    runtime: &super::Runtime,
+    domain: &DomainName,
+    status: DomainStatus,
+    revision: u64,
+) {
+    install_test_domain_status(runtime, domain, status);
+    runtime.record_applied_runtime_revision(revision, []);
+}
+
+/// The freeze the holder of a planned move puts on a unit that holds no work, while it captures the
+/// unit's state for the next owner.
+pub(super) struct TestUnitFreeze {
+    state: Arc<OwnershipHandoffFreezeState>,
+    holder: nervix_models::CoordinationIdentity,
+}
+
+impl TestUnitFreeze {
+    pub(super) fn of(runtime: &super::Runtime, unit: DomainNodeUnitRef) -> Self {
+        let state = runtime
+            .inner
+            .frozen_ownership_handoff_entities
+            .entry(unit)
+            .or_default()
+            .clone();
+        let holder = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
+        state.insert(holder.clone());
+        Self { state, holder }
+    }
+
+    /// Lifts the freeze, as the end of the move does whether it completed or was called off.
+    pub(super) fn lift(self) {
+        self.state.remove(&self.holder);
+    }
+}
+
+/// End `domain` as the stop that ended as `ending` does, while this node still owes the report of
+/// what its teardown cut, so whatever tears the domain down next does so as that stop asks.
+pub(super) fn end_test_domain_stop(
+    runtime: &super::Runtime,
+    domain: &DomainName,
+    ending: StopEnding,
+) {
+    let ended = DomainStopEnding {
+        cause: DomainStopCause::Operator,
+        ending,
+        resolved: Vec::new(),
+        report: None,
+    };
+    let state = DomainState {
+        status: DomainStatus::Stopped,
+        stop: Some(DomainStop::Ended(ended)),
+        ..unpaced_domain_state(domain.as_str())
+    };
+    runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
+}
+
+/// Installs that the unpaced `domain` is now `status`, as this node does when a backup pauses the
+/// domain and when the pause ends.
+pub(super) fn install_test_domain_status(
+    runtime: &super::Runtime,
+    domain: &DomainName,
+    status: DomainStatus,
+) {
+    let mut state = unpaced_domain_state(domain.as_str());
+    state.status = status;
+    runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
+}
+
 /// Publish the routing of `domain` with the boundary services of `relays`, as a schedule that runs
 /// those relays on this node does.
 pub(super) fn publish_test_relay_routing(
@@ -530,13 +860,20 @@ pub(super) fn publish_state_identity(
     kind: ModelKind,
     identifier: impl Into<ModelName>,
 ) {
+    let node = nervix_models::DomainNodeRef::node_in(domain.clone(), kind, identifier.into());
+    publish_unit_state_identity(runtime, DomainNodeUnitRef::single(node));
+}
+
+/// The same for `unit`, one of the units its node runs as.
+pub(super) fn publish_unit_state_identity(runtime: &super::Runtime, unit: DomainNodeUnitRef) {
     let mut wasm_state_generations = None;
-    if kind == ModelKind::WasmProcessor {
+    if unit.entity.kind() == ModelKind::WasmProcessor {
         wasm_state_generations = Some(nervix_models::WasmStateGenerations::first());
     }
-    runtime.publish_state_assignment(
-        nervix_models::DomainNodeRef::node_in(domain.clone(), kind, identifier.into()),
+    runtime.publish_unit_state_assignment(
+        unit,
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: super::ScheduledStateIdentity {
                 inferencer_model: None,
                 schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
@@ -581,6 +918,78 @@ pub(super) fn test_domain_clock(domain: &DomainName) -> super::DomainClock {
     lifecycle
         .bind()
         .expect("the fixture installs an unpaced domain clock")
+}
+
+pub(super) fn test_key_declaration(schema: &str, body: &str) -> nervix_models::ProcessorKey {
+    let construction = construction(body);
+    nervix_models::ProcessorKey {
+        schema: named(schema),
+        inherit: construction.inherit,
+        assignments: construction.assignments,
+    }
+}
+
+pub(super) fn test_key_plan(
+    body: &str,
+    fields: &[OptionalTestField],
+) -> crate::registry::ProcessorKeyPlan {
+    let declaration = test_key_declaration("test_key", body);
+    let schema = nervix_models::SchemaDefinition {
+        name: declaration.schema.clone(),
+        fields: fields
+            .iter()
+            .map(|field| SchemaField {
+                name: named(field.name),
+                ty: field.ty.clone(),
+                optional: field.optional,
+                sensitive: false,
+            })
+            .collect(),
+    };
+    crate::registry::ProcessorKeyPlan {
+        declaration,
+        schema: Arc::new(schema),
+    }
+}
+
+/// A correlation key of the schema `test_key`, with `fields`, whose sides write `left` and
+/// `right`.
+pub(super) fn test_correlation_key_plan(
+    left: &str,
+    right: &str,
+    fields: &[OptionalTestField],
+) -> crate::registry::CorrelationKeyPlan {
+    let side = |body: &str| {
+        let construction = construction(body);
+        nervix_models::KeyConstruction {
+            inherit: construction.inherit,
+            assignments: construction.assignments,
+        }
+    };
+    let declaration = nervix_models::CorrelationKey {
+        schema: named("test_key"),
+        left: side(left),
+        right: side(right),
+    };
+    let schema = test_key_plan("INHERIT unused", fields).schema;
+    crate::registry::CorrelationKeyPlan {
+        declaration,
+        schema,
+    }
+}
+
+pub(super) fn test_inherited_key_plan(
+    field: &'static str,
+    ty: ParseAsType,
+) -> crate::registry::ProcessorKeyPlan {
+    test_key_plan(
+        &format!("INHERIT {field}"),
+        &[OptionalTestField {
+            name: field,
+            ty,
+            optional: false,
+        }],
+    )
 }
 
 pub(super) fn test_schema(fields: &[(&str, ParseAsType)]) -> Arc<super::CompiledSchema> {
@@ -687,7 +1096,7 @@ impl TestWindow {
             (output_relay.clone(), output_schema.clone()),
         ]);
         let compiled = CompiledWindowAggregateProgram::compile(
-            &window_aggregate(set),
+            &window_aggregate(set, &output_schema.arrow_schema()),
             &[input_relay],
             &output_relay,
             &relay_schemas,
@@ -1319,6 +1728,23 @@ pub(super) fn scheduled_model(model: nervix_models::Model) -> NodeSchedule {
         )
 }
 
+/// The graph node that `statement` creates, scheduled as [`scheduled_model`] schedules its Model. A
+/// statement that binds a resource names its version.
+pub(super) fn scheduled_statement(statement: &str) -> NodeSchedule {
+    let Statement::Create(created) = nervix_plexus::statement::parse_statement(statement)
+        .assured("the fixture uses complete current statements")
+    else {
+        panic!("the fixture only creates graph Models");
+    };
+    let model: nervix_models::Model = (*created.body)
+        .try_map_resource_versions(|resource, requested| match requested {
+            nervix_models::RequestedResourceVersion::Number(version) => Ok(version),
+            nervix_models::RequestedResourceVersion::Latest => Err(resource.clone()),
+        })
+        .assured("the fixture's statement names the version of each resource it binds");
+    scheduled_model(model)
+}
+
 fn assert_unparametrized_schedule_fixture(
     parametrization: &nervix_models::NodeParametrization,
 ) -> Option<ResolvedParametrization> {
@@ -1327,6 +1753,59 @@ fn assert_unparametrized_schedule_fixture(
         "parametrized schedule fixtures must provide their resolved branch and schema"
     );
     Some(ResolvedParametrization::unparametrized())
+}
+
+/// The unparametrized junction `name`, which sends each row it reads from `input` on to `output` at
+/// once, placed on node-1.
+pub(super) fn test_junction(name: &str, input: &str, output: &str) -> NodeSchedule {
+    let mut output_routes = nervix_models::ProcessorOutputs::single(named(output))
+        .with_flush_policy(nervix_models::FlushPolicy::Immediate);
+    for route in &mut output_routes.routes {
+        route.construction.inherit = Some(nervix_models::Inheritance::All);
+    }
+    scheduled_model(nervix_models::Model::Junction(
+        nervix_models::CreateJunction {
+            labels: Default::default(),
+            name: named(name),
+            from: nervix_models::ProcessorInputs::single(named(input)),
+            output_routes,
+            parametrized_by: nervix_models::NodeParametrization::unparametrized(),
+            mode: nervix_models::AckMode::Attached,
+            filter_where: None,
+            materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
+        },
+    ))
+}
+
+/// The schema `event` of one required `seq`, and the unparametrized relays `relays` of it, which
+/// junctions such as [`test_junction`] read and write in a revision.
+pub(super) fn test_event_relays(relays: &[&str]) -> Vec<NodeSchedule> {
+    let mut nodes = vec![scheduled_model(nervix_models::Model::Schema(
+        CreateSchema {
+            labels: Default::default(),
+            name: named("event"),
+            fields: vec![SchemaField {
+                name: named("seq"),
+                ty: ParseAsType::I64,
+                optional: false,
+                sensitive: false,
+            }],
+        },
+    ))];
+    for relay in relays {
+        nodes.push(scheduled_model(nervix_models::Model::Relay(
+            nervix_models::CreateRelay {
+                labels: Default::default(),
+                name: named(relay),
+                schema: named("event"),
+                buffer: NonZeroUsize::new(2).assured("two is not zero"),
+                parametrization: nervix_models::RelayParametrization::unparametrized(),
+                materialized_state: None,
+            },
+        )));
+    }
+    nodes
 }
 
 pub(super) fn install_test_domain_execution(
@@ -1341,6 +1820,49 @@ pub(super) fn install_test_domain_execution(
         test_execution_revision(domain, nodes),
         routing,
     );
+}
+
+/// One record a domain keeps in motion until this node installs the revision it waits for, as a
+/// record whose partition moved does.
+pub(crate) struct RecordInMotion {
+    runtime: Runtime,
+    work: NodeQuiesceWorkGuard,
+}
+
+impl RecordInMotion {
+    /// Ends the application of `revision`, which installs `domain` on `runtime` with one record in
+    /// motion.
+    #[cfg(feature = "shuttle")]
+    pub(crate) fn installed_by(runtime: &Runtime, domain: &DomainName, revision: u64) -> Self {
+        let record = Self::run(runtime, domain);
+        runtime.record_applied_runtime_revision(revision, []);
+        record
+    }
+
+    /// Runs `domain` on `runtime` with one record in motion.
+    pub(crate) fn run(runtime: &Runtime, domain: &DomainName) -> Self {
+        install_test_domain_execution(
+            runtime,
+            domain,
+            test_event_relays(&["orders"]),
+            DomainRoutingSnapshot::default(),
+        );
+        let counters = runtime.node_quiesce_counters(
+            domain,
+            NodeRef::new(ModelKind::Junction, named::<ModelName>("route")),
+        );
+        Self {
+            runtime: runtime.clone(),
+            work: NodeQuiesceWorkGuard::begin(counters),
+        }
+    }
+
+    /// Ends the application of `revision`, which lets the record go on and leave the node.
+    pub(crate) fn apply(self, revision: u64) {
+        let Self { runtime, work } = self;
+        runtime.record_applied_runtime_revision(revision, []);
+        drop(work);
+    }
 }
 
 /// The revision of `domain` that schedules no node and commits `topology`, as the cluster commits
@@ -1363,6 +1885,37 @@ pub(super) fn install_test_domain_revision(
     revision: Arc<ExecutionRevision>,
     routing: DomainRoutingSnapshot,
 ) {
+    install_test_execution(
+        runtime,
+        domain,
+        revision,
+        routing,
+        test_domain_clock(domain),
+    );
+}
+
+/// Installs `revision` as [`install_test_domain_revision`] does, on the clock of the domain
+/// `runtime` committed, so what the execution runs hears a later commit of the domain and the save
+/// of its node.
+pub(super) fn install_committed_test_domain_revision(
+    runtime: &Runtime,
+    domain: &DomainName,
+    revision: Arc<ExecutionRevision>,
+    routing: DomainRoutingSnapshot,
+) {
+    let clock = runtime
+        .bind_domain_clock(domain)
+        .assured("the test committed the domain it installs");
+    install_test_execution(runtime, domain, revision, routing, clock);
+}
+
+fn install_test_execution(
+    runtime: &Runtime,
+    domain: &DomainName,
+    revision: Arc<ExecutionRevision>,
+    routing: DomainRoutingSnapshot,
+    domain_clock: super::DomainClock,
+) {
     let (shutdown, _) = watch::channel(false);
     runtime.install_domain_execution(
         domain,
@@ -1370,13 +1923,14 @@ pub(super) fn install_test_domain_revision(
             mqtt_ingestor_clients: HashMap::default(),
             revision,
             start_version: 0,
-            domain_clock: test_domain_clock(domain),
+            domain_clock,
             shutdown,
             routing: runtime.stage_domain_routing(domain, routing),
 
             parametrized_entrypoints: HashMap::default(),
             endpoint_routes: HashMap::default(),
             node_tasks: HashMap::default(),
+            units_run_on_since: None,
             emitter_tasks: HashMap::default(),
             generator_tasks: HashMap::default(),
             reingestor_tasks: HashMap::default(),
@@ -1385,6 +1939,86 @@ pub(super) fn install_test_domain_revision(
             relay_owner_tasks: BTreeMap::default(),
             tasks: Vec::new(),
         },
+    );
+}
+
+/// A planned move that has frozen the unit it moves, as a move does before it captures the unit's
+/// state for the next owner.
+pub(super) struct FreezingMove {
+    coordination: CoordinationIdentity,
+    freeze: Arc<OwnershipHandoffFreezeState>,
+}
+
+impl FreezingMove {
+    /// Freezes `unit` on `runtime`'s node once the unit has no work left. A unit that still has
+    /// some stays as it is, and its move would look again once that work ended.
+    pub(super) fn begin(runtime: &Runtime, unit: &DomainNodeUnitRef) -> Option<Self> {
+        let coordination = CoordinationIdentity::new(named("coordinator"), 1, 1);
+        let member = NodeUnitRef::new(unit.entity.node.clone(), unit.unit);
+        let drained = runtime.freeze_drained_ownership_handoff(
+            &coordination,
+            &unit.entity.domain,
+            &[],
+            &EntityGateTargets::Units(vec![member]),
+        );
+        if !drained.is_drained() {
+            return None;
+        }
+        let freeze = runtime
+            .inner
+            .frozen_ownership_handoff_entities
+            .get(unit)
+            .assured("a drained unit was frozen just above")
+            .clone();
+        Some(Self {
+            coordination,
+            freeze,
+        })
+    }
+
+    /// Gives the move up, so the unit goes on where it is.
+    pub(super) fn give_up(self) {
+        self.end_hold();
+    }
+
+    /// Ends the hold of a move that committed, once its node runs the unit where the committed
+    /// schedule places it.
+    #[cfg(feature = "shuttle")]
+    pub(super) fn complete(self) {
+        self.end_hold();
+    }
+
+    fn end_hold(self) {
+        self.freeze.remove(&self.coordination);
+    }
+}
+
+/// Schedules the parametrizer `by_tenant` in `domain`, through which a node finds the partition
+/// that decides about a key's branch.
+pub(super) fn schedule_parametrizer(runtime: &Runtime, domain: &DomainName) {
+    let key_schema = nervix_models::Model::Schema(nervix_models::CreateSchema {
+        labels: Default::default(),
+        name: named("tenant_key"),
+        fields: vec![nervix_models::SchemaField {
+            name: named("tenant"),
+            ty: ParseAsType::String,
+            optional: false,
+            sensitive: false,
+        }],
+    });
+    let parametrizer = nervix_models::Model::Parametrizer(nervix_models::CreateParametrizer {
+        labels: Default::default(),
+        name: named("by_tenant"),
+        schema: named("tenant_key"),
+        ttl: "5m".to_string(),
+        partitions: nervix_models::ParametrizerPartitions::ONE,
+        max_branches: nonzero_ext::nonzero!(1024u64),
+    });
+    install_test_domain_execution(
+        runtime,
+        domain,
+        vec![scheduled_model(key_schema), scheduled_model(parametrizer)],
+        DomainRoutingSnapshot::default(),
     );
 }
 
@@ -1408,6 +2042,75 @@ pub(super) fn test_execution_revision(
 ) -> Arc<ExecutionRevision> {
     ExecutionRevision::from_scheduled(&ScheduledDomain::new(domain.clone(), nodes, Vec::new()))
         .assured("the test fixture schedules a complete domain revision")
+}
+
+/// The revision of `domain` in which the partition count of its parametrizer `by_tenant` changes as
+/// `epoch` says. Every partition of the parametrizer runs on node-1, and so does every unit of
+/// `followers`, whose branches `by_tenant` divides.
+pub(super) fn test_repartitioning_revision(
+    domain: &DomainName,
+    epoch: &nervix_models::ParametrizerPartitionEpoch,
+    followers: impl IntoIterator<Item = nervix_models::Model>,
+) -> Arc<ExecutionRevision> {
+    let scheduled = scheduled_domains::scheduled_repartitioning(domain, epoch, "node-1", followers);
+    ExecutionRevision::from_scheduled(&scheduled)
+        .assured("the test fixture schedules a complete domain revision")
+}
+
+/// The relay `name` of the schema `event`, whose branches the parametrizer `by_tenant` divides.
+pub(super) fn test_tenant_relay(
+    name: &str,
+    materialized_state: Option<nervix_models::MaterializedRelayState>,
+) -> nervix_models::Model {
+    nervix_models::Model::Relay(nervix_models::CreateRelay {
+        labels: Default::default(),
+        name: named(name),
+        schema: named("event"),
+        buffer: NonZeroUsize::new(2).assured("two is not zero"),
+        parametrization: nervix_models::RelayParametrization::parametrized_by(named("by_tenant")),
+        materialized_state,
+    })
+}
+
+/// Adds `entity` to `revision`, a revision built here and not yet installed, with each of `units`
+/// running on `node`. A partition claim step that asks one of those units then finds its owner.
+pub(super) fn place_test_units(
+    revision: &mut Arc<ExecutionRevision>,
+    entity: &NodeRef,
+    units: impl IntoIterator<Item = Unit>,
+    node: &ClusterNodeName,
+) {
+    let units = units
+        .into_iter()
+        .map(|unit| {
+            let placement = crate::registry::ExecutionUnit {
+                primary_node: Some(node.clone()),
+                assigned_nodes: vec![node.clone()],
+                ownership_transition: None,
+                wasm_state_generations: None,
+                wasm_state_reset: None,
+            };
+            (unit, placement)
+        })
+        .collect();
+    let placed = crate::registry::ExecutionNode {
+        identifier: entity.identifier.clone(),
+        identity: entity.clone(),
+        resolved_parametrization: None,
+        schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
+        inferencer_model: None,
+        units,
+        materialized_relay: false,
+        parametrizer: None,
+        ownership_state_components: Vec::new(),
+        gate_relays: Vec::new(),
+        executes_on_every_cluster_node: false,
+        partition_transition: None,
+    };
+    Arc::get_mut(revision)
+        .assured("the revision was built here and is not shared yet")
+        .nodes
+        .insert(entity.clone(), placed);
 }
 
 pub(super) fn junction_branch_template(
@@ -1459,6 +2162,147 @@ pub(super) fn quiesce_test_batch() -> super::RelayRecordBatch {
         AckSet::empty(),
     )
     .expect("quiesce test batch should build")
+}
+
+/// A relay of `domain` on `runtime` that takes in what other nodes forward to its consumers here.
+pub(super) fn receiving_relay(
+    runtime: &Runtime,
+    domain: &DomainName,
+    relay: &RelayName,
+) -> Arc<RelayBoundaryServices> {
+    let services = Arc::new(RelayBoundaryServices::new(
+        RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
+        0,
+        0,
+        Vec::new(),
+        None,
+        RelayPartitioning::Whole,
+        runtime.domain_ack_root_tracker(domain),
+    ));
+    runtime.inner.relay_boundary_fanouts.insert(
+        DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
+        services.fanout.clone(),
+    );
+    install_test_domain_execution(
+        runtime,
+        domain,
+        Vec::new(),
+        DomainRoutingSnapshot {
+            relay_schemas: HashMap::from_iter([(
+                relay.clone(),
+                test_schema(&[("value", ParseAsType::I64)]),
+            )]),
+            relay_services: HashMap::from_iter([(relay.clone(), services.clone())]),
+            ..DomainRoutingSnapshot::default()
+        },
+    );
+    services
+}
+
+/// One row that `node-a` forwarded to the consumers `relay` has here, and waits for.
+pub(super) async fn forwarded_row(
+    runtime: &Runtime,
+    domain: &DomainName,
+    relay: &RelayName,
+) -> RelayPayload {
+    let batch_ipc = quiesce_test_batch()
+        .batch
+        .encode_arrow_ipc(runtime.executor())
+        .await
+        .assured("the fixture's one row encodes");
+    RelayPayload {
+        ack_timing: nervix_models::RemoteAckTiming::default(),
+        decoded_bytes: 0,
+        delivery: RelayDelivery {
+            channel_incarnation: [1; 16],
+            sequence: 0,
+        },
+        route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
+        domain: domain.clone(),
+        relay: relay.clone(),
+        unit: Unit::SINGLE,
+        key: BranchKey::to_remote_key(&None),
+        batch_ipc,
+        metadata: vec![test_runtime_row([]).metadata().to_remote()],
+        acks: vec![Some(RemoteAckRegistration {
+            ack_id: 1,
+            registrar: ClusterNodeIdentity::new(
+                ClusterNodeName::parse("node-a").assured("the fixture's node name is valid"),
+                ClusterNodeIncarnation::new(1),
+            ),
+        })],
+        admission: None,
+    }
+}
+
+/// One graph node as a cluster node runs it: the acknowledgement roots of its domain there and the
+/// count of its own work.
+#[cfg(feature = "shuttle")]
+pub(crate) struct RowHolder {
+    roots: Arc<AckRootTracker>,
+    work: Arc<NodeQuiesceCounters>,
+}
+
+#[cfg(feature = "shuttle")]
+impl RowHolder {
+    /// `holder` as the node of `runtime` installs it with the graph of `domain`. That precedes every
+    /// row, so a held question about the domain registers with these counts before one falls.
+    pub(crate) fn install(runtime: &Runtime, domain: &DomainName, holder: NodeRef) -> Self {
+        Self {
+            roots: runtime.domain_ack_root_tracker(domain),
+            work: runtime.node_quiesce_counters(domain, holder),
+        }
+    }
+
+    /// Takes in a row that entered the domain on this node, beside what whoever has to confirm its
+    /// outcome waits on: the ingestor that read the row, or the watch that tells the node which
+    /// forwarded it.
+    pub(crate) fn take_row(&self) -> (RowInHand, AckCompletion) {
+        let (acknowledgement, completion) =
+            AckSet::confirmed_roots(RootCounts::Domain(self.roots.clone()));
+        let row = RowInHand {
+            work: NodeQuiesceWorkGuard::begin(self.work.clone()),
+            acknowledgement,
+        };
+        (row, completion)
+    }
+
+    /// Takes up a row that a retry held here, whose `acknowledgement` is still open.
+    pub(crate) fn take_up(&self, acknowledgement: AckSet) -> RowInHand {
+        RowInHand {
+            work: NodeQuiesceWorkGuard::begin(self.work.clone()),
+            acknowledgement,
+        }
+    }
+}
+
+/// One row a graph node has in hand, counted among its work, and the acknowledgement it owes for
+/// the row.
+#[cfg(feature = "shuttle")]
+pub(crate) struct RowInHand {
+    work: NodeQuiesceWorkGuard,
+    acknowledgement: AckSet,
+}
+
+#[cfg(feature = "shuttle")]
+impl RowInHand {
+    /// The acknowledgement the holder keeps when it forwards the row, answered once the other node
+    /// reports the row's outcome.
+    pub(crate) fn acknowledgement(&self) -> AckSet {
+        self.acknowledgement.clone()
+    }
+
+    /// Answers for the row and then lets go of it, as every holder of a row does.
+    pub(crate) fn finish(self) {
+        self.acknowledgement.ack_success();
+        drop(self.work);
+    }
+
+    /// Lets go of the row and leaves its acknowledgement open: another node has the row now, or a
+    /// retry holds it, which is no work in motion.
+    pub(crate) fn let_go(self) {
+        drop(self.work);
+    }
 }
 
 pub(super) async fn wait_for_persisted_runtime_state_lsm(
@@ -1558,8 +2402,10 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         task_end: nervix_primitives::sync::CancellationToken::new(),
         client_stop: nervix_connector::ClientReceiveStop::default(),
+        cut_report: Arc::default(),
         lost_in_flight: None,
         executor: runtime.executor().clone(),
+        exposition_registry: None,
         runtime,
         clock: test_domain_clock(&domain),
         domain,
@@ -1594,6 +2440,25 @@ pub(crate) fn single_worker_executor() -> Executor {
         ..nervix_execution::ExecutionConfig::default()
     })
     .expect("the default budgets hold the default operation limits")
+}
+
+/// An executor whose whole bulk class is half a mebibyte, for tests of work too large for it.
+pub(crate) fn small_bulk_executor() -> Executor {
+    Executor::new(nervix_execution::ExecutionConfig {
+        budgets: nervix_execution::MemoryBudgets {
+            bulk: ubyte::ByteUnit::Kibibyte(512),
+            ..nervix_execution::MemoryBudgets::default()
+        },
+        limits: nervix_execution::OperationLimits {
+            snapshot_section_bytes: ubyte::ByteUnit::Kibibyte(64),
+            snapshot_record_bytes: ubyte::ByteUnit::Kibibyte(16),
+            snapshot_header_bytes: ubyte::ByteUnit::Kibibyte(16),
+            bulk_chunk_bytes: ubyte::ByteUnit::Kibibyte(16),
+            ..nervix_execution::OperationLimits::default()
+        },
+        ..nervix_execution::ExecutionConfig::default()
+    })
+    .expect("a small bulk budget above two sections is valid")
 }
 
 /// The CPU semaphore a job a test holds runs behind.
@@ -1891,6 +2756,31 @@ impl FilledCpuPlace {
         for job in self.jobs {
             job.await
                 .assured("the fixture's jobs end once the fill is released");
+        }
+    }
+}
+
+/// One of `choices`. The schedule picks it, so a replayed schedule meets the same one.
+#[cfg(feature = "shuttle")]
+pub(crate) fn picked<T: Copy>(choices: &[T]) -> T {
+    use shuttle::rand::{Rng as _, thread_rng};
+
+    choices[thread_rng().gen_range(0..choices.len())]
+}
+
+/// Lets the work a modeled drop or stop races take some turns first, in half of the schedules. Either
+/// takes far fewer turns than the work it meets, so without them nearly every schedule finds that
+/// work where it waited as the race began, and none finds it further on.
+#[cfg(feature = "shuttle")]
+pub(crate) async fn let_the_raced_work_go_on() {
+    use shuttle::rand::{Rng as _, thread_rng};
+
+    const MOST_TURNS: usize = 64;
+
+    if thread_rng().gen_bool(0.5) {
+        for _ in 0..thread_rng().gen_range(0..MOST_TURNS) {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::task::yield_now().await;
         }
     }
 }

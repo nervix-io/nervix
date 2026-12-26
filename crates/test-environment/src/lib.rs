@@ -23,7 +23,6 @@ use std::{
     env,
     ffi::OsString,
     fmt, fs, io,
-    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -50,6 +49,8 @@ use testcontainers::{
 };
 use thiserror::Error;
 
+pub mod azure_key_vault;
+pub mod cloud_kms;
 pub mod collector_exports;
 pub mod collector_output;
 pub mod counting_redis;
@@ -57,6 +58,7 @@ pub mod dns_authority;
 mod http_readiness;
 mod kafka_broker;
 mod kafka_token_server;
+mod parallelism;
 mod postgres_clients;
 mod pulsar_auth;
 mod reaper;
@@ -64,16 +66,17 @@ mod redis;
 pub mod restartable_kafka;
 pub mod restartable_pulsar;
 pub mod restartable_rabbitmq;
+pub mod vault;
 
 use collector_output::{CollectorFollower, CollectorOutput};
 use http_readiness::HttpReadiness;
 use kafka_broker::KafkaImage;
+pub use parallelism::{SizingError, SizingQuestion, TestParallelism};
 pub use postgres_clients::PostgresClients;
 use reaper::ResourceReaper;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const REUSABLE_READY_TIMEOUT: Duration = Duration::from_secs(30);
-const TEST_CONCURRENCY_FACTOR_ENV: &str = "NERVIX_TEST_CONCURRENCY_FACTOR";
 const TESTCONTAINERS_MODE_ENV: &str = "NERVIX_TESTCONTAINERS_MODE";
 const TESTCONTAINERS_COMMAND_ENV: &str = "TESTCONTAINERS_COMMAND";
 const TESTCONTAINERS_CONFIG_LABEL: &str = "com.nervix.testcontainers.config-hash";
@@ -82,16 +85,23 @@ const TESTCONTAINERS_REUSABLE_LABEL: &str = "com.nervix.testcontainers.reusable"
 const KAFKA_KEYSTORE_PASSWORD: &str = "nervix-test-kafka";
 const OTEL_COLLECTOR_CONFIG: &[u8] =
     include_bytes!("../../../docker/opentelemetry-collector/config.yaml");
+/// The AWS KMS emulator's image: moto, pinned by digest, started through its fidelity launcher.
+const MOTO_KMS_DOCKERFILE: &[u8] = include_bytes!("../../../docker/moto-kms/Dockerfile");
+const MOTO_KMS_FIDELITY: &[u8] = include_bytes!("../../../docker/moto-kms/kms_fidelity.py");
 const DEPENDENCY_CONFIGURATION_SOURCE: &[u8] = include_bytes!("lib.rs");
 const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
+    include_bytes!("azure_key_vault.rs"),
     include_bytes!("http_readiness.rs"),
     include_bytes!("kafka_broker.rs"),
     include_bytes!("kafka_token_server.rs"),
     include_bytes!("pulsar_auth.rs"),
     include_bytes!("redis.rs"),
+    include_bytes!("vault.rs"),
     include_bytes!("../../../docker/clickhouse/https.xml"),
     include_bytes!("../../../docker/mock-server/Dockerfile"),
     include_bytes!("../../../docker/mock-server/app.py"),
+    MOTO_KMS_DOCKERFILE,
+    MOTO_KMS_FIDELITY,
     include_bytes!("../../../docker/nats/nats-tls.conf"),
     include_bytes!("../../../docker/nats/nats-token.conf"),
     include_bytes!("../../../docker/nats/nats-nkey.conf"),
@@ -103,56 +113,6 @@ const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
     include_bytes!("../../../docker/rabbitmq/rabbitmq.conf"),
     include_bytes!("../../../docker/redis/redis.conf"),
 ];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TestParallelism {
-    available_cpus: NonZeroUsize,
-}
-
-#[derive(Clone, Copy, Debug, clap::Args)]
-pub struct TestParallelismArgs {
-    /// Multiplier applied to the detected CPU count for default scenario concurrency.
-    /// The absolute `--concurrency` option takes precedence when both are set.
-    #[arg(
-        long,
-        env = TEST_CONCURRENCY_FACTOR_ENV,
-        default_value = "1",
-        value_name = "FACTOR"
-    )]
-    concurrency_factor: NonZeroUsize,
-}
-
-impl TestParallelismArgs {
-    pub const fn concurrency_factor(self) -> NonZeroUsize {
-        self.concurrency_factor
-    }
-}
-
-impl TestParallelism {
-    pub fn detect() -> Self {
-        Self::from_available_cpus(
-            nervix_primitives::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
-        )
-    }
-
-    const fn from_available_cpus(available_cpus: NonZeroUsize) -> Self {
-        Self { available_cpus }
-    }
-
-    pub fn max_concurrent_scenarios(self, concurrency_factor: NonZeroUsize) -> usize {
-        self.available_cpus
-            .get()
-            .checked_mul(concurrency_factor.get())
-            .assured(
-                "the test command line supplies a small scenario multiplier, not a value near \
-                 usize::MAX",
-            )
-    }
-
-    pub const fn tokio_worker_threads(self) -> usize {
-        self.available_cpus.get()
-    }
-}
 
 /// The root of the workspace this crate was built in, which holds the fixtures, tools and scripts
 /// a test reads.
@@ -259,12 +219,21 @@ pub const NATS_CREDENTIALS_ADDR: &str = "nats_credentials_addr";
 pub const NATS_PERMISSIONS_ADDR: &str = "nats_permissions_addr";
 pub const SQS_ENDPOINT: &str = "sqs_endpoint";
 pub const SQS_TLS_ENDPOINT: &str = "sqs_tls_endpoint";
+/// The AWS KMS emulator over plain HTTP, for the test setup that provisions its keys, and its
+/// request recording at `/moto-api/recorder/download-recording`.
+pub const AWS_KMS_ENDPOINT: &str = "aws_kms_endpoint";
+/// The same emulator behind a TLS front that presents the dev CA's node certificate for
+/// `127.0.0.1`: the endpoint a product client trusts through that CA.
+pub const AWS_KMS_TLS_ENDPOINT: &str = "aws_kms_tls_endpoint";
+/// The account every key the emulator's default credentials create belongs to.
+pub const AWS_KMS_ACCOUNT: &str = "123456789012";
 pub const CLICKHOUSE_ADDR: &str = "clickhouse_addr";
 pub const CLICKHOUSE_TLS_ADDR: &str = "clickhouse_tls_addr";
 pub const POSTGRES_ADDR: &str = "postgres_addr";
 pub const POSTGRES_TLS_ADDR: &str = "postgres_tls_addr";
 pub const MYSQL_ADDR: &str = "mysql_addr";
 pub const MYSQL_TLS_ADDR: &str = "mysql_tls_addr";
+pub const MARIADB_ADDR: &str = "mariadb_addr";
 pub const MONGODB_ADDR: &str = "mongodb_addr";
 pub const MONGODB_TLS_ADDR: &str = "mongodb_tls_addr";
 pub const MONGODB_MTLS_ADDR: &str = "mongodb_mtls_addr";
@@ -284,6 +253,9 @@ pub const ICEBERG_REST_ADDR: &str = "iceberg_rest_addr";
 /// client certificate rules.
 pub const ICEBERG_REST_TLS_ADDR: &str = "iceberg_rest_tls_addr";
 pub const GCS_ADDR: &str = "gcs_addr";
+/// The Cloud KMS emulator's gRPC origin, without TLS: a scenario reaches it through its own
+/// [`cloud_kms::CloudKmsFront`].
+pub const CLOUD_KMS_ADDR: &str = "cloud_kms_addr";
 pub const AZURITE_ADDR: &str = "azurite_addr";
 pub const QUICKWIT_ADDR: &str = "quickwit_addr";
 pub const OTLP_ADDR: &str = "otlp_addr";
@@ -291,6 +263,12 @@ pub const OTEL_COLLECTOR_GRPC_ADDR: &str = "otel_collector_grpc_addr";
 pub const OTEL_COLLECTOR_HTTP_ADDR: &str = "otel_collector_http_addr";
 pub const JAEGER_ADDR: &str = "jaeger_addr";
 pub const SENTRY_ADDR: &str = "sentry_addr";
+/// The HTTPS address of the scenario Vault, a development server that presents the scenario
+/// certificate authority's certificate for `localhost`. A scenario provisions its own Transit
+/// mounts, keys, policies and tokens there through [`vault::VaultAdmin`].
+pub const VAULT_ADDR: &str = "vault_addr";
+/// The plain HTTP address of the same Vault's development listener, which only setup uses.
+pub const VAULT_ADMIN_ADDR: &str = "vault_admin_addr";
 pub const SENTRY_DSN: &str = "sentry_dsn";
 
 #[derive(Clone, Default)]
@@ -962,6 +940,31 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
         Ok(())
     }
 
+    pub async fn start_mariadb(&mut self) -> io::Result<()> {
+        if !self.mark_starting("mariadb").await? {
+            return Ok(());
+        }
+        let container = self
+            .start_container("mariadb", 3306.tcp(), "MariaDB", || {
+                GenericImage::new("mariadb", "11.8")
+                    .with_exposed_port(3306.tcp())
+                    .with_wait_for(WaitFor::message_on_either_std("port: 3306"))
+                    .with_env_var("MARIADB_ROOT_PASSWORD", "nervix")
+                    .with_env_var("MARIADB_DATABASE", "nervix")
+                    .with_env_var("MARIADB_USER", "nervix")
+                    .with_env_var("MARIADB_PASSWORD", "nervix")
+                    .with_startup_timeout(STARTUP_TIMEOUT)
+            })
+            .await?;
+        let port = mapped_port(&container, 3306, "MariaDB").await?;
+        self.endpoints.insert(
+            MARIADB_ADDR,
+            format!("mysql://nervix:nervix@127.0.0.1:{port}/nervix"),
+        );
+        self.containers.push(RunningContainer::Generic(container));
+        Ok(())
+    }
+
     pub async fn start_mongodb(&mut self) -> io::Result<()> {
         self.start_mongodb_tls(MongoDbClientAuthentication::Optional)
             .await
@@ -1274,6 +1277,41 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
         Ok(())
     }
 
+    /// Start the qualified Vault in development mode, with a TLS listener that presents the
+    /// scenario certificate authority's certificate for `localhost`.
+    pub async fn start_vault(&mut self) -> io::Result<()> {
+        if !self.mark_starting("vault").await? {
+            return Ok(());
+        }
+        let tls = self.ensure_tls()?.clone();
+        let container = self
+            .start_container("vault", vault::TLS_PORT.tcp(), "Vault", || {
+                GenericImage::new(vault::IMAGE, vault::TAG)
+                    .with_exposed_port(vault::ADMIN_PORT.tcp())
+                    .with_exposed_port(vault::TLS_PORT.tcp())
+                    .with_wait_for(WaitFor::message_on_either_std("Vault server started!"))
+                    .with_env_var("VAULT_DEV_ROOT_TOKEN_ID", vault::ROOT_TOKEN)
+                    .with_env_var("SKIP_SETCAP", "true")
+                    .with_copy_to("/vault/tls/listener.json", vault::LISTENER.to_vec())
+                    .with_copy_to("/vault/tls/node.pem", tls.node_pem.clone())
+                    .with_copy_to(
+                        CopyTargetOptions::new("/vault/tls/node-key.pem").with_mode(0o644),
+                        tls.node_key_pem.clone(),
+                    )
+                    .with_cmd(["server", "-dev", "-config=/vault/tls/listener.json"])
+                    .with_startup_timeout(STARTUP_TIMEOUT)
+            })
+            .await?;
+        let tls_port = mapped_port(&container, vault::TLS_PORT, "Vault").await?;
+        let admin_port = mapped_port(&container, vault::ADMIN_PORT, "Vault").await?;
+        self.endpoints
+            .insert(VAULT_ADDR, format!("https://localhost:{tls_port}"));
+        self.endpoints
+            .insert(VAULT_ADMIN_ADDR, format!("http://127.0.0.1:{admin_port}"));
+        self.containers.push(RunningContainer::Generic(container));
+        Ok(())
+    }
+
     pub async fn start_sqs(&mut self) -> io::Result<()> {
         if !self.mark_starting("sqs").await? {
             return Ok(());
@@ -1327,6 +1365,92 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
         self.endpoints
             .insert(SQS_TLS_ENDPOINT, format!("https://127.0.0.1:{tls_port}"));
         self.containers.push(RunningContainer::Generic(elasticmq));
+        self.containers.push(RunningContainer::Generic(proxy));
+        Ok(())
+    }
+
+    /// The AWS KMS and STS emulator, moto with its fidelity launcher, over plain HTTP for test setup
+    /// and behind a TLS front for the clients under test.
+    ///
+    /// Moto serves every region and account from one process: a request signed for a region uses
+    /// that region's keys, and an STS role's credentials act in the role's account. It records each
+    /// request it receives, headers included, which a test reads to see how a client signed it.
+    pub async fn start_aws_kms(&mut self) -> io::Result<()> {
+        if !self.mark_starting("aws-kms").await? {
+            return Ok(());
+        }
+        let tls = self.ensure_tls()?.clone();
+        let mut image_hasher = blake3::Hasher::new();
+        image_hasher.update(MOTO_KMS_DOCKERFILE);
+        image_hasher.update(MOTO_KMS_FIDELITY);
+        let image_tag = image_hasher.finalize().to_hex().to_string();
+        let workspace_root = workspace_root();
+        let image = GenericBuildableImage::new("nervix-cucumber-moto-kms", short_hash(&image_tag))
+            .with_dockerfile(workspace_root.join("docker/moto-kms/Dockerfile"))
+            .with_file(
+                workspace_root.join("docker/moto-kms/kms_fidelity.py"),
+                "docker/moto-kms/kms_fidelity.py",
+            )
+            .build_image_with(BuildImageOptions::new().with_skip_if_exists(true))
+            .await
+            .map_err(testcontainers_error("AWS KMS emulator image build"))?;
+        let network = self.network_name("aws-kms-stack");
+        let moto_name = self.container_name("moto-kms");
+        let moto = self
+            .start_container("moto-kms", 5000.tcp(), "AWS KMS emulator", || {
+                image
+                    .clone()
+                    .with_exposed_port(5000.tcp())
+                    .with_wait_for(WaitFor::message_on_either_std("Running on"))
+                    .with_env_var("MOTO_ENABLE_RECORDING", "True")
+                    .with_env_var("MOTO_RECORDER_FILEPATH", "/tmp/moto-recording")
+                    .with_container_name(&moto_name)
+                    .with_network(&network)
+                    .with_startup_timeout(STARTUP_TIMEOUT)
+            })
+            .await?;
+        let port = mapped_port(&moto, 5000, "AWS KMS emulator").await?;
+
+        let nginx_config = format!(
+            "server {{\n  listen 4443 ssl;\n  server_name localhost;\n  ssl_certificate \
+             /etc/nginx/certs/node.pem;\n  ssl_certificate_key \
+             /etc/nginx/certs/node-key.pem;\n  location / {{\n    proxy_pass \
+             http://{moto_name}:5000;\n    proxy_set_header Host $host;\n    \
+             proxy_set_header X-Forwarded-Proto https;\n  }}\n}}\n"
+        );
+        let proxy = self
+            .start_container(
+                "moto-kms-tls",
+                4443.tcp(),
+                "AWS KMS emulator TLS proxy",
+                || {
+                    GenericImage::new("nginx", "1.27-alpine")
+                        .with_exposed_port(4443.tcp())
+                        .with_wait_for(WaitFor::message_on_either_std("start worker processes"))
+                        .with_network(&network)
+                        .with_copy_to(
+                            "/etc/nginx/conf.d/default.conf",
+                            nginx_config.clone().into_bytes(),
+                        )
+                        .with_copy_to("/etc/nginx/certs/ca.pem", tls.ca_pem.clone())
+                        .with_copy_to("/etc/nginx/certs/node.pem", tls.node_pem.clone())
+                        .with_copy_to(
+                            CopyTargetOptions::new("/etc/nginx/certs/node-key.pem")
+                                .with_mode(0o600),
+                            tls.node_key_pem.clone(),
+                        )
+                        .with_startup_timeout(STARTUP_TIMEOUT)
+                },
+            )
+            .await?;
+        let tls_port = mapped_port(&proxy, 4443, "AWS KMS emulator TLS").await?;
+        self.endpoints
+            .insert(AWS_KMS_ENDPOINT, format!("http://127.0.0.1:{port}"));
+        self.endpoints.insert(
+            AWS_KMS_TLS_ENDPOINT,
+            format!("https://127.0.0.1:{tls_port}"),
+        );
+        self.containers.push(RunningContainer::Generic(moto));
         self.containers.push(RunningContainer::Generic(proxy));
         Ok(())
     }
@@ -1505,6 +1629,25 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
         self.containers.push(RunningContainer::Generic(rustfs));
         self.containers.push(RunningContainer::Generic(iceberg));
         self.containers.push(RunningContainer::Generic(tls_front));
+        Ok(())
+    }
+
+    pub async fn start_cloud_kms(&mut self) -> io::Result<()> {
+        if !self.mark_starting("cloud-kms").await? {
+            return Ok(());
+        }
+        let container = self
+            .start_container(
+                "cloud-kms",
+                cloud_kms::EMULATOR_PORT.tcp(),
+                "Cloud KMS emulator",
+                cloud_kms::emulator_image,
+            )
+            .await?;
+        let port = mapped_port(&container, cloud_kms::EMULATOR_PORT, "Cloud KMS emulator").await?;
+        self.endpoints
+            .insert(CLOUD_KMS_ADDR, format!("http://127.0.0.1:{port}"));
+        self.containers.push(RunningContainer::Generic(container));
         Ok(())
     }
 
@@ -2763,22 +2906,12 @@ fn testcontainers_error(operation: &'static str) -> impl FnOnce(TestcontainersEr
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsStr, num::NonZeroUsize};
-
-    use clap::{CommandFactory as _, Parser as _};
     use error_stack::Report;
 
     use super::{
-        ClientError, ContainerTeardownError, DockerError, TEST_CONCURRENCY_FACTOR_ENV,
-        TeardownFailures, TestParallelism, TestParallelismArgs, TestcontainersError,
+        ClientError, ContainerTeardownError, DockerError, TeardownFailures, TestcontainersError,
         host_port_bind_conflict,
     };
-
-    #[derive(clap::Parser)]
-    struct TestCli {
-        #[command(flatten)]
-        parallelism: TestParallelismArgs,
-    }
 
     #[test]
     fn a_teardown_reports_every_failure_with_its_cause_on_one_line() {
@@ -2814,49 +2947,6 @@ mod tests {
             "failed to stop test container kafka: stop timed out: failed to remove test container \
              kafka: container is running; failed to remove Ryuk container ryuk: no such container"
         );
-    }
-
-    #[test]
-    fn test_parallelism_args_declare_default_and_accept_a_positive_factor() {
-        let command = TestCli::command();
-        let factor = command
-            .get_arguments()
-            .find(|argument| argument.get_id() == "concurrency_factor")
-            .expect("concurrency factor argument should exist");
-        let configured = TestCli::try_parse_from(["test", "--concurrency-factor", "3"])
-            .expect("positive concurrency factor should parse");
-
-        assert_eq!(factor.get_default_values(), [OsStr::new("1")]);
-        assert_eq!(configured.parallelism.concurrency_factor().get(), 3);
-        assert!(TestCli::try_parse_from(["test", "--concurrency-factor", "0"]).is_err());
-    }
-
-    #[test]
-    fn test_parallelism_args_declare_the_environment_override() {
-        let command = TestCli::command();
-        let factor = command
-            .get_arguments()
-            .find(|argument| argument.get_id() == "concurrency_factor")
-            .expect("concurrency factor argument should exist");
-
-        assert_eq!(
-            factor.get_env(),
-            Some(OsStr::new(TEST_CONCURRENCY_FACTOR_ENV))
-        );
-    }
-
-    #[test]
-    fn test_parallelism_scales_from_available_cpus() {
-        let parallelism = TestParallelism::from_available_cpus(
-            NonZeroUsize::new(12).expect("test CPU count is non-zero"),
-        );
-
-        assert_eq!(
-            parallelism
-                .max_concurrent_scenarios(NonZeroUsize::new(3).expect("test factor is non-zero")),
-            36
-        );
-        assert_eq!(parallelism.tokio_worker_threads(), 12);
     }
 
     #[test]

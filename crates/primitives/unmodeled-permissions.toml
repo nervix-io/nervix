@@ -127,11 +127,15 @@ path = "src/runtime/entity_gate_shuttle_tests.rs"
 reason = "Each record must change in the same scheduling step as the operation it records, so recording adds no scheduling point."
 
 [[permission]]
-items = ["sync::atomic::AtomicBool", "sync::atomic::Ordering"]
-limit = "The record observes the branch task's end and never synchronizes an inspection; the commands, the batches and every answer travel on modeled channels."
+items = [
+  "sync::atomic::AtomicBool",
+  "sync::atomic::AtomicU64",
+  "sync::atomic::Ordering",
+]
+limit = "The records observe the batches a branch task finished and its end, and never synchronize an inspection; the commands, the batches and every answer travel on modeled channels."
 owner = "The processor state inspection Shuttle check."
 path = "src/runtime/processor_state_inspection_shuttle_tests.rs"
-reason = "The end must change in the same scheduling step as the loop exit it records, so recording adds no scheduling point."
+reason = "Each record must change in the same scheduling step as the finished batch or the loop exit it records, so recording adds no scheduling point."
 
 [[permission]]
 items = [
@@ -147,17 +151,6 @@ reason = "Each gate and wake record must change in the same scheduling step as t
 [[permission]]
 items = [
   "sync::atomic::AtomicBool",
-  "sync::atomic::AtomicUsize",
-  "sync::atomic::Ordering",
-]
-limit = "Records observe the steps a relay's branch owners have published and never synchronize them; the presence publication under test is the modeled `ArcSwap`."
-owner = "The relay branch presence Shuttle checks."
-path = "src/runtime/relay_branch_presence_shuttle_tests.rs"
-reason = "Each step record must change in the same scheduling step as the publication it records, so recording adds no scheduling point."
-
-[[permission]]
-items = [
-  "sync::atomic::AtomicBool",
   "sync::atomic::AtomicU64",
   "sync::atomic::Ordering",
 ]
@@ -169,11 +162,18 @@ reason = "Each record must change in the same scheduling step as the operation i
 [[permission]]
 items = [
   "sync::atomic::AtomicBool",
-  "sync::atomic::AtomicU64",
+  "sync::atomic::AtomicUsize",
   "sync::atomic::Ordering",
 ]
-limit = "Records observe the checkpoint hold and never synchronize it; the owner's own atomics are modeled."
-owner = "The WASM checkpoint Shuttle checks."
+limit = "The records observe how many batches the processor is done with, and whether its guest let go of a row, and never synchronize the swap's wait; the queue, the work counts, the flushes and the wakeups under test are modeled."
+owner = "The Shuttle checks of a swap's wait until the processors it ends are empty."
+path = "src/runtime/swap_stops/emptying_shuttle_tests.rs"
+reason = "Each record must change in the same scheduling step as what it records, so recording adds no scheduling point."
+
+[[permission]]
+items = ["sync::atomic::AtomicBool", "sync::atomic::Ordering"]
+limit = "Records observe the hold on a callback's inputs and never synchronize it; the owner's own atomics are modeled."
+owner = "The Shuttle checks of what a WASM callback completes."
 path = "src/runtime/wasm_checkpoint_shuttle_tests.rs"
 reason = "Each record must change in the same scheduling step as the operation it records, so recording adds no scheduling point."
 
@@ -242,6 +242,20 @@ path = "crates/crypto/src/jws.rs"
 reason = "The maintained library's provider is a process default that must outlive individual model executions; a foreign provider is refused."
 
 [[permission]]
+items = ["sync::OnceLock"]
+limit = "The process registration stays outside every model. The provider error path runs in an isolated process test."
+owner = "The crypto boundary's fatal generator failure handler."
+path = "crates/crypto/src/random.rs"
+reason = "A native executable installs one process handler. Other callers exit through the crypto boundary if an error is returned."
+
+[[permission]]
+items = ["sync::OnceLock"]
+limit = "Models exercise the coordinator's fatal transitions. The registration and exit are native process actions."
+owner = "The native process's fatal shutdown supervisor."
+path = "src/application/process_exit/fatal.rs"
+reason = "The process has one coordinator, installed before the native runtime starts so direct crypto failures can reach it."
+
+[[permission]]
 items = ["sync::LazyLock"]
 limit = "Parsing the embedded bundle stays outside every model; the value is immutable and no protocol assertion relies on when it is first read."
 owner = "The licensing protocol's production trust bundle."
@@ -251,9 +265,9 @@ reason = "The build's embedded production anchors are parsed once per process an
 [[permission]]
 items = ["sync::OnceLock"]
 limit = "Creating the process's ONNX Runtime environment is outside every model."
-owner = "The ONNX inferencer's session loading and model inspection."
+owner = "The ONNX Runtime load a node's startup makes, which inference sessions and model inspection read."
 path = "src/runtime/inferencer.rs"
-reason = "ONNX Runtime allows one environment per process and refuses another even after the first is dropped, so every node and every model inspection the process runs shares the one created on first use."
+reason = "ONNX Runtime allows one environment per process and refuses another even after the first is dropped, so every node and every model inspection the process runs shares the one a node's startup created, and the cell keeps the outcome of that one load, a failure included."
 
 [[permission]]
 items = ["sync::OnceLock"]
@@ -266,7 +280,7 @@ reason = "Test certificates are generated once per test process and shared by ev
 items = ["sync::OnceLock"]
 limit = "Fixture bookkeeping that no invariant reads."
 owner = "The relay interaction tests' schema fixture."
-path = "src/runtime/relay_interaction.rs"
+path = "src/runtime/relay_interaction/tests.rs"
 reason = "The compiled schema is built once per test process and shared by every test in it."
 
 [[permission]]
@@ -308,6 +322,13 @@ limit = "The browser console runs in no execution mode, so nothing it does is mo
 owner = "The browser console's backup dialog: the archive download and the restore stream it cancels when another identity takes over the console."
 path = "crates/web-console/src/backup_dialog.rs"
 reason = "The dialog's download and restore run as tasks on the browser's event loop, which no execution mode runs and where the boundary's native task families do not exist."
+
+[[permission]]
+items = ["futures::mpsc"]
+limit = "The browser console runs in no execution mode, so nothing it does is modeled."
+owner = "The browser console's announcements of a changed fact to its own tasks."
+path = "crates/web-console/src/announcement.rs"
+reason = "The console tells its session loop and its transfers that a sign-in or the session's news of the leader changed on the browser's event loop, which no execution mode runs and where the boundary's native channels do not exist."
 
 [[permission]]
 items = ["futures::mpsc"]

@@ -14,6 +14,63 @@ use nervix_primitives::sync::StdArc;
 use super::*;
 
 #[test]
+fn bolero_decimal_parameters_preserve_digits_and_wire_size() {
+    use arrow_array::{Decimal128Array, builder::Decimal256Builder};
+    use mysql_common::proto::MySerialize as _;
+    use nervix_models::{DecimalDigits, DecimalValue};
+
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(64)
+        .with_type::<(i64, u64, u16)>()
+        .for_each(|&(whole, more, fraction)| {
+            let whole = if whole == 0 { 1 } else { whole };
+            let fraction = fraction % 10_000;
+            let small = format!("{whole}.{fraction:04}");
+            let digits = DecimalDigits::new(38, 4).unwrap();
+            let amount = DecimalValue::read(&small, digits).unwrap();
+            let small_array: ArrayRef = StdArc::new(
+                Decimal128Array::from(vec![amount.unscaled_i128(), None])
+                    .with_precision_and_scale(38, 4)
+                    .unwrap(),
+            );
+            let small_column = MappedMySqlColumn::map(&small_array).unwrap();
+            let parameter = small_column.value(0);
+            assert_eq!(parameter, Value::Bytes(small.as_bytes().to_vec()));
+            let mut encoded = Vec::new();
+            parameter.serialize(&mut encoded);
+            assert_eq!(parameter.bin_len(), u64::try_from(encoded.len()).unwrap());
+            assert_eq!(small_column.value(1), Value::NULL);
+
+            let wide = format!("{whole}{more:020}.{fraction:04}");
+            let digits = DecimalDigits::new(76, 4).unwrap();
+            let amount = DecimalValue::read(&wide, digits).unwrap();
+            let leaf = Decimal256Builder::new()
+                .with_precision_and_scale(76, 4)
+                .unwrap();
+            let mut nested = ListBuilder::new(ListBuilder::new(leaf));
+            nested.values().values().append_value(amount.unscaled());
+            nested.values().values().append_null();
+            nested.values().append(true);
+            nested.values().append(true);
+            nested.values().append(false);
+            nested.append(true);
+            nested.append(false);
+            let list_array: ArrayRef = StdArc::new(nested.finish());
+            let list_column = MappedMySqlColumn::map(&list_array).unwrap();
+            let parameter = list_column.value(0);
+            assert_eq!(
+                parameter,
+                Value::Bytes(format!("[[{wide},null],[],null]").into_bytes())
+            );
+            encoded.clear();
+            parameter.serialize(&mut encoded);
+            assert_eq!(parameter.bin_len(), u64::try_from(encoded.len()).unwrap());
+            assert_eq!(list_column.value(1), Value::NULL);
+        });
+}
+
+#[test]
 fn invalid_insert_clause_keeps_its_typed_cause_at_the_host_boundary() {
     let failure = MySqlTableEmitter::conflict_clause(&[], MySqlConflictAction::DoUpdate)
         .expect_err("an update needs mapped values");
@@ -196,7 +253,8 @@ fn binds_each_mapped_column_from_the_row_it_holds() {
         "at".to_string(),
     ];
 
-    let columns = MappedMySqlColumns::new(&batch, &names).expect("columns should be mapped");
+    let columns = MappedMySqlColumns::<StandardColumn<'_>>::new(&batch, &names)
+        .expect("columns should be mapped");
 
     let first = columns
         .values
@@ -299,7 +357,7 @@ fn declared_scalar_encodings_match_the_driver_parameters() {
             "{}",
             case.ty
         );
-        let column = MappedMySqlColumn::new(&case.array).expect("the declared scalar binds");
+        let column = MappedMySqlColumn::map(&case.array).expect("the declared scalar binds");
         match (column.value(0), case.expected) {
             (Value::Double(actual), Value::Double(expected)) => {
                 assert_eq!(actual.to_bits(), expected.to_bits(), "{}", case.ty);
@@ -346,6 +404,7 @@ fn test_emitter(conflict_action: MySqlConflictAction) -> MySqlTableEmitter {
         table: MySqlTableName::parse("limit_a_t0192a1b2c3d4e5f60718293a4b5c6d7e")
             .expect("the test table name is valid"),
         columns: vec!["seq".to_string()],
+        decimals: Vec::new(),
         verified: true,
         conflict_action,
         limits: RowRequestLimits::from(EmitterBatchPolicy {
@@ -435,7 +494,7 @@ fn bolero_mysql_insert_measure_matches_binary_parameters() {
                 ],
             )
             .assured("the generated columns have the same bounded row count");
-            let columns = MappedMySqlColumns::new(&batch, &names)
+            let columns = MappedMySqlColumns::<StandardColumn<'_>>::new(&batch, &names)
                 .assured("the declared integer, string, byte and datetime columns are supported");
             let mut members = (0..rows)
                 .map(|row| MappedEmitterMember { carrier: 0, row })
@@ -666,7 +725,8 @@ fn measures_the_statement_and_the_values_the_protocol_encodes() {
     )
     .expect("the mapped batch should build");
     let names = ["seq".to_string(), "note".to_string()];
-    let columns = MappedMySqlColumns::new(&batch, &names).expect("columns should be mapped");
+    let columns = MappedMySqlColumns::<StandardColumn<'_>>::new(&batch, &names)
+        .expect("columns should be mapped");
     let members = [0, 1, 2, 3].map(|row| MappedEmitterMember { carrier: 0, row });
     for conflict_action in [
         MySqlConflictAction::None,
@@ -727,7 +787,8 @@ fn an_insert_takes_the_values_of_its_rows_in_order() {
     )
     .expect("the mapped batch should build");
     let names = ["seq".to_string()];
-    let columns = MappedMySqlColumns::new(&batch, &names).expect("columns should be mapped");
+    let columns = MappedMySqlColumns::<StandardColumn<'_>>::new(&batch, &names)
+        .expect("columns should be mapped");
     let members = [2, 0, 1].map(|row| MappedEmitterMember { carrier: 0, row });
     let mut values = BoundValues::bind(&[columns], &members, names.len());
 
@@ -776,7 +837,8 @@ fn binds_bytes_as_they_are_and_arrays_as_json_text() {
         "raw".to_string(),
     ];
 
-    let columns = MappedMySqlColumns::new(&batch, &names).expect("columns should be mapped");
+    let columns = MappedMySqlColumns::<StandardColumn<'_>>::new(&batch, &names)
+        .expect("columns should be mapped");
 
     assert_eq!(
         columns.row_values(0),
@@ -793,12 +855,14 @@ fn binds_bytes_as_they_are_and_arrays_as_json_text() {
 fn refused_pool() -> MySqlPool {
     let opts = Opts::from_url("mysql://nervix@127.0.0.1:1/nervix")
         .expect("the address is a valid MySQL URL");
-    let policy = MySqlPoolPolicy::read(&[]).expect("the declared defaults are valid");
+    let reader = ClientConfigReader::for_connector::<MySqlDeclarations>(&[]);
+    let policy = MySqlPoolPolicy::read(reader).expect("the declared defaults are valid");
     let pool = ConfiguredPool {
         driver: DriverPool::new(opts),
         places: StdArc::new(ClientPlaces::new(std::num::NonZeroU32::MIN)),
         timeout: None,
         checkout: policy.checkout(None),
+        tls_files: MySqlTlsFiles::new(client_tls_paths(reader), Executor::default()),
     };
     MySqlPool {
         pool,
@@ -823,6 +887,7 @@ fn table_config() -> MySqlTableEmitterConfig {
     MySqlTableEmitterConfig {
         table: events(),
         columns: vec!["seq".to_string()],
+        decimals: Vec::new(),
         conflict_action: MySqlConflictAction::None,
         batch: EmitterBatchPolicy {
             max_messages: nervix_models::BatchMessageLimit::try_from(3_u32)
@@ -900,13 +965,15 @@ async fn an_emitter_checks_out_of_the_pool_its_host_leased_and_publishes_the_wai
 async fn a_refused_driver_checkout_is_reported_as_the_keepers_checkout() {
     let opts = Opts::from_url("mysql://nervix@127.0.0.1:1/nervix")
         .expect("the address is a valid MySQL URL");
+    let reader = ClientConfigReader::for_connector::<MySqlDeclarations>(&[]);
     let pool = ConfiguredPool {
         driver: DriverPool::new(opts),
         places: StdArc::new(ClientPlaces::new(std::num::NonZeroU32::MIN)),
         timeout: None,
-        checkout: MySqlPoolPolicy::read(&[])
+        checkout: MySqlPoolPolicy::read(reader)
             .expect("the declared defaults are valid")
             .checkout(None),
+        tls_files: MySqlTlsFiles::new(client_tls_paths(reader), Executor::default()),
     };
     assert_eq!(
         pool.established(),

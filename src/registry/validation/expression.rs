@@ -12,7 +12,9 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
-use ahash::{HashMap, HashSet};
+use std::collections::BTreeSet;
+
+use ahash::HashMap;
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use error_stack::{Report, ResultExt};
 use nervix_models::{
@@ -47,6 +49,16 @@ pub(in crate::registry) fn visit_model_expressions(
     ) {
         for source_filter in inputs.where_clauses() {
             visitor(&source_filter.where_clause);
+        }
+    }
+    fn visit_correlation_key(
+        key: &nervix_models::CorrelationKey,
+        visitor: &mut impl FnMut(&Expression),
+    ) {
+        for side in nervix_models::CorrelatorSide::BOTH {
+            for assignment in &key.construction(side).assignments {
+                visitor(&assignment.value);
+            }
         }
     }
     fn visit_error_arms(arms: &ErrorArms, visitor: &mut impl FnMut(&Expression)) {
@@ -113,11 +125,12 @@ pub(in crate::registry) fn visit_model_expressions(
             visit_inputs(&model.from, visitor);
             visit_filter(&model.filter_where, visitor);
             for mapping in &model.inputs {
-                visitor(&mapping.expression);
+                if let Some(expression) = mapping.expression() {
+                    visitor(expression);
+                }
             }
-            for state in &model.state {
-                if let nervix_models::InferencerStateInitial::Constant(expression) = &state.initial
-                {
+            for entry in model.state.iter().flat_map(|state| &state.initialize) {
+                if let nervix_models::InferencerStateInitial::Constant(expression) = &entry.value {
                     visitor(expression);
                 }
             }
@@ -136,22 +149,22 @@ pub(in crate::registry) fn visit_model_expressions(
         Model::Deduplicator(model) => {
             visit_inputs(&model.from, visitor);
             visit_filter(&model.filter_where, visitor);
-            for expression in &model.deduplicate_on {
-                visitor(expression);
+            for assignment in &model.deduplicate_on.assignments {
+                visitor(&assignment.value);
             }
             visit_outputs(&model.output_routes, visitor);
         }
         Model::Correlator(model) => {
             visit_inputs(&model.left, visitor);
             visit_inputs(&model.right, visitor);
-            visitor(&model.correlate_where);
+            visit_correlation_key(&model.correlate_by, visitor);
             visit_outputs(&model.output_routes, visitor);
         }
         Model::Reorderer(model) => {
             visit_inputs(&model.from, visitor);
             visit_filter(&model.filter_where, visitor);
-            for expression in &model.order_by {
-                visitor(expression);
+            for assignment in &model.order_by.assignments {
+                visitor(&assignment.value);
             }
             visit_outputs(&model.output_routes, visitor);
         }
@@ -176,9 +189,11 @@ pub(in crate::registry) fn visit_model_expressions(
             for value in model.connector.direct_value_mappings() {
                 visitor(&value.expression);
             }
-            visit_error_arms(&model.error_arms, visitor);
         }
         _ => {}
+    }
+    if let Some(arms) = model.node_error_arms() {
+        visit_error_arms(arms, visitor);
     }
     for dependency in model_materialized_state_dependencies(model) {
         if let MaterializedStatePolicy::Default(assignments) = &dependency.policy {
@@ -333,12 +348,14 @@ fn rewrite_lookup_hash_map_expr(
         Expr::Cast {
             expr: inner,
             data_type,
+            kind,
             on_failure,
         } => Expr::Cast {
             expr: Box::new(rewrite_lookup_hash_map_expr(
                 domain, identifier, models, inner, calls, next_field,
             )?),
             data_type: data_type.clone(),
+            kind: *kind,
             on_failure: *on_failure,
         },
         Expr::Json {
@@ -630,7 +647,7 @@ pub(in crate::registry) fn add_udf_dependency_edges(
     graph: &mut DiGraph<ActiveNode, EdgeKind>,
     consumer: NodeIndex,
 ) -> Result<(), Report<RegistryError>> {
-    let mut dependencies = HashSet::default();
+    let mut dependencies = BTreeSet::new();
     visit_model_expressions(model, &mut |expression| {
         expression.visit_udf_calls(&mut |function, _| {
             dependencies.insert(function.clone());
@@ -652,7 +669,6 @@ pub(in crate::registry) fn add_udf_dependency_edges(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
 
     use meticulous::ResultExt as _;
     use nervix_models::{JsonPath, ModelName};
@@ -663,9 +679,7 @@ mod tests {
 
     use super::{collect_expr_field_refs, expr_uses_header_read};
     use crate::registry::{
-        error::RegistryError,
-        storage::Registry,
-        test_fixtures::{example_graph_models, temp_db_path},
+        error::RegistryError, test_fixtures::example_graph_models, view::Registry,
     };
 
     fn spanned(inner: Expr) -> SpannedExpr {
@@ -726,12 +740,13 @@ mod tests {
                       city STRING OPTIONAL
                     );
 
+                    CREATE SCHEMA metric_key (source STRING);
                     CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
                     CREATE RELAY located_metrics SCHEMA located_metric UNPARAMETRIZED;
 
                     CREATE DEDUPLICATOR locate_metrics
                       FROM raw_metrics
-                      DEDUPLICATE ON input.source
+                      DEDUPLICATE ON SCHEMA metric_key INHERIT source
                       MAX TIME 10m
                       UNPARAMETRIZED
                       TO located_metrics
@@ -741,8 +756,7 @@ mod tests {
                     "#
                 ),
             );
-            let path = temp_db_path();
-            let registry = Registry::open(&path).expect("registry should open");
+            let registry = Registry::new();
 
             let err = registry
                 .apply_batch(&domain, models)
@@ -756,8 +770,6 @@ mod tests {
                     argument,
                 }
             );
-
-            let _ = fs::remove_dir_all(path);
         }
     }
 }

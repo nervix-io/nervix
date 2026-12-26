@@ -25,10 +25,17 @@ fn outcome_entity_labels<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<jlong, Error> {
-    Ok(match value!(handle).outcome()?.entity_labels() {
-        Some(labels) => Value::EntityLabels(Arc::new(labels)).into_handle(),
-        None => 0,
-    })
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            Ok(match value!(handle).outcome()?.entity_labels() {
+                Some(labels) => Value::EntityLabels(Arc::new(labels)).into_handle(),
+                None => 0,
+            })
+        },
+    )
 }
 
 macro_rules! label_string {
@@ -39,7 +46,12 @@ macro_rules! label_string {
             _class: JClass<'local>,
             handle: jlong,
         ) -> Result<JString<'local>, Error> {
-            Ok(env.new_string(value!(handle).entity_labels()?.$getter())?)
+            crate::error::guarded(
+                // SAFETY: the native call's contract keeps the handle's allocation alive, and
+                // the lookup's borrow ends before the call borrows it.
+                unsafe { crate::handles::Value::boundary_of(handle) },
+                || Ok(env.new_string(value!(handle).entity_labels()?.$getter())?),
+            )
         }
     };
 }
@@ -49,7 +61,12 @@ fn entity_labels_domain<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JString<'local>, Error> {
-    marshal::string(env, value!(handle).entity_labels()?.domain())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || marshal::string(env, value!(handle).entity_labels()?.domain()),
+    )
 }
 label_string!(entity_labels_entity_kind, entity_kind);
 label_string!(entity_labels_entity_name, entity_name);
@@ -62,7 +79,12 @@ macro_rules! label_unsigned {
             _class: JClass<'local>,
             handle: jlong,
         ) -> Result<jlong, Error> {
-            Ok(value!(handle).entity_labels()?.$getter().cast_signed())
+            crate::error::guarded(
+                // SAFETY: the native call's contract keeps the handle's allocation alive, and
+                // the lookup's borrow ends before the call borrows it.
+                unsafe { crate::handles::Value::boundary_of(handle) },
+                || Ok(value!(handle).entity_labels()?.$getter().cast_signed()),
+            )
         }
     };
 }
@@ -80,7 +102,17 @@ macro_rules! label_optional_unsigned {
             _class: JClass<'local>,
             handle: jlong,
         ) -> Result<JObject<'local>, Error> {
-            crate::inspection::optional_unsigned(env, value!(handle).entity_labels()?.$getter())
+            crate::error::guarded(
+                // SAFETY: the native call's contract keeps the handle's allocation alive, and
+                // the lookup's borrow ends before the call borrows it.
+                unsafe { crate::handles::Value::boundary_of(handle) },
+                || {
+                    crate::inspection::optional_unsigned(
+                        env,
+                        value!(handle).entity_labels()?.$getter(),
+                    )
+                },
+            )
         }
     };
 }
@@ -93,10 +125,17 @@ fn entity_labels_view<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<jint, Error> {
-    Ok(match value!(handle).entity_labels()?.view() {
-        EntityLabelViewKind::Committed => 1,
-        EntityLabelViewKind::Staged => 2,
-    })
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            Ok(match value!(handle).entity_labels()?.view() {
+                EntityLabelViewKind::Committed => 1,
+                EntityLabelViewKind::Staged => 2,
+            })
+        },
+    )
 }
 
 native!(entity_labels_transaction_id(handle: long) -> JString);
@@ -105,7 +144,12 @@ fn entity_labels_transaction_id<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JString<'local>, Error> {
-    marshal::string(env, value!(handle).entity_labels()?.transaction_id())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || marshal::string(env, value!(handle).entity_labels()?.transaction_id()),
+    )
 }
 
 native!(entity_labels_planning_basis(handle: long) -> [jbyte]);
@@ -114,10 +158,15 @@ fn entity_labels_planning_basis<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JByteArray<'local>, Error> {
-    match value!(handle).entity_labels()?.planning_basis() {
-        Some(bytes) => Ok(env.byte_array_from_slice(bytes)?),
-        None => Ok(JByteArray::null()),
-    }
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || match value!(handle).entity_labels()?.planning_basis() {
+            Some(bytes) => Ok(env.byte_array_from_slice(bytes)?),
+            None => Ok(JByteArray::null()),
+        },
+    )
 }
 
 native!(entity_labels_entries(handle: long) -> [JObject]);
@@ -126,27 +175,34 @@ fn entity_labels_entries<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JObjectArray<'local>, Error> {
-    let labels = value!(handle).entity_labels()?;
-    let length = labels.count().checked_mul(2).ok_or_else(|| {
-        Failure::new(
-            FailureKind::InvalidArgument,
-            "the label entry array exceeds this host's size",
-        )
-    })?;
-    marshal::count(length)?;
-    let entries = JObjectArray::<JObject>::new(env, length, JObject::null())?;
-    for (index, (key, value)) in labels.labels().iter().enumerate() {
-        let offset = index
-            .checked_mul(2)
-            .assured("the complete double-width array length fits this host");
-        let key = Auto::new(env.new_string(key.as_str())?);
-        let value = Auto::new(env.new_string(value)?);
-        let key_object: &JObject<'_> = key.as_ref();
-        let value_object: &JObject<'_> = value.as_ref();
-        entries.set_element(env, offset, key_object)?;
-        entries.set_element(env, offset + 1, value_object)?;
-    }
-    Ok(entries)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let labels = value!(handle).entity_labels()?;
+            let length = labels.count().checked_mul(2).ok_or_else(|| {
+                Failure::new(
+                    FailureKind::InvalidArgument,
+                    "the label entry array exceeds this host's size",
+                )
+            })?;
+            marshal::count(length)?;
+            let entries = JObjectArray::<JObject>::new(env, length, JObject::null())?;
+            for (index, (key, value)) in labels.labels().iter().enumerate() {
+                let offset = index
+                    .checked_mul(2)
+                    .assured("the complete double-width array length fits this host");
+                let key = Auto::new(env.new_string(key.as_str())?);
+                let value = Auto::new(env.new_string(value)?);
+                let key_object: &JObject<'_> = key.as_ref();
+                let value_object: &JObject<'_> = value.as_ref();
+                entries.set_element(env, offset, key_object)?;
+                entries.set_element(env, offset + 1, value_object)?;
+            }
+            Ok(entries)
+        },
+    )
 }
 
 #[cfg(all(test, feature = "jvm-tests"))]

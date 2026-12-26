@@ -4,12 +4,14 @@
 //!
 //! Layer: control plane.
 //!
-//! - **Owns.** The interconnect handler for partition-transition requests, the gathering of each
+//! - **Owns.** The interconnect handlers for partition-transition requests and for a peer's held
+//!   question about the holdings of units this node owns, the gathering of each
 //!   unit's move counts from every node owning a unit of a parametrizer's keyed entities,
-//!   `DESCRIBE PARAMETRIZER` with those counts, and the leader's retirement of a transition whose
-//!   holdings are all empty.
-//! - **Depends on.** The committed schedule and its partition epochs, the interconnect, the
-//!   runtime's published holdings and claim answers, and consensus's automatic schedule commit.
+//!   `DESCRIBE PARAMETRIZER` with those counts, and the leader's retirement of a transition once
+//!   every node that runs its units answered that they hold nothing outside their partition.
+//! - **Depends on.** The committed schedule and its partition epochs, the interconnect and its drain
+//!   exchange, the runtime's published holdings and claim answers, and consensus's automatic
+//!   schedule commit.
 //! - **Must not know.** How a unit parks input, moves state or decides which keys it holds, and
 //!   the keys themselves: the control plane reports a transition's progress by counts only.
 
@@ -28,11 +30,12 @@ use std::{
 
 use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
-use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_consensus::TransactionState;
+use meticulous::OptionExt as _;
 use nervix_interconnect::{
-    PartitionTransitionAnswer, PartitionTransitionRequest, PartitionTransitionResponse,
-    UnitPartitionHoldings,
+    BranchClaimRequest, InterconnectRequest, PartitionHoldingsAwaitedRequest,
+    PartitionHoldingsRequest, PartitionHoldingsResponse, PartitionKeyOfferRequest,
+    PartitionKeyOfferResponse, PartitionTransitionRequest, PartitionTransitionResponse,
+    ProcessorClaimRequest, ProcessorForgetRequest, StateClaimRequest, UnitPartitionHoldings,
 };
 use nervix_models::{
     BranchShares, ClusterNodeName, CreateParametrizer, DescribeParametrizer, DomainName,
@@ -40,7 +43,7 @@ use nervix_models::{
     PartitionTransitionTotals, ScheduledDomain, StateInspectionRejection, Unit,
     UnitPartitionCounts,
 };
-use tracing::{debug, info, warn};
+use tracing::debug;
 
 use super::{
     AppError,
@@ -51,6 +54,7 @@ use super::{
 
 mod describe_progress;
 use describe_progress::ParametrizerProgress;
+mod retirement;
 
 /// Why a parametrizer's holdings could not be read completely.
 #[derive(Debug, thiserror::Error)]
@@ -126,17 +130,6 @@ impl TransitionMoves {
                 .assured("a parametrizer's units claim fewer than 2^64 keys in one epoch");
         }
         Ok(sum)
-    }
-
-    /// The holdings of every unit summed, which only counts once every unit answered.
-    fn complete(self) -> error_stack::Result<PartitionTransitionTotals, TransitionHoldingsError> {
-        if let Some(failure) = self.failure {
-            return Err(failure);
-        }
-        let totals = self
-            .totals()
-            .verified("without a failure every unit answered its counts");
-        Ok(totals)
     }
 
     /// The lines `DESCRIBE PARAMETRIZER` reports how far the transition has come with: the totals,
@@ -299,28 +292,16 @@ impl SessionServiceImpl {
         units
     }
 
-    /// The holdings of every unit of `parametrizer`'s keyed entities in `scheduled`, from the node
-    /// owning each, and summed. Every unit must answer for the sum to count.
-    pub(in crate::application) async fn transition_holdings(
-        &self,
-        scheduled: &ScheduledDomain,
-        parametrizer: &ParametrizerName,
-        epoch: PartitionEpochNumber,
-    ) -> error_stack::Result<PartitionTransitionTotals, TransitionHoldingsError> {
-        self.transition_moves(scheduled, parametrizer, epoch, None)
-            .await
-            .complete()
-    }
-
     /// Asks the node owning each unit of `parametrizer`'s keyed entities in `scheduled` for the
-    /// unit's counts in `epoch`, every node at once. A node that does not answer, or a unit no node runs or that has
-    /// published nothing yet, leaves its units without counts and the others still answer.
+    /// unit's counts in `epoch`, every node at once, and streams each owner's units to `progress` as
+    /// it answers. A node that does not answer, or a unit no node runs or that has published nothing
+    /// yet, leaves its units without counts and the others still answer.
     async fn transition_moves(
         &self,
         scheduled: &ScheduledDomain,
         parametrizer: &ParametrizerName,
         epoch: PartitionEpochNumber,
-        mut progress: Option<&mut ParametrizerProgress<'_, '_>>,
+        progress: &mut ParametrizerProgress<'_, '_>,
     ) -> TransitionMoves {
         let mut placed = Vec::new();
         for unit in Self::keyed_units(scheduled, parametrizer) {
@@ -332,12 +313,8 @@ impl SessionServiceImpl {
         }
         let unit_count = placed.len();
         let mut gathering = MovesGathering::new(placed);
-        if let Some(progress) = &mut progress {
-            progress.start(unit_count).await;
-            progress.owner(&gathering.units).await;
-        }
-        #[cfg(feature = "testing")]
-        let describing = progress.is_some();
+        progress.start(unit_count).await;
+        progress.owner(&gathering.units).await;
         let local = self.inner.consensus.local_node_id().clone();
         // Every owner is asked at once and none has a time limit: an owner that stays alive is
         // waited for, and one failure detection judges gone answers as unavailable.
@@ -356,26 +333,22 @@ impl SessionServiceImpl {
                         .await
                 };
                 #[cfg(feature = "testing")]
-                if describing {
-                    self.inner
-                        .runtime
-                        .fault_injection()
-                        .pause_parametrizer_holdings_answer_if_armed(
-                            scheduled.domain(),
-                            parametrizer,
-                            &owner,
-                        )
-                        .await;
-                }
+                self.inner
+                    .runtime
+                    .fault_injection()
+                    .pause_parametrizer_holdings_answer_if_armed(
+                        scheduled.domain(),
+                        parametrizer,
+                        &owner,
+                    )
+                    .await;
                 OwnerAnswer { owner, answered }
             });
         }
         while let Some(answer) = asked.next().await {
             nervix_primitives::task::consume_budget().await;
             let units = gathering.answer(answer);
-            if let Some(progress) = &mut progress {
-                progress.owner(units).await;
-            }
+            progress.owner(units).await;
         }
         gathering.finish(epoch)
     }
@@ -389,27 +362,23 @@ impl SessionServiceImpl {
         parametrizer: &ParametrizerName,
         epoch: PartitionEpochNumber,
     ) -> error_stack::Result<Vec<UnitPartitionHoldings>, TransitionHoldingsError> {
-        let unanswered = || TransitionHoldingsError::Unanswered {
-            node: owner.clone(),
-            parametrizer: parametrizer.clone(),
-        };
         let response = self
             .inner
             .interconnect
             .request(
                 owner,
-                PartitionTransitionRequest::Holdings {
+                PartitionHoldingsRequest {
                     domain: domain.clone(),
                     parametrizer: parametrizer.clone(),
                     epoch,
                 },
             )
             .await
-            .change_context_lazy(unanswered)?;
-        match response.result {
-            Ok(PartitionTransitionAnswer::Holdings(holdings)) => Ok(holdings),
-            Ok(_) | Err(_) => Err(Report::new(unanswered())),
-        }
+            .change_context_lazy(|| TransitionHoldingsError::Unanswered {
+                node: owner.clone(),
+                parametrizer: parametrizer.clone(),
+            })?;
+        Ok(response.units)
     }
 }
 
@@ -441,21 +410,14 @@ impl SessionServiceImpl {
         output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
         let declaration = match self
-            .inner
-            .registry
+            .read_view()
+            .await
             .get::<CreateParametrizer>(domain, &describe.parametrizer)
         {
-            Ok(Some(declaration)) => declaration,
-            Ok(None) => {
+            Some(declaration) => declaration,
+            None => {
                 return command_error(format!(
                     "parametrizer '{}' does not exist in domain '{}'",
-                    describe.parametrizer.as_str(),
-                    domain.as_str()
-                ));
-            }
-            Err(error) => {
-                return command_error(format!(
-                    "failed to read parametrizer '{}' in domain '{}': {error:#}",
                     describe.parametrizer.as_str(),
                     domain.as_str()
                 ));
@@ -541,12 +503,7 @@ impl SessionServiceImpl {
                     let mut progress =
                         ParametrizerProgress::new(entity, header, max_entries, output);
                     let moves = self
-                        .transition_moves(
-                            scheduled,
-                            &describe.parametrizer,
-                            epoch,
-                            Some(&mut progress),
-                        )
+                        .transition_moves(scheduled, &describe.parametrizer, epoch, &mut progress)
                         .await;
                     let totals = moves.totals();
                     progress.totals(totals).await;
@@ -569,22 +526,87 @@ impl SessionServiceImpl {
 
 impl SessionServiceImpl {
     /// Answers a peer's partition-transition requests from this node's runtime: a holder's
-    /// release or forget of one key, a catalog page of the keys one unit holds for a claimant, and
-    /// the holdings of every unit of a parametrizer this node owns.
+    /// release or forget of one key and a catalog page of the keys one unit holds for a claimant,
+    /// both for a parametrizer's keys and for the state processors and relays keep for them, the
+    /// holdings of every unit of a parametrizer this node owns, and a key a holder offers a unit of
+    /// this node. A peer's held question about the holdings of units this node owns is answered once
+    /// one of them changes.
     pub(super) fn register_partition_transition_handler(
         &self,
     ) -> error_stack::Result<(), AppError> {
+        self.register_partition_claim_handler(|BranchClaimRequest(claim)| claim)?;
+        self.register_partition_claim_handler(|StateClaimRequest(claim)| claim)?;
+        self.register_partition_claim_handler(|ProcessorClaimRequest(claim)| claim)?;
+        self.register_partition_claim_handler(|ProcessorForgetRequest(claim)| claim)?;
         let service = self.clone();
         self.inner
             .interconnect
-            .register_handler::<PartitionTransitionRequest, _, _>(move |_context, request| {
+            .register_handler::<PartitionHoldingsRequest, _, _>(move |_context, request| {
+                let service = service.clone();
+                async move {
+                    PartitionHoldingsResponse {
+                        units: service.inner.runtime.partition_transition_holdings(
+                            &request.domain,
+                            &request.parametrizer,
+                            request.epoch,
+                        ),
+                    }
+                }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        let service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<PartitionKeyOfferRequest, _, _>(move |_context, request| {
+                let service = service.clone();
+                async move {
+                    PartitionKeyOfferResponse {
+                        result: service
+                            .inner
+                            .runtime
+                            .answer_partition_key_offer(request)
+                            .await,
+                    }
+                }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        let holdings_awaited_service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<PartitionHoldingsAwaitedRequest, _, _>(move |_context, request| {
+                let service = holdings_awaited_service.clone();
+                async move {
+                    service
+                        .inner
+                        .runtime
+                        .partition_holdings_changed(request)
+                        .await
+                }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)
+    }
+
+    /// Registers the answer to one of the requests that carry a claim's steps, whose step `claim`
+    /// takes out of it. They differ only in the streams they travel on, so the runtime answers all
+    /// of them alike.
+    fn register_partition_claim_handler<M>(
+        &self,
+        claim: fn(M) -> PartitionTransitionRequest,
+    ) -> error_stack::Result<(), AppError>
+    where
+        M: InterconnectRequest<Response = PartitionTransitionResponse>,
+    {
+        let service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<M, _, _>(move |_context, request| {
                 let service = service.clone();
                 async move {
                     PartitionTransitionResponse {
                         result: service
                             .inner
                             .runtime
-                            .answer_partition_transition(request)
+                            .answer_partition_transition(claim(request))
                             .await,
                     }
                 }
@@ -594,107 +616,16 @@ impl SessionServiceImpl {
 }
 
 impl SessionServiceImpl {
-    /// Starts the task through which the leader retires each partition transition once no unit of
-    /// its parametrizer holds or claims a key outside its partition. It checks at the node's state
-    /// snapshot interval, the cadence at which a moved key's state settles where it moved.
+    /// Starts the task through which the leader retires each partition transition once every node
+    /// that runs its keyed units answered that they hold, claim and park nothing outside their
+    /// partition. It waits on events only; see [`retirement::run`].
     pub(super) fn register_partition_transition_retirement(
         &self,
         shutdown: nervix_primitives::sync::CancellationToken,
     ) {
-        let service = self.clone();
-        self.inner.service_tasks.spawn(async move {
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                let interval = service.inner.runtime.state_snapshot_interval();
-                nervix_primitives::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "The leader asks whether any key still lies outside its partition. https://app.clickup.com/t/86bd9gpjy", nervix_primitives::time::sleep(interval)) => {}
-                }
-                service.retire_partition_transitions().await;
-            }
-        });
-    }
-
-    /// On the leader, commits the retirement of the first transition whose holdings are all empty.
-    /// One retirement commits per pass, so the next pass reads the schedule it produced. A domain
-    /// that a transaction is committing or an alteration holds is left to a later pass, as every
-    /// automatic schedule change leaves it.
-    async fn retire_partition_transitions(&self) {
-        let Ok(input) = self.inner.consensus.automatic_schedule_input().await else {
-            // Only the leader retires a transition.
-            return;
-        };
-        let mut committing = BTreeSet::new();
-        for transaction in self
-            .inner
-            .consensus
-            .current_transactions()
-            .await
-            .into_values()
-        {
-            if let TransactionState::Committing(_) = transaction.state {
-                committing.insert(transaction.domain);
-            }
-        }
-        for (domain, scheduled) in &input.runtime_state().schedule.domains {
-            if committing.contains(domain) || self.inner.runtime.domain_alter_is_active(domain) {
-                continue;
-            }
-            for (parametrizer, epoch) in &scheduled.schedule.partition_epochs {
-                nervix_primitives::task::consume_budget().await;
-                if epoch.transition.is_none() {
-                    continue;
-                }
-                let holdings = match self
-                    .transition_holdings(scheduled, parametrizer, epoch.number)
-                    .await
-                {
-                    Ok(holdings) => holdings,
-                    Err(error) => {
-                        debug!(
-                            domain = domain.as_str(),
-                            parametrizer = parametrizer.as_str(),
-                            error = %format_args!("{error:#}"),
-                            "a partition transition's holdings are not all known yet"
-                        );
-                        continue;
-                    }
-                };
-                if holdings.pending != 0 {
-                    continue;
-                }
-                let Some(inputs) = input.planning_inputs(domain) else {
-                    continue;
-                };
-                // Every unit's owner answered that it holds no key outside its partition. Where the
-                // units are and which runs own them is part of that answer.
-                let answered = inputs.answered_by(Self::keyed_units(scheduled, parametrizer));
-                let retired = scheduled.with_partition_transition_retired(parametrizer);
-                let planned = inputs.placement_change(Some(&retired));
-                let change = inputs.depending_on(planned, &answered);
-                match self
-                    .inner
-                    .consensus
-                    .apply_automatic_domain_schedule(input.fence(), change)
-                    .await
-                {
-                    Ok(()) => info!(
-                        domain = domain.as_str(),
-                        parametrizer = parametrizer.as_str(),
-                        epoch = epoch.number.get(),
-                        claimed = holdings.claimed,
-                        "retired a partition transition: every key lies in its partition"
-                    ),
-                    Err(error) => warn!(
-                        domain = domain.as_str(),
-                        parametrizer = parametrizer.as_str(),
-                        error = %format_args!("{error:#}"),
-                        "failed to retire a partition transition; the next pass tries again"
-                    ),
-                }
-                return;
-            }
-        }
+        self.inner
+            .service_tasks
+            .spawn(retirement::run(self.clone(), shutdown));
     }
 }
 
@@ -704,6 +635,7 @@ impl SessionServiceImpl {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use meticulous::ResultExt as _;
     use nervix_models::{ModelKind, ModelName};
 
     use super::*;
@@ -772,12 +704,13 @@ mod tests {
                 "relay profiles partition 2: owner=node-1 held=0 claiming=0 waiting=0 claimed=5",
             ]
         );
+        assert!(report.failure.is_none(), "every unit answered");
         assert_eq!(
-            report.complete().assured("every unit answered"),
-            PartitionTransitionTotals {
+            report.totals(),
+            Ok(PartitionTransitionTotals {
                 pending: 3,
                 claimed: 10
-            }
+            })
         );
     }
 
@@ -827,7 +760,7 @@ mod tests {
             ]
         );
         assert!(
-            report.complete().is_err(),
+            report.totals().is_err(),
             "a sum without every unit does not count"
         );
     }
@@ -966,8 +899,8 @@ mod tests {
             "the first failure met is kept: the unit without an owner"
         );
         assert!(
-            moves.complete().is_err(),
-            "retirement never counts a refused unit"
+            moves.totals().is_err(),
+            "the totals never count a refused unit"
         );
     }
 }

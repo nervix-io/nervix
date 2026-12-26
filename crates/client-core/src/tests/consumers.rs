@@ -291,9 +291,10 @@ async fn temporary_consumer_capacity_refusal_retries_the_same_desired_contract()
         .answer(
             first.request_id,
             ReplyBody::OpenEmitter(OpenEmitterOutcome {
-                disposition: OpenEmitterDisposition::Refused(
-                    EmitterOpenRefusal::SessionCapacityExhausted,
-                ),
+                disposition: OpenEmitterDisposition::Refused {
+                    refusal: EmitterOpenRefusal::SessionCapacityExhausted,
+                    recovery: nervix_client_wire::RefusalRecovery::Retry,
+                },
                 message: "session capacity full".to_string(),
             }),
         )
@@ -348,7 +349,10 @@ async fn stopped_removed_and_changed_consumer_endpoints_require_a_new_applicatio
             .answer(
                 restore.request_id,
                 ReplyBody::OpenEmitter(OpenEmitterOutcome {
-                    disposition: OpenEmitterDisposition::Refused(refusal),
+                    disposition: OpenEmitterDisposition::Refused {
+                        refusal,
+                        recovery: nervix_client_wire::RefusalRecovery::Retry,
+                    },
                     message: "endpoint no longer matches".to_string(),
                 }),
             )
@@ -548,12 +552,10 @@ async fn a_read_whose_caller_stopped_waiting_is_taken_over_by_the_next_read() {
     let read = loopback.next_request().await;
     assert!(matches!(read.request, ClientRequest::ReadEmitterBatch(_)));
     abandoned.abort();
-    assert!(
-        abandoned
-            .await
-            .err()
-            .assured("the aborted read ends cancelled")
-            .is_cancelled()
+    assert_eq!(
+        abandoned.await.err(),
+        Some(nervix_primitives::task::Cancelled),
+        "the aborted read ends cancelled"
     );
     // The server assigns an attempt to the read nobody waits for any more.
     loopback.answer(read.request_id, received()).await;
@@ -580,12 +582,10 @@ async fn a_close_whose_caller_stopped_waiting_still_releases_the_attachment() {
     let close = loopback.next_request().await;
     assert!(matches!(close.request, ClientRequest::CloseEmitter(_)));
     closing.abort();
-    assert!(
-        closing
-            .await
-            .err()
-            .assured("the aborted close ends cancelled")
-            .is_cancelled()
+    assert_eq!(
+        closing.await.err(),
+        Some(nervix_primitives::task::Cancelled),
+        "the aborted close ends cancelled"
     );
     assert_eq!(consumer.connection(), ConsumerConnection::Closed);
     // The release goes on without its caller, and a second close finds nothing attached.
@@ -606,4 +606,153 @@ async fn a_close_whose_caller_stopped_waiting_still_releases_the_attachment() {
         loopback.requests.try_recv().is_err(),
         "a second close sends nothing"
     );
+}
+
+/// Answers a consumer restoration with a refusal of `refusal` the server promises to announce.
+async fn refuse_announced(
+    loopback: &Loopback,
+    request: nervix_client_wire::RequestId,
+    refusal: EmitterOpenRefusal,
+) {
+    loopback
+        .answer(
+            request,
+            ReplyBody::OpenEmitter(OpenEmitterOutcome {
+                disposition: OpenEmitterDisposition::Refused {
+                    refusal,
+                    recovery: nervix_client_wire::RefusalRecovery::Announced,
+                },
+                message: "the emitter is not executing yet".to_string(),
+            }),
+        )
+        .await;
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn an_announced_consumer_refusal_is_opened_again_when_the_server_announces_it() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let consumer = open(&mut loopback).await;
+    loopback.replace_exchange().await;
+    let first = loopback.next_request().await;
+    refuse_announced(
+        &loopback,
+        first.request_id,
+        EmitterOpenRefusal::EndpointUnavailable,
+    )
+    .await;
+    nervix_primitives::time::sleep(Duration::from_secs(3600)).await;
+    assert!(
+        loopback.requests.try_recv().is_err(),
+        "an announced refusal is not sent again before its announcement"
+    );
+    assert_eq!(consumer.connection(), ConsumerConnection::Restoring);
+
+    loopback.announce(
+        nervix_client_wire::RefusedOpenKind::Consumer,
+        first.request_id,
+    );
+    let again = loopback.next_request().await;
+    assert!(matches!(again.request, ClientRequest::OpenEmitter(_)));
+    loopback
+        .answer(again.request_id, opened(description()))
+        .await;
+    loopback
+        .eventually("the announced restoration attaches the consumer", |_| {
+            consumer.connection() == ConsumerConnection::Active
+        })
+        .await;
+    assert_eq!(loopback.refused_opens_waiting(), 0);
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn an_announcement_that_arrives_before_the_consumer_waits_still_ends_the_wait() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let _consumer = open(&mut loopback).await;
+    loopback.replace_exchange().await;
+    let first = loopback.next_request().await;
+    // The reply and the announcement both arrive before the restoration reads the refusal: it
+    // registered for the announcement before it sent the open.
+    let waiter = loopback
+        .pending
+        .lock()
+        .answer(first.request_id)
+        .assured("the restoration waits for its reply");
+    loopback.announce(
+        nervix_client_wire::RefusedOpenKind::Consumer,
+        first.request_id,
+    );
+    waiter
+        .send(ReplyBody::OpenEmitter(OpenEmitterOutcome {
+            disposition: OpenEmitterDisposition::Refused {
+                refusal: EmitterOpenRefusal::TooManyConsumers,
+                recovery: nervix_client_wire::RefusalRecovery::Announced,
+            },
+            message: "the session holds as many consumers as it may".to_string(),
+        }))
+        .assured("the restoration waits for its reply");
+    let again = loopback.next_request().await;
+    assert!(matches!(again.request, ClientRequest::OpenEmitter(_)));
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn closing_a_consumer_whose_restoration_waits_for_an_announcement_leaves_no_waiter() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let consumer = open(&mut loopback).await;
+    loopback.replace_exchange().await;
+    let first = loopback.next_request().await;
+    refuse_announced(
+        &loopback,
+        first.request_id,
+        EmitterOpenRefusal::SessionCapacityExhausted,
+    )
+    .await;
+    nervix_primitives::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(loopback.refused_opens_waiting(), 1);
+    assert_eq!(
+        consumer
+            .close()
+            .await
+            .assured("closing the desired handle succeeds"),
+        EmitterCloseDisposition::Closed
+    );
+    loopback
+        .eventually(
+            "the closed consumer's restoration withdraws its waiter",
+            |loopback| loopback.refused_opens_waiting() == 0,
+        )
+        .await;
+    nervix_primitives::time::sleep(Duration::from_secs(3600)).await;
+    assert!(
+        loopback.requests.try_recv().is_err(),
+        "a closed consumer is not opened again"
+    );
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_consumer_restoration_whose_exchange_ends_stops_waiting_for_its_announcement() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let consumer = open(&mut loopback).await;
+    loopback.replace_exchange().await;
+    let first = loopback.next_request().await;
+    refuse_announced(
+        &loopback,
+        first.request_id,
+        EmitterOpenRefusal::EndpointUnavailable,
+    )
+    .await;
+    nervix_primitives::time::sleep(Duration::from_secs(1)).await;
+    loopback.replace_exchange().await;
+    let reopened = loopback.next_request().await;
+    assert!(
+        matches!(reopened.request, ClientRequest::OpenEmitter(_)),
+        "the next exchange opens the consumer again"
+    );
+    loopback
+        .answer(reopened.request_id, opened(description()))
+        .await;
+    loopback
+        .eventually("the next exchange restores the consumer", |_| {
+            consumer.connection() == ConsumerConnection::Active
+        })
+        .await;
 }

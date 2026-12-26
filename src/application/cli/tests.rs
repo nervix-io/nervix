@@ -62,9 +62,7 @@ const SETTING_NAMES: &[&str] = &[
     "connector-reconnect-initial-delay",
     "connector-reconnect-max-delay",
     "runtime-branch-expiration-scan",
-    "runtime-replication-poll",
-    "runtime-checkpoint-announcement-retry",
-    "runtime-replica-confirmation-recheck",
+    "runtime-state-publication-interval",
     "runtime-stop-report-after",
     "state-replica-catch-up-concurrency",
     "state-replica-catch-up-pages-per-pass",
@@ -159,6 +157,7 @@ const SETTING_NAMES: &[&str] = &[
     "memory-pressure-check-interval",
     "memory-pressure-resume-jitter",
     "shutdown-timeout",
+    "shutdown-fatal-timeout",
     "shutdown-task-grace-period",
     "resource-max-archive-bytes",
     "resource-max-extracted-bytes",
@@ -231,7 +230,6 @@ const SETTING_NAMES: &[&str] = &[
     "public-listener-tcp-keepalive-probe-count",
     "ownership-forced-recovery-budget",
     "ownership-handoff-poll-interval",
-    "domain-drain-poll-interval",
     "runtime-readiness-propagation-bound",
     "outward-tls-cipher-suites",
     "outward-tls-key-exchange-groups",
@@ -256,25 +254,19 @@ const SETTING_NAMES: &[&str] = &[
     "connector-http-request-max-header-bytes",
     "connector-http-request-max-header-fields",
     "client-batch-rows",
-    "control-plane-membership-interval",
     "control-plane-scheduling-interval",
     "control-plane-resource-replication-retry-interval",
     "control-plane-health-probe-interval",
-    "control-plane-leadership-sync-retry",
     "control-plane-runtime-state-retry-interval",
     "control-plane-restore-staging-memory-retry-interval",
     "control-plane-transaction-recovery-concurrency",
     "control-plane-resource-replication-concurrency",
     "control-plane-entity-gate-release-retry-interval",
     "control-plane-entity-gate-engagement-retry-interval",
-    "control-plane-transaction-application-retry-interval",
-    "control-plane-domain-clock-progress-retry-interval",
     "control-plane-restore-admission-wait",
     "control-plane-restore-admission-retry-interval",
     "control-plane-model-inspection-timeout",
     "control-plane-kafka-partition-watch-interval",
-    "interconnect-tls-reload-interval",
-    "storage-keys-reload-interval",
     "storage-keys-max-document-bytes",
     "storage-keys-max-entries",
     "authentication-attempts-per-second",
@@ -754,7 +746,10 @@ fn shared_listener_help_identifies_the_services_each_setting_reaches() {
         ),
         (
             "listener-accept-retry-delay",
-            &["public and interconnect listeners"],
+            &[
+                "public and interconnect listeners",
+                "ZeroMQ listening sockets",
+            ],
         ),
     ] {
         let argument = command
@@ -826,10 +821,18 @@ fn node_provisioning_options_name_the_node_its_initial_user_and_its_trace_export
 fn every_node_setting_a_connector_declaration_names_is_a_settings_option() {
     let mut named = BTreeSet::new();
     for kind in nervix_models::IngestorEntityKind::all() {
-        named.extend(kind.capabilities().bounds.node_settings());
+        named.extend(
+            nervix_models::IngestorEntityCapabilities::of(kind)
+                .bounds
+                .node_settings(),
+        );
     }
     for kind in nervix_models::EmitterEntityKind::all() {
-        named.extend(kind.capabilities().bounds.node_settings());
+        named.extend(
+            nervix_models::EmitterEntityCapabilities::of(kind)
+                .bounds
+                .node_settings(),
+        );
     }
     assert!(
         !named.is_empty(),

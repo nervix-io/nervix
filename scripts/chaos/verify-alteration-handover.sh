@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The alteration-handover scenario's verdict: the strict delivery verdict of its two sources
-# (verify-strict-delivery.sh), the answer of the alteration that replaced the deduplicator while
-# their records were in motion, and what the nodes logged. Every symptom of the strict verdict
-# stands, and two more join it:
+# The alteration-handover scenario's verdict: the strict delivery verdict of its two sources over
+# each output its graph writes (verify-strict-delivery.sh), the answer of the alteration that
+# replaced running nodes while their records were in motion, and what the nodes logged. Every symptom
+# of a strict verdict stands, and two more join them:
 #
-#   alteration-refused  the CLI did not exit 0 with an answer naming the altered deduplicator
+#   alteration-refused  the CLI did not exit 0 with an answer that holds the acknowledgement text
 #   domain-rebuilt      a node logged that its entity-level schedule apply failed and that it
 #                       rebuilt the domain, which ends the domain's tasks without a drain
 #
@@ -19,33 +19,33 @@ set -euo pipefail
 
 usage() {
     cat >&2 <<'EOF'
-usage: verify-alteration-handover.sh --delivery STRICT_RESULT_JSON --alter-answer ANSWER_TXT
-           --alter-exit STATUS --deduplicator NAME --node-log LOG [--node-log LOG]...
-           [--alter-timing TIMING_JSON] --result RESULT_JSON
+usage: verify-alteration-handover.sh --delivery STRICT_RESULT_JSON [--delivery STRICT_RESULT_JSON]...
+           --alter-answer ANSWER_TXT --alter-exit STATUS --acknowledgement TEXT
+           --node-log LOG [--node-log LOG]... [--alter-timing TIMING_JSON] --result RESULT_JSON
 EOF
     exit 2
 }
 
-delivery=""
+deliveries=()
 answer=""
 alter_exit=""
-deduplicator=""
+acknowledgement=""
 node_logs=()
 timing=""
 result=""
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
-        --delivery) [[ "$#" -ge 2 ]] || usage; delivery="$2"; shift 2 ;;
+        --delivery) [[ "$#" -ge 2 ]] || usage; deliveries+=("$2"); shift 2 ;;
         --alter-answer) [[ "$#" -ge 2 ]] || usage; answer="$2"; shift 2 ;;
         --alter-exit) [[ "$#" -ge 2 ]] || usage; alter_exit="$2"; shift 2 ;;
-        --deduplicator) [[ "$#" -ge 2 ]] || usage; deduplicator="$2"; shift 2 ;;
+        --acknowledgement) [[ "$#" -ge 2 ]] || usage; acknowledgement="$2"; shift 2 ;;
         --node-log) [[ "$#" -ge 2 ]] || usage; node_logs+=("$2"); shift 2 ;;
         --alter-timing) [[ "$#" -ge 2 ]] || usage; timing="$2"; shift 2 ;;
         --result) [[ "$#" -ge 2 ]] || usage; result="$2"; shift 2 ;;
         *) usage ;;
     esac
 done
-[[ -n "${delivery}" && -n "${answer}" && -n "${deduplicator}" && -n "${result}" \
+[[ "${#deliveries[@]}" -gt 0 && -n "${answer}" && -n "${acknowledgement}" && -n "${result}" \
     && "${#node_logs[@]}" -gt 0 ]] || usage
 [[ "${alter_exit}" =~ ^[0-9]+$ ]] || usage
 mkdir -p "$(dirname "${result}")"
@@ -56,8 +56,15 @@ invalid() {
     exit 2
 }
 
-jq -e '(.verdict == "pass" or .verdict == "fail") and (.symptoms | type == "array")' "${delivery}" \
-    >/dev/null 2>&1 || invalid "the strict delivery verdict ${delivery} was not reached"
+# Every strict verdict's symptoms, each with the verdict that names it.
+symptoms_json='[]'
+delivery=""
+for delivery in "${deliveries[@]}"; do
+    jq -e '(.verdict == "pass" or .verdict == "fail") and (.symptoms | type == "array")' "${delivery}" \
+        >/dev/null 2>&1 || invalid "the strict delivery verdict ${delivery} was not reached"
+    symptoms_json="$(jq -c --arg delivery "${delivery}" --slurpfile strict "${delivery}" \
+        '. + [$strict[0].symptoms[] | . + {delivery: $delivery}]' <<<"${symptoms_json}")"
+done
 [[ -e "${answer}" ]] || invalid "the alteration answer ${answer} was not recorded"
 timing_json=null
 if [[ -n "${timing}" ]]; then
@@ -65,7 +72,7 @@ if [[ -n "${timing}" ]]; then
 fi
 
 acknowledged=false
-if ((alter_exit == 0)) && grep -Fq "altered deduplicator '${deduplicator}'" "${answer}"; then
+if ((alter_exit == 0)) && grep -Fq -- "${acknowledgement}" "${answer}"; then
     acknowledged=true
 fi
 
@@ -86,13 +93,13 @@ for log in "${node_logs[@]}"; do
                first_rebuild: (if $first == "" then null else $first end)}]' <<<"${logs_json}")"
 done
 
-jq -n --slurpfile delivery "${delivery}" --rawfile answer "${answer}" --argjson alter_exit "${alter_exit}" \
-    --argjson acknowledged "${acknowledged}" --argjson logs "${logs_json}" \
-    --argjson timing "${timing_json}" --arg deduplicator "${deduplicator}" \
-    --arg delivery_file "${delivery}" '
-    $delivery[0] as $strict
-    | [$logs[] | select(.rebuilds > 0)] as $rebuilt
-    | ($strict.symptoms
+# The strict symptoms name every distinct error event, more than one argument of a process can hold
+# when a run reports thousands. So the verdict reads them as a file.
+jq -n --slurpfile strict <(printf '%s' "${symptoms_json}") --rawfile answer "${answer}" \
+    --argjson alter_exit "${alter_exit}" --argjson acknowledged "${acknowledged}" --argjson logs "${logs_json}" \
+    --argjson timing "${timing_json}" --arg acknowledgement "${acknowledgement}" '
+    [$logs[] | select(.rebuilds > 0)] as $rebuilt
+    | ($strict[0]
        + [if $acknowledged then empty
           else {name: "alteration-refused", exit_code: $alter_exit} end,
           if ($rebuilt | length) > 0
@@ -101,12 +108,12 @@ jq -n --slurpfile delivery "${delivery}" --rawfile answer "${answer}" --argjson 
           else empty end]) as $symptoms
     | {verdict: (if ($symptoms | length) == 0 then "pass" else "fail" end),
        symptoms: $symptoms,
-       alteration: {deduplicator: $deduplicator, exit_code: $alter_exit, answer: $answer,
+       alteration: {acknowledgement: $acknowledgement, exit_code: $alter_exit, answer: $answer,
                     acknowledged: $acknowledged, timing: $timing},
        nodes: $logs,
        aborted_branches: ([$logs[].aborted_branches] | add),
-       delivery: $delivery_file}
-    ' >"${result}"
+       deliveries: $ARGS.positional}
+    ' --args "${deliveries[@]}" >"${result}"
 
 verdict="$(jq -r '.verdict' "${result}")"
 printf 'alteration-handover verdict: %s\n' "${verdict}"

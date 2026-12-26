@@ -1,7 +1,8 @@
 //! Validated structure of one current window checkpoint, without decoding its columns.
 //!
 //! Layer: data plane.
-//! - **Owns.** Native framing, lifetime and typed-removal validation shared by restore and capture.
+//! - **Owns.** Native framing, lifetime and typed-removal validation shared by restore and capture,
+//!   and the lifetime a checkpoint records, read from its header alone.
 //! - **Depends on.** The owning window codec and admitted file views and memory.
 //! - **Must not know.** Archive records, graph configuration or placement decisions.
 
@@ -32,13 +33,63 @@ pub(in crate::runtime) struct AdmittedWindowLayout {
     pub(in crate::runtime) _memory: nervix_execution::Reservation,
 }
 
+/// The header of one window checkpoint and the offset its sections start at.
+pub(in crate::runtime) struct FramedHeader {
+    header: WindowSnapshotHeader,
+    end: usize,
+}
+
+impl FramedHeader {
+    /// Check the checkpoint's frame and decode its header, which the node's header limit bounds.
+    pub(in crate::runtime) fn read(
+        payload: &[u8],
+        executor: &Executor,
+    ) -> error_stack::Result<Self, WindowSnapshotError> {
+        let invalid = |issue| Report::new(WindowSnapshotError::Invalid { issue });
+        if payload.len() < WINDOW_SNAPSHOT_FRAME_BYTES
+            || payload[..WINDOW_SNAPSHOT_MAGIC.len()] != WINDOW_SNAPSHOT_MAGIC
+        {
+            return Err(invalid(WindowSnapshotIssue::Header));
+        }
+        let header_length = u32::from_le_bytes(
+            payload[WINDOW_SNAPSHOT_MAGIC.len()..WINDOW_SNAPSHOT_FRAME_BYTES]
+                .try_into()
+                .map_err(|_| invalid(WindowSnapshotIssue::Header))?,
+        );
+        let header_length =
+            usize::try_from(header_length).map_err(|_| invalid(WindowSnapshotIssue::Length))?;
+        if u64::try_from(header_length).unwrap_or(u64::MAX)
+            > executor.limits().snapshot_header_bytes.as_u64()
+        {
+            return Err(invalid(WindowSnapshotIssue::HeaderLimit));
+        }
+        let end = WINDOW_SNAPSHOT_FRAME_BYTES
+            .checked_add(header_length)
+            .ok_or_else(|| invalid(WindowSnapshotIssue::Length))?;
+        let header_bytes = payload
+            .get(WINDOW_SNAPSHOT_FRAME_BYTES..end)
+            .ok_or_else(|| invalid(WindowSnapshotIssue::Header))?;
+        let header = decode_aligned_rkyv::<WindowSnapshotHeader>(header_bytes).change_context(
+            WindowSnapshotError::Decode {
+                section: WindowSnapshotSection::Header,
+            },
+        )?;
+        Ok(Self { header, end })
+    }
+
+    /// The branch lifetime the checkpoint was written for, or none when it names none, as the
+    /// checkpoint of a withdrawn window does.
+    pub(in crate::runtime) fn lifetime(&self) -> Option<u64> {
+        self.header.incarnation
+    }
+}
+
 impl WindowCheckpointLayout {
     /// Validate an owned publication without copying its sealed bytes or parsing on an async worker.
     pub(in crate::runtime) async fn open_owned<S>(
         executor: &Executor,
         source: S,
         content: fn(&S) -> Option<&[u8]>,
-        lifetime: WindowSnapshotLifetime,
     ) -> error_stack::Result<(S, Option<AdmittedWindowLayout>), WindowSnapshotError>
     where
         S: Send + 'static,
@@ -65,7 +116,7 @@ impl WindowCheckpointLayout {
                             issue: WindowSnapshotIssue::Header,
                         })
                     })?;
-                    let layout = Self::parse(payload, &inspecting, lifetime, Some(cancellation))?;
+                    let layout = Self::parse(payload, &inspecting, Some(cancellation))?;
                     let admitted = layout.map(|layout| AdmittedWindowLayout {
                         layout,
                         _memory: memory,
@@ -77,6 +128,19 @@ impl WindowCheckpointLayout {
             .change_context(WindowSnapshotError::Execution)?
     }
 
+    /// The restore metadata parsing a checkpoint of `native_bytes` works within, which its layout
+    /// keeps.
+    pub(in crate::runtime) fn metadata_share(
+        native_bytes: u64,
+    ) -> error_stack::Result<u64, WindowSnapshotError> {
+        let metadata_bytes = native_bytes
+            .checked_mul(8)
+            .ok_or_else(|| Report::new(WindowSnapshotError::Admission))?;
+        metadata_bytes
+            .checked_add(4 * 64 * 1024)
+            .ok_or_else(|| Report::new(WindowSnapshotError::Admission))
+    }
+
     /// Draw the parse's working metadata from the restore-metadata share its caller's operation
     /// holds: a backup's conversion of a stored window, or an inspection's capture of a published
     /// one. A share without room reports the shortfall that operation gives everything back for
@@ -85,12 +149,7 @@ impl WindowCheckpointLayout {
         executor: &Executor,
         native_bytes: u64,
     ) -> error_stack::Result<nervix_execution::Reservation, WindowSnapshotError> {
-        let metadata_bytes = native_bytes
-            .checked_mul(8)
-            .ok_or_else(|| Report::new(WindowSnapshotError::Admission))?;
-        let working_bytes = metadata_bytes
-            .checked_add(4 * 64 * 1024)
-            .ok_or_else(|| Report::new(WindowSnapshotError::Admission))?;
+        let working_bytes = Self::metadata_share(native_bytes)?;
         executor
             .reserve(MemoryClass::RestoreMetadata, working_bytes)
             .await
@@ -109,12 +168,7 @@ impl WindowCheckpointLayout {
         let working = Self::admit_metadata(executor, native_bytes).await?;
         let inspecting = executor.clone();
         view.inspect(working, move |payload, memory, cancellation| {
-            let layout = Self::parse(
-                payload,
-                &inspecting,
-                WindowSnapshotLifetime::Recorded,
-                Some(cancellation),
-            )?;
+            let layout = Self::parse(payload, &inspecting, Some(cancellation))?;
             Ok::<_, Report<WindowSnapshotError>>(layout.map(|layout| AdmittedWindowLayout {
                 layout,
                 _memory: memory,
@@ -124,53 +178,44 @@ impl WindowCheckpointLayout {
         .change_context(WindowSnapshotError::Execution)?
     }
 
+    /// The branch lifetime a sealed window checkpoint was written for, read from its frame and
+    /// header alone without opening its sections, or none when it names none, as the checkpoint of
+    /// a withdrawn window does.
+    pub(in crate::runtime) fn recorded_lifetime(
+        payload: &[u8],
+        executor: &Executor,
+    ) -> error_stack::Result<Option<u64>, WindowSnapshotError> {
+        Ok(FramedHeader::read(payload, executor)?.lifetime())
+    }
+
+    /// Validate a stored checkpoint of whatever branch lifetime it records, as a backup or an
+    /// inspection reads one, without decoding its columns; nothing when it names no lifetime, as
+    /// the checkpoint of a withdrawn window does.
     pub(super) fn parse(
         payload: &[u8],
         executor: &Executor,
-        lifetime: WindowSnapshotLifetime,
         cancellation: Option<&nervix_execution::Cancellation>,
     ) -> error_stack::Result<Option<Self>, WindowSnapshotError> {
+        let framed = FramedHeader::read(payload, executor)?;
+        if framed.lifetime().is_none() {
+            return Ok(None);
+        }
+        Self::open_sections(payload, executor, framed, cancellation).map(Some)
+    }
+
+    /// Validate the sections of the checkpoint whose frame and header `framed` holds, once its
+    /// lifetime has been accepted, without decoding its columns.
+    pub(in crate::runtime) fn open_sections(
+        payload: &[u8],
+        executor: &Executor,
+        framed: FramedHeader,
+        cancellation: Option<&nervix_execution::Cancellation>,
+    ) -> error_stack::Result<Self, WindowSnapshotError> {
         let invalid = |issue| Report::new(WindowSnapshotError::Invalid { issue });
-        if payload.len() < WINDOW_SNAPSHOT_FRAME_BYTES
-            || payload[..WINDOW_SNAPSHOT_MAGIC.len()] != WINDOW_SNAPSHOT_MAGIC
-        {
-            return Err(invalid(WindowSnapshotIssue::Header));
-        }
-        let header_length = u32::from_le_bytes(
-            payload[WINDOW_SNAPSHOT_MAGIC.len()..WINDOW_SNAPSHOT_FRAME_BYTES]
-                .try_into()
-                .map_err(|_| invalid(WindowSnapshotIssue::Header))?,
-        );
-        let header_length =
-            usize::try_from(header_length).map_err(|_| invalid(WindowSnapshotIssue::Length))?;
-        if u64::try_from(header_length).unwrap_or(u64::MAX)
-            > executor.limits().snapshot_header_bytes.as_u64()
-        {
-            return Err(invalid(WindowSnapshotIssue::HeaderLimit));
-        }
-        let header_end = WINDOW_SNAPSHOT_FRAME_BYTES
-            .checked_add(header_length)
-            .ok_or_else(|| invalid(WindowSnapshotIssue::Length))?;
-        let header_bytes = payload
-            .get(WINDOW_SNAPSHOT_FRAME_BYTES..header_end)
-            .ok_or_else(|| invalid(WindowSnapshotIssue::Header))?;
-        let header = decode_aligned_rkyv::<WindowSnapshotHeader>(header_bytes).change_context(
-            WindowSnapshotError::Decode {
-                section: WindowSnapshotSection::Header,
-            },
-        )?;
-        match lifetime {
-            WindowSnapshotLifetime::Branch(expected) => {
-                if header.incarnation != Some(expected) {
-                    return Ok(None);
-                }
-            }
-            WindowSnapshotLifetime::Recorded => {
-                if header.incarnation.is_none() {
-                    return Ok(None);
-                }
-            }
-        }
+        let FramedHeader {
+            header,
+            end: header_end,
+        } = framed;
         let input_end = header_end
             .checked_add(
                 usize::try_from(header.input_bytes)
@@ -266,11 +311,11 @@ impl WindowCheckpointLayout {
             }
         }
 
-        Ok(Some(Self {
+        Ok(Self {
             header,
             input: header_end..input_end,
             arguments: input_end..argument_end,
             accumulators,
-        }))
+        })
     }
 }

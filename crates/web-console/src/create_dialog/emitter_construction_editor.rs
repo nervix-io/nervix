@@ -11,6 +11,7 @@
 )]
 
 use leptos::prelude::*;
+use nervix_models::EmitterEntityCapabilities;
 
 use super::{
     ChoiceControl, ChoiceGroup, CreateSignals, RequestSender,
@@ -65,7 +66,7 @@ pub(super) fn EmitterConstructionEditor(
                 <AssignmentRows signals=signals area=AssignmentArea::Output />
             </Show>
             <EmitterText label="Output WHERE expression (optional)" class_name="create-emitter-output-where" signals=signals multiline=true read=|draft| draft.predicate.clone() write=|draft, value| draft.predicate = value />
-            <Show when=move || transforming() || signals.emitter.get().destination.kind.is_some_and(|kind| kind.capabilities().writes_headers()) fallback=|| ()>
+            <Show when=move || transforming() || signals.emitter.get().destination.kind.is_some_and(|kind| EmitterEntityCapabilities::of(kind).writes_headers()) fallback=|| ()>
                 <InvocationEditor signals=signals />
             </Show>
         </section>

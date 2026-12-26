@@ -83,7 +83,7 @@ fn every_test_is_boolean_and_every_extremum_keeps_its_operand_type() {
     let signatures = [
         ("input.status IN ('open', 'held')", DataType::Boolean),
         (
-            "input.priority NOT IN (1 AS I32, -2 AS I32)",
+            "input.priority NOT IN (CAST::<I32>(1), -CAST::<I32>(2))",
             DataType::Boolean,
         ),
         ("input.weight BETWEEN 1.0 AND 2.0", DataType::Boolean),
@@ -97,7 +97,10 @@ fn every_test_is_boolean_and_every_extremum_keeps_its_operand_type() {
         ),
         ("least(input.status, 'm')", DataType::Utf8),
         ("greatest(input.active, FALSE)", DataType::Boolean),
-        ("clamp(input.priority, 0 AS I32, 9 AS I32)", DataType::Int32),
+        (
+            "clamp(input.priority, CAST::<I32>(0), CAST::<I32>(9))",
+            DataType::Int32,
+        ),
         ("GREATEST(input.small)", DataType::UInt8),
     ];
     for (expression, output_type) in signatures {
@@ -109,12 +112,15 @@ fn every_test_is_boolean_and_every_extremum_keeps_its_operand_type() {
 #[test]
 fn nullability_follows_each_test_and_extremum() {
     let required = [
-        // A required operand is always tested, and no value is an element of an empty set.
+        // Membership answers for present and null operands, including an empty set.
         ("input.status IN ('open')", DataType::Boolean),
+        ("input.region IN ('eu', NULL)", DataType::Boolean),
+        ("input.region NOT IN ('eu')", DataType::Boolean),
         ("input.region IN ()", DataType::Boolean),
         ("input.region NOT IN ()", DataType::Boolean),
         ("input.weight BETWEEN 1.0 AND 2.0", DataType::Boolean),
-        // Null-safe equality is never null.
+        ("input.region = NULL", DataType::Boolean),
+        ("NULL != input.region", DataType::Boolean),
         (
             "input.region IS DISTINCT FROM input.region",
             DataType::Boolean,
@@ -138,8 +144,6 @@ fn nullability_follows_each_test_and_extremum() {
     }
 
     let optional = [
-        ("input.region IN ('eu')", DataType::Boolean),
-        ("input.region NOT IN ('eu')", DataType::Boolean),
         (
             "input.optional_weight BETWEEN 1.0 AND 2.0",
             DataType::Boolean,
@@ -172,14 +176,9 @@ fn nullability_follows_each_test_and_extremum() {
 fn operands_outside_each_signature_are_rejected_when_the_program_is_compiled() {
     let cases = [
         (
-            "input.priority IN (1, 2)",
+            "input.priority IN (CAST::<I64>(1), CAST::<I64>(2))",
             "type_mismatch",
             "IN set element 1 has type Int64, but the operand has type Int32",
-        ),
-        (
-            "input.status IN ('open', NULL)",
-            "null_set_element",
-            "IN set element 2 is NULL",
         ),
         (
             "input.status IN ('open', input.status)",
@@ -192,12 +191,12 @@ fn operands_outside_each_signature_are_rejected_when_the_program_is_compiled() {
             "IN set element 1 is not a constant",
         ),
         (
-            "input.small IN (255 AS U8, 300 AS U8)",
+            "input.small IN (CAST::<U8>(255), CAST::<U8>(300))",
             "invalid_set_element",
-            "IN set element 2 cannot be evaluated: cannot cast value to UInt8",
+            "IN set element 2 cannot be evaluated: CAST number 300 does not fit U8",
         ),
         (
-            "input.status IN ('x' AS I64)",
+            "input.status IN (PARSE::<I64>('x'))",
             "type_mismatch",
             "IN set element 1 has type Int64, but the operand has type Utf8",
         ),
@@ -231,6 +230,21 @@ fn operands_outside_each_signature_are_rejected_when_the_program_is_compiled() {
             "input.tags IS NOT DISTINCT FROM input.tags",
             "unsupported_binary",
             "operator IsNotDistinctFrom is not valid for List",
+        ),
+        (
+            "CASE input.tags WHEN NULL THEN TRUE ELSE FALSE END",
+            "invalid_case",
+            "simple CASE equality requires a scalar operand, found List",
+        ),
+        (
+            "CASE NULL WHEN 'eu' THEN TRUE WHEN 1 THEN FALSE ELSE TRUE END",
+            "type_mismatch",
+            "simple CASE operand has type Utf8, but WHEN value has type Int64",
+        ),
+        (
+            "nullif(input.tags, input.tags)",
+            "unsupported_function",
+            "function 'nullif' requires scalar operands, found Generic",
         ),
         (
             "greatest(input.weight, input.priority)",
@@ -307,8 +321,9 @@ fn every_test_and_extremum_keeps_the_sensitivity_of_its_operands() {
 #[test]
 fn a_set_is_evaluated_once_and_shared_by_every_identical_test() {
     let program = parse_program(
-        "SET first = input.priority IN (-1 AS I32, 2 AS I32, 2 AS I32) OR input.priority IN (-1 \
-         AS I32, 2 AS I32, 2 AS I32), third = input.priority NOT IN (7 AS I32)",
+        "SET first = input.priority IN (-CAST::<I32>(1), CAST::<I32>(2), CAST::<I32>(2)) OR \
+         input.priority IN (-CAST::<I32>(1), CAST::<I32>(2), CAST::<I32>(2)), third = \
+         input.priority NOT IN (CAST::<I32>(7))",
     )
     .expect("must parse");
     let input = operand_schema();
@@ -335,6 +350,7 @@ fn a_set_is_evaluated_once_and_shared_by_every_identical_test() {
             TypedArray::Int32(arrow_array::Int32Array::from(vec![-1])),
             TypedArray::Int32(arrow_array::Int32Array::from(vec![2])),
         ],
+        false,
     )
     .expect("the elements are I32 values");
     assert_eq!(sets[0], &expected);

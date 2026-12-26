@@ -1,13 +1,15 @@
-//! The checkpoint that completes every WASM guest callback, and the acknowledgements it holds back.
+//! Completing a WASM guest callback: its output, the save of the guest it leaves behind, and the
+//! acknowledgements the save holds back.
 //!
 //! Layer: data plane.
-//! - **Owns.** The success acknowledgements one guest callback decides, the checkpoint of the guest
-//!   instance the callback leaves behind, releasing those acknowledgements once that checkpoint
-//!   reached its boundary, and the parametrizer's transition when it does not.
-//! - **Depends on.** Replicated WASM guest state, the runtime's checkpoint stages, the processor's
-//!   error policies and reporting, and acknowledgement sets.
-//! - **Must not know.** Plexus parsing, placement policy, connector clients, or how stable storage
-//!   and replicas are reached.
+//! - **Owns.** The success acknowledgements one guest callback decides, saving the guest instance
+//!   the callback leaves behind, releasing those acknowledgements once the save is in memory, and
+//!   discarding the instance of a callback that failed.
+//! - **Depends on.** Replicated WASM guest state, the runtime's check that this node still holds
+//!   it, what the processor's unit was told of its state, output dispatch, the processor's error
+//!   policies and reporting, and acknowledgement sets.
+//! - **Must not know.** Plexus parsing, placement policy, connector clients, or when a save is
+//!   offered to replicas and written to storage.
 
 #![cfg_attr(
     nervix_lint,
@@ -17,32 +19,32 @@
 use error_stack::ResultExt as _;
 use nervix_wasm::WasmGuestReportExt as _;
 
-use super::*;
+use super::{state_replication::StateReplicationError, *};
 
-/// The success acknowledgements guest callbacks decided, held back until the checkpoint that covers
-/// those callbacks reaches its boundary.
+/// The success acknowledgements one guest callback decided, held back until the guest's state is
+/// saved after it.
 ///
 /// Each hold is one more share of an input's acknowledgement: the input resolves once every
 /// delivery the callback made for it resolves and its hold is released. A negative decision
 /// resolves the input at once, whatever holds it. Holds live in memory only, for one callback and
-/// the checkpoint after it, until that checkpoint commits or fails or its branch task ends.
+/// the save after it, until that save is made or fails or its branch task ends.
 #[derive(Debug, Default)]
-pub(super) struct WasmCheckpointHolds {
+pub(super) struct WasmCallbackHolds {
     held: Vec<AckSet>,
 }
 
-impl WasmCheckpointHolds {
+impl WasmCallbackHolds {
     /// Hold back the success of the input `acks` acknowledges.
     pub(super) fn hold(&mut self, acks: &AckSet) {
         self.held.push(acks.attached());
     }
 
     /// The acknowledgements these holds keep open.
-    pub(super) fn acks(&self) -> impl Iterator<Item = &AckSet> {
+    fn acks(&self) -> impl Iterator<Item = &AckSet> {
         self.held.iter()
     }
 
-    /// Release the holds, once the checkpoint that covers them reached its boundary.
+    /// Release the holds, once the guest's state is saved.
     fn release(self) {
         for held in self.held {
             held.ack_success();
@@ -50,9 +52,9 @@ impl WasmCheckpointHolds {
     }
 }
 
-/// A checkpoint in progress is progress of the inputs it holds: their ingestor must not time them
-/// out and send them again while the checkpoint is still on its way to its boundary.
-impl AcknowledgementKeepalive for WasmCheckpointHolds {
+/// A guest that is saving its state is progress of the inputs it decided: their ingestor must not
+/// time them out and send them again meanwhile.
+impl AcknowledgementKeepalive for WasmCallbackHolds {
     fn keep_alive(&self) {
         for held in &self.held {
             held.ack_alive();
@@ -62,27 +64,42 @@ impl AcknowledgementKeepalive for WasmCheckpointHolds {
 
 /// What a WASM guest callback reports its failures through.
 #[derive(Clone, Copy)]
-pub(super) struct WasmCallbackReporting<'a> {
-    pub(super) runtime: &'a Runtime,
-    pub(super) domain: &'a DomainName,
-    pub(super) node_kind: ModelKind,
-    pub(super) processor: &'a ModelName,
+struct WasmCallbackReporting<'a> {
+    runtime: &'a Runtime,
+    domain: &'a DomainName,
+    node_kind: ModelKind,
+    processor: &'a ModelName,
     /// The domain's routing, whose processor's own error arms handle a failed callback's inputs.
-    pub(super) routing: Option<&'a DomainRoutingSnapshot>,
+    routing: Option<&'a DomainRoutingSnapshot>,
     /// The branch the callback ran in, which each failed input keeps.
-    pub(super) key: &'a Option<BranchKey>,
-    pub(super) execution_now: Timestamp,
+    key: &'a Option<BranchKey>,
+    execution_now: Timestamp,
 }
 
-impl WasmCallbackReporting<'_> {
-    /// Offers the failure of a callback that reported lineage for none of the inputs the branch
-    /// holds to the processor's own error arms, once for each of those inputs, with the input as
-    /// the arms' `input`. What an arm grants each input is held back until the checkpoint that
-    /// completes the callback.
-    pub(super) async fn fail_held_inputs<C: error_stack::Context>(
+impl<'a> WasmCallbackReporting<'a> {
+    fn of(
+        branch: &'a BranchRuntime,
+        node_kind: ModelKind,
+        processor: &'a ModelName,
+        execution_now: Timestamp,
+    ) -> Self {
+        Self {
+            runtime: &branch.runtime,
+            domain: &branch.domain,
+            node_kind,
+            processor,
+            routing: branch.routing_snapshot.as_deref(),
+            key: &branch.key,
+            execution_now,
+        }
+    }
+
+    /// Offers the failure of a callback that decided none of the inputs the branch holds to the
+    /// processor's own error arms, once for each of those inputs, with the input as the arms'
+    /// `input`. No save follows a failed callback, so what an arm grants an input holds at once.
+    async fn fail_held_inputs<C: error_stack::Context>(
         self,
         ack_map: &mut WasmAckMap,
-        holds: &mut WasmCheckpointHolds,
         class: MessageErrorClass,
         error: &Report<C>,
     ) {
@@ -90,7 +107,6 @@ impl WasmCallbackReporting<'_> {
         let reason = format!("{error:#}");
         for context in held.into_values() {
             nervix_primitives::task::consume_budget().await;
-            holds.hold(&context.acks);
             let WasmAckContext {
                 acks,
                 metadata,
@@ -132,193 +148,234 @@ impl WasmCallbackReporting<'_> {
         }
     }
 
-    /// Report a guest callback that failed and offer its failure to the processor's own error
-    /// arms for every input the branch holds.
-    ///
-    /// A callback that exhausted an execution limit leaves the guest's store unusable, so the
-    /// instance is discarded and the next work recreates it from the committed checkpoint.
-    pub(super) async fn fail_callback(
+    /// Reports a failure after the callback decided its inputs, and negatively acknowledges every
+    /// input it decided and every input its guest still buffered.
+    fn refuse_inputs(
         self,
-        failure: Report<nervix_wasm::WasmGuestError>,
-        instance: &mut Option<Box<WasmLiveInstance>>,
+        holds: &WasmCallbackHolds,
         ack_map: &mut WasmAckMap,
-        holds: &mut WasmCheckpointHolds,
+        failure: &Report<WasmInstanceError>,
     ) {
-        let resource_limit_exceeded = failure.is_resource_limit_exceeded();
-        let module = &instance
-            .as_ref()
-            .verified("a guest callback only runs on a branch that holds an instance")
-            .module;
-        let reported = module.guest_failure(failure, None);
-        // A guest that exhausted MAX FUEL, MAX MEMORY or MAX TABLE ELEMENTS ran into a declared
-        // limit; any other failed callback, a trap among them, is the guest breaking its contract.
-        let class = if resource_limit_exceeded {
-            MessageErrorClass::LIMIT
-        } else {
-            MessageErrorClass::INTERNAL
-        };
-        self.fail_held_inputs(ack_map, holds, class, &reported)
-            .await;
-        if resource_limit_exceeded {
-            *instance = None;
-        }
+        let buffered = std::mem::take(ack_map);
+        let refused = holds
+            .acks()
+            .chain(buffered.values().map(|context| &context.acks));
+        self.runtime.handle_internal_processor_error_for_acks(
+            self.domain,
+            self.node_kind,
+            self.processor,
+            refused,
+            failure,
+        );
     }
+}
 
-    /// Complete a guest callback: checkpoint the guest instance it leaves behind, and release the
-    /// acknowledgements the callback decided once that checkpoint reached its boundary.
+/// One guest callback that returned, with everything completing it takes.
+pub(super) struct WasmCallbackCompletion<'a> {
+    pub(super) branch: &'a mut BranchRuntime,
+    pub(super) node_kind: ModelKind,
+    pub(super) processor: &'a ModelName,
+    pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
+    pub(super) input_schema: &'a Arc<CompiledSchema>,
+    pub(super) output_schemas: &'a [(RelayName, Arc<CompiledSchema>)],
+    pub(super) replicated_state: &'a ReplicatedWasmProcessorState,
+    pub(super) callback: WasmCallbackOutput,
+    /// Where the rows the guest builds without carrying any input start their roots.
+    pub(super) result_roots: &'a NewRowRoots,
+    pub(super) execution_now: Timestamp,
+}
+
+impl WasmCallbackCompletion<'_> {
+    /// Complete the callback that returned `returned`: dispatch the output it emitted, save the
+    /// guest's state in memory, and then release the acknowledgements the callback decided. The
+    /// copies on the disk and on the replicas follow on their own, so nothing here waits for one.
     ///
-    /// A callback that leaves no instance behind added nothing to guest state that the committed
-    /// checkpoint lacks, so its decisions are released at once. A checkpoint that fails leaves the
-    /// previous committed checkpoint in place and ends the instance, whose state nothing committed:
-    /// every acknowledgement the callback decided, and every input the instance still buffers, is
-    /// negatively acknowledged, and the next work for the branch recreates the guest from the
-    /// committed checkpoint.
+    /// The branch gets its instance back only once all of that succeeded. A callback that failed,
+    /// emitted output the host refuses, or left a guest that cannot save leaves its instance
+    /// discarded and its state unsaved, so the next work recreates the guest from the newest save
+    /// and nothing an answered input did is undone. A failed callback decided no input, so each
+    /// input the branch holds goes to the processor's own error arms. A guest that cannot save
+    /// already decided its inputs, and all of them are negatively acknowledged.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(reason = "the bounded guest checkpoint executor owns its generic effects")
+        nervix::dispatch(reason = "the bounded guest save owns its generic effects")
     )]
-    pub(super) async fn complete_callback(
+    pub(super) async fn complete(
         self,
-        ack_timing: &SharedRemoteAckTiming,
-        replicated_state: &ReplicatedWasmProcessorState,
+        returned: Result<Vec<nervix_wasm::WasmEnvelope>, Report<nervix_wasm::WasmGuestError>>,
         instance: &mut Option<Box<WasmLiveInstance>>,
         ack_map: &mut WasmAckMap,
-        holds: WasmCheckpointHolds,
-        execution_now: Timestamp,
     ) {
-        let Some(live) = instance.as_mut() else {
-            holds.release();
-            return;
+        let Self {
+            branch,
+            node_kind,
+            processor,
+            output_routes,
+            input_schema,
+            output_schemas,
+            replicated_state,
+            callback,
+            result_roots,
+            execution_now,
+        } = self;
+        let mut live = instance
+            .take()
+            .verified("a guest callback only runs on a branch that holds an instance");
+        let outputs = match returned {
+            Ok(outputs) => outputs,
+            Err(failure) => {
+                // A guest that exhausted MAX FUEL, MAX MEMORY or MAX TABLE ELEMENTS ran into a
+                // declared limit; any other failed callback, a trap among them, is the guest
+                // breaking its contract.
+                let class = if failure.is_resource_limit_exceeded() {
+                    MessageErrorClass::LIMIT
+                } else {
+                    MessageErrorClass::INTERNAL
+                };
+                let failure = live.module.guest_failure(failure, None);
+                // The guest's memory is free for other work while the arms dispatch.
+                drop(live);
+                WasmCallbackReporting::of(branch, node_kind, processor, execution_now)
+                    .fail_held_inputs(ack_map, class, &failure)
+                    .await;
+                return;
+            }
         };
-        let checkpoint = ack_timing
+        let key = branch.key.clone();
+        let mut holds = WasmCallbackHolds::default();
+        let dispatched = dispatch_wasm_output_envelopes(
+            WasmOutputContext {
+                branch: &mut *branch,
+                node_kind,
+                processor,
+                output_routes,
+                input_schema,
+                output_schemas,
+                key: &key,
+                module: &live.module,
+                callback,
+                result_roots,
+                execution_now,
+            },
+            outputs,
+            ack_map,
+            &mut holds,
+        )
+        .await;
+        let reporting = WasmCallbackReporting::of(branch, node_kind, processor, execution_now);
+        match dispatched {
+            WasmOutputDispatch::Dispatched => {}
+            WasmOutputDispatch::Refused(failure) => {
+                drop(live);
+                // Output the guest is not allowed to produce is the guest breaking its contract.
+                reporting
+                    .fail_held_inputs(ack_map, MessageErrorClass::INTERNAL, &failure)
+                    .await;
+                return;
+            }
+            WasmOutputDispatch::CutShort(failure) => {
+                reporting.refuse_inputs(&holds, ack_map, &failure);
+                return;
+            }
+        }
+        let saved = branch
+            .remote_ack_timing
             .keep_alive_while(
                 &holds,
-                checkpoint_wasm_instance(self.runtime, replicated_state, live, execution_now),
+                save_wasm_callback(branch, replicated_state, &mut live, execution_now),
             )
             .await;
-        match checkpoint {
-            Ok(()) => holds.release(),
-            Err(failure) => {
-                let buffered = std::mem::take(ack_map);
-                let withheld = holds
-                    .acks()
-                    .chain(buffered.values().map(|context| &context.acks));
-                self.runtime.handle_internal_processor_error_for_acks(
-                    self.domain,
-                    self.node_kind,
-                    self.processor,
-                    withheld,
-                    &failure,
-                );
-                *instance = None;
+        match saved {
+            Ok(()) => {
+                *instance = Some(live);
+                holds.release();
             }
+            Err(failure) => reporting.refuse_inputs(&holds, ack_map, &failure),
         }
     }
 }
 
-/// Checkpoint the state of `live` and wait until the checkpoint reached its boundary.
+/// Save the guest a callback leaves behind in `live`, for which the callback's acknowledgements
+/// wait.
 ///
-/// The checkpoint is refused before the guest is asked to save when this node no longer holds the
-/// state's lifetime or ownership. Every failure leaves the committed checkpoint where it was and
-/// records the failure in the branch's checkpoint progress.
-pub(super) async fn checkpoint_wasm_instance(
+/// The guest is not asked to save once a change on this node has told the unit that another node
+/// went on from an earlier copy of its state. The state's assignment still names this node then,
+/// and does so until the unit ends. A save would confirm the callback's rows into a state nobody
+/// goes on from. What the guest made of them is on its way already, so a row that nobody sends
+/// again still leaves its result.
+async fn save_wasm_callback(
+    branch: &BranchRuntime,
+    state: &ReplicatedWasmProcessorState,
+    live: &mut WasmLiveInstance,
+    execution_now: Timestamp,
+) -> error_stack::Result<(), WasmInstanceError> {
+    if branch.leaves_state_behind() {
+        state.record_failed_save();
+        let left_behind = Report::new(StateReplicationError::Superseded {
+            placement: state.placement().clone(),
+        });
+        return Err(live.module.authority_failure(left_behind));
+    }
+    save_wasm_instance(&branch.runtime, state, live, execution_now).await
+}
+
+/// Make the state of `live` the branch's newest save.
+///
+/// The guest is not asked to save once this node no longer holds the lifetime or the ownership of
+/// the state. A failure leaves the newest save where it was, and the branch's inspection shows it
+/// until the next save.
+///
+/// The rows of the callback the save follows are on their way already. A quiesced backup's cut
+/// taken between the two would archive those rows where they arrived beside the guest from before it
+/// emitted them, and the restored guest would emit them again. So the save registers with the cut
+/// before the guest is asked for it, and a cut waits for a guest that is saving.
+///
+/// A save that has not registered when a cut asks for its instant waits until the cut has ended.
+/// The cut has read the windows by then, so a result one of them hands on since is still among its
+/// archived rows, and a guest archived with it would count it again after a restore.
+async fn save_wasm_instance(
     runtime: &Runtime,
     state: &ReplicatedWasmProcessorState,
     live: &mut WasmLiveInstance,
     execution_now: Timestamp,
 ) -> error_stack::Result<(), WasmInstanceError> {
-    let _publication = runtime.backup_publication(&state.placement.domain);
-    #[cfg(feature = "testing")]
-    hold_checkpoint_at(runtime, state, crate::WasmCheckpointWindow::BeforeCapture).await;
-    let boundary = match runtime.wasm_checkpoint_boundary(state) {
-        Ok(boundary) => boundary,
-        Err(error) => {
-            state.record_failed();
-            return Err(live.module.authority_failure(error));
-        }
-    };
-    let saved = live
+    let _publication = runtime
+        .backup_publication_after_cuts(&state.placement().domain)
+        .await;
+    if let Err(error) = runtime.check_wasm_state_authority(state) {
+        state.record_failed_save();
+        return Err(live.module.authority_failure(error));
+    }
+    let returned = live
         .guest
         .save_state_in_context(nervix_wasm::WasmExecutionContext::new(execution_now))
         .await;
-    let bytes = match saved {
+    let bytes = match returned {
         Ok(bytes) => bytes,
         Err(error) => {
-            state.record_failed();
+            state.record_failed_save();
             return Err(live.module.guest_failure(error, None));
         }
     };
-    let captured = state.capture(bytes, boundary);
-    let revision = captured.revision();
-    #[cfg(feature = "testing")]
-    hold_checkpoint_at(runtime, state, crate::WasmCheckpointWindow::AfterCapture).await;
-    let durable = match runtime.persist_wasm_checkpoint(state, captured).await {
-        Ok(durable) => durable,
-        Err(error) => {
-            state.record_failed();
-            return Err(live.module.persistence_failure(error, revision));
-        }
-    };
-    #[cfg(feature = "testing")]
-    hold_checkpoint_at(
-        runtime,
-        state,
-        crate::WasmCheckpointWindow::AfterLocalDurability,
-    )
-    .await;
-    let completed = match runtime.confirm_wasm_checkpoint(state, durable).await {
-        Ok(completed) => completed,
-        Err(error) => {
-            state.record_failed();
-            return Err(live.module.persistence_failure(error, revision));
-        }
-    };
-    #[cfg(feature = "testing")]
-    hold_checkpoint_at(
-        runtime,
-        state,
-        crate::WasmCheckpointWindow::BeforeAcknowledgement,
-    )
-    .await;
-    state.commit(completed);
+    state.save(bytes);
     Ok(())
 }
 
-/// Hold this checkpoint at `window` while a scenario has armed it, so the scenario can end the node
-/// with the checkpoint exactly that far.
-#[cfg(feature = "testing")]
-async fn hold_checkpoint_at(
-    runtime: &Runtime,
-    state: &ReplicatedWasmProcessorState,
-    window: crate::WasmCheckpointWindow,
-) {
-    runtime
-        .inner
-        .fault_injection
-        .pause_wasm_checkpoint_if_armed(
-            &state.placement.domain,
-            &state.placement.identifier,
-            window,
-        )
-        .await;
-}
-
-/// Checkpoint the guest state an ownership handoff transfers, and wait until it reached its
-/// boundary.
+/// Save the guest state an ownership handoff transfers.
 ///
-/// The instance is kept whatever happens. No callback runs between the branch's last committed
-/// checkpoint and this one, so the instance holds exactly the committed state, and the handoff
-/// that asked for the checkpoint decides what becomes of the branch.
-pub(super) async fn checkpoint_wasm_guest_state(
+/// The instance is kept whatever happens. Only a flush that emitted nothing ran since the branch's
+/// newest save, so the instance decided no input the save lacks, and the handoff that asked for
+/// this one decides what becomes of the branch.
+pub(super) async fn save_wasm_guest_for_handoff(
     runtime: &Runtime,
     processor: &ModelName,
     replicated_state: &ReplicatedWasmProcessorState,
     live: &mut WasmLiveInstance,
     execution_now: Timestamp,
 ) -> OwnershipHandoffResult<()> {
-    checkpoint_wasm_instance(runtime, replicated_state, live, execution_now)
+    save_wasm_instance(runtime, replicated_state, live, execution_now)
         .await
-        .change_context_lazy(|| OwnershipHandoffError::WasmCheckpoint {
+        .change_context_lazy(|| OwnershipHandoffError::WasmSave {
             processor: processor.clone(),
         })
 }
@@ -368,14 +425,14 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_held_input_resolves_only_once_its_hold_is_released() {
         let (acks, completion) = AckSet::root();
-        let mut holds = WasmCheckpointHolds::default();
+        let mut holds = WasmCallbackHolds::default();
         holds.hold(&acks);
         acks.ack_success();
         let completion = nervix_primitives::task::spawn(completion.wait());
         nervix_primitives::task::yield_now().await;
         assert!(
             !completion.is_finished(),
-            "an input must not be acknowledged before the checkpoint that covers it completes"
+            "an input must not be acknowledged before the guest's state is saved after it"
         );
 
         holds.release();
@@ -386,34 +443,33 @@ mod tests {
         assert_eq!(outcome, AckOutcome::Ack);
     }
 
-    /// A checkpoint still under way reports the inputs it holds alive to their ingestor, so the
+    /// A guest that is still saving reports the inputs it decided alive to their ingestor, so the
     /// ingestor's `ACK TIMEOUT` does not send them again, and leaves them unresolved until it ends.
     #[nervix_primitives::test]
-    async fn a_checkpoint_under_way_keeps_its_held_inputs_alive() {
+    async fn a_guest_that_is_saving_keeps_its_held_inputs_alive() {
         let (acks, mut completion) = AckSet::root();
-        let mut holds = WasmCheckpointHolds::default();
+        let mut holds = WasmCallbackHolds::default();
         holds.hold(&acks);
         acks.ack_success();
-        let (finish_checkpoint, checkpoint_finished) =
-            nervix_primitives::sync::oneshot::channel::<()>();
+        let (finish_save, save_finished) = nervix_primitives::sync::oneshot::channel::<()>();
 
         {
             let timing = SharedRemoteAckTiming::default();
-            let checkpoint = timing.keep_alive_while(&holds, checkpoint_finished);
-            let mut checkpoint = std::pin::pin!(checkpoint);
+            let saving = timing.keep_alive_while(&holds, save_finished);
+            let mut saving = std::pin::pin!(saving);
             let progress = nervix_primitives::select! {
                 biased;
-                _ = &mut checkpoint => panic!("the checkpoint has not finished"),
+                _ = &mut saving => panic!("the save has not finished"),
                 progress = completion.wait_for_progress() => progress,
             };
             assert_eq!(progress, AckProgress::Alive);
 
-            finish_checkpoint
+            finish_save
                 .send(())
-                .assured("the checkpoint future is still awaited above");
-            checkpoint
+                .assured("the save's future is still awaited above");
+            saving
                 .await
-                .assured("the checkpoint finished through its sender above");
+                .assured("the save finished through its sender above");
         }
         holds.release();
         let outcome = timeout(Duration::from_secs(1), completion.wait())
@@ -422,23 +478,23 @@ mod tests {
         assert_eq!(outcome, AckOutcome::Ack);
     }
 
-    /// Withholding a hold negatively acknowledges the input even after its deliveries succeeded.
+    /// Refusing a held input negatively acknowledges it even after its deliveries succeeded.
     #[nervix_primitives::test]
-    async fn a_withheld_input_is_negatively_acknowledged() {
+    async fn a_refused_held_input_is_negatively_acknowledged() {
         let (acks, completion) = AckSet::root();
-        let mut holds = WasmCheckpointHolds::default();
+        let mut holds = WasmCallbackHolds::default();
         holds.hold(&acks);
         acks.ack_success();
         for held in holds.acks() {
-            held.no_ack("the checkpoint did not reach its boundary");
+            held.no_ack("the guest could not save its state");
         }
 
         let outcome = timeout(Duration::from_secs(1), completion.wait())
             .await
-            .expect("a withheld input resolves at once");
+            .expect("a refused input resolves at once");
         assert_eq!(
             outcome,
-            AckOutcome::NoAck("the checkpoint did not reach its boundary".to_string())
+            AckOutcome::NoAck("the guest could not save its state".to_string())
         );
     }
 }

@@ -43,7 +43,11 @@ use nervix_dns::{DnsConfiguration, NameServers};
 use nervix_models::{DomainName, ResourceName, ResourceUploadIdentity};
 use nervix_primitives::{
     net::{TcpListener, TcpStream},
-    sync::{CancellationToken, watch},
+    sync::{
+        CancellationToken,
+        atomic::{AtomicU32, Ordering},
+        watch,
+    },
     task::AbortOnDropHandle,
     time::{sleep, timeout},
 };
@@ -68,7 +72,7 @@ use super::{
     node_startup::{NODE_START_ATTEMPTS, StartupPorts},
     phase_deadline::PhaseDeadline,
     port_pool::{next_port, next_ports, release_test_ports},
-    process_observation::ProcessObservation,
+    process_observation::{PipeWait, ProcessObservation},
     process_program::{SERVER_PROGRAM, scenario_executable, server_command},
     process_report::reported_context,
     server_executable::{PreparedExecutable, ServerExecutable},
@@ -80,6 +84,9 @@ use super::{
 
 /// The identity the process runs as and its certificate names. Each process forms its own
 /// single-node cluster, so one identity serves every process.
+/// The private marker through which a scenario arms one injected node-owned file fault.
+const NODE_FILE_FAULT_TRIGGER: &str = "fail-node-file";
+
 const CLUSTER_ID: &str = "cucumber";
 const NODE_ID: &str = "node-1";
 /// How long one launch has, from its start until the process accepts commands. Reading the
@@ -96,6 +103,9 @@ const _: () = assert!(
 /// many scenarios at once.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(120);
 const LOG_TIMEOUT: Duration = Duration::from_secs(60);
+/// The file, in a process's private directory, whose presence when the process starts holds its
+/// first registry view build.
+const REGISTRY_VIEW_BUILD_HOLD_TRIGGER: &str = "hold-registry-view-build";
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const LOG_TAIL_LINES: usize = 80;
 const HELD_UPLOAD_IDENTITY: &str = "held-upload";
@@ -174,6 +184,19 @@ pub(crate) enum ServerProcessOption {
     StateSnapshotInterval(Duration),
     /// `--shutdown-timeout`.
     ShutdownTimeout(Duration),
+    /// Arm both service-ending controls at separate paths in each child process's private directory.
+    FatalShutdownTriggers,
+    /// Arm the native panic controls: each child process watches its private directory for the
+    /// owner a scenario asks to panic.
+    NativePanicTriggers,
+    /// Let a scenario fail `operation`, a local database operation named
+    /// `<database>:<store>:<operation>`, once in the process it chooses, and break a flush of that
+    /// process's node database in the background. Both wait for their trigger in the process's
+    /// private directory.
+    LocalDatabaseFailures { operation: Option<String> },
+    /// Arm, in each child process's private directory, the trigger whose file holds the first
+    /// registry view build of the next start between two domains.
+    RegistryViewBuildHold,
     /// The first bootstrap's `--transaction-idle-timeout` seed.
     TransactionIdleTimeout(Duration),
     /// The first bootstrap's `--transaction-tombstone-retention` seed.
@@ -187,6 +210,14 @@ pub(crate) enum ServerProcessOption {
     /// `--client-session-grpc-server-transport-mode https`, with the session listener on the port
     /// a plaintext one would use. The development certificate is trusted by the suite's clients.
     GrpcTls,
+    /// `--client-session-grpc-server-transport-mode https` with a certificate the process's own
+    /// interconnect authority issues into its root, which a scenario can renew while the process
+    /// runs. The fixture's own clients trust that authority.
+    RenewableGrpcTls,
+    /// `--web-console-https-listen-addr` on `port`, with a certificate the process's own
+    /// interconnect authority issues into its root, which a scenario can renew while the process
+    /// runs.
+    RenewableWebConsoleTls { port: u16 },
     /// Nothing in the environment turns ONNX Runtime's telemetry off, so only the server itself
     /// can: every variable with which the library turns it off on its own is removed. The library
     /// keeps any telemetry state in the process's own cache directory,
@@ -228,6 +259,10 @@ pub(crate) enum TraceCollectorEndpoint {
     /// `NERVIX_NODE_TRACE_EXPORT_OTLP_ENDPOINT`, the option's environment twin.
     EnvironmentTwin(String),
 }
+
+/// The private trigger files of [`ServerProcessOption::LocalDatabaseFailures`].
+const LOCAL_DATABASE_TRIGGER: &str = "fail-local-database";
+const LOCAL_DATABASE_BACKGROUND_TRIGGER: &str = "fail-local-database-background";
 
 /// The option that provisions the default user's initial password, which the fixture writes
 /// unless a scenario writes it itself.
@@ -299,6 +334,48 @@ impl ServerProcessOption {
                     .arg("--shutdown-timeout")
                     .arg(humantime::format_duration(*timeout).to_string());
             }
+            Self::FatalShutdownTriggers => {
+                command
+                    .env(
+                        "NERVIX_TEST_FATAL_LISTENER_TRIGGER",
+                        root.join("end-test-listener"),
+                    )
+                    .env(
+                        "NERVIX_TEST_FATAL_GOSSIP_TRIGGER",
+                        root.join("end-test-gossip"),
+                    )
+                    .env(
+                        "NERVIX_TEST_FATAL_IMMEDIATE_TRIGGER",
+                        root.join("fail-test-generator"),
+                    )
+                    .env(
+                        "NERVIX_TEST_NODE_FILE_FAULT_TRIGGER",
+                        root.join(NODE_FILE_FAULT_TRIGGER),
+                    );
+            }
+            Self::NativePanicTriggers => {
+                command.env("NERVIX_TEST_PANIC_TRIGGERS", root);
+            }
+            Self::LocalDatabaseFailures { operation } => {
+                if let Some(operation) = operation {
+                    command.env("NERVIX_TEST_LOCAL_DATABASE_FAILURE", operation);
+                }
+                command
+                    .env(
+                        "NERVIX_TEST_LOCAL_DATABASE_TRIGGER",
+                        root.join(LOCAL_DATABASE_TRIGGER),
+                    )
+                    .env(
+                        "NERVIX_TEST_LOCAL_DATABASE_BACKGROUND_TRIGGER",
+                        root.join(LOCAL_DATABASE_BACKGROUND_TRIGGER),
+                    );
+            }
+            Self::RegistryViewBuildHold => {
+                command.env(
+                    "NERVIX_TEST_REGISTRY_VIEW_BUILD_HOLD",
+                    root.join(REGISTRY_VIEW_BUILD_HOLD_TRIGGER),
+                );
+            }
             Self::TransactionIdleTimeout(timeout) => {
                 command
                     .arg("--transaction-idle-timeout")
@@ -329,6 +406,30 @@ impl ServerProcessOption {
                     .arg("--client-session-grpc-server-tls-key")
                     .arg(tls_directory.join("node-key.pem"));
             }
+            Self::RenewableGrpcTls => {
+                let files = ListenerTlsFiles::under(root, CLIENT_SESSION_TLS_DIRECTORY);
+                command
+                    .arg("--client-session-grpc-server-transport-mode")
+                    .arg("https")
+                    .arg("--client-session-grpc-server-https-listen-addr")
+                    .arg(loopback(grpc_port))
+                    .arg("--client-session-grpc-server-https-advertise-addr")
+                    .arg(loopback(grpc_port))
+                    .arg("--client-session-grpc-server-tls-cert")
+                    .arg(files.certificate)
+                    .arg("--client-session-grpc-server-tls-key")
+                    .arg(files.private_key);
+            }
+            Self::RenewableWebConsoleTls { port } => {
+                let files = ListenerTlsFiles::under(root, WEB_CONSOLE_TLS_DIRECTORY);
+                command
+                    .arg("--web-console-https-listen-addr")
+                    .arg(loopback(*port))
+                    .arg("--web-console-tls-cert")
+                    .arg(files.certificate)
+                    .arg("--web-console-tls-key")
+                    .arg(files.private_key);
+            }
             Self::OnnxRuntimeTelemetryLeftToServer => {
                 for variable in ONNX_RUNTIME_TELEMETRY_SWITCHES {
                     command.env_remove(variable);
@@ -350,10 +451,30 @@ enum GrpcTransport {
 }
 
 impl GrpcTransport {
-    /// The transport `options` select, generating the development certificate when it is TLS.
-    /// The options are the handful one scenario passes, so finding the one that selects TLS reads
-    /// each of them once.
-    fn of(options: &[ServerProcessOption]) -> io::Result<Self> {
+    /// The transport `options` select, generating the development certificate when it is TLS, or
+    /// issuing the session certificate from `certificate_authority` into `root` when it is the
+    /// renewable one. The options are the handful one scenario passes, so finding the one that
+    /// selects TLS reads each of them once.
+    fn of(
+        options: &[ServerProcessOption],
+        certificate_authority: &InterconnectTestCa,
+        node_id: &str,
+        root: &Path,
+    ) -> io::Result<Self> {
+        let renewable = options
+            .iter()
+            .any(|option| matches!(option, ServerProcessOption::RenewableGrpcTls));
+        if renewable {
+            ListenerTlsFiles::issue(
+                certificate_authority,
+                node_id,
+                root,
+                CLIENT_SESSION_TLS_DIRECTORY,
+            )?;
+            return Ok(Self::Tls {
+                authority: certificate_authority.path.clone(),
+            });
+        }
         let tls = options
             .iter()
             .any(|option| matches!(option, ServerProcessOption::GrpcTls));
@@ -363,6 +484,86 @@ impl GrpcTransport {
         let authority = dev_tls_ca_path()?;
         Ok(Self::Tls { authority })
     }
+}
+
+/// The directory under a process's root that holds its renewable session certificate.
+const CLIENT_SESSION_TLS_DIRECTORY: &str = "client-session-tls";
+
+/// The directory under a process's root that holds its renewable web console certificate.
+const WEB_CONSOLE_TLS_DIRECTORY: &str = "web-console-tls";
+
+/// Where a process with a renewable listener certificate reads it.
+struct ListenerTlsFiles {
+    certificate: PathBuf,
+    private_key: PathBuf,
+}
+
+impl ListenerTlsFiles {
+    /// The files in `directory` under `root`, where [`Self::issue`] wrote them.
+    fn under(root: &Path, directory: &str) -> Self {
+        let directory = root.join(directory);
+        Self {
+            certificate: directory.join("interconnect.pem"),
+            private_key: directory.join("interconnect-key.pem"),
+        }
+    }
+
+    /// Issues a certificate for the node from `authority` into `directory` under `root`.
+    fn issue(
+        authority: &InterconnectTestCa,
+        node_id: &str,
+        root: &Path,
+        directory: &str,
+    ) -> io::Result<()> {
+        let issued_into = root.join(directory);
+        std::fs::create_dir_all(&issued_into)?;
+        let (certificate, private_key) = authority.issue_node_with_identity(
+            CLUSTER_ID,
+            node_id,
+            TestCertificateValidity::Current,
+            &issued_into,
+        )?;
+        let expected = Self::under(root, directory);
+        if certificate != expected.certificate || private_key != expected.private_key {
+            return Err(io::Error::other(
+                "the authority wrote the listener certificate under names the fixture does not \
+                 read",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Where a renewal writes, and what it issues.
+struct RenewalTarget<'files> {
+    node_id: &'files str,
+    certificate: &'files Path,
+    private_key: &'files Path,
+    staging: &'files Path,
+    validity: TestCertificateValidity,
+}
+
+/// Issues a new certificate and key for the target's node from `authority` and moves them over
+/// its `certificate` and `private_key`, each by one rename, so a reader never sees a file half
+/// written. Returns the new leaf certificate.
+fn renew_certificate(
+    authority: &InterconnectTestCa,
+    target: RenewalTarget<'_>,
+) -> io::Result<rustls_pki_types::CertificateDer<'static>> {
+    let RenewalTarget {
+        node_id,
+        certificate,
+        private_key,
+        staging,
+        validity,
+    } = target;
+    std::fs::create_dir_all(staging)?;
+    let (issued_certificate, issued_key) =
+        authority.issue_node_with_identity(CLUSTER_ID, node_id, validity, staging)?;
+    let leaf = super::presented_certificate::leaf_of_file(&issued_certificate)?;
+    std::fs::rename(&issued_certificate, certificate)?;
+    std::fs::rename(&issued_key, private_key)?;
+    Ok(leaf)
 }
 
 /// How far a held upload has gone when its client stops making progress.
@@ -751,6 +952,13 @@ pub(crate) struct ServerProcess {
     startup: LaunchStartup,
     /// Byte offset where the current process launch began in the shared append-only log.
     log_start: u64,
+    /// The authority that issued the process's interconnect certificate, kept for a process the
+    /// fixture started alone so a scenario can renew its certificates. A cluster member's is the
+    /// cluster's.
+    interconnect_authority: Option<InterconnectTestCa>,
+    /// How many times a scenario renewed one of the process's certificates, which names the
+    /// directory each renewal is staged in.
+    renewals: AtomicU32,
     root: TempDir,
 }
 
@@ -781,7 +989,7 @@ impl ServerProcess {
             .prefix("nervix-server-process-")
             .tempdir()?;
         let certificate_authority = InterconnectTestCa::new(&root)?;
-        Self::start_cluster_member(
+        let mut process = Self::start_cluster_member(
             root,
             &certificate_authority,
             NODE_ID,
@@ -790,7 +998,9 @@ impl ServerProcess {
             options,
             held,
         )
-        .await
+        .await?;
+        process.interconnect_authority = Some(certificate_authority);
+        Ok(process)
     }
 
     /// Starts one independently persisted member under a shared cluster certificate authority.
@@ -821,7 +1031,19 @@ impl ServerProcess {
             }
             None => None,
         };
-        let grpc_transport = GrpcTransport::of(options)?;
+        let grpc_transport =
+            GrpcTransport::of(options, certificate_authority, node_id, root.path())?;
+        let web_console_tls = options
+            .iter()
+            .any(|option| matches!(option, ServerProcessOption::RenewableWebConsoleTls { .. }));
+        if web_console_tls {
+            ListenerTlsFiles::issue(
+                certificate_authority,
+                node_id,
+                root.path(),
+                WEB_CONSOLE_TLS_DIRECTORY,
+            )?;
+        }
         let configuration = ServerProcessConfiguration {
             launch,
             options: options.to_vec(),
@@ -845,6 +1067,8 @@ impl ServerProcess {
             configuration,
             startup: LaunchStartup::first(deadline, launched.executable),
             log_start: 0,
+            interconnect_authority: None,
+            renewals: AtomicU32::new(0),
             root,
         })
     }
@@ -1142,8 +1366,173 @@ impl ServerProcess {
         run_command_via_client(&self.grpc_uri(), domain, commands).await
     }
 
+    /// Opens a session on the process, trusting the authority its session listener presents a
+    /// certificate of.
     pub(crate) async fn open_session(&self, domain: &str) -> io::Result<TestSession> {
-        open_raw_session(&self.grpc_uri(), domain).await
+        let GrpcTransport::Tls { authority } = &self.configuration.grpc_transport else {
+            return open_raw_session(&self.grpc_uri(), domain).await;
+        };
+        let authority = std::fs::read(authority)?;
+        let channel = tonic::transport::Endpoint::from_shared(self.grpc_uri())
+            .map_err(io::Error::other)?
+            .tls_config(
+                tonic::transport::ClientTlsConfig::new()
+                    .ca_certificate(tonic::transport::Certificate::from_pem(authority)),
+            )
+            .map_err(io::Error::other)?
+            .connect()
+            .await
+            .map_err(io::Error::other)?;
+        super::raw_session::open_session_on_channel(channel, domain, &test_basic_authorization())
+            .await?
+            .map_err(|status| io::Error::other(*status))
+    }
+
+    /// The authority that issued the process's certificates, for a process the fixture started
+    /// alone.
+    pub(crate) fn interconnect_authority(&self) -> io::Result<&InterconnectTestCa> {
+        self.interconnect_authority.as_ref().ok_or_else(|| {
+            io::Error::other("a cluster member's authority is its cluster's, not its own")
+        })
+    }
+
+    /// Renews the node's interconnect certificate and key from `authority`, replacing the files it
+    /// reads. Returns the new leaf certificate; the node reads it once asked to reload its files.
+    pub(crate) fn renew_interconnect_certificate(
+        &self,
+        authority: &InterconnectTestCa,
+    ) -> io::Result<rustls_pki_types::CertificateDer<'static>> {
+        self.renew_interconnect_certificate_valid(authority, TestCertificateValidity::Current)
+    }
+
+    /// Renews the node's interconnect certificate and key from `authority` with a certificate
+    /// that expires at `expiry`, replacing the files it reads. Returns the new leaf certificate.
+    pub(crate) fn renew_interconnect_certificate_expiring(
+        &self,
+        authority: &InterconnectTestCa,
+        expiry: std::time::SystemTime,
+    ) -> io::Result<rustls_pki_types::CertificateDer<'static>> {
+        self.renew_interconnect_certificate_valid(
+            authority,
+            TestCertificateValidity::ExpiresAt(expiry),
+        )
+    }
+
+    fn renew_interconnect_certificate_valid(
+        &self,
+        authority: &InterconnectTestCa,
+        validity: TestCertificateValidity,
+    ) -> io::Result<rustls_pki_types::CertificateDer<'static>> {
+        let staging = self.next_renewal_directory();
+        renew_certificate(
+            authority,
+            RenewalTarget {
+                node_id: &self.configuration.node_id,
+                certificate: &self.configuration.certificate,
+                private_key: &self.configuration.private_key,
+                staging: &staging,
+                validity,
+            },
+        )
+    }
+
+    /// Renews the node's session certificate and key from `authority`, which issued its renewable
+    /// session certificate, replacing the files it reads. Returns the new leaf certificate.
+    pub(crate) fn renew_client_session_certificate(
+        &self,
+        authority: &InterconnectTestCa,
+    ) -> io::Result<rustls_pki_types::CertificateDer<'static>> {
+        let files = ListenerTlsFiles::under(self.root.path(), CLIENT_SESSION_TLS_DIRECTORY);
+        if !files.certificate.exists() {
+            return Err(io::Error::other(
+                "the process was not started with a renewable session certificate",
+            ));
+        }
+        let staging = self.next_renewal_directory();
+        renew_certificate(
+            authority,
+            RenewalTarget {
+                node_id: &self.configuration.node_id,
+                certificate: &files.certificate,
+                private_key: &files.private_key,
+                staging: &staging,
+                validity: TestCertificateValidity::Current,
+            },
+        )
+    }
+
+    /// Replaces the node's interconnect private key with `contents`, which need not be a key.
+    pub(crate) fn overwrite_interconnect_private_key(&self, contents: &[u8]) -> io::Result<()> {
+        std::fs::write(&self.configuration.private_key, contents)
+    }
+
+    /// Replaces the node's session private key with `contents`, which need not be a key.
+    pub(crate) fn overwrite_client_session_private_key(&self, contents: &[u8]) -> io::Result<()> {
+        std::fs::write(
+            ListenerTlsFiles::under(self.root.path(), CLIENT_SESSION_TLS_DIRECTORY).private_key,
+            contents,
+        )
+    }
+
+    /// The directory the fixture created for this process, which holds every file it gave the
+    /// process apart from storage key documents.
+    pub(crate) fn root(&self) -> &Path {
+        self.root.path()
+    }
+
+    fn next_renewal_directory(&self) -> PathBuf {
+        let renewal = self.renewals.fetch_add(1, Ordering::Relaxed);
+        self.root.path().join(format!("renewal-{renewal}"))
+    }
+
+    /// The address of the node's interconnect listener.
+    pub(crate) fn interconnect_address(&self) -> SocketAddr {
+        SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            self.configuration.ports.interconnect,
+        ))
+    }
+
+    /// The address of the node's session listener.
+    pub(crate) fn client_session_address(&self) -> SocketAddr {
+        SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, self.configuration.ports.grpc))
+    }
+
+    /// The address of the node's web console HTTPS listener, when it was started with one.
+    pub(crate) fn web_console_https_address(&self) -> io::Result<SocketAddr> {
+        for option in &self.configuration.options {
+            if let ServerProcessOption::RenewableWebConsoleTls { port } = option {
+                return Ok(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, *port)));
+            }
+        }
+        Err(io::Error::other(
+            "the process was not started with a web console HTTPS listener",
+        ))
+    }
+
+    /// Renews the node's web console certificate and key from `authority`, replacing the files
+    /// it reads. Returns the new leaf certificate; the node reads it once asked to reload its files.
+    pub(crate) fn renew_web_console_certificate(
+        &self,
+        authority: &InterconnectTestCa,
+    ) -> io::Result<rustls_pki_types::CertificateDer<'static>> {
+        let files = ListenerTlsFiles::under(self.root.path(), WEB_CONSOLE_TLS_DIRECTORY);
+        if !files.certificate.exists() {
+            return Err(io::Error::other(
+                "the process was not started with a renewable web console certificate",
+            ));
+        }
+        let staging = self.next_renewal_directory();
+        renew_certificate(
+            authority,
+            RenewalTarget {
+                node_id: &self.configuration.node_id,
+                certificate: &files.certificate,
+                private_key: &files.private_key,
+                staging: &staging,
+                validity: TestCertificateValidity::Current,
+            },
+        )
     }
 
     /// Posts `payload` to an HTTP endpoint the process serves for virtual host `host`, returning
@@ -1244,28 +1633,27 @@ impl ServerProcess {
     }
 
     /// Replaces the node's interconnect private key with a FIFO that nothing ever opens for
-    /// writing, at the path the node reads it from. The node rereads its interconnect TLS files on
-    /// its reload interval, and that read then waits in `open` for as long as the process lives,
-    /// as a read from storage that stopped answering would.
+    /// writing, at the path the node reads it from. The node's next file reload then waits in
+    /// `open` for as long as the process lives, as a read from storage that stopped answering
+    /// would.
     pub(crate) fn replace_interconnect_private_key_with_fifo(&self) -> io::Result<()> {
         let key = &self.configuration.private_key;
         std::fs::remove_file(key)?;
         nix::unistd::mkfifo(key, Mode::S_IRUSR | Mode::S_IWUSR).map_err(io::Error::from)
     }
 
-    /// Waits until a thread of the process waits to open a FIFO that nothing writes to, in the
-    /// kernel's `wait_for_partner`, for at most the log budget.
-    pub(crate) async fn wait_for_a_thread_opening_a_fifo(&self) -> io::Result<()> {
+    /// Waits until a pipe holds a thread of the process as `wait` says, for at most the log budget.
+    pub(crate) async fn wait_for_a_thread_held_by_a_pipe(&self, wait: PipeWait) -> io::Result<()> {
         let deadline = PhaseDeadline::after(LOG_TIMEOUT);
         loop {
             nervix_primitives::task::consume_budget().await;
             let observation = ProcessObservation::of(self.process_id()?).await;
-            if observation.threads_waiting_in("wait_for_partner") > 0 {
+            if observation.threads_waiting_in(wait) > 0 {
                 return Ok(());
             }
             if deadline.has_passed() {
                 return Err(io::Error::other(format!(
-                    "no thread of nervix-server waited to open a FIFO within {}\n{observation}\n{}",
+                    "no thread of nervix-server waited {wait} within {}\n{observation}\n{}",
                     humantime::format_duration(LOG_TIMEOUT),
                     self.log_tail()
                 )));
@@ -1282,6 +1670,87 @@ impl ServerProcess {
         };
         let pid = i32::try_from(pid).map_err(io::Error::other)?;
         kill(Pid::from_raw(pid), signal).map_err(io::Error::other)
+    }
+
+    /// Holds the first registry view build of this process's next start between two domains, once
+    /// the process was started with [`ServerProcessOption::RegistryViewBuildHold`]. The started
+    /// process uses the trigger up, so the start after it builds its view unheld.
+    pub(crate) fn hold_next_registry_view_build(&self) -> io::Result<()> {
+        std::fs::write(self.root.path().join(REGISTRY_VIEW_BUILD_HOLD_TRIGGER), b"")
+    }
+
+    pub(crate) fn trigger_fatal_service_exit(&self, service: &str) -> io::Result<()> {
+        let file = match service {
+            "public listener" => "end-test-listener",
+            "gossip service" => "end-test-gossip",
+            "secure generator" => "fail-test-generator",
+            _ => {
+                return Err(io::Error::other(format!(
+                    "unknown vital test service {service:?}"
+                )));
+            }
+        };
+        std::fs::write(self.root.path().join(file), b"")
+    }
+
+    /// Asks the process to make one of its owners panic: `detached task`, `executor job`,
+    /// `blocking job` or `main thread`.
+    pub(crate) fn trigger_native_panic(&self, owner: &str) -> io::Result<()> {
+        let file = match owner {
+            "detached task" => "detached-task",
+            "executor job" => "executor-job",
+            "blocking job" => "blocking-job",
+            "main thread" => "main-thread",
+            _ => {
+                return Err(io::Error::other(format!(
+                    "unknown native panic test owner {owner:?}"
+                )));
+            }
+        };
+        std::fs::write(self.root.path().join(file), b"")
+    }
+
+    /// Fails the next local database operation [`ServerProcessOption::LocalDatabaseFailures`]
+    /// armed in this process, or with `background`, a flush of its node database.
+    pub(crate) fn trigger_local_database_failure(&self, background: bool) -> io::Result<()> {
+        let file = if background {
+            LOCAL_DATABASE_BACKGROUND_TRIGGER
+        } else {
+            LOCAL_DATABASE_TRIGGER
+        };
+        std::fs::write(self.root.path().join(file), b"")
+    }
+
+    /// The process's exit status if it has exited, without waiting for it.
+    pub(crate) fn exit_status_now(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.observe_exit()
+    }
+
+    /// Arms one injected I/O error in the server's next `operation` on a node-owned `file`, as
+    /// `resource-manifest` and `read`. The request appears whole: the server polls for its marker.
+    pub(crate) fn fail_next_node_file(&self, file: &str, operation: &str) -> io::Result<()> {
+        let pending = self
+            .root
+            .path()
+            .join(format!("{NODE_FILE_FAULT_TRIGGER}.pending"));
+        std::fs::write(&pending, format!("{file} {operation}"))?;
+        std::fs::rename(pending, self.root.path().join(NODE_FILE_FAULT_TRIGGER))
+    }
+
+    /// The directory of the server's resource store, inside its data directory.
+    pub(crate) fn resource_store_root(&self) -> PathBuf {
+        self.root.path().join("db").join("resources")
+    }
+
+    /// The consensus database, inside the server's data directory. The server holds it open until
+    /// it exits.
+    pub(crate) fn consensus_database(&self) -> PathBuf {
+        self.root.path().join("db").join("consensus")
+    }
+
+    /// Whether the process is still running, observing an exit that has already happened.
+    pub(crate) fn is_running(&mut self) -> io::Result<bool> {
+        Ok(self.observe_exit()?.is_none())
     }
 
     pub(crate) async fn wait_for_exit(&mut self) -> io::Result<ExitStatus> {

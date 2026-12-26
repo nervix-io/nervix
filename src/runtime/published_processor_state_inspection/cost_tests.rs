@@ -12,25 +12,19 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch};
-use nervix_execution::{ExecutionOverrides, ExecutionSettings, Executor};
-use nervix_models::{
-    DomainName, ModelKind, ModelName, ParseAsType, SchemaFingerprint, SessionBounds,
-    StateInspectionSettings, Unit,
-};
+use nervix_execution::Executor;
+use nervix_models::{SessionBounds, StateInspectionSettings, StateTableRef};
 use nervix_primitives::{
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
 
-use super::*;
-use crate::{
-    runtime::{
-        RuntimeState, RuntimeStatePlacement, WindowProcessorState, test_schema, window_plan,
-        window_state::{ReplicatedWindowProcessorState, WindowEntrySnapshot},
-    },
-    runtime_schema::{
-        RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow, RuntimeValue, test_runtime_row,
+use super::{fixtures::LatencyWindows, *};
+use crate::runtime::{
+    WindowCopy, WindowSavePace,
+    state_table_read::{
+        StateTablePage, StateTableRead,
+        fixtures::{executor_for_whole_pages, layout},
     },
 };
 
@@ -43,9 +37,6 @@ const PAYLOAD_BYTES: usize = 63 * 1024;
 const PUBLICATIONS: usize = 512;
 /// Samples of each configuration.
 const SAMPLES: usize = 5;
-/// The node whose executor the measurement uses. Its bulk class, a thirty-second of 8 GiB,
-/// holds the gathered columns, selection views and run records for a page at the transfer bound.
-const NODE_MEMORY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 #[test]
 #[ignore = "same-host window inspection cost beside the branch task's publications"]
@@ -60,178 +51,68 @@ fn state_inspection_cost_window() {
     runtime.block_on(measure());
 }
 
-/// The production read plan of the measured window.
-fn read_plan(plan: &WindowAccumulatorPlan, input: StdArc<ArrowSchema>) -> ReadPlan {
-    ReadPlan::Window {
-        input,
-        arguments: WindowArgumentColumns::snapshot_schema(plan),
-        plan: plan.clone(),
-        width: None,
-    }
+/// A window processor without branches, and the reads its owner answers.
+struct MeasuredWindow {
+    windows: LatencyWindows,
+    table: StateTableRef,
 }
 
-/// One bounded page of the window published last, built inline as an owner does.
-async fn page(
-    state: &ReplicatedWindowProcessorState,
-    plan: &WindowAccumulatorPlan,
-    input: StdArc<ArrowSchema>,
-    executor: &Executor,
-    bounds: ProcessorStatePageBounds,
-) -> ProcessorStatePage {
-    let generation = state.generations.load();
-    let branch = OpenBranch {
-        key: None,
-        registration: [7; 16],
-        revision: generation.revision,
-        state: OpenState::Window(WindowRead::Published(generation)),
-    };
-    let read_plan = read_plan(plan, input);
-    let memory = executor
-        .try_reserve(MemoryClass::Bulk, 1)
-        .assured("the measurement admits its page");
-    executor
-        .run(
-            nervix_execution::CpuForm::Inline,
-            memory,
-            move |memory, cancellation| {
-                PublishedPage::build(
-                    vec![branch],
-                    read_plan,
-                    Timestamp::from_unix_nanos(1),
-                    None,
-                    bounds,
-                    memory,
-                    cancellation,
-                )
-            },
-        )
-        .await
-        .assured("the bounded page job finishes")
-        .assured("the published window pages")
+impl MeasuredWindow {
+    fn new(executor: Executor) -> Self {
+        let windows = LatencyWindows::unparametrized(Runtime::with_executor(executor));
+        let table = windows.node.section(ProcessorStateSection::Rows);
+        Self { windows, table }
+    }
+
+    /// The first page of the retained rows within the default bounds of a session.
+    fn first_page(&self) -> StateTableRead<'_> {
+        let columns = LatencyWindows::row_columns();
+        let mut read = self.windows.node.read(&self.table, &layout(&columns));
+        read.bounds.rows = *StateInspectionSettings::default().max_rows.value();
+        read.bounds.bytes = SessionBounds::default().transfer_bytes().get();
+        read
+    }
+
+    /// Reads that page as the owner of the window does.
+    async fn page(&self) -> StateTablePage {
+        let executor = self.windows.node.runtime.inspection_executor();
+        self.windows.node.page(executor, &self.first_page()).await
+    }
 }
 
 async fn measure() {
-    let plan = window_plan(
-        "SET samples = COUNT(input.latency), total = SUM(input.latency)",
-        ParseAsType::I64,
-        &[("samples", ParseAsType::I64), ("total", ParseAsType::I64)],
-    );
-    let arguments_schema = WindowArgumentColumns::snapshot_schema(&plan);
-    let mut entries = Vec::new();
-    for sequence in 0..ROWS {
-        let latency = i64::try_from(sequence).assured("a fixed row count fits i64");
-        let metadata = RuntimeRecordMetadata::from_ingested_at_watermarks(
-            Timestamp::from_unix_nanos(latency),
-            Timestamp::from_unix_nanos(latency),
-        );
-        let record = test_runtime_row([
-            ("latency".to_string(), RuntimeValue::I64(latency)),
-            (
-                "payload".to_string(),
-                RuntimeValue::String("w".repeat(PAYLOAD_BYTES)),
-            ),
-        ])
-        .with_metadata(metadata.clone());
-        let arrays: Vec<ArrayRef> = vec![
-            StdArc::new(Int64Array::from(vec![latency])),
-            StdArc::new(Int64Array::from(vec![latency])),
-        ];
-        let batch = RecordBatch::try_new(arguments_schema.clone(), arrays)
-            .assured("two typed argument columns");
-        let batch = RuntimeRecordBatch::from_record_batch(arguments_schema.clone(), batch)
-            .assured("the declared argument schema");
-        let arguments = RuntimeRow::new(Arc::new(batch), 0, metadata).assured("one argument row");
-        entries.push(WindowEntrySnapshot {
-            sequence,
-            timestamp: Timestamp::from_unix_nanos(latency),
-            key: None,
-            record,
-            arguments,
-        });
-    }
+    let measured = StdArc::new(MeasuredWindow::new(executor_for_whole_pages()));
+    let windows = &measured.windows;
+    let window = windows.window(None, 0..ROWS, PAYLOAD_BYTES);
     // A page measures each row as the owner does: its input and argument payload and 16 bytes.
     let mut page_bytes = 0_u64;
-    for entry in &entries {
+    for entry in &window.entries {
         page_bytes += held_row_bytes(&entry.record) + held_row_bytes(&entry.arguments) + 16;
     }
-    let input = entries[0].record.batch().schema();
-    let snapshot = WindowProcessorStateSnapshot {
-        live_private_bytes: 0,
-        retained: None,
-        private: None,
-        entries,
-        next_sequence: ROWS,
-        incarnation: Some(7),
-        accumulators: vec![
-            WindowAccumulatorSnapshot::Retained,
-            WindowAccumulatorSnapshot::Retained,
-        ],
-        copy: crate::runtime::WindowCopy::Final,
-        pace: crate::runtime::window_state::WindowSavePace::Interval,
+    let state = windows.state(None);
+    let live = windows.live(&window);
+    let publish = || {
+        state
+            .replace_state(&live, WindowCopy::Final, WindowSavePace::Interval)
+            .assured("the branch task publishes its window");
     };
-    let live = WindowProcessorState::from_snapshot(
-        &plan,
-        &test_schema(&[
-            ("latency", ParseAsType::I64),
-            ("payload", ParseAsType::String),
-        ]),
-        &snapshot,
-    )
-    .assured("the retained window restores");
-    let state = StdArc::new(ReplicatedWindowProcessorState::new(
-        RuntimeStatePlacement {
-            domain: DomainName::parse("inspection_cost").assured("a valid domain name"),
-            state: RuntimeState::WindowProcessor {
-                schema: SchemaFingerprint::from_digest([3; 32]),
-            },
-            kind: ModelKind::WindowProcessor,
-            identifier: ModelName::parse("latency_window").assured("a valid model name"),
-            unit: Unit::SINGLE,
-            branch_key: None,
-        },
-        None,
-    ));
-    state
-        .replace_state(
-            &live,
-            crate::runtime::WindowCopy::Final,
-            crate::runtime::WindowSavePace::Interval,
-        )
-        .assured("the branch task publishes its window");
-    let config = ExecutionSettings::resolve(
-        ExecutionOverrides::default(),
-        None,
-        std::num::NonZeroU64::new(NODE_MEMORY_BYTES),
-    )
-    .assured("the declared defaults resolve for an 8 GiB node")
-    .config();
-    let executor = Executor::new(config).assured("the resolved budgets hold their operations");
-    let rows = StateInspectionSettings::default().max_rows.value().get();
-    let bytes = SessionBounds::default().transfer_bytes().get();
-    let bounds = move || ProcessorStatePageBounds {
-        rows,
-        bytes,
-        reply: PageReply::Local,
-    };
+    publish();
 
     // A page the reader holds keeps the window it read however often the task publishes again.
-    let held = page(&state, &plan, input.clone(), &executor, bounds()).await;
+    let held = measured.page().await;
     let held_revision = state.generations.load().revision;
-    let returned = held
-        .runs
-        .iter()
-        .filter(|run| !run.section.is_metadata())
-        .map(|run| run.rows)
-        .sum::<usize>();
+    let returned = held.runs.iter().map(|run| run.rows).sum::<usize>();
     assert_eq!(
         u64::try_from(returned).assured("a bounded row count fits u64"),
         ROWS,
         "the page returns every retained row at the default row bound"
     );
+    let bytes = SessionBounds::default().transfer_bytes().get();
     assert!(
         page_bytes <= bytes && page_bytes >= bytes / 10 * 9,
         "the page holds {page_bytes} bytes, within a tenth of the {bytes}-byte transfer bound"
     );
+    let state_charge = windows.charge(&window);
 
     // Each sample measures both configurations back to back, so a change in the host's load
     // between samples reaches both alike.
@@ -240,17 +121,13 @@ async fn measure() {
             let stop = StdArc::new(AtomicBool::new(false));
             let reader = inspected.then(|| {
                 nervix_primitives::task::spawn({
-                    let state = state.clone();
-                    let plan = plan.clone();
-                    let input = input.clone();
-                    let executor = executor.clone();
+                    let measured = measured.clone();
                     let stop = stop.clone();
                     async move {
                         let mut pages = 0_u64;
                         while !stop.load(Ordering::SeqCst) {
-                            std::hint::black_box(
-                                page(&state, &plan, input.clone(), &executor, bounds()).await,
-                            );
+                            nervix_primitives::task::consume_budget().await;
+                            std::hint::black_box(measured.page().await);
                             pages += 1;
                         }
                         pages
@@ -261,13 +138,7 @@ async fn measure() {
             let whole = Instant::now();
             for _ in 0..PUBLICATIONS {
                 let started = Instant::now();
-                state
-                    .replace_state(
-                        &live,
-                        crate::runtime::WindowCopy::Final,
-                        crate::runtime::WindowSavePace::Interval,
-                    )
-                    .assured("the branch task publishes every measured window");
+                publish();
                 timings.push(started.elapsed().as_nanos());
                 nervix_primitives::task::consume_budget().await;
             }
@@ -281,13 +152,12 @@ async fn measure() {
             println!(
                 "state-inspection-window inspected={inspected} sample={sample} \
                  publications={PUBLICATIONS} ns_per_publication={} p50_ns={} p99_ns={} \
-                 pages={pages} page_rows={returned} page_bytes={page_bytes} state_charge={} \
-                 transfer_bound={bytes}",
+                 pages={pages} page_rows={returned} page_bytes={page_bytes} \
+                 state_charge={state_charge} transfer_bound={bytes}",
                 elapsed.as_nanos()
                     / u128::try_from(PUBLICATIONS).assured("a fixed count fits u128"),
                 timings[timings.len() / 2],
                 timings[timings.len() * 99 / 100],
-                held.counts.bytes
             );
             if inspected {
                 assert!(pages > 0, "the reader paged while the task published");

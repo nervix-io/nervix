@@ -69,7 +69,7 @@ fn mixed_schedule(domain: &DomainName) -> ScheduledDomain {
             output_routes: with_inherit_all(ProcessorOutputs::single(named("unique")))
                 .with_flush_policy(FlushPolicy::Immediate),
             parametrized_by: NodeParametrization::unparametrized(),
-            deduplicate_on: vec![expression("input.tenant")],
+            deduplicate_on: test_key_declaration("payload", "INHERIT ALL"),
             max_time: "10m".to_string(),
             mode: AckMode::Attached,
             filter_where: None,
@@ -133,7 +133,8 @@ fn mixed_swap(
     let entities = mixed_entities();
     let held = crate::registry::entity_pause_relays_for_schedule(&schedule, &entities);
     EntitySwapExecution {
-        stop_order: SwapStopOrder::plan(&schedule, &entities, &held),
+        stop_order: crate::registry::SwapStopOrder::plan(&schedule, &entities, &held),
+        state_left_behind: crate::registry::StateLeftBehind::default(),
         entities,
         reassignments: Vec::new(),
         dynamic_updates: Vec::new(),
@@ -337,7 +338,7 @@ async fn a_failed_swap_keeps_the_state_its_previous_deduplicator_reads() {
     let (runtime, domain) = running_mixed_domain().await;
     let deduplicator = entity(ModelKind::Deduplicator, "dedupe");
     let placement = runtime
-        .state_placement_for_unit(
+        .owner_state_placement_for_unit(
             &domain,
             RuntimeStateKind::Deduplicator,
             ModelKind::Deduplicator,

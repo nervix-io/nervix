@@ -8,11 +8,11 @@ use arrow_array::{
 };
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field};
-use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{BudgetedBuffer, ExecutionConfig};
+use meticulous::ResultExt as _;
+use nervix_execution::{BudgetedBuffer, ExecutionConfig, MemoryClass};
 use nervix_models::{
-    DurationValue, ExternalPartition, FieldName, InheritedPartitionOrigin, PartitionEpochNumber,
-    Unit,
+    DecimalDigits, DecimalValue, DurationValue, ExternalPartition, FieldName,
+    InheritedPartitionOrigin, PartitionEpochNumber, Unit,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use ordered_float::OrderedFloat;
@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     runtime_schema::{
-        RuntimeRecordMetadata, RuntimeRow, RuntimeValue, batch_payload_bytes, test_runtime_row,
+        RuntimeRecordMetadata, RuntimeRow, RuntimeSchemaError, RuntimeValue, test_runtime_row,
         write_ipc_stream,
     },
     test_allocator::peak_of,
@@ -63,6 +63,15 @@ fn datetime() -> RuntimeValue {
     )
 }
 
+/// The longest decimal of 76 digits, whose text and canonical key bytes are the longest a scalar
+/// other than a text has.
+fn widest_decimal() -> RuntimeValue {
+    let digits = DecimalDigits::new(76, 38).assured("76 digits are within the bounds");
+    let text = format!("-{}.{}", "9".repeat(38), "9".repeat(38));
+    let value = DecimalValue::read(&text, digits).assured("the text has exactly 76 digits");
+    RuntimeValue::Decimal(Box::new(value))
+}
+
 /// The keys of the groups a relay's records carry: the unparametrized record; short and long texts,
 /// escaped ones among them; every scalar kind; lists; more fields than one B-tree leaf holds;
 /// inherited keys; and many records of small keys.
@@ -97,6 +106,7 @@ fn key_groups() -> Vec<Vec<Option<BranchKey>>> {
             ),
             ("g", RuntimeValue::String("x".repeat(40))),
             ("h", RuntimeValue::String(String::new())),
+            ("i", widest_decimal()),
         ])],
         vec![key(vec![(
             "list",
@@ -104,6 +114,7 @@ fn key_groups() -> Vec<Vec<Option<BranchKey>>> {
                 RuntimeValue::String("a".to_string()),
                 RuntimeValue::String("\u{2}".repeat(30)),
                 datetime(),
+                widest_decimal(),
             ]),
         )])],
         vec![key((0..30)
@@ -404,6 +415,79 @@ fn layout_of(rows: &[RuntimeRow]) -> RowsLayout {
     layout
 }
 
+/// A layout of some columns, in an order of its own, counts what a batch of these columns alone
+/// does, so whoever gathers a few columns of wide rows knows what that takes.
+#[test]
+fn a_layout_of_some_columns_counts_what_a_batch_of_them_alone_does() {
+    for rows in row_groups() {
+        let schema = rows[0].arrow_schema();
+        let sources = (0..schema.fields().len())
+            .rev()
+            .step_by(2)
+            .collect::<Vec<_>>();
+        let some = schema
+            .project(&sources)
+            .assured("the sources are columns of the schema");
+        let mut layout = RowsLayout::new(&some).assured("a test schema has a layout");
+        let mut alone = Vec::new();
+        for row in &rows {
+            layout
+                .add_columns(row, &sources)
+                .assured("a row of the schema is counted");
+            let columns = row
+                .batch()
+                .batch()
+                .project(&sources)
+                .assured("the sources are columns of the row's batch");
+            let columns = RuntimeRecordBatch::from_record_batch(columns.schema(), columns)
+                .assured("a batch has the schema it names");
+            alone.push(
+                RuntimeRow::new(Arc::new(columns), row.row_index(), row.metadata().clone())
+                    .assured("a projection keeps every row"),
+            );
+        }
+        let alone = layout_of(&alone);
+        assert_eq!(layout.projected_buffers(), alone.projected_buffers());
+        assert_eq!(layout.body_bytes(), alone.body_bytes());
+        assert_eq!(layout.gather_working(), alone.gather_working());
+    }
+}
+
+/// A layout refuses a row it was not made for: one that is to give another number of columns than
+/// it has, or a column the row's batch lacks.
+#[test]
+fn a_layout_refuses_columns_it_or_the_row_does_not_have() {
+    let row = test_runtime_row([
+        ("quota".to_string(), RuntimeValue::I64(1)),
+        ("note".to_string(), RuntimeValue::String("n".to_string())),
+    ]);
+    let mut layout = RowsLayout::new(&row.arrow_schema()).assured("a test schema has a layout");
+    let mut refusal = |sources: &[usize]| {
+        layout
+            .add_columns(&row, sources)
+            .expect_err("the layout has two columns, and so has the row")
+            .current_context()
+            .to_string()
+    };
+
+    assert_eq!(
+        refusal(&[0]),
+        RuntimeSchemaError::ColumnCountMismatch {
+            expected: 2,
+            found: 1
+        }
+        .to_string()
+    );
+    assert_eq!(
+        refusal(&[0, 2]),
+        RuntimeSchemaError::ColumnOutOfBounds {
+            column: 2,
+            columns: 2
+        }
+        .to_string()
+    );
+}
+
 /// Sealing a group's columns holds at most what its seal charges: the projection of its rows into
 /// exactly sized arrays and Arrow's IPC writer together allocate at most the projection's, the
 /// writer's and the section's charges, and the section stays within its bound.
@@ -447,33 +531,38 @@ fn sealing_columns_holds_at_most_what_their_seal_charges() {
     }
 }
 
-/// A page's rows, counted by their one-row slices as a page counts them, take at most what the
-/// layout's bound for that many bytes names, which caps the share a page another node reads starts
-/// from.
+/// Sealing a group of one small record charges what that record takes. Its identity section is a few
+/// dozen bytes and its columns a few hundred, so both seals together stay far below the bound of one
+/// identity record rather than charging that bound for the job that seals the record's identity.
 #[test]
-fn a_page_bound_holds_every_layout_its_bytes_allow() {
-    for rows in row_groups() {
-        let schema = rows[0].arrow_schema();
-        let layout = layout_of(&rows);
-        let mut bytes = 0_u64;
-        for row in &rows {
-            bytes += batch_payload_bytes(&row.batch().batch().slice(row.row_index(), 1));
-        }
-        let count = u64::try_from(rows.len()).assured("a test group's rows fit u64");
-        let bound = RowsLayout::bound(&schema, count, bytes).assured("a test page is bounded");
-        let projected = layout
-            .projected_buffers()
-            .assured("a test layout is counted");
-        let body = layout.body_bytes().assured("a test layout is counted");
-        let gather = layout.gather_working().assured("a test layout is counted");
-        assert!(
-            projected <= bound.projected,
-            "{projected} > {}",
-            bound.projected
-        );
-        assert!(body <= bound.body, "{body} > {}", bound.body);
-        assert!(gather <= bound.gather, "{gather} > {}", bound.gather);
-    }
+fn a_one_record_group_is_sealed_within_less_than_one_identity_record_bound() {
+    let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
+    let keys = vec![key(vec![(
+        "tenant",
+        RuntimeValue::String("north".to_string()),
+    )])];
+    let rows = vec![test_runtime_row([(
+        "index".to_string(),
+        RuntimeValue::I64(1),
+    )])];
+    let identities = tally_of(&keys)
+        .seal()
+        .assured("a one-record group's seal is counted");
+    let framing =
+        empty_section_length(&rows[0].arrow_schema()).assured("an empty test section encodes");
+    let columns =
+        column_encoding(&layout_of(&rows), framing).assured("a one-record group's charge fits");
+    let charged = identities.working
+        + identities.section
+        + columns.projection
+        + columns.writer
+        + columns.encoded;
+    let record_bound = executor.limits().snapshot_record_bytes.as_u64();
+    assert!(
+        charged < record_bound,
+        "sealing one small record charges {charged} bytes, past one identity record bound of \
+         {record_bound}"
+    );
 }
 
 /// A container header archives to exactly the bytes its charge names.

@@ -351,13 +351,58 @@ revisions, build both before timing and alternate their executables on one host,
 as a Criterion baseline and comparing the second against it. `bench-smoke` runs each body once and
 checks that the processor passed rows on.
 
+### Branch table of a partition
+
+`just bench-branch-table` measures what the branch table of one parametrizer partition costs,
+through its production owner and through the view of a node that follows it. It covers
+
+- finding the branch of a record, which includes making the record's key, when 99 of 100 records
+  name a branch that is there and when 9 of 10 name a new key;
+- placing a new key, and applying that decision on the following node;
+- expiring an idle branch, and applying that decision on the following node;
+- placing a new key at the partition's limit, which retires the least recently active branch; and
+- the bytes one branch takes on the owner's node and on a following one.
+
+It repeats all of that for seven kinds of keys (a short text, two texts, texts that share their
+beginning, random ids, two and three random ids whose first ones repeat, and numbers) with 100,
+10,000 and 100,000 branches, prints the fastest and the middle of nine rounds, and writes every
+round to `target/branch-table.json`. Pass another path as the first argument.
+
+To compare two revisions, build both before timing, alternate their executables on one host with
+`just bench-branch-table-executable <executable> <output>`, and pin every run to the same core: a
+processor with fast and slow cores otherwise measures the scheduler. Compare the fastest rounds,
+which other work on the host disturbs least. `bench-smoke` runs every operation once.
+
+### Units with state per batch
+
+`just bench-state-units` measures what a whole unit whose rows a `DELETE ... STATE` can remove
+spends on each batch while no statement runs on it, through its production tasks. A deduplicator
+runs with its supervisor and its branch task: every row brings a key it has not seen, which it
+remembers for ten milliseconds, and passes on. A materialized relay runs with its state task: every
+row replaces the one record it keeps. Both take 1, 16 and 256 rows per batch from the relay that
+feeds them, and a sample ends once the unit has finished its last batch. Compare two revisions as
+for the branch tasks above. `bench-smoke` runs each body once, and the benchmark checks after each
+case that the deduplicator passed every row on and that the relay keeps the newest one.
+
+### Binding a branch to its model's session
+
+`just bench-inferencer inferencer_session_load` measures what a branch's first batch waits for
+while the branch binds to its node's session of the model: `first` binds the first branch of
+`table_score.onnx`, whose model holds a 4 MiB table, on a node that holds no session of it, so the
+branch loads the session; `later` binds a branch while another branch keeps the node's session of
+the model loaded, so the branch runs that session and loads nothing. Each sample ends the branch it
+bound, and a first load's session goes with it. To compare two revisions, build both before timing
+and alternate their executables on one host, saving the first as a Criterion baseline and comparing
+the second against it. `bench-smoke` binds each case once.
+
 ### Carried inference state on one and three nodes
 
 Run `just bench-inferencer-state-cluster` on an otherwise idle host. It uses the scenario runner's
 development build and a fresh loopback cluster for each of four cases. All four load the same
-`running_sum.onnx` model and run it once per message. With `STATE`, Nervix passes the successor
-tensor to the next call. Without `STATE`, Plexus supplies a zero tensor on each call and binds the
-successor as an ordinary output.
+`running_sum.onnx` model and run it once per message. With carried state, the model reads the
+named field `total` of `STATE SCHEMA running_state` through `state.total` and Nervix passes the
+output `SAVE` names to the next call. Without it, Plexus supplies a zero tensor on each call and
+binds the successor as an ordinary output.
 The two relays and the inferencer share the HTTP intake's node in every case.
 
 Each case warms up with 200 acknowledged HTTP requests, then times 2,000 requests with up to eight
@@ -365,6 +410,24 @@ in flight. `INFERENCE_BENCHMARK` reports acknowledged rows per second and neares
 and p99 request latency in milliseconds. Any refusal fails the run. A final untimed request checks
 that the model processed all inputs with the expected score. Use timings from passing cases and
 compare the two modes at the same cluster size and on the same host.
+
+### Guest callbacks on one and three nodes
+
+Run `just bench-wasm-state-cluster` on an otherwise idle host. It uses the scenario runner's
+development build and a fresh loopback cluster for each of six cases: a guest that saves 4 bytes
+and one that saves 4 MiB, each without a replica on one and on three nodes and with one replica on
+three. The guest counts the messages of each branch, the host saves its state after every callback,
+and the HTTP intake answers a request once the callback that read it has completed. The two relays
+and the processor share the intake's node in every case.
+
+Each case is timed twice after 80 warmup requests: with one branch, which measures one callback, and
+with eight branches side by side, which measures how fast one node works through the callbacks of
+several branches. Every branch gets its next request once the previous one was answered.
+`GUEST_BENCHMARK` reports acknowledged rows per second and nearest-rank p50, p95 and p99 request
+latency in milliseconds. Any refusal fails the run, and the output relay's row count checks that
+the guest counted every message once. To compare two revisions, build both scenario binaries before
+timing and alternate them on one host with `just test-scenarios-binary <binary> --input
+benches/wasm-state.feature --concurrency 1 --retry 0`.
 
 ### Expression VM function workbench
 
@@ -509,6 +572,8 @@ template = "nervix.plexus.upon"
 # Optional: start up to three Nervix nodes and run placement commands after START.
 nodes = 2
 after_start = "after-start.plexus.upon"
+# Defaults to true. Set false for a graph that manages its own Kafka offsets.
+require_consumer_group_membership = false
 
 [implementations.competitor]
 kind = "container"
@@ -551,6 +616,30 @@ The `hot-path-ingest`, `hot-path-relay-fanout`, `hot-path-remote-delivery`, and
 remote-delivery Nervix graph starts two nodes and pins its ingestors and destination relay on
 opposite nodes. Run the Nervix cases with 1, 4, and 16 partitions to reproduce the contentionless
 data-plane matrix.
+
+### Kafka branch partitions
+
+`kafka-branch-hashed` and `kafka-branch-inherited` run the same pass-through load. Both use three
+Nervix branch partitions and 12 Kafka partitions by default. The hashed graph assigns each key by
+its fingerprint. The inherited graph groups Kafka partitions by their native partition numbers.
+Both graphs use the Kafka source partition as the branch key. The load driver includes that number
+in the record so the graph can construct the key, and verifies it against the input assignment on
+every output. Both graphs use Nervix-managed offsets, so warm-up verifies that records reach the
+output topic without waiting for a Kafka consumer-group assignment.
+
+| Workload | Implementation | Placement |
+| --- | --- | --- |
+| `kafka-branch-hashed` | `nervix` | One server |
+| `kafka-branch-hashed` | `three-nodes` | Three servers, with the scheduler placing the readers and relay partitions |
+| `kafka-branch-inherited` | `nervix` | One server |
+| `kafka-branch-inherited` | `three-nodes-local` | One reader, relay partition and emitter on each server, with each relay and its emitter together |
+| `kafka-branch-inherited` | `three-nodes-remote` | The same readers and relays, with the emitter owners rotated so each record crosses one server-to-server link |
+
+Use identical load settings when comparing runs. The three-server inherited variants wait for the
+Kafka topology to give all three relay partitions owners before requesting placement. They record
+the status before relocation in `relay-partition-status.txt` and the installed placement in
+`after-start.txt` before the load starts. The benchmark verifies the same input and output records
+in every variant.
 
 ## Results
 

@@ -33,16 +33,15 @@ use super::{
     external_name::{ExternalNameError, external_names, require_length},
 };
 use crate::{
-    AcknowledgementConfirmation, ChoiceRequirement, ClientConfigKey, ClientConfigSchema,
-    ClientConfigValue, ClientName, ConnectorKind, DeclaredDelivery, DeclaredQuiesce,
-    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
-    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
-    EnvelopeClauseKind, HeaderLayout, HeaderModel, IngestAcknowledgement, IngestQuiesceMode,
-    IngestorDeclaration, IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities,
-    IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField,
-    IngestorMetadataType, IngestorReference, IngestorReferenceKind, IntakeFlush,
-    LocatorDeclaration, LocatorName, NodeResolverUse, OptionChoice, OptionDeclaration, OptionForm,
-    OptionPresence, PositionClass, PropertyDeclaration, PropertyType, RetryPolicy,
+    AcknowledgementConfirmation, ChoiceRequirement, ClientName, ConnectorKind, DeclaredDelivery,
+    DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm, EmitterClientReference,
+    EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterReference,
+    EmitterReferenceKind, EnvelopeClauseKind, HeaderLayout, HeaderModel, IngestAcknowledgement,
+    IngestQuiesceMode, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
+    IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration,
+    IngestorMetadataField, IngestorMetadataType, IngestorReference, IngestorReferenceKind,
+    IntakeFlush, LocatorDeclaration, LocatorName, NodeResolverUse, OptionChoice, OptionDeclaration,
+    OptionForm, OptionPresence, PositionClass, RetryPolicy,
 };
 
 mod config;
@@ -58,58 +57,7 @@ pub use outcomes::{
     MQTT_EMITTER_REASON_CODES, MQTT_SHARED_SUBSCRIPTIONS_UNAVAILABLE, MqttConnectRefusal,
 };
 
-configured_client!(Mqtt: unpooled, config CLIENT_CONFIG, CreateClientMqtt => MqttConfigEntry);
-
-/// The broker every connection dials. A connection reads only its scheme, host and port.
-const ADDR: ClientConfigKey =
-    ClientConfigKey::required("addr", ClientConfigValue::HostPortUrl(&["mqtt", "mqtts"]));
-/// The identity template every connection renders: its `{{instance}}` placeholder renders the
-/// index of the ingestor instance that connects, and an emitter connects as instance 0.
-const CLIENT_ID: ClientConfigKey =
-    ClientConfigKey::optional("client_id", ClientConfigValue::String);
-/// The keep-alive every `CONNECT` asks for, in whole seconds written as milliseconds: 60 seconds
-/// where omitted.
-const KEEP_ALIVE: ClientConfigKey =
-    ClientConfigKey::defaulted("keep_alive_ms", ClientConfigValue::Milliseconds, "60000");
-/// The largest complete publish an ingestor admits, its topic, properties and framing included:
-/// 10,240 bytes where omitted. Emitters receive no publish.
-const MAX_PACKET_SIZE: ClientConfigKey = ClientConfigKey::defaulted(
-    "max_packet_size",
-    ClientConfigValue::PositiveInteger,
-    "10240",
-)
-.in_block(
-    crate::ClientConfigBlock::Ingestor,
-    crate::ClientConfigReaders::Only(&[crate::ClientConfigEntity::Ingestor(
-        crate::IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic),
-    )]),
-);
-/// The password every `CONNECT` carries, which public inspection redacts.
-const PASSWORD: ClientConfigKey =
-    ClientConfigKey::optional("password", ClientConfigValue::String).secret();
-/// The username every `CONNECT` carries.
-const USERNAME: ClientConfigKey = ClientConfigKey::optional("username", ClientConfigValue::String);
-
-/// The current keys this connector reads, shared by validation, completion and inspection.
-///
-/// A connection reads only the scheme, host and port of `addr`, and reads the TLS files only for
-/// `mqtts`, where its trust has no other root than `tls_ca_file`. Credentials, the keep-alive and
-/// the admission bound are keys of their own.
-const CLIENT_CONFIG: ClientConfigSchema = ClientConfigSchema::new(
-    &[
-        ADDR,
-        CLIENT_ID,
-        KEEP_ALIVE,
-        MAX_PACKET_SIZE,
-        PASSWORD,
-        ClientConfigKey::TLS_CA.exactly_for_scheme(ADDR.name, "mqtts"),
-        ClientConfigKey::TLS_CERT.only_for_scheme(ADDR.name, "mqtts"),
-        ClientConfigKey::TLS_KEY.only_for_scheme(ADDR.name, "mqtts"),
-        USERNAME,
-    ],
-    &[],
-    &[],
-);
+configured_client!(Mqtt: unpooled, CreateClientMqtt => MqttConfigEntry);
 
 /// The longest topic filter MQTT carries, in bytes.
 #[cfg_attr(
@@ -289,21 +237,21 @@ const _: () = assert!(
 
 /// One interval of the keep-alive a connection keeps to, which bounds a wait for a write.
 const KEEP_ALIVE_INTERVAL: WaitBound = WaitBound::ClientKey {
-    key: KEEP_ALIVE.name,
+    key: nervix_connector_mqtt_declarations::KEEP_ALIVE.name,
     rule: "one interval of it, or of the broker's Server Keep Alive; 60 s when omitted",
 };
 
 /// How long a connection that hears nothing from its broker lasts: it pings after one interval
 /// without traffic and ends when the following interval passes without an answer.
 const SILENT_CONNECTION: WaitBound = WaitBound::ClientKey {
-    key: KEEP_ALIVE.name,
+    key: nervix_connector_mqtt_declarations::KEEP_ALIVE.name,
     rule: "two intervals of it, pinging after the first, or of the broker's Server Keep Alive; 60 \
            s when omitted",
 };
 
 /// The ordinary broker silence bound applies while the stream is readable.
 const INGESTOR_SILENT_CONNECTION: WaitBound = WaitBound::ClientKey {
-    key: KEEP_ALIVE.name,
+    key: nervix_connector_mqtt_declarations::KEEP_ALIVE.name,
     rule: "while reads can progress, two intervals, pinging after the first; uses the broker's \
            Server Keep Alive when supplied, otherwise 60 s when omitted. While a publish waits \
            for a read request, pings continue and the driver waits for demand before judging a \
@@ -873,24 +821,6 @@ impl EmitterDeclaration for MqttTopicEmitter {
         }),
         options: &[MQTT_QOS],
         envelope: &[EnvelopeClauseKind::Retain],
-        properties: &[
-            PropertyDeclaration {
-                name: "content_type",
-                ty: PropertyType::String,
-            },
-            PropertyDeclaration {
-                name: "message_expiry",
-                ty: PropertyType::U32,
-            },
-            PropertyDeclaration {
-                name: "response_topic",
-                ty: PropertyType::String,
-            },
-            PropertyDeclaration {
-                name: "correlation_data",
-                ty: PropertyType::Bytes,
-            },
-        ],
         external_code: Some(MQTT_EMITTER_REASON_CODES),
         bounds: MQTT_EMITTER_BOUNDS,
     };

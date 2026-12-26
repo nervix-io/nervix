@@ -71,9 +71,11 @@ after output finalization and route filtering.
 ## Transforming projection
 
 ```plexus
+CREATE SCHEMA notification_key (tenant STRING, event_id STRING);
+
 CREATE DEDUPLICATOR project_notifications
   FROM notifications WHERE input.active
-  DEDUPLICATE ON input.tenant, input.event_id
+  DEDUPLICATE ON SCHEMA notification_key INHERIT tenant, event_id
   MAX TIME 10m
   PARAMETRIZED BY by_tenant
   TO projected_notifications
@@ -119,8 +121,9 @@ CREATE INFERENCER score_message
 The `INPUTS` mapping may read the original row. Route construction sees immutable generated model
 output, the branch, and declared materialized state, but not `input` or `message`.
 
-For a model with state input and successor output ports, add `STATE` between `INPUTS` and
-`OUTPUT SCHEMA`. [State tensors](processors.md#state-tensors) contains a complete running-sum
+For a model that carries state, name it with `STATE SCHEMA` and its `INITIALIZE` and `SAVE`
+clauses between `INPUTS` and `OUTPUT SCHEMA`, and read each field into a model input with
+`state.<field>`. [Carried state](processors.md#carried-state) contains a complete running-sum
 declaration with independent state per branch, its initialization rules and its volatile lifetime.
 
 ## Window construction

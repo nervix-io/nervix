@@ -2,8 +2,9 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** The admitted and handed-on totals of one relay on this node, the guards that move a
-//!   batch through them, and the admission sequence a drain compares across its reads.
+//! - **Owns.** The admitted and handed-on totals of one relay on this node, the totals of the
+//!   deliveries this node makes to the relay's owner elsewhere, the guards that move a batch
+//!   through them, and the admission sequence a drain compares across its reads.
 //! - **Depends on.** The primitive boundary's atomics and shared ownership.
 //! - **Must not know.** Relay channels, consumers, branches, routing, or why a drain reads.
 
@@ -43,9 +44,35 @@ use crate::runtime_drain_count::DrainCount;
 pub(super) struct RelayTransit {
     admitted: AtomicU64,
     handed_on: DrainCount,
+    /// The deliveries this node began to the relay's owner on another node, and those of them that
+    /// ended. Nothing the relay holds here is in them, and no drain reads them.
+    sends_begun: AtomicU64,
+    sends_ended: AtomicU64,
     /// A partition also contributes to its relay's whole-node admission sequence. The parent
     /// outlives every partition counter and never points back to one of them.
     parent: Option<Arc<RelayTransit>>,
+}
+
+/// How far a relay was on this node at one moment. Every total in it only rises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RelayStanding {
+    admitted: u64,
+    handed_on: u64,
+    sends_begun: u64,
+    sends_ended: u64,
+}
+
+impl RelayStanding {
+    /// Whether batches wait in the relay, or on their way to its owner on another node.
+    pub(super) fn has_batches_waiting(self) -> bool {
+        self.admitted > self.handed_on || self.sends_begun > self.sends_ended
+    }
+
+    /// Whether a batch got through the relay, or to its owner on another node, since `before` was
+    /// read.
+    pub(super) fn let_a_batch_through_since(self, before: Self) -> bool {
+        self.handed_on != before.handed_on || self.sends_ended != before.sends_ended
+    }
 }
 
 impl RelayTransit {
@@ -99,6 +126,49 @@ impl RelayTransit {
     pub(super) fn drain_count(&self) -> &DrainCount {
         &self.handed_on
     }
+
+    /// How far the relay is on this node now. What left it is read first, so what waits is never
+    /// missed.
+    pub(super) fn standing(&self) -> RelayStanding {
+        let sends_ended = self.sends_ended.load(Ordering::Acquire);
+        let sends_begun = self.sends_begun.load(Ordering::Acquire);
+        let (admitted, handed_on) = self.drain_progress();
+        RelayStanding {
+            admitted,
+            handed_on,
+            sends_begun,
+            sends_ended,
+        }
+    }
+
+    /// Resolves once the relay handed on as many batches as it had taken in when this wait began,
+    /// although it keeps taking more in.
+    ///
+    /// The totals cover every partition of the relay, so a newer batch of one can stand in for an
+    /// older batch of another. A relay that is stuck gets no further than what it handed on.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a coordinator's question about what the relay holds registers with its \
+                      transit"
+        )
+    )]
+    pub(super) async fn hands_on_what_it_holds(&self) {
+        let handed_on = self.handed_on.observe();
+        let taken_in = self.admissions();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Registered before the total is read, so a batch handed on after the reading ends this
+            // wait.
+            let progressed = handed_on.signal().notified();
+            handed_on.synchronize();
+            if self.handed_on.load_sequence(Ordering::Acquire) >= taken_in {
+                return;
+            }
+            progressed.await;
+        }
+    }
 }
 
 /// A batch a publisher admitted to the relay's owner buffer. Unless the owner buffer accepted it,
@@ -148,22 +218,43 @@ impl Drop for RelayOwnerBatchCompletion {
     }
 }
 
-/// A batch another node routed to this relay's consumers here. The relay holds it until it is
-/// dropped, once the batch reached those consumers or was refused.
-pub(super) struct RelayRoutedAdmission<'a> {
+/// A batch another node handed to this relay here: routed to the relay's consumers here, or
+/// delivered to the relay's owner here. The relay holds it from before this node reports its
+/// admission, which ends the sender's count of it, until it is dropped: once the batch reached
+/// those consumers or the owner's buffer, moved on to the relay's owner elsewhere, or was refused.
+pub(super) struct RelayReceivedAdmission<'a> {
     transit: &'a RelayTransit,
 }
 
-impl<'a> RelayRoutedAdmission<'a> {
+impl<'a> RelayReceivedAdmission<'a> {
     pub(super) fn new(transit: &'a RelayTransit) -> Self {
         transit.admit();
         Self { transit }
     }
 }
 
-impl Drop for RelayRoutedAdmission<'_> {
+impl Drop for RelayReceivedAdmission<'_> {
     fn drop(&mut self) {
         self.transit.hand_on();
+    }
+}
+
+/// A batch on its way from this node to the relay's owner on another node, from before its delivery
+/// passes the relay's gates here until that delivery ends.
+pub(super) struct RelayOwnerSend<'a> {
+    transit: &'a RelayTransit,
+}
+
+impl<'a> RelayOwnerSend<'a> {
+    pub(super) fn begin(transit: &'a RelayTransit) -> Self {
+        transit.sends_begun.fetch_add(1, Ordering::Release);
+        Self { transit }
+    }
+}
+
+impl Drop for RelayOwnerSend<'_> {
+    fn drop(&mut self) {
+        self.transit.sends_ended.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -259,5 +350,60 @@ impl RelayAdmissions {
             }
         }
         admitting
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use super::*;
+
+    /// A batch that comes in changes what waits, and lets nothing through.
+    #[test]
+    fn a_relay_shows_whether_batches_wait_in_it_and_whether_one_got_through() {
+        let transit = Arc::new(RelayTransit::default());
+        let idle = transit.standing();
+        assert!(!idle.has_batches_waiting());
+
+        RelayOwnerAdmission::new(transit.clone()).accept();
+        RelayOwnerAdmission::new(transit.clone()).accept();
+        let full = transit.standing();
+        assert!(full.has_batches_waiting());
+        assert!(!full.let_a_batch_through_since(idle));
+
+        drop(RelayOwnerBatchCompletion::new(transit.clone()));
+        let halfway = transit.standing();
+        assert!(halfway.has_batches_waiting());
+        assert!(halfway.let_a_batch_through_since(full));
+
+        drop(RelayOwnerBatchCompletion::new(transit.clone()));
+        let empty = transit.standing();
+        assert!(!empty.has_batches_waiting());
+        assert!(empty.let_a_batch_through_since(halfway));
+        assert!(!transit.standing().let_a_batch_through_since(empty));
+    }
+
+    /// The relay itself holds nothing of such a batch, so no drain waits for it here.
+    #[test]
+    fn a_delivery_to_the_owner_elsewhere_waits_until_it_ends() {
+        let transit = Arc::new(RelayTransit::default());
+        let idle = transit.standing();
+        let first = RelayOwnerSend::begin(&transit);
+        let second = RelayOwnerSend::begin(&transit);
+        assert_eq!(transit.held(), 0);
+        let both = transit.standing();
+        assert!(both.has_batches_waiting());
+        assert!(!both.let_a_batch_through_since(idle));
+
+        drop(first);
+        let one = transit.standing();
+        assert!(one.has_batches_waiting());
+        assert!(one.let_a_batch_through_since(both));
+
+        drop(second);
+        assert!(!transit.standing().has_batches_waiting());
     }
 }

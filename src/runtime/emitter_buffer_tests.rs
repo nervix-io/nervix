@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Focused tests of how the emitter batch buffer packs, keeps, retires and settles the
-//!   rows it buffers.
+//! - **Owns.** Focused tests of how the emitter batch buffer packs, keeps and settles the rows it
+//!   buffers.
 //! - **Depends on.** The emitter batch buffer and the runtime test fixtures.
 //! - **Must not know.** Connector drivers or production task orchestration.
 
@@ -18,163 +18,6 @@ use crate::runtime::{
     emitter_retry::EmitterGiveUp,
     test_fixtures::{emitter_context, input_batch, input_batch_with, input_schema, named},
 };
-
-/// A branch whose rows the buffer still holds unresolved moves from the retirements to the
-/// kept branches, so its TTL never retires it with its rows; a branch whose every buffered row
-/// was delivered, and one the buffer holds nothing of, stay retired.
-#[nervix_primitives::test]
-async fn a_branch_with_unresolved_rows_is_kept_and_a_resolved_branch_stays_retired() {
-    use crate::runtime::test_fixtures::string_branch_key;
-
-    let source: RelayName = named("events");
-    let held = string_branch_key("tenant", "held");
-    let delivered = string_branch_key("tenant", "delivered");
-    let absent = string_branch_key("tenant", "absent");
-    let mut buffer = EmitterBatchBuffer::new(
-        &emitter_context(),
-        &FlushPolicy::Immediate,
-        Arc::new(EmitterBufferedMessages::default()),
-    );
-    let (held_acks, _held_completion) = AckSet::root();
-    let mut held_input = input_batch_with(0, 0, held_acks);
-    held_input.key = held.clone();
-    let held_batch =
-        EmitterPublishBatch::from_input(source.clone(), held_input, Timestamp::from_unix_nanos(0));
-    buffer
-        .retain_without_cadence(held_batch)
-        .assured("the fixture buffer has an initialized immediate flush policy");
-    let (delivered_acks, _delivered_completion) = AckSet::root();
-    let mut delivered_input = input_batch_with(1, 1, delivered_acks);
-    delivered_input.key = delivered.clone();
-    let mut delivered_batch = EmitterPublishBatch::from_input(
-        source.clone(),
-        delivered_input,
-        Timestamp::from_unix_nanos(1),
-    );
-    delivered_batch
-        .mark_delivered(0, DeliveredAcknowledgements::Host)
-        .assured("the fixture batch has one pending row before its delivery is marked");
-    buffer
-        .retain_without_cadence(delivered_batch)
-        .assured("the fixture buffer has an initialized immediate flush policy");
-
-    let mut retired = EmitterBranchRetirements::default();
-    retired.insert(source.clone(), held.clone());
-    retired.insert(source.clone(), delivered.clone());
-    retired.insert(source.clone(), absent.clone());
-    let mut kept = EmitterBranchRetirements::default();
-    buffer.keep_branches_with_held_work(&mut retired, &mut kept);
-
-    assert!(kept.contains(&source, &held));
-    assert!(!retired.contains(&source, &held));
-    assert!(retired.contains(&source, &delivered));
-    assert!(!kept.contains(&source, &delivered));
-    assert!(retired.contains(&source, &absent));
-    assert!(!kept.contains(&source, &absent));
-}
-
-#[nervix_primitives::test]
-async fn retiring_one_source_branch_settles_only_its_unresolved_host_rows() {
-    use crate::runtime::test_fixtures::string_branch_key;
-
-    let source: RelayName = named("events");
-    let acme = string_branch_key("tenant", "acme");
-    let beta = string_branch_key("tenant", "beta");
-    let mut buffer = EmitterBatchBuffer::new(
-        &emitter_context(),
-        &FlushPolicy::Immediate,
-        Arc::new(EmitterBufferedMessages::default()),
-    );
-    let mut completions = Vec::new();
-    let mut connector_acks = None;
-    for index in 0..5 {
-        let (acks, completion) = AckSet::root();
-        if index == 4 {
-            connector_acks = Some(acks.clone());
-        }
-        let mut input = input_batch_with(index, index, acks);
-        input.key = if index == 1 {
-            beta.clone()
-        } else {
-            acme.clone()
-        };
-        let mut batch = EmitterPublishBatch::from_input(
-            if index == 2 {
-                named("independent")
-            } else {
-                source.clone()
-            },
-            input,
-            Timestamp::from_unix_nanos(index),
-        );
-        if index == 3 {
-            batch
-                .mark_delivered(0, DeliveredAcknowledgements::Host)
-                .assured("each fixture batch has one pending row before its delivery is marked");
-        }
-        if index == 4 {
-            batch
-                .mark_delivered(0, DeliveredAcknowledgements::Connector)
-                .assured("each fixture batch has one pending row before its delivery is marked");
-        }
-        buffer
-            .retain_without_cadence(batch)
-            .assured("the fixture buffer has an initialized immediate flush policy");
-        completions.push(completion);
-    }
-    buffer.report_staged_messages(1);
-    let mut retired = EmitterBranchRetirements::default();
-    retired.insert(source.clone(), acme.clone());
-    let mut sent = 0;
-    buffer
-        .retire_branches(&retired, &mut |report| sent += report.messages)
-        .await;
-    assert_eq!(sent, 1);
-    assert_eq!(buffer.pending_messages, 2);
-    assert_eq!(buffer.host.pending.len(), 2);
-    assert_eq!(buffer.host.pending[0].relay_batch().key, beta);
-    assert_eq!(buffer.host.pending[1].source_relay(), &named("independent"));
-    assert_eq!(buffer.buffered_messages.published.held(), 3);
-    assert_eq!(
-        buffer.buffered_messages.published.undelivered(),
-        3,
-        "the surviving branches' rows and the row the connector staged are undelivered"
-    );
-    buffer
-        .retire_branches(&retired, &mut |report| sent += report.messages)
-        .await;
-    assert_eq!(sent, 1, "delivered rows are counted once");
-    let [
-        pending,
-        first_survivor,
-        second_survivor,
-        delivered,
-        mut staged,
-    ] = completions
-        .try_into()
-        .assured("the fixture loop appended exactly five completion handles");
-    assert_eq!(
-        pending.wait().await,
-        AckOutcome::NoAck("emitter source branch retired".to_string())
-    );
-    assert_eq!(delivered.wait().await, AckOutcome::Ack);
-    assert!(
-        nervix_primitives::time::timeout(Duration::from_millis(20), staged.wait_for_progress())
-            .await
-            .is_err()
-    );
-    connector_acks
-        .assured("the fifth fixture row saved its connector acknowledgement above")
-        .ack_success();
-    assert_eq!(staged.wait().await, AckOutcome::Ack);
-    for batch in &mut buffer.host.pending {
-        batch
-            .mark_delivered(0, DeliveredAcknowledgements::Host)
-            .assured("both surviving fixture batches still have their one pending row");
-    }
-    assert_eq!(first_survivor.wait().await, AckOutcome::Ack);
-    assert_eq!(second_survivor.wait().await, AckOutcome::Ack);
-}
 
 #[nervix_primitives::test]
 async fn cancelled_message_error_delivery_keeps_the_record_pending() {
@@ -1097,6 +940,37 @@ fn a_row_staged_from_a_batch_a_retry_holds_is_counted_once() {
     assert_counts(&held_messages, 2, 2);
 }
 
+/// Giving batches up may wait between them. A task that ends at such a wait drops the call, and
+/// the buffer still holds and counts every batch, so the emitter's answer names them.
+#[nervix_primitives::test]
+async fn a_give_up_cut_at_a_wait_leaves_every_batch_in_the_buffer() {
+    /// More batches than one task's cooperative budget covers.
+    const BATCHES: usize = 512;
+    let (mut buffer, held_messages) = buffer_holding(&[1]);
+    for _ in 1..BATCHES {
+        retain(&mut buffer, &[1]);
+    }
+    for batch in &mut buffer.host.pending {
+        batch.give_up_now();
+    }
+    let given_up = {
+        let mut giving_up = std::pin::pin!(buffer.take_given_up(GiveUpClock::now()));
+        match futures_util::poll!(giving_up.as_mut()) {
+            std::task::Poll::Ready(given_up) => given_up.len(),
+            std::task::Poll::Pending => 0,
+        }
+    };
+    assert_counts(
+        &held_messages,
+        BATCHES
+            .checked_sub(given_up)
+            .expect("no batch is given up twice"),
+        BATCHES
+            .checked_sub(given_up)
+            .expect("no batch is given up twice"),
+    );
+}
+
 /// A batch that leaves the buffer takes with it only the rows still counted, and what happens to
 /// its rows afterwards counts nowhere. Nor does what happens to a copy of a buffered batch.
 #[nervix_primitives::test]
@@ -1705,11 +1579,20 @@ fn what_a_batch_keeps_for_its_error_route_has_a_flush_allowance_of_its_own() {
 
 #[test]
 fn a_kept_state_snapshot_counts_its_names_and_the_data_of_its_values() {
+    let decimal = |text: &str, precision: u64| {
+        let digits = nervix_models::DecimalDigits::new(precision, 2)
+            .assured("the test's digits are within the bounds");
+        let value = nervix_models::DecimalValue::read(text, digits)
+            .assured("the text is a value of its digits");
+        RuntimeValue::Decimal(Box::new(value))
+    };
     let state = HashMap::from_iter([
         ("relay_state.a.flag".to_string(), RuntimeValue::Bool(true)),
         ("relay_state.a.small".to_string(), RuntimeValue::U16(7)),
         ("relay_state.a.count".to_string(), RuntimeValue::I32(-3)),
         ("relay_state.a.total".to_string(), RuntimeValue::I64(9)),
+        ("relay_state.a.price".to_string(), decimal("19.99", 10)),
+        ("relay_state.a.notional".to_string(), decimal("19.99", 40)),
         (
             "relay_state.a.seen".to_string(),
             RuntimeValue::Datetime(
@@ -1733,8 +1616,9 @@ fn a_kept_state_snapshot_counts_its_names_and_the_data_of_its_values() {
         ),
     ]);
     let names: usize = state.keys().map(String::len).sum();
-    // A flag, a 16-bit, a 32-bit, a 64-bit and a datetime value, two strings and a pair.
-    let values: usize = 1 + 2 + 4 + 8 + 8 + (2 + 1) + (1 + 8);
+    // A flag, a 16-bit, a 32-bit, a 64-bit and a datetime value, a decimal of each width, two
+    // strings and a pair.
+    let values: usize = 1 + 2 + 4 + 8 + 8 + (16 + 32) + (2 + 1) + (1 + 8);
     let expected: u64 = (names + values).arch_into();
     assert_eq!(state_bytes(&state), expected);
 

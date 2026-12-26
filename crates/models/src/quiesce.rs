@@ -296,9 +296,26 @@ pub struct ModelChangeAspects {
     dynamic_updates: Vec<DynamicModelUpdate>,
 }
 
+impl ModelChangeAspect {
+    /// True for a change of a processor's named key, a deduplicator's keyspace or a reorderer's
+    /// ordering, which may name another key schema.
+    pub const fn replaces_processor_key(self) -> bool {
+        matches!(self, Self::DeduplicatorKeyspace | Self::ReordererOrdering)
+    }
+}
+
 impl ModelChangeAspects {
     pub fn aspects(&self) -> &[ModelChangeAspect] {
         &self.aspects
+    }
+
+    /// True when the change set replaces a processor's named key. The fields of the key schema it
+    /// names join the processor's schema fingerprint, so the entity swap that replaces the key
+    /// replaces the fingerprint with it.
+    pub fn replaces_processor_key(&self) -> bool {
+        self.aspects
+            .iter()
+            .any(|aspect| aspect.replaces_processor_key())
     }
 
     pub fn dynamic_updates(&self) -> &[DynamicModelUpdate] {
@@ -957,7 +974,7 @@ fn correlator_change_aspects(
     if base.materialized_state != candidate.materialized_state {
         changes.push(ModelChangeAspect::ProcessorMaterializedState);
     }
-    if base.correlate_where != candidate.correlate_where {
+    if base.correlate_by != candidate.correlate_by {
         changes.push(ModelChangeAspect::CorrelatorCorrelation);
     }
     if base.match_policy != candidate.match_policy {
@@ -1544,7 +1561,11 @@ mod tests {
                 },
             )]),
             parametrized_by: NodeParametrization::unparametrized(),
-            deduplicate_on: vec![crate::Expression::Literal(Literal::I64(1))],
+            deduplicate_on: crate::ProcessorKey {
+                schema: named("key"),
+                inherit: Some(crate::Inheritance::All),
+                assignments: Vec::new(),
+            },
             max_time: "10m".to_string(),
             mode: AckMode::Attached,
             filter_where: None,
@@ -1566,7 +1587,11 @@ mod tests {
                 },
             )]),
             parametrized_by: NodeParametrization::unparametrized(),
-            order_by: vec![crate::Expression::Literal(Literal::I64(1))],
+            order_by: crate::ProcessorKey {
+                schema: named("order_key"),
+                inherit: Some(crate::Inheritance::All),
+                assignments: Vec::new(),
+            },
             max_time: "10m".to_string(),
             mode: AckMode::Attached,
             filter_where: None,
@@ -1942,7 +1967,7 @@ mod tests {
         );
 
         let mut keyspace = base;
-        keyspace.deduplicate_on = vec![crate::Expression::Literal(Literal::I64(2))];
+        keyspace.deduplicate_on.schema = named("another_key");
         assert_single_aspect(
             Model::Deduplicator(deduplicator()),
             Model::Deduplicator(keyspace),
@@ -1970,13 +1995,23 @@ mod tests {
         );
 
         let mut ordering = base;
-        ordering.order_by = vec![crate::Expression::Literal(Literal::I64(2))];
+        ordering.order_by.schema = named("another_order_key");
         assert_single_aspect(
             Model::Reorderer(reorderer()),
-            Model::Reorderer(ordering),
+            Model::Reorderer(ordering.clone()),
             ModelChangeAspect::ReordererOrdering,
             QuiesceLevel::EntityPause,
         );
+        // A key on another schema replaces the processor's fingerprint with its key, while a
+        // holding time change keeps both.
+        assert!(
+            Model::Reorderer(reorderer())
+                .change_aspects_against(&Model::Reorderer(ordering))
+                .replaces_processor_key()
+        );
+        assert!(ModelChangeAspect::DeduplicatorKeyspace.replaces_processor_key());
+        assert!(!ModelChangeAspect::ReordererMaxTime.replaces_processor_key());
+        assert!(!ModelChangeAspect::DeduplicatorMaxTime.replaces_processor_key());
     }
 
     #[test]
@@ -2423,6 +2458,22 @@ mod catch_all_kind_tests {
         assert_eq!(changes.quiesce_level(), level);
     }
 
+    /// A correlation key of schema `order_key` whose left side assigns `value`.
+    fn correlation_key(value: i64) -> crate::CorrelationKey {
+        let side = |value| crate::KeyConstruction {
+            inherit: None,
+            assignments: vec![crate::Assignment {
+                target: crate::AssignmentTarget::bare(named("order_id")),
+                value,
+            }],
+        };
+        crate::CorrelationKey {
+            schema: named("order_key"),
+            left: side(expression(value)),
+            right: side(expression(1)),
+        }
+    }
+
     fn correlator() -> CreateCorrelator {
         CreateCorrelator {
             labels: Default::default(),
@@ -2431,7 +2482,7 @@ mod catch_all_kind_tests {
             right: ProcessorInputs::single(named("right_input")),
             output_routes: outputs(),
             parametrized_by: NodeParametrization::unparametrized(),
-            correlate_where: expression(1),
+            correlate_by: correlation_key(1),
             match_policy: CorrelatorMatchPolicy::Earliest,
             max_time: "1m".to_string(),
             timeout_policy: CorrelationTimeoutPolicy {
@@ -2462,7 +2513,7 @@ mod catch_all_kind_tests {
         let base = correlator();
 
         let mut correlation = base.clone();
-        correlation.correlate_where = expression(2);
+        correlation.correlate_by = correlation_key(2);
         assert_single_aspect(
             Model::Correlator(base.clone()),
             Model::Correlator(correlation),
@@ -2610,7 +2661,7 @@ mod catch_all_kind_tests {
             file: "models/score.onnx".to_string(),
             working_memory: InferencerWorkingMemory::Released,
             inputs: Vec::new(),
-            state: Vec::new(),
+            state: None,
             output_schema: Vec::new(),
             mode: AckMode::Attached,
             filter_where: None,
@@ -2788,7 +2839,7 @@ mod catch_all_kind_tests {
 
         let base = correlator();
         let mut recorrelated = base.clone();
-        recorrelated.correlate_where = expression(2);
+        recorrelated.correlate_by = correlation_key(2);
         assert_eq!(
             Model::Correlator(base)
                 .change_aspects_against(&Model::Correlator(recorrelated))

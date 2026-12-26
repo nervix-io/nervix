@@ -11,7 +11,9 @@
 //! A node that is turning off takes part in no service work: neither a commit, command or restore
 //! a client started, nor the coordination it runs for the cluster. Each task ends at its next
 //! await, and what it left undone is completed by the recovery that completes the work of a node
-//! that stopped: after a restart, or by the leader that follows.
+//! that stopped: after a restart, or by the leader that follows. The end of a hold that such a task
+//! engaged is no service work: it goes on until drain support ends, since the node's own save can
+//! wait for records the hold keeps.
 
 #![cfg_attr(
     nervix_lint,
@@ -57,9 +59,11 @@ impl ServiceTasks {
         F::Output: Send + 'static,
     {
         let cancellation = self.inner.participation.clone();
-        self.inner
-            .tracker
-            .spawn(cancellation.run_until_cancelled_owned(task))
+        nervix_primitives::task::spawn(
+            self.inner
+                .tracker
+                .track_future(cancellation.run_until_cancelled_owned(task)),
+        )
     }
 
     /// Stops this node taking part in service work: every service task ends at its next await, and

@@ -25,15 +25,17 @@ use arrow_schema::DataType;
 use meticulous::OptionExt as _;
 use strum::{AsRefStr, EnumString, IntoEnumIterator as _, IntoStaticStr, VariantNames};
 
+use crate::{
+    cast::ConversionKind,
+    json::JsonExtraction,
+    list_statistics::{ListStatistic, ListStatisticName},
+};
 pub use crate::{
     datetime::{DatetimeFormat, DatetimeParser, Zone},
     list_shape::{
         ArrayDimensions, ListShapeArgumentError, ListShapeFunction, ListShapeFunctionName,
     },
-};
-use crate::{
-    json::JsonExtraction,
-    list_statistics::{ListStatistic, ListStatisticName},
+    total::{Total, TotalFunction},
 };
 
 /// Identifies one semantic operation in a lowered VM program.
@@ -121,6 +123,21 @@ pub struct Program {
     pub invoke: Vec<SpannedInvocation>,
 }
 
+impl Program {
+    /// A program that produces the value of one assignment.
+    pub fn single_assignment(field: FieldRef, value: SpannedExpr) -> SpannedNode<Self> {
+        let span = value.span;
+        spanned(
+            Self {
+                filter: None,
+                set: vec![(field, value)],
+                invoke: Vec::new(),
+            },
+            span,
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Invocation {
     pub function: FunctionName,
@@ -146,6 +163,7 @@ pub enum Expr {
     Cast {
         expr: Box<SpannedExpr>,
         data_type: DataType,
+        kind: ConversionKind,
         on_failure: CastFailure,
     },
     Call {
@@ -181,9 +199,9 @@ pub enum Expr {
 /// What a cast yields for a value its target type cannot hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CastFailure {
-    /// The row reports a `cast_failed` error and yields null, as `expr AS TYPE` does.
+    /// The row reports a `cast_failed` error and yields null.
     Error,
-    /// The row yields a typed null and reports nothing, as `TRY_CAST(expr AS TYPE)` does.
+    /// The row yields a typed null and reports nothing.
     Null,
 }
 
@@ -381,15 +399,18 @@ impl Ord for Expr {
                 Self::Cast {
                     expr: left_expr,
                     data_type: left_type,
+                    kind: left_kind,
                     on_failure: left_failure,
                 },
                 Self::Cast {
                     expr: right_expr,
                     data_type: right_type,
+                    kind: right_kind,
                     on_failure: right_failure,
                 },
             ) => left_type
                 .cmp(right_type)
+                .then_with(|| left_kind.cmp(right_kind))
                 .then_with(|| left_failure.cmp(right_failure))
                 .then_with(|| cmp_spanned(left_expr, right_expr)),
             (
@@ -538,6 +559,7 @@ pub enum FunctionName {
     Reverse,
     Right,
     Round,
+    RoundHalfEven,
     Rpad,
     SplitPart,
     Split,
@@ -577,10 +599,9 @@ pub enum FunctionName {
     Array,
     Vec,
     Overlap,
-    Slice,
+    ListRange,
     Min,
     Max,
-    Mean,
     ListAdd,
     ListSub,
     ListMul,
@@ -592,7 +613,6 @@ pub enum FunctionName {
     ListAbs,
     Dot,
     Distance,
-    Sum,
     Last,
     First,
     Count,
@@ -610,6 +630,10 @@ pub enum FunctionName {
     ListShape(ListShapeFunction),
     #[strum(disabled)]
     ListStatistic(ListStatistic),
+    /// `sum` and `mean` over one list, or `SUM` and `AVG` before a window route reads them as its
+    /// aggregates, with the result type the call settled on.
+    #[strum(disabled)]
+    Total(Total),
     LeakSensitive,
     LookupHashMap,
     ReadHeader,
@@ -1061,6 +1085,24 @@ pub struct WindowAggregateInvocation {
     pub demand_id: usize,
     pub function: WindowAggregateFunction,
     pub percentile: Option<f64>,
+    /// The result type `SUM` and `AVG` settled on: the type the call wrote after its name or took
+    /// from the field it fills. Every other aggregate returns its one result type.
+    pub result_type: Option<DataType>,
+}
+
+impl WindowAggregateInvocation {
+    /// The function as `DESCRIBE` lists it: its name, and for `SUM` and `AVG` the result type
+    /// written as a call writes it, such as `SUM::<I64>`.
+    pub fn plexus_name(&self) -> String {
+        match &self.result_type {
+            Some(result_type) => format!(
+                "{}::<{}>",
+                self.function.plexus_name(),
+                crate::total::written_type(result_type)
+            ),
+            None => self.function.plexus_name().to_string(),
+        }
+    }
 }
 
 impl PartialEq for WindowAggregateInvocation {
@@ -1068,6 +1110,7 @@ impl PartialEq for WindowAggregateInvocation {
         self.demand_id == other.demand_id
             && self.function == other.function
             && self.percentile.map(f64::to_bits) == other.percentile.map(f64::to_bits)
+            && self.result_type == other.result_type
     }
 }
 
@@ -1078,6 +1121,7 @@ impl Hash for WindowAggregateInvocation {
         self.demand_id.hash(state);
         self.function.hash(state);
         self.percentile.map(f64::to_bits).hash(state);
+        self.result_type.hash(state);
     }
 }
 
@@ -1091,6 +1135,7 @@ impl Ord for WindowAggregateInvocation {
                     .map(f64::to_bits)
                     .cmp(&other.percentile.map(f64::to_bits))
             })
+            .then_with(|| self.result_type.cmp(&other.result_type))
     }
 }
 
@@ -1177,14 +1222,18 @@ impl FunctionName {
         names.extend(DatetimeFunctionName::iter().map(|function| function.to_string()));
         names.extend(ListShapeFunctionName::iter().map(|function| function.to_string()));
         names.extend(ListStatisticName::iter().map(|function| function.to_string()));
+        // `AVG` averages a window's rows, and only a window route calls it.
+        names
+            .extend([TotalFunction::Sum, TotalFunction::Mean].map(|function| function.to_string()));
         names.extend(["ceiling", "power", "substring"].map(str::to_string));
         names.sort();
         names.dedup();
         names
     }
 
-    /// Builtins a node selector can use with only the committed node record as input.
-    pub fn node_selector_completion_names() -> Vec<String> {
+    /// The ordinary builtins that give the same arguments the same value every time and do nothing
+    /// else.
+    pub fn deterministic_completion_names() -> Vec<String> {
         let mut names = Self::ordinary_completion_names();
         names.retain(|name| {
             let Some(semantics) = crate::builtin_function_semantics(&Self::parse(name)) else {
@@ -1192,6 +1241,12 @@ impl FunctionName {
             };
             semantics.volatility == crate::Volatility::Immutable && !semantics.has_side_effects
         });
+        names
+    }
+
+    /// Builtins a node selector can use with only the committed node record as input.
+    pub fn node_selector_completion_names() -> Vec<String> {
+        let mut names = Self::deterministic_completion_names();
         names.push(Self::Tag.as_str().to_string());
         names
     }
@@ -1269,6 +1324,7 @@ impl FunctionName {
             "reverse" => Self::Reverse,
             "right" => Self::Right,
             "round" => Self::Round,
+            "round_half_even" => Self::RoundHalfEven,
             "rpad" => Self::Rpad,
             "split_part" => Self::SplitPart,
             "split" => Self::Split,
@@ -1308,10 +1364,9 @@ impl FunctionName {
             "array" => Self::Array,
             "vec" => Self::Vec,
             "overlap" => Self::Overlap,
-            "slice" => Self::Slice,
+            "list_range" => Self::ListRange,
             "min" => Self::Min,
             "max" => Self::Max,
-            "mean" => Self::Mean,
             "list_add" => Self::ListAdd,
             "list_sub" => Self::ListSub,
             "list_mul" => Self::ListMul,
@@ -1323,7 +1378,6 @@ impl FunctionName {
             "list_abs" => Self::ListAbs,
             "dot" => Self::Dot,
             "distance" => Self::Distance,
-            "sum" => Self::Sum,
             "last" => Self::Last,
             "first" => Self::First,
             "count" => Self::Count,
@@ -1409,6 +1463,7 @@ impl FunctionName {
             Self::Reverse => "reverse",
             Self::Right => "right",
             Self::Round => "round",
+            Self::RoundHalfEven => "round_half_even",
             Self::Rpad => "rpad",
             Self::SplitPart => "split_part",
             Self::Split => "split",
@@ -1448,10 +1503,9 @@ impl FunctionName {
             Self::Array => "array",
             Self::Vec => "vec",
             Self::Overlap => "overlap",
-            Self::Slice => "slice",
+            Self::ListRange => "list_range",
             Self::Min => "min",
             Self::Max => "max",
-            Self::Mean => "mean",
             Self::ListAdd => "list_add",
             Self::ListSub => "list_sub",
             Self::ListMul => "list_mul",
@@ -1463,7 +1517,6 @@ impl FunctionName {
             Self::ListAbs => "list_abs",
             Self::Dot => "dot",
             Self::Distance => "distance",
-            Self::Sum => "sum",
             Self::Last => "last",
             Self::First => "first",
             Self::Count => "count",
@@ -1478,6 +1531,7 @@ impl FunctionName {
             Self::Datetime(function) => function.name().into(),
             Self::ListShape(function) => function.name().into(),
             Self::ListStatistic(statistic) => statistic.name().into(),
+            Self::Total(total) => total.function.into(),
             Self::LeakSensitive => "leak_sensitive",
             Self::LookupHashMap => "lookup_hash_map",
             Self::ReadHeader => "read_header",
@@ -1601,5 +1655,17 @@ mod completion_tests {
         assert!(!names.contains(&"read_header".to_string()));
         assert!(!names.contains(&"write_header".to_string()));
         assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn the_deterministic_catalog_is_the_ordinary_one_without_the_volatile_calls() {
+        let deterministic = FunctionName::deterministic_completion_names();
+        let mut left_out = FunctionName::ordinary_completion_names();
+        left_out.retain(|name| !deterministic.contains(name));
+        assert_eq!(left_out, ["now", "uuid_v4", "uuid_v7"]);
+
+        let mut of_a_node = deterministic;
+        of_a_node.push("tag".to_string());
+        assert_eq!(FunctionName::node_selector_completion_names(), of_a_node);
     }
 }

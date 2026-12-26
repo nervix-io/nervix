@@ -11,12 +11,12 @@ use nervix_primitives::{
 use thiserror::Error;
 
 use crate::{
-    AdmissionError, BlockingCapacity, BlockingIoSnapshot, BlockingRuntime, Cancellation,
-    CapacityWaits, Charge, ChargedBytes, ConnectorBlockingPermit, ConnectorBlockingSnapshot,
-    CpuSemaphore, CpuSemaphoreSnapshot, DataKind, DataLimits, DataSnapshot, ExecutionConfig,
-    ExecutionConfigError, ExecutionError, HeldMemory, MemoryBudgetSnapshot, MemoryClass,
-    OperationLimits, QuiesceScope, Reservation, blocking, cpu_semaphore::CpuPermits,
-    data::DataRequest, limits::ValidatedConfig, memory::MemoryBudget,
+    AdmissionError, BlockingCapacity, BlockingIoSnapshot, BlockingRuntime, COOPERATIVE_UNIT_ITEMS,
+    Cancellation, CapacityWaits, Charge, ChargedBytes, ConnectorBlockingPermit,
+    ConnectorBlockingSnapshot, CpuSemaphore, CpuSemaphoreSnapshot, DataKind, DataLimits,
+    DataSnapshot, ExecutionConfig, ExecutionConfigError, ExecutionError, HeldMemory,
+    MemoryBudgetSnapshot, MemoryClass, OperationLimits, QuiesceScope, Reservation, blocking,
+    cpu_semaphore::CpuPermits, data::DataRequest, limits::ValidatedConfig, memory::MemoryBudget,
 };
 
 /// What admits a job whose memory its caller cannot charge up front, such as code a library
@@ -72,6 +72,18 @@ pub enum CpuForm {
 pub const INLINE_JOB_BYTES: u64 = 64 * 1024;
 
 impl CpuForm {
+    /// The form of a job whose time follows how many `items` it visits, each of them no slower than
+    /// an item of a cooperative loop: inline while they fit one cooperative unit, and behind
+    /// `semaphore` otherwise. A job that visits items takes little memory for them, so its charge
+    /// says nothing about its time.
+    pub fn for_items(items: usize, semaphore: CpuSemaphore) -> Self {
+        if items <= COOPERATIVE_UNIT_ITEMS {
+            Self::Inline
+        } else {
+            Self::Behind(semaphore)
+        }
+    }
+
     /// Whether a job holding `bytes` runs inline only because its charge is small: its growth
     /// must then stay small too.
     pub(crate) fn inline_by_size(self, bytes: u64) -> bool {

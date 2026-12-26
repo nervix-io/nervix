@@ -18,9 +18,10 @@ use nervix_client_wire::{
     UploadFailure, UploadReply,
 };
 use nervix_models::{
-    BackupArchiveSummary, CommandExecutionReference, DropReport, ResourceDescription,
-    ResourceUploadIdentity, RestoreReport, StopReport, TransactionInspection,
-    TransactionOperationAdmission, TransactionPreviewIdentity, TransactionStatus,
+    BackupArchiveSummary, ClusterStatus, CommandExecutionReference, DropReport,
+    ResourceDescription, ResourceUploadIdentity, RestoreReport, StateChangeReport, StopReport,
+    TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
+    TransactionStatus,
 };
 use url::Url;
 
@@ -70,6 +71,13 @@ pub struct CommandOutcome {
     pub drop_report: Option<Box<DropReport>>,
     /// How the stop a `STOP` requested ended and what its teardown cut.
     pub stop_report: Option<Box<StopReport>>,
+    /// What a statement that changes a state table, `DELETE … STATE` or `UPDATE … STATE`, changed in
+    /// each partition. Present also when the statement was cancelled or failed on part of the table,
+    /// so the caller learns what stays changed.
+    pub state_change: Option<Box<StateChangeReport>>,
+    /// What `SHOW CLUSTER STATUS` says of the node that answered it: the committed graphs it
+    /// loaded, and why it could not load newer ones.
+    pub cluster_status: Option<Box<ClusterStatus>>,
 }
 
 /// What became of a resource upload.
@@ -127,6 +135,8 @@ impl CommandOutcome {
             restore: None,
             drop_report: None,
             stop_report: None,
+            state_change: None,
+            cluster_status: None,
         }
     }
 
@@ -216,6 +226,9 @@ impl CommandOutcome {
         match &self.disposition {
             CommandDisposition::NotLeader(redirect) => Routing::for_redirect(redirect),
             CommandDisposition::TransactionDetached { .. } => Routing::Detached,
+            CommandDisposition::OutcomeUnknown(wire::UnknownOutcomeCause::LeadershipLost) => {
+                Routing::AwaitLeader(LeaderRetryCause::UnknownOutcome)
+            }
             CommandDisposition::OutcomeUnknown(_) => Routing::AwaitOutcome,
             CommandDisposition::Completed { .. }
             | CommandDisposition::Failed
@@ -268,6 +281,8 @@ impl From<wire::CommandOutcome> for CommandOutcome {
             restore: outcome.restore,
             drop_report: outcome.drop_report,
             stop_report: outcome.stop_report,
+            state_change: outcome.state_change,
+            cluster_status: outcome.cluster_status,
         }
     }
 }
@@ -365,6 +380,16 @@ fn shifted_span(span: SourceSpan, offset: usize) -> Option<SourceSpan> {
     Some(shifted)
 }
 
+/// What a refusal establishes about the leadership needed to retry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeaderRetryCause {
+    /// The serving node reports no usable route. A fresh announcement is needed.
+    Election,
+    /// The serving node reports an uncertain outcome. A different leader previously announced
+    /// by this exchange can already help recover it.
+    UnknownOutcome,
+}
+
 /// What a reply asks of the client before the request it answers is complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Routing<'a> {
@@ -372,25 +397,24 @@ pub(crate) enum Routing<'a> {
     Complete,
     /// The leader serves the request at this URI: move the session there and send it again.
     Redirect(&'a Url),
-    /// No leader is known, or it advertises no session URI: wait for the election to settle and
-    /// send the request again.
-    AwaitElection,
+    /// A new leader or a write readiness notice lets the client send the same request again.
+    AwaitLeader(LeaderRetryCause),
     /// The node serving the session holds no binding for its transaction. Attaching the
     /// transaction again restores the binding there, after which the command can run.
     Detached,
     /// The command was durably admitted and its outcome is not known yet. Sending it again with
-    /// the same execution reference recovers the outcome.
+    /// the same execution reference recovers the outcome. There is no session notice for it.
     AwaitOutcome,
 }
 
 impl<'a> Routing<'a> {
     pub(crate) fn for_redirect(redirect: &'a LeaderRedirect) -> Self {
         let Some(leader) = &redirect.leader else {
-            return Self::AwaitElection;
+            return Self::AwaitLeader(LeaderRetryCause::Election);
         };
         match &leader.grpc_uri {
             Some(uri) => Self::Redirect(uri),
-            None => Self::AwaitElection,
+            None => Self::AwaitLeader(LeaderRetryCause::Election),
         }
     }
 

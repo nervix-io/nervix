@@ -2,6 +2,7 @@ mod byte_pace;
 mod metric_total;
 mod paced_connection;
 mod paced_interconnect;
+mod paced_upstream;
 mod snapshot_receive;
 mod status;
 
@@ -11,6 +12,7 @@ use std::{
     fs::OpenOptions,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU16,
     path::{Path, PathBuf},
     str::FromStr,
     time::{Duration, SystemTime},
@@ -53,14 +55,16 @@ use nervix_connector_kafka::testing_rdkafka::{
     producer::{FutureProducer, FutureRecord},
     topic_partition_list::{Offset, TopicPartitionList},
 };
-use nervix_consensus::{RaftRetentionSettings, RaftTimings};
+use nervix_consensus::{ConsensusTestProbe, RaftRetentionSettings, RaftTimings};
 use nervix_dns::{DnsConfiguration, DnsResolver};
 use nervix_execution::Executor;
 use nervix_interconnect::{
     BootstrapExpectation, ControlEnvelope, Envelope, PeerResolver, PeerTarget, RuntimeErrorEvent,
     TlsConfigBundle, Transport, TransportClock, TransportIdentity, TransportOptions,
 };
-use nervix_models::{ClusterNodeName, NodeEndpoint, NodeTags, TrustRootFingerprint};
+use nervix_models::{
+    ClusterNodeName, DomainName, DomainSchedule, NodeEndpoint, NodeTags, TrustRootFingerprint,
+};
 use nervix_plexus::client_statement::ClientStatement;
 use nervix_primitives::{
     runtime::Handle,
@@ -72,6 +76,7 @@ use nervix_primitives::{
 };
 use nervix_test_environment::workspace_root;
 use paced_interconnect::PacedInterconnect;
+pub(crate) use snapshot_receive::ArchivedBranchList;
 use status::ClusterStatus;
 
 /// Cucumber node ids are fixed strings from the feature files, so they always parse.
@@ -88,9 +93,10 @@ use nervix_primitives::{
 use nervix_server::{
     FaultInjection, SchedulerMode,
     application::{
-        Application, CommandExecutionPolicy, GrpcTransport, InternalTransportMode, NodeDetection,
-        NodeIdentity, NodeSettings, SchedulingSettings, SettingOverride, ShutdownCoordinator,
-        ShutdownOutcome, ShutdownSettings, StorageKeySource, TransactionBounds, TransactionLimits,
+        Application, CommandExecutionPolicy, FileReloadRequests, GrpcTransport,
+        InternalTransportMode, NodeDetection, NodeIdentity, NodeSettings, ReloadVerdict,
+        SchedulingSettings, SettingOverride, ShutdownCoordinator, ShutdownOutcome,
+        ShutdownSettings, StorageKeySource, TransactionBounds, TransactionLimits,
         init_tracing_to_file,
     },
     cluster::{MembershipSettings, MembershipValues},
@@ -135,6 +141,7 @@ use super::{
         REDIS_ADDR, REDIS_SMALL_BULK_LIMIT_ADDR, SQS_ENDPOINT, SQS_TLS_ENDPOINT,
     },
     kafka_group_member::ExternalKafkaGroupMember,
+    kafka_group_report::describe_scenario_groups,
     nats_observer::NatsObserver,
     node_liveness::{
         NodeStartupError, NodeTaskState, NodeTaskTerminalOutcome, NodeTaskWaitOutcome,
@@ -684,6 +691,8 @@ impl InterconnectCertificateProfile {
 pub(crate) enum TestCertificateValidity {
     Current,
     Expired,
+    /// Valid now and until this instant, to the second the certificate encodes.
+    ExpiresAt(SystemTime),
 }
 
 impl std::fmt::Debug for InterconnectTestCa {
@@ -809,9 +818,18 @@ impl InterconnectTestCa {
                 .try_into()
                 .map_err(io::Error::other)?,
         ));
-        if validity == TestCertificateValidity::Expired {
-            params.not_before = date_time_ymd(2000, 1, 1);
-            params.not_after = date_time_ymd(2001, 1, 1);
+        match validity {
+            TestCertificateValidity::Current => {}
+            TestCertificateValidity::Expired => {
+                params.not_before = date_time_ymd(2000, 1, 1);
+                params.not_after = date_time_ymd(2001, 1, 1);
+            }
+            TestCertificateValidity::ExpiresAt(expiry) => {
+                let since_epoch = expiry
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_err(io::Error::other)?;
+                params.not_after = date_time_ymd(1970, 1, 1) + since_epoch;
+            }
         }
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![
@@ -1358,7 +1376,7 @@ impl TestClusterConfig {
             )
             .map_err(|report| io::Error::other(format!("{report:#}")))?,
             memory_pressure: self.memory_pressure_settings()?,
-            shutdown: ShutdownSettings::resolve(Some(self.shutdown_timeout), None),
+            shutdown: ShutdownSettings::resolve(Some(self.shutdown_timeout), None, None),
             ..NodeSettings::default()
         };
         settings.runtime.data_plane =
@@ -2089,6 +2107,33 @@ impl Cluster {
         handle.stop().await
     }
 
+    /// Hands `edit` the committed Models of `domain` in the database of the stopped node `node_id`,
+    /// so its next start finds data that a server with other validation rules could have
+    /// committed. No other node's data changes. `edit` runs on a blocking task.
+    pub(crate) async fn rewrite_stopped_domain_models<E>(
+        &self,
+        node_id: &str,
+        domain: DomainName,
+        edit: E,
+    ) -> io::Result<()>
+    where
+        E: FnOnce(&mut DomainSchedule) + Send + 'static,
+    {
+        let handle = self
+            .nodes
+            .get(node_id)
+            .unwrap_or_else(|| panic!("unknown node '{node_id}'"));
+        assert!(
+            !handle.task.is_running(),
+            "node '{node_id}' holds its database open until it has stopped"
+        );
+        let consensus = handle.spec.db_path()?.join("consensus");
+        crate::common::runner_offload::off_the_runner(move || {
+            ConsensusTestProbe::rewrite_stopped_domain_models(&consensus, &domain, edit)
+        })
+        .await
+    }
+
     /// Hold a stopped node's metrics listener until its next failed startup has been cleaned up.
     pub(crate) async fn occupy_observability_port_for_start(
         &mut self,
@@ -2109,6 +2154,41 @@ impl Cluster {
         handle.startup_listener_collision =
             Some(TokioTcpListener::bind((HOST, handle.spec.observability_port)).await?);
         Ok(())
+    }
+
+    /// Asks `node_id` to reload its files, as SIGHUP asks a server process, and returns how the
+    /// attempt that served the request ended. A node not launched yet is refused.
+    pub(crate) async fn reload_files(&self, node_id: &str) -> io::Result<ReloadVerdict> {
+        let handle = self
+            .nodes
+            .get(node_id)
+            .ok_or_else(|| io::Error::other(format!("unknown node '{node_id}'")))?;
+        let Some(file_reloads) = &handle.file_reloads else {
+            return Err(io::Error::other(format!(
+                "node '{node_id}' has not been launched"
+            )));
+        };
+        let request = file_reloads.request();
+        timeout(FILE_RELOAD_DEADLINE, file_reloads.finished(request))
+            .await
+            .map_err(|_| {
+                io::Error::other(format!(
+                    "node '{node_id}' finished no file reload within {FILE_RELOAD_DEADLINE:?}"
+                ))
+            })
+    }
+
+    /// Asks every running node to reload its files, one after another, and returns how each
+    /// attempt ended, by node.
+    pub(crate) async fn reload_files_of_every_node(
+        &self,
+    ) -> io::Result<BTreeMap<String, ReloadVerdict>> {
+        let mut verdicts = BTreeMap::new();
+        for node_id in self.nodes.keys() {
+            nervix_primitives::task::consume_budget().await;
+            verdicts.insert(node_id.clone(), self.reload_files(node_id).await?);
+        }
+        Ok(verdicts)
     }
 
     /// How the last stop of `node_id` that a scenario requested and waited for ended, or `None`
@@ -2142,6 +2222,21 @@ impl Cluster {
         dns.publish(node_id, index, address.listen_ip);
         handle.spec.set_interconnect_address(address);
         Ok(())
+    }
+
+    /// Rewrite the cluster's hosts file so it gives `node_id`'s name the address the node listens
+    /// on now, as after it moved behind its name. The nodes read the file again only when they are
+    /// asked to reload their files.
+    pub(crate) fn name_node_in_hosts_file(&self, node_id: &str) -> io::Result<()> {
+        let Some(dns) = &self.dns else {
+            return Err(io::Error::other(
+                "only a cluster addressed by names has a hosts file to rewrite",
+            ));
+        };
+        let handle = self.nodes.get(node_id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("unknown node '{node_id}'"))
+        })?;
+        dns.name_in_hosts_file(node_id, handle.spec.interconnect_ip)
     }
 
     /// Answer `node_id`'s name with `answer` in place of its address.
@@ -2246,20 +2341,18 @@ impl Cluster {
             node.spec.interconnect_tls_key = key;
         }
         self.interconnect_ca = interconnect_ca;
-        sleep(Duration::from_secs(3)).await;
         Ok(())
     }
 
     /// Overwrite the CA file every node reads with a root that issued none of their certificates,
-    /// as a copy mistake would, and give every node's reload time to judge the result. The
-    /// harness's authority, which probes issue from, stays the one that issued them.
+    /// as a copy mistake would. The harness's authority, which probes issue from, stays the one
+    /// that issued them.
     pub(crate) async fn replace_interconnect_trust_with_unrelated_authority(
         &mut self,
     ) -> io::Result<()> {
         let profile = InterconnectCertificateProfile::default();
         let unrelated = InterconnectTestCa::unrelated_authority_pem(profile)?;
         std::fs::write(&self.interconnect_ca.path, unrelated)?;
-        sleep(Duration::from_secs(3)).await;
         Ok(())
     }
 
@@ -2944,6 +3037,22 @@ impl Cluster {
         &self,
         group: &str,
     ) -> io::Result<String> {
+        let members = self.kafka_consumer_group_stable_members(group, 1).await?;
+        let mut members = members.into_iter();
+        let member = members
+            .next()
+            .verified("the wait ends only once the group has exactly one member");
+        Ok(member)
+    }
+
+    /// The member ids of Kafka consumer group `group` once the group is stable with exactly
+    /// `expected` members: the rebalance their joining began has ended, and each of them holds the
+    /// partitions it keeps for as long as nobody joins or leaves.
+    pub(crate) async fn kafka_consumer_group_stable_members(
+        &self,
+        group: &str,
+        expected: usize,
+    ) -> io::Result<Vec<String>> {
         let inspect = || {
             let dependencies = self.dependencies.clone();
             let group = group.to_owned();
@@ -2962,20 +3071,33 @@ impl Cluster {
             .poll_until(
                 POLL_INTERVAL,
                 |_| inspect(),
-                |(state, members)| state == "Stable" && members.len() == 1,
+                |(state, members)| state == "Stable" && members.len() == expected,
             )
             .await
             .map_err(|observed| {
                 io::Error::other(format!(
-                    "Kafka consumer group '{group}' did not become stable with one member: \
-                     {observed:?}"
+                    "Kafka consumer group '{group}' did not become stable with {expected} \
+                     members: {observed:?}"
                 ))
             })?;
-        let mut members = members.into_iter();
-        let member = members
-            .next()
-            .verified("the poll ends only once the group has exactly one member");
-        Ok(member)
+        Ok(members)
+    }
+
+    /// What the Kafka broker says until `answers` passes about the consumer groups and topics named
+    /// after `test_id`, or `None` when the scenario started no Kafka broker.
+    pub(crate) async fn describe_kafka_groups(
+        &self,
+        test_id: &str,
+        answers: PhaseDeadline,
+    ) -> Option<String> {
+        let Ok(config) = kafka_client_config(&self.dependencies) else {
+            return None;
+        };
+        let test_id = test_id.to_owned();
+        let described = crate::common::runner_offload::off_the_runner(move || {
+            describe_scenario_groups(&config, &test_id, answers)
+        });
+        Some(described.await)
     }
 
     /// Whether the Kafka broker knows `topic`. The metadata request names the topic from a
@@ -3195,6 +3317,16 @@ impl Cluster {
             .get(node_id)
             .ok_or_else(|| io::Error::other(format!("unknown node '{node_id}'")))?;
         Ok(handle.spec.http_uri(path))
+    }
+
+    /// The URI of `path` on the node's HTTPS listener under the server name `host`, which only a
+    /// client that resolves `host` to [`Self::https_address`] reaches.
+    pub(crate) fn https_uri(&self, node_id: &str, host: &str, path: &str) -> io::Result<String> {
+        let handle = self
+            .nodes
+            .get(node_id)
+            .ok_or_else(|| io::Error::other(format!("unknown node '{node_id}'")))?;
+        Ok(handle.spec.https_uri(host, path))
     }
 
     pub(crate) fn web_console_url_with_password(
@@ -3590,7 +3722,30 @@ impl Cluster {
         topic: &str,
         payloads: &[Vec<u8>],
     ) -> io::Result<()> {
-        publish_kafka_payloads(&self.dependencies, topic, payloads).await
+        publish_kafka_payloads(
+            &self.dependencies,
+            topic,
+            payloads,
+            KafkaBurstPlacement::ProducerChoice,
+        )
+        .await
+    }
+
+    /// Publishes every payload through one producer, the first to partition 0, the next to
+    /// partition 1 and so on, starting over after the last of the topic's `partitions`.
+    pub(crate) async fn publish_kafka_payloads_evenly(
+        &self,
+        topic: &str,
+        partitions: NonZeroU16,
+        payloads: &[Vec<u8>],
+    ) -> io::Result<()> {
+        publish_kafka_payloads(
+            &self.dependencies,
+            topic,
+            payloads,
+            KafkaBurstPlacement::InTurn { partitions },
+        )
+        .await
     }
 
     pub(crate) async fn publish_kafka_partition(
@@ -4080,6 +4235,41 @@ impl Cluster {
         publish_http(&handle.spec, host, path, payload).await
     }
 
+    /// Sends a request through the public endpoint listener and leaves its full reply to the test.
+    pub(crate) async fn request_endpoint(
+        &self,
+        node_id: &str,
+        method: reqwest::Method,
+        host: &str,
+        path: &str,
+        ca_pem: Option<&str>,
+    ) -> io::Result<reqwest::Response> {
+        let handle = self
+            .nodes
+            .get(node_id)
+            .unwrap_or_else(|| panic!("unknown node '{node_id}'"));
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+        let uri = if let Some(ca_pem) = ca_pem {
+            let certificate =
+                reqwest::Certificate::from_pem(ca_pem.as_bytes()).map_err(io::Error::other)?;
+            builder = builder
+                .add_root_certificate(certificate)
+                .resolve(host, parse_addr(&handle.spec.https_addr())?);
+            handle.spec.https_uri(host, path)
+        } else {
+            handle.spec.http_uri(path)
+        };
+        let client = builder.build().map_err(io::Error::other)?;
+        client
+            .request(method, uri)
+            .header(reqwest::header::HOST, host)
+            .send()
+            .await
+            .map_err(io::Error::other)
+    }
+
     /// A publisher to the acknowledged HTTP endpoint at `host` and `path` on `node_id`, which
     /// waits at most `wait` for each payload's graph acknowledgement.
     pub(crate) fn acknowledged_http_publisher(
@@ -4416,6 +4606,11 @@ impl Cluster {
             .block_gossip_for_node(node_name(node_id), send_delay);
     }
 
+    pub(crate) fn block_gossip_between(&self, sending_node_id: &str, receiving_node_id: &str) {
+        self.fault_injection
+            .block_gossip_between(node_name(sending_node_id), node_name(receiving_node_id));
+    }
+
     pub(crate) fn restore_gossip_for_node(&self, node_id: &str) {
         self.fault_injection
             .restore_gossip_for_node(&node_name(node_id));
@@ -4558,6 +4753,13 @@ impl Cluster {
             nervix_models::DomainName::parse(domain).expect("a scenario domain is valid"),
             std::num::NonZeroUsize::new(count).expect("a refusal count is positive"),
         );
+    }
+
+    pub(crate) fn fail_next_wasm_reset_readiness_publication(&self, domain: &str) {
+        self.fault_injection
+            .fail_next_wasm_reset_readiness_publication(
+                nervix_models::DomainName::parse(domain).expect("a scenario domain is valid"),
+            );
     }
 
     pub(crate) fn fail_wasm_reset_publications(&self, domain: &str) {
@@ -5408,6 +5610,10 @@ impl Cluster {
     }
 }
 
+/// How long a step waits for a node to finish the file reload it asked for, on a loaded host. A
+/// reload reads a handful of small files.
+const FILE_RELOAD_DEADLINE: Duration = Duration::from_secs(60);
+
 /// One node in a test cluster. Every fault is reached through the shared injection handle, so
 /// arming a fault and the node that observes it can never drift apart.
 #[derive(Debug)]
@@ -5419,6 +5625,9 @@ struct NodeHandle {
     config: TestClusterConfig,
     task: OwnedNodeTask,
     shutdown: Option<ShutdownCoordinator>,
+    /// Where the current launch is asked to reload its files, as SIGHUP asks a server process.
+    /// `None` until the node has been launched.
+    file_reloads: Option<FileReloadRequests>,
     /// How the last stop a scenario requested and waited for ended, kept after its coordinator
     /// is released so the scenario can read the outcome of each shutdown phase.
     last_shutdown: Option<ShutdownOutcome>,
@@ -5450,6 +5659,7 @@ impl NodeHandle {
             config,
             task: OwnedNodeTask::not_started(),
             shutdown: None,
+            file_reloads: None,
             last_shutdown: None,
             stop_clock: None,
             roots,
@@ -5594,6 +5804,7 @@ impl NodeHandle {
             .licensing_test_support(self.config.licensing_test_support.clone())
             .build();
         let shutdown = application.shutdown.clone();
+        self.file_reloads = Some(application.file_reloads.clone());
         self.launched_settings = Some(settings);
         // Published before the task is spawned and handed to that task, so the watchdog sees the
         // node for exactly as long as it runs: the registration leaves the registry when the task
@@ -5715,7 +5926,7 @@ impl NodeHandle {
     /// that from the lock check and from the node's next start.
     fn give_back_registration_left_by(&self, outcome: &NodeTaskTerminalOutcome) {
         match outcome {
-            NodeTaskTerminalOutcome::Panic(_) | NodeTaskTerminalOutcome::Cancellation(_) => {
+            NodeTaskTerminalOutcome::Panic(_) | NodeTaskTerminalOutcome::Cancellation => {
                 self.fault_injection
                     .unregister_consensus(&node_name(&self.spec.node_id));
             }
@@ -6724,7 +6935,9 @@ pub(crate) async fn publish_http_uri_with_headers(
         .header(reqwest::header::CONTENT_TYPE, content_type)
         .body(payload.to_vec());
     for (name, value) in headers {
-        request = request.header(*name, *value);
+        let value =
+            reqwest::header::HeaderValue::from_bytes(value.as_bytes()).map_err(io::Error::other)?;
+        request = request.header(*name, value);
     }
     let response = request.send().await.map_err(io::Error::other)?;
 
@@ -7882,11 +8095,35 @@ async fn publish_kafka_with_headers(
     publish_kafka_record(dependencies, topic, None, payload, &headers).await
 }
 
-/// Publishes every payload through one producer, so the ingestor polls them as one group.
+/// Which partitions of its topic one burst of payloads is published to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KafkaBurstPlacement {
+    /// The producer chooses. It keeps a burst without keys together in one or two partitions.
+    ProducerChoice,
+    /// Each payload goes to the partition after the one before it, over the topic's `partitions`.
+    InTurn { partitions: NonZeroU16 },
+}
+
+impl KafkaBurstPlacement {
+    /// The partition of the burst's payload at `index`, or none when the producer chooses it.
+    fn partition_of(self, index: usize) -> Option<i32> {
+        match self {
+            Self::ProducerChoice => None,
+            Self::InTurn { partitions } => {
+                let turn = index % usize::from(partitions.get());
+                Some(i32::try_from(turn).assured("a turn stays below a 16-bit partition count"))
+            }
+        }
+    }
+}
+
+/// Publishes every payload through one producer, so an ingestor polls a partition's payloads as one
+/// group.
 async fn publish_kafka_payloads(
     dependencies: &DependencyEndpoints,
     topic: &str,
     payloads: &[Vec<u8>],
+    placement: KafkaBurstPlacement,
 ) -> io::Result<()> {
     let mut client_config = kafka_client_config(dependencies)?;
     let producer: FutureProducer = client_config
@@ -7895,12 +8132,13 @@ async fn publish_kafka_payloads(
         .create()
         .map_err(io::Error::other)?;
     let mut deliveries = Vec::with_capacity(payloads.len());
-    for payload in payloads {
+    for (index, payload) in payloads.iter().enumerate() {
         nervix_primitives::task::consume_budget().await;
-        deliveries.push(producer.send(
-            FutureRecord::<(), [u8]>::to(topic).payload(payload.as_slice()),
-            Duration::from_secs(5),
-        ));
+        let mut record = FutureRecord::<(), [u8]>::to(topic).payload(payload.as_slice());
+        if let Some(partition) = placement.partition_of(index) {
+            record = record.partition(partition);
+        }
+        deliveries.push(producer.send(record, Duration::from_secs(5)));
     }
     let results = nervix_primitives::time::timeout(
         Duration::from_secs(10),

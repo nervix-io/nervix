@@ -13,8 +13,8 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 /**
- * The typed reports of a DROP and a STOP: what a dropped entity discarded, and how a stop ended and
- * what it cut. Each test creates the graph it drops or stops.
+ * The typed reports of a DROP, a STOP and a change of state rows: what a dropped entity discarded, how
+ * a stop ended and what it cut, and what each partition changed. Each test creates its own graph.
  */
 @Tag("cluster")
 public final class CommandReportTests {
@@ -93,6 +93,151 @@ public final class CommandReportTests {
         }
     }
 
+    @Test
+    void aStateChangeReportSaysWhatEachPartitionChanged() throws Exception {
+        var cluster = new Cluster();
+        String deduplicator = cluster.unique("seen");
+        try (var session = cluster.connect(); var cancel = deadline()) {
+            readingsSeenByADeduplicator(session, cluster.domain, deduplicator);
+            // ANCHOR: state_change
+            // One sensor's reading is zero, so the condition cannot be evaluated in that sensor's
+            // branch, which keeps its key. The other three sensors' keys go.
+            Nervix.StateChangeReport report;
+            try (var outcome = session.command(
+                    "DELETE DEDUPLICATOR " + deduplicator + " STATE keys WHERE 100 / state.reading > 10;", cancel)) {
+                assertEquals(Nervix.Disposition.FAILED, outcome.disposition());
+                report = outcome.stateChange();
+            }
+            assertNotNull(report);
+            assertEquals("DEDUPLICATOR", report.entityKind());
+            assertEquals(deduplicator, report.entity());
+            assertEquals("keys", report.table());
+            assertEquals(Nervix.StateChangeOperation.DELETE, report.operation());
+            assertEquals(1, report.failedBranches().size());
+            Nervix.FailedBranchChange failed = report.failedBranches().getFirst();
+            assertEquals(Nervix.StateChangeFailure.CONDITION_FAILED, failed.failure());
+            // A branch key can be sensitive, so its fingerprint names the branch.
+            assertEquals(32, failed.branch().length);
+            assertEquals(0, report.failedBranchesNotShown());
+            long deleted = 0;
+            for (Nervix.PartitionStateChange change : report.partitions()) {
+                if (change.partition().equals(failed.partition())) {
+                    assertEquals(Nervix.PartitionChangeOutcome.FAILED, change.outcome());
+                    assertEquals(Nervix.StateChangeFailure.CONDITION_FAILED, change.failure());
+                } else {
+                    assertEquals(Nervix.PartitionChangeOutcome.APPLIED, change.outcome());
+                    assertNull(change.failure());
+                }
+                deleted += change.rowsChanged();
+            }
+            assertEquals(3, deleted);
+            // ANCHOR_END: state_change
+            assertEquals(List.of(0L, 1L), report.partitions().stream().map(Nervix.PartitionStateChange::partition).toList());
+            assertEquals(4, report.partitions().stream().mapToLong(Nervix.PartitionStateChange::branchesExamined).sum());
+            assertEquals(3, report.partitions().stream().mapToLong(Nervix.PartitionStateChange::branchesChanged).sum());
+            for (Nervix.PartitionStateChange change : report.partitions()) {
+                assertEquals(0, change.rowsInFlight());
+                assertNull(change.cancellation());
+            }
+
+            try (var outcome = session.command("DELETE DEDUPLICATOR " + deduplicator + " STATE keys CANCEL AFTER 0s;", cancel)) {
+                assertEquals(Nervix.Disposition.FAILED, outcome.disposition());
+                assertEquals(List.of(), outcome.stateChange().failedBranches());
+                assertEquals(2, outcome.stateChange().partitions().size());
+                for (Nervix.PartitionStateChange change : outcome.stateChange().partitions()) {
+                    assertEquals(Nervix.PartitionChangeOutcome.CANCELLED, change.outcome());
+                    assertEquals(Nervix.StateChangeCancellation.LIMIT_PASSED, change.cancellation());
+                    assertEquals(0, change.branchesExamined());
+                }
+            }
+            try (var outcome = session.command("DELETE DEDUPLICATOR " + deduplicator + " STATE keys;", cancel)) {
+                assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition());
+                long rest = 0;
+                for (Nervix.PartitionStateChange change : outcome.stateChange().partitions()) {
+                    assertEquals(Nervix.PartitionChangeOutcome.APPLIED, change.outcome());
+                    rest += change.rowsChanged();
+                }
+                assertEquals(1, rest);
+            }
+
+            String relay = "signals_" + deduplicator;
+            waitUntil(() -> recordsKept(session, relay, "state.reading >= 0") == 4, "the relay did not keep four readings");
+            // Dividing by the reading fails for the sensor whose reading is zero, which keeps its record.
+            try (var outcome = session.command(
+                    "UPDATE RELAY " + relay + " MATERIALIZED STATE record SET reading = 100 / state.reading;", cancel)) {
+                assertEquals(Nervix.Disposition.FAILED, outcome.disposition());
+                Nervix.StateChangeReport updated = outcome.stateChange();
+                assertEquals("RELAY", updated.entityKind());
+                assertEquals(relay, updated.entity());
+                assertEquals("record", updated.table());
+                assertEquals(Nervix.StateChangeOperation.UPDATE, updated.operation());
+                assertEquals(1, updated.failedBranches().size());
+                assertEquals(Nervix.StateChangeFailure.ASSIGNMENT_FAILED, updated.failedBranches().getFirst().failure());
+                assertEquals(3, updated.partitions().stream().mapToLong(Nervix.PartitionStateChange::rowsChanged).sum());
+            }
+            assertEquals(1, recordsKept(session, relay, "state.reading = 0"));
+            assertEquals(3, recordsKept(session, relay, "state.reading > 10"));
+            try (var outcome = session.command("SHOW NODES;", cancel)) {
+                assertNull(outcome.stateChange());
+            }
+        }
+    }
+
+    /** How many of the records {@code relay} keeps satisfy {@code condition}. */
+    private static long recordsKept(Nervix.Session session, String relay, String condition) {
+        try (var cancel = deadline();
+                var outcome = session.command(
+                    "SHOW RELAY " + relay + " MATERIALIZED STATE record WHERE " + condition + " FORMAT JSON;", cancel);
+                var inspection = outcome.stateInspection();
+                var table = inspection.table()) {
+            return table.rows();
+        }
+    }
+
+    /**
+     * Has {@code deduplicator} let one reading of each of four sensors through, which it remembers in
+     * the sensor's own branch, where relay {@code signals_<deduplicator>} keeps the reading as its
+     * record. The first sensor's reading is zero.
+     */
+    private static void readingsSeenByADeduplicator(Nervix.Session session, String domain, String deduplicator) {
+        for (String statement : List.of(
+                "CREATE SCHEMA signal_" + deduplicator + " ( sensor U32, reading I64 );",
+                "CREATE SCHEMA sensor_" + deduplicator + " ( sensor U32 );",
+                "CREATE SCHEMA reading_key_" + deduplicator + " ( reading I64 );",
+                "CREATE PARAMETRIZER by_sensor_" + deduplicator + " SCHEMA sensor_" + deduplicator
+                    + " TTL 1h PARTITIONS 2 MAX BRANCHES 64 EVICT LRU;",
+                "CREATE RELAY signals_" + deduplicator + " SCHEMA signal_" + deduplicator
+                    + " PARAMETRIZED BY by_sensor_" + deduplicator + " WITH MATERIALIZED STATE LAST BY TIMESTAMP;",
+                "CREATE RELAY fresh_" + deduplicator + " SCHEMA signal_" + deduplicator
+                    + " PARAMETRIZED BY by_sensor_" + deduplicator + ";",
+                "CREATE CLIENT PRODUCER INGESTOR signals_in_" + deduplicator + " FROM SCHEMA signal_" + deduplicator + " "
+                    + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+                    + "TIMESTAMP NOW TO signals_" + deduplicator + " INHERIT ALL "
+                    + "PARAMETRIZED BY by_sensor_" + deduplicator + " SET sensor = message.sensor FLUSH IMMEDIATE;",
+                "CREATE DEDUPLICATOR " + deduplicator + " FROM signals_" + deduplicator + " "
+                    + "DEDUPLICATE ON SCHEMA reading_key_" + deduplicator + " INHERIT reading MAX TIME 1h "
+                    + "PARAMETRIZED BY by_sensor_" + deduplicator + " TO fresh_" + deduplicator
+                    + " INHERIT ALL FLUSH IMMEDIATE;")) {
+            completed(session, statement);
+        }
+        try (var fields = new Nervix.Fields(); var cancel = deadline()) {
+            fields.add("sensor", Nervix.FieldType.U32, 0, false, false);
+            fields.add("reading", Nervix.FieldType.I64, 0, false, false);
+            try (var writing = session.openProducer(domain, "signals_in_" + deduplicator, fields, 1, BYTES, cancel);
+                    var schema = writing.schema(); var builder = new Nervix.BatchBuilder(schema, 4)) {
+                var sensors = ByteBuffer.allocate(16).order(ByteOrder.nativeOrder());
+                var readings = ByteBuffer.allocate(32).order(ByteOrder.nativeOrder());
+                for (int sensor = 1; sensor <= 4; sensor++) sensors.putInt(sensor);
+                for (long reading : new long[] {0, 4, 5, 8}) readings.putLong(reading);
+                builder.fixed(0, 0, sensors.array());
+                builder.fixed(1, 0, readings.array());
+                try (var batch = builder.finish(); var outcome = writing.rejoin(writing.submit(batch, cancel), cancel)) {
+                    assertEquals(Nervix.SubmissionResult.COMPLETED, outcome.info().result());
+                }
+            }
+        }
+    }
+
     /**
      * Two rows a reorderer holds back until its route's hourly flush, published through a client
      * ingestor whose producer stays open with their submission pending.
@@ -106,7 +251,8 @@ public final class CommandReportTests {
                     + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
                     + "TIMESTAMP NOW TO readings_" + reorderer + " INHERIT ALL UNPARAMETRIZED "
                     + "FLUSH IMMEDIATE;",
-                "CREATE REORDERER " + reorderer + " FROM readings_" + reorderer + " BY input.id MAX TIME 1h "
+                "CREATE REORDERER " + reorderer + " FROM readings_" + reorderer + " BY SCHEMA reading_" + reorderer
+                    + " INHERIT id MAX TIME 1h "
                     + "UNPARAMETRIZED TO ordered_" + reorderer + " INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;")) {
             completed(owner, statement);
         }
@@ -127,10 +273,10 @@ public final class CommandReportTests {
 
     private static long heldRows(Nervix.Session owner, String reorderer) {
         try (var cancel = deadline();
-                var outcome = owner.command("SHOW REORDERER " + reorderer + " STATE FOR UNPARAMETRIZED FORMAT JSON;", cancel);
-                var inspection = outcome.stateInspection()) {
-            var counts = inspection == null ? null : inspection.counts();
-            return counts == null ? 0 : counts.rows();
+                var outcome = owner.command("SHOW REORDERER " + reorderer + " STATE pending FORMAT JSON;", cancel);
+                var inspection = outcome.stateInspection();
+                var table = inspection == null ? null : inspection.table()) {
+            return table == null ? 0 : table.rows();
         }
     }
 }

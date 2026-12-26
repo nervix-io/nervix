@@ -166,15 +166,16 @@ owns creation and cursor retention.
 
 A Pulsar subscription's type is a required typed field of the subscription, with no default: a
 statement writes one of its four variants, and neither a Model nor a plan can leave the choice to
-the driver. The registry, not the type, refuses a single-consumer variant with more than one
-instance, because that rule holds only until partitioning defines instances for these types.
+the driver. The type carries no instance count: the `PULSAR TOPIC` declaration states that a fixed
+count above one requires a variant more than one consumer reads, and the grammar, completion, the
+visual draft and the registry read that one declaration.
 
 The Pulsar emitter's running publishing choice keeps related state together: the `NO ACK` variant
 owns its pending receipt futures and an optional first driver failure; the `ACK` variant owns its
 confirmation settings. An empty receipt collection means there are no outstanding receipts,
 and an absent failure means none has been observed. These are task-owned execution values,
 never persisted state or substitutes for a missing publishing mode. The
-[connector contract](./connector-contract.md#finishing-an-emitter) owns their completion semantics.
+[connector contract](./connector-contract.md#the-confirmation-window) owns their completion semantics.
 
 RabbitMQ's volatile confirmation owner distinguishes a completely answered window, a deadline,
 and a lost channel with the answers collected before it. A positive driver acknowledgement and a
@@ -360,7 +361,15 @@ transport offset conversion. The SDK's indexed authoring and typed-inspection vi
 empty JSON value arrays. These driver representations never enter semantic Models or plans.
 
 A NATS ingestor or emitter Model distinguishes `NATS SUBJECT` and `NATS STREAM` entities in its archived union.
-The registry's `NERVIX PUSH CCFG` archive signature identifies the current Model layout, including
+The consensus stored-shape marker identifies the current Model layout. It keeps
+the ordered `ON RESPONSE` arms of HTTP poll ingestors and emitters, each with its body condition and
+code program, the `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required
+`ANY` action.
+Expressions carry the conversion function and its optional written type, and a call of `SUM`,
+`AVG`, `sum` or `mean` and each `JSON_VALUE` and `TRY_JSON_VALUE` read its optional written
+result type, including in statements preserved by
+transactions. The layout also carries an inferencer's state declaration and the
+`INPUTS` bindings that read a state field whole,
 the shared and per-use client settings blocks and the order of entries in each block,
 the optional positive `MAX REQUESTS` count on `HTTP` and `CLICKHOUSE` clients,
 the `parametrizer` kind with its required positive branch maximum, that union, a
@@ -376,9 +385,10 @@ service an MQTT TOPIC ingestor writes beside its delivery mode, the quality of s
 emitter writes beside its publishing mode, its retained-publication flag and MQTT 5 property
 mappings, a `REDIS PUBSUB` ingestor's subscription, which is either a `CHANNEL` or a `PATTERN`,
 that header state, inferencer state bindings with their initial expressions, an inferencer's
-required working memory, the typed `payload` expression scope, an emitter's `INSTANCES`
-declaration, the `DURATION` type with the duration literals expressions, subscription
-bindings and branch selections hold, a WASM processor's required `MAX TABLE ELEMENTS`, an
+required working memory, the typed `payload` expression scope, the `list_range` call that
+selects consecutive list items, an emitter's `INSTANCES` declaration, the `DURATION` type with the duration literals expressions, subscription
+bindings and branch selections hold, the `DECIMAL` type with its checked precision and scale, a WASM
+processor's required `MAX TABLE ELEMENTS`, an
 emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, and the
 error arms each route, each node with routes but a generator, and each emitter writes.
 Placement coverage is one semantic choice: a corridor with named endpoints or a domain-wide
@@ -391,14 +401,14 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_8361d16688866313_` keyspaces and `ClusterState`
-metadata encoding 93 identify its stored shapes, including a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_b3f14c2477cfe865_` keyspaces and `ClusterState`
+metadata encoding 115 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
-inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, the error arms of each route and emitter with the changes an `ALTER` makes to them, each codec's duration rules with their rounding words, the `DURATION` type with the duration literals Models hold, each node's control-plane cadences, each node's trace export and web console pacing capabilities, each node's WASM memory guard and growth reserve, the database volume size each node record's capacity claim carries, interconnect capabilities
+inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, the error arms of each route and emitter with the changes an `ALTER` makes to them, each codec's duration rules with their rounding words, the `DURATION` type with the duration literals Models hold, the `list_range` call that selects consecutive list items in their expressions, each node's control-plane cadences, each node's trace export and web console pacing capabilities, each node's WASM memory guard and growth reserve, the database volume size each node record's capacity claim carries, interconnect capabilities
 that carry no relay watermark count and no request or progress timeout, runtime capabilities that
-carry separate checkpoint announcement and replica confirmation cadences, Data and the four extras in each node's capability claim and the
+carry the state publication interval, Data and the four extras in each node's capability claim and the
 threshold at which a stop still under way is reported, and omit
 state-snapshot and WASM checkpoint deadlines, a fixed ingestor error retry, a checkpoint transfer bound and a per-snapshot staging bound, remote acknowledgement timing that carries only
 the alive interval, the sweep interval and the total relay timeout, listener bounds that carry the gRPC listener's HTTP/2 windows, send buffer and reset limits,
@@ -409,9 +419,10 @@ parametrizer whose count changed, and the statements a transaction keeps, includ
 `ALTER INGESTOR` and `ALTER EMITTER` operations, `SHOW INFERENCER ... STATE` and a `RESET WASM PROCESSOR ... STATE` that takes
 its domain from the transaction, a `START` command's execution with the revision of the start it committed and a durable
 transaction request's refusal of a queued `START` or `STOP`. The runtime state store's
-`content-addressed-checkpoint-pieces` format identifies the checkpoints it keeps, including the
+`lineaged-checkpoint-pieces` format identifies the checkpoints it keeps, including the
 unsigned 64-bit instance identity, the unit every branch-aggregated metric series carries, chunk
-sets named by their revision and digest, and handoff and forced-recovery preparations that
+sets named by their local revision and digest, the committed owner history that orders checkpoint
+revisions, and handoff and forced-recovery preparations that
 reference stored copies instead of embedding payloads.
 Inherited schedules also retain configuration-fenced source sets, common grouping and suspended
 producers. Inherited keys carry the external coordinate, admitting epoch and actual unit through
@@ -1193,7 +1204,7 @@ archived representation is:
 
 | Boundary | Fallible contents inside archived containers |
 | --- | --- |
-| Interconnect | `ApplicationCompletionPeersResponse.peers`; `RelayMetadata.acks`; `PrepareOwnershipHandoffStateRequest.checkpoints`; the `relays` and `targets` of `EntityGateRequest`; the `emitter_publishing` lists of `DomainDrainStatusEnvelope` and `EntityDrainStatusEnvelope`; `DescribeRelayRequest.bindings`; ownership handoff checkpoint responses. These contain typed node, relay, emitter, model, or domain names. |
+| Interconnect | `ApplicationCompletionPeersResponse.peers`; `RelayMetadata.acks`; `PrepareOwnershipHandoffStateRequest.checkpoints`; the `relays` and `targets` of `EntityGateRequest`; `PausedDomainDrainRequest.ending_processors`; the `emitter_publishing` lists of `DomainDrainStatusEnvelope` and `EntityDrainStatusEnvelope`; `DescribeRelayRequest.bindings`; ownership handoff checkpoint responses. These contain typed node, relay, emitter, model, or domain names. |
 | Consensus replication and persistence | `AppendEntriesRecord.entries`, including membership configurations and nodes; durable batches of Raft entries and consensus state; the `Vec` and `Box` descendants of `ConsensusCommand`, domain schedules, command execution, transaction plans and reports, and stored models. They contain typed names, references, limits, and operation ranges. |
 | Registry | Stored `Model` variants, including schema fields, nested `ParseAsType` boxes, processor routes and inputs, connector configuration, and recursive expression vectors and boxes. Their typed names and other checked vocabulary values may refuse after earlier members decode. |
 | Runtime state identity | `StoredHandoffPreparation.checkpoints` and `StoredForcedRecoveryPreparation.checkpoints` contain placement envelopes with checked domain and model names. |
@@ -1241,22 +1252,34 @@ its immutable view and admission until it ends, independently of cache release. 
 install state or weaken the installation boundary's monotonic checks.
 
 Server endpoint configuration and ingestor availability are distinct states. The immutable route
-table contains configured definitions; a bound ingestor lifetime contains an optional prepared intake.
-Ingestor ending publishes absence through that lifetime before removing its route binding. A retained
-request or WebSocket cannot interpret absence as a replacement ingestor with the same node identity.
-A lease loaded before ending may complete; later admission sees absence. Domain replacement and
-teardown end the domain's lifetimes and replace all of its route definitions together, preserving
-other domains. Unbind names the exact binding allocation so a preceding ingestor's close cannot end
-its replacement.
+table contains configured definitions and, for each, the seats of its ingestors. A seat is in one of
+four states: taken by an intake lifetime, which is a source of the ingestor or the stand-in such a
+source leaves; reseated, when the ingestor goes on at another seat of the same route; departed, when
+it goes on at other routes; or vacated, when it ended there. A connection that finds its seat
+reseated closes so that its client opens one that reaches the ingestor, and the frame is refused for
+the whole route. A departed or vacated seat takes no part in a frame, which the route's other
+ingestors decide; without one that replies, a connection opened with replies loses its frame for the
+whole route too. A retained request or WebSocket therefore cannot take a vacated seat for a
+replacement ingestor with the same node identity. A stand-in's intake holds the quiesce and never
+the graph, so what reaches it follows the quiesce. A source that stops leaves its seat to a
+stand-in, since the ingestor's next source takes it. Only the ingestor's end on the node vacates it,
+or a cut that ends the source before it could stop. A reseated or departed seat keeps its stand-in
+for a request already on its way there. A lease loaded before an ending may complete; later
+admission finds what the seat holds then. Domain teardown ends the domain's seats, and a replacement
+of its definitions keeps those a stand-in has, preserving other domains. A close names the exact
+lifetime so a preceding ingestor's close cannot end its replacement. A frame that waits at several
+ingestors is open, taken or called off, one state for all of them that leaves open once, so no
+ingestor can deliver a frame that another gave back to its client.
 
 Endpoint request policy is either unacknowledged or a typed acknowledged plan carrying positive
-capacity, physical timeout and retry delay. The decision boundary validates these durations and
-the reject-only quiesce contract once. A WebSocket ACK declaration requires a signaling reference;
-composition verifies its prepared outbound encoder before binding intake. Request outcomes retain
-the distinction between local input refusal, temporary non-admission, downstream failure and an
-interrupted lifetime. Only the public response boundary projects those states onto the shared
-client outcome vocabulary. Exact lifetime ending is a cancellation event distinct from absent
-intake; held replies observe the event while later requests observe absence.
+capacity, physical timeout and retry delay. The decision boundary validates once that these
+durations hold and that the quiesce either rejects, or buffers and responds after resume. A
+WebSocket ACK declaration requires a signaling reference; composition verifies its prepared outbound
+encoder before binding intake. Request outcomes retain the distinction between local input refusal,
+temporary non-admission, downstream failure and an interrupted lifetime. Only the public response
+boundary projects those states onto the shared client outcome vocabulary. Exact lifetime ending is a
+cancellation event distinct from a vacated seat; held replies observe the event while later requests
+find the seat vacated.
 
 A second in-memory decision, the domain's entrypoint plans, resolves every ingestor's connector,
 client, codec and routes and every reingestor's inputs, node filter and routes. It records how a

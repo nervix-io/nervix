@@ -84,18 +84,19 @@ use hyper_util::{
 };
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    ClientConfigError, ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
-    EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
-    EmitterWriteError, EntityVerification, EntityVerificationError, MappedEmitterRows,
-    MeasuredRequest, MissingExternalEntity, PerRecordOutcome, PooledClientLease,
+    ClientConfigError, ClientConfigKey, ClientConfigReader, ClientConfigReaderExt as _,
+    ClientPlaces, ConfiguredDeadline, ConnectorDeclarations, ConnectorDefinedNames, EmitterFinish,
+    EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecordPosition,
+    EmitterStartResult, EmitterWriteError, EntityVerification, EntityVerificationError,
+    MappedEmitterRows, MeasuredRequest, MissingExternalEntity, PerRecordOutcome, PooledClientLease,
     RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits, RustlsClientConfigProvider,
-    client_config_value, optional_client_config_value,
 };
+use nervix_connector_clickhouse_declarations::{self as clickhouse_decl, ClickHouseDeclarations};
 use nervix_dns::{DnsLookupError, DnsResolver};
 use nervix_models::{
     CLICKHOUSE_EXCEPTION_NAMES, CLICKHOUSE_PAYLOAD_TOO_LARGE, CLICKHOUSE_REQUEST_ENTITY_TOO_LARGE,
     ClickHouseTableName, ClientConfigEntry, ClientDeadline, ConnectorKind, ConnectorOutcome,
-    DeadlineKey, EmitterBatchPolicy, ExternalErrorCode, ExternalResponseCode, FieldPath, Timestamp,
+    EmitterBatchPolicy, ExternalErrorCode, ExternalResponseCode, FieldPath, Timestamp,
 };
 use nervix_primitives::time::Instant;
 use tracing::{debug, trace};
@@ -458,7 +459,10 @@ impl ClickHouseTableEmitter {
         })?;
         let tls_policy = host.tls_policy();
         let (client, request_timeout) = Self::client_from_config(&config, dns, &tls_policy)?;
-        let database = optional_client_config_value(&config, "database").map(str::to_string);
+        let reader = ClientConfigReader::for_connector::<ClickHouseDeclarations>(&config);
+        let database = reader
+            .optional(&clickhouse_decl::DATABASE)
+            .map(str::to_string);
         // ClickHouse streams an insert body without a limit of its own, so the emitter's limits
         // are the only ones an insert keeps to.
         Ok(Self {
@@ -486,29 +490,26 @@ impl ClickHouseTableEmitter {
         dns: DnsResolver,
         tls_policy: &nervix_connector::OutwardTlsPolicy,
     ) -> EmitterStartResult<(ClickHouseClient, Duration)> {
-        let schema = CLICKHOUSE
-            .client()
-            .assured("the ClickHouse connector declares a configured client")
-            .config;
-        let effective = schema.effective_entries(config);
-        let config = effective.as_slice();
-        let addr =
-            client_config_value(config, "addr", CLICKHOUSE).map_err(Self::invalid_configuration)?;
+        let reader = ClientConfigReader::for_connector::<ClickHouseDeclarations>(config);
+        let addr = reader
+            .required_config(&clickhouse_decl::ADDR)
+            .map_err(Self::invalid_configuration)?;
         let configured_timeout =
-            ConfiguredDeadline::timeout(config).map_err(Self::invalid_configuration)?;
+            ConfiguredDeadline::timeout(reader).map_err(Self::invalid_configuration)?;
         let Some(request_timeout) = configured_timeout else {
             let missing = ClientConfigError::MissingRequired {
                 connector: CLICKHOUSE,
-                key: DeadlineKey::Timeout.key().to_string(),
+                key: clickhouse_decl::TIMEOUT.name.to_string(),
             };
             return Err(Self::invalid_configuration(Report::new(missing)));
         };
         let request_timeout = request_timeout.bound();
-        let tls_config = RustlsClientConfigProvider::new(config, tls_policy)
+        let tls_config = RustlsClientConfigProvider::new(reader, tls_policy)
             .build()
             .map_err(Self::invalid_configuration)?;
-        let tcp_keepalive = Self::connection_interval(config, "tcp_keepalive_ms")?;
-        let pool_idle_timeout = Self::connection_interval(config, "pool_idle_timeout_ms")?;
+        let tcp_keepalive = Self::connection_interval(reader, &clickhouse_decl::TCP_KEEPALIVE)?;
+        let pool_idle_timeout =
+            Self::connection_interval(reader, &clickhouse_decl::POOL_IDLE_TIMEOUT)?;
         let mut connector = HttpConnector::new_with_resolver(dns);
         connector.set_keepalive(Some(tcp_keepalive));
         let mut pool = HyperClient::builder(HyperTokioExecutor::new());
@@ -527,31 +528,23 @@ impl ClickHouseTableEmitter {
             None => ClickHouseClient::with_http_client(pool.build(connector)),
         };
         let mut client = client.with_url(addr);
-        if let Some(user) = optional_client_config_value(config, "user") {
+        if let Some(user) = reader.optional(&clickhouse_decl::USER) {
             client = client.with_user(user);
         }
-        if let Some(password) = optional_client_config_value(config, "password") {
+        if let Some(password) = reader.optional(&clickhouse_decl::PASSWORD) {
             client = client.with_password(password);
         }
-        if let Some(database) = optional_client_config_value(config, "database") {
+        if let Some(database) = reader.optional(&clickhouse_decl::DATABASE) {
             client = client.with_database(database);
         }
         Ok((client, request_timeout))
     }
 
     fn connection_interval(
-        config: &[ClientConfigEntry],
-        name: &'static str,
+        reader: ClientConfigReader<'_>,
+        key: &ClientConfigKey,
     ) -> EmitterStartResult<Duration> {
-        let schema = CLICKHOUSE
-            .client()
-            .assured("the ClickHouse connector declares a configured client")
-            .config;
-        let key = schema
-            .key(name)
-            .assured("the builder reads a declared ClickHouse connection interval");
-        let value = optional_client_config_value(config, name)
-            .assured("the effective configuration supplies both defaulted intervals");
+        let value = reader.defaulted(key);
         key.validate(value).map_err(Self::invalid_configuration)?;
         Ok(ClientDeadline::parse(value)
             .assured("the declared interval validator checked positive schedulable milliseconds")
@@ -562,13 +555,17 @@ impl ClickHouseTableEmitter {
     /// with `cause`, the entry's typed refusal, kept beneath it.
     ///
     /// The host shows the first description a failure carries, so the cause's own description is
-    /// attached as the start's. It names the key or the file it refuses and what that entry lacks,
-    /// never a password, a key's material or what a file holds.
+    /// attached as the start's, and for a TLS file the node cannot use the contract's description
+    /// of it. It names the key or the file it refuses and what that entry lacks, never a password,
+    /// a key's material or what a file holds.
     fn invalid_configuration<C>(cause: Report<C>) -> Report<EmitterOpenError>
     where
         C: error_stack::Context,
     {
-        let description = cause.current_context().to_string();
+        let description = match ClientConfigError::unusable_tls_file(&cause) {
+            Some(unusable) => unusable,
+            None => cause.current_context().to_string(),
+        };
         cause
             .change_context(EmitterOpenError::InvalidConfiguration {
                 connector: CLICKHOUSE.keyword(),
@@ -1034,6 +1031,10 @@ impl RowEmitter for ClickHouseTableEmitter {
         );
         outcome
     }
+}
+
+impl ConnectorDeclarations for ClickHouseTableEmitter {
+    const DEFINED_NAMES: ConnectorDefinedNames = ClickHouseDeclarations::DEFINED_NAMES;
 }
 
 impl nervix_connector::EmitterConnector for ClickHouseTableEmitter {

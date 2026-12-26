@@ -22,7 +22,7 @@ Python owns their lifetimes. The following chapters remain the owners of their r
 | Rust handles and host bindings | [Rust Client Library](./client-library.md#producers), [Client Host Bindings](./client-host-bindings.md), the host guides and the [Client Implementation Manual](./client-implementation-manual.md#using-the-c-abi) |
 | FlatBuffers, transport, correlation, cancellation and restoration | [Client Session Protocol](./client-session-protocol.md#producers) and the [Client Implementation Manual](./client-implementation-manual.md#producers) |
 | Model validation, typed revision construction and installation | [Execution Plans](./execution-plans.md) |
-| Native ingestor/emitter composition and the common emitter host | [Connector Contract](./connector-contract.md#ingestor-boundary) |
+| Native ingestor/emitter composition, the shared request intake and the common emitter host | [Connector Contract](./connector-contract.md#the-shared-request-intake) |
 | Authenticated forwarding and cross-node failures | [Cluster Interconnect](./interconnect.md#client-producer-links) |
 | Failure classification and safe diagnostic content | [Errors And Diagnostics](./errors-and-diagnostics.md) |
 | Generation, execution snapshots, timestamp admission and deadlines | [Domain Clock](./domain-clock.md) |
@@ -50,7 +50,7 @@ The data plane executes plans without reading Models or reparsing executable Ple
 | Vocabulary | Schemas, domain generations, endpoint contracts, typed attachment/delivery identities, limits and outcomes |
 | Language | `CLIENT PRODUCER INGESTOR` and `TO CLIENT` grammar, semantic Models, canonical rendering and composed completion |
 | Decisions | Validate the candidate graph and produce typed ingestor, route, emitter and message-error plans |
-| Data plane | One ingestor endpoint/admission owner; branch route tasks; relay ownership; emitter host and competing-consumer attempt owner |
+| Data plane | Producer attachments and their acknowledgement window; shared request intake; branch route tasks; relay ownership; emitter host and competing-consumer attempt owner |
 | Control plane | Commit configuration, install revisions, establish generations, coordinate scoped holds and ownership handoff |
 | Edges | Authenticate sessions, reserve attachment capacity, correlate requests, route control/data and forward to the scheduled owner |
 | Application client | Retain desired handles and pending results, process output concurrently, decide replay and maintain application identities |
@@ -83,6 +83,20 @@ independent of placement and leadership. Native payloads and their ACKs follow t
 administrative commands retain their leader routing. A healthy native attachment continues through
 a leader change that leaves its execution owner and session intact. A console leader change ends
 the WebSocket session and is a session gap.
+
+Client producers and consumers are connectors on the shared connector contract, owned by the server
+rather than by a connector crate. The client producer implements the ingestor contract and opens
+through the same composition path as an HTTP or WebSocket endpoint, as a request connector that its
+entity's declared session drive pairs with the host's request loop. The producer endpoint keeps the
+attached applications and gives each batch its turn. The connector validates and decodes the batch
+as Arrow, and the [shared request intake](./connector-contract.md#the-shared-request-intake) runs its
+rows through the ingestor's filter and routes. The batch gets its own acknowledgement root and
+outcome, which the serving session returns to the producer. The client consumer opens through the
+emitter composition path and follows the emitter lifecycle: the host resumes, suspends, finishes and
+closes it like any emitter, and its finish has nothing to send, because the batches that wait for a
+consumer's acknowledgement are payloads the host retains.
+[One lifecycle on both sides](./connector-contract.md#one-lifecycle-on-both-sides) states the
+contract both follow.
 
 ### Branches And Forwarding
 
@@ -301,8 +315,10 @@ admission to make a mismatched stream fit.
 
 The output is likewise one canonical stream of the announced output schema. The client checks its
 row count against the delivery's member count. DATETIME uses the existing Unix-nanosecond Arrow
-representation and DURATION its signed-nanosecond `Duration(Nanosecond)` representation; strings,
-bytes and lists retain their exact representations and typed nulls.
+representation and DURATION its signed-nanosecond `Duration(Nanosecond)` representation. A DECIMAL
+of up to 38 digits uses `Decimal128` and one of more `Decimal256`, under its field's exact precision
+and scale; a value with more digits than that precision is `invalid data`, refused before any row of
+its batch is read. Strings, bytes and lists retain their exact representations and typed nulls.
 Read the [schema mapping](./schemas-and-codecs.md) and
 [manual rules P-3 and E-3](./client-implementation-manual.md#producers) before writing IPC with
 another language's Arrow tools. The generic wire crate carries opaque IPC bytes and does not
@@ -391,21 +407,21 @@ records the host probes and their limits.
 
 ## Completion, Attempts And Replay
 
-One submitted batch owns one ordinary ingestor acknowledgement root. It receives exactly one
-terminal outcome:
+Each submitted row is acknowledged under the graph's rules. The producer receives one terminal
+outcome per batch.
 
 | Outcome | Established fact | Application action |
 | --- | --- | --- |
-| `NotAdmitted` | No row of this attempt entered the graph | Only `Suspended` and `Busy` retry automatically on declared physical backoff; other causes require an application decision |
-| `Completed` | Its ingestor root resolved successfully under the configured graph policies | Retire input according to those policies and the application's durability requirements |
-| `ProcessingFailed` | Admitted ACK work failed as rejected or timed out; some effects may have happened | Retain input and reconcile or deliberately replay with idempotent effects |
-| `OutcomeUnknown` | A terminal processing result cannot be established after possible admission/interruption | Preserve the event identity and input; never infer non-admission or silently resend |
+| `NotAdmitted` | No row of the batch entered the graph | The producer itself sends again a batch refused as `Suspended`, `Busy`, `Draining` or `ProducerEnded`, on declared physical backoff or on its next attachment; `InvalidBatch`, `CreditExceeded` and the end of the producer handle require an application decision |
+| `Completed` | Every row completed under the configured graph policies | Retire input according to those policies and the application's durability requirements |
+| Row results | Each listed row failed or was interrupted. The other rows completed | Reconcile the listed rows and replay only with idempotent effects |
+| `OutcomeUnknown` | A node or connection loss prevented a terminal result from reaching the producer | Preserve the event identity and input for reconciliation |
 
-`Completed` is precise about the graph's ingestor root. Filtered rows, `REQUIRED SKIP`, explicit
-error handling and detached boundaries can resolve it without external delivery of the original
-row. Each acknowledging connector retains its own success boundary. Ingestor ACK timeout measures
-physical acknowledgement inactivity; downstream progress/keepalives can extend the wait. A timed-out
-ingestor result does not cancel admitted work, which may still finish afterwards.
+`Completed` follows the graph's acknowledgement rules. Filtering, `REQUIRED SKIP`, explicit error
+handling and detached boundaries can complete a row without delivering the original row to an
+external destination. Each acknowledging connector retains its own success boundary. Ingestor ACK
+timeout measures physical acknowledgement inactivity. Downstream progress can extend the wait, and
+admitted work may still finish after its acknowledgement times out.
 
 Consumers of one emitter compete fairly for available work. One attempt belongs to one worker;
 another worker receives it only after revocation. Consecutive batches of one branch may go to
@@ -415,8 +431,8 @@ allows effects and ACKs to complete out of order. Attaching more workers multipl
 window. Separate emitters from the same relay provide independent fan-out, each with its own ACK
 share. There is no total order across sources or branches, or worker affinity.
 
-Producers share the ingestor's single acknowledgement window. A temporarily refused batch is sent again
-after backoff behind batches sent in the meantime.
+Producers share the ingestor's single acknowledgement window. A batch refused for now is sent again
+after backoff, or on the producer's next attachment, behind batches sent in the meantime.
 Several outstanding submissions can therefore produce output in a different order from their
 first sends. Keep one producer batch outstanding when that order is required.
 
@@ -586,8 +602,8 @@ buffered `FLUSH EACH 100ms` input route.
 | Planned relocation | Stop moved intake, force-flush/drain, commit handoff and end prior bindings as relocated; matching desired handles restore with fresh attachments |
 | Consumer disconnect or forwarding-stream loss | Revoke attempts; surviving owner retains unresolved bytes for reassignment after physical backoff |
 | Producer disconnect | Detach; queued uncleared work is unadmitted, while admitted work may finish without a connected caller |
-| Owner loss | Lose its volatile payload/ACK state; preserve truthful not-admitted versus unknown classification and rely on upstream/application replay |
-| Serving-node or session loss | Interrupt handles; every sent unresolved submission is `SessionLost`; restore connectivity without resending |
+| Owner loss | Lose its volatile payload/ACK state; preserve truthful not-admitted versus unknown classification; producers send what was not admitted on their next attachment, and unknown work relies on upstream/application replay |
+| Serving-node or session loss | Interrupt handles; every sent unresolved submission is `SessionLost`; restore connectivity without resending it, and send what was never sent |
 | Native leader change with healthy execution/session | Continue data attachments; command recovery follows its existing leader routing |
 | STOP / new START | End data attachments under the ended generation; new opens require explicit acceptance of the new generation |
 | Endpoint or domain removal | End affected handles; fresh opens refuse absent targets |
@@ -598,9 +614,10 @@ The client recovery owner retains desired producers and consumers. It can restor
 with a new wire attachment only while generation, endpoint contract, fields, policies and granted
 behavior still match. Temporary owner/capacity refusals retry on bounded physical backoff.
 Consumer reads expose interruption before restored output; previous delivery handles never send
-ACKs through the replacement exchange. Unresolved sent submissions remain unknown, and definitely
-unsent submissions retain their not-admitted boundary. Changed contracts/generations require a
-new application open. Clock restoration proceeds independently.
+ACKs through the replacement exchange. Unresolved sent submissions remain unknown. A submission the
+server holds nothing of stays with its producer, which restores its session for it and sends it on
+the new attachment; it ends not admitted only with the producer handle. Changed contracts/generations
+require a new application open. Clock restoration proceeds independently.
 
 | State | Persisted or retained across an owner/process loss? |
 | --- | --- |
@@ -727,7 +744,7 @@ and interpretation. Transaction inspection separately exposes intake/full engage
 | Output waits with no consumer | Open a consumer with room for the declared maximum; use additional competing workers for processing capacity or separate emitters for copies |
 | Output has no expected branch field | Export the required value through schema-backed construction; the opaque fingerprint is metadata |
 | Invalid native stream | Check canonical schema, exact types/nullability, one batch, row/byte bounds, no compression/dictionaries/extensions/field metadata and valid column buffers |
-| Ingestor processing failed | Read its rejected/timeout cause and the route's error arms; partial effects may already exist |
+| Failed producer rows | Use the row indexes and causes to check the route's error arms and reconcile any effects |
 | Stale ACK or uncertain settlement | Match the current attachment/attempt; reconcile idempotent effects instead of treating a replacement reference as the old one |
 | Paced admission rejects rows | Inspect reached centers, generation, exact event time and skew; a clock observation cannot extend the server's window |
 | ALTER cannot drain | Continue admitted outcome reads and application ACKs; inspect its actual scope/failure and shared physical deadline before accepting a replacement |

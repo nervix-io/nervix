@@ -28,8 +28,9 @@ Feature: Partitioned processors and generators
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA distinct_events_key (seq I64);
       CREATE DEDUPLICATOR distinct_events FROM events
-        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY tenants
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 10m PARAMETRIZED BY tenants
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO unique_events;
       START;
@@ -343,10 +344,7 @@ Feature: Partitioned processors and generators
       state reset reason: TRANSACTION
       state reset readiness: READY
       """
-    And within "10s" SHOW WASM PROCESSOR "counting_guest" STATE on the leader node contains
-      """
-      stage=REPLICA_CONFIRMED required_replicas=<replica_count> confirmed_replicas=<replica_count>
-      """
+    And within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have their newest revision on disk and on <replica_count> replicas
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"eta","sequence":2}
@@ -378,10 +376,7 @@ Feature: Partitioned processors and generators
       state reset reason: TRANSACTION
       state reset readiness: READY
       """
-    And within "10s" SHOW WASM PROCESSOR "counting_guest" STATE on the leader node contains
-      """
-      stage=REPLICA_CONFIRMED required_replicas=<replica_count> confirmed_replicas=<replica_count>
-      """
+    And within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have their newest revision on disk and on <replica_count> replicas
 
     Examples:
       | cluster_size | replica_count | owners |
@@ -403,6 +398,7 @@ Feature: Partitioned processors and generators
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer, amount integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE SCHEMA seq_key (seq I64);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY left_events SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY right_events SCHEMA event PARAMETRIZED BY tenants;
@@ -419,7 +415,7 @@ Feature: Partitioned processors and generators
         TO right_events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE CORRELATOR join_events LEFT FROM left_events RIGHT FROM right_events
-        CORRELATE WHERE left.seq = right.seq MATCH EARLIEST MAX TIME 5m
+        CORRELATE BY SCHEMA seq_key LEFT INHERIT seq RIGHT INHERIT seq MATCH EARLIEST MAX TIME 5m
         ON CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY tenants
         TO joined_events SET tenant = left.tenant, seq = left.seq, amount = left.amount + right.amount
         FLUSH IMMEDIATE;

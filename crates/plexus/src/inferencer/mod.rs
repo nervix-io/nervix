@@ -15,7 +15,8 @@ use std::num::NonZeroU32;
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{
-    CreateInferencer, CreateStatement, InferencerStateBinding, InferencerStateInitial,
+    CreateInferencer, CreateStatement, InferencerInputSource, InferencerStateDeclaration,
+    InferencerStateInitial, InferencerStateInitialization, InferencerStateSave,
     InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorElementType,
     InferencerTensorMapping, InferencerTensorRepresentation, InferencerTensorSchema,
     InferencerWorkingMemory, RequestedResourceVersion,
@@ -28,20 +29,35 @@ use crate::{
         filter_where_clause, flushed_processor_outputs, from_relay_clauses, if_not_exists_clause,
         inferencer_name, into_parse_error, kw, kw_phrase2, lex_input,
         materialized_state_dependencies, node_parametrization, resource_ref,
-        resource_version_clause, string_lit, suggest_from, tok,
+        resource_version_clause, schema_ref, string_lit, suggest_from, tok,
     },
+    semantic_program::{bare_field_name, qualified_field_name},
 };
+
+/// What a model input receives on every call: `state.<field>`, the whole value of one carried
+/// field, or an expression over the admitted message.
+fn input_source<'src>()
+-> impl Parser<'src, &'src [Token], InferencerInputSource, extra::Err<ParseError<'src>>> + Clone {
+    let state = kw(Identifier::State)
+        .ignore_then(tok(Token::Dot))
+        .ignore_then(qualified_field_name("ref:schema_field"))
+        .map(InferencerInputSource::State);
+    choice((
+        state,
+        embedded_expression("value_expression").map(InferencerInputSource::from),
+    ))
+}
 
 fn field_mapping<'src>()
 -> impl Parser<'src, &'src [Token], InferencerTensorMapping, extra::Err<ParseError<'src>>> + Clone {
     string_lit()
         .then(tensor_schema())
         .then_ignore(tok(Token::Eq))
-        .then(embedded_expression("value_expression"))
-        .map(|((tensor, schema), expression)| InferencerTensorMapping {
+        .then(input_source())
+        .map(|((tensor, schema), source)| InferencerTensorMapping {
             tensor,
             schema,
-            expression,
+            source,
         })
 }
 
@@ -98,38 +114,62 @@ fn input_mappings<'src>()
         .then_ignore(tok(Token::RBrace))
 }
 
-fn state_bindings<'src>()
--> impl Parser<'src, &'src [Token], Vec<InferencerStateBinding>, extra::Err<ParseError<'src>>> + Clone
+/// A non-empty braced list of `entry`, comma-separated with an optional trailing comma.
+fn braced_entries<'src, T: 'src>(
+    entry: impl Parser<'src, &'src [Token], T, extra::Err<ParseError<'src>>> + Clone + 'src,
+) -> impl Parser<'src, &'src [Token], Vec<T>, extra::Err<ParseError<'src>>> + Clone {
+    entry
+        .separated_by(tok(Token::Comma))
+        .allow_trailing()
+        .at_least(1)
+        .collect::<Vec<_>>()
+        .delimited_by(tok(Token::LBrace), tok(Token::RBrace))
+}
+
+/// One `INITIALIZE` entry: a state field and its first value, `ZEROS` when the word stands alone,
+/// or a constant expression otherwise.
+fn state_initialization<'src>()
+-> impl Parser<'src, &'src [Token], InferencerStateInitialization, extra::Err<ParseError<'src>>> + Clone
 {
-    let initial = choice((
-        kw_phrase2(Identifier::Initial, Identifier::Zeros)
+    let value = choice((
+        kw(Identifier::Zeros)
             .then_ignore(choice((tok(Token::Comma), tok(Token::RBrace))).rewind())
             .to(InferencerStateInitial::Zeros),
-        kw(Identifier::Initial)
-            .ignore_then(embedded_expression("value_expression"))
-            .map(InferencerStateInitial::Constant),
+        embedded_expression("value_expression").map(InferencerStateInitial::Constant),
     ));
-    let binding = string_lit()
-        .then_ignore(kw(Identifier::From))
-        .then(string_lit())
-        .then(tensor_schema())
-        .then(initial)
-        .map(
-            |(((input, output), schema), initial)| InferencerStateBinding {
-                input,
-                output,
-                schema,
-                initial,
-            },
-        );
-    kw(Identifier::State).ignore_then(
-        binding
-            .separated_by(tok(Token::Comma))
-            .allow_trailing()
-            .at_least(1)
-            .collect::<Vec<_>>()
-            .delimited_by(tok(Token::LBrace), tok(Token::RBrace)),
-    )
+    bare_field_name("ref:schema_field")
+        .then_ignore(tok(Token::Eq))
+        .then(value)
+        .map(|(field, value)| InferencerStateInitialization { field, value })
+}
+
+/// One `SAVE` entry: a state field and the model output, with its tensor type, that holds the
+/// field's next value.
+fn state_save<'src>()
+-> impl Parser<'src, &'src [Token], InferencerStateSave, extra::Err<ParseError<'src>>> + Clone {
+    bare_field_name("ref:schema_field")
+        .then_ignore(tok(Token::Eq))
+        .then(output_declaration())
+        .map(|(field, output)| InferencerStateSave { field, output })
+}
+
+/// `STATE SCHEMA <schema> INITIALIZE { ... } SAVE { ... }`: the schema whose fields name the carried
+/// state, the record a fresh branch starts from, and the outputs that hold the next values.
+fn state_declaration<'src>()
+-> impl Parser<'src, &'src [Token], InferencerStateDeclaration, extra::Err<ParseError<'src>>> + Clone
+{
+    kw_phrase2(Identifier::State, Identifier::Schema)
+        .ignore_then(schema_ref())
+        .then_ignore(kw(Identifier::Initialize))
+        .then(braced_entries(state_initialization()))
+        .then_ignore(kw(Identifier::Save))
+        .then(braced_entries(state_save()))
+        .map(|((schema, initialize), save)| InferencerStateDeclaration {
+            schema,
+            initialize,
+            save,
+        })
+        .boxed()
 }
 
 /// `WORKING MEMORY RELEASED` or `WORKING MEMORY RETAINED`, which every inferencer states right
@@ -190,7 +230,7 @@ pub fn create_inferencer_parser<'src>() -> impl Parser<
             .then(working_memory())
             .boxed()
             .then(input_mappings())
-            .then(state_bindings().or_not())
+            .then(state_declaration().or_not())
             .then(output_schema())
             .then(node_parametrization())
             .then(materialized_state_dependencies())
@@ -232,7 +272,7 @@ pub fn create_inferencer_parser<'src>() -> impl Parser<
                         file,
                         working_memory,
                         inputs,
-                        state: state.unwrap_or_default(),
+                        state,
                         output_schema,
                         mode: mode.unwrap_or_default(),
                         filter_where,
@@ -436,94 +476,311 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parses_stateful_inferencer_with_an_initial_tensor() {
-        let input = "CREATE INFERENCER running FROM events USING RESOURCE model VERSION 1 FILE \
-                     'running_sum.onnx' WORKING MEMORY RELEASED INPUTS { 'features' DENSE \
-                     TENSOR<F32>[2] = input.features } STATE { 'state_in' FROM 'state_out' DENSE \
-                     TENSOR<F32>[2] INITIAL ZEROS } OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] \
-                     } UNPARAMETRIZED TO scores SET score = score FLUSH IMMEDIATE;";
-        let parsed = parse_create_inferencer(input);
-        assert!(parsed.is_ok(), "a state declaration must parse: {parsed:?}");
+    /// A running-sum inferencer whose carried state is `state` between `INPUTS` and `OUTPUT
+    /// SCHEMA`, with `state_input` as the model input that reads it.
+    fn stateful_statement(state_input: &str, state: &str) -> String {
+        format!(
+            "CREATE INFERENCER running FROM events USING RESOURCE model VERSION 1 FILE \
+             'running_sum.onnx' WORKING MEMORY RELEASED INPUTS {{ 'features' DENSE TENSOR<F32>[2] \
+             = input.features, {state_input} }} {state} OUTPUT SCHEMA {{ 'score' DENSE \
+             TENSOR<F32>[1] }} UNPARAMETRIZED TO scores SET score = score FLUSH IMMEDIATE;"
+        )
+    }
+
+    const STATE_INPUT: &str = "'state_in' DENSE TENSOR<F32>[2] = state.total";
+
+    fn field(name: &str) -> nervix_models::FieldName {
+        nervix_models::FieldName::parse(name).expect("a fixture field name")
     }
 
     #[test]
-    fn canonical_state_constants_keep_their_expression_kind() {
-        for initial in ["[1 AS F32, 2 AS F32]", "(zeros)", "zeros()", "zeros + 1"] {
-            let text = format!(
-                "CREATE INFERENCER running FROM events USING RESOURCE model VERSION 1 FILE \
-                 'running_sum.onnx' WORKING MEMORY RELEASED INPUTS {{ 'features' DENSE \
-                 TENSOR<F32>[2] = input.features }} STATE {{ 'state_in' FROM 'state_out' DENSE \
-                 TENSOR<F32>[2] INITIAL {initial} }} OUTPUT SCHEMA {{ 'score' DENSE \
-                 TENSOR<F32>[1] }} UNPARAMETRIZED TO scores SET score = score FLUSH IMMEDIATE;"
+    fn parses_named_state_with_its_initialization_saved_outputs_and_input_binding() {
+        let parsed = parse_create_inferencer(&stateful_statement(
+            "'carry-count' DENSE TENSOR<F32>[] = state.count, 'carry_total' DENSE TENSOR<F32>[2] \
+             = STATE.total",
+            "STATE SCHEMA paired_state INITIALIZE { total = [CAST::<F32>(1), CAST::<F32>(10)], \
+             count = ZEROS, } SAVE { total = 'next_total' DENSE TENSOR<F32>[2], count = \
+             'next-count' DENSE TENSOR<F32>[] }",
+        ))
+        .expect("a named state declaration parses");
+        let state = parsed
+            .state
+            .as_ref()
+            .expect("the inferencer declares state");
+        assert_eq!(state.schema.as_str(), "paired_state");
+        assert_eq!(
+            state
+                .initialize
+                .iter()
+                .map(|entry| entry.field.as_str())
+                .collect::<Vec<_>>(),
+            ["total", "count"]
+        );
+        assert!(matches!(
+            state.initialize[0].value,
+            InferencerStateInitial::Constant(_)
+        ));
+        assert_eq!(state.initialize[1].value, InferencerStateInitial::Zeros);
+        assert_eq!(
+            state
+                .save
+                .iter()
+                .map(|entry| (entry.field.as_str(), entry.output.tensor.as_str()))
+                .collect::<Vec<_>>(),
+            [("total", "next_total"), ("count", "next-count")]
+        );
+        assert!(state.save[1].output.schema.dimensions.is_empty());
+        assert_eq!(parsed.inputs[0].state_field(), None);
+        assert!(parsed.inputs[0].expression().is_some());
+        assert_eq!(parsed.inputs[1].state_field(), Some(&field("count")));
+        assert_eq!(parsed.inputs[2].state_field(), Some(&field("total")));
+        assert_eq!(parsed.inputs[2].expression(), None);
+        let canonical = nervix_models::Model::Inferencer(parsed.body.clone())
+            .to_canonical_plexus()
+            .expect("the current inferencer renders");
+        assert!(
+            canonical.contains(
+                "  STATE SCHEMA paired_state\n    INITIALIZE {\n      total = [CAST::<F32>(1), \
+                 CAST::<F32>(10)],\n      count = ZEROS\n    }\n    SAVE {\n      total = \
+                 'next_total' DENSE TENSOR<F32>[2],\n      count = 'next-count' DENSE \
+                 TENSOR<F32>[]\n    }\n"
+            ),
+            "{canonical}"
+        );
+        assert!(
+            canonical.contains("'carry_total' DENSE TENSOR<F32>[2] = state.total"),
+            "{canonical}"
+        );
+        assert_eq!(
+            parse_create_inferencer(&canonical).expect("the canonical declaration reparses"),
+            parsed
+        );
+    }
+
+    #[test]
+    fn a_stateless_inferencer_declares_no_state() {
+        let parsed = parse_create_inferencer(&working_memory_statement("WORKING MEMORY RELEASED"))
+            .expect("a stateless inferencer parses");
+        assert_eq!(parsed.state, None);
+    }
+
+    #[test]
+    fn initialize_reads_zeros_only_as_a_whole_value_and_every_other_value_as_a_constant() {
+        for (initial, zeros) in [
+            ("ZEROS", true),
+            ("zeros", true),
+            ("[CAST::<F32>(1), CAST::<F32>(2)]", false),
+            ("(zeros)", false),
+            ("zeros()", false),
+            ("zeros + 1", false),
+            ("`zeros`", false),
+        ] {
+            let text = stateful_statement(
+                STATE_INPUT,
+                &format!(
+                    "STATE SCHEMA running_state INITIALIZE {{ total = {initial} }} SAVE {{ total \
+                     = 'state_out' DENSE TENSOR<F32>[2] }}"
+                ),
             );
-            let parsed = parse_create_inferencer(&text)
-                .expect("a constant expression parses independently of INITIAL ZEROS");
-            assert!(matches!(
-                parsed.state[0].initial,
-                InferencerStateInitial::Constant(_)
-            ));
+            let parsed = parse_create_inferencer(&text).expect("every INITIALIZE value parses");
+            let state = parsed
+                .state
+                .as_ref()
+                .expect("the inferencer declares state");
+            assert_eq!(
+                state.initialize[0].value == InferencerStateInitial::Zeros,
+                zeros,
+                "{initial}"
+            );
             let canonical = nervix_models::Model::Inferencer(parsed.body.clone())
                 .to_canonical_plexus()
                 .expect("the current inferencer renders");
             assert_eq!(
                 parse_create_inferencer(&canonical).expect("the canonical declaration reparses"),
-                parsed
+                parsed,
+                "{initial}: {canonical}"
             );
         }
     }
 
     #[test]
-    fn stateful_inferencer_completion_offers_state_after_inputs() {
+    fn stateful_inferencer_completion_offers_the_state_schema_after_inputs() {
         let input = "CREATE INFERENCER running FROM events USING RESOURCE model VERSION 1 FILE \
                      'running_sum.onnx' WORKING MEMORY RELEASED INPUTS { 'features' DENSE \
                      TENSOR<F32>[2] = input.features } ";
         let suggestions = suggest_create_inferencer(input, input.len());
         assert!(
-            suggestions.contains(&"STATE".to_string()),
+            suggestions.contains(&"STATE SCHEMA".to_string()),
             "{suggestions:?}"
         );
         assert!(suggestions.contains(&"OUTPUT SCHEMA".to_string()));
     }
 
     #[test]
-    fn stateful_inferencer_completion_keeps_the_state_entry_context() {
-        let prefix = "CREATE INFERENCER running FROM events USING RESOURCE model VERSION 1 FILE \
-                      'running_sum.onnx' WORKING MEMORY RELEASED INPUTS { 'features' DENSE \
-                      TENSOR<F32>[2] = input.features } STATE { 'state_in' FROM 'state_out' DENSE \
-                      TENSOR<F32>[2] ";
-        let suggestions = suggest_create_inferencer(prefix, prefix.len());
+    fn stateful_inferencer_completion_offers_a_state_field_binding_among_input_values() {
+        let input = "CREATE INFERENCER running FROM events USING RESOURCE model VERSION 1 FILE \
+                     'running_sum.onnx' WORKING MEMORY RELEASED INPUTS { 'state_in' DENSE \
+                     TENSOR<F32>[2] = ";
+        let suggestions = suggest_create_inferencer(input, input.len());
         assert!(
-            suggestions.contains(&"INITIAL ZEROS".to_string()),
+            suggestions.contains(&"STATE".to_string()),
             "{suggestions:?}"
         );
-        assert!(
-            !suggestions.contains(&"OUTPUT SCHEMA".to_string()),
-            "{suggestions:?}"
-        );
-        assert!(
-            !suggestions.contains(&"STATE".to_string()),
-            "{suggestions:?}"
-        );
+        let field = format!("{input}state.");
+        let suggestions = suggest_create_inferencer(&field, field.len());
+        assert_eq!(suggestions, ["ref:schema_field"], "{suggestions:?}");
     }
 
     #[test]
-    fn stateful_inferencer_requires_complete_nonempty_state_entries() {
-        for state in [
-            "STATE {}",
-            "STATE { 'state_in' DENSE TENSOR<F32>[2] INITIAL ZEROS }",
-            "STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] }",
-            "STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL }",
-            "STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F64>[2] INITIAL ZEROS }",
-            "STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[0] INITIAL ZEROS }",
+    fn stateful_inferencer_completion_keeps_each_state_clause_in_its_place() {
+        let head = "CREATE INFERENCER running FROM events USING RESOURCE model VERSION 1 FILE \
+                    'running_sum.onnx' WORKING MEMORY RELEASED INPUTS { 'features' DENSE \
+                    TENSOR<F32>[2] = input.features } STATE SCHEMA running_state ";
+        for (written, offered, refused) in [
+            ("", "INITIALIZE", "SAVE"),
+            ("INITIALIZE { ", "ref:schema_field", "ZEROS"),
+            ("INITIALIZE { total = ", "ZEROS", "SAVE"),
+            ("INITIALIZE { total = ZEROS } ", "SAVE", "OUTPUT SCHEMA"),
+            (
+                "INITIALIZE { total = ZEROS } SAVE { ",
+                "ref:schema_field",
+                "OUTPUT SCHEMA",
+            ),
+            (
+                "INITIALIZE { total = ZEROS } SAVE { total = 'state_out' ",
+                "DENSE",
+                "OUTPUT SCHEMA",
+            ),
+            (
+                "INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] } ",
+                "OUTPUT SCHEMA",
+                "STATE SCHEMA",
+            ),
         ] {
-            let input = format!(
-                "CREATE INFERENCER running FROM events USING RESOURCE model VERSION 1 FILE \
-                 'running_sum.onnx' WORKING MEMORY RELEASED INPUTS {{ 'features' DENSE \
-                 TENSOR<F32>[2] = input.features }} {state} OUTPUT SCHEMA {{ 'score' DENSE \
-                 TENSOR<F32>[1] }} UNPARAMETRIZED TO scores SET score = score FLUSH IMMEDIATE;"
+            let input = format!("{head}{written}");
+            let suggestions = suggest_create_inferencer(&input, input.len());
+            assert!(
+                suggestions.contains(&offered.to_string()),
+                "{written:?} offers {offered}: {suggestions:?}"
             );
+            assert!(
+                !suggestions.contains(&refused.to_string()),
+                "{written:?} does not offer {refused}: {suggestions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stateful_inferencer_requires_complete_nonempty_state_clauses() {
+        for state in [
+            "STATE SCHEMA running_state",
+            "STATE SCHEMA INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE \
+             TENSOR<F32>[2] }",
+            "STATE SCHEMA running_state INITIALIZE {} SAVE { total = 'state_out' DENSE \
+             TENSOR<F32>[2] }",
+            "STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE {}",
+            "STATE SCHEMA running_state INITIALIZE { total = ZEROS }",
+            "STATE SCHEMA running_state SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }",
+            "STATE SCHEMA running_state SAVE { total = 'state_out' DENSE TENSOR<F32>[2] } \
+             INITIALIZE { total = ZEROS }",
+            "STATE SCHEMA running_state INITIALIZE { total } SAVE { total = 'state_out' DENSE \
+             TENSOR<F32>[2] }",
+            "STATE SCHEMA running_state INITIALIZE { total = } SAVE { total = 'state_out' DENSE \
+             TENSOR<F32>[2] }",
+            "STATE SCHEMA running_state INITIALIZE { input.total = ZEROS } SAVE { total = \
+             'state_out' DENSE TENSOR<F32>[2] }",
+            "STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' }",
+            "STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = \
+             greatest(score_a, score_b) }",
+            "STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = \
+             CAST::<F32>('state_out') }",
+            "STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = state_out \
+             DENSE TENSOR<F32>[2] }",
+            "STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' \
+             DENSE TENSOR<F64>[2] }",
+            "STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' \
+             DENSE TENSOR<F32>[0] }",
+        ] {
+            let input = stateful_statement(STATE_INPUT, state);
             assert!(parse_create_inferencer(&input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn a_state_field_is_the_whole_value_of_its_model_input() {
+        let complete = "STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = \
+                        'state_out' DENSE TENSOR<F32>[2] }";
+        for state_input in [
+            "'state_in' DENSE TENSOR<F32>[2] = state.total * 2",
+            "'state_in' DENSE TENSOR<F32>[2] = state.",
+        ] {
+            let input = stateful_statement(state_input, complete);
+            assert!(parse_create_inferencer(&input).is_err(), "{input}");
+        }
+        let refusal = parse_create_inferencer(&stateful_statement(
+            "'state_in' DENSE TENSOR<F32>[2] = state.total * 2",
+            complete,
+        ))
+        .expect_err("arithmetic over a state field is refused");
+        assert!(format!("{refusal:?}").contains("found *"), "{refusal:?}");
+        // A state field inside a call or a cast is an ordinary expression input, never the
+        // binding of a state field; registry validation refuses it before activation.
+        for state_input in [
+            "'state_in' DENSE TENSOR<F32>[2] = abs(state.total)",
+            "'state_in' DENSE TENSOR<F32>[2] = CAST::<F32>(state.total)",
+        ] {
+            let parsed = parse_create_inferencer(&stateful_statement(state_input, complete))
+                .expect("an expression input parses");
+            assert_eq!(parsed.inputs[1].state_field(), None, "{state_input}");
+            assert!(parsed.inputs[1].expression().is_some(), "{state_input}");
+        }
+    }
+
+    /// Parentheses around a state field leave it the binding it is without them. A longer
+    /// expression that begins with one is an ordinary input, and its canonical text keeps the
+    /// parentheses that let it read back as one.
+    #[test]
+    fn a_model_input_reads_back_as_itself_whatever_parentheses_surround_a_state_field() {
+        let complete = "STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = \
+                        'state_out' DENSE TENSOR<F32>[2] }";
+        let bound = "state.total";
+        for (value, canonical_value) in [
+            ("state.total", bound),
+            ("(state.total)", bound),
+            ("((state.total))", bound),
+            ("(state.total * 2)", "(state.total * 2)"),
+            ("(state.total) * 2 + 1", "(state.total * 2 + 1)"),
+            ("(state.total) IN (1, 2)", "(state.total IN (1, 2))"),
+            (
+                "(state.total) BETWEEN 1 AND 2",
+                "(state.total BETWEEN 1 AND 2)",
+            ),
+            ("abs(state.total)", "abs(state.total)"),
+        ] {
+            let text = stateful_statement(
+                &format!("'state_in' DENSE TENSOR<F32>[2] = {value}"),
+                complete,
+            );
+            let parsed = parse_create_inferencer(&text).expect("every one of these values parses");
+            let canonical = nervix_models::Model::Inferencer(parsed.body.clone())
+                .to_canonical_plexus()
+                .expect("the current inferencer renders");
+            assert_eq!(
+                parse_create_inferencer(&canonical).expect("the canonical declaration reparses"),
+                parsed,
+                "{value}: {canonical}"
+            );
+            assert!(
+                canonical.contains(&format!(
+                    "'state_in' DENSE TENSOR<F32>[2] = {canonical_value}\n"
+                )),
+                "{value}: {canonical}"
+            );
+            assert_eq!(
+                parsed.inputs[1].state_field().is_some(),
+                canonical_value == bound,
+                "{value}"
+            );
         }
     }
 
@@ -580,8 +837,10 @@ mod tests {
         );
         assert_eq!(parsed.inputs[0].tensor, "features");
         assert_eq!(
-            parsed.inputs[0].expression,
-            crate::parse_expression("input.vector").expect("valid expression")
+            parsed.inputs[0].source,
+            InferencerInputSource::Expression(
+                crate::parse_expression("input.vector").expect("valid expression")
+            )
         );
         assert_eq!(parsed.output_schema[0].tensor, "score");
         assert_eq!(parsed.output_routes.routes.len(), 2);
@@ -625,11 +884,15 @@ mod tests {
         let expressions = parsed
             .inputs
             .iter()
-            .map(|mapping| mapping.expression.clone())
+            .map(|mapping| mapping.source.clone())
             .collect::<Vec<_>>();
         assert_eq!(
             expressions,
-            crate::parse_expression_list("output, `in`").expect("valid expressions")
+            crate::parse_expression_list("output, `in`")
+                .expect("valid expressions")
+                .into_iter()
+                .map(InferencerInputSource::Expression)
+                .collect::<Vec<_>>()
         );
     }
 

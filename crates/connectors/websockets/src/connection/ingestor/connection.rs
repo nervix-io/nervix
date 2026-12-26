@@ -26,10 +26,10 @@ use error_stack::Report;
 use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    ClientConfigResult, ConfiguredDeadline, IngestMessageHeaders, IngestorError, IngestorResult,
-    RetainedIngestHeaders,
+    ClientConfigReader, ClientConfigResult, ConfiguredDeadline, IngestMessageHeaders,
+    IngestorError, IngestorResult, RetainedIngestHeaders,
 };
-use nervix_models::{ClientConfigEntry, WebsocketsUpgradeHeaders};
+use nervix_models::WebsocketsUpgradeHeaders;
 use nervix_primitives::{
     net::TcpStream,
     sync::Arc,
@@ -59,10 +59,10 @@ pub(super) enum WebsocketIdleDeadline {
 
 impl WebsocketIdleDeadline {
     pub(super) fn new(
-        entries: &[ClientConfigEntry],
+        reader: ClientConfigReader<'_>,
         derived: Duration,
     ) -> ClientConfigResult<Self> {
-        match ConfiguredDeadline::idle(entries)? {
+        match ConfiguredDeadline::idle(reader)? {
             Some(deadline) => Ok(Self::Configured(deadline)),
             None => Ok(Self::Derived(derived)),
         }
@@ -298,8 +298,10 @@ impl WebsocketConnection {
                 name.as_str().as_bytes(),
             )
             .verified("the validated application header name is an HTTP field name");
-            let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(value.as_str())
-                .verified("the validated application header value is an HTTP field value");
+            let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_bytes(
+                value.as_str().as_bytes(),
+            )
+            .verified("the validated application header value is an HTTP field value");
             request.headers_mut().insert(name, value);
         }
     }

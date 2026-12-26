@@ -6,8 +6,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CreateCorrelator,
     CreateDeduplicator, CreateGenerator, CreateInferencer, CreateJunction, CreateReingestor,
-    CreateReorderer, CreateWasmProcessor, CreateWindowProcessor, Expression,
-    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
+    CreateReorderer, CreateWasmProcessor, CreateWindowProcessor, Expression, FieldName, FieldScope,
+    InferencerInputSource, InferencerStateDeclaration, InferencerStateInitial,
+    InferencerStateInitialization, InferencerStateSave, InferencerTensorDeclaration,
     InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
     InferencerTensorRepresentation, InferencerTensorSchema, InferencerWorkingMemory,
     RequestedResourceVersion, WasmProcessorLimits, WasmRejectedStatePolicy, WindowBound,
@@ -30,6 +31,20 @@ struct WindowBounds {
 }
 
 impl Arbitrary<'_> {
+    /// An expression a model input evaluates over the admitted message. The text
+    /// `state.<field>` alone names the carried-state source, so a bare `state.` field reference
+    /// reads the message's field of the same name instead.
+    fn inferencer_value_expression(&mut self) -> Expression {
+        let expression = self.expression();
+        let Expression::Field(mut reference) = expression else {
+            return expression;
+        };
+        if reference.scope == FieldScope::State {
+            reference.scope = FieldScope::Input;
+        }
+        Expression::Field(reference)
+    }
+
     /// A junction merging its inputs into transforming routes.
     pub fn create_junction(&mut self) -> CreateJunction {
         CreateJunction {
@@ -49,7 +64,36 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// A deduplicator keyed by one or more expressions.
+    /// A key schema reference with a nonempty construction for either processor statement.
+    pub(crate) fn processor_key(&mut self) -> nervix_models::ProcessorKey {
+        let construction = self.key_construction();
+        nervix_models::ProcessorKey {
+            schema: self.name(),
+            inherit: construction.inherit,
+            assignments: construction.assignments,
+        }
+    }
+
+    /// A nonempty key construction: inherited fields, ordered assignments or both.
+    fn key_construction(&mut self) -> nervix_models::KeyConstruction {
+        let inherit = self.entropy.flag().then(|| self.inheritance());
+        let assignments = self.assignments(usize::from(inherit.is_none()), false);
+        nervix_models::KeyConstruction {
+            inherit,
+            assignments,
+        }
+    }
+
+    /// A correlation key: one schema and a nonempty construction for each side.
+    fn correlation_key(&mut self) -> nervix_models::CorrelationKey {
+        nervix_models::CorrelationKey {
+            schema: self.name(),
+            left: self.key_construction(),
+            right: self.key_construction(),
+        }
+    }
+
+    /// A deduplicator that constructs keys in its declared schema.
     pub fn create_deduplicator(&mut self) -> CreateDeduplicator {
         CreateDeduplicator {
             error_arms: self.error_arms(),
@@ -62,7 +106,7 @@ impl Arbitrary<'_> {
                 ParametrizationScope::NodeWide,
             ),
             parametrized_by: self.node_parametrization(),
-            deduplicate_on: self.key_expressions(),
+            deduplicate_on: self.processor_key(),
             max_time: self.duration(),
             mode: self.ack_mode(),
             filter_where: self.optional_expression(),
@@ -88,7 +132,7 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// A correlator matching its left and right inputs by a condition.
+    /// A correlator matching its left and right inputs by the key each side constructs.
     pub fn create_correlator(&mut self) -> CreateCorrelator {
         CreateCorrelator {
             error_arms: self.error_arms(),
@@ -102,7 +146,7 @@ impl Arbitrary<'_> {
                 ParametrizationScope::NodeWide,
             ),
             parametrized_by: self.node_parametrization(),
-            correlate_where: self.expression(),
+            correlate_by: self.correlation_key(),
             match_policy: self.entropy.pick([
                 CorrelatorMatchPolicy::Earliest,
                 CorrelatorMatchPolicy::Latest,
@@ -135,7 +179,7 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// A reorderer ordering by one or more expressions.
+    /// A reorderer ordering held rows by a named key.
     pub fn create_reorderer(&mut self) -> CreateReorderer {
         CreateReorderer {
             error_arms: self.error_arms(),
@@ -148,23 +192,12 @@ impl Arbitrary<'_> {
                 ParametrizationScope::NodeWide,
             ),
             parametrized_by: self.node_parametrization(),
-            order_by: self.key_expressions(),
+            order_by: self.processor_key(),
             max_time: self.duration(),
             mode: self.ack_mode(),
             filter_where: self.optional_expression(),
             materialized_state: self.materialized_state(),
         }
-    }
-
-    fn key_expressions(&mut self) -> Vec<Expression> {
-        let count = self.entropy.positive_count(
-            NonZeroUsize::new(ITEMS).assured("a key holds at least one expression"),
-        );
-        let mut keys = Vec::with_capacity(count);
-        for _ in 0..count {
-            keys.push(self.expression());
-        }
-        keys
     }
 
     /// A window processor, whose set-only routes emit on its width and step rather than a flush.
@@ -234,6 +267,9 @@ impl Arbitrary<'_> {
     /// An inferencer mapping expressions onto the input tensors of a model resource.
     pub fn create_inferencer(&mut self) -> CreateInferencer<RequestedResourceVersion> {
         let batched = self.entropy.flag();
+        // Whether the model carries state is drawn before its tensors, so a short input still
+        // reaches a state declaration.
+        let stateful = !batched && self.entropy.flag();
         let inputs_count = self
             .entropy
             .positive_count(NonZeroUsize::new(ITEMS).assured("an inferencer reads a tensor"));
@@ -242,7 +278,7 @@ impl Arbitrary<'_> {
             inputs.push(InferencerTensorMapping {
                 tensor: self.string(),
                 schema: self.tensor_schema(batched),
-                expression: self.expression(),
+                source: InferencerInputSource::Expression(self.inferencer_value_expression()),
             });
         }
         let outputs_count = self
@@ -255,12 +291,22 @@ impl Arbitrary<'_> {
                 schema: self.tensor_schema(batched),
             });
         }
-        let mut state = Vec::new();
-        if !batched && self.entropy.flag() {
-            for _ in 0..self
+        let mut state = None;
+        if stateful {
+            let fields = self
                 .entropy
-                .positive_count(NonZeroUsize::new(ITEMS).assured("state holds at least one tensor"))
-            {
+                .positive_count(NonZeroUsize::new(ITEMS).assured("state holds at least one field"));
+            let mut initialize = Vec::with_capacity(fields);
+            let mut save = Vec::with_capacity(fields);
+            for _ in 0..fields {
+                let field: FieldName = self.name();
+                // A schema declares every field once, so a repeated draw adds no field.
+                if initialize
+                    .iter()
+                    .any(|entry: &InferencerStateInitialization| entry.field == field)
+                {
+                    continue;
+                }
                 let mut schema = self.tensor_schema(false);
                 for dimension in &mut schema.dimensions {
                     *dimension = InferencerTensorDimension::Fixed(
@@ -268,17 +314,32 @@ impl Arbitrary<'_> {
                             .verified("a bounded state axis is positive"),
                     );
                 }
-                state.push(InferencerStateBinding {
-                    input: self.string(),
-                    output: self.string(),
-                    schema,
-                    initial: if self.entropy.flag() {
+                initialize.push(InferencerStateInitialization {
+                    field: field.clone(),
+                    value: if self.entropy.flag() {
                         InferencerStateInitial::Zeros
                     } else {
                         InferencerStateInitial::Constant(self.expression())
                     },
                 });
+                save.push(InferencerStateSave {
+                    field: field.clone(),
+                    output: InferencerTensorDeclaration {
+                        tensor: self.string(),
+                        schema: schema.clone(),
+                    },
+                });
+                inputs.push(InferencerTensorMapping {
+                    tensor: self.string(),
+                    schema,
+                    source: InferencerInputSource::State(field),
+                });
             }
+            state = Some(InferencerStateDeclaration {
+                schema: self.name(),
+                initialize,
+                save,
+            });
         }
         CreateInferencer {
             error_arms: self.error_arms(),

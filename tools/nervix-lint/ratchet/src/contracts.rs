@@ -42,9 +42,12 @@ pub struct ContractCompiler {
 /// The provider compiled before a fixture that checks an external crate's source contracts.
 fn fixture_callee(name: &str) -> Option<&'static str> {
     match name {
-        "architecture_connector_allowed" | "architecture_connector_use" => {
-            Some("architecture_connector")
-        }
+        "architecture_connector_allowed"
+        | "architecture_connector_use"
+        | "architecture_connector_declaration_use_refused" => Some("architecture_connector"),
+        "architecture_connector_declaration_allowed"
+        | "architecture_client_config_read_allowed"
+        | "architecture_client_config_read_refused" => Some("architecture_connector_declaration"),
         "architecture_metadata_use" => Some("architecture_metadata"),
         "architecture_foreign_use" => Some("architecture_foreign"),
         "error_replacement_metadata_allowed" | "error_replacement_metadata_rejected" => {
@@ -274,6 +277,7 @@ impl ContractCompiler {
         }
         let callees = [
             "architecture_connector",
+            "architecture_connector_declaration",
             "architecture_metadata",
             "architecture_foreign",
             "error_replacement_metadata",
@@ -478,7 +482,7 @@ impl ContractCompiler {
             &[
                 "which".into(),
                 "--toolchain".into(),
-                "1.100".into(),
+                "1.101".into(),
                 "rustc".into(),
             ],
             &self.runner.root,

@@ -37,7 +37,7 @@ use thiserror::Error;
 
 use crate::{
     emitter_start_plan::{DeclaredClientConfig, EmitterClientModels, EmitterStartPlan},
-    registry::{DomainActivationPlan, LoweredFilter, PlannedRelayRetention},
+    registry::{DomainActivationPlan, LoweredFilter},
     runtime_schema::CompiledSchema,
 };
 
@@ -101,7 +101,6 @@ pub(crate) enum EmitterExecutionPlanError {
 pub(crate) struct EmitterInputPlan {
     pub(crate) relay: RelayName,
     pub(crate) from_where: Option<LoweredFilter>,
-    pub(crate) retention: Option<PlannedRelayRetention>,
     pub(crate) partitions: Option<ResolvedParametrizerPartitions>,
 }
 
@@ -331,7 +330,6 @@ impl EmitterExecutionPlan {
             inputs.push(EmitterInputPlan {
                 relay: relay.clone(),
                 from_where,
-                retention: planned.retention,
                 partitions: planned.parametrization.partitions(),
             });
         }
@@ -700,7 +698,8 @@ impl EmitterEnvelopePlan {
             ..RecordEnvelope::default()
         };
 
-        let declared = emitter.connector.capabilities();
+        let kind = emitter.connector.kind();
+        let defined_names = nervix_models::defined_names(kind.connector());
         let mut values = Vec::new();
         // The destination comes before the envelope in a statement, so the routing key is the first
         // value a record's evaluation can fail at.
@@ -725,11 +724,10 @@ impl EmitterEnvelopePlan {
             });
         }
         for property in &envelope.properties {
-            let Some(declaration) = declared.property(&property.name) else {
+            let Some(declaration) = defined_names.property(kind, &property.name) else {
                 return Err(Report::new(invalid()).attach_printable(format!(
                     "{} emitters declare no PROPERTIES key '{}'",
-                    emitter.connector.kind(),
-                    property.name
+                    kind, property.name
                 )));
             };
             values.push(EnvelopeValue {
@@ -955,10 +953,6 @@ mod tests {
             relay: named(relay),
             from_where: None,
             partitions,
-            retention: partitions.map(|_| PlannedRelayRetention {
-                ttl: std::time::Duration::from_secs(300),
-                max_branches: nonzero!(1024u64),
-            }),
         }
     }
 
@@ -1149,6 +1143,9 @@ mod tests {
                 method: "POST".to_string(),
                 path: "/events".to_string(),
                 headers: Vec::new(),
+                responses: nervix_models::HttpResponseRules::every_status(
+                    nervix_models::HttpResponseOutcome::Retry,
+                ),
             })),
             EmitterBody::WithoutBody,
         );
@@ -1196,6 +1193,9 @@ mod tests {
                 method: "POST".to_string(),
                 path: "/events".to_string(),
                 headers: Vec::new(),
+                responses: nervix_models::HttpResponseRules::every_status(
+                    nervix_models::HttpResponseOutcome::Retry,
+                ),
             })),
             EmitterBody::WithoutBody,
         );
@@ -1429,6 +1429,9 @@ mod tests {
                     method: "POST".to_string(),
                     path: "/events".to_string(),
                     headers: Vec::new(),
+                    responses: nervix_models::HttpResponseRules::every_status(
+                        nervix_models::HttpResponseOutcome::Retry,
+                    ),
                 })),
                 body,
             )

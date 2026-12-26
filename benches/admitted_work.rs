@@ -1,12 +1,16 @@
 //! Data-plane work a node admits through its bounded executor, measured as the runtime submits it:
 //! preparing a parametrized entrypoint input into its branch batches, encoding an emitter's rows
 //! through a codec transformation, and decoding a JSON payload, JSON Lines or one array, through a
-//! JAQ codec's `ON INGESTION` program into ingest groups.
+//! JAQ codec's `ON INGESTION` program into ingest groups. It also compares JSON decoding of a
+//! number field declared as `F64` or `DECIMAL`.
+
+use std::hint::black_box;
 
 use arch_into::ArchInto as _;
-use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use nervix_server::runtime::admitted_work_benchmark::{
-    JaqDecodingBenchmark, JaqPayloadShape, ParametrizedInputBenchmark, TransformedEncodingBenchmark,
+    ClientProducerAcknowledgementBenchmark, JaqDecodingBenchmark, JaqPayloadShape,
+    JsonNumberDecodingBenchmark, ParametrizedInputBenchmark, TransformedEncodingBenchmark,
 };
 
 /// Rows of one input, and how many branch keys they are spread over.
@@ -65,6 +69,27 @@ fn admitted_work_benches(criterion: &mut Criterion) {
         }
     }
     decoding.finish();
+
+    let mut numbers = criterion.benchmark_group("schemaful_json_decoding");
+    let rows = 1_024;
+    numbers.throughput(Throughput::Elements(rows.arch_into()));
+    for (name, decimal) in [("float", false), ("decimal", true)] {
+        let mut benchmark = JsonNumberDecodingBenchmark::new(decimal);
+        numbers.bench_function(name, |bencher| {
+            bencher.iter(|| black_box(benchmark.decode(rows)));
+        });
+    }
+    numbers.finish();
+
+    let producer = ClientProducerAcknowledgementBenchmark::default();
+    let mut acknowledgements = criterion.benchmark_group("admitted_work/client_producer_ack");
+    for rows in [1, 64, 1_024] {
+        acknowledgements.throughput(Throughput::Elements(rows.arch_into()));
+        acknowledgements.bench_function(format!("{rows}_rows"), |bencher| {
+            bencher.iter(|| producer.complete(black_box(rows)));
+        });
+    }
+    acknowledgements.finish();
 }
 
 criterion_group!(benches, admitted_work_benches);

@@ -33,62 +33,26 @@ pub use outcomes::{
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeadlineKey, DeclaredBounds, DeclaredBuffer,
-        DeclaredWait, OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
+        OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
     external_name::{ExternalNameError, external_names, require_length},
 };
 use crate::{
-    AcknowledgementConfirmation, ClientName, ConnectorKind, DeclaredDelivery, DeclaredQuiesce,
-    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
-    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
-    EnvelopeClauseKind, ExternalOutcomeDeclaration, HeaderLayout, HeaderModel,
-    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
+    AcknowledgementConfirmation, ClientConfigKey, ClientName, ConnectorKind, DeclaredDelivery,
+    DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm, EmitterClientReference,
+    EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterReference,
+    EmitterReferenceKind, EnvelopeClauseKind, ExternalOutcomeDeclaration, HeaderLayout,
+    HeaderModel, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
     IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
     IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
     IngestorReferenceKind, IntakeFlush, LocatorDeclaration, LocatorName, NodeResolverUse,
     OptionDeclaration, OptionForm, OptionPresence, OptionValue, PositionClass, RetryPolicy,
 };
 
-configured_client!(Nats: unpooled, config CLIENT_CONFIG, CreateClientNats => NatsConfigEntry);
-
-/// The required byte limit of one incoming NATS protocol frame, set on the client.
-pub const NATS_MAX_MESSAGE_SIZE_KEY: &str = "max_message_size";
-
-/// The required byte limit of a NATS STREAM pull.
-pub const NATS_MAX_PULL_BYTES_KEY: &str = "max_pull_bytes";
-
-/// The current keys this connector reads, shared by validation, completion and inspection.
-const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{
-        ClientConfigBlock, ClientConfigEntity, ClientConfigFile as F, ClientConfigKey as K,
-        ClientConfigReaders, ClientConfigSchema, ClientConfigValue as V, IngestorEntityKind,
-    };
-    ClientConfigSchema::new(
-        &[
-            K::required("addr", V::DriverAddress),
-            K::optional("credentials_file", V::File(F::MountedFile)).secret(),
-            K::required(NATS_MAX_MESSAGE_SIZE_KEY, V::PositiveInteger),
-            K::required(NATS_MAX_PULL_BYTES_KEY, V::PositiveInteger).in_block(
-                ClientConfigBlock::Ingestor,
-                ClientConfigReaders::Only(&[ClientConfigEntity::Ingestor(
-                    IngestorEntityKind::Nats(NatsIngestorEntity::Stream),
-                )]),
-            ),
-            K::optional("nkey_seed", V::String).secret(),
-            K::TIMEOUT,
-            K::TLS_CA,
-            K::TLS_CERT,
-            K::TLS_KEY,
-            K::optional("token", V::String).secret(),
-        ],
-        &[],
-        &[],
-    )
-    .with_mutually_exclusive(&["credentials_file", "nkey_seed", "token"])
-};
+configured_client!(Nats: unpooled, CreateClientNats => NatsConfigEntry);
 
 /// The longest queue group Nervix joins, in bytes.
 #[cfg_attr(
@@ -192,10 +156,18 @@ pub struct NatsSubjectIngestor {
 const NATS_CONNECTION_RECEIVE_BUFFER: DeclaredBuffer = DeclaredBuffer {
     holds: "one incoming NATS protocol frame, including its line, headers and terminators",
     bound: BufferBound::Bounded {
-        capacity: BufferCapacity::Setting(NATS_MAX_MESSAGE_SIZE_KEY),
+        capacity: BufferCapacity::Setting(
+            nervix_connector_nats_declarations::MAX_MESSAGE_SIZE.name,
+        ),
         overflow: BufferOverflow::StopClient,
     },
 };
+
+/// What a server's announcement does to a client whose own receive limit is smaller.
+const NATS_ANNOUNCED_LIMIT: &str = "A server that announces a larger max_payload than the \
+                                    client's max_message_size, when a connection opens or later \
+                                    on an open connection, is refused, and the instance using the \
+                                    client stops with a client error naming both sizes.";
 
 /// What the connector of a NATS SUBJECT ingestor holds and how long it waits.
 const NATS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
@@ -229,7 +201,7 @@ const NATS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             ),
         },
     ],
-    driver_limits: &[],
+    driver_limits: &[NATS_ANNOUNCED_LIMIT],
 };
 
 /// What the connector of a NATS SUBJECT emitter holds and how long it waits.
@@ -256,12 +228,15 @@ const NATS_SUBJECT_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredWait {
             wait: "a core publish and its flush to the client's socket, not a server round trip",
             bound: WaitBound::Key {
-                key: DeadlineKey::Timeout,
+                key: ClientConfigKey::TIMEOUT,
                 omitted: OmittedDeadline::Unbounded,
             },
         },
     ],
-    driver_limits: &["Messages above the server's max_payload are rejected."],
+    driver_limits: &[
+        "Messages above the server's max_payload are rejected.",
+        NATS_ANNOUNCED_LIMIT,
+    ],
 };
 
 /// What a JetStream emitter holds while it awaits publication acknowledgements.
@@ -301,7 +276,10 @@ const NATS_STREAM_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Clause("ACK TIMEOUT"),
         },
     ],
-    driver_limits: &["Messages above the server's max_payload are rejected."],
+    driver_limits: &[
+        "Messages above the server's max_payload are rejected.",
+        NATS_ANNOUNCED_LIMIT,
+    ],
 };
 
 impl IngestorDeclaration for NatsSubjectIngestor {
@@ -466,7 +444,7 @@ pub struct NatsStreamIngestor {
 
 /// The one release budget shared by the inbox drain, negative acknowledgements and final flush.
 const NATS_STREAM_RELEASE_BOUND: WaitBound = WaitBound::Key {
-    key: DeadlineKey::Timeout,
+    key: ClientConfigKey::TIMEOUT,
     omitted: OmittedDeadline::Unbounded,
 };
 
@@ -478,7 +456,9 @@ const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             holds: "deliveries a pull request brought ahead of the host, including the original \
                     subject, acknowledgement subject, serialized headers and payload",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(NATS_MAX_PULL_BYTES_KEY),
+                capacity: BufferCapacity::Setting(
+                    nervix_connector_nats_declarations::MAX_PULL_BYTES.name,
+                ),
                 overflow: BufferOverflow::Backpressure,
             },
         },
@@ -542,6 +522,7 @@ const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
          statuses, so a pull request asks for at most 2^61 - 3 deliveries.",
         "The release waits share one timeout_ms if set. Loss of the original connection also ends \
          the release.",
+        NATS_ANNOUNCED_LIMIT,
     ],
 };
 
@@ -779,7 +760,6 @@ impl EmitterDeclaration for NatsSubjectEmitter {
         // A core publication can name the subject its receiver should reply to.
         options: &[],
         envelope: &[EnvelopeClauseKind::ReplyTo],
-        properties: &[],
         // A Core NATS server answers no publish with a code of its own.
         external_code: None,
         bounds: NATS_SUBJECT_EMITTER_BOUNDS,
@@ -825,7 +805,6 @@ impl EmitterDeclaration for NatsStreamEmitter {
             },
         }],
         envelope: &[EnvelopeClauseKind::MessageId],
-        properties: &[],
         external_code: Some(NATS_STREAM_EMITTER_CODES),
         bounds: NATS_STREAM_EMITTER_BOUNDS,
     };

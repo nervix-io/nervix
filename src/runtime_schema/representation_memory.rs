@@ -27,7 +27,7 @@ use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use error_stack::Report;
 use meticulous::OptionExt as _;
-use nervix_models::{RemoteRuntimeElementValue, RemoteRuntimeValue};
+use nervix_models::{DecimalValue, RemoteDecimal, RemoteRuntimeElementValue, RemoteRuntimeValue};
 use serde_json::Value as JsonValue;
 
 use super::{RuntimeRecordBatch, RuntimeRow, RuntimeSchemaError, RuntimeValue, arrow_body};
@@ -133,6 +133,18 @@ const JSON_FLOAT_TEXT_BYTES: u64 = 24;
 )]
 const DURATION_TEXT_BYTES: u64 = 39;
 
+/// The characters a decimal's canonical text holds beyond its precision's digits: a sign, the zero
+/// before the point of a decimal with no digit before it, and the point.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "canonical decimal text adds at most a minus sign, a leading zero and a point to \
+                  the precision's digits"
+    )
+)]
+const DECIMAL_TEXT_EXTRA_BYTES: u64 = 3;
+
 /// What converting one remote value into a runtime value takes, and what rendering that value's
 /// canonical JSON text takes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -151,6 +163,10 @@ enum RemoteValuePart<'a> {
     Text(&'a String),
     Datetime,
     Duration,
+    /// A decimal of the precision its remote form names, which bounds its canonical text.
+    Decimal {
+        precision: u8,
+    },
     Integer(i128),
     Float,
     Bool(bool),
@@ -172,6 +188,9 @@ impl<'a> RemoteValuePart<'a> {
             RemoteRuntimeValue::String(text) => Self::Text(text),
             RemoteRuntimeValue::Datetime(_) => Self::Datetime,
             RemoteRuntimeValue::Duration(_) => Self::Duration,
+            RemoteRuntimeValue::Decimal(decimal) => Self::Decimal {
+                precision: decimal.precision,
+            },
             RemoteRuntimeValue::F32(_) | RemoteRuntimeValue::F64(_) => Self::Float,
             RemoteRuntimeValue::Array(elements) | RemoteRuntimeValue::Vec(elements) => {
                 Self::List(elements)
@@ -193,6 +212,9 @@ impl<'a> RemoteValuePart<'a> {
             RemoteRuntimeElementValue::String(text) => Self::Text(text),
             RemoteRuntimeElementValue::Datetime(_) => Self::Datetime,
             RemoteRuntimeElementValue::Duration(_) => Self::Duration,
+            RemoteRuntimeElementValue::Decimal(decimal) => Self::Decimal {
+                precision: decimal.precision,
+            },
             RemoteRuntimeElementValue::F32(_) | RemoteRuntimeElementValue::F64(_) => Self::Float,
             RemoteRuntimeElementValue::Array(elements)
             | RemoteRuntimeElementValue::Vec(elements) => Self::List(elements),
@@ -223,6 +245,15 @@ impl<'a> RemoteValuePart<'a> {
                 json_text: DURATION_TEXT_BYTES.checked_add(2)?,
                 json_heap: grown_text_capacity(DURATION_TEXT_BYTES)?,
             }),
+            // A decimal's runtime value is boxed, and it renders as its canonical text, quoted.
+            Self::Decimal { precision } => {
+                let text = u64::from(*precision).checked_add(DECIMAL_TEXT_EXTRA_BYTES)?;
+                Some(ValueConversion {
+                    decoded_heap: std::mem::size_of::<DecimalValue>().arch_into(),
+                    json_text: text.checked_add(2)?,
+                    json_heap: grown_text_capacity(text)?,
+                })
+            }
             Self::Integer(value) => Some(ValueConversion {
                 decoded_heap: 0,
                 json_text: decimal_length(*value),
@@ -484,18 +515,6 @@ pub(crate) const ARROW_BUFFER_ALIGNMENT: u64 = 64;
 const GATHER_EXTEND_CAPTURE_BYTES: usize =
     2 * std::mem::size_of::<&[u8]>() + std::mem::size_of::<usize>();
 
-/// What a projection of rows takes at most, for rows a page counts by their bytes alone
-/// ([`RowsLayout::bound`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LayoutBound {
-    /// The projected arrays' buffers.
-    pub(crate) projected: u64,
-    /// The body Arrow's IPC writer writes for them.
-    pub(crate) body: u64,
-    /// What gathering the rows holds beside the buffers.
-    pub(crate) gather: u64,
-}
-
 /// What a projection of rows of one schema holds, array by array of the schema in depth-first
 /// order (a column's array, then the array of the item field it nests), counted from the rows
 /// themselves: the elements each array holds and the value bytes each text or bytes array holds.
@@ -524,41 +543,21 @@ impl RowsLayout {
         })
     }
 
-    /// The layout for columns built directly from scalar values and null lists. `value_bytes`
-    /// gives each top-level column's text or binary payload. An all-null variable-length list
-    /// has no child elements. An all-null fixed-size list still has its full number of children.
-    pub(crate) fn for_scalar_columns(
+    /// The layout of a direct projection with one count of elements and text or binary bytes per
+    /// array. Each column is followed by its nested arrays in schema order.
+    pub(crate) fn for_counted_columns(
         schema: &ArrowSchema,
         rows: u64,
-        value_bytes: &[u64],
+        counts: &[(u64, u64)],
     ) -> error_stack::Result<Self, RuntimeSchemaError> {
         let mut layout = Self::new(schema)?;
-        if layout.columns.len() != value_bytes.len() {
-            return Err(Report::new(RuntimeSchemaError::ColumnCountMismatch {
-                expected: layout.columns.len(),
-                found: value_bytes.len(),
-            }));
+        if layout.nodes.len() != counts.len() {
+            return Err(Report::new(RuntimeSchemaError::LayoutUnaddressable));
         }
         layout.rows = rows;
-        for (column, &start) in layout.columns.iter().enumerate() {
-            let next = column
-                .checked_add(1)
-                .assured("the index into the vector of columns is below usize::MAX");
-            let end = match layout.columns.get(next) {
-                Some(&next) => next,
-                None => layout.nodes.len(),
-            };
-            layout.nodes[start].value_bytes = value_bytes[column];
-            let mut elements = rows;
-            for node in &mut layout.nodes[start..end] {
-                node.elements = elements;
-                elements = match node.shape {
-                    NodeShape::FixedList(width) => elements
-                        .checked_mul(width)
-                        .ok_or_else(|| Report::new(RuntimeSchemaError::LayoutUnaddressable))?,
-                    _ => 0,
-                };
-            }
+        for (node, &(elements, value_bytes)) in layout.nodes.iter_mut().zip(counts) {
+            node.elements = elements;
+            node.value_bytes = value_bytes;
         }
         Ok(layout)
     }
@@ -611,32 +610,74 @@ impl RowsLayout {
 
     /// Counts `row`, whose batch has this layout's schema, as one more row of the projection.
     pub(crate) fn add(&mut self, row: &RuntimeRow) -> error_stack::Result<(), RuntimeSchemaError> {
-        let batch = row.batch.batch();
-        if batch.num_columns() != self.columns.len() {
-            return Err(Report::new(RuntimeSchemaError::ColumnCountMismatch {
-                expected: self.columns.len(),
-                found: batch.num_columns(),
-            }));
+        let columns = row.batch.batch().num_columns();
+        self.expect_columns(columns)?;
+        for column in 0..columns {
+            self.count_column(column, row, column)?;
         }
+        self.count_row(row)
+    }
+
+    /// Counts `row` as one more row of the projection, whose columns are `sources` of the row's
+    /// batch, in this layout's order.
+    pub(crate) fn add_columns(
+        &mut self,
+        row: &RuntimeRow,
+        sources: &[usize],
+    ) -> error_stack::Result<(), RuntimeSchemaError> {
+        self.expect_columns(sources.len())?;
+        for (column, source) in sources.iter().enumerate() {
+            self.count_column(column, row, *source)?;
+        }
+        self.count_row(row)
+    }
+
+    /// Refuses a row that gives `found` columns when this layout has another number of them.
+    fn expect_columns(&self, found: usize) -> error_stack::Result<(), RuntimeSchemaError> {
+        if found == self.columns.len() {
+            return Ok(());
+        }
+        Err(Report::new(RuntimeSchemaError::ColumnCountMismatch {
+            expected: self.columns.len(),
+            found,
+        }))
+    }
+
+    /// Counts what `row` holds in column `source` of its batch as this layout's `column`.
+    fn count_column(
+        &mut self,
+        column: usize,
+        row: &RuntimeRow,
+        source: usize,
+    ) -> error_stack::Result<(), RuntimeSchemaError> {
+        let batch = row.batch.batch();
+        let Some(&start) = self.columns.get(column) else {
+            return Err(Report::new(RuntimeSchemaError::ColumnOutOfBounds {
+                column,
+                columns: self.columns.len(),
+            }));
+        };
+        let Some(array) = batch.columns().get(source) else {
+            return Err(Report::new(RuntimeSchemaError::ColumnOutOfBounds {
+                column: source,
+                columns: batch.num_columns(),
+            }));
+        };
         let end = row.row.checked_add(1).ok_or_else(|| {
             Report::new(RuntimeSchemaError::RowOutOfBounds {
                 row: row.row,
                 rows: batch.num_rows(),
             })
         })?;
-        for column in 0..self.columns.len() {
-            let Some(&start) = self.columns.get(column) else {
-                return Err(Report::new(RuntimeSchemaError::ColumnOutOfBounds {
-                    column,
-                    columns: self.columns.len(),
-                }));
-            };
-            self.count(start, batch.column(column).as_ref(), row.row, end)?;
-        }
+        self.count(start, array.as_ref(), row.row, end)
+    }
+
+    /// Counts `row` itself, once its columns are counted.
+    fn count_row(&mut self, row: &RuntimeRow) -> error_stack::Result<(), RuntimeSchemaError> {
         self.rows = self.rows.checked_add(1).ok_or_else(|| {
             Report::new(RuntimeSchemaError::RowOutOfBounds {
                 row: row.row,
-                rows: batch.num_rows(),
+                rows: row.batch.batch().num_rows(),
             })
         })?;
         Ok(())
@@ -738,6 +779,43 @@ impl RowsLayout {
             bytes = bytes.checked_add(node.body_bytes()?)?;
         }
         Some(bytes)
+    }
+
+    /// The most Arrow's IPC writer adds to the values of any rows of this layout's schema to align
+    /// their buffers, however many rows there are. Nothing when that does not fit a `u64`.
+    pub(crate) fn body_padding(&self) -> Option<u64> {
+        let mut bytes = 0_u64;
+        for node in &self.nodes {
+            let padding = node.buffers().checked_mul(ARROW_BUFFER_ALIGNMENT)?;
+            bytes = bytes.checked_add(padding)?;
+        }
+        Some(bytes)
+    }
+
+    /// The most each row adds to what a section's body says of nulls. An array says it of all of its
+    /// elements once one of them is null. A row has as many elements in a list of fixed size as that
+    /// size, and none that is null in a list of any other size. Nothing when that does not fit a
+    /// `u64`.
+    pub(crate) fn row_validity_bytes(&self) -> Option<u64> {
+        let mut bits = 0_u64;
+        for (index, start) in self.columns.iter().enumerate() {
+            let end = match self.columns.get(index.checked_add(1)?) {
+                Some(next) => *next,
+                None => self.nodes.len(),
+            };
+            let mut elements = 1_u64;
+            for node in self.nodes.get(*start..end)? {
+                if node.may_be_null {
+                    bits = bits.checked_add(elements)?;
+                }
+                match node.shape {
+                    NodeShape::FixedList(size) => elements = elements.checked_mul(size)?,
+                    NodeShape::List => break,
+                    NodeShape::Null | NodeShape::Fixed(_) | NodeShape::Bits | NodeShape::Bytes => {}
+                }
+            }
+        }
+        Some(bits.div_ceil(8))
     }
 
     /// What directly constructing the columns holds: their buffers and shared array allocations,
@@ -849,58 +927,6 @@ impl RowsLayout {
         self.rows = 0;
     }
 
-    /// What a projection of at most `rows` rows of `schema` takes at most when the rows hold
-    /// `bytes` bytes of their batches' columns, as a page counts each row in the one-row slice of
-    /// its batch: every value, offset and validity bit a row's projection holds also takes its place
-    /// in that slice, whose offsets carry one more than the row's and whose bits round up to a
-    /// byte, and every nested element takes at least one bit of it. So the projected buffers and
-    /// the body hold those bytes and, for every array, its buffers' rounding to 64 bytes, the one
-    /// offset more an array of offsets carries and the validity a nullable array allocates beside
-    /// them; and the gather holds what it holds for that many rows.
-    pub(crate) fn bound(
-        schema: &ArrowSchema,
-        rows: u64,
-        bytes: u64,
-    ) -> error_stack::Result<LayoutBound, RuntimeSchemaError> {
-        let mut layout = Self::new(schema)?;
-        layout.rows = rows;
-        let too_large = || Report::new(RuntimeSchemaError::LayoutUnaddressable);
-        let mut slack = 0_u64;
-        for (index, node) in layout.nodes.iter().enumerate() {
-            let column = layout.columns.binary_search(&index).is_ok();
-            let elements = if column {
-                rows
-            } else {
-                bytes.checked_mul(8).ok_or_else(too_large)?
-            };
-            let own = node
-                .buffers()
-                .checked_sub(u64::from(node.may_be_null))
-                .ok_or_else(too_large)?;
-            let mut node_slack = own
-                .checked_mul(ARROW_BUFFER_ALIGNMENT)
-                .ok_or_else(too_large)?;
-            if let NodeShape::Bytes | NodeShape::List = node.shape {
-                let offset: u64 = std::mem::size_of::<i32>().arch_into();
-                node_slack = node_slack.checked_add(offset).ok_or_else(too_large)?;
-            }
-            if node.may_be_null {
-                let validity = elements
-                    .div_ceil(8)
-                    .checked_add(ARROW_BUFFER_ALIGNMENT)
-                    .ok_or_else(too_large)?;
-                node_slack = node_slack.checked_add(validity).ok_or_else(too_large)?;
-            }
-            slack = slack.checked_add(node_slack).ok_or_else(too_large)?;
-        }
-        let held = bytes.checked_add(slack).ok_or_else(too_large)?;
-        Ok(LayoutBound {
-            projected: held,
-            body: held,
-            gather: layout.gather_working().ok_or_else(too_large)?,
-        })
-    }
-
     /// The capacities that gather column `column` at exactly the counted sizes.
     pub(super) fn capacities(&self, column: usize) -> Option<Capacities> {
         let start = *self.columns.get(column)?;
@@ -958,6 +984,18 @@ impl RuntimeValue {
                 growing: REMOTE_DATETIME_WRITER_CAPACITY,
             }),
             Self::Array(elements) | Self::Vec(elements) => RemoteFootprint::of_elements(elements),
+            // The remote decimal is boxed, and its archive writes the boxed value out of line
+            // behind the padding that aligns it.
+            Self::Decimal(_) => {
+                let archived = std::mem::size_of::<rkyv::Archived<RemoteDecimal>>()
+                    .checked_add(alignment_padding::<rkyv::Archived<RemoteDecimal>>())?;
+                Some(RemoteFootprint {
+                    heap: std::mem::size_of::<RemoteDecimal>().arch_into(),
+                    archived: archived.arch_into(),
+                    resolvers: 0,
+                    growing: 0,
+                })
+            }
             Self::U8(_)
             | Self::I8(_)
             | Self::U16(_)
@@ -1011,6 +1049,7 @@ impl RuntimeValue {
             | Self::Duration(_)
             | Self::F32(_)
             | Self::F64(_) => Some(0),
+            Self::Decimal(_) => Some(std::mem::size_of::<DecimalValue>().arch_into()),
         }
     }
 }

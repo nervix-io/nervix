@@ -23,7 +23,7 @@
 
 use std::{
     collections::BTreeSet,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read},
 };
 
 use error_stack::{Report, ResultExt as _};
@@ -37,7 +37,10 @@ use tracing::{debug, warn};
 use super::interconnect::RestoreStateInventory;
 use crate::{
     application::{maintenance::StagingRound, session_service::SessionServiceImpl},
-    runtime::{RESTORE_STATE_WORKING_BYTES, RestoredRuntimeState, StagedArtifact},
+    node_files::NodeFileReader,
+    runtime::{
+        RESTORE_STATE_WORKING_BYTES, RestoredRuntimeState, SnapshotStagingError, StagedArtifact,
+    },
 };
 
 /// Native checkpoints and guest saves are read from quota-owned files.
@@ -51,11 +54,11 @@ pub(in crate::application) enum RestoredStateSource {
 
 enum RestoredStateReader {
     Archive {
-        file: std::fs::File,
+        file: NodeFileReader<std::fs::File>,
         _artifact: Arc<StagedArtifact>,
     },
     Upload {
-        file: std::fs::File,
+        file: NodeFileReader<std::fs::File>,
         _artifact: StagedArtifact,
     },
 }
@@ -69,18 +72,17 @@ impl Read for RestoredStateReader {
 }
 
 impl RestoredStateSource {
-    fn open(self) -> io::Result<RestoredStateReader> {
+    fn open(self) -> Result<RestoredStateReader, Report<SnapshotStagingError>> {
         match self {
             Self::Archive { artifact, offset } => {
-                let mut file = std::fs::File::open(artifact.path())?;
-                file.seek(SeekFrom::Start(offset))?;
+                let file = artifact.open_at(offset)?;
                 Ok(RestoredStateReader::Archive {
                     file,
                     _artifact: artifact,
                 })
             }
             Self::Upload(artifact) => {
-                let file = std::fs::File::open(artifact.path())?;
+                let file = artifact.open_at(0)?;
                 Ok(RestoredStateReader::Upload {
                     file,
                     _artifact: artifact,
@@ -131,8 +133,9 @@ impl SessionServiceImpl {
         StagingRound::Done
     }
 
-    /// Reclaim the chunk sets at `addresses`, whose last holds were released, when bulk memory has
-    /// room for the working set. A reclamation that fails is reported; the next input runs another.
+    /// Reclaim the chunk sets at `addresses`, whose last holds were released or whose headers a
+    /// purge removed, when bulk memory has room for the working set. A reclamation that fails is
+    /// reported; the next input runs another.
     pub(in crate::application) async fn reclaim_released_copies(
         &self,
         addresses: &BTreeSet<Vec<u8>>,
@@ -276,11 +279,8 @@ impl SessionServiceImpl {
                 cancellation.check().change_context_lazy(|| {
                     failure_context(&domain_owned, "restore state installation failed")
                 })?;
-                let reader = source.open().map_err(|error| {
-                    Report::new(error).change_context(failure_context(
-                        &domain_owned,
-                        "restore state installation failed",
-                    ))
+                let reader = source.open().change_context_lazy(|| {
+                    failure_context(&domain_owned, "restore state installation failed")
                 })?;
                 service
                     .inner

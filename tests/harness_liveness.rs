@@ -3,8 +3,8 @@
 //! Outside the layer order: a harness test crate.
 //!
 //! - **Owns.** Registration of the focused node-liveness, readiness-history, node-startup,
-//!   node-stop, phase-deadline, status-request, port-pool, node-bound address, process-cluster
-//!   convergence, cluster-teardown, scenario-phase, suite-watchdog, Redis-client, HTTP-receiver,
+//!   node-stop, phase-deadline, status-request, port-pool, node-bound address, mock Kafka cluster,
+//!   process-cluster convergence, cluster-teardown, scenario-phase, suite-watchdog, Redis-client, HTTP-receiver,
 //!   Iceberg-catalog-gate, SQS-answer-script, backup phase, snapshot receive memory, materialized-state diagnostic, gRPC-receiver, NATS-observer, runner-lag,
 //!   runner-offload, Syslog TLS sender, server-executable, stallable-TCP-proxy, unaccepted-address,
 //!   process-observation, thread-stack, process-program, process-report, WebSocket close-reply, console-connection and WebSocket peer regressions
@@ -17,9 +17,11 @@
 //!   It also registers causal reply/pause ordering checks for command recovery probes and
 //!   the in-process status reader's committed-uniform readiness cases, and the client suite's
 //!   declared action/confirmation exchange.
-//!   It also registers focused feature-file, directory and glob selection regressions.
+//!   It also registers focused feature-file, directory and glob selection regressions, those of
+//!   the step a running scenario publishes, and the run slots each scenario suite takes from the
+//!   CPUs the sizing owner grants it.
 //! - **Depends on.** The node-liveness, node-startup, node-stop, phase-deadline, status-request,
-//!   port-pool, node-bound address, process-cluster convergence, cluster-teardown, scenario-phase,
+//!   port-pool, node-bound address, mock Kafka cluster, process-cluster convergence, cluster-teardown, scenario-phase,
 //!   suite-watchdog, Redis-client, HTTP-receiver, Iceberg-catalog-gate, SQS-answer-script, backup phase, snapshot receive memory, gRPC-receiver,
 //!   NATS-observer, runner-lag, runner-offload, Syslog TLS sender, server-executable, stallable-TCP-proxy,
 //!   unaccepted-address, process-observation, thread-stack, process-program, process-report, WebSocket close-reply,
@@ -72,6 +74,10 @@ mod byte_pace_tests;
 mod paced_connection;
 #[path = "common/cluster/paced_connection_tests.rs"]
 mod paced_connection_tests;
+#[path = "common/cluster/paced_upstream.rs"]
+mod paced_upstream;
+#[path = "common/cluster/paced_upstream_tests.rs"]
+mod paced_upstream_tests;
 
 #[path = "common/backup_phase.rs"]
 mod backup_phase;
@@ -93,12 +99,18 @@ mod generator_cadence;
 mod generator_cadence_tests;
 #[path = "common/grpc_receiver.rs"]
 mod grpc_receiver;
+#[path = "common/harness_join.rs"]
+mod harness_join;
 #[path = "common/http_receiver.rs"]
 mod http_receiver;
 #[path = "common/iceberg_catalog_gate.rs"]
 mod iceberg_catalog_gate;
 #[path = "common/iceberg_catalog_gate_tests.rs"]
 mod iceberg_catalog_gate_tests;
+#[path = "common/kafka_mock_cluster.rs"]
+mod kafka_mock_cluster;
+#[path = "common/kafka_mock_cluster_tests.rs"]
+mod kafka_mock_cluster_tests;
 #[path = "common/materialized_state_diagnostics.rs"]
 mod materialized_state_diagnostics;
 #[path = "common/materialized_state_diagnostics_tests.rs"]
@@ -159,12 +171,18 @@ mod runner_offload_tests;
 mod runtime_applications;
 #[path = "common/runtime_applications_tests.rs"]
 mod runtime_applications_tests;
+#[path = "common/scenario_parallelism.rs"]
+mod scenario_parallelism;
+#[path = "common/scenario_parallelism_tests.rs"]
+mod scenario_parallelism_tests;
 #[path = "common/scenario_phase.rs"]
 #[allow(
     dead_code,
     reason = "the scenario binary uses the measurement APIs shared by this harness test"
 )]
 mod scenario_phase;
+#[path = "common/scenario_phase_tests.rs"]
+mod scenario_phase_tests;
 #[path = "common/scenario_schedule.rs"]
 #[allow(
     dead_code,
@@ -175,6 +193,10 @@ mod scenario_schedule;
 mod scenario_shard;
 #[path = "common/scenario_shard_tests.rs"]
 mod scenario_shard_tests;
+#[path = "common/scenario_steps.rs"]
+mod scenario_steps;
+#[path = "common/scenario_steps_tests.rs"]
+mod scenario_steps_tests;
 #[path = "common/scenario_weight_tests.rs"]
 mod scenario_weight_tests;
 #[path = "common/server_executable.rs"]
@@ -292,7 +314,8 @@ mod tests {
         },
         phase_deadline::{BeforeDeadline, PhaseDeadline},
         port_pool::{
-            PORT_DRAW_LIMIT, PortPoolError, next_port, next_ports, release_test_ports, reserve,
+            PORT_DRAW_LIMIT, PortClaim, PortPoolError, next_port, next_ports, release_test_ports,
+            reserve,
         },
         process_cluster_convergence::{
             ClusterConvergence, ConvergenceError, Divergence, PeerReachability,
@@ -329,7 +352,7 @@ mod tests {
                 |_| {},
             )
             .await;
-        let mut first = Box::pin(slots.admit_with(
+        let mut first = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -338,7 +361,7 @@ mod tests {
             |_| {},
         ));
         assert!(futures_util::poll!(first.as_mut()).is_pending());
-        let mut retry = Box::pin(slots.admit_with(
+        let mut retry = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -376,7 +399,7 @@ mod tests {
                     |_| {},
                 )
                 .await;
-            let mut first = Box::pin(slots.admit_with(
+            let mut first = std::pin::pin!(slots.admit_with(
                 limit,
                 ScenarioLength::Ordinary,
                 ScenarioWeight::ONE,
@@ -385,7 +408,7 @@ mod tests {
                 |_| {},
             ));
             assert!(futures_util::poll!(first.as_mut()).is_pending());
-            let mut retry = Box::pin(slots.admit_with(
+            let mut retry = std::pin::pin!(slots.admit_with(
                 FeatureLimit::Unlimited,
                 ScenarioLength::Ordinary,
                 ScenarioWeight::ONE,
@@ -431,7 +454,7 @@ mod tests {
                 |_| {},
             )
             .await;
-        let mut retry = Box::pin(slots.admit_with(
+        let mut retry = std::pin::pin!(slots.admit_with(
             FeatureLimit::WebConsole,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -440,7 +463,7 @@ mod tests {
             |_| {},
         ));
         assert!(futures_util::poll!(retry.as_mut()).is_pending());
-        let mut ordinary = Box::pin(slots.admit_with(
+        let mut ordinary = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -490,7 +513,7 @@ mod tests {
             ));
             assert!(futures_util::poll!(retry.as_mut()).is_pending());
             drop(retry);
-            let mut successor = Box::pin(slots.admit_with(
+            let mut successor = std::pin::pin!(slots.admit_with(
                 limit,
                 ScenarioLength::Ordinary,
                 ScenarioWeight::ONE,
@@ -638,7 +661,7 @@ mod tests {
         // Run three of a 16-slot pool holds two slots.
         let second_retry =
             ScenarioRun::new(std::num::NonZeroU32::new(3).verified("three is not zero"));
-        let mut retry = Box::pin(slots.admit_with(
+        let mut retry = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -647,7 +670,7 @@ mod tests {
             |_| {},
         ));
         assert!(futures_util::poll!(retry.as_mut()).is_pending());
-        let mut behind = Box::pin(slots.admit_with(
+        let mut behind = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -674,6 +697,170 @@ mod tests {
         assert!(futures_util::poll!(behind.as_mut()).is_pending());
         drop(retried);
         assert!(futures_util::poll!(behind.as_mut()).is_ready());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_grown_pool_admits_the_scenarios_its_added_slots_cover_and_never_shrinks() {
+        use std::num::NonZeroUsize;
+
+        use crate::scenario_schedule::{
+            FeatureLimit, ScenarioLength, ScenarioRun, ScenarioRunSlots,
+        };
+
+        let slots = ScenarioRunSlots::new(2);
+        let mut waits_for_run_slot = slots.run_slot_waiters();
+        assert!(
+            !*waits_for_run_slot.borrow_and_update(),
+            "an empty pool has no waiting scenario"
+        );
+        let mut running = Vec::new();
+        for _ in 0..2 {
+            nervix_primitives::task::consume_budget().await;
+            let admission = slots
+                .admit_with(
+                    FeatureLimit::Unlimited,
+                    ScenarioLength::Ordinary,
+                    ScenarioWeight::ONE,
+                    "running first attempt",
+                    ScenarioRun::FIRST,
+                    |_| {},
+                )
+                .await;
+            running.push(admission);
+        }
+        assert!(!*waits_for_run_slot.borrow_and_update());
+        let mut queued = Vec::new();
+        for _ in 0..3 {
+            nervix_primitives::task::consume_budget().await;
+            let mut waiting = Box::pin(slots.admit_with(
+                FeatureLimit::Unlimited,
+                ScenarioLength::Ordinary,
+                ScenarioWeight::ONE,
+                "first attempt waiting for a slot",
+                ScenarioRun::FIRST,
+                |_| {},
+            ));
+            assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+            queued.push(waiting);
+        }
+        assert!(
+            *waits_for_run_slot.borrow_and_update(),
+            "three scenarios wait for a slot of the full pool"
+        );
+
+        slots.grow_to(NonZeroUsize::new(4).verified("four is not zero"));
+        let mut admitted = Vec::new();
+        for waiting in &mut queued[..2] {
+            nervix_primitives::task::consume_budget().await;
+            let std::task::Poll::Ready(admission) = futures_util::poll!(waiting.as_mut()) else {
+                panic!("the two added slots admit the first two waiters");
+            };
+            admitted.push(admission);
+        }
+        assert!(
+            futures_util::poll!(queued[2].as_mut()).is_pending(),
+            "the two added slots admit no third waiter"
+        );
+        assert!(
+            *waits_for_run_slot.borrow_and_update(),
+            "the third scenario still waits"
+        );
+        slots.grow_to(NonZeroUsize::new(3).verified("three is not zero"));
+        assert!(
+            futures_util::poll!(queued[2].as_mut()).is_pending(),
+            "a smaller size leaves the pool at four slots"
+        );
+
+        drop(admitted.pop());
+        assert!(
+            futures_util::poll!(queued[2].as_mut()).is_ready(),
+            "a slot of the grown pool freed by a scenario admits the next one"
+        );
+        assert!(!*waits_for_run_slot.borrow_and_update());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_retry_waiting_in_a_growing_pool_takes_its_share_of_the_larger_pool() {
+        use std::num::NonZeroUsize;
+
+        use crate::scenario_schedule::{
+            FeatureLimit, ScenarioLength, ScenarioRun, ScenarioRunSlots,
+        };
+
+        let slots = ScenarioRunSlots::new(4);
+        let mut running = Vec::new();
+        for _ in 0..4 {
+            nervix_primitives::task::consume_budget().await;
+            let admission = slots
+                .admit_with(
+                    FeatureLimit::Unlimited,
+                    ScenarioLength::Ordinary,
+                    ScenarioWeight::ONE,
+                    "running first attempt",
+                    ScenarioRun::FIRST,
+                    |_| {},
+                )
+                .await;
+            running.push(admission);
+        }
+        // Run three holds an eighth of the pool: one slot of four, two of sixteen.
+        let second_retry =
+            ScenarioRun::new(std::num::NonZeroU32::new(3).verified("three is not zero"));
+        let mut retry = std::pin::pin!(slots.admit_with(
+            FeatureLimit::Unlimited,
+            ScenarioLength::Ordinary,
+            ScenarioWeight::ONE,
+            "second retry",
+            second_retry,
+            |_| {},
+        ));
+        assert!(futures_util::poll!(retry.as_mut()).is_pending());
+
+        slots.grow_to(NonZeroUsize::new(16).verified("sixteen is not zero"));
+        let std::task::Poll::Ready(retried) = futures_util::poll!(retry.as_mut()) else {
+            panic!("twelve added slots must admit the waiting retry");
+        };
+        assert_eq!(
+            retried.slots(),
+            2,
+            "the retry admitted from the grown pool holds its share of sixteen slots"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_scenario_waiting_for_its_feature_does_not_wait_for_a_run_slot() {
+        use crate::scenario_schedule::{
+            FeatureLimit, ScenarioLength, ScenarioRun, ScenarioRunSlots,
+        };
+
+        let slots = ScenarioRunSlots::new(4);
+        let waits_for_run_slot = slots.run_slot_waiters();
+        let held = slots
+            .admit_with(
+                FeatureLimit::WasmStateReset,
+                ScenarioLength::Ordinary,
+                ScenarioWeight::ONE,
+                "running state reset",
+                ScenarioRun::FIRST,
+                |_| {},
+            )
+            .await;
+        let mut waiting = std::pin::pin!(slots.admit_with(
+            FeatureLimit::WasmStateReset,
+            ScenarioLength::Ordinary,
+            ScenarioWeight::ONE,
+            "state reset waiting for its feature",
+            ScenarioRun::FIRST,
+            |_| {},
+        ));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+
+        assert!(
+            !*waits_for_run_slot.borrow(),
+            "free run slots would not start a scenario that waits for its feature"
+        );
+        drop(held);
+        assert!(futures_util::poll!(waiting.as_mut()).is_ready());
     }
 
     #[nervix_primitives::test]
@@ -1116,7 +1303,7 @@ mod tests {
                 |_| {},
             )
             .await;
-        let mut ordinary = Box::pin(slots.admit_with(
+        let mut ordinary = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -1125,7 +1312,7 @@ mod tests {
             |_| {},
         ));
         assert!(futures_util::poll!(ordinary.as_mut()).is_pending());
-        let mut long = Box::pin(slots.admit_with(
+        let mut long = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::LongRunning,
             ScenarioWeight::ONE,
@@ -1161,7 +1348,7 @@ mod tests {
                 |_| {},
             )
             .await;
-        let mut long = Box::pin(slots.admit_with(
+        let mut long = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::LongRunning,
             ScenarioWeight::ONE,
@@ -1170,7 +1357,7 @@ mod tests {
             |_| {},
         ));
         assert!(futures_util::poll!(long.as_mut()).is_pending());
-        let mut retry = Box::pin(slots.admit_with(
+        let mut retry = std::pin::pin!(slots.admit_with(
             FeatureLimit::Unlimited,
             ScenarioLength::Ordinary,
             ScenarioWeight::ONE,
@@ -1927,6 +2114,8 @@ mod tests {
             restore: None,
             drop_report: None,
             stop_report: None,
+            state_change: None,
+            cluster_status: None,
         }
     }
 
@@ -2175,7 +2364,7 @@ mod tests {
         assert!(matches!(
             inspect_terminal(&mut cancelled).await,
             NodeTaskState::Terminal(outcome)
-                if matches!(outcome.as_ref(), NodeTaskTerminalOutcome::Cancellation(_))
+                if matches!(outcome.as_ref(), NodeTaskTerminalOutcome::Cancellation)
         ));
     }
 
@@ -4647,7 +4836,7 @@ mod tests {
             },
             LaunchBehavior::ApplicationError(AppError::BindHttpListenAddress),
             LaunchBehavior::ListenError {
-                application: AppError::OpenRegistry,
+                application: AppError::OpenNodeDatabase,
                 kind: io::ErrorKind::AddrInUse,
             },
             LaunchBehavior::ListenError {
@@ -4839,7 +5028,7 @@ mod tests {
     async fn an_application_error_ends_the_startup_without_another_launch() {
         let mut node = StandInStartupNode::new(
             "node-registry",
-            [LaunchBehavior::ApplicationError(AppError::OpenRegistry)],
+            [LaunchBehavior::ApplicationError(AppError::OpenNodeDatabase)],
         );
 
         let error = node
@@ -4852,7 +5041,11 @@ mod tests {
         assert_eq!(attempt_retries(exhausted), vec![StartupRetry::Terminal]);
         assert_eq!(node.launches, 1);
         assert_eq!(node.ports_moved, 0);
-        assert!(error.to_string().contains("failed to open registry"));
+        assert!(
+            error
+                .to_string()
+                .contains("failed to open the node database")
+        );
     }
 
     #[nervix_primitives::test(start_paused = true)]
@@ -4927,7 +5120,7 @@ mod tests {
             "node-initialization-failure",
             [
                 LaunchBehavior::NeverReadyThenFails {
-                    error: AppError::OpenRegistry,
+                    error: AppError::OpenNodeDatabase,
                 },
                 LaunchBehavior::Ready,
             ],
@@ -4953,7 +5146,10 @@ mod tests {
         let NodeTaskTerminalOutcome::ApplicationError(cause) = outcome.as_ref() else {
             panic!("the joined task retains its application error");
         };
-        assert!(matches!(cause.current_context(), AppError::OpenRegistry));
+        assert!(matches!(
+            cause.current_context(),
+            AppError::OpenNodeDatabase
+        ));
     }
 
     #[nervix_primitives::test(start_paused = true)]
@@ -5125,7 +5321,7 @@ mod tests {
     /// Ports the port-pool regressions draw. Nothing binds them, and they sit below the ephemeral
     /// range, so they cannot collide with the loopback ports the stand-in nodes above take from
     /// the operating system. Each regression draws its own so they can run side by side.
-    const POOL_REGRESSION_PORTS: [u16; 6] = [1_024, 1_025, 1_026, 1_027, 1_028, 1_029];
+    const POOL_REGRESSION_PORTS: [u16; 7] = [1_024, 1_025, 1_026, 1_027, 1_028, 1_029, 1_030];
 
     /// The draw limit as a number of draws a regression counts.
     fn draw_limit() -> usize {
@@ -5251,6 +5447,34 @@ mod tests {
     }
 
     #[test]
+    fn a_claimed_port_is_held_until_its_claim_is_dropped() {
+        let [_, _, _, _, _, claimed, ..] = POOL_REGRESSION_PORTS;
+        let claim = PortClaim::of(claimed);
+        assert!(claim.is_some(), "a port nothing holds is claimed at once");
+
+        // The refused claim leaves the port with the one that holds it.
+        assert!(PortClaim::of(claimed).is_none());
+        assert!(
+            matches!(
+                reserve(1, || Ok(claimed)),
+                Err(PortPoolError::Exhausted { .. })
+            ),
+            "a claimed port cannot be drawn"
+        );
+
+        drop(claim);
+        assert_eq!(
+            reserve(1, || Ok(claimed)).assured("a port whose claim is gone is drawn again"),
+            vec![claimed]
+        );
+        assert!(
+            PortClaim::of(claimed).is_none(),
+            "a drawn port cannot be claimed"
+        );
+        release_test_ports(&[claimed]);
+    }
+
+    #[test]
     fn a_released_port_can_be_drawn_again() {
         let [.., port] = POOL_REGRESSION_PORTS;
         reserve(1, || Ok(port)).assured("a port nothing holds is reserved at once");
@@ -5275,7 +5499,7 @@ mod tests {
     /// so the regressions that drive it run one at a time. Two of them running together would see
     /// each other's scenarios and stop each other's nodes. It is an async mutex because a
     /// regression holds it across the budget it waits out.
-    static WATCHDOG_REGRESSIONS: LazyLock<nervix_primitives::sync::Mutex<()>> =
+    pub(crate) static WATCHDOG_REGRESSIONS: LazyLock<nervix_primitives::sync::Mutex<()>> =
         LazyLock::new(|| nervix_primitives::sync::Mutex::new(()));
 
     /// A suite budget short enough that a regression reaches its expiry at once. Every regression
@@ -6625,6 +6849,33 @@ mod http_receiver_tests {
         assert!(!receiver.stop().await.was_forced());
     }
 
+    /// A generated part holds exactly the bytes its clause counts, more than one generated chunk
+    /// included, and stays between the parts written around it.
+    #[nervix_primitives::test]
+    async fn a_generated_part_is_as_long_as_its_clause_counts() {
+        let receiver = start(ReceiverTransport::Plain).await;
+        receiver.script(script(
+            "respond 200; part head:; part bytes 100000; part :tail",
+        ));
+        let response = reqwest::Client::new()
+            .get(format!("{}/generated-part", receiver.origin()))
+            .send()
+            .await
+            .assured("the receiver answers");
+        assert_eq!(response.content_length(), Some(100_010));
+        let body = nervix_primitives::time::timeout(WITHIN, response.bytes())
+            .await
+            .assured("the whole body arrives")
+            .assured("the body ends with its declared length");
+        let generated = body
+            .strip_prefix(b"head:")
+            .assured("the first part leads the body")
+            .strip_suffix(b":tail")
+            .assured("the last part ends the body");
+        assert_eq!(generated.len(), 100_000);
+        assert!(!receiver.stop().await.was_forced());
+    }
+
     #[nervix_primitives::test]
     async fn requests_awaiting_a_response_are_counted_until_their_final_head_begins() {
         let concurrent = start(ReceiverTransport::Plain).await;
@@ -7053,6 +7304,7 @@ mod http_receiver_tests {
             "respond 204; header X-A: b; body text; interim 100; after 250ms; extra headers 129",
             "respond 200; stall body",
             "respond 200; part {\"a\":1}\\n; pause 100ms; hold body; part {\"a\":2}\\n; stall body",
+            "respond 200; part bytes 67108864; hold body; part done",
             "respond 200; body bytes 67108864",
             "respond 200; gzip body bytes 67108864",
             "respond 429; retry after date in 3s",
@@ -7075,8 +7327,11 @@ mod http_receiver_tests {
             ("respond 200; extra headers many", "Count"),
             ("respond 200; body bytes 67108865", "BodySize"),
             ("respond 200; gzip body bytes 67108865", "BodySize"),
+            ("respond 200; part bytes 67108865", "BodySize"),
+            ("respond 200; part bytes many", "Count"),
             ("respond 200; teapot", "UnknownClause"),
             ("respond 200; body whole; part more", "MixedBody"),
+            ("respond 200; body whole; part bytes 3", "MixedBody"),
             ("respond 200; body bytes 3; hold body", "MixedBody"),
             ("respond 200; gzip body bytes 3; part more", "MixedBody"),
             ("respond 200; pause soon", "Duration"),

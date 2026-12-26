@@ -22,21 +22,23 @@
 use ahash::RandomState;
 use error_stack::{Report, ResultExt as _};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_branches::ClaimOrigin;
 use nervix_checkpoint_replication::CheckpointReplication;
 use nervix_execution::{Executor, MemoryClass, Reservation};
-use nervix_models::ClusterNodeName;
+use nervix_models::{CheckpointLineage, CheckpointRevision, ClusterNodeName};
 use nervix_primitives::{
     publication::{ArcSwap, ArcSwapOption},
     sync::{
-        Arc, StdArc,
+        Arc, Notify, StdArc,
         atomic::{AtomicU64, Ordering},
+        watch,
     },
 };
 
 use super::{
-    BranchKey, BranchRegistry, RuntimeStateOperationError, RuntimeStatePlacement,
-    StateAssignmentAuthority, StateAssignmentToken, StateCapability, StateReplicationRoles,
+    BranchKey, RuntimeStateOperationError, RuntimeStatePlacement, StateAssignmentAuthority,
+    StateAssignmentToken, StateCapability, StateReplicationRoles,
     lsm_sequence::LsmSequence,
     materialized_snapshot::{
         MaterializedGeneration, MaterializedGenerationRecord, MaterializedSnapshotError,
@@ -81,6 +83,24 @@ struct MaterializedBranchRecord {
     record: StdArc<ResidentMaterializedRow>,
     /// Also retained by readers and the membership publication after this owner's borrow ends.
     published: Arc<ArcSwapOption<ResidentMaterializedRow>>,
+    /// What a partition transition did with the record since this owner began, for the few records
+    /// one moved. It ends with the record or with its owner.
+    moved: Option<Box<RecordMove>>,
+}
+
+/// What a partition transition did with one record that its unit still keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordMove {
+    /// The unit released the record to the unit that claims its key, whose copy is the branch's
+    /// record from then on. This copy stays until that unit has stored its own.
+    Released,
+    /// The unit claimed the record from another one.
+    Claimed {
+        origin: ClaimOrigin,
+        /// Whether the holder forgot its copy. Until then a reader that finds no record here still
+        /// finds that one.
+        forgotten: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -118,6 +138,7 @@ impl MaterializedBranchRecord {
         Self {
             published: Arc::new(ArcSwapOption::from(Some(record.clone()))),
             record,
+            moved: None,
         }
     }
 
@@ -125,9 +146,14 @@ impl MaterializedBranchRecord {
         if !record.metadata().is_newer_than(self.record.row.metadata()) {
             return false;
         }
+        self.store(record, line);
+        true
+    }
+
+    /// Publishes `record` as the branch's record, whatever the age of the one it had.
+    fn store(&mut self, record: RuntimeRow, line: Option<&nervix_execution::HeldLine>) {
         self.record = ResidentMaterializedRow::new(record, self.record.identity.clone(), line);
         self.published.store(Some(self.record.clone()));
-        true
     }
 }
 
@@ -147,7 +173,9 @@ struct MaterializedPublications {
 
 #[derive(Debug)]
 pub(super) struct ReplicatedMaterializedRelayState {
-    inspection_instance: u64,
+    /// Which of the states this node's run constructed this one is. Another node that waits for
+    /// a change of its branches names it, so a state that replaced it is never taken for it.
+    instance: u64,
     placement: RuntimeStatePlacement,
     schema: StdArc<arrow_schema::Schema>,
     assignment: StateAssignmentAuthority,
@@ -163,8 +191,26 @@ pub(super) struct ReplicatedMaterializedRelayState {
     /// an assignment the owner has already left behind arrives stale, and installing it would undo
     /// what the current assignment published.
     installed_fence: AtomicU64,
+    /// The owner history that numbers the rows held here: the one whose snapshot was restored or
+    /// installed last. An owner that goes on in a later history keeps numbering on in this one.
+    installed_lineage: AtomicU64,
     current_lsm: LsmSequence,
-    last_persisted_lsm: AtomicU64,
+    /// How far this node has saved the state, which only its checkpoint writer raises. Each raise
+    /// wakes the unit's moves: a claimed row's holder is asked to forget the row once the state's
+    /// replicas were offered a revision with it, and a row given away counts as forgotten once this
+    /// node has stored a revision without it.
+    saves: watch::Sender<SaveProgress>,
+    /// The newest revision something waits to see stored, in the history that numbers the rows,
+    /// which this state's checkpoint writer saves at once instead of at its next interval.
+    requested_save: watch::Sender<CheckpointRevision>,
+    /// Counts and announces, once it is published, each change of which branches hold a row here:
+    /// a branch's first row, its removal, a rebound origin or an installed snapshot of another
+    /// branch generation or owner run. A message that `REQUIRED WAIT` parks for a row of this unit
+    /// waits for it, so a newer row of a branch that already holds one wakes nobody and costs
+    /// nothing. A branch's first row still wakes the messages parked for this unit's other
+    /// branches, until each branch keeps its row in its own part and the wake moves there with it:
+    /// <https://app.clickup.com/t/86bd1z3bd>.
+    held_branch_changes: HeldBranchChanges,
     /// The most recent generation sealed here, retained so that a requester already holding this
     /// revision, or a second requester arriving for it, is answered without scanning or encoding
     /// the state again. Exactly one generation is retained, so no build pins unbounded history;
@@ -176,6 +222,61 @@ pub(super) struct ReplicatedMaterializedRelayState {
     /// What each replica reported holding and the offer of the newest snapshot to them while this
     /// node originates the state, and the owner's announcements while it replicates it.
     replication: CheckpointReplication,
+}
+
+/// A revision of a materialized state that this node stored, or offered the state's replicas.
+#[derive(Debug, Clone, Copy)]
+struct SavedRevision {
+    /// The owner history that numbered the rows as they were captured. It says nothing about rows
+    /// another history numbers, which a replica may have installed since.
+    rows: CheckpointLineage,
+    /// The revision under the owner history it was saved in. An owner that goes on in a later
+    /// history saves the same rows again in that one.
+    revision: CheckpointRevision,
+}
+
+impl SavedRevision {
+    /// What a state holds as saved whose rows are the ones of `revision`: the snapshot it was
+    /// restored from, or nothing at all.
+    fn restored(revision: CheckpointRevision) -> Self {
+        Self {
+            rows: revision.lineage,
+            revision,
+        }
+    }
+
+    /// How far the save reaches among the rows that the owner history `rows` numbers, or nothing
+    /// when it was made of another history's.
+    fn number_in(self, rows: CheckpointLineage) -> Option<u64> {
+        (self.rows == rows).then_some(self.revision.lsm)
+    }
+
+    /// Whether the save holds what the rows were at `awaited`, a revision in the history that
+    /// numbers them.
+    fn covers(self, awaited: CheckpointRevision) -> bool {
+        CheckpointRevision::new(self.rows, self.revision.lsm) >= awaited
+    }
+}
+
+/// How far a node has saved a materialized state.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SaveProgress {
+    /// The newest revision this node stored.
+    stored: SavedRevision,
+    /// The newest revision the state's replicas were offered. Every regular save offers what is
+    /// stored by then. A save that something asked for ahead of it stores more than was offered.
+    offered: SavedRevision,
+}
+
+impl SaveProgress {
+    /// The progress of a state whose rows are the ones of `revision`. Replicas synchronize with the
+    /// state as they start, so what it begins with needs no offer.
+    fn restored(revision: CheckpointRevision) -> Self {
+        Self {
+            stored: SavedRevision::restored(revision),
+            offered: SavedRevision::restored(revision),
+        }
+    }
 }
 
 /// Read-only access to materialized records and snapshots.
@@ -195,9 +296,38 @@ impl PublishedMaterializedRow {
         &self.row.row
     }
 
-    pub(super) fn same_publication(&self, other: &Self) -> bool {
-        StdArc::ptr_eq(&self.row, &other.row) && BranchKey::same_origin(&self.branch, &other.branch)
+    /// The key the row is stored under, with the origin it was established with.
+    pub(super) fn branch(&self) -> &Option<BranchKey> {
+        &self.branch
     }
+
+    pub(super) fn same_publication(&self, other: &Self) -> bool {
+        self.same_record(other) && BranchKey::same_origin(&self.branch, &other.branch)
+    }
+
+    /// Whether both are the one record a branch took in, under whichever origin its key was read.
+    pub(super) fn same_record(&self, other: &Self) -> bool {
+        StdArc::ptr_eq(&self.row, &other.row)
+    }
+}
+
+/// A record a statement corrected.
+pub(super) struct CorrectedRecord {
+    /// The record as the statement read it.
+    pub(super) of: PublishedMaterializedRow,
+    /// The row that takes its place, computed from it, with its metadata.
+    pub(super) row: RuntimeRow,
+}
+
+/// Which branches one materialized relay state holds a row for, as one comparable value: the
+/// state it was read from, by its instance in this node's run, and how many changes of its
+/// branches this node counted there. The value changes whenever a branch's first row or its
+/// removal is published there, or a snapshot of other branches is installed, and two equal values
+/// describe the same branches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MaterializedHeldBranches {
+    pub(super) instance: u64,
+    pub(super) changes: u64,
 }
 
 /// Authoritative materialization access for one concrete assignment generation.
@@ -243,22 +373,22 @@ impl ReplicatedMaterializedRelayState {
     /// it continues that history instead of starting a new one beside it.
     #[cfg(test)]
     pub(super) fn restored(
-        inspection_instance: u64,
+        instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
         restored: RestoredMaterializedSnapshot,
     ) -> Self {
-        Self::new(inspection_instance, placement, schema).install_restored(restored)
+        Self::new(instance, placement, schema).install_restored(restored)
     }
 
     pub(super) fn restored_counted(
-        inspection_instance: u64,
+        instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
         restored: RestoredMaterializedSnapshot,
         runtime: &super::Runtime,
     ) -> Self {
-        Self::new(inspection_instance, placement, schema)
+        Self::new(instance, placement, schema)
             .account(runtime)
             .install_restored(restored)
     }
@@ -305,20 +435,26 @@ impl ReplicatedMaterializedRelayState {
         state
             .installed_fence
             .store(restored.fence, Ordering::SeqCst);
+        state
+            .installed_lineage
+            .store(restored.lineage.raft_index(), Ordering::SeqCst);
         state.current_lsm.adopt(restored.revision);
         state
-            .last_persisted_lsm
-            .store(restored.revision, Ordering::SeqCst);
+            .saves
+            .send_replace(SaveProgress::restored(CheckpointRevision::new(
+                restored.lineage,
+                restored.revision,
+            )));
         state
     }
 
     pub(super) fn counted(
-        inspection_instance: u64,
+        instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
         runtime: &super::Runtime,
     ) -> Self {
-        Self::new(inspection_instance, placement, schema).account(runtime)
+        Self::new(instance, placement, schema).account(runtime)
     }
 
     fn claim_restored_buffers(&self, restored: &RestoredMaterializedSnapshot) {
@@ -336,12 +472,13 @@ impl ReplicatedMaterializedRelayState {
     }
 
     pub(super) fn new(
-        inspection_instance: u64,
+        instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
     ) -> Self {
+        let nothing = CheckpointRevision::new(CheckpointLineage::new(0), 0);
         Self {
-            inspection_instance,
+            instance,
             placement,
             schema,
             assignment: StateAssignmentAuthority::default(),
@@ -354,8 +491,11 @@ impl ReplicatedMaterializedRelayState {
             _observe: None,
             branch_generation: AtomicU64::new(0),
             installed_fence: AtomicU64::new(0),
-            current_lsm: LsmSequence::restored(0),
-            last_persisted_lsm: AtomicU64::new(0),
+            installed_lineage: AtomicU64::new(nothing.lineage.raft_index()),
+            current_lsm: LsmSequence::restored(nothing.lsm),
+            saves: watch::Sender::new(SaveProgress::restored(nothing)),
+            requested_save: watch::Sender::new(nothing),
+            held_branch_changes: HeldBranchChanges::new(),
             sealed: nervix_primitives::sync::blocking::Mutex::new(None),
             build: nervix_primitives::sync::Mutex::new(()),
             replication: CheckpointReplication::new(),
@@ -399,6 +539,7 @@ impl ReplicatedMaterializedRelayState {
                         MaterializedBranchRecord {
                             record,
                             published: published.clone(),
+                            moved: None,
                         },
                     );
                 }
@@ -450,10 +591,6 @@ impl ReplicatedMaterializedRelayState {
 }
 
 impl MaterializedRelayStateRead {
-    pub(super) fn inspection_instance(&self) -> u64 {
-        self.state.inspection_instance
-    }
-
     pub(super) fn placement(&self) -> &RuntimeStatePlacement {
         &self.state.placement
     }
@@ -484,9 +621,67 @@ impl MaterializedRelayStateRead {
         self.state.current_lsm.current()
     }
 
-    /// The newest revision of this state persisted on this node.
-    pub(super) fn persisted_lsm(&self) -> u64 {
-        self.state.last_persisted_lsm.load(Ordering::SeqCst)
+    pub(super) fn current_revision(&self) -> nervix_models::CheckpointRevision {
+        CheckpointRevision::new(self.rows_lineage(), self.current_lsm())
+    }
+
+    /// The owner history that numbers the rows held here.
+    pub(super) fn rows_lineage(&self) -> CheckpointLineage {
+        CheckpointLineage::new(self.state.installed_lineage.load(Ordering::SeqCst))
+    }
+
+    /// The newest revision persisted on this node, with the owner history it was saved in.
+    pub(super) fn last_persisted_revision(&self) -> CheckpointRevision {
+        self.state.saves.borrow().stored.revision
+    }
+
+    /// The newest revision of the rows held here that this node persisted, the one the state was
+    /// restored from included. `None` while it persisted only rows that another owner history
+    /// numbered, whose numbers say nothing about these.
+    pub(super) fn persisted_lsm(&self) -> Option<u64> {
+        let stored = self.state.saves.borrow().stored;
+        stored.number_in(self.rows_lineage())
+    }
+
+    /// The newest revision of the rows held here that this state's replicas were offered, or
+    /// started from, and `None` as for [`Self::persisted_lsm`].
+    pub(super) fn offered_lsm(&self) -> Option<u64> {
+        let offered = self.state.saves.borrow().offered;
+        offered.number_in(self.rows_lineage())
+    }
+
+    /// The announcements of every raise of what this node stored of the state and offered its
+    /// replicas. A waiter subscribes before it reads [`Self::persisted_lsm`] or
+    /// [`Self::offered_lsm`].
+    pub(super) fn save_progress(&self) -> watch::Receiver<SaveProgress> {
+        self.state.saves.subscribe()
+    }
+
+    /// Whether `other` reads the same state.
+    pub(super) fn is_same_state(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    /// How many changes of which branches hold a row here this node counted: the count advances
+    /// once each is published. A waiter takes it before it reads the rows it waits for and waits
+    /// with [`Self::held_branches_changed_since`].
+    pub(super) fn held_branch_changes(&self) -> u64 {
+        self.state.held_branch_changes.count()
+    }
+
+    /// Resolves once which branches hold a row here changed after `seen` was taken from
+    /// [`Self::held_branch_changes`], at once when one already did.
+    pub(super) async fn held_branches_changed_since(&self, seen: u64) {
+        self.state.held_branch_changes.since(seen).await;
+    }
+
+    /// Which branches hold a row here, as one value that changes whenever a branch's first row or
+    /// its removal is published, or a snapshot of other branches is installed.
+    pub(super) fn held_branches(&self) -> MaterializedHeldBranches {
+        MaterializedHeldBranches {
+            instance: self.state.instance,
+            changes: self.held_branch_changes(),
+        }
     }
 
     pub(super) fn primary_node(&self) -> Option<ClusterNodeName> {
@@ -516,52 +711,6 @@ impl MaterializedRelayStateRead {
         self.state
             .assignment
             .serialize_with(|binding| self.capture_generation(binding.fence()))
-    }
-
-    /// How many records this state holds now: the row views capturing it copies.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            observer,
-            reason = "operator inspection counts the row views it is about to admit"
-        )
-    )]
-    pub(super) fn inspection_records(&self) -> usize {
-        self.state.publications.entries.load().len()
-    }
-
-    /// Capture the shared row views an operator inspects into `charge`, memory the inspection
-    /// admitted for [`Self::inspection_records`] of them, and give that charge back with them.
-    /// Records added since they were counted grow the charge as the inspection requires: drawn
-    /// from the inspection's allowance, a share without room for them runs it again within a
-    /// larger one.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            observer,
-            reason = "operator inspection captures admitted shared row views"
-        )
-    )]
-    pub(super) fn capture_for_inspection(
-        &self,
-        charge: Reservation,
-    ) -> Result<(MaterializedGeneration, Reservation), Report<MaterializedSnapshotError>> {
-        self.state.assignment.serialize_with(|binding| {
-            let records = self.state.publications.entries.load().len();
-            let bytes = records
-                .checked_mul(std::mem::size_of::<MaterializedGenerationRecord>())
-                .ok_or_else(|| {
-                    Report::new(MaterializedSnapshotError::MetadataAddressability { records })
-                })?;
-            let bytes = u64::try_from(bytes).map_err(|_| {
-                Report::new(MaterializedSnapshotError::MetadataAddressability { records })
-            })?;
-            let mut charge = charge;
-            charge
-                .grow_to(bytes.max(1))
-                .change_context(MaterializedSnapshotError::Admission)?;
-            Ok((self.capture_generation(binding.fence()), charge))
-        })
     }
 
     /// What [`Self::capture_for_backup`] would charge now: the row-view and grouping arrays of
@@ -662,21 +811,65 @@ impl MaterializedRelayStateRead {
         &self,
         executor: &Executor,
         staging: &super::snapshot_staging::SnapshotStaging,
-        after_revision: Option<u64>,
+        after_revision: Option<nervix_models::CheckpointRevision>,
     ) -> Result<Option<SealedMaterializedSnapshot>, Report<MaterializedSnapshotError>> {
-        if let Some(usable) = self.usable_sealed(after_revision) {
+        self.seal_after_in_line(
+            executor,
+            staging,
+            after_revision,
+            self.state.placement.checkpoint_lineage.current(),
+        )
+        .await
+    }
+
+    pub(super) async fn seal_after_installed(
+        &self,
+        executor: &Executor,
+        staging: &super::snapshot_staging::SnapshotStaging,
+        after_revision: Option<nervix_models::CheckpointRevision>,
+    ) -> Result<Option<SealedMaterializedSnapshot>, Report<MaterializedSnapshotError>> {
+        self.seal_after_in_line(
+            executor,
+            staging,
+            after_revision,
+            self.current_revision().lineage,
+        )
+        .await
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained materialized assignment serializes snapshot publication",
+            key = "materialized state assignment and sealed revision",
+            bound = "one assignment builds or installs one monotonically selected sealed \
+                     generation"
+        )
+    )]
+    async fn seal_after_in_line(
+        &self,
+        executor: &Executor,
+        staging: &super::snapshot_staging::SnapshotStaging,
+        after_revision: Option<nervix_models::CheckpointRevision>,
+        lineage: nervix_models::CheckpointLineage,
+    ) -> Result<Option<SealedMaterializedSnapshot>, Report<MaterializedSnapshotError>> {
+        if let Some(usable) = self.usable_sealed(after_revision, lineage) {
             return Ok(usable.sealed);
         }
         let _build = self.state.build.lock().await;
         // A build that finished while this requester waited may already answer it.
-        if let Some(usable) = self.usable_sealed(after_revision) {
+        if let Some(usable) = self.usable_sealed(after_revision, lineage) {
             return Ok(usable.sealed);
         }
         let generation = self.capture();
-        if after_revision.is_some_and(|after| generation.revision() <= after) {
+        if after_revision.is_some_and(|after| {
+            nervix_models::CheckpointRevision::new(lineage, generation.revision()) <= after
+        }) {
             return Ok(None);
         }
-        let sealed = generation.seal(executor, staging).await?;
+        let mut sealed = generation.seal(executor, staging).await?;
+        sealed.descriptor.lineage = lineage;
         // Sealing runs outside the barrier, so the assignment that authorized this capture may
         // have been superseded while it ran. Serving that generation would present state this
         // node no longer owns as current.
@@ -705,12 +898,16 @@ impl MaterializedRelayStateRead {
                      generation"
         )
     )]
-    pub(super) fn sealed_at(&self, revision: u64) -> Option<SealedMaterializedSnapshot> {
-        self.state
-            .sealed
-            .lock()
-            .clone()
-            .filter(|sealed| sealed.descriptor.revision == revision)
+    pub(super) fn sealed_at(
+        &self,
+        revision: nervix_models::CheckpointRevision,
+    ) -> Option<SealedMaterializedSnapshot> {
+        self.state.sealed.lock().clone().filter(|sealed| {
+            nervix_models::CheckpointRevision::new(
+                sealed.descriptor.lineage,
+                sealed.descriptor.revision,
+            ) == revision
+        })
     }
 
     /// What the retained generation answers for `after_revision`, when it answers at all.
@@ -727,14 +924,24 @@ impl MaterializedRelayStateRead {
                      generation"
         )
     )]
-    fn usable_sealed(&self, after_revision: Option<u64>) -> Option<UsableSealedSnapshot> {
+    fn usable_sealed(
+        &self,
+        after_revision: Option<nervix_models::CheckpointRevision>,
+        lineage: nervix_models::CheckpointLineage,
+    ) -> Option<UsableSealedSnapshot> {
         let sealed = self.state.sealed.lock().clone()?;
-        if sealed.descriptor.revision != self.state.current_lsm.current()
+        if sealed.descriptor.lineage != lineage
+            || sealed.descriptor.revision != self.state.current_lsm.current()
             || sealed.descriptor.fence != self.state.assignment.current_binding().fence()
         {
             return None;
         }
-        if after_revision.is_some_and(|after| sealed.descriptor.revision <= after) {
+        if after_revision.is_some_and(|after| {
+            nervix_models::CheckpointRevision::new(
+                sealed.descriptor.lineage,
+                sealed.descriptor.revision,
+            ) <= after
+        }) {
             return Some(UsableSealedSnapshot { sealed: None });
         }
         Some(UsableSealedSnapshot {
@@ -795,26 +1002,55 @@ impl MaterializedRelayStateRead {
         })
     }
 
-    /// Restore the materializer's nonpersisted activity registry at its domain-clock activation
-    /// time. Row event watermarks keep their ordering meaning and are never activity timestamps.
-    pub(super) fn restored_branches(
+    /// Whether this unit holds a published row for `key`.
+    pub(super) fn holds_row(&self, key: &Option<BranchKey>) -> bool {
+        self.state
+            .publications
+            .entries
+            .load()
+            .get(key)
+            .is_some_and(|published| published.load().is_some())
+    }
+
+    /// Calls `with` with the key of every row this unit holds, read from one immutable publication
+    /// of them, so the rows can change while their keys are read.
+    pub(super) fn with_held_keys<R>(
         &self,
-        activated_at: nervix_models::Timestamp,
-    ) -> BranchRegistry<Option<BranchKey>, ()> {
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
-            )
-        )]
-        let mut instances = BranchRegistry::new();
-        for (branch, published) in self.state.publications.entries.load().iter() {
-            if published.load_full().is_some() {
-                instances.insert_changed(branch.clone(), activated_at, ());
-            }
-        }
-        instances
+        with: impl FnOnce(&mut dyn Iterator<Item = &Option<BranchKey>>) -> R,
+    ) -> R {
+        with(
+            &mut self
+                .state
+                .publications
+                .entries
+                .load_full()
+                .iter()
+                .filter(|(_, published)| published.load().is_some())
+                .map(|(key, _)| key),
+        )
+    }
+
+    /// Calls `with` with every row this unit holds, each with its branch, and with the most rows
+    /// there are. They are read from one immutable publication of the unit's branches: no branch
+    /// appears or leaves while they are read, and a row that is replaced meanwhile is read as it
+    /// stands when its turn comes.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "operator inspection reads published rows without holding up their owner"
+        )
+    )]
+    pub(super) fn with_rows<R>(
+        &self,
+        with: impl FnOnce(usize, &mut dyn Iterator<Item = (&Option<BranchKey>, RuntimeRow)>) -> R,
+    ) -> R {
+        let entries = self.state.publications.entries.load_full();
+        let mut rows = entries.iter().filter_map(|(key, published)| {
+            let resident = published.load_full()?;
+            Some((key, resident.row.clone()))
+        });
+        with(entries.len(), &mut rows)
     }
 }
 
@@ -825,6 +1061,20 @@ struct UsableSealedSnapshot {
 }
 
 impl MaterializedRelayStateOriginator {
+    /// Asks this state's checkpoint writer to save `revision` now, because something waits to see
+    /// it persisted. Everything asked for before a save starts shares that save.
+    pub(super) fn request_save(&self, revision: u64) {
+        let state = &self.read.state;
+        let awaited = CheckpointRevision::new(self.read.rows_lineage(), revision);
+        state.requested_save.send_if_modified(|requested| {
+            if awaited <= *requested {
+                return false;
+            }
+            *requested = awaited;
+            true
+        });
+    }
+
     /// Replaces only the immutable origin of an established key. Captured generations keep their
     /// original key handle, while the current membership publication advances as one generation.
     pub(super) fn rebind_key(
@@ -832,11 +1082,12 @@ impl MaterializedRelayStateOriginator {
         key: &Option<BranchKey>,
     ) -> Result<(), Report<super::StateAuthorityError>> {
         let state = &self.read.state;
-        state
-            .assignment
-            .authorize_exclusive(self.assignment, StateCapability::Originate, || {
+        let rebound = state.assignment.authorize_exclusive(
+            self.assignment,
+            StateCapability::Originate,
+            || {
                 let Some((previous, branch)) = self.branches.remove_entry(key) else {
-                    return;
+                    return false;
                 };
                 #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
                 let mut entries = (**state.publications.entries.load()).clone();
@@ -846,7 +1097,13 @@ impl MaterializedRelayStateOriginator {
                 state.advance_branch_generation();
                 state.publications.entries.store(StdArc::new(entries));
                 state.advance_revision();
-            })
+                true
+            },
+        )?;
+        if rebound {
+            state.announce_held_branches();
+        }
+        Ok(())
     }
 
     #[cfg_attr(
@@ -890,9 +1147,10 @@ impl MaterializedRelayStateOriginator {
                     }
                 });
         }
-        state
-            .assignment
-            .authorize_exclusive(self.assignment, StateCapability::Originate, || {
+        let first_row = state.assignment.authorize_exclusive(
+            self.assignment,
+            StateCapability::Originate,
+            || {
                 let branch = MaterializedBranchRecord::new(record, key, state.held_state.as_ref());
                 #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
                 let mut entries = (**state.publications.entries.load()).clone();
@@ -900,7 +1158,48 @@ impl MaterializedRelayStateOriginator {
                 self.branches.insert(key.clone(), branch);
                 state.advance_branch_generation();
                 state.publications.entries.store(StdArc::new(entries));
-                Some(state.advance_revision())
+                state.advance_revision()
+            },
+        )?;
+        // A branch's first row changes which branches hold one, so it wakes the messages that
+        // `REQUIRED WAIT` parked for this unit; a newer row of a branch that holds one does not.
+        state.announce_held_branches();
+        Ok(Some(first_row))
+    }
+
+    /// Puts each of `corrected` in place of the record it was computed from. A branch that took in
+    /// another record since, or that has none any more, stays as it is.
+    ///
+    /// A corrected record has the timestamps of the one it replaces, so a newer record replaces it
+    /// in turn. The records share one admission and one revision: all of them are in place once
+    /// this returns, or none is.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a statement corrects the records it selected a chunk at a time"
+        )
+    )]
+    pub(super) fn correct(
+        &mut self,
+        corrected: Vec<CorrectedRecord>,
+    ) -> Result<(), Report<super::StateAuthorityError>> {
+        let state = &self.read.state;
+        state
+            .assignment
+            .authorize(self.assignment, StateCapability::Originate, || {
+                let mut stored = false;
+                for CorrectedRecord { of, row } in corrected {
+                    if let Some(branch) = self.branches.get_mut(&of.branch)
+                        && StdArc::ptr_eq(&branch.record, &of.row)
+                    {
+                        branch.store(row, state.held_state.as_ref());
+                        stored = true;
+                    }
+                }
+                if stored {
+                    state.advance_revision();
+                }
             })
     }
 
@@ -917,9 +1216,10 @@ impl MaterializedRelayStateOriginator {
         key: &Option<BranchKey>,
     ) -> Result<Option<u64>, Report<super::StateAuthorityError>> {
         let state = &self.read.state;
-        state
-            .assignment
-            .authorize_exclusive(self.assignment, StateCapability::Originate, || {
+        let removed = state.assignment.authorize_exclusive(
+            self.assignment,
+            StateCapability::Originate,
+            || {
                 let branch = self.branches.remove(key)?;
                 branch.published.store(None);
                 #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
@@ -928,7 +1228,36 @@ impl MaterializedRelayStateOriginator {
                 state.publications.entries.store(StdArc::new(entries));
                 state.advance_branch_generation();
                 Some(state.advance_revision())
-            })
+            },
+        )?;
+        if removed.is_some() {
+            state.announce_held_branches();
+        }
+        Ok(removed)
+    }
+
+    /// What a partition transition did with the record this unit keeps for `key`.
+    pub(super) fn record_move(&self, key: &Option<BranchKey>) -> Option<RecordMove> {
+        self.branches.get(key)?.moved.as_deref().copied()
+    }
+
+    /// Notes what a partition transition did with the record this unit keeps for `key`. A branch
+    /// without a record has nothing to note.
+    pub(super) fn note_move(&mut self, key: &Option<BranchKey>, moved: RecordMove) {
+        if let Some(branch) = self.branches.get_mut(key) {
+            branch.moved = Some(Box::new(moved));
+        }
+    }
+
+    /// Notes that `holder` forgot its copy of the record this unit claimed for `key` from it.
+    pub(super) fn note_forgotten(&mut self, key: &Option<BranchKey>, holder: nervix_models::Unit) {
+        if let Some(branch) = self.branches.get_mut(key)
+            && let Some(moved) = branch.moved.as_deref_mut()
+            && let RecordMove::Claimed { origin, forgotten } = moved
+            && origin.holder == holder
+        {
+            *forgotten = true;
+        }
     }
 }
 
@@ -954,6 +1283,63 @@ impl ReplicatedMaterializedRelayState {
     fn advance_branch_generation(&self) {
         self.branch_generation
             .checked_advance("one process cannot apply 2^64 branch lifecycle changes to one relay");
+    }
+
+    /// Counts a change of which branches hold a row here and wakes its waiters. It is called once
+    /// the changed membership is published, so a waiter that reads the new count, or that the
+    /// announcement wakes, reads the change.
+    fn announce_held_branches(&self) {
+        self.held_branch_changes.announce();
+    }
+}
+
+/// The changes of which branches hold a row in one materialized relay state, counted on this node
+/// and announced once each is published.
+///
+/// The branch generation cannot serve for the count: a snapshot of a later owner run installs its
+/// own generation, which may be lower, so a number seen before can return with other branches.
+/// The count is this node's own and only grows, so two equal counts of one state describe the same
+/// branches.
+#[derive(Debug)]
+struct HeldBranchChanges {
+    count: AtomicU64,
+    announced: Notify,
+}
+
+impl HeldBranchChanges {
+    fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+            announced: Notify::new(),
+        }
+    }
+
+    fn count(&self) -> u64 {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    /// Counts one published change, then wakes the waiters registered before the count advanced.
+    fn announce(&self) {
+        self.count.checked_advance(
+            "one process cannot publish 2^64 changes of which branches hold a row in one relay",
+        );
+        self.announced.notify_waiters();
+    }
+
+    /// Resolves once a change was counted after `seen`, at once when one already was.
+    ///
+    /// The announcement is registered before the count is read again. A change counted before
+    /// that read is in the count it reads, and one counted after it wakes the registration, which
+    /// the announcement reaches because it notifies after it counts.
+    async fn since(&self, seen: u64) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let announced = self.announced.notified();
+            if self.count() != seen {
+                return;
+            }
+            announced.await;
+        }
     }
 }
 
@@ -1014,7 +1400,9 @@ impl MaterializedRelaySnapshotInstaller {
             StateCapability::InstallSnapshot,
             || {
                 let installed_revision = self.read.state.current_lsm.current();
-                if restored.revision < installed_revision {
+                let installed_lineage = nervix_models::CheckpointLineage::new(self.read.state.installed_lineage.load(Ordering::SeqCst));
+                if nervix_models::CheckpointRevision::new(restored.lineage, restored.revision)
+                    < nervix_models::CheckpointRevision::new(installed_lineage, installed_revision) {
                     return Err(Report::new(
                         RuntimeStateOperationError::MaterializedSnapshotRevision {
                             received: restored.revision,
@@ -1024,7 +1412,7 @@ impl MaterializedRelaySnapshotInstaller {
                 }
                 let installed_branch_generation =
                     self.read.state.branch_generation.load(Ordering::SeqCst);
-                if restored.branch_generation < installed_branch_generation {
+                if restored.lineage == installed_lineage && restored.branch_generation < installed_branch_generation {
                     return Err(Report::new(
                         RuntimeStateOperationError::MaterializedSnapshotBranchGeneration {
                             received: restored.branch_generation,
@@ -1033,7 +1421,7 @@ impl MaterializedRelaySnapshotInstaller {
                     ));
                 }
                 let installed_fence = self.read.state.installed_fence.load(Ordering::SeqCst);
-                if restored.fence < installed_fence {
+                if restored.lineage == installed_lineage && restored.fence < installed_fence {
                     return Err(Report::new(
                         RuntimeStateOperationError::MaterializedSnapshotFence {
                             received: restored.fence,
@@ -1041,6 +1429,11 @@ impl MaterializedRelaySnapshotInstaller {
                         },
                     ));
                 }
+                // Within one owner run a branch generation names one set of branches, so only a
+                // snapshot of another generation or of another run may hold other branches than
+                // the one it replaces.
+                let held_branches_changed = restored.lineage != installed_lineage
+                    || restored.branch_generation != installed_branch_generation;
                 let state = &self.read.state;
                 state.claim_restored_buffers(&restored);
                 #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "a restored unit installs its materialized records together; move the relay's state to its branches in https://app.clickup.com/t/86bd1z3bd"))]
@@ -1053,20 +1446,20 @@ impl MaterializedRelaySnapshotInstaller {
                     published.store(None);
                 }
                 self.read.state.publications.entries.store(StdArc::new(entries));
-                self.read
-                    .state
-                    .branch_generation
-                    .fetch_max(restored.branch_generation, Ordering::SeqCst);
-                self.read
-                    .state
-                    .installed_fence
-                    .fetch_max(restored.fence, Ordering::SeqCst);
+                self.read.state.branch_generation.store(restored.branch_generation, Ordering::SeqCst);
+                self.read.state.installed_fence.store(restored.fence, Ordering::SeqCst);
+                self.read.state.installed_lineage.store(restored.lineage.raft_index(), Ordering::SeqCst);
                 self.read.state.current_lsm.adopt(restored.revision);
                 *self.read.state.sealed.lock() = None;
-                Ok(())
+                Ok(held_branches_changed)
             },
         );
-        installation.change_context(RuntimeStateOperationError::Authority)?
+        let held_branches_changed =
+            installation.change_context(RuntimeStateOperationError::Authority)??;
+        if held_branches_changed {
+            self.read.state.announce_held_branches();
+        }
+        Ok(())
     }
 }
 
@@ -1084,19 +1477,73 @@ impl MaterializedRelayStatePersistence {
 
     /// Whether this state holds a revision it has not persisted yet.
     pub(super) fn is_dirty(&self) -> bool {
-        self.read.state.current_lsm.current()
-            > self.read.state.last_persisted_lsm.load(Ordering::SeqCst)
+        nervix_models::CheckpointRevision::new(
+            self.read.placement().checkpoint_lineage.current(),
+            self.read.state.current_lsm.current(),
+        ) > self.last_persisted_revision()
     }
 
-    pub(super) fn last_persisted_lsm(&self) -> u64 {
-        self.read.state.last_persisted_lsm.load(Ordering::SeqCst)
+    pub(super) fn last_persisted_revision(&self) -> nervix_models::CheckpointRevision {
+        self.read.last_persisted_revision()
     }
 
-    pub(super) fn record_persisted(&self, lsm: u64) {
+    /// The saves something asks for ahead of the writer's interval.
+    pub(super) fn requested_saves(&self) -> RequestedSaves {
+        RequestedSaves {
+            read: self.read.clone(),
+            requested: self.read.state.requested_save.subscribe(),
+        }
+    }
+
+    /// Records that this node stored `revision`. `rows` is the owner history that numbered the
+    /// rows, read before they were captured: were it read later, a snapshot of another history
+    /// installed meanwhile would pass for stored.
+    pub(super) fn record_persisted(&self, revision: CheckpointRevision, rows: CheckpointLineage) {
+        let stored = SavedRevision { rows, revision };
         self.read
             .state
-            .last_persisted_lsm
-            .fetch_max(lsm, Ordering::SeqCst);
+            .saves
+            .send_modify(|saves| saves.stored = stored);
+    }
+
+    /// The newest revision this node stored, unless the state's replicas were offered it already.
+    pub(super) fn unoffered_lsm(&self) -> Option<u64> {
+        let saves = *self.read.state.saves.borrow();
+        (saves.stored.revision > saves.offered.revision).then_some(saves.stored.revision.lsm)
+    }
+
+    /// Records that the state's replicas were offered the newest revision this node stored.
+    pub(super) fn record_offered(&self) {
+        self.read
+            .state
+            .saves
+            .send_modify(|saves| saves.offered = saves.stored);
+    }
+}
+
+/// The saves of one materialized state that something waits for, as its checkpoint writer takes
+/// them.
+pub(super) struct RequestedSaves {
+    read: MaterializedRelayStateRead,
+    requested: watch::Receiver<CheckpointRevision>,
+}
+
+impl RequestedSaves {
+    /// Waits until a save is asked for that no save has served yet. A request the writer's last
+    /// save already covered asks for nothing more.
+    pub(super) async fn next(&mut self) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            self.requested
+                .changed()
+                .await
+                .assured("the state this handle reads keeps the sender of its requests");
+            let requested = *self.requested.borrow_and_update();
+            let stored = self.read.state.saves.borrow().stored;
+            if !stored.covers(requested) {
+                return;
+            }
+        }
     }
 }
 
@@ -1125,20 +1572,18 @@ impl MaterializedPublications {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use meticulous::ResultExt as _;
+    use futures_util::FutureExt as _;
     use nervix_models::{DomainName, ModelKind, ModelName, RelayName};
 
     use super::{
-        super::{
-            Runtime,
-            materialized_snapshot::{RelayContainerSource, SealedSource},
-        },
+        super::{Runtime, materialized_snapshot::SealedSource},
         *,
     };
     use crate::runtime_schema::{RuntimeValue, test_runtime_row};
 
     fn test_placement(relay: &str) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("default")
                 .assured("the test domain name satisfies the domain grammar"),
             state: super::super::RuntimeState::MaterializedRelay {
@@ -1393,6 +1838,246 @@ mod tests {
         );
     }
 
+    #[test]
+    fn materialized_relay_accepts_a_lower_number_from_a_later_owner_run() {
+        let executor = Executor::new(nervix_execution::ExecutionConfig::default())
+            .assured("valid executor budgets");
+        let old_row = test_runtime_row([("value".to_string(), RuntimeValue::I64(50))]);
+        let schema = old_row.arrow_schema();
+        let placement = test_placement("owner_runs");
+        placement
+            .checkpoint_lineage
+            .store(nervix_models::CheckpointLineage::new(11));
+        let generation = |lineage: u64, revision: u64, row: RuntimeRow| {
+            let mut restored = RestoredMaterializedSnapshot::from_captured_generation(
+                &executor,
+                MaterializedGeneration::new(
+                    revision,
+                    revision,
+                    revision,
+                    schema.clone(),
+                    vec![MaterializedGenerationRecord {
+                        _identity: None,
+                        branch: None,
+                        row,
+                    }],
+                ),
+            );
+            restored.lineage = nervix_models::CheckpointLineage::new(lineage);
+            restored
+        };
+        let state = Arc::new(ReplicatedMaterializedRelayState::restored(
+            1,
+            placement,
+            schema.clone(),
+            generation(10, 50, old_row),
+        ));
+        let local = ClusterNodeName::parse("node-2").assured("valid node name");
+        let installer = ReplicatedMaterializedRelayState::bind(
+            &state,
+            StateReplicationRoles::new(
+                Some(ClusterNodeName::parse("node-1").assured("valid node name")),
+                vec![local.clone()],
+                0,
+            ),
+            Some(&local),
+            2,
+        )
+        .installer
+        .assured("the local node can install a replica checkpoint");
+        installer
+            .install(generation(
+                11,
+                2,
+                test_runtime_row([("value".to_string(), RuntimeValue::I64(2))]),
+            ))
+            .assured("a later owner run wins despite lower local counters");
+        assert_eq!(
+            installer.read().current_revision(),
+            nervix_models::CheckpointRevision::new(nervix_models::CheckpointLineage::new(11), 2)
+        );
+        assert!(
+            installer
+                .install(generation(
+                    10,
+                    100,
+                    test_runtime_row([("value".to_string(), RuntimeValue::I64(100))])
+                ))
+                .is_err()
+        );
+    }
+
+    /// A record a partition transition moved here is known by the unit it came from until that unit
+    /// forgets its own copy, whatever arrives for the branch meanwhile.
+    #[test]
+    fn a_claimed_record_remembers_its_origin_until_exactly_that_holder_forgets_it() {
+        let row = timestamped_row(1);
+        let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
+            test_placement("claimed"),
+            row.arrow_schema(),
+        ));
+        let mut originator = ReplicatedMaterializedRelayState::bind(
+            &state,
+            StateReplicationRoles::owned_by(None),
+            None,
+            2,
+        )
+        .originator
+        .assured("an unplaced test relay holds its authoritative assignment");
+        let beta = super::super::string_branch_key("tenant", "beta");
+        let origin = ClaimOrigin {
+            holder: nervix_models::Unit::partition(1),
+            start: super::super::holder_start(3),
+        };
+        let claimed = |forgotten| Some(RecordMove::Claimed { origin, forgotten });
+
+        // Without a record there is nothing to note.
+        originator.note_move(&beta, RecordMove::Released);
+        originator.note_forgotten(&beta, origin.holder);
+        assert_eq!(originator.record_move(&beta), None);
+
+        originator
+            .update_last_by_timestamp(&beta, row)
+            .assured("the assignment remains authoritative")
+            .assured("the claimed record is the first one here");
+        assert_eq!(originator.record_move(&beta), None);
+        originator.note_move(
+            &beta,
+            RecordMove::Claimed {
+                origin,
+                forgotten: false,
+            },
+        );
+        originator
+            .update_last_by_timestamp(&beta, timestamped_row(2))
+            .assured("the assignment remains authoritative")
+            .assured("a newer record replaces the claimed one");
+        originator.note_forgotten(&beta, nervix_models::Unit::partition(2));
+        assert_eq!(
+            originator.record_move(&beta),
+            claimed(false),
+            "another unit's copy says nothing about the one this record came from"
+        );
+        originator.note_forgotten(&beta, origin.holder);
+        assert_eq!(originator.record_move(&beta), claimed(true));
+
+        // The note ends with the record, and a unit's own record has none.
+        originator
+            .remove_key(&beta)
+            .assured("the assignment remains authoritative")
+            .assured("the branch has a record");
+        assert_eq!(originator.record_move(&beta), None);
+        originator
+            .update_last_by_timestamp(&beta, timestamped_row(3))
+            .assured("the assignment remains authoritative")
+            .assured("the branch has no record before");
+        assert_eq!(originator.record_move(&beta), None);
+        originator.note_move(&beta, RecordMove::Released);
+        originator.note_forgotten(&beta, origin.holder);
+        assert_eq!(originator.record_move(&beta), Some(RecordMove::Released));
+    }
+
+    /// A snapshot of a later owner run may number its branches with a generation this node has
+    /// seen already. The waiters of the state's branches still wake for it, since they wait on
+    /// this node's count of changes, while a newer revision of the same run and generation, which
+    /// holds the same branches, wakes none.
+    #[nervix_primitives::test]
+    async fn a_later_owner_run_wakes_branch_waiters_with_a_branch_generation_seen_before() {
+        use futures_util::FutureExt as _;
+
+        let executor = Executor::new(nervix_execution::ExecutionConfig::default())
+            .assured("valid executor budgets");
+        let row = test_runtime_row([("value".to_string(), RuntimeValue::I64(1))]);
+        let schema = row.arrow_schema();
+        let placement = test_placement("owner_run_branches");
+        placement
+            .checkpoint_lineage
+            .store(nervix_models::CheckpointLineage::new(11));
+        let generation = |lineage: u64, revision: u64, branch_generation: u64, tenant: &str| {
+            let branch = BranchKey::from_fields([(
+                nervix_models::FieldName::try_from("tenant".to_string())
+                    .assured("the test branch field name satisfies the field grammar"),
+                RuntimeValue::String(tenant.to_string()),
+            )])
+            .assured("a one-field branch key is well formed");
+            let mut restored = RestoredMaterializedSnapshot::from_captured_generation(
+                &executor,
+                MaterializedGeneration::new(
+                    revision,
+                    revision,
+                    branch_generation,
+                    schema.clone(),
+                    vec![MaterializedGenerationRecord {
+                        _identity: None,
+                        branch: Some(branch),
+                        row: row.clone(),
+                    }],
+                ),
+            );
+            restored.lineage = nervix_models::CheckpointLineage::new(lineage);
+            restored
+        };
+        let state = Arc::new(ReplicatedMaterializedRelayState::restored(
+            1,
+            placement,
+            schema.clone(),
+            generation(10, 50, 5, "acme"),
+        ));
+        let local = ClusterNodeName::parse("node-2").assured("valid node name");
+        let installer = ReplicatedMaterializedRelayState::bind(
+            &state,
+            StateReplicationRoles::new(
+                Some(ClusterNodeName::parse("node-1").assured("valid node name")),
+                vec![local.clone()],
+                0,
+            ),
+            Some(&local),
+            2,
+        )
+        .installer
+        .assured("the local node can install a replica checkpoint");
+        let read = installer.read().clone();
+        let before = read.held_branches();
+        let seen = read.held_branch_changes();
+
+        installer
+            .install(generation(11, 2, 5, "globex"))
+            .assured("a later owner run wins despite lower local counters");
+        assert_eq!(
+            state.branch_generation.load(Ordering::SeqCst),
+            5,
+            "the later run's branches carry the number the earlier run's did"
+        );
+        assert_ne!(read.held_branches(), before);
+        assert!(
+            read.held_branches_changed_since(seen)
+                .now_or_never()
+                .is_some(),
+            "another owner run's branches wake the waiters"
+        );
+
+        let seen = read.held_branch_changes();
+        installer
+            .install(generation(11, 3, 5, "globex"))
+            .assured("a newer revision of the same run installs");
+        assert!(
+            read.held_branches_changed_since(seen)
+                .now_or_never()
+                .is_none(),
+            "a newer revision of the same run and branch generation holds the same branches"
+        );
+        installer
+            .install(generation(11, 4, 6, "initech"))
+            .assured("a newer branch generation of the same run installs");
+        assert!(
+            read.held_branches_changed_since(seen)
+                .now_or_never()
+                .is_some(),
+            "a newer branch generation of the same run wakes the waiters"
+        );
+    }
+
     #[nervix_primitives::test]
     async fn unparametrized_materialized_state_snapshot_restores_entries() {
         let executor = Executor::new(nervix_execution::ExecutionConfig::default())
@@ -1433,11 +2118,9 @@ mod tests {
         let restored = RestoredMaterializedSnapshot::open_relay(
             &executor,
             &schema,
-            RelayContainerSource::Sealed(
-                SealedSource::artifact(sealed.artifact)
-                    .await
-                    .assured("the artifact opens"),
-            ),
+            SealedSource::artifact(sealed.artifact)
+                .await
+                .assured("the artifact opens"),
         )
         .await
         .assured("the sealed generation should open");
@@ -1556,6 +2239,132 @@ mod tests {
         assert!(sealed.descriptor.revision < originator.read().current_lsm());
     }
 
+    /// A unit that took a row over, or gave one away, reads from this whether its node has stored
+    /// that and told its replicas. An owner whose history moves on goes on with the rows it saved,
+    /// so what it saved of them still counts. The rows of another owner, which a replica installs
+    /// in their place, are numbered on their own: an earlier save of a higher number holds none of
+    /// them.
+    #[test]
+    fn a_save_counts_for_the_rows_it_was_made_of() {
+        let executor = Executor::default();
+        let placement = test_placement("tenant_state");
+        let local = ClusterNodeName::parse("node-2").assured("the literal node name is valid");
+        let owner = ClusterNodeName::parse("node-1").assured("the literal node name is valid");
+        let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
+            placement.clone(),
+            timestamped_row(1).arrow_schema(),
+        ));
+        let replica = ReplicatedMaterializedRelayState::bind(
+            &state,
+            StateReplicationRoles::new(Some(owner), vec![local.clone()], 0),
+            Some(&local),
+            2,
+        );
+        let installer = replica
+            .installer
+            .assured("a replica installs its owner's snapshots");
+        let persistence = replica.persistence;
+        let read = persistence.read().clone();
+        let install = |lineage: CheckpointLineage, revision: u64| {
+            let mut snapshot =
+                RestoredMaterializedSnapshot::from_captured_generation(&executor, read.capture());
+            snapshot.lineage = lineage;
+            snapshot.revision = revision;
+            installer
+                .install(snapshot)
+                .assured("a newer revision of the owner's rows is installed");
+        };
+        let first = CheckpointLineage::new(3);
+        let later = CheckpointLineage::new(9);
+        assert_eq!(read.persisted_lsm(), Some(0));
+
+        install(first, 4);
+        assert_eq!(read.persisted_lsm(), None);
+        persistence.record_persisted(CheckpointRevision::new(first, 4), first);
+        assert_eq!(read.persisted_lsm(), Some(4));
+        assert_eq!(read.offered_lsm(), None);
+        assert_eq!(persistence.unoffered_lsm(), Some(4));
+        persistence.record_offered();
+        assert_eq!(read.offered_lsm(), Some(4));
+        assert_eq!(persistence.unoffered_lsm(), None);
+
+        placement.checkpoint_lineage.store(later);
+        assert_eq!(
+            (read.persisted_lsm(), read.offered_lsm()),
+            (Some(4), Some(4)),
+            "the rows are the same ones, whatever history their owner goes on in"
+        );
+        assert!(persistence.is_dirty());
+        persistence.record_persisted(CheckpointRevision::new(later, 4), first);
+        assert_eq!(
+            persistence.unoffered_lsm(),
+            Some(4),
+            "a later history offers the same rows again"
+        );
+        persistence.record_offered();
+
+        install(later, 2);
+        assert_eq!(
+            (read.persisted_lsm(), read.offered_lsm()),
+            (None, None),
+            "a save of other rows holds none of these, however high its number"
+        );
+    }
+
+    /// The writer saves ahead of its interval only for a revision that nothing has saved, and one
+    /// such save serves everything asked for before it.
+    #[nervix_primitives::test]
+    async fn a_save_is_asked_for_once_and_only_until_one_served_it() {
+        let placement = test_placement("tenant_state");
+        let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
+            placement.clone(),
+            timestamped_row(1).arrow_schema(),
+        ));
+        let assignment = ReplicatedMaterializedRelayState::bind(
+            &state,
+            StateReplicationRoles::owned_by(None),
+            None,
+            2,
+        );
+        let originator = assignment
+            .originator
+            .assured("branch-local state is authoritative in this process");
+        let persistence = assignment.persistence;
+        let mut requested = persistence.requested_saves();
+        let lineage = placement.checkpoint_lineage.current();
+        let mut is_asked_for = || requested.next().now_or_never().is_some();
+
+        for revision in [1, 2, 1] {
+            originator.request_save(revision);
+        }
+        assert!(is_asked_for(), "a revision nothing saved is asked for");
+        assert!(!is_asked_for(), "one save serves all three requests");
+
+        persistence.record_persisted(CheckpointRevision::new(lineage, 2), lineage);
+        originator.request_save(2);
+        assert!(!is_asked_for(), "a saved revision asks for nothing");
+
+        originator.request_save(3);
+        persistence.record_persisted(CheckpointRevision::new(lineage, 3), lineage);
+        assert!(
+            !is_asked_for(),
+            "a save that came first has served the request"
+        );
+
+        placement
+            .checkpoint_lineage
+            .store(CheckpointLineage::new(9));
+        originator.request_save(3);
+        assert!(
+            !is_asked_for(),
+            "the rows are saved, whatever history their owner goes on in"
+        );
+        originator.request_save(4);
+        assert!(is_asked_for(), "a change since is not");
+    }
+
     #[nervix_primitives::test]
     async fn an_already_current_requester_is_answered_without_a_new_generation() {
         let executor = Executor::new(nervix_execution::ExecutionConfig::default())
@@ -1591,7 +2400,10 @@ mod tests {
                 .seal_after(
                     &executor,
                     &Runtime::new().inner.snapshot_staging,
-                    Some(revision)
+                    Some(nervix_models::CheckpointRevision::new(
+                        originator.read().placement().checkpoint_lineage.current(),
+                        revision
+                    ))
                 )
                 .await
                 .assured("an already-current requester is answered")
@@ -1674,11 +2486,9 @@ mod tests {
         let restored = RestoredMaterializedSnapshot::open_relay(
             &executor,
             &schema,
-            RelayContainerSource::Sealed(
-                SealedSource::artifact(earlier.artifact)
-                    .await
-                    .assured("the artifact opens"),
-            ),
+            SealedSource::artifact(earlier.artifact)
+                .await
+                .assured("the artifact opens"),
         )
         .await
         .assured("the sealed generation should open");

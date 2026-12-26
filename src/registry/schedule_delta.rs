@@ -5,7 +5,8 @@
 //! - **Owns.** Pure classification of schedule changes into unchanged, dynamic, entity-swap and
 //!   domain-rebuild activation decisions. A node a change drops decides none of them: every node
 //!   destroys its runtime in place apart from that decision.
-//! - **Depends on.** Scheduled vocabulary and model-change classification.
+//! - **Depends on.** Scheduled vocabulary, its one answer to which relays a Model reads and writes,
+//!   and model-change classification.
 //! - **Must not know.** Runtime tasks, control-plane coordination, persistence or presentation.
 
 #![cfg_attr(
@@ -22,7 +23,7 @@ use nervix_models::{
 };
 use sorted_vec::SortedSet;
 
-use super::{entity_gate::entity_input_relays, graph::is_schedulable_model};
+use super::graph::is_schedulable_model;
 
 /// How the partition epochs of two schedules differ, parametrizer by parametrizer.
 struct EpochChanges {
@@ -63,7 +64,7 @@ impl EpochChanges {
 /// whether its parametrizer's partition epoch changed.
 #[derive(Debug, Clone, Copy)]
 struct ScheduleResidueChanges {
-    /// An emitter's schema fingerprint, which an entity-level model change may move.
+    /// A schema fingerprint that an entity-level change can replace in place.
     schema_fingerprint: bool,
     /// A reingestor's or generator's model-derived residue.
     model_derived: bool,
@@ -240,8 +241,8 @@ impl ScheduleDelta {
             if generations_changed {
                 entities.push(desired_node.identity());
             }
-            let emitter_schema_fingerprint_may_change =
-                desired_node.kind() == ModelKind::Emitter && level == QuiesceLevel::EntityPause;
+            let schema_fingerprint_may_change = level == QuiesceLevel::EntityPause
+                && (desired_node.kind() == ModelKind::Emitter || aspects.replaces_processor_key());
             let model_derived_residue_may_change = matches!(
                 desired_node.kind(),
                 ModelKind::Reingestor | ModelKind::Generator
@@ -252,7 +253,7 @@ impl ScheduleDelta {
                 existing_node,
                 desired_node,
                 ScheduleResidueChanges {
-                    schema_fingerprint: emitter_schema_fingerprint_may_change,
+                    schema_fingerprint: schema_fingerprint_may_change,
                     model_derived: model_derived_residue_may_change,
                     ingestor_schedule: ingestor_schedule_residue_may_change,
                     partitions: repartitions,
@@ -373,8 +374,9 @@ impl ScheduleDelta {
     }
 
     /// Every entity of `schedule` a change of the partition epochs of `parametrizers` replaces:
-    /// each relay they parametrize, each node they divide into units, and each node producing into,
-    /// reading from or resolving materialized state in one of those relays.
+    /// each relay they parametrize, each node they divide into units, and each node that reads rows
+    /// from one of those relays, reads its materialized state or writes rows into it, whichever way
+    /// it writes them.
     fn repartitioned_entities(
         schedule: &DomainSchedule,
         parametrizers: &BTreeSet<ParametrizerName>,
@@ -403,23 +405,21 @@ impl ScheduleDelta {
             }
         }
         for node in schedule.nodes.values() {
-            let config = node.config.as_ref();
+            let access = node.config.relay_access();
             let mut reaches = false;
-            for relay in entity_input_relays(config) {
-                if relays.contains(&relay) {
+            for relay in &access.record_inputs {
+                if relays.contains(*relay) {
                     reaches = true;
                 }
             }
-            for relay in config.materialized_state_relays() {
-                if relays.contains(relay) {
+            for read in &access.state_reads {
+                if relays.contains(read.relay) {
                     reaches = true;
                 }
             }
-            if let Some(outputs) = config.output_routes() {
-                for relay in outputs.relays() {
-                    if relays.contains(relay) {
-                        reaches = true;
-                    }
+            for write in &access.writes {
+                if relays.contains(write.relay) {
+                    reaches = true;
                 }
             }
             if reaches {
@@ -835,6 +835,63 @@ mod tests {
         );
     }
 
+    /// The owner of a partition keeps its branches in the order of their keys for as long as it runs,
+    /// so an owner may never go on under another key.
+    #[test]
+    fn a_change_of_a_branch_key_rebuilds_the_domain() {
+        let text = |name: &str| nervix_models::SchemaField {
+            name: named(name),
+            ty: nervix_models::ParseAsType::String,
+            optional: false,
+            sensitive: false,
+        };
+        let keyed_by = |fields: Vec<nervix_models::SchemaField>| {
+            let key = nervix_models::CreateSchema {
+                labels: Default::default(),
+                name: named("customer_key"),
+                fields,
+            };
+            let parametrizer = nervix_models::CreateParametrizer {
+                labels: Default::default(),
+                name: named("by_customer"),
+                schema: key.name.clone(),
+                ttl: "1h".to_string(),
+                partitions: nervix_models::ParametrizerPartitions::ONE,
+                max_branches: nonzero!(64u64),
+            };
+            let node = ClusterNodeName::parse("node-1").expect("valid name");
+            ScheduledDomain::new(
+                DomainName::parse("testing").expect("valid domain"),
+                vec![
+                    NodeSchedule::new(
+                        Model::Parametrizer(parametrizer),
+                        SchemaFingerprint::from_digest([1; 32]),
+                    )
+                    .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
+                        named("by_customer"),
+                        key,
+                        nervix_models::ResolvedParametrizerPartitions::ONE,
+                    )))
+                    .placed_on(Some(node.clone()), vec![node]),
+                ],
+                Vec::new(),
+            )
+        };
+
+        let declared = keyed_by(vec![text("tenant"), text("area")]);
+        assert_eq!(
+            ScheduleDelta::classify(&declared, &keyed_by(vec![text("tenant"), text("area")])),
+            ScheduleDelta::Unchanged
+        );
+        // The same fields in another order sort the branches another way.
+        for changed in [vec![text("area"), text("tenant")], vec![text("tenant")]] {
+            assert_eq!(
+                ScheduleDelta::classify(&declared, &keyed_by(changed)),
+                ScheduleDelta::Rebuild
+            );
+        }
+    }
+
     #[test]
     fn junction_filter_is_dynamic_and_attachment_changes_swap_the_entity() {
         let junction = CreateJunction {
@@ -1020,6 +1077,74 @@ mod tests {
                 reassignments: Vec::new(),
                 dynamic_updates: Vec::new(),
             }
+        );
+    }
+
+    /// A reorderer whose key names another key schema replaces its fingerprint with its key in an
+    /// entity swap, while a fingerprint that moves under an unchanged key still rebuilds.
+    #[test]
+    fn a_reorderer_key_on_another_schema_swaps_the_entity_despite_its_fingerprint() {
+        let key = |schema: &str, field: &str| nervix_models::ProcessorKey {
+            schema: named(schema),
+            inherit: Some(nervix_models::Inheritance::Fields(vec![
+                nervix_models::InheritedField {
+                    field: named(field),
+                    leak_sensitive: false,
+                },
+            ])),
+            assignments: Vec::new(),
+        };
+        let reorderer = nervix_models::CreateReorderer {
+            labels: Default::default(),
+            name: named("order_events"),
+            from: ProcessorInputs::single(named("incoming")),
+            output_routes: ProcessorOutputs::new(vec![ProcessorOutput::new(named("outgoing"))]),
+            parametrized_by: NodeParametrization::unparametrized(),
+            order_by: key("primary_order", "primary_key"),
+            max_time: "1h".to_string(),
+            mode: AckMode::Attached,
+            filter_where: None,
+            materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
+        };
+        let existing = ScheduledDomain::new(
+            DomainName::parse("testing").expect("valid domain"),
+            vec![
+                NodeSchedule::new(
+                    Model::Reorderer(reorderer.clone()),
+                    SchemaFingerprint::from_digest([1; 32]),
+                )
+                .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
+                .placed_on(
+                    Some(ClusterNodeName::parse("node-1").expect("valid name")),
+                    vec![ClusterNodeName::parse("node-1").expect("valid name")],
+                ),
+            ],
+            Vec::new(),
+        );
+
+        let mut rekeyed = reorderer.clone();
+        rekeyed.order_by = key("secondary_order", "secondary_key");
+        let mut swapped = existing.clone();
+        *swapped.schedule.nodes[0].config = Model::Reorderer(rekeyed);
+        swapped.schedule.nodes[0].schema_fingerprint = SchemaFingerprint::from_digest([2; 32]);
+        assert_eq!(
+            ScheduleDelta::classify(&existing, &swapped),
+            ScheduleDelta::EntitySwap {
+                entities: vec![NodeRef {
+                    kind: ModelKind::Reorderer,
+                    identifier: named("order_events"),
+                }],
+                reassignments: Vec::new(),
+                dynamic_updates: Vec::new(),
+            }
+        );
+
+        let mut moved = existing.clone();
+        moved.schedule.nodes[0].schema_fingerprint = SchemaFingerprint::from_digest([2; 32]);
+        assert_eq!(
+            ScheduleDelta::classify(&existing, &moved),
+            ScheduleDelta::Rebuild
         );
     }
 
@@ -1424,6 +1549,75 @@ mod tests {
                     named::<nervix_models::ModelName>("profiles")
                 ),
             ]
+        );
+    }
+
+    /// A new partition epoch replaces every node that reads the rows or the materialized state of a
+    /// relay its parametrizer divides, and every node that writes into one, whichever way it writes.
+    /// Each writer here reads only a relay no parametrizer divides, so how it writes is all that
+    /// reaches it.
+    #[test]
+    fn a_new_epoch_replaces_every_node_that_writes_into_a_divided_relay_however_it_writes() {
+        let (_, models) = crate::registry::test_fixtures::example_graph_models(
+            "repartition reach",
+            "
+            CREATE UNPACED DOMAIN reach;
+            CREATE SCHEMA rec ( k STRING, v I64 );
+            CREATE SCHEMA rec_key ( k STRING );
+            CREATE PARAMETRIZER by_k SCHEMA rec_key TTL 5m PARTITIONS 2
+              MAX BRANCHES 1024 EVICT LRU;
+            CREATE RELAY divided SCHEMA rec PARAMETRIZED BY by_k;
+            CREATE RELAY divided_state SCHEMA rec PARAMETRIZED BY by_k
+              WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+            CREATE RELAY plain SCHEMA rec UNPARAMETRIZED;
+            CREATE RELAY second_plain SCHEMA rec UNPARAMETRIZED;
+            CREATE RELAY other SCHEMA rec UNPARAMETRIZED;
+            CREATE JUNCTION route FROM plain UNPARAMETRIZED TO divided INHERIT ALL FLUSH IMMEDIATE;
+            CREATE JUNCTION route_arm FROM plain UNPARAMETRIZED
+              TO other INHERIT ALL FLUSH IMMEDIATE
+              ON ANY ERROR SEND TO divided SET k = input.k, v = input.v;
+            CREATE JUNCTION own_arm FROM plain FILTER WHERE 10 / input.v > 0 UNPARAMETRIZED
+              ON EVALUATION ERROR SEND TO divided SET k = input.k, v = input.v
+              TO other INHERIT ALL FLUSH IMMEDIATE;
+            CREATE CLIENT CONSUMER EMITTER emitter_arm FROM plain TO SCHEMA rec
+              MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+              INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
+              ON REJECTED ERROR SEND TO divided SET k = input.k, v = input.v;
+            CREATE CORRELATOR timeout LEFT FROM plain RIGHT FROM second_plain
+              CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k MATCH EARLIEST MAX TIME \
+             30s
+              ON CORRELATION TIMEOUT SEND TO divided, DROP UNPARAMETRIZED
+              TO other SET k = left.k, v = right.v FLUSH IMMEDIATE;
+            CREATE JUNCTION reads_rows FROM divided PARAMETRIZED BY by_k
+              TO other INHERIT ALL FLUSH IMMEDIATE;
+            CREATE JUNCTION reads_state FROM plain UNPARAMETRIZED
+              USING MATERIALIZED STATE divided_state REQUIRED SKIP
+              TO other INHERIT ALL FLUSH IMMEDIATE;
+            CREATE JUNCTION apart FROM plain UNPARAMETRIZED TO other INHERIT ALL FLUSH IMMEDIATE;
+            ",
+        );
+        let schedule = crate::registry::test_fixtures::unplaced_schedule(models);
+
+        let reached = ScheduleDelta::repartitioned_entities(
+            &schedule.schedule,
+            &std::collections::BTreeSet::from([named("by_k")]),
+        );
+
+        let node = |kind, name: &str| NodeRef::new(kind, named::<nervix_models::ModelName>(name));
+        assert_eq!(
+            reached,
+            std::collections::BTreeSet::from([
+                node(ModelKind::Relay, "divided"),
+                node(ModelKind::Relay, "divided_state"),
+                node(ModelKind::Junction, "route"),
+                node(ModelKind::Junction, "route_arm"),
+                node(ModelKind::Junction, "own_arm"),
+                node(ModelKind::Emitter, "emitter_arm"),
+                node(ModelKind::Correlator, "timeout"),
+                node(ModelKind::Junction, "reads_rows"),
+                node(ModelKind::Junction, "reads_state"),
+            ]),
+            "`apart` reads and writes no divided relay"
         );
     }
 }

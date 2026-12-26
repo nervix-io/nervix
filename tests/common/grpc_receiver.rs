@@ -45,9 +45,12 @@ use nervix_recovery::Discarded as _;
 use thiserror::Error;
 use tonic_types::{ErrorDetails, StatusExt as _};
 
-use super::http_receiver::{
-    AcceptLoopEnding, ConnectionSummary, MAX_CAPTURED_REQUESTS, MAX_RECORDED_FAULTS,
-    MAX_REQUEST_BODY_BYTES, RECEIVER_CONNECTION_STOP_BUDGET, RECEIVER_STOP_BUDGET,
+use super::{
+    harness_join::{HarnessJoin, next_recording_panic, recording_panic},
+    http_receiver::{
+        AcceptLoopEnding, ConnectionSummary, MAX_CAPTURED_REQUESTS, MAX_RECORDED_FAULTS,
+        MAX_REQUEST_BODY_BYTES, RECEIVER_CONNECTION_STOP_BUDGET, RECEIVER_STOP_BUDGET,
+    },
 };
 
 /// The bytes of a gRPC message prefix: one compressed flag, then a four-byte big-endian length.
@@ -396,16 +399,21 @@ impl GrpcReceiver {
             mut accept_loop,
             ..
         } = self;
-        let joined = nervix_primitives::time::timeout(RECEIVER_STOP_BUDGET, &mut accept_loop).await;
+        let joined = nervix_primitives::time::timeout(
+            RECEIVER_STOP_BUDGET,
+            recording_panic(&mut accept_loop),
+        )
+        .await;
         let ending = match joined {
-            Ok(Ok(connections)) => AcceptLoopEnding::Returned(connections),
-            Ok(Err(error)) => AcceptLoopEnding::Failed(error),
+            Ok(HarnessJoin::Finished(connections)) => AcceptLoopEnding::Returned(connections),
+            Ok(HarnessJoin::Cancelled) => AcceptLoopEnding::Aborted,
+            Ok(HarnessJoin::Panicked(message)) => AcceptLoopEnding::Failed(message),
             Err(_) => {
                 accept_loop.abort();
-                match accept_loop.await {
-                    Ok(connections) => AcceptLoopEnding::Returned(connections),
-                    Err(error) if error.is_cancelled() => AcceptLoopEnding::Aborted,
-                    Err(error) => AcceptLoopEnding::Failed(error),
+                match recording_panic(accept_loop).await {
+                    HarnessJoin::Finished(connections) => AcceptLoopEnding::Returned(connections),
+                    HarnessJoin::Cancelled => AcceptLoopEnding::Aborted,
+                    HarnessJoin::Panicked(message) => AcceptLoopEnding::Failed(message),
                 }
             }
         };
@@ -484,7 +492,7 @@ impl GrpcAcceptLoop {
             nervix_primitives::select! {
                 biased;
                 () = self.cancellation.cancelled() => break,
-                Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                Some(joined) = next_recording_panic(&mut connections), if !connections.is_empty() => {
                     summary.joined(joined);
                 }
                 accepted = self.listener.accept() => {
@@ -513,12 +521,17 @@ impl GrpcAcceptLoop {
         let deadline = nervix_primitives::time::Instant::now() + RECEIVER_CONNECTION_STOP_BUDGET;
         loop {
             nervix_primitives::task::consume_budget().await;
-            match nervix_primitives::time::timeout_at(deadline, connections.join_next()).await {
+            match nervix_primitives::time::timeout_at(
+                deadline,
+                next_recording_panic(&mut connections),
+            )
+            .await
+            {
                 Ok(Some(joined)) => summary.joined(joined),
                 Ok(None) => break,
                 Err(_) => {
                     connections.abort_all();
-                    while let Some(joined) = connections.join_next().await {
+                    while let Some(joined) = next_recording_panic(&mut connections).await {
                         nervix_primitives::task::consume_budget().await;
                         summary.joined(joined);
                     }
@@ -564,15 +577,9 @@ impl GrpcConnection {
                 biased;
                 () = self.cancellation.cancelled() => break,
                 () = lost.cancelled() => break,
-                Some(joined) = calls.join_next(), if !calls.is_empty() => {
-                    // A call that panicked takes its connection with it, so the accept loop counts
-                    // the panic when it joins the connection.
-                    if let Err(error) = joined
-                        && error.is_panic()
-                    {
-                        std::panic::resume_unwind(error.into_panic());
-                    }
-                }
+                // A call that panicked takes its connection with it: the join re-raises the call's
+                // panic here, and the accept loop counts it when it joins the connection.
+                Some(_ended) = calls.join_next(), if !calls.is_empty() => {}
                 accepted = connection.accept() => {
                     let (request, respond) = match accepted {
                         None => break,
@@ -771,7 +778,7 @@ impl GrpcCall {
         use opentelemetry_proto::tonic::collector::logs::v1::{
             ExportLogsPartialSuccess, ExportLogsServiceResponse,
         };
-        use otel_prost::Message as _;
+        use prost::Message as _;
 
         let response = ExportLogsServiceResponse {
             partial_success: Some(ExportLogsPartialSuccess {

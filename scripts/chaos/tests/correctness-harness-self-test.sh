@@ -101,7 +101,61 @@ burst_load_produce stand-in chaos_stand_in "${tmp_dir}/payloads.ndjson" 2>"${tmp
 jq -e -s 'length == 2 and .[1].burst == 2 and .[1].producer_exit == 1' \
     "${artifact_dir}/traffic/stand-in-bursts.ndjson" >/dev/null || fail 'the failed burst was not recorded'
 jq -e '.loads | length == 1' "${artifact_dir}/manifest.json" >/dev/null || fail 'a second burst declared the load again'
-unset -f kcat topic_end_offset epoch_ms update_manifest
+# A one-by-one burst runs its loop in one container. The stand-in runs that loop here, with a kcat that
+# notes each call, so the burst has to make one call for each payload and keep their order.
+compose() {
+    [[ "$1" == run && " $* " == *" --entrypoint /bin/sh kcat -c "* ]] || return 1
+    while [[ "$1" != -c ]]; do shift; done
+    local loop="$2"
+    shift 3
+    printf '#!/bin/sh\ncat >>"%s"\necho call >>"%s"\n' "${topic_file}" "${tmp_dir}/kcat-calls" >"${tmp_dir}/bin/kcat"
+    chmod +x "${tmp_dir}/bin/kcat"
+    PATH="${tmp_dir}/bin:${PATH}" sh -c "${loop}" producer "$@"
+}
+mkdir -p "${tmp_dir}/bin"
+: >"${topic_file}"
+burst_load_produce stand-in chaos_stand_in "${tmp_dir}/payloads.ndjson" one-by-one || fail 'a one-by-one burst was refused'
+[[ "$(wc -l <"${tmp_dir}/kcat-calls")" -eq 3 ]] || fail 'a one-by-one burst did not produce each payload with a call of its own'
+cmp -s "${tmp_dir}/payloads.ndjson" "${topic_file}" || fail 'a one-by-one burst changed its payloads or their order'
+jq -e -s '.[2].arrival == "one-by-one" and .[0].arrival == "at-once" and .[2].producer_exit == 0' \
+    "${artifact_dir}/traffic/stand-in-bursts.ndjson" >/dev/null || fail 'a burst does not record how its payloads arrived'
+# What the broker's tool says of a group: the offset it committed, "-" for a reader that committed
+# nothing yet, and one of two sentences for a group without readers that never committed. A tool that
+# failed or said anything else tells nothing about the group.
+broker_offset_query() {
+    printf '%s\n' "${group_answer}"
+    return "${group_status}"
+}
+group_status=0
+group_rows() {
+    printf '\nGROUP  TOPIC  PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG  CONSUMER-ID  HOST  CLIENT-ID\n'
+    printf 'readers  another  0  7  9  2  -  -  -\n'
+    printf 'readers  chaos_stand_in  1  5  9  4  -  -  -\n'
+    printf 'readers  chaos_stand_in  0  %s  9  -  -  -  -\n' "$1"
+}
+committed_as() {
+    local expected="$1"
+    local committed
+    committed="$(burst_load_committed readers chaos_stand_in)" || fail "the position of a group was refused: ${group_answer}"
+    [[ "${committed}" == "${expected}" ]] || fail "a group that committed ${expected} was read as ${committed}: ${group_answer}"
+}
+group_answer="$(group_rows 3)"
+committed_as 3
+group_answer="Consumer group 'readers' has no active members.$(group_rows 9)"
+committed_as 9
+group_answer="$(group_rows -)"
+committed_as -1
+group_answer=$'\nConsumer group \'readers\' has no active members.'
+committed_as -1
+group_answer=$'\nError: Consumer group \'readers\' does not exist.'
+committed_as -1
+for group_answer in '' "Error: Consumer group 'others' does not exist." 'Error: Executing consumer group command failed due to a timeout'; do
+    ! burst_load_committed readers chaos_stand_in >/dev/null || fail "an answer that says nothing of the group was read: ${group_answer}"
+done
+group_answer="$(group_rows 3)"
+group_status=1
+! burst_load_committed readers chaos_stand_in >/dev/null || fail 'the position of a failed query was read'
+unset -f kcat compose topic_end_offset epoch_ms update_manifest broker_offset_query
 
 # --- The negative-outcome counters ---------------------------------------------------------------
 
@@ -249,6 +303,24 @@ jq -e '.symptoms == [] and .error_events.count == 0 and .error_events.expected_c
     "${tmp_dir}/strict.json" >/dev/null || fail 'an expected error event was not counted apart'
 expect_symptom 'an event no expected text names still fails' error-events '.count == 1' \
     "${tmp_dir}/output-exact.ndjson" "${noisy[@]}" --expected-error-event "processor branch 'other' stopped"
+# A badly damaged run reports more error events, and loses more records, than one argument of a
+# process can hold, 128 KiB on Linux. The verdict still names them.
+for host in nervix-1 nervix-2; do
+    {
+        cat "${tmp_dir}/quiet-${host}.log"
+        seq -f '500 [events] runtime ERROR: processor branch %g stopped and answered none of the records it held' 2000
+    } >"${tmp_dir}/flood-${host}.log"
+done
+mapfile -t flood < <(events_inputs flood)
+expect_symptom 'thousands of error events fail' error-events '.count == 4000 and (.distinct | length) == 2000' \
+    "${tmp_dir}/output-exact.ndjson" "${flood[@]}"
+jq -nc 'range(4000) | {event_id: "run-of-many-records-\(.)-lost", branch_name: "alpha", sequence: ., content: "payload"}' \
+    >"${tmp_dir}/accepted-many.ndjson"
+: >"${tmp_dir}/output-none.ndjson"
+expect_status 'thousands of lost records fail' 1 "${strict}" --output "${tmp_dir}/output-none.ndjson" \
+    --result "${tmp_dir}/strict.json" --source "many=${tmp_dir}/accepted-many.ndjson"
+jq -e '.symptoms == [{name: "missing-records", sources: [{source: "many", count: 4000}]}]' "${tmp_dir}/strict.json" \
+    >/dev/null || fail 'thousands of lost records were not named'
 printf '400 observer: the notice follow ended\n' >>"${tmp_dir}/quiet-nervix-2.log"
 expect_status 'a quiet window with a gap cannot be judged' 2 strict_verdict "${tmp_dir}/output-exact.ndjson" "${quiet[@]}"
 printf '400 observer: the notice follow ended\n' >>"${tmp_dir}/events-nervix-2.log"
@@ -265,6 +337,21 @@ expect_status 'sources sharing an event ID cannot be judged' 2 "${strict}" \
     --source "acked=${tmp_dir}/accepted-acked.ndjson" --source "unacked=${tmp_dir}/accepted-shared.ndjson"
 expect_status 'an empty accepted ledger cannot be judged' 2 "${strict}" \
     --output "${tmp_dir}/output-exact.ndjson" --result "${tmp_dir}/strict.json" --source "acked=${tmp_dir}/none.ndjson"
+# The sources are read at the same time, and the verdict still names the one that cannot be judged.
+{ cat "${tmp_dir}/accepted-unacked.ndjson"; printf '{"sequence": 4}\n'; } >"${tmp_dir}/accepted-nameless.ndjson"
+expect_status 'an accepted record without an event ID cannot be judged' 2 "${strict}" \
+    --output "${tmp_dir}/output-exact.ndjson" --result "${tmp_dir}/strict.json" \
+    --source "acked=${tmp_dir}/accepted-acked.ndjson" --source "unacked=${tmp_dir}/accepted-nameless.ndjson"
+jq -e '.verdict == "invalid" and .message == "the accepted ledger of unacked holds a record without an event_id"' \
+    "${tmp_dir}/strict.json" >/dev/null || fail 'the verdict does not name the source it cannot judge'
+# The event IDs of a whole lost burst are longer than one argument of a command may be.
+jq -nc 'range(12000) | {event_id: "run-burst-\(.)", branch_name: "alpha", sequence: ., content: "r"}' \
+    >"${tmp_dir}/accepted-burst.ndjson"
+expect_status 'a whole lost burst fails' 1 strict_verdict "${tmp_dir}/output-exact.ndjson" \
+    --source "burst=${tmp_dir}/accepted-burst.ndjson"
+jq -e '.symptoms == [{name: "missing-records", sources: [{source: "burst", count: 12000}]}]
+       and (.sources.burst.missing_ids | length) == 12000 and .sources.acked.verdict == "pass"' \
+    "${tmp_dir}/strict.json" >/dev/null || fail 'the records of a lost burst are not all named as missing'
 
 # --- The message-error counters ------------------------------------------------------------------
 

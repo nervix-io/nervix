@@ -35,6 +35,7 @@ async fn window_processor_snapshot_task_persists_published_state_on_interval() {
     let runtime = Runtime::with_persistence(Some(db), Duration::from_millis(10))
         .expect("runtime should open persisted state");
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::WindowProcessor {
             schema: unchanged_schema_fingerprint(),
@@ -53,7 +54,7 @@ async fn window_processor_snapshot_task_persists_published_state_on_interval() {
         .spawn_published_branch_state_snapshot_task(
             &shutdown_tx,
             PublishedBranchState::WindowProcessor(state.clone()),
-            snapshot_request_tx,
+            Some(snapshot_request_tx),
             (),
         )
         .expect("persisted runtime should spawn a snapshot task");
@@ -102,6 +103,7 @@ async fn window_processor_snapshot_task_persists_published_state_on_interval() {
 #[test]
 fn a_window_state_publication_proceeds_while_a_snapshot_reads_the_previous_one() {
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::WindowProcessor {
             schema: unchanged_schema_fingerprint(),
@@ -142,6 +144,7 @@ fn a_window_state_publication_proceeds_while_a_snapshot_reads_the_previous_one()
 #[nervix_primitives::test]
 async fn a_recreated_window_branch_refuses_the_previous_lifetime_checkpoint() {
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::WindowProcessor {
             schema: unchanged_schema_fingerprint(),

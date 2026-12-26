@@ -674,7 +674,7 @@ Feature: Window processor runtime behavior
       """
     And the last command output contains
       """
-      functions: SUM
+      functions: <latency_total>
       """
     And the last command output does not contain
       """
@@ -682,10 +682,10 @@ Feature: Window processor runtime behavior
       """
 
     Examples:
-      | cluster_size | replica_count |
-      | 1            | 0             |
-      | 3            | 0             |
-      | 3            | 1             |
+      | cluster_size | replica_count | latency_total |
+      | 1            | 0             | SUM::<I64>    |
+      | 3            | 0             | SUM::<I64>    |
+      | 3            | 1             | SUM::<I64>    |
 
   Scenario Outline: Linear histogram delay retains removed step buckets for later windows
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
@@ -1161,7 +1161,7 @@ Feature: Window processor runtime behavior
         references: 1
         input: input.latency
       structure 3:
-        functions: SUM
+        functions: <latency_total>
         storage: sum
         references: 1
         input: input.latency
@@ -1226,10 +1226,10 @@ Feature: Window processor runtime behavior
     And the last relay subscription payload contains key fragment '{"tenant":"beta"}'
 
     Examples:
-      | cluster_size | replica_count |
-      | 1            | 0             |
-      | 3            | 0             |
-      | 3            | 1             |
+      | cluster_size | replica_count | latency_total |
+      | 1            | 0             | SUM::<I64>    |
+      | 3            | 0             | SUM::<I64>    |
+      | 3            | 1             | SUM::<I64>    |
 
   # An attached window confirms each row once it accepts it, and its results start fresh: a result
   # that fails downstream carries no share of the rows it was computed from, so their source sends

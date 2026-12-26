@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Converting the decided ZeroMQ pull plan to its connector's plan.
+//! - **Owns.** Converting the decided ZeroMQ pull plan to its connector's plan, with the node's
+//!   listener accept retry delay.
 //! - **Depends on.** The composition path, the ZeroMQ connector and the decided start plan.
 //! - **Must not know.** The ZeroMQ driver, socket lifecycle, how the host takes in what the socket
 //!   keeps reading, Plexus parsing, registry validation, or placement computation.
@@ -33,10 +34,13 @@ impl IngestorComposition for ZeroMqPullIngestorStartPlan {
 
     async fn connector_plan(
         self,
-        _unit: &ComposedUnit<'_>,
+        unit: &ComposedUnit<'_>,
         client: ResolvedClientConfig,
         _host: &IngestorHost,
     ) -> error_stack::Result<ZeroMqPullIngestorPlan, IngestorStartError> {
-        Ok(ZeroMqPullIngestorPlan::new(client.entries))
+        Ok(ZeroMqPullIngestorPlan::new(
+            client.entries,
+            unit.runtime.listener_accept_retry_delay(),
+        ))
     }
 }

@@ -26,6 +26,9 @@ resolve through it keep their own facts, and this chapter links to them rather t
   committed request budget; a notification connection introduces no separate resolver.
 - [Client Session Protocol](./client-session-protocol.md#leader-discovery-redirect-and-reconnect)
   owns native session connections, their seeds, redirects and reconnection.
+- [Storage Keys](./storage-keys.md#protecting-the-metadata-secret) owns how `nervix-cli
+  storage-keys metadata` reaches a key service, as the paragraph below on offline commands
+  summarizes.
 - [Errors And Diagnostics](./errors-and-diagnostics.md) owns the error types that carry a failed
   lookup through each owner.
 - [Shutdown And Recovery](./shutdown.md#stopping-intake) owns how a stopping node ends a pending
@@ -60,6 +63,7 @@ port and a time budget, and receives addresses or a typed failure.
 | Each connector crate | Installing the resolver it takes from its host handle at its driver's hook, or resolving and dialling itself; its TLS, framing, protocol handshake, and the error it reports |
 | The host data plane | Retry, acknowledgement, intake, quiesce and shutdown decisions around a connection that could not be opened |
 | `nervix-client-core` | The native session client's resolver and the Tonic connector that dials through it |
+| `nervix-storage-keys` | The resolver of one offline `storage-keys metadata` command, loaded when the first key of a key service needs it, its installation on the AWS KMS Smithy HTTP client and credentials chain, and the Tonic and metadata-token connectors a Cloud KMS key dials through |
 
 Connector crates take the resolver from their
 [host handle](./connector-contract.md#host-handles-and-declared-services), so a connector never
@@ -83,8 +87,17 @@ filesystem never stalls a reactor thread, and then builds Hickory's resolver on 
 runtime. The read is one of the declared owners of the blocking pool outside the bounded executor,
 because the Rust client and the CLI load the same resolver without an executor; see
 [Blocking work outside the executor](./execution-primitives.md#blocking-work-outside-the-executor).
-Neither file is read again: a changed resolver configuration or hosts file takes effect when the
-node next starts.
+A node reads both files again only when SIGHUP asks it to [reload its
+files](./node-file-reload.md). The reload reads them with the same grammar and
+settings, the explicit `--dns-name-server` list included, and builds the resolver they configure
+without changing the one in use; once every file of the reload passed its check, the new
+configuration is published. Every clone of the resolver, the ones the node handed to its ingestors,
+emitters, interconnect and trace export included, resolves through it from its next lookup on, and a
+lookup already under way finishes with the configuration it began with. The concurrency bound and
+the hook budget are the node's settings, not the files', so a reload keeps them. Files that hold
+what the resolver uses already change nothing and keep its answer cache; a changed configuration
+starts with an empty cache. A reload that cannot read or build the configuration refuses the whole
+reload, with one of the causes below, and the node keeps resolving as before.
 
 Clones of the resolver share its configuration, hosts snapshot, answer cache and concurrency bound.
 The node hands one clone to the runtime, which hands it to every ingestor and emitter that
@@ -104,6 +117,14 @@ host's files or from the configuration its caller names, and reuses it for the f
 seeds, redirects and reconnects. An owner that already holds a resolver hands its own over
 instead, and the CLI passes its DNS options through. The
 shared C binding always loads the host's `/etc/resolv.conf` and `/etc/hosts`.
+
+An offline `storage-keys metadata` command of the CLI loads one resolver from the same DNS options,
+with the declaration defaults, when the first key of a key service needs it; a command that uses
+only local keys reads neither file. An AWS KMS provider installs it on the Smithy HTTP client that
+carries its AWS KMS requests and every request of its credentials chain, so each of those hosts
+resolves through it. A Google Cloud KMS provider's gRPC channel and its metadata-server token
+requests dial through it with `hyper-util`'s `HttpConnector` hook. A resolver that cannot be loaded
+makes the key `source_unreachable`.
 
 ## Node Trace Export
 
@@ -223,7 +244,8 @@ its name no longer has for at most an hour, or for the answer's own TTL when tha
 name published after a node was told it does not exist resolves on that node within thirty seconds,
 or sooner when the negative answer's own TTL is shorter. There is no minimum: an answer with a TTL
 of zero is not reused. Literal addresses and the hosts file are answered from memory and never
-cached.
+cached. A kept answer does not keep a node from a peer that runs: [the interconnect also dials the
+address the peer announced](./interconnect.md#when-a-peers-name-does-not-lead-to-it).
 
 An expired answer is asked again on the next resolution. Expiry never closes a connection: an
 established connection stays open until its own owner ends it, and a changed answer or an expired
@@ -303,7 +325,7 @@ name again for every new connection it opens.
 | Path | How it reaches the resolver | What bounds the lookup | Canonical description |
 | --- | --- | --- | --- |
 | Interconnect at startup: the node's own advertised endpoint, its bootstrap endpoint, and the recovered Raft members' endpoints | `PeerResolver`, which calls the resolver directly | The connection setup timeout, five seconds, for each lookup | [Where The Interconnect Resolves](./interconnect.md#where-the-interconnect-resolves) |
-| Interconnect: every pool connection to a discovered peer | `PeerResolver` inside each connection attempt | The attempt's five-second connection setup timeout | [Where The Interconnect Resolves](./interconnect.md#where-the-interconnect-resolves) |
+| Interconnect: every pool connection to a discovered peer | `PeerResolver` inside each connection attempt by the peer's name; an attempt at the address the peer announced asks nothing | The attempt's five-second connection setup timeout | [Where The Interconnect Resolves](./interconnect.md#where-the-interconnect-resolves) |
 | HTTP polling and Prometheus ingestors, Sentry and OTEL HTTP emitters | Reqwest 0.13's `dns_resolver`, installed by the shared `HttpClientConfig`; it resolves the declared proxy's host instead of the service when an HTTP client declares a `proxy` | The client's `timeout_ms`, which each of these clients requires, for the whole request, and for HTTP polling for the redirects it follows too | [DNS for HTTP and Iceberg](./connector-contract.md#dns-for-http-and-iceberg) |
 | Iceberg REST catalog and its OAuth token request | Reqwest 0.12's `dns_resolver` on the client given to `RestCatalogBuilder::with_client` | The thirty-second hook budget | [DNS for HTTP and Iceberg](./connector-contract.md#dns-for-http-and-iceberg) |
 | Iceberg S3, GCS and Azure object storage and its credential providers | Reqwest 0.13's `dns_resolver` on the client the connector installs as the HTTP transport of each OpenDAL operator's `OperationContext`; one initialized operator survives table metadata refreshes | The storage client's `timeout_ms` bounds an operation or I/O call, DNS, connection and TLS included; without it, the thirty-second hook ceiling sits inside the operator's 60-second metadata/delete and 10-second read/write bounds | [DNS for HTTP and Iceberg](./connector-contract.md#dns-for-http-and-iceberg) |
@@ -350,13 +372,13 @@ that succeeds, so every IPv4 answer is tried before any IPv6 answer and no attem
 
 | Caller | Budget | One address attempt | After an address succeeds |
 | --- | --- | --- | --- |
-| Interconnect pool connection | The connection setup timeout, five seconds | TCP connection | TLS, HTTP/2 and the connection hello within the same timeout; a failure there fails the attempt |
+| Interconnect pool connection, by the peer's name | The connection setup timeout, five seconds | TCP connection | TLS, HTTP/2 and the connection hello within the same timeout; a failure there fails the attempt. An address [the peer announced](./interconnect.md#when-a-peers-name-does-not-lead-to-it) and the attempt did not try is then dialled beside the next attempt, within a timeout of its own |
 | RabbitMQ ingestor or emitter | `connect_timeout_ms`, 30 seconds by default | TCP connection | TLS, then Lapin's AMQP handshake and the entity's channel, all within the same budget; a step that runs out of it shuts the socket down, which ends Lapin's IO thread |
 | Syslog TCP sender | `connect_timeout_ms`, 30 seconds by default | TCP connection | No further step |
 | Syslog TLS sender | `connect_timeout_ms`, 30 seconds by default | TCP connection and TLS | No further step |
 | WebSocket client ingestor | `connect_timeout_ms`, 30 seconds by default | TCP connection, TLS and the opening upgrade | The client's signaling protocol, when it declares one, under that protocol's own `TIMEOUT` |
 | Redis Pub/Sub ingestor | `connect_timeout_ms`, 30 seconds by default | TCP connection and TLS | Redis setup and `SUBSCRIBE` within the same budget |
-| HTTP request emitter | What is left of the attempt's `timeout_ms` when one of its requests starts, of which the lookup takes at most half | TCP connection, to the declared proxy when the client declares one | TLS, the proxy's `CONNECT` tunnel for an `https` target, sending the request and reading its final response headers within the same timeout; a redirect the client follows starts its next request in what is left |
+| HTTP request emitter | What is left of the attempt's `timeout_ms` when one of its requests starts, of which the lookup takes at most half | TCP connection, to the declared proxy when the client declares one | TLS, the proxy's `CONNECT` tunnel for an `https` target, sending the request and reading its final response headers, and the whole body of an answer its `ON RESPONSE` arms test, within the same timeout; a redirect the client follows starts its next request in what is left |
 | MQTT ingestor, emitter or input retirement | The driver's connect timeout, five seconds | TCP connection with the driver's network options | TLS and the MQTT handshake by the driver within the same timeout; retirement's unsubscribe and disconnect also share that budget |
 
 Syslog UDP has no connection to confirm, so a sender binds a socket in the family of each answer in
@@ -542,10 +564,11 @@ nothing else of the operating system's name service:
   container runtimes arrange by writing it into the container's hosts file.
 - It sends no multicast DNS, and it applies no `sortlist` and none of the options
   [Configuration](#configuration) lists as having no effect.
-- It reads its files once. A change that a DHCP client, a VPN or a network manager makes to
-  `/etc/resolv.conf` reaches the node only when it next starts. A local stub such as the
+- It watches no file. A change that a DHCP client, a VPN or a network manager makes to
+  `/etc/resolv.conf` reaches the node only when SIGHUP asks it to [reload its
+  files](./node-file-reload.md), or when it next starts. A local stub such as the
   `systemd-resolved` listener at `127.0.0.53` keeps a stable address while its own upstream servers
-  change, so a node that names the stub follows such changes without a restart.
+  change, so a node that names the stub follows such changes without a signal or a restart.
 - A platform split-DNS policy applies only as far as the name server the configuration names
   applies it, which is the case for the `systemd-resolved` stub.
 - It speaks plain DNS over UDP and TCP to the servers it is given. It does not validate DNSSEC and
@@ -561,8 +584,10 @@ through the `resolv.conf` those platforms write into each container. The Compose
 [Docker](./installation-docker.md) addresses nodes by container name through Docker's embedded DNS.
 The Kubernetes resources in the repository advertise each pod's fully qualified name under a
 headless service that publishes pods before they are ready, so a pod's name resolves as soon as the
-pod has an address. Such a name has more labels than the platform's `ndots:5` and is asked as
-written before any search domain.
+pod has an address. A cluster DNS that was asked for the name before that can go on denying it, for
+up to 30 seconds in the CoreDNS configuration Kubernetes installs. The other pods [reach the pod at
+the address it announces](./interconnect.md#when-a-peers-name-does-not-lead-to-it) meanwhile. Such a
+name has more labels than the platform's `ndots:5` and is asked as written before any search domain.
 
 Because the interconnect gives a lookup at most its five-second connection setup timeout, keep the
 resolver configuration's `timeout` well below five seconds when a node has more than two name
@@ -621,11 +646,11 @@ contracts.
 | --- | --- | --- | --- |
 | The resolver's own checks against an in-process DNS authority | `just test-dns` | Literal and hosts-file answers without a question; search completion and fully qualified names; IPv4-first dual-stack answers; positive and negative TTL reuse and expiry; missing names, empty answers, refusals and invalid names as distinct failures; a silent server ended by the budget and, sooner, by the configured `timeout` and `attempts`; lookups beyond 64 waiting and freed by cancellation; a resolver rebuilt and torn down with its runtime; the configuration grammar and its rejections; both Reqwest hooks, the Hyper connector and the Smithy hook dialling a later answer, keeping the URL authority, following a redirect, reconnecting after TTL expiry, being cancelled by a request timeout, and keeping the typed failure and the lookup's whole report as a cause | The authority answers over UDP only, so truncation and DNS over TCP, a name server that cannot be reached, and the order in which several servers are asked are not exercised |
 | Connector and client unit checks | `just test-package-lib <package>` | Each dialling connector's ordered attempts, the time an unresponsive address leaves for the next, literal addresses without a lookup, typed lookup failures beneath the connector's error, TLS failures and budgets; the native client's ordered answers, deadline and typed failure, and the IPv6 answer it reaches only once its connection attempt delay has passed while the IPv4 attempt hangs; SigV4 headers naming the configured host | Behavior through a whole node |
-| Public scenarios | `just test-scenarios --input <feature>` | Nodes whose resolver asks the harness's DNS authority, described in [DNS Authorities](./integration-test-lifecycle.md#dns-authorities), on one- and three-node clusters, with topology-specific cases on three: cluster formation through names and IPv6 literals, hosts-file and single-label names, a peer followed to a new address after its name stopped resolving, a stopped leader rejoining through its advertised name, and a recovered voter restoring quorum while its bootstrap name does not resolve; every migrated connector over plain and TLS transports through a fixture name; certificates checked against the configured host; outages answered as a missing name, no address or silence, with offsets held and delivery after recovery; changed answers followed after a restart; the CLI and a client's named seeds | Resolution through a real recursive resolver, and redirects to a named session endpoint, because every advertised client endpoint in the harness is a literal address |
+| Public scenarios | `just test-scenarios --input <feature>` | Nodes whose resolver asks the harness's DNS authority, described in [DNS Authorities](./integration-test-lifecycle.md#dns-authorities), on one- and three-node clusters, with topology-specific cases on three: cluster formation through names and IPv6 literals, hosts-file and single-label names, a peer followed to a new address after its name stopped resolving, a peer reached at the address it announced while the others were told that its name does not exist or still have its old address, also when only another member passes that address on, a stopped leader rejoining through its advertised name, and a recovered voter restoring quorum while its bootstrap name does not resolve; every migrated connector over plain and TLS transports through a fixture name; certificates checked against the configured host; outages answered as a missing name, no address or silence, with offsets held and delivery after recovery; changed answers followed after a restart; the CLI and a client's named seeds | Resolution through a real recursive resolver, and redirects to a named session endpoint, because every advertised client endpoint in the harness is a literal address |
 | The Turmoil simulation | `just test-turmoil` | The production transport resolving peer names through the simulated table on every connection, deterministically and under replay | Anything about Hickory, which the simulation never constructs |
 | Dependency graph checks | `just validate-dns-dependencies` | The feature selections of [Dependency Selection](#dependency-selection) in each affected crate's own graph | Runtime behavior |
 | The primitive boundary check | `just validate-primitive-boundary` | No Nervix-authored code calls the operating system's resolver through `tokio::net::lookup_host` or `ToSocketAddrs` | Resolution inside a dependency |
-| The external Chaos suite | `just chaos` | Three node containers that advertise and bootstrap by container name through Docker's embedded DNS with the production resolver, including a recovered voter whose stopped bootstrap container no longer resolves | Arbitrary DNS failures, changed answers beyond the stopped container, and connector names |
+| The external Chaos suite | `just chaos` | Three node containers that advertise and bootstrap by container name through Docker's embedded DNS with the production resolver, including a recovered voter whose stopped bootstrap container no longer resolves, and a restarted node whose peers were told just before that its name does not exist | Arbitrary DNS failures, changed answers beyond the stopped container, and connector names |
 
 The RabbitMQ stalled-AMQP unit check starts its 500 ms handshake budget after the fixture name has
 resolved and its TCP transport has connected. Lookup and dialling have a separate generous setup
@@ -665,6 +690,8 @@ The evidence above establishes these guarantees:
   seconds, and neither beyond its own TTL.
 - Apart from the interconnect's startup lookups, every path resolves its configured name again for
   each new connection.
+- A live peer whose name does not lead to it is reached at the address it announced, and
+  authenticated there like everywhere.
 - A caller that dials for itself reaches a later answer when an earlier one never completes its
   connection, because each answer's attempt ends with its share of the budget; the HTTP request
   emitter does so within one request's `timeout_ms`, whose lookup takes at most half of it.
@@ -699,7 +726,10 @@ Each key is the name of the option its value comes from. `dns_name_server` reads
 resolver configuration that could not be read is logged at `warn` as
 `ignored a line of the resolver configuration`, with the file and the parser's reason, and a node
 that cannot load its resolver exits with the startup failure [Configuration](#configuration)
-describes.
+describes. A [file reload](./node-file-reload.md) reads both files again and logs a line it ignores
+the same way, but not the `loaded` line: its outcome names `name resolution` among the inputs it
+applied, or, with the cause, among those it refused ([What Each Attempt
+Reports](./node-file-reload.md#what-each-attempt-reports)).
 
 A failed lookup is visible through the path that asked. The resolver itself logs no individual
 lookup and exports no metric of its own.
@@ -713,10 +743,10 @@ describes.
 | Where | What shows the failure |
 | --- | --- |
 | RabbitMQ, Redis, MQTT, Syslog, WebSocket, ClickHouse and SQS, and the HTTP request emitter | `DESCRIBE INGESTOR` or `DESCRIBE EMITTER` shows the lookup failure on its `transient error:` line, with the host and the reason, such as `resolving 'rabbitmq.example.internal' failed: the name does not exist`. An SQS ingestor looks its queue up when an instance resumes, and shows a lookup failure there on the same line |
-| HTTP polling and Prometheus | `DESCRIBE INGESTOR` shows the failed request or query on its `transient error:` line, with the transport's causes beneath it and the lookup failure among them, such as `failed to read from http ingestor: failed to send HTTP ingestor request: error sending request: client error (Connect): dns error: error resolving DNS: resolving 'api.example.internal' failed: the name does not exist` |
+| HTTP polling and Prometheus | `DESCRIBE INGESTOR` shows the failed request or query on its `transient error:` line, with the transport's causes beneath it and the lookup failure among them, such as `failed to read from HTTP ingestor: failed to send HTTP ingestor request: error sending request: client error (Connect): dns error: error resolving DNS: resolving 'api.example.internal' failed: the name does not exist` |
 | Iceberg | `DESCRIBE EMITTER` shows a lookup that prevented table verification or an object-store write, with the failing host and the reason. |
 | Sentry and OTEL | `DESCRIBE EMITTER` reports the failed request or export, such as `OTEL gRPC export ended without an answer from the receiver` |
-| The interconnect | `nervix_interconnect_connection_failures_total{reason="resolution"}` counts failed pool connection attempts by pool class, and each attempt is logged at `debug` as `interconnect pool connection failed` with the peer's node, endpoint, pool class and slot and an error reading `resolving <endpoint> failed: <reason>` |
+| The interconnect | `nervix_interconnect_connection_failures_total{reason="resolution"}` counts failed pool connection attempts by pool class, and each attempt is logged at `debug` as `interconnect pool connection failed` with the peer's node, endpoint, pool class and slot and an error reading `resolving <endpoint> failed: <reason>`. A connection set up at the address the peer announced is logged at `info` as `reached a peer at the address announced for it, because its advertised name did not lead to it` |
 | Node startup | A recovered Raft member that does not resolve is logged at `warn` as `could not resolve a recovered Raft peer for gossip`; with recovered peer endpoints, an unresolved configured bootstrap host is logged at `warn` as `could not resolve the configured bootstrap host for gossip` and skipped. An own endpoint, or a bootstrap endpoint needed for first contact, fails startup as `failed to start cluster membership` |
 | The CLI | The command fails with `failed to connect to server` and prints its causes, the last of which is the lookup failure, such as `resolving 'nervix.example.internal' failed: the name does not exist` |
 | The shared C binding | The call fails with `NX_ERROR_CONNECT`, and its message joins the same causes |
@@ -742,17 +772,22 @@ These follow from the contract above; [Evidence](#evidence) names the checks beh
   configuration's `timeout` and `attempts`, as `no answer arrived in time`, and the caller retries
   on its own schedule. Established connections keep working, because nothing re-resolves an open
   connection.
-- **A service or peer moves to new addresses.** Open connections stay where they are until their
-  owner ends them. The next connection resolves again once the cached answer expires and dials the
-  new addresses; a peer that returns at a new address after its name stopped resolving is reached
-  again the same way.
+- **A service moves to new addresses.** Open connections stay where they are until their owner ends
+  them. The next connection resolves again once the cached answer expires and dials the new
+  addresses.
+- **A peer returns, at its old address or a new one.** The other nodes may still hold its old
+  address, or the answer that its name does not exist. The peer announces its address as soon as it
+  gossips again, and the nodes it has not spoken to yet hear of it from the others. So all of them
+  reach it there without waiting for the kept answer to expire.
 - **The first answer cannot be reached.** A caller that dials for itself moves to the next answer
   when the first refuses or its share of the budget ends; a caller that dials through a library
   moves on under that library's policy, as [Dialling The Answers](#dialling-the-answers) describes.
-- **The DNS configuration must change.** Edit the resolver configuration or hosts file, or change
-  `--dns-name-server`, and restart the node; a rolling restart applies it across a cluster. A node
-  that names a local stub such as `systemd-resolved` follows the stub's upstream changes without a
-  restart.
+- **The DNS configuration must change.** Edit the resolver configuration or hosts file, then send
+  each node SIGHUP: it [reloads its files](./node-file-reload.md) and resolves through the new
+  configuration from its next lookup on, and a configuration it cannot read or build leaves it
+  resolving as before. `--dns-name-server` is an option, so changing it takes a restart; a rolling
+  restart applies it across a cluster. A node that names a local stub such as `systemd-resolved`
+  follows the stub's upstream changes without either.
 - **A node will not start.** `failed to load the name resolver configuration` names the file and
   the reason. Make the file readable, give it a `nameserver` line or pass `--dns-name-server`, or
   correct the search domain, and start the node again.

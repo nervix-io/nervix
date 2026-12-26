@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Sourced by the stateful, domain-time, mixed-instability and backup-fault scenarios. Owns the node
-# faults they compose with their fixtures: an abrupt kill with an explicit restart, a graceful stop
-# and restart, a finite pause, a peer-side network isolation, a kill of every node, and one netem
-# effect on a container's egress toward chosen addresses. Each fault proves its own effect through
-# Docker inspection, Pumba's own report and the run's live Docker event recording.
+# Sourced by the scenarios that disturb nodes or the links between them. Owns the node faults they
+# compose with their fixtures: an abrupt kill with an explicit restart, a graceful stop and restart,
+# a finite pause, a peer-side network isolation, a kill of every node, one netem effect on a
+# container's egress toward chosen addresses, and one delay on every link between nodes. Each fault
+# proves its own effect through Docker inspection, Pumba's own report and the run's live Docker event
+# recording.
 # Every fault that a mixed-instability step can hold together with another one comes as an inject
 # half and a heal half; the whole faults the other scenarios hold compose those halves, run the
 # caller's BEFORE hook immediately before they inject anything and its DURING hook while they hold,
@@ -155,7 +156,8 @@ node_fault_kill_inject() {
 }
 
 # Requires HOSTS still killed, starts each original container with one Docker call, and verifies
-# that each kept its image and volume. Waiting for the hosts to serve again is the caller's.
+# that each kept its image and volume. A run with its own name server starts the last of its nodes
+# late when all of them were killed. Waiting for the hosts to serve again is the caller's.
 node_fault_kill_restart() {
     local case_dir="$1"
     shift
@@ -172,7 +174,11 @@ node_fault_kill_restart() {
             "${case_dir}/held-${host}.json" "${case_dir}/kill-events-${host}.ndjson"
         container_ids+=("${container_id}")
     done
-    run_bounded 60 docker start "${container_ids[@]}" >"${case_dir}/docker-start.txt"
+    if [[ "${own_name_server}" == true && "${#hosts[@]}" -eq "${node_count}" ]]; then
+        name_server_start_last_late "${case_dir}" "${container_ids[@]}"
+    else
+        run_bounded 60 docker start "${container_ids[@]}" >"${case_dir}/docker-start.txt"
+    fi
     local index
     for index in "${!container_ids[@]}"; do
         host="${hosts[${index}]}"
@@ -250,23 +256,29 @@ node_fault_stop_restart() {
 }
 
 # Pauses HOST with a finite Pumba pause of SECONDS after the BEFORE hook and verifies that it took
-# effect. The waiting Pumba process is left in node_fault_pause_pid for the resume.
+# effect. A mixed step can supply the policy it observed before any of its faults. The waiting
+# Pumba process is left in node_fault_pause_pid for the resume.
 node_fault_pause_inject() {
     local case_dir="$1"
     local host="$2"
     local seconds="$3"
     local before_hook="$4"
+    local policy_source="${5:-}"
     failure_category=injection
     local container_id container_name
     container_id="$(owned_service_container "${host}")" || return 1
     inspect_target "${container_id}" "${case_dir}/selected.json"
-    # The pause verifier judges the paused node against the cluster policy every node installed
-    # before the fault.
-    capture_cluster_parameters "${case_dir}/pause-cluster-parameters" "${node_names[@]}" \
-        || node_fault_fail product 'the nodes did not publish one installed cluster policy before the pause'
+    local parameters="${case_dir}/pause-cluster-parameters"
+    if [[ -n "${policy_source}" ]]; then
+        cp "${policy_source}.txt" "${parameters}.txt"
+        cp "${policy_source}.json" "${parameters}.json"
+    else
+        capture_cluster_parameters "${parameters}" "${node_names[@]}" \
+            || node_fault_fail product 'the nodes did not publish one installed cluster policy before the pause'
+    fi
     "${script_dir}/verify-pause-evidence.sh" before "${run_id}" "${project_name}" \
         "${host}" "${image_id}" "${case_dir}/selected.json" "${case_dir}/selected.json" \
-        "${case_dir}/pause-cluster-parameters.json"
+        "${parameters}.json"
     container_name="$(jq -r '.[0].Name | ltrimstr("/")' "${case_dir}/selected.json")"
     node_fault_dry_run "${case_dir}/pumba-dry-run.txt" "${container_id}" node 'pausing container' \
         pause --duration 1ms --limit 1 "${container_name}"
@@ -284,7 +296,7 @@ node_fault_pause_inject() {
     if jq -e '.[0].State.Paused' "${case_dir}/paused.json" >/dev/null; then
         "${script_dir}/verify-pause-evidence.sh" paused "${run_id}" "${project_name}" \
             "${host}" "${image_id}" "${case_dir}/selected.json" "${case_dir}/paused.json" \
-            "${case_dir}/pause-cluster-parameters.json"
+            "${parameters}.json"
     else
         # A pause of a second or two can end before its inspection; its recorded pause and unpause
         # events prove it when it resumes.
@@ -552,6 +564,39 @@ node_fault_netem_heal() {
     wait_for "${name} netem removed from ${service}" 30 \
         node_fault_netem_removed "${service}" "${case_dir}/${name}-rules-healed.txt" \
         || node_fault_fail injection "${service} kept a qdisc after the ${name} injector stopped"
+}
+
+# The name of the injector that slows SERVICE's egress toward the other nodes.
+node_fault_link_name() {
+    printf '%s-link-%s\n' "${run_id}" "$1"
+}
+
+# Delays every node's egress toward the other nodes by DELAY_MS, as between servers of different
+# regions, until node_fault_heal_links, or for LIFETIME seconds if the controller never heals the
+# links. The broker's links keep their speed.
+node_fault_slow_links() {
+    local case_dir="$1"
+    local delay_ms="$2"
+    local lifetime="$3"
+    local host other
+    for host in "${node_hosts[@]}"; do
+        local addresses=()
+        for other in "${node_hosts[@]}"; do
+            [[ "${other}" == "${host}" ]] || addresses+=("$(node_address "${other}")")
+        done
+        node_fault_netem_start "${case_dir}" "$(node_fault_link_name "${host}")" "${host}" node \
+            "${addresses[*]}" "${lifetime}" "delay ${delay_ms}ms" \
+            delay --time "${delay_ms}" --jitter 0 --correlation 0
+    done
+}
+
+# Ends what node_fault_slow_links started and requires every node's default interface state.
+node_fault_heal_links() {
+    local case_dir="$1"
+    local host
+    for host in "${node_hosts[@]}"; do
+        node_fault_netem_heal "${case_dir}" "$(node_fault_link_name "${host}")" "${host}"
+    done
 }
 
 # Ends the injector NAME whose target container stopped. Its netem lived in the network namespace

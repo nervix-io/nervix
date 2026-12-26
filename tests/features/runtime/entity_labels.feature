@@ -127,6 +127,11 @@ Feature: Domain entity labels
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO publication_api METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE;
       START;
@@ -192,8 +197,9 @@ Feature: Domain entity labels
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY received SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE IF NOT EXISTS SCHEMA dedup_key (id STRING);
       CREATE DEDUPLICATOR dedup FROM received
-        DEDUPLICATE ON input.id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_key INHERIT id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -324,8 +330,9 @@ Feature: Domain entity labels
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA distinct_ids_key (id STRING);
       CREATE DEDUPLICATOR distinct_ids FROM orders
-        DEDUPLICATE ON input.id MAX TIME 5m PARAMETRIZED BY tenants
+        DEDUPLICATE ON SCHEMA distinct_ids_key INHERIT id MAX TIME 5m PARAMETRIZED BY tenants
         TO distinct_orders INHERIT ALL FLUSH IMMEDIATE;
       CREATE HTTP CLIENT publication_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -333,6 +340,11 @@ Feature: Domain entity labels
       CREATE HTTP REQUEST EMITTER published FROM distinct_orders
         INSTANCES 3
         TO publication_api METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING order_body
         INHERIT ALL
         FLUSH IMMEDIATE;
@@ -1207,6 +1219,7 @@ Feature: Domain entity labels
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( region string, sequence integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA region_key ( region STRING );
+      CREATE SCHEMA sequence_key ( sequence I64 );
       CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU
         LABELS { 'kind' = 'parametrizer' };
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_region
@@ -1227,14 +1240,15 @@ Feature: Domain entity labels
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE
         LABELS { 'kind' = 'ingestor' };
-      CREATE REORDERER reorder FROM incoming BY input.sequence MAX TIME 10m
+      CREATE SCHEMA reorder_key ( sequence I64 );
+      CREATE REORDERER reorder FROM incoming BY SCHEMA reorder_key INHERIT sequence MAX TIME 10m
         PARAMETRIZED BY by_region
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB
         LABELS { 'kind' = 'reorderer' };
       CREATE CORRELATOR settle
         LEFT FROM incoming
         RIGHT FROM settlements
-        CORRELATE WHERE left.sequence = right.sequence
+        CORRELATE BY SCHEMA sequence_key LEFT INHERIT sequence RIGHT INHERIT sequence
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP
@@ -1245,8 +1259,9 @@ Feature: Domain entity labels
       CREATE JUNCTION route FROM incoming PARAMETRIZED BY by_region
         TO routed INHERIT ALL FLUSH IMMEDIATE
         LABELS { 'kind' = 'junction' };
+      CREATE IF NOT EXISTS SCHEMA deduplicate_key (sequence I64);
       CREATE DEDUPLICATOR deduplicate FROM incoming
-        DEDUPLICATE ON input.sequence
+        DEDUPLICATE ON SCHEMA deduplicate_key INHERIT sequence
         MAX TIME 10m
         PARAMETRIZED BY by_region
         TO unique_events INHERIT ALL FLUSH IMMEDIATE
@@ -1266,6 +1281,11 @@ Feature: Domain entity labels
       CREATE HTTP REQUEST EMITTER publish FROM routed
         ATTACHED
         TO api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
         FLUSH IMMEDIATE
         LABELS { 'kind' = 'emitter' };

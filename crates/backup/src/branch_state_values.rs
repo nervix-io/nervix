@@ -181,6 +181,7 @@ impl Values<'_> {
         })
         .assured("synthetic deduplicator names are valid");
         let (branch_fingerprint, branch) = self.branch_identity(parametrized, 3);
+        let incarnation = parametrized.then(|| self.0.positive_u64().get());
         let count = if parametrized {
             1 + self.0.entropy().count(2)
         } else {
@@ -194,8 +195,8 @@ impl Values<'_> {
                 .checked_add(u64::try_from(rows).assured("bounded key counts fit"))
                 .assured("a bounded keyspace holds fewer keys than u64 counts");
             let schema = Schema::new(vec![
-                Field::new("key_0", DataType::Utf8, true),
-                Field::new("key_1", DataType::Int64, true),
+                Field::new("tenant", DataType::Utf8, true),
+                Field::new("order_id", DataType::Int64, true),
                 Field::new(
                     "seen_at",
                     DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
@@ -229,6 +230,7 @@ impl Values<'_> {
                 branch_fingerprint,
                 branch,
                 revision: self.0.entropy().any_u64(),
+                incarnation,
                 keys,
                 groups: u32::try_from(count).assured("bounded group counts fit"),
             },

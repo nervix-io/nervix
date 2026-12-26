@@ -36,6 +36,7 @@ subscription matching and processor logic:
 | `BYTES` | Arbitrary octets |
 | `DATETIME` | A UTC instant with nanosecond precision |
 | `DURATION` | A signed length of time with nanosecond precision, described under [Durations](#durations) |
+| `DECIMAL<p, s>` | An exact decimal number of `p` digits, `s` of them after the point, described under [Decimals](#decimals) |
 | `ARRAY<T, D1, ..., Dn>` | A fixed rectangular array |
 | `VEC<T>` | A variable-length sequence |
 
@@ -60,7 +61,8 @@ A sequence in one list stays together within its record when a batch is split. A
 produce that field from its retained rows. [Window Aggregates](filter-map-functions.md#window-aggregates).
 
 `ARRAY` and `VEC` are distinct and are never implicitly converted. An expression converts a list's
-container or element type only explicitly, with `AS` or `TRY_CAST` to the full target list type;
+container or element type with an explicit [conversion](filter-map-functions.md#lists) to the full
+target list type.
 see [Lists](filter-map-functions.md#lists). Every fixed
 axis must have a positive length no greater than 2147483647, the largest length
 an Arrow `FixedSizeList` carries, fixed arrays must contain exactly that many
@@ -93,7 +95,7 @@ CREATE SCHEMA attempt (
   [duration literal](filter-map-functions.md#duration-literals), such as `30s`, `250ms` or `1h 30m`,
   and unary minus makes it negative, `-30s`. The same literal binds a `DURATION` branch key field in
   a subscription or a `DESCRIBE RELAY`, `WHERE (window = 5m)`, and names one in a
-  [state read](state-inspection.md#selecting-branches), `FOR BRANCH KEY { window = 5m }`. Every unit
+  [state read](state-inspection.md#filtering-with-where-and-seeks), `WHERE branch.window = 5m`. Every unit
   has a fixed length and a day is 24 hours, so no literal, duration function or codec counts months
   or years.
 - **Reading one.** Text, the CLI, the web console and the JSON text of a row show a duration as its
@@ -109,7 +111,7 @@ CREATE SCHEMA attempt (
   its bins. A duration is not a number: an expression takes no `*`, `/` or `%` of one, and `SUM`,
   `AVG` and the other numeric aggregates refuse it. A Roto UDF can multiply and divide one by a
   whole number ([Roto column operations](udfs.md#roto-column-operations)).
-- **Converting.** No implicit conversion, `AS` or `TRY_CAST` reads a duration from a number, text or
+- **Converting.** No cast or parse reads a duration from a number, text or
   `DATETIME`, or turns one into them. `duration_floor`, `duration_ceil` and `duration_round` count a
   duration's whole units, and `to_duration` makes one from a count of them, each with the unit and
   the rounding written out
@@ -142,6 +144,91 @@ A length of time that is a fixed part of a clause, such as `FLUSH EACH 100ms`, `
 `DELAY 5s`, is not a `DURATION` value: no expression computes it, and it is never negative. It is
 written in the wider [clause form](domains-and-time.md#duration-literals), which also reads
 spellings such as `5min`.
+
+### Decimals
+
+A `DECIMAL<p, s>` holds a number exactly: `p` digits in all, from 1 to 76, and `s` of them after
+the point, from 0 to `p`. Both are written. A price of up to eight digits before the point and two
+after it is a `DECIMAL<10, 2>`; `19.99` stays `19.99` through every relay, key, state and client,
+where an `F64` would hold only the nearest binary fraction. A decimal has no NaN and no infinity.
+A decimal of up to 38 digits is carried in an Arrow `Decimal128` column and one of more in a
+`Decimal256` column; Arrow's narrower decimals are not used.
+
+```plexus
+CREATE SCHEMA quote (
+  id STRING,
+  price DECIMAL<10, 2>,
+  notional DECIMAL<40, 4>,
+  fees VEC<DECIMAL<10, 2>> OPTIONAL
+);
+```
+
+Each pair of digits is a type of its own: `DECIMAL<10, 2>` and `DECIMAL<12, 2>` are different
+types, so a field, a list element and the result of `CASE` hold one exact decimal type. A pair
+outside the bounds is refused where it is written, naming the bound: `invalid DECIMAL precision
+'77': precision 77 is outside 1 to 76, the digits a decimal holds`, or `invalid DECIMAL scale
+'11': scale 11 is above precision 10: no more digits come after the point than the decimal holds
+in total`.
+
+- **Writing one.** A decimal enters a graph as an Arrow decimal column of its field's digits through
+  a [client ingestor](ingestors.md#client-ingestors), a JSON number, or a native AVRO or CBOR
+  decimal. See [Decimal Wire Fields](#decimal-wire-fields). A value whose unscaled integer
+  holds more digits than the precision is refused with the batch, before any row is read, wherever such
+  a column enters a node: a client's batch, a peer's stream, a stored checkpoint or a restored
+  archive. A route copies, compares, selects and calculates decimals. Write an exact constant in an
+  expression as `PARSE::<DECIMAL<10, 2>>('19.99')`, including in a subscription's `WHERE` predicate.
+  [`DESCRIBE RELAY`](sessions.md) names the branch of a decimal key field with its text, read
+  exactly as the field's digits hold it, `WHERE (price = '19.9')`, which names the same branch as
+  `'19.90'`; text with more digits than the field holds is refused rather than rounded. A state
+  read's branch selection takes no decimal key field yet, as it takes no `DATETIME`.
+- **Reading one.** Text, the CLI, the web console, `SHOW … STATE` and the JSON text of a row show
+  a decimal in its canonical form: every digit of its scale written, no exponent, a leading `-`
+  below zero and no negative zero, so `DECIMAL<10, 2>` values read `19.90`, `-0.05` and `0.00`.
+- **Comparing.** `=`, `!=`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `BETWEEN` and `IN`
+  compare decimals of any digits by their numbers, so `19.9` of a `DECIMAL<10, 1>` equals `19.90`
+  of a `DECIMAL<40, 4>`, across both storage widths. `CASE`, `IF`, `coalesce`, `nullif`,
+  `greatest`, `least` and `clamp` take one exact decimal type. A decimal and a number of another
+  kind are refused: `input.price > input.amount` with an `F64` `amount` does not compile.
+- **Lists.** An `ARRAY` or `VEC` of decimals takes the list functions that take any element type,
+  `contains`, `min`, `max`, `first`, `last` and `count` among them.
+- **Converting.** `PARSE` reads decimal text exactly. `CAST` changes the scale and precision when
+  the value fits exactly, and converts between decimals, integers and floats by the rules in
+  [Conversions](filter-map-functions.md#conversions). The same rules apply to list elements.
+- **Calculating.** `+`, `-`, `*`, `/` and `%` combine decimals of any digits into a decimal whose
+  digits follow from theirs. Every result is exact, except that `/` cuts the digits beyond its own.
+  Unary `-`, `abs`, `sign`, `floor`, `ceil`, `trunc`, `round` and `round_half_even` keep the type of
+  their argument. A result with more digits than its type holds fails its own message.
+  `SET tax = CAST(round(input.price * input.tax_rate, 2))` fills a `DECIMAL<10, 2>` field and says
+  how the digits beyond the cents are rounded. [Decimal
+  Arithmetic](filter-map-functions.md#decimal-arithmetic) gives the digits of every result.
+  Aggregates and list arithmetic functions refuse decimals when the statement is created, with a
+  diagnostic that names the type.
+- **Keys and state.** A decimal may be a branch key field, a deduplication or reordering key, a
+  hash-map key or value, a value a correlator's condition compares, and an element of an `ARRAY`
+  or `VEC`. A hash-map lookup for `19.9` finds the same key as `19.90`. One number of one
+  decimal type has one stored form, so equal decimals are equal keys, and decimal keys of one type
+  order as their numbers do. A decimal keeps its exact value through relays and between nodes,
+  in processor and materialized state, and through backup and restore.
+
+A `DECIMAL` crosses each edge of Nervix in one declared form, or is refused when the statement is
+created, with the field named:
+
+| Edge | A `DECIMAL` there |
+| --- | --- |
+| Client sessions: subscription rows, state reads and branch keys | Its unscaled integer, 16 bytes up to 38 digits and 32 above, in its own cell, the field's type naming its digits ([Client Session Protocol](client-session-protocol.md)); every [client library](client-libraries.md) reads its host's exact decimal |
+| Client ingestors and client emitters | An Arrow `Decimal128` or `Decimal256` column of the field's digits |
+| `WIRE AVRO` | `decimal<p, s>` with matching precision and scale, including as an `array` item |
+| `WIRE CBOR` | `decimal`, a native CBOR decimal fraction |
+| `WIRE JSON` | An exact `number`, including inside a JSON `array` |
+| `JAQ` and `PROTOBUF` codecs | A number in the program's view. The [format's representation](#value-fidelity) determines which numbers survive |
+| `SYSLOG` codec | Refused when the codec is declared, with the decimal field named |
+| WASM processors | An Arrow column with the field's exact precision and scale, including list elements. An oversized value a guest generates fails its row on that output ([WASM Processor Guests](wasm-processor-guests.md#batch-envelope)) |
+| Roto UDFs | A `DecimalColumn` argument or result. A flat list uses `VecDecimalColumn` ([User-Defined Functions](udfs.md#decimal-columns)) |
+| `VALUES` of ClickHouse, MongoDB and Iceberg emitters | Native decimal values and lists, subject to [each store's precision and scale rules](emitters.md#decimal-columns) |
+| `VALUES` of PostgreSQL and MySQL emitters | Refused, alone and as a list element |
+| OTEL fields and attributes, header writes, and the envelope expressions and properties of an emitter | Refused: each takes its own exact type, and none takes a `DECIMAL` |
+| Inferencer tensors | Refused: a tensor takes `F32` values |
+| A state read's branch selection, `FOR BRANCH KEY { … }` | Refused, as a `DATETIME` key field is |
 
 ## Wire Schemas
 
@@ -185,9 +272,9 @@ CREATE IF NOT EXISTS WIRE AVRO SCHEMA notification_wire MODE STRICT (
 JSON, CBOR, and AVRO wire schemas must declare at least one field.
 
 JSON fields declare `string`, `number`, `integer`, `boolean`, or `array`. CBOR fields declare
-`integer`, `float`, `boolean`, `text`, `bytes`, or `array`. AVRO fields declare
-`boolean`, `int`, `long`, `float`, `double`, `string`, `bytes`, or `array<item>`, where `item` is
-any AVRO type of this list, arrays included: `array<long>`, `array<array<double>>`. A JSON or CBOR
+`integer`, `float`, `boolean`, `text`, `bytes`, `decimal`, or `array`. AVRO fields declare
+`boolean`, `int`, `long`, `float`, `double`, `string`, `bytes`, `decimal<p, s>`, or `array<item>`,
+where `item` is any AVRO type of this list, arrays included. A JSON or CBOR
 `array` is bare, because neither format types the items of an array; an AVRO array always names its
 item type, because the Avro schema it describes does. Keywords are case-insensitive; canonical
 definitions print the types in uppercase, such as `ARRAY<ARRAY<DOUBLE>>`.
@@ -195,12 +282,13 @@ definitions print the types in uppercase, such as `ARRAY<ARRAY<DOUBLE>>`.
 | Wire type | Internal type |
 | --- | --- |
 | JSON `integer` | `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` |
-| JSON `number` | `F32`, `F64` |
+| JSON `number` | `F32`, `F64`, `DECIMAL<p, s>` |
 | CBOR `integer` | `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` |
 | CBOR `float` | `F32`, `F64` |
 | JSON, CBOR or AVRO `boolean` | `BOOL` |
 | CBOR `text` | `STRING`; `DATETIME` with `ENCODE field AS RFC3339`; `DURATION` with `ENCODE field AS ISO8601` |
 | CBOR `bytes` | `BYTES`, without an encoding rule |
+| CBOR `decimal` | `DECIMAL<p, s>` of any supported precision and scale, without an encoding rule |
 | JSON or AVRO `string` | `STRING`; `DATETIME` with `ENCODE field AS RFC3339`; `BYTES` with `ENCODE field AS BASE64`; `DURATION` with `ENCODE field AS ISO8601` |
 | JSON or CBOR `integer`, JSON `number`, CBOR `float` | also `DURATION`, with `ENCODE field AS NANOS`, `MICROS`, `MILLIS` or `SECONDS` |
 | AVRO `int` | `I32` |
@@ -208,6 +296,7 @@ definitions print the types in uppercase, such as `ARRAY<ARRAY<DOUBLE>>`.
 | AVRO `float` | `F32` |
 | AVRO `double` | `F64`; `DURATION` with `ENCODE field AS NANOS`, `MICROS`, `MILLIS` or `SECONDS` |
 | AVRO `bytes` | `BYTES`, without an encoding rule |
+| AVRO `decimal<p, s>` | `DECIMAL<p, s>` with the same precision and scale, without an encoding rule |
 | JSON or CBOR `array` | `ARRAY` or `VEC` of any depth whose innermost elements bind as described in [List Fields](#list-fields) |
 | AVRO `array<item>` | `ARRAY` or `VEC` nested exactly as deep as the declared arrays, whose innermost element type `item` binds as an AVRO field of that type would |
 
@@ -233,6 +322,7 @@ elements, at any nesting depth, and only those elements:
 | `DATETIME` | RFC 3339 string, with `ENCODE <field> AS RFC3339` | RFC 3339 text, with `ENCODE <field> AS RFC3339` | `string`, with `ENCODE <field> AS RFC3339` |
 | `BYTES` | base64 string, with `ENCODE <field> AS BASE64` | byte string, without a rule | `bytes` without a rule, or `string` with `ENCODE <field> AS BASE64` |
 | `DURATION` | ISO 8601 string with `ENCODE <field> AS ISO8601`, or a number with a unit rule | ISO 8601 text with `ENCODE <field> AS ISO8601`, or a number with a unit rule | `string` with `ENCODE <field> AS ISO8601`, or `long` or `double` with a unit rule |
+| `DECIMAL<p, s>` | number, with its digits read exactly | — | `decimal<p, s>` with matching digits |
 
 ```plexus
 CREATE SCHEMA capture (stamps VEC<DATETIME>, chunks VEC<BYTES>, matrix ARRAY<F64, 2, 3>);
@@ -261,11 +351,11 @@ every element against the representation its type and rule require, and the enco
 element in that representation, so the shapes and fixed lengths of the internal type hold on both
 paths.
 
-CBOR uses its own six wire types. Its decoder walks `ciborium::Value` directly into typed Arrow
-builders. An integer is range-checked for its internal width; a float is decoded as a CBOR float,
+In CBOR, an integer is range-checked for its internal width. A float is decoded as a CBOR float,
 including non-finite values. `DATETIME` uses RFC 3339 text, and `DURATION` ISO 8601 text or a number
-of a unit, each under an explicit codec rule. CBOR byte strings carry `BYTES` directly. A tagged
-item, non-text map key, duplicate map key, or null in a required field is a decode error. `OPTIONAL`
+of a unit, each under an explicit codec rule. CBOR byte strings carry `BYTES` directly. Tags are
+reserved for declared [decimal fields](#decimal-wire-fields). An unrecognized tag, non-text map
+key, duplicate map key, or null in a required field is a decode error. `OPTIONAL`
 permits a missing or null field. `MODE STRICT` rejects undeclared fields, and `MODE LOOSE` ignores
 them after validating their CBOR structure.
 
@@ -285,6 +375,39 @@ CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
 ```
 
 Its fixed field contract is documented in [Syslog](syslog.md).
+
+### Decimal Wire Fields
+
+For a payment with a price of `12.30`, bind a JSON `number` or the format's native decimal type
+to a `DECIMAL<10, 2>` field. The codec reads and writes the price exactly.
+
+```plexus
+CREATE SCHEMA payment (id STRING, price DECIMAL<10, 2>);
+CREATE WIRE JSON SCHEMA payment_json MODE STRICT (id string, price number);
+CREATE WIRE JSON CODEC payment_json_codec FROM WIRE SCHEMA payment_json TO SCHEMA payment;
+CREATE WIRE AVRO SCHEMA payment_avro MODE STRICT (id string, price decimal<10, 2>);
+CREATE WIRE AVRO CODEC payment_avro_codec FROM WIRE SCHEMA payment_avro TO SCHEMA payment;
+CREATE WIRE CBOR SCHEMA payment_cbor MODE STRICT (id text, price decimal);
+CREATE WIRE CBOR CODEC payment_cbor_codec FROM WIRE SCHEMA payment_cbor TO SCHEMA payment;
+```
+
+JSON supplies the original digits. The same two-place field reads `12.3`, `12.300` and
+`1.23e1` as `12.30`. It refuses a value such as `12.301` or one larger than the field can hold,
+and names the field in the error. The writer emits every digit of the declared scale, so
+`12.30` goes out as an unquoted number. A JSON `array` can bind lists nested to any depth whose
+elements are decimal fields. A JSON decimal field takes `number` and uses no `ENCODE` rule.
+
+In AVRO, `decimal<p, s>` declares the `decimal` logical type over `bytes`. The bytes hold the
+signed unscaled integer in big-endian two's complement. The codec checks that it fits `p` digits.
+Its precision and scale must match the internal field exactly, including inside `array<item>`.
+[Avro decimal specification](https://avro.apache.org/docs/1.12.0/specification/#decimal)
+
+In CBOR, `decimal` declares a decimal fraction, tag 4. Its two values are a base-10 exponent and
+an integer mantissa. Nervix reads a value exactly at the internal field's declared scale and
+refuses it if it would lose a digit or exceed the precision. It writes the negative of that scale
+as the exponent and uses the shortest integer encoding for the mantissa. A mantissa beyond the
+native integer range uses tag 2 or 3. The decimal tag is accepted only at a field declared
+`decimal`, and the bignum tags are accepted only as its mantissa. [CBOR specification](https://www.rfc-editor.org/rfc/rfc8949.html#section-3.4.4)
 
 ## Altering Schemas
 
@@ -374,6 +497,36 @@ Kafka offsets and the counters behind a node's metrics survive a schema change o
 Persisted schema-bound state is keyed by the fingerprint of the schemas it was written under, so a
 stale layout is never restored as the new type. Relay subscriptions closed by the rebuild report
 that they must be recreated against the current schema.
+
+An inferencer's [carried state](processors.md#carried-state) is laid out by the schema its
+`STATE SCHEMA` names, so an alteration of that schema is validated against the inferencer's
+`INITIALIZE`, `SAVE` and `state.<field>` bindings and starts every branch from `INITIALIZE`. An
+alteration that adds, drops or renames a state field changes what the declaration must cover, so
+alter the schema and recreate the inferencer in one transaction:
+
+```plexus
+BEGIN;
+ALTER SCHEMA running_state RENAME FIELD total TO sum;
+DROP INFERENCER running_total;
+CREATE INFERENCER running_total
+  FROM features
+  USING RESOURCE scoring VERSION 1
+  FILE 'running_sum.onnx'
+  WORKING MEMORY RELEASED
+  INPUTS {
+    'features' DENSE TENSOR<F32>[2] = input.features,
+    'state_in' DENSE TENSOR<F32>[2] = state.sum
+  }
+  STATE SCHEMA running_state
+    INITIALIZE { sum = ZEROS }
+    SAVE { sum = 'state_out' DENSE TENSOR<F32>[2] }
+  OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
+  PARAMETRIZED BY by_tenant
+  TO scores SET score = score FLUSH IMMEDIATE;
+COMMIT;
+```
+
+`DROP SCHEMA` is refused while an inferencer names the schema for its state.
 
 ## Codecs
 
@@ -586,7 +739,8 @@ that promise:
 
 - JSON has no number for a NaN or an infinity. `WIRE JSON` writes a non-finite float as `null`,
   which reads back as a null of an optional field and refuses a required field or a list element.
-  `WIRE CBOR` reads and writes native CBOR floats, including non-finite values.
+  `WIRE CBOR` reads and writes native CBOR floats, including non-finite values. Records with a
+  decimal field also carry scalar and list floats as native CBOR numbers.
 - A JSON number read into an `F32` field becomes the nearest `F32`, and the shortest
   decimal a writer prints for an `F32` reads back as that same `F32`, also where the number lies
   exactly halfway between two of them once read as a 64-bit float. A number beyond the type's range
@@ -603,20 +757,38 @@ that promise:
   another spelling of the same ISO 8601 duration reads as the same length of time. A coarser unit or
   a float carries the values it can write exactly and refuses the rest, unless the rule writes
   `ROUND`, `CEIL` or `FLOOR`, the one way a codec changes a value.
+- A decimal travels as a JSON number or a native AVRO or CBOR decimal. The field keeps its exact
+  value and the scale declared by its internal type. See [Decimal Wire Fields](#decimal-wire-fields).
 - A `WIRE AVRO` payload is one raw Avro datum, without an object container or a schema registry
   header, and a `WIRE CBOR` payload is one CBOR data item.
 
-The JAQ-native and protobuf codecs are transformations rather than encodings of a row: a program
-decides the shape in each direction. A number a program passes on unchanged keeps its value: a
-64-bit integer exactly, and a finite float to its bits through `JSON`, `YAML`, `TOML`, `CBOR` and
-the `double` and `float` fields of a protobuf message, because every decimal is read as the float
-nearest to it. The formats set two bounds of their own:
+For JAQ-native and protobuf codecs, the program decides the shape of the payload in each direction.
+With a schema that has a decimal field, the program sees decimals as numbers with their exact
+digits. A program that passes a written number through keeps those digits. When JAQ calculates with
+decimal fractions, it uses binary floating-point arithmetic. Nervix admits that result to a
+decimal field only if its exact stored value fits. The same rule applies to an incoming binary
+float. For example, a two-place decimal accepts the binary value `19.75` and refuses the binary
+value closest to `19.99`. The written JSON number `19.99` fits exactly.
 
-- `TOML` holds signed 64-bit integers. A larger unsigned value is written as it stands and refused
-  when it is read.
-- A protobuf message does not carry a field that holds its default value, so its JSON view omits
-  such a field: a zero of either sign, `false`, empty text or an empty list. An ingestion program
-  that needs one restores it, as `(.level // 0)` does; a negative zero comes back positive.
+- **JAQ JSON and YAML** keep the digits of written numbers through a pass-through program.
+- **JAQ TOML** reads whole-number tokens as signed 64-bit integers and fractional or exponent
+  tokens as binary floats. With a decimal schema, writing a number refuses an integer token
+  outside that integer range and any fractional or exponent token whose value changes in
+  binary floating point.
+- **JAQ XML** carries the written digits as element text. On ingestion, the program can turn the
+  text back into a number using `fromjson` before returning the decimal field.
+- **JAQ CBOR** carries integer tokens exactly, including CBOR big integers. Fractional or exponent
+  tokens travel as binary floats when the value fits exactly. Use `WIRE CBOR` to exchange native
+  CBOR decimal fractions.
+- **Protobuf** carries signed and unsigned integers within the declared field's range. Writing
+  through a `float` or `double` field of a protobuf message refuses a number whose value changes.
+  A protobuf message omits default-valued fields from its JSON view. An ingestion program can
+  restore an omitted field, as `(.level // 0)` does. A default zero of either sign comes back
+  positive.
+
+For a schema without decimals, the ordinary transformed number view keeps 64-bit integers and
+interprets decimal fractions as the nearest binary float. TOML may write an unsigned integer
+that its signed 64-bit reader refuses.
 
 The shared `YAML` writer emits JSON-compatible flow syntax, quoting string keys and values. This
 preserves leading and trailing whitespace, control characters and nested member order when the

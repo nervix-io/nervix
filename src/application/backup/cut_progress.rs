@@ -43,6 +43,8 @@ pub(in crate::application) enum CutPhase {
     ConfigurationCapture,
     OwnerCapture,
     OwnerInventory,
+    /// Reads whether a live cut's domain is as it was before its owners captured it.
+    DomainRecheck,
     ClosingCounters,
     RevisionWait,
     ClusterStateApply,
@@ -137,6 +139,14 @@ impl CutProgress {
         self.phase = phase;
         self.entered = now;
         self.log(PhaseEvent::Started, now);
+    }
+
+    /// Begins another attempt at the cut with `phase`. The diagnostics then name the phases this
+    /// attempt completed beside the age of the whole cut, so they stay as short as one attempt
+    /// however often the cut is taken again.
+    pub(super) fn start_over(&mut self, phase: CutPhase) {
+        self.enter(phase);
+        self.completed.phases.clear();
     }
 
     /// Attribute an exhausted budget to the phase that used it, before entering another one.

@@ -48,6 +48,7 @@ pub(in crate::application) mod outbound;
 mod outcome;
 mod producers;
 mod progress;
+pub(in crate::application) mod refused_opens;
 mod restore;
 mod upload;
 pub(in crate::application) mod websocket;
@@ -71,12 +72,13 @@ use nervix_client_wire::{
     DomainClockAttachDisposition, DomainClockAttachOutcome, DomainClockAttachRefusal,
     DomainClockDetachDisposition, DomainClockDetachOutcome, DomainList, DomainSelection,
     EncodedFrame, InspectTransactionRequest, InspectionOutcome, MAX_IN_FLIGHT_REQUESTS,
-    OpenEmitterRequest, OpenIngestorRequest, ProgressInterval, ReadEmitterBatchRequest, Reply,
-    ReplyBody, ReplyDelivery, RequestCancelled, RequestId, RequestRejected, RequestRejection,
-    SelectDomainRequest, ServerFrame, SessionEndReason, SessionEnding, SessionLimits,
-    SettleEmitterBatchRequest, SubscribeDisposition, SubscribeOutcome, SubscribeRequest,
-    SubscriptionRefusal, SubscriptionType, SuggestRequest, UnsubscribeDisposition,
-    UnsubscribeOutcome, UnsubscribeRequest, VerifiedFrame, WireDecodeError, WireEncodeError,
+    OpenEmitterRequest, OpenIngestorRequest, ProgressInterval, ReadEmitterBatchRequest,
+    RefusalRecovery, RefusedOpenAvailable, RefusedOpenKind, Reply, ReplyBody, ReplyDelivery,
+    RequestCancelled, RequestId, RequestRejected, RequestRejection, SelectDomainRequest,
+    ServerFrame, SessionEndReason, SessionEnding, SessionLimits, SettleEmitterBatchRequest,
+    SubscribeDisposition, SubscribeOutcome, SubscribeRequest, SubscriptionRefusal,
+    SubscriptionType, SuggestRequest, UnsubscribeDisposition, UnsubscribeOutcome,
+    UnsubscribeRequest, VerifiedFrame, WireDecodeError, WireEncodeError,
 };
 use nervix_execution::{CpuForm, CpuSemaphore, ExecutionError, MemoryClass};
 use nervix_models::{
@@ -105,6 +107,7 @@ use self::{
     outbound::{LaneClosed, SessionOutbound},
     outcome::{attach_outcome, command_outcome, leader_redirect, wire_diagnostics},
     producers::SessionProducers,
+    refused_opens::{RefusalWatch, RefusedOpens, RegisteredOpen, SubscriptionRefusalPassing},
 };
 use super::{
     client_traffic::{ClientTraffic, ReplyEnding},
@@ -337,6 +340,8 @@ pub(super) struct SessionShared {
     selection: watch::Sender<Option<DomainName>>,
     producers: SessionProducers,
     consumers: SessionConsumers,
+    /// The refused opens the session announces once their cause has passed.
+    refused_opens: RefusedOpens,
 }
 
 impl SessionShared {
@@ -379,10 +384,12 @@ impl SessionShared {
             }
         };
         match delivery {
-            ReplyDelivery::Frame(frame) => self.send_record_frame(frame, deadline).await,
+            ReplyDelivery::Frame(frame) => {
+                self.send_record_frame(request_id, frame, deadline).await
+            }
             ReplyDelivery::Transfer(parts) => {
                 for part in parts {
-                    self.send_record_frame(part, deadline).await?;
+                    self.send_record_frame(request_id, part, deadline).await?;
                     self.traffic().transfer_part(self.transport);
                 }
                 Ok(())
@@ -390,19 +397,41 @@ impl SessionShared {
         }
     }
 
-    /// Queues one frame of a command record. A record written under a deadline is refused once the
-    /// deadline passes; one without a deadline waits for room for as long as the session lives.
+    /// Queues one frame of a command record, as long as the command is still owed its reply. A
+    /// cancelled command may have been answered while the frame waited for room, and nothing of a
+    /// command follows the reply that ends it. A record written under a deadline is refused once
+    /// the deadline passes; one without a deadline waits for room for as long as the session lives.
     async fn send_record_frame(
         &self,
+        request_id: RequestId,
         frame: EncodedFrame<ServerFrame>,
         deadline: Option<nervix_primitives::time::Instant>,
     ) -> Result<(), nervix_models::StateInspectionRejection> {
         use nervix_models::StateInspectionRejection;
+
+        let place = self.record_place(deadline).await?;
+        // Whoever ends the command takes its entry under this lock before queueing the reply, so a
+        // frame queued under it is ahead of that reply.
+        let in_flight = self.in_flight.lock();
+        if !in_flight.entries.contains_key(&request_id) {
+            return Err(StateInspectionRejection::OwnerUnavailable);
+        }
+        place.queue(frame);
+        Ok(())
+    }
+
+    /// Room for one frame of a command record.
+    async fn record_place(
+        &self,
+        deadline: Option<nervix_primitives::time::Instant>,
+    ) -> Result<outbound::ControlPlace<'_>, nervix_models::StateInspectionRejection> {
+        use nervix_models::StateInspectionRejection;
         use nervix_primitives::time::{Instant, sleep_until};
 
+        let outbound = &self.delivery.outbound;
         let Some(deadline) = deadline else {
-            return self
-                .send_frame(frame)
+            return outbound
+                .place()
                 .await
                 .map_err(|_| StateInspectionRejection::OwnerUnavailable);
         };
@@ -412,7 +441,7 @@ impl SessionShared {
         nervix_primitives::select! {
             biased;
             _ = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", sleep_until(deadline)) => Err(StateInspectionRejection::Deadline),
-            sent = self.send_frame(frame) => sent.map_err(|_| StateInspectionRejection::OwnerUnavailable),
+            place = outbound.place() => place.map_err(|_| StateInspectionRejection::OwnerUnavailable),
         }
     }
 
@@ -743,7 +772,8 @@ impl SessionShared {
     }
 
     /// Serves a cancel request. The cancel itself is answered first; the target's own terminal
-    /// reply follows it, unless the target was answered in the meantime.
+    /// reply follows it, unless the target was answered in the meantime. That reply says the target
+    /// was cancelled, or is the target's own when the target answers its cancellation itself.
     async fn cancel(&self, request_id: RequestId, cancel: CancelRequest) {
         if self.in_flight.lock().entries.contains_key(&request_id) {
             let rejection = RequestRejected {
@@ -793,6 +823,8 @@ impl SessionShared {
                 CancellationStage::BeforeAdmission
             }
             CancelledStage::AfterAdmission => CancellationStage::AfterAdmission,
+            // The target ends itself and replies with what it did.
+            CancelledStage::CalledOff => return,
         };
         let cancelled = ReplyBody::Cancelled(RequestCancelled { stage });
         self.finish_with(target, cancelled).await;
@@ -800,7 +832,7 @@ impl SessionShared {
 
     /// Ends every request still in flight when the session ends. A request not yet admitted is
     /// decided cancelled, so it never begins an effect after its client is gone; an admitted one
-    /// runs to its end without a reply.
+    /// runs to its end without a reply, which comes soon for one that answers its own cancellation.
     fn abandon_in_flight(&self) {
         let abandoned = std::mem::take(&mut *self.in_flight.lock());
         for entry in abandoned.entries.into_values() {
@@ -863,6 +895,7 @@ impl SessionServiceImpl {
         limits: SessionLimits,
         mut inbound: S,
         outbound: SessionOutbound,
+        write_ready: watch::Receiver<()>,
     ) where
         S: Stream<Item = InboundFrame> + Unpin + Send,
     {
@@ -895,6 +928,7 @@ impl SessionServiceImpl {
             selection,
             producers: SessionProducers::default(),
             consumers: SessionConsumers::default(),
+            refused_opens: RefusedOpens::default(),
         });
         // Every queued request is registered in flight first, so the queue holds at most
         // `MAX_IN_FLIGHT_REQUESTS` requests even though the channel itself is unbounded.
@@ -907,7 +941,7 @@ impl SessionServiceImpl {
         let events = self
             .inner
             .service_tasks
-            .spawn(events::run_session_events(shared.clone()));
+            .spawn(events::run_session_events(shared.clone(), write_ready));
         let progress = self
             .inner
             .service_tasks
@@ -1476,11 +1510,14 @@ async fn serve_command(
 }
 
 async fn serve_subscribe(
-    shared: &SessionShared,
+    shared: &Arc<SessionShared>,
     request_id: RequestId,
     subscribe: SubscribeRequest,
     subscriptions: &mut SessionSubscriptions,
 ) {
+    // Waits for a change since this attempt subscribe before the open is judged. The revision
+    // barrier reads the current progress records afresh when an availability wait starts.
+    let inputs = shared.subscription_refusal_inputs();
     #[cfg(feature = "testing")]
     if shared
         .service
@@ -1494,7 +1531,10 @@ async fn serve_subscribe(
             "the serving node could not open the subscription now".to_string(),
         );
         shared
-            .finish_with(request_id, ReplyBody::Subscribe(refused_outcome(*refused)))
+            .finish_with(
+                request_id,
+                ReplyBody::Subscribe(refused_outcome(*refused, RefusalRecovery::Retry)),
+            )
             .await;
         return;
     }
@@ -1505,13 +1545,37 @@ async fn serve_subscribe(
         pending,
     } = match opened {
         Ok(opened) => opened,
-        Err(refused) => {
-            shared
-                .finish_with(request_id, ReplyBody::Subscribe(refused_outcome(*refused)))
-                .await;
+        Err(mut refused) => {
+            let watch = match refused.passing.take() {
+                Some(SubscriptionRefusalPassing { name, cause }) => {
+                    let passed = Box::pin(inputs.passed(cause, shared.service.clone()));
+                    let available = RefusedOpenAvailable {
+                        kind: RefusedOpenKind::Subscription,
+                        request_id,
+                    };
+                    shared.refused_opens.register(
+                        RegisteredOpen::Subscription(name),
+                        available,
+                        passed,
+                    )
+                }
+                None => None,
+            };
+            let recovery = RefusalWatch::recovery(watch.as_ref());
+            SessionShared::finish_refused(
+                shared,
+                request_id,
+                ReplyBody::Subscribe(refused_outcome(*refused, recovery)),
+                watch,
+            )
+            .await;
             return;
         }
     };
+    // An opened subscription ends the registration a refused open of its name holds.
+    shared
+        .refused_opens
+        .end_subscription(&opened.subscription.name);
     let outcome = SubscribeOutcome {
         disposition: SubscribeDisposition::Opened(Box::new(opened)),
         message,
@@ -1539,10 +1603,14 @@ async fn serve_subscribe(
     }
 }
 
-/// The reply to a subscribe request the session refused.
-fn refused_outcome(refused: RefusedSubscription) -> SubscribeOutcome {
+/// The reply to a subscribe request the session refused, telling the client what it waits for
+/// before it opens it again.
+fn refused_outcome(refused: RefusedSubscription, recovery: RefusalRecovery) -> SubscribeOutcome {
     SubscribeOutcome {
-        disposition: SubscribeDisposition::Refused(refused.refusal),
+        disposition: SubscribeDisposition::Refused {
+            refusal: refused.refusal,
+            recovery,
+        },
         message: refused.message,
         diagnostics: wire_diagnostics(refused.diagnostics),
     }
@@ -1588,6 +1656,7 @@ async fn open_subscription(
     let existing = shared.service.inner.consensus.current_domain(&domain).await;
     if existing.is_none() {
         return Err(shared.service.committed_state_refusal(
+            &subscription.name,
             SubscriptionRefusal::DomainNotFound,
             format!("domain '{}' does not exist", domain.as_str()),
         ));
@@ -1654,7 +1723,7 @@ fn encode_presented_state_reply(
         return reply.encode(limits);
     };
     state.result = nervix_client_wire::StateInspectionResult::Rejected(
-        nervix_models::StateInspectionRejection::ReplyTooLarge,
+        nervix_models::StateInspectionRejection::ReplyTooLarge.into(),
     );
     outcome.message = match format {
         Some(nervix_models::InspectionFormat::Json) => state.to_json(),

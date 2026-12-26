@@ -11,7 +11,10 @@
     )
 )]
 
-use nervix_models::{InferencerModelFingerprint, InferencerTensorDimension, Model, ScheduledNode};
+use nervix_models::{
+    CreateSchema, DomainSchedule, InferencerModelFingerprint, InferencerTensorDimension,
+    InferencerTensorSchema, Model, ScheduledNode,
+};
 
 pub(crate) struct InferencerArchivePlan {
     pub(crate) model: InferencerModelFingerprint,
@@ -21,18 +24,21 @@ pub(crate) struct InferencerArchivePlan {
 }
 
 impl InferencerArchivePlan {
-    /// Project shape metadata without copying INITIAL expressions or allocating tensor values.
-    pub(crate) fn of_scheduled(node: &ScheduledNode) -> Option<Self> {
+    /// Project shape metadata, one shape per field in the order of the state schema `schedule`
+    /// holds, without copying INITIALIZE expressions or allocating tensor values.
+    pub(crate) fn of_scheduled(node: &ScheduledNode, schedule: &DomainSchedule) -> Option<Self> {
         let Model::Inferencer(model) = node.config.as_ref() else {
             return None;
         };
+        let state = model.state.as_ref()?;
         let identity = super::execution_revision::inferencer_model_fingerprint(node)?;
-        let mut shapes = Vec::with_capacity(model.state.len());
-        let mut layout = Vec::with_capacity(model.state.len());
+        let schema = schedule.configured::<CreateSchema>(state.schema.clone())?;
+        let mut shapes = Vec::with_capacity(schema.fields.len());
+        let mut layout = Vec::with_capacity(schema.fields.len());
         let mut bytes_per_branch = 0u64;
-        for binding in &model.state {
-            let shape = binding
-                .schema
+        for field in &schema.fields {
+            let tensor = InferencerTensorSchema::of_state_field(&field.ty)?;
+            let shape = tensor
                 .dimensions
                 .iter()
                 .map(|dimension| match dimension {
@@ -40,7 +46,7 @@ impl InferencerArchivePlan {
                     InferencerTensorDimension::Dynamic | InferencerTensorDimension::Batch => None,
                 })
                 .collect::<Option<Vec<_>>>()?;
-            let elements = u64::try_from(binding.schema.fixed_element_count()?).ok()?;
+            let elements = u64::try_from(tensor.fixed_element_count()?).ok()?;
             bytes_per_branch = bytes_per_branch.checked_add(elements.checked_mul(4)?)?;
             layout.push((u64::try_from(shape.len()).ok()?, elements));
             shapes.push(shape);

@@ -21,10 +21,11 @@ which are what its builds link. Selection depends only on features, never on `cf
 two modes fails to compile with a diagnostic that names both, including when two different
 dependencies each enable one.
 
-A closed channel returns its unaccepted value as an ordinary ownership refusal. The modeled
-watch adapter declares that classification on its `SendError` type, matching the selected native
-channel contract. Permit and queue refusals likewise carry admission or absence outcomes;
-infrastructure and decoding failures retain their contextual reports.
+A closed channel returns its unaccepted value as an ordinary ownership refusal. The modeled watch
+adapter declares that classification on its `SendError` type, and the modeled broadcast adapter on
+its operations, which return Tokio's own errors, matching the selected native channel contract.
+Permit and queue refusals likewise carry admission or absence outcomes; infrastructure and decoding
+failures retain their contextual reports.
 
 The primitive crate depends on the standard library and the backend libraries it selects. It
 names no Nervix vocabulary, graph, policy or scenario. `nervix-model-harness` owns the exploration
@@ -33,8 +34,13 @@ remains the composition root; enabling a mode changes how its dependencies execu
 a decision or a protocol into the primitive layer.
 
 Ordinary execution re-exports the governed library items directly, with no boundary wrapper,
-allocation, dispatch or scheduling point. Explicit mechanisms such as detached-thread creation
-perform their named operation through ordinary primitives. The atomic and shared-ownership
+allocation, dispatch or scheduling point. The task join is the one exception: `task::JoinHandle`,
+`JoinSet` and `AbortOnDropHandle` wrap the runtime's own handle in every build, so that a join
+never hands back a panic. Each is a newtype over the runtime's handle that adds one branch when a
+join completes, where it turns the runtime's cancellation into `Cancelled` and re-raises a caught
+panic in the awaiting task, and no allocation, lock, refcount or scheduling point ([Panics End The
+Process](./errors-and-diagnostics.md#panics-end-the-process)). Explicit mechanisms such as
+detached-thread creation perform their named operation through ordinary primitives. The atomic and shared-ownership
 families are portable and build for the
 browser console. Everything else is the explicit `native` capability, and asking for a capability or
 a mode the target cannot provide is a compile error rather than another implementation: a mode or
@@ -48,8 +54,8 @@ native targets and none of them is compiled there.
 | --- | --- | --- | --- | --- |
 | Atomic values, `Ordering`, `fence` | `sync::atomic` | The standard library's | Modeled: every operation is a scheduling point, and every ordering behaves as `SeqCst` | Modeled: explored under the C11 orderings Loom supports |
 | Shared ownership: Nervix-owned references, one-word reference alternatives, and the standard strong and weak references a weak reference or an external API such as Arrow or a Tokio semaphore requires | `sync::Arc`, `sync::ArcUnion`, `sync::ArcUnionBorrow`, `sync::StdArc`, `sync::StdWeak` | `triomphe`'s shared ownership types, and the standard library's `Arc` and `Weak` | Real, with no scheduling point: no reference count is modeled | Real, outside every model |
-| Async locks, semaphores and one-time cells; the `mpsc`, `oneshot` and `broadcast` channels | `sync` | Tokio's | Modeled: Shuttle's Tokio | Real: Tokio's, outside every model |
-| `Notify` and the `watch` channel | `sync` | Tokio's | Modeled: the boundary's own, with Tokio's semantics and a scheduling point before every registration, notification and deciding read | Real: Tokio's, outside every model |
+| Async locks, semaphores and one-time cells; the `mpsc` and `oneshot` channels | `sync` | Tokio's | Modeled: Shuttle's Tokio | Real: Tokio's, outside every model |
+| `Notify` and the `watch` and `broadcast` channels | `sync` | Tokio's | Modeled: the boundary's own, with Tokio's semantics and a scheduling point before every registration, notification and deciding read; `broadcast` offers the operations Nervix uses, and any other fails to compile | Real: Tokio's, outside every model |
 | The waker registration of one waiting task | `sync::AtomicWaker` | The `futures` crate's | Opaque, with a scheduling point before and after each registration, wake and take | Real: the `futures` crate's, outside every model |
 | Cancellation tokens and their guards | `sync` | Tokio Util's | Modeled: Shuttle's token, wrapped for Tokio Util's clone identity and owned operations | Real: Tokio Util's, outside every model |
 | Blocking locks and their condition variable | `sync::blocking` | `parking_lot`'s; under Deloxide, the boundary's tracked adapters over Deloxide's locks, described in [Diagnostic deadlock detection](./data-plane-concurrency.md#diagnostic-deadlock-detection) | Modeled: Shuttle's `parking_lot` locks, and the boundary's condition variable over them | Real: `parking_lot`'s, outside every model |
@@ -57,6 +63,7 @@ native targets and none of them is compiled there.
 | `OnceLock` | `sync::blocking` | The standard library's | Opaque, with a scheduling point before and after each read and write; no initializing read | Real: the standard library's, outside every model |
 | `LazyLock` | `sync::blocking` | The standard library's | Unavailable | Real: the standard library's, outside every model |
 | Task spawning, joining, yielding, aborting, tracking, the cooperative budget, and polling a future outside it with `unconstrained` | `task` | Tokio's and Tokio Util's | Modeled: Shuttle's Tokio, with the boundary's abort-on-drop handle; Shuttle keeps no cooperative budget, so `unconstrained` only forwards the poll | Real: Tokio's and Tokio Util's, outside every model |
+| Polling a future only within the cooperative budget | `task::within_budget` | The boundary's own, over Tokio's budget | The boundary's own; Shuttle keeps no cooperative budget, so it only forwards the poll | The boundary's own, over Tokio's budget, outside every model |
 | Blocking the runtime worker thread that calls it: the declared owners outside the executor | `task::block_in_place` | Tokio's | Unavailable | Real: Tokio's, outside every model |
 | Running admitted CPU callbacks or draining the ordered consensus lane in simulation | `task::spawn_cpu` | Tokio's blocking pool. Turmoil uses a simulated task yielding between callbacks | Modeled: Shuttle's `spawn_blocking` | Real: Tokio's blocking pool, outside every model |
 | Running one synchronous job | `task::spawn_blocking` | Tokio's blocking pool. Turmoil runs the callback in one task of the calling simulated host | Modeled: Shuttle's `spawn_blocking` | Real: Tokio's blocking pool, outside every model |
@@ -236,6 +243,15 @@ every answer its broker gave before a publish failed this way. A future polled o
 is never made to yield, so its owner bounds how much it polls. Shuttle keeps no cooperative budget,
 and there `unconstrained` only forwards the poll. `std::time::Duration` remains a value in every
 mode.
+
+`nervix_primitives::task::within_budget` is the opposite, for a task that polls many futures at
+once, as one that owns a `FuturesUnordered` does. A Tokio primitive polled without budget does not
+wake its future at once, so the set goes on polling every other ready future, each in vain, before
+it lets the task yield. A turn then costs as many polls as the set has futures, and with thousands
+of them, finishing all costs the square of their number. A future within the budget is not polled
+once the budget is spent. It wakes itself instead, which ends the turn after a few of them. This is
+an operation of the boundary's own and no wrapper around one it re-exports: only the future handed
+to it pays for it, with one check of the budget for each poll and no allocation.
 The bounded executor still owns job admission, semaphore isolation, memory charges and cooperative
 cancellation; choosing a task primitive grants none of those permissions by itself.
 
@@ -254,7 +270,7 @@ unverified:
 | The WASM runtime's epoch driver and guest-callback time | The epoch driver is an operating-system thread no model runs, which sleeps for real and is stopped by a flag; a guest callback reads its domain time from Tokio's task-local storage, which no model isolates | When the epoch thread observes shutdown, and a callback's time scope, which Shuttle tasks would share while polled |
 | The C binding's session | The binding owns the runtime its host's threads enter and shuts it down in the background, which is its contract with the host and which Shuttle's runtime does not provide | Everything the binding runs; the Rust client it drives has its own checks |
 | The cluster membership transport and its native watch fixtures | Chitchat hands out Tokio's own lock and watch receiver and runs on Tokio's runtime, so the transport tasks it drives wait, sleep and select on Tokio's primitives; native watcher fixtures construct that same external receiver type | Cluster membership gossip; the native watch assertions are not model-checking evidence |
-| Process-wide one-time state: the SIMD instruction level, the checked interconnect and maintained JWS providers in `nervix-crypto`, the production licensing trust bundle, the ONNX Runtime environment, and the test and benchmark schema and certificate fixtures | Initialized once per process and read by every later model execution in it; ONNX Runtime allows a process one environment, so every node and model inspection in it shares the first | Detection, installation, parsing, environment creation and fixture construction |
+| Process-wide one-time state: the SIMD instruction level, the checked interconnect and maintained JWS providers in `nervix-crypto`, the production licensing trust bundle, the ONNX Runtime environment, and the test and benchmark schema and certificate fixtures | Initialized once per process and read by every later model execution in it; ONNX Runtime allows a process one environment, which a node's startup loads once, its failure included, and every node and model inspection in the process then reads without loading the library again | Detection, installation, parsing, environment creation and fixture construction |
 | The browser console: its executor installation, and the `futures` channel, `select!` and abort handles its tasks use on the browser's event loop | The browser target runs in no execution mode and has no native capability, so the console takes those families from the `futures` crate, which a native build takes from Tokio | Everything the console runs |
 | The VM benchmarks' allocation probe | A global allocator counts allocations made on every thread | Nothing; the benchmark claims nothing about synchronization |
 | The server's test allocator | A global allocator runs on every thread of a test binary, inside and outside model executions, and keeps each thread's live bytes and their high-water mark in the standard library's thread-local storage | Nothing a check claims; only allocation tests read the high-water mark |
@@ -414,11 +430,11 @@ No CPU work has priority over other CPU work: control work shares the CPUs with 
 | Form | Where it runs | What runs this way |
 | --- | --- | --- |
 | Inline (`CpuForm::Inline`) | In its caller's poll, on the async worker that runs it | Small, bounded work: control messages, acknowledgements, hellos and answers, loading the cluster signer from its stored key, and small fixed encodes such as a snapshot header |
-| Cooperative | On the async worker that owns it, in bounded units with a yield between them | Loops over records, rows, keys or chunks: checkpoint-transfer BLAKE3 digests, state-inspection page digests and their checks, window checkpoint section copies, materialized resident-container copies, the open-relay record check, restore branch-key conversion, regrouping and branch-key validation, listener body growth copies, the `DESCRIBE INFERENCER` route scan and the state-inspection census |
+| Cooperative | On the async worker that owns it, in bounded units with a yield between them | Loops over records, rows, keys or chunks: checkpoint-transfer BLAKE3 digests, state-inspection page digests and their checks, window checkpoint section copies, materialized resident-container copies, the open-relay record check, restore branch-key conversion, regrouping and branch-key validation, listener body growth copies, the `DESCRIBE INFERENCER` route scan, the walk of a state read over a unit's branches and the census of a relay's moving keys |
 | Behind the data-path semaphore (`CpuForm::Behind(CpuSemaphore::DataPath)`) | On a protected blocking thread, once granted a data-path permit | Data-plane and interconnect work that cannot yield, listed below |
 | Behind the control semaphore (`CpuForm::Behind(CpuSemaphore::Control)`) | On a protected blocking thread, once granted a control permit | Heavy control-plane work that cannot yield, listed below |
 | Behind the password semaphore | On a protected blocking thread, once granted a password permit | Password hashing and verification |
-| Plain blocking (`Executor::run_blocking` over `task::spawn_blocking`, no permit) | On the runtime's shared blocking threads | Probes that use little CPU and may never return: node detection's CPU-model and GPU probes and its ONNX Runtime probe; and operator file reads |
+| Plain blocking (`Executor::run_blocking` over `task::spawn_blocking`, no permit) | On the runtime's shared blocking threads | Probes that use little CPU and may never return: node detection's CPU-model and GPU probes and its ONNX Runtime probe, which loads the library every node needs; and operator file reads |
 
 Connector-related blocking calls take the node's connector semaphore, and the consensus store keeps
 its writes ordered on one lane of its own, as
@@ -430,7 +446,9 @@ well under that bound. Cooperative work keeps each unit under it: a unit of byte
 hashing or copying one chunk of a payload, takes at most `COOPERATIVE_UNIT_BYTES` (64 KiB), and a
 unit of a loop over small items, each of which checks, moves or inserts one small value in about
 0.1 µs or less, takes at most `COOPERATIVE_UNIT_ITEMS` (1,024 items). The owner ends each unit with
-`yield_unit`, or counts its items with `CooperativeUnits`, which yields after every 1,024 of them.
+`yield_unit`, or counts its items with `CooperativeUnits`, which yields after every 1,024 of them. A
+loop that goes through the bytes of its items, as one that digests keys does, counts those too, and
+its unit ends after 64 KiB of them at the latest.
 
 Work whose time follows the bytes it holds and which is usually small, such as decoding or encoding
 one message, runs as `CpuForm::BySize(semaphore)`: inline while the job's charge is at most
@@ -471,21 +489,25 @@ decoding, ingest-group branch preparation and an inferencer's initial `STATE` te
 the data-path semaphore run client batch decoding, inferencer session loads and state snapshots,
 Kafka offset transfer, ingestor unit layouts, the window `COLLECT` gather, materialized snapshot seal
 identities, VM programs over batches above the inline row limit, Iceberg file division, and
-operator code: UDF calls, JAQ transformations, inferencer model runs and WASM guests.
+operator code: UDF calls, JAQ transformations, the JAQ programs an HTTP request's `ON RESPONSE` arms
+[run on an answer's body](./emitters.md#http-response-bodies), inferencer model runs and WASM guests.
 
 Heavy control-plane work that cannot yield runs behind the control semaphore: compiling a UDF, a
 WASM module or a protobuf descriptor and inspecting an ONNX model for a statement (model validation
-and resources), licensing decision verification, generating a cluster identity or rotation key and signing a document with it (ML-DSA-65), restore archive parsing and planning and the
-restore conversions of deduplicator, window and materialized state, backup section conversions and
-captures, state-inspection captures, selections and encodes of processor, window, inferencer,
-materialized and published state, session events larger than `INLINE_JOB_BYTES`, which run as
-`BySize(Control)`, a state-inspection page stream's descriptor, Arrow bodies and resident container,
-encoded by the owner and decoded by the reader as `BySize(Control)`, so a page never waits behind
-the data work whose state it reads, and the inspection of a stored artifact's mapped staging. Its
-one default permit keeps compiles from piling up on the node's CPUs. Consensus traffic and every
-interconnect exchange other than an inspection page never take a control permit, so they never
-queue behind a compile, and a statement never waits behind operator code, which holds data-path
-permits.
+and resources), licensing decision verification, generating a cluster identity or rotation key and
+signing a document with it (ML-DSA-65), restore archive parsing and planning and the restore
+conversions of deduplicator, window and materialized state, backup section conversions and captures,
+the gathering of a state-inspection page's columns, the scans behind the counts of a `DESCRIBE`, the
+frames of a state read's reply, session events larger than `INLINE_JOB_BYTES`, which run as
+`BySize(Control)`, a state-inspection page stream's descriptor and Arrow bodies, encoded by the
+owner and decoded by the reader as `BySize(Control)`, so a page never waits behind the data work
+whose state it reads, and the inspection of a stored artifact's mapped staging. Two steps of a state
+inspection run inline for up to 1,024 items and behind this semaphore above that
+(`CpuForm::for_items`): putting the pages of moving keys into one order, and counting the rows a
+branch of a reorderer or correlator holds. Its one default permit keeps compiles from piling up on
+the node's CPUs. Consensus traffic and every interconnect exchange other than an inspection page
+never take a control permit, so they never queue behind a compile, and a statement never waits
+behind operator code, which holds data-path permits.
 
 ## Blocking Work Outside The Executor
 
@@ -494,9 +516,9 @@ execution and synchronous filesystem or database work through the bounded execut
 each job's memory and gives it the cancellation it checks between its bounded units. Work that
 cannot yield runs in the form [Where CPU work runs](#where-cpu-work-runs) gives it
 (`Executor::run`, or `Executor::run_behind` for a job always behind a semaphore). Operator-supplied
-code the node cannot bound, a Roto UDF call, a JAQ transformation, an inferencer's model run or the
-scratch WASM guest a state inspection renders a committed checkpoint on, runs behind the data-path
-semaphore (`CpuSemaphore::DataPath`). It has one permit for each CPU by default, so a graph of such
+code the node cannot bound, a Roto UDF call, a JAQ transformation or response-arm program, an
+inferencer's model run or the scratch WASM guest a state inspection renders a branch's newest save
+on, runs behind the data-path semaphore (`CpuSemaphore::DataPath`). It has one permit for each CPU by default, so a graph of such
 work can use the whole machine, and a program that never returns holds only the permit it took.
 Password hashing and verification run behind the password semaphore, which has one permit by
 default and its own memory budget, so anyone who can reach a listener spends only those, and
@@ -533,7 +555,7 @@ a file whose owners block in different ways, such as the CLI's, has a permission
 
 | Owner | Blocks through | Why it stays outside the executor | What bounds it |
 | --- | --- | --- | --- |
-| The resolver's configuration load in `nervix-dns` | `task::spawn_blocking` | The Rust client and the CLI build the same resolver without an executor, and a node loads it through the same function in its startup preflight | Two small files, read once for each resolver built |
+| The resolver's configuration load and reload in `nervix-dns` | `task::spawn_blocking` | The Rust client and the CLI build the same resolver without an executor, and a node reads it through the same function in its startup preflight and in each [file reload](./node-file-reload.md) | Two small files, read once for each resolver built and once for each file reload a node serves; a node builds one when it starts and serves one reload at a time |
 | The Rust client's backup download and restore upload, and the CLI's event printer | `task::spawn_blocking` | A client tool is not a node and has no executor | One rename of a written archive, one sequential read of an archive, and one printer thread for the life of the command |
 | The CLI's completion prompt | `task::block_in_place` | A client tool is not a node and has no executor; its line editor asks for completions synchronously on the thread that runs the CLI's main task, so the prompt waits there for the completion while the runtime's workers keep the session running | One completion at a time, only while the operator waits at the prompt; each page of suggestions ends by the client's retry deadline, and a repeated continuation ends the completion |
 | The benchmark driver and the scenario harness | `task::spawn_blocking` | A harness is not a node; it waits on brokers, databases, probe threads and the C binding from its own process | Each call's own timeout, or the probe or thread it joins |
@@ -663,10 +685,11 @@ bulk memory or an open bulk stream:
   snapshot's install opens the copy the transfer left in its store, taking its state-read share
   before it charges any section it reads. A checkpoint fetch that decodes its copy at once admits the
   whole payload before it opens the stream, and a receive into the store admits the one chunk it
-  holds before it opens its stream.
+  holds before it opens its stream. The receive gives that chunk's share back with its last write,
+  before its copy is synchronized or selected, which take a share of bulk memory of their own.
 - An operation that keeps memory across steps that take classes of their own keeps it in the class
-  it takes first. A state inspection keeps the census of a moving partition in state-read memory,
-  and admits it together with one share of that class for the steps that may need it
+  it takes first. The description of a relay keeps the census of its moving keys in state-read
+  memory, and admits it together with one share of that class for the steps that may need it
   (`Executor::allowance_of`), so no step waits for the class while the operation holds part of it.
 
 An operation that keeps memory of a class for as long as it runs, and learns only on the way that a
@@ -768,7 +791,8 @@ held for the job meanwhile. Every inferencer moves its branch's native session i
 runs its model behind the data-path semaphore this way; dropping the wait leaves the session
 installed and returns the charge. Shuttle checks a withdrawal racing the permit that frees to take
 the job: either the job runs, taking its state with it, or its state is the owner's again. Only a
-job that panicked, or one a stopping runtime abandoned, takes its state with it.
+job a stopping runtime abandoned takes its state with it, and a job's panic ends the process
+([Panics End The Process](./errors-and-diagnostics.md#panics-end-the-process)).
 
 The storage submission adapter and each job's invocation carry explicit dispatch contracts for
 the caller-owned synchronous callback. Its effects remain the caller's responsibility; the
@@ -778,9 +802,8 @@ callback.
 A caller withdrawing while its job still waits for the consensus lane removes that exact entry and
 immediately returns its memory charge. Once the worker takes the job, the job owns its charge until
 its callback exits and observes the caller's cancellation between bounded units. A detached storage
-submission returns only after the worker has taken its job. Each callback catches its own panic,
-returns `JobPanicked` to its caller, records its completed service and leaves successors runnable.
-The worker publishes its next selection or its idle transition before delivering the completed
+submission returns only after the worker has taken its job. A callback's panic ends the process
+before its caller hears of it, so no caller receives a panic as a job failure. The worker publishes its next selection or its idle transition before delivering the completed
 result. The lane's admission, completion, wait-time and work-time counters retain their meanings;
 work time measures callbacks, excluding dispatch and the wait for the worker. The lane also reports
 how many jobs wait for its worker: a job the free worker takes at once never counts, one that finds

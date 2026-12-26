@@ -14,10 +14,9 @@ use std::{
 };
 
 use meticulous::ResultExt as _;
-use nervix_connector::{DeadlineElapsed, TlsClientConfigError};
+use nervix_connector::{ClientConfigKey, DeadlineElapsed, TlsClientConfigError};
 use nervix_crypto_policy::{TlsCipherSuites, TlsKeyExchangeGroups};
 use nervix_dns::DnsLookupError;
-use nervix_models::DeadlineKey;
 use nervix_primitives::{
     net::TcpListener,
     sync::StdArc,
@@ -370,10 +369,11 @@ async fn cancelling_a_lookup_leaves_the_next_connection_a_new_answer() {
         .await
         .assured("the first lookup asks the authority");
         attempting.abort();
-        let Err(stopped) = attempting.await else {
-            panic!("the cancelled lookup stops");
-        };
-        assert!(stopped.is_cancelled());
+        assert_eq!(
+            attempting.await.err(),
+            Some(nervix_primitives::task::Cancelled),
+            "the cancelled lookup stops"
+        );
         fixture.answer(&name, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
         let stream = timeout(WITHIN, connect(&server, &fixture.dns, dialling))
             .await
@@ -641,7 +641,7 @@ async fn a_handshake_no_server_answers_ends_at_connect_timeout() {
         let elapsed = refused
             .downcast_ref::<DeadlineElapsed>()
             .unwrap_or_else(|| panic!("the elapsed deadline is the cause: {refused:?}"));
-        assert_eq!(elapsed.key, DeadlineKey::ConnectTimeout);
+        assert_eq!(elapsed.key, &ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(300));
         assert_eq!(elapsed.operation, "connecting to the Redis server");
     }

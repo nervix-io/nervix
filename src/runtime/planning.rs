@@ -5,10 +5,13 @@
 //! - **Depends on.** Decision-layer plans, vocabulary and node-local execution engines.
 //! - **Must not know.** Semantic Models, Plexus parsing or placement policy.
 
+use std::cell::Cell;
+
 use error_stack::ResultExt as _;
 use nervix_models::{ModelName, parse_duration_text};
 #[cfg(test)]
 use nervix_models::{ProcessorInputWhere, ProcessorInputs};
+use nervix_vm::{AssignmentTypes, FrontendError, FrontendErrorKind, FrontendResult, program::Span};
 
 use super::{branch_key::RelayPartitioning, *};
 
@@ -259,6 +262,59 @@ fn parse_max_time(
     })
 }
 
+/// The route keeps its schema for compilation and resolves it during lowering only when an
+/// assignment takes its conversion type from that schema.
+struct WindowOutputTypes<'a> {
+    relay: &'a RelayName,
+    schemas: &'a HashMap<RelayName, Arc<CompiledSchema>>,
+    resolved: Cell<Option<&'a CompiledSchema>>,
+}
+
+impl<'a> WindowOutputTypes<'a> {
+    fn resolve(&self) -> error_stack::Result<&'a CompiledSchema, ProcessorCompileError> {
+        if let Some(schema) = self.resolved.get() {
+            return Ok(schema);
+        }
+        let schema = CompiledWindowAggregateProgram::output_schema(self.relay, self.schemas)?;
+        self.resolved.set(Some(schema));
+        Ok(schema)
+    }
+
+    fn lower(
+        &self,
+        node: &ModelName,
+        construction: &RouteConstruction,
+    ) -> error_stack::Result<WindowAggregateProgram, PlanningError> {
+        match lower_window_assignments(construction, self) {
+            Ok(program) => Ok(program.inner),
+            Err(error) => {
+                let node = node.clone();
+                let route = self.relay.clone();
+                let context = if let Some(ProcessorCompileError::WindowOutputSchema { .. }) =
+                    error.downcast_ref::<ProcessorCompileError>()
+                {
+                    PlanningError::WindowOutputCompilation { node, route }
+                } else {
+                    PlanningError::InvalidWindowConstruction { node, route }
+                };
+                Err(error.change_context(context))
+            }
+        }
+    }
+}
+
+impl AssignmentTypes for WindowOutputTypes<'_> {
+    fn field_type(&self, field: &FieldName, span: Span) -> FrontendResult<arrow_schema::DataType> {
+        let schema = self.resolve().change_context_lazy(|| FrontendError {
+            span,
+            kind: FrontendErrorKind::DeclaredTypeUnavailable {
+                field: field.clone(),
+            },
+        })?;
+        schema.field_type(field, span)
+    }
+}
+
 fn materialize_nodes(
     nodes: &[ParametrizedProcessorSpec],
     relay_schemas: &HashMap<RelayName, Arc<CompiledSchema>>,
@@ -313,17 +369,22 @@ fn materialize_nodes(
                     }
                     // Lower each written route's construction into its own aggregate program.
                     // Written route order is the order every later step counts in.
+                    struct LoweredWindowRoute<'a> {
+                        output: WindowOutputTypes<'a>,
+                        aggregate: WindowAggregateProgram,
+                    }
                     let mut route_aggregates = Vec::with_capacity(output_routes.routes.len());
                     for output in output_routes.outputs() {
-                        let lowered =
-                            lower_window_assignments(&output.construction).map_err(|reason| {
-                                Report::new(PlanningError::InvalidWindowConstruction {
-                                    node: node.processor.clone(),
-                                    route: output.relay.clone(),
-                                })
-                                .attach_printable(reason)
-                            })?;
-                        route_aggregates.push(lowered.inner);
+                        let types = WindowOutputTypes {
+                            relay: &output.relay,
+                            schemas: relay_schemas,
+                            resolved: Cell::new(None),
+                        };
+                        let aggregate = types.lower(&node.processor, &output.construction)?;
+                        route_aggregates.push(LoweredWindowRoute {
+                            output: types,
+                            aggregate,
+                        });
                     }
 
                     // Compile the routes in that same order. Each route's demands land in the
@@ -331,12 +392,20 @@ fn materialize_nodes(
                     // so a route's offset is the number of demands those routes already claimed.
                     let mut compiled_aggregates = Vec::with_capacity(route_aggregates.len());
                     let mut demand_offset = 0;
-                    for (output, route_aggregate) in output_routes.outputs().zip(&route_aggregates)
-                    {
-                        let compiled = CompiledWindowAggregateProgram::compile(
-                            route_aggregate,
+                    for route in &route_aggregates {
+                        let compilation_failure = || PlanningError::WindowOutputCompilation {
+                            node: node.processor.clone(),
+                            route: route.output.relay.clone(),
+                        };
+                        let output_schema = route
+                            .output
+                            .resolve()
+                            .change_context_lazy(compilation_failure)?;
+                        let compiled = CompiledWindowAggregateProgram::compile_for_output(
+                            &route.aggregate,
                             &node.input_relays,
-                            &output.relay,
+                            route.output.relay,
+                            output_schema,
                             relay_schemas,
                             udfs,
                             nervix_vm::CompileOptions {
@@ -345,14 +414,9 @@ fn materialize_nodes(
                                 ..nervix_vm::CompileOptions::default()
                             },
                         )
-                        .map_err(|reason| {
-                            reason.change_context(PlanningError::WindowOutputCompilation {
-                                node: node.processor.clone(),
-                                route: output.relay.clone(),
-                            })
-                        })?;
+                        .change_context_lazy(compilation_failure)?;
                         compiled_aggregates.push(compiled.with_demand_offset(demand_offset));
-                        demand_offset += route_aggregate.demands().len();
+                        demand_offset += route.aggregate.demands().len();
                     }
 
                     // Every input relay shares the schema each route above compiled against. A
@@ -366,8 +430,9 @@ fn materialize_nodes(
 
                     // The shared accumulator plan the branch-local window state is built from,
                     // whose demands follow the same written route order as the offsets above.
-                    let aggregate =
-                        WindowAggregateProgram::combine_route_programs(&route_aggregates);
+                    let aggregate = WindowAggregateProgram::combine_route_programs(
+                        route_aggregates.iter().map(|route| &route.aggregate),
+                    );
 
                     // Compilation is done, so the compiled programs now own the assignments and
                     // the materialized routes keep only their relay, flush, and error contracts.
@@ -431,23 +496,41 @@ fn materialize_nodes(
                     output_routes,
                     order_by,
                     max_time,
-                } => RelayProcessorOperationTemplate::Reorderer {
-                    output_routes: materialize_outputs(
-                        node.kind,
-                        &node.processor,
-                        output_routes,
-                        FlushPolicyRequirement::Required,
-                        immediate_minimum,
-                    )?,
-                    order_by: order_by.clone(),
-                    max_time: parse_max_time(node.kind, &node.processor, max_time)?,
-                    compiled_program: None,
-                },
+                } => {
+                    // Every input relay has this schema, so the rows a branch holds and the copy
+                    // it keeps of them do.
+                    let input_relay = node.input_relays.first().ok_or_else(|| {
+                        Report::new(PlanningError::MissingInputRelay {
+                            kind: node.kind,
+                            node: node.processor.clone(),
+                        })
+                    })?;
+                    let input_schema = relay_schemas.get(input_relay).ok_or_else(|| {
+                        Report::new(PlanningError::MissingInputSchema {
+                            kind: node.kind,
+                            node: node.processor.clone(),
+                            relay: input_relay.clone(),
+                        })
+                    })?;
+                    RelayProcessorOperationTemplate::Reorderer {
+                        output_routes: materialize_outputs(
+                            node.kind,
+                            &node.processor,
+                            output_routes,
+                            FlushPolicyRequirement::Required,
+                            immediate_minimum,
+                        )?,
+                        order_by: order_by.clone(),
+                        held_schemas: Arc::new(HeldRowSchemas::new(input_schema.clone(), order_by)),
+                        max_time: parse_max_time(node.kind, &node.processor, max_time)?,
+                        compiled_program: None,
+                    }
+                }
                 ParametrizedProcessorOperationSpec::Correlator {
                     output_routes,
                     left_relays,
                     right_relays,
-                    correlate_where,
+                    correlate_by,
                     match_policy,
                     max_time,
                     timeout_policy,
@@ -461,11 +544,11 @@ fn materialize_nodes(
                     )?,
                     left_relays: left_relays.clone(),
                     right_relays: right_relays.clone(),
-                    correlate_where: correlate_where.clone(),
+                    correlate_by: correlate_by.clone(),
                     match_policy: *match_policy,
                     max_time: parse_max_time(node.kind, &node.processor, max_time)?,
                     timeout_policy: timeout_policy.clone(),
-                    compiled_where_program: None,
+                    compiled_key_programs: None,
                     compiled_output_programs: (0..output_routes.routes.len())
                         .map(|_| None)
                         .collect(),
@@ -935,9 +1018,8 @@ fn bind_processor_template_programs(
                 *compiled_key_program = Some(
                     compile_deduplicator_key_program(
                         &processor.processor,
-                        &processor.input_relays,
                         deduplicate_on,
-                        primary_schema.arrow_schema(),
+                        primary_schema,
                         udfs,
                         vm_settings,
                     )
@@ -966,9 +1048,8 @@ fn bind_processor_template_programs(
                 *compiled_program = Some(
                     compile_reorderer_program(
                         &processor.processor,
-                        &processor.input_relays,
                         order_by,
-                        primary_schema.arrow_schema(),
+                        primary_schema,
                         udfs,
                         vm_settings,
                     )
@@ -1027,13 +1108,20 @@ fn bind_processor_template_programs(
                 output_routes,
                 inputs,
                 output_schema,
+                state,
                 ..
             } => {
                 let tensors = InferencerFilterMapTensors { output_schema };
                 let source_sensitivity = primary_schema.vm_sensitivity();
-                let sensitive = inputs.iter().any(|input| {
-                    expression_reads_sensitive_source(&input.expression, &source_sensitivity)
-                });
+                // A model output derives from every value the model reads, a carried state field
+                // declared sensitive included.
+                let sensitive = state
+                    .iter()
+                    .flat_map(|state| &state.bindings)
+                    .any(|binding| binding.sensitive)
+                    || inputs.iter().any(|input| {
+                        expression_reads_sensitive_source(&input.expression, &source_sensitivity)
+                    });
                 let generated_sensitivity = nervix_vm::SchemaSensitivity::from_sensitive_fields(
                     output_schema
                         .iter()
@@ -1078,8 +1166,8 @@ fn bind_processor_template_programs(
                 output_routes,
                 left_relays,
                 right_relays,
-                correlate_where,
-                compiled_where_program,
+                correlate_by,
+                compiled_key_programs,
                 compiled_output_programs,
                 ..
             } => {
@@ -1109,21 +1197,14 @@ fn bind_processor_template_programs(
                         relay: right_relay.clone(),
                     })
                 })?;
-                *compiled_where_program = Some(
-                    compile_correlator_where_program(
+                *compiled_key_programs = Some(
+                    compile_correlator_key_programs(
                         &processor.processor,
-                        correlate_where,
-                        left_relays,
-                        left_schema.arrow_schema(),
-                        right_relays,
-                        right_schema.arrow_schema(),
-                        runtime_udf_compile_options(
-                            udfs,
-                            VmCompileOptions {
-                                settings: vm_settings,
-                                ..VmCompileOptions::default()
-                            },
-                        ),
+                        correlate_by,
+                        left_schema,
+                        right_schema,
+                        udfs,
+                        vm_settings,
                     )
                     .change_context_lazy(compilation_error)?,
                 );

@@ -147,7 +147,8 @@ impl ConnectionFailureReason {
             | TransportError::Http(_)
             | TransportError::DeadlinePassed { .. }
             | TransportError::PeerProcessChanged { .. }
-            | TransportError::Closed(_) => Self::Setup,
+            | TransportError::Closed(_)
+            | TransportError::JointStreamEnded => Self::Setup,
             TransportError::RelayAckTiming
             | TransportError::Settings
             | TransportError::InvalidConnectionSlot { .. }
@@ -169,8 +170,9 @@ impl ConnectionFailureReason {
             TransportError::Http2StreamCapacity { .. }
             | TransportError::PoolExhausted
             | TransportError::RelayBoundsRefused(_)
+            | TransportError::RelayRowDescriptions { .. }
             | TransportError::BulkReceiveWindowRefused { .. } => Self::Capacity,
-            TransportError::ShuttingDown => Self::Closed,
+            TransportError::ShuttingDown | TransportError::Undeliverable { .. } => Self::Closed,
             TransportError::RefusedByPeer { .. } | TransportError::IncompatiblePeer { .. } => {
                 Self::Prerequisite
             }
@@ -199,6 +201,7 @@ impl StreamResetReason {
             | TransportError::PayloadTooLarge { .. }
             | TransportError::BulkReceiveWindowRefused { .. }
             | TransportError::RelayBoundsRefused(_)
+            | TransportError::RelayRowDescriptions { .. }
             | TransportError::RelayGrant(_) => Self::Capacity,
             TransportError::RelayGrantRefused(refusal) => {
                 if refusal.is_capacity() {
@@ -207,7 +210,12 @@ impl StreamResetReason {
                     Self::Peer
                 }
             }
-            TransportError::ShuttingDown => Self::Shutdown,
+            TransportError::ShuttingDown
+            | TransportError::Undeliverable {
+                end: crate::RetryEnd::TransportStopped,
+                ..
+            } => Self::Shutdown,
+            TransportError::Undeliverable { .. } => Self::Peer,
             TransportError::RelayAckTiming
             | TransportError::Encode(_)
             | TransportError::Decode(_)
@@ -222,6 +230,7 @@ impl StreamResetReason {
             | TransportError::Tls(_)
             | TransportError::Http2(_)
             | TransportError::Closed(_)
+            | TransportError::JointStreamEnded
             | TransportError::PeerProcessChanged { .. }
             | TransportError::Resolution { .. }
             | TransportError::RemoteRejected { .. }

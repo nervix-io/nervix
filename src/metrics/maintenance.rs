@@ -18,18 +18,24 @@ use prometheus::{IntCounterVec, Opts, Registry};
 pub(crate) enum MaintenanceLoop {
     /// Leadership, registry synchronization, resumption, recovery and expiry.
     Leader,
+    /// Reconciliation of the live admission candidates with Raft membership.
+    Membership,
     /// Release of retained archives and backup stages.
     ArchiveRetention,
     /// Restore staging reclamation.
     RestoreStaging,
+    /// Installation of the committed runtime state on this node.
+    RuntimeInstallation,
 }
 
 impl MaintenanceLoop {
     fn as_str(self) -> &'static str {
         match self {
             Self::Leader => "leader",
+            Self::Membership => "membership",
             Self::ArchiveRetention => "archive_retention",
             Self::RestoreStaging => "restore_staging",
+            Self::RuntimeInstallation => "runtime_installation",
         }
     }
 }
@@ -55,8 +61,10 @@ impl MaintenanceMetrics {
             .assured("maintenance metrics are registered once with a distinct fixed name");
         for maintenance in [
             MaintenanceLoop::Leader,
+            MaintenanceLoop::Membership,
             MaintenanceLoop::ArchiveRetention,
             MaintenanceLoop::RestoreStaging,
+            MaintenanceLoop::RuntimeInstallation,
         ] {
             // Every loop's series exists from startup, so a loop that never ran reports zero.
             passes.with_label_values(&[maintenance.as_str()]).reset();

@@ -109,8 +109,8 @@ sampled again.
 5. Every node applies the resulting control-plane revision to its local domain-clock lifecycle
    before materializing executable work from that revision.
 6. The selected authority produces progress once its own node has installed the mapping and
-   authority fence. It delivers progress to each live peer after that peer attaches with its
-   installed domain-clock revision; neither waits for graph activation.
+   authority fence. It delivers progress to each peer that attached with its installed
+   domain-clock revision; neither waits for graph activation.
 
 The mapping is therefore available before a graph task can bind its clock. A node joining later
 installs the existing mapping, logical origin, rate, generation, and authority fence. Its join time
@@ -127,8 +127,10 @@ under a later generation, both as `domain stopped`; a producer never carries bat
 generation into the next.
 
 The internal pause used while altering a running model does not establish a generation. It keeps
-the mapping and authority active while ingestion and generators are withheld, so logical time and
-already-armed deadlines continue through the quiesce cycle.
+the mapping and authority active while new intake and generators are withheld, so logical time and
+already-armed deadlines continue through the quiesce cycle. Work an ingestor took in before its
+quiesce engaged takes its ingestion time from that running mapping as it reaches the graph; the
+clock never refuses it.
 
 ## Authority Selection And Reconciliation
 
@@ -138,7 +140,10 @@ available node incarnations and current Raft voters. Effective availability reta
 incarnation through a gossip loss while its latest application-health observation remains within
 the node-unavailability interval and has not marked it unavailable. If that observation becomes
 stale, the node follows gossip's liveness verdict. Duplicate observations for one node name
-collapse to the newest incarnation.
+collapse to the newest incarnation. A candidate that
+[runs no graph](control-plane.md#a-node-that-runs-no-graph) holds no domain whose clock it could
+produce, so it is left out while another candidate runs graphs, and the leader reconciles again when
+a node starts or stops running none.
 
 Changing the committed node-unavailability interval wakes existing authority-reconciliation and
 clock-installation waits. They reevaluate availability and their next health transition using the
@@ -159,12 +164,15 @@ node incarnation causes the leader to select and commit another eligible incarna
 eligible, the authority becomes unassigned and the paced clock is unavailable for execution until
 an owner is committed again; the mapping itself remains replicated.
 
-A reconciliation proposal that does not commit is proposed again 200 milliseconds later, for as
-long as the node remains leader, without waiting for another change in domain state, Raft topology
-or availability. A newly elected leader refuses writes until a quorum acknowledges its leadership,
-so the first proposal it makes on taking over can be refused. When the lost authority also held
-consensus leadership, the survivors first elect a leader, and that leader's reconciliation commits
-the replacement on a later attempt rather than when some unrelated state next changes.
+A reconciliation proposal that Raft refuses is proposed again when what refused it changes, never
+on a timer. A leader whose lease is unconfirmed proposes again once a majority confirms its lease
+in the same term. A leader that loses its term leaves the move to the node that leads next. A full
+log waits for the store to reclaim room, and a domain held for a mutation waits for the hold's
+release. A newly elected leader refuses writes until a quorum acknowledges its leadership, so the
+first proposal it makes on taking over can be refused, and it proposes again once its lease is
+confirmed. When the lost authority also held consensus leadership, the survivors first elect a
+leader, and that leader's reconciliation commits the replacement once it can write rather than
+when some unrelated state next changes.
 
 Application-health probes finish their bounded attempts despite concurrent gossip updates. This
 allows continuous failures to exclude a stopped authority even after its advertised endpoint has
@@ -231,7 +239,10 @@ it holds, authority fence included, matches a committed runtime revision. The re
 receiver's full process identity, the domain, the installed revision and the authority fence it
 addressed. It uses the installed-clock phase of the node's
 [application progress](./interconnect.md#application-progress). A newer installed revision replaces
-the attachment, and an authority reassignment causes a fresh attachment to the new authority.
+the attachment, and an authority reassignment causes a fresh attachment to the new authority. The
+receiver sends each request once. A request that fails on the way is sent again as soon as a
+connection to the authority can carry it ([Sending A Request
+Again](./interconnect.md#sending-a-request-again)); no timer sends it again.
 
 Node-to-node attachments establish delivery from an authority to a receiver's installed clock.
 [Session attachments](./client-session-protocol.md#domain-clock-attachment) expose that local clock
@@ -243,35 +254,59 @@ Attachment follows clock installation, ahead of graph preparation and activation
 graph installation waits on a departed node therefore still receives progress. A lifecycle change
 that only graph installation installs, such as a new generation of another domain, holds the
 installed-clock phase until graph installation installs it. An authority starts with no remote
-targets and accepts only authenticated live incarnations addressing its exact generation and
-authority fence, at its required installed revision or later. A late attachment cannot replace a
-newer revision of the same receiver incarnation. A replacement incarnation must meet the authority's
-minimum installed revision and inherits no progress from its predecessor. Replacing an attachment
-cancels its preceding delivery lifetime before publishing the replacement. Duplicate requests for
-the same attachment are idempotent.
+targets and accepts only the authenticated node a request names, addressing its exact generation
+and authority fence, at its required installed revision or later. The request's own connection
+proves that the receiver's process runs: the authority keeps the process epoch of that connection
+with the attachment and reads no gossip or availability view to accept it. A late attachment
+cannot replace a newer revision of the same receiver incarnation. A replacement incarnation must
+meet the authority's minimum installed revision and inherits no progress from its predecessor.
+Replacing an attachment cancels its preceding delivery lifetime before publishing the replacement.
+Duplicate requests for the same attachment are idempotent.
 
-The producer registers the attachment version before reading availability and membership. If a
-handler accepts an attachment during those reads, the producer leaves the targets unchanged and
-uses the retained notification to refresh its snapshots. A preceding snapshot cannot discard the
-new attachment, and a handler holding an earlier availability view cannot replace a newer accepted
-receiver incarnation.
+A receiver can install a committed revision before its authority does: both apply the same log,
+each at its own pace. An authority can also install a revision before it runs a clock that
+revision commits to it, while its runtime has not installed the domain's assignment yet or a
+retiring producer of the domain still runs. When a request names a revision newer than the one the
+authority last installed its clocks for, or addresses a clock committed to the authority that it
+does not run yet, and the authority holds no clock at the addressed fence, the authority answers
+`Registered` at once and keeps the request, at most one per receiver node and domain, a newer
+request of the node replacing it. When the authority installs that revision or a later one, it
+accepts each kept request its installed clock matches, as it would have accepted the request then,
+keeps those that address a clock it still waits to run, and drops the rest; the receiver's first
+tick is its confirmation. A dropped request needs no answer, because the receiver's request changes
+with every revision it installs and goes again. A kept request holds no exchange and no progress
+slot. A request the authority can never accept is answered at once: a foreign target, an authority
+or fence the authority has moved past, a newer run of the receiver already attached or kept, or an
+installed revision older than the authority requires.
+
+The producer registers the attachment version before reading membership and the interconnect's
+runs. If a handler accepts an attachment during those reads, the producer leaves the targets
+unchanged and uses the retained notification to refresh its snapshots. A preceding snapshot cannot
+discard the new attachment, and a handler cannot replace a newer accepted receiver incarnation.
 
 An accepted duplicate overlapping that snapshot read invalidates it once, while retaining the exact
 attachment and cancellation lifetime. Further duplicates before the refresh and duplicates outside
 the read publish no notification. Preparing the read marks its version seen and its phase under one
 existing value guard; it adds no receiver allocation or lock acquisition.
 
-Delivery targets are accepted attachments intersected with effective availability. Departure stops
-their delivery tasks. An unavailable committed member can retain its attachment metadata, with no
-delivery task or pending report, so the same incarnation resumes with the newest frontier when it
-becomes available again. Metadata is bounded by current members and live joiners, with one
-incarnation per node name; a replacement incarnation must attach for itself. Removing a domain or
-changing its authority fence ends every attachment for the preceding fence.
+Every accepted attachment has one delivery task. Only the interconnect and membership end an
+attachment, never gossip: another run of the receiver's node connecting replaces it, and so does
+membership no longer listing the node while no run of it is connected. The transport can also take
+a receiver out of its live membership while its clock attachment still exists. If a send ends for
+that reason, the producer waits for the receiver to return and sends its newest pending tick as
+soon as it can reach that process, under the same process fence, even if the clock has not
+published again. A send that ends because another run of the node connected ends the delivery, and
+the producer's next observation ends the attachment. Replacing the attachment or shutting down
+cancels each wait. Metadata is bounded by current members and connected joiners, with one
+incarnation per node name, and kept requests by the same bound for each domain; a replacement
+incarnation must attach for itself. Removing a domain or changing its authority fence ends every
+attachment for the preceding fence.
 
-Each attachment or progress attempt has a two-second physical deadline. Failure waits on a
-200-millisecond physical backoff; attachment retries its current request and delivery retries the
-newest report. Replacement and terminal shutdown cancel the corresponding in-flight request and
-backoff. Gossip carries membership and availability observations; clock installation reaches the
+Neither an attachment nor a progress request has a deadline of its own: each waits for its answer
+for as long as its peer and the connection to it live. One that fails on the way is sent again when
+a connection can carry it, or after the interconnect's retry back-off while the connection that
+carried the failure stays; the attachment sends its current request and delivery the newest report.
+Replacement and terminal shutdown cancel the corresponding request. Clock installation reaches the
 authority through attachment.
 
 A process stop request does not cancel clock authority reconciliation, progress production,
@@ -307,13 +342,14 @@ handles bound to its domain and lifecycle generation. Control-plane synchronizat
 installation change into that allocation by atomically replacing the complete installation, then
 notifies logical waiters. This makes a lifecycle change visible to every existing handle and gives
 logical waiters one notification source to observe. The same immutable publication contains its
-pause state, lifecycle generation and last start point. Ingest groups read pause/admission and time
-from one publication. Kafka domain-offset polls and filtered subscriptions retain the lifecycle
-allocation; a subscription reads its current installed generation even when it opened before
-START. Generators, processors and materialized relay tasks retain their generation-bound clock. These
-reads do not resolve the runtime's domain or execution registry again. A paused paced domain keeps
-its installed mapping while publishing pause, and a later generation still invalidates a clock
-bound to its predecessor.
+pause state, lifecycle generation and last start point, and whether this node has begun to capture
+the paused domain for a backup. Ingest groups read admission and time from one publication, and a
+pause refuses neither: each ingestor's quiesce holds its new intake. Kafka domain-offset polls and
+filtered subscriptions retain the lifecycle allocation; a subscription reads its current installed
+generation even when it opened before START. Generators, processors and materialized relay tasks
+retain their generation-bound clock. These reads do not resolve the runtime's domain or execution
+registry again. A paused paced domain keeps its installed mapping while publishing pause, and a later
+generation still invalidates a clock bound to its predecessor.
 
 Kafka domain offsets retain the generation in which an explicit start was applied. Resuming an
 instance in that generation uses its recorded positions; a partition without one uses the original
@@ -322,8 +358,14 @@ state travels with native checkpoints and backups, independently of clock author
 [Kafka ingestion](./ingestors.md#kafka) owns its acknowledgement and recovery contract.
 
 A pause-only publication does not notify installation observers when it keeps the installed
-mapping unchanged; intake sees pause through the lifecycle publication while execution keeps its
-existing logical waiters and mapping.
+mapping unchanged; generators see pause through the lifecycle publication, and ingestors through
+their quiesce, while execution keeps its existing logical waiters and mapping.
+
+The mark of a backup's capture can be set only on a paused publication, and every other replacement
+keeps it as long as the pause state, the generation and the start point stay the same. So it ends
+with the pause. Its end has a notification of its own, for the units that [keep forgets
+back](./data-plane-concurrency.md#a-quiesced-backup-keeps-the-forgets-back) during the capture. The
+logical waiters and the installation observers are not woken by the mark or by its end.
 
 The local installation states have explicit meanings:
 
@@ -610,6 +652,14 @@ connector boundary. An Iceberg emitter's `COMMIT EACH` is not measured from that
 the host reads a fresh snapshot at the first cadence check after a flush stages rows and arms the
 commit's logical deadline from it, and a retry or drain forces the commit without a clock read.
 
+An emitter that cannot read its domain's clock for the deadline of its flush or commit cadence,
+as when the clock's authority is unassigned or its generation ended under the emitter, holds its
+buffered and staged rows unpublished: a logical cadence has no wall-clock fallback. It waits for the
+clock to change in the same wait that serves its commands, stop and force flush, takes no new input
+meanwhile and releases no collected input, and keeps the acknowledgements it holds alive on its
+keepalive beat. A change of the clock wakes it, and it evaluates its cadence again at once; the beat
+keeps acknowledgements alive and reads no clock.
+
 Emitter branch activity is measured at input acceptance in the domain's coordinate. TTL expiry is
 checked by physical maintenance against domain time, independently for each source's held
 branches. A wait for required materialized state belongs to that held work, so its branch outlives
@@ -708,8 +758,8 @@ The monotonic timer is an implementation mechanism for waiting; the due predicat
 domain's logical coordinate. Lifecycle changes are checked after every wake. Cancellation is a
 separate typed outcome rather than a clock read.
 
-Reset coordination and its initial checkpoint wait on the physical, monotonic clock, with no
-deadline of their own. They do not wait for, pause, or re-anchor logical time. A reset that fails before generation
+Reset coordination waits on the physical, monotonic clock, with no deadline of its own. It does not
+wait for, pause, or re-anchor logical time. A reset that fails before generation
 publication restores the old branch with its existing logical deadlines. After generation
 publication, recovery completes the fresh lifetime and never recreates the old instance or its
 timers.
@@ -895,9 +945,11 @@ A clock-progress delivery that fails on the way is sent again with the newest pr
 as a connection to its receiver can carry it, or after the interconnect's retry back-off, 200ms at
 first and doubling to 5s by default, while the connection that carried the failure stays. The end
 of the receiver's run ends it ([Sending A Request
-Again](./interconnect.md#sending-a-request-again)). A receiver sends its attachment again every
-`--control-plane-domain-clock-progress-retry-interval`, 200ms by default. Moving a clock
-authority follows cluster events. If the leader has lost contact with too many voters to
+Again](./interconnect.md#sending-a-request-again)). A receiver's attachment that fails on the way
+is sent again the same way. If the authority becomes temporarily unreachable before it answers,
+the receiver waits for it to return as long as its installed clock still names that authority. The
+authority keeps a request it registers early until it can settle it. Moving a clock authority
+follows cluster events. If the leader has lost contact with too many voters to
 record a move, it waits for enough voters to answer again. If the consensus log is full, it
 waits for the store to reclaim room. A domain change in progress can also hold the clock
 move until it releases the domain. Each wake starts a fresh check of the committed clock

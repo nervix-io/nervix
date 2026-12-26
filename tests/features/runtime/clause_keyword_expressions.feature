@@ -16,6 +16,7 @@ Feature: Clause keywords written inside expressions
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA reading ( id I64, name STRING, readings <readings_type> );
+      CREATE SCHEMA suffix_key ( id I64, suffix STRING );
       CREATE RELAY sensors SCHEMA reading UNPARAMETRIZED;
       CREATE RELAY labels SCHEMA reading UNPARAMETRIZED;
       CREATE RELAY peaks SCHEMA reading UNPARAMETRIZED;
@@ -27,7 +28,9 @@ Feature: Clause keywords written inside expressions
       CREATE CORRELATOR suffix_matches
         LEFT FROM sensors WHERE (right(left.name, 2) = 'ab')
         RIGHT FROM labels
-        CORRELATE WHERE left.id = right.id
+        CORRELATE BY SCHEMA suffix_key
+          LEFT INHERIT id SET suffix = right(left.name, 2)
+          RIGHT INHERIT id SET suffix = right(right.name, 2)
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
@@ -56,7 +59,9 @@ Feature: Clause keywords written inside expressions
         LEFT FROM sensors WHERE right(left.name, 2) = 'ab'
         RIGHT FROM labels
         ATTACHED
-        CORRELATE WHERE left.id = right.id
+        CORRELATE BY SCHEMA suffix_key
+          LEFT INHERIT id SET suffix = right(left.name, 2)
+          RIGHT INHERIT id SET suffix = right(right.name, 2)
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
@@ -82,7 +87,9 @@ Feature: Clause keywords written inside expressions
         LEFT FROM sensors WHERE right(left.name, 2) = 'ab'
         RIGHT FROM labels
         ATTACHED
-        CORRELATE WHERE left.id = right.id
+        CORRELATE BY SCHEMA suffix_key
+          LEFT INHERIT id SET suffix = right(left.name, 2)
+          RIGHT INHERIT id SET suffix = right(right.name, 2)
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
@@ -124,15 +131,18 @@ Feature: Clause keywords written inside expressions
         FILTER WHERE max(input.readings) > 10
         UNPARAMETRIZED
         TO peaks INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SCHEMA peak_key (peak I64);
       CREATE DEDUPLICATOR distinct_peaks
         FROM sensors
-        DEDUPLICATE ON coalesce(max(input.readings), 0)
+        DEDUPLICATE ON SCHEMA peak_key
+        SET peak = coalesce(max(input.readings), 0)
         MAX TIME 10m
         UNPARAMETRIZED
         TO distinct_readings INHERIT ALL FLUSH IMMEDIATE;
       CREATE REORDERER peaks_in_order
         FROM sensors
-        BY coalesce(max(input.readings), 0)
+        BY SCHEMA peak_key
+        SET peak = coalesce(max(input.readings), 0)
         MAX TIME 10s
         UNPARAMETRIZED
         TO ordered_readings INHERIT ALL FLUSH IMMEDIATE;
@@ -143,7 +153,8 @@ Feature: Clause keywords written inside expressions
       CREATE DEDUPLICATOR distinct_peaks
         FROM sensors
         ATTACHED
-        DEDUPLICATE ON coalesce(max(input.readings), 0)
+        DEDUPLICATE ON SCHEMA peak_key
+        SET peak = coalesce(max(input.readings), 0)
         MAX TIME 10m
         UNPARAMETRIZED
         TO distinct_readings
@@ -159,7 +170,8 @@ Feature: Clause keywords written inside expressions
       CREATE REORDERER peaks_in_order
         FROM sensors
         ATTACHED
-        BY coalesce(max(input.readings), 0)
+        BY SCHEMA peak_key
+        SET peak = coalesce(max(input.readings), 0)
         MAX TIME 10s
         UNPARAMETRIZED
         TO ordered_readings

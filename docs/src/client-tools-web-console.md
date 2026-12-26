@@ -24,7 +24,9 @@ To serve HTTPS, configure `--web-console-https-listen-addr`, `--web-console-tls-
 `--web-console-tls-key`. Set `--web-console-advertise-addr` to the client-reachable HTTPS host and
 port on each node; leader redirects then advertise HTTPS and the console reconnects over `wss`.
 Without an explicit advertise address, the HTTPS listen address is used. The certificate must be
-trusted by the browser and cover that host. It is loaded at startup, so restart after rotation.
+trusted by the browser and cover that host. After replacing its files, send the node SIGHUP: it
+[reloads its files](node-file-reload.md) and serves the new certificate to every
+later connection, without a restart.
 These options configure the console independently of the native session listener's TLS options.
 
 Opening the console on a follower works when the leader advertises a browser-reachable console
@@ -37,18 +39,22 @@ connected to leader 'node-2'
 The console reports the leader each time its session connects, so the notice appears again when
 the session reconnects: after a lost connection, after a reply that breaks the session contract, or
 after a leader change. During a leader change the node that led keeps the console's session open
-until it knows which node won, then sends the console straight there. A reconnect keeps the session's place: the console connects again where the
-redirect took it, selects its domain, attaches its clock, restores its subscription tabs and
-attaches its transaction again, and then sends its pending commands under their execution
-references.
+until it knows which node won, then sends the console straight there, and the console goes at once.
+A reconnect restores the selected domain, its clock, and the subscriptions the server had
+acknowledged. It then attaches any open transaction before repeating pending commands under their
+original execution references, all but an [`UPDATE ... STATE`](#the-plexus-repl) that was already sent.
+A tab can end during restoration if the new session finds that its relay was removed or changed.
+[Subscribing To A Relay](#subscribing-to-a-relay) describes what the tab shows.
 
 The browser page stays at the URL you opened, while its session and upload requests follow the
 leader's advertised console URL. Later reconnects keep using that destination until another
-redirect changes it. If the redirect has no leader console URL, the console prints a topology
-notice and retries its current destination. It reports the same reason once while it retries and
-prints another notice if the reason changes. Once the console reports a successful connection, a
-later interruption can show the same notice again. Configure each node's advertised console address
-so the browser can reach it after a leadership change.
+redirect changes it. While the node it reached knows no leader, or does not know the leader's console
+URL yet, the console stays connected there and holds what needs the leader until the node names one.
+It prints a topology notice when its session opens without a leader, and when a command you submit has
+to wait for one. It reports the same reason once and prints another notice if the reason changes. Once
+the console reports a successful connection, a later interruption can show the same notice again.
+Configure each node's advertised console address so the browser can reach it after a leadership
+change.
 
 ### How The Console Paces Itself
 
@@ -62,11 +68,35 @@ opening it uses each value's declared default.
 - A lost connection is opened again after `--web-console-retry-backoff`, 250 milliseconds by
   default, and each further failed attempt doubles the wait up to `--web-console-retry-max-backoff`,
   five seconds by default. A connection that opened starts that sequence again.
+- A redirect to the leader's console is followed at once. One that leads back to a console the
+  session already reached since it was last served or last waited takes that wait first, so two nodes
+  that disagree about the leader for a moment cannot send the console back and forth without a pause.
 - When a connection fails before it opens, the console asks `GET /console/auth` whether the
   credentials are still accepted, and waits `--web-console-connect-timeout`, three seconds by
   default, for the answer. A slow or failed answer keeps the credentials for the next attempt.
 - The REPL asks for completions once typing pauses for 50 milliseconds, so a burst of keystrokes
   sends one request.
+
+### What Ends The Console's Waits
+
+The console waits for an event wherever something can tell it that the wait is over. A pause of its
+own remains only where nothing can:
+
+| What waits | What ends the wait |
+| --- | --- |
+| The session, while no credentials are accepted | You sign in. |
+| A session whose connection was lost, or whose page cannot read its own address yet | A pause of the retry backoff: neither a node that does not answer nor the browser announces anything. |
+| A command, an inspection or the session's transaction, while no leader is known | The node says that it leads now, or redirects the console to the leader. |
+| A command whose outcome is unknown, or whose leader may not have confirmed its lease | The same events, the end of the connection, or a pause of the retry backoff: nothing announces that the outcome was recorded or the lease confirmed. |
+| A resource upload the server could not decide as the leader | The session names a leader, or, while it knows of one, a pause of the retry backoff. |
+| A restore or a download that was answered without a leader | The session names a leader, or, while it knows of one, the restoration backoff. It ends with the restore's retry validity or the archive's retention. |
+| A restore that is still applying, a transfer whose connection failed, or a download whose archive's node has no known console address | The restoration backoff, or the session naming a leader, whichever comes first. |
+| A subscription tab whose restoration was refused | What its refusal names: the server's announcement that it can be opened, the end of the session's transaction, or a pause of the restoration backoff when nothing announces the cause. |
+| A restore whose connection is full | The console looks again every 10 milliseconds: the browser reports the queued bytes only when asked. |
+
+The clock, the reconnect countdown of a graph node and the feed's `STALE` label are redrawn on timers
+because time itself changes what they show. A page whose tabs, commands and transfers wait for nothing
+runs no timer for them.
 
 ## Signing In
 
@@ -237,13 +267,18 @@ identity and completion continue to be owned by the upload workflow.
 The **Create** menu also opens forms for internal schemas, JSON/CBOR/AVRO wire schemas, and named
 parametrizers. Schema fields are added in declaration order and can be moved or removed. An internal
 field selects its exact scalar type, then may wrap it in any sequence of variable vectors and
-fixed arrays; each fixed array needs a positive length. Optional and sensitive flags are separate
+fixed arrays; each fixed array needs a positive length. Choosing `DECIMAL` asks for its precision and
+scale, and the form is refused until both are within
+[their bounds](schemas-and-codecs.md#decimals). Optional and sensitive flags are separate
 controls. Wire fields select the types of their chosen format and an explicit `STRICT` or `LOOSE`
-mode. JSON offers `string`, `number`, `integer`, `boolean`, and `array`; CBOR offers `integer`,
-`float`, `boolean`, `text`, `bytes`, and `array`, with native byte strings for `bytes`. AVRO offers
-the item types `boolean`, `int`, `long`, `float`, `double`, `string`, and `bytes`, and wraps the
-picked item type in one array per added layer, building `array<item>` the way an internal field
-builds vectors and fixed arrays; a layer can be removed again. Codec field encoding controls
+mode. JSON offers `string`, `number`, `integer`, `boolean`, and `array`. Choose `number` for
+a decimal field and `array` for a list of decimals. The internal field sets the precision and
+scale. CBOR offers `integer`,
+`float`, `boolean`, `text`, `bytes`, `decimal`, and `array`. Its `decimal` choice uses the native
+decimal fraction. AVRO offers the item types `boolean`, `int`, `long`, `float`, `double`,
+`string`, `bytes`, and `decimal`. AVRO decimal fields take precision and scale in the same bounds
+as internal decimal fields. The form wraps the chosen item type in an `array<item>` per layer.
+Codec field encoding controls
 select `RFC3339` or `BASE64` for explicit text interchange, as described in
 [Schemas And Codecs](schemas-and-codecs.md#codecs).
 A wire schema's format is part of its identity, so JSON, CBOR, and AVRO definitions may
@@ -251,12 +286,21 @@ share a name. The preview and submitted command come from the completed semantic
 canonical renderer, just as they do for the earlier forms.
 
 A parametrizer form selects an internal key schema from a server-backed, searchable, paged list,
-then requires a TTL and a positive maximum branch count for the whole parametrizer, at least its
-partition count, since every partition holds its share of it. The preview includes
-`MAX BRANCHES <n> EVICT LRU`. The partition count starts at 1 and accepts a whole number from 1
-through 65535. The preview omits `PARTITIONS 1` as `SHOW CREATE PARAMETRIZER` does. The schema list
-uses the draft's captured domain and the session's attached transaction prefix, so a schema staged
-earlier in the same transaction is selectable. Changing the captured domain keeps a previous
+then requires a TTL and a positive maximum branch count for the whole parametrizer. The preview
+includes `MAX BRANCHES <n> EVICT LRU`. Its **Partitions** choice offers every declaration of
+[Declaring Partitions](partitioned-branches.md#declaring-partitions): **COUNT** writes
+`PARTITIONS <count>`, and Nervix places each key in a partition itself; **INHERITED** writes
+`PARTITIONS INHERITED`, and the Kafka or Pulsar producer places each record's key through the
+transport partition it wrote the record to; **COUNT INHERITED** writes `PARTITIONS <count>
+INHERITED`, which groups those transport partitions into the declared count. A new form starts
+with **COUNT** and a count of 1, and a typed count stays when the choice moves to another
+declaration that writes one. A count is a whole number from 1 through 65535, and the maximum branch
+count must be at least the count a declaration writes, direct or grouped, since every partition
+holds its share of it. An inherited count is observed only after the parametrizer is committed, so
+**INHERITED** takes no count and checks none, as registry validation does. The preview omits
+`PARTITIONS 1` as `SHOW CREATE PARAMETRIZER` does. The schema list uses the draft's captured
+domain and the session's attached transaction prefix, so a schema staged earlier in the same
+transaction is selectable. Changing the captured domain keeps a previous
 selection visible but marks it invalid until it is selected again. An invalid branch key schema,
 including one containing `BYTES`, is rejected by registry validation and shown inline with the
 branch and field named. These domain-owned drafts keep their captured scope when reopened; **Use
@@ -341,7 +385,8 @@ keeps the entered path and selections for inspection. A successful hash map can 
 `LOOKUP` or used by `LOOKUP_HASH_MAP` immediately.
 
 A Roto UDF form keeps arguments in declaration order, with exact scalar, vector, and fixed-array
-types and separate optional flags. The result has the same type controls. The current language is
+types and separate optional flags. The result has the same type controls. Neither offers `DECIMAL`,
+which a UDF does not read or write. The current language is
 `ROTO_0_13`, with an explicit volatility control. The source editor preserves its complete text,
 including quotes, whitespace, the named function body, and Roto `test` blocks; canonical Plexus
 chooses a safe dollar-quote delimiter around it. The server checks the declared signature exactly
@@ -369,11 +414,11 @@ ordered name/value rows. An `HTTP REQUEST` edits its request headers as ordered 
 holds a literal value, or, with **Client secret** checked, the client key it reads, and the preview
 shows `CLIENT SECRET '<key>'`. A RabbitMQ queue offers its declared `NO ACK`, `ACK SEQUENTIAL` and
 `ACK PARALLEL` modes; the parallel window, batch timeout and retry settings are retained in the
-preview and submitted command. An entity that holds its source back in some delivery mode edits
+preview and submitted command. An entity that supports rate limits in some delivery mode edits
 its [`RATE LIMIT`](./ingestors.md#rate-limits) clauses as ordered rows of a count, an optional
-`OF` measure expression, a `PER` period and a `BURST`, each kept as typed. A row can be added only
-while the chosen mode holds the source back, and a form whose mode cannot, such as `RABBITMQ QUEUE`
-or `MQTT TOPIC` under `NO ACK`, refuses its rows with the reason the entity declares. The draft
+`OF` measure expression, a `PER` period and a `BURST`, each kept as typed. The chosen delivery mode
+determines whether a row can be added. If the mode refuses rate limits, the form shows the reason
+from the entity's declaration. The draft
 names the clause and the part a row is missing, and the preview writes the clauses after the mode
 in row order. A topic,
 queue, subject, channel, consumer group, queue group or subscription keeps its text exactly as
@@ -415,12 +460,15 @@ A deduplicator or reorderer form follows the junction form's contracts: it choos
 parametrizer, or none, before its input relays, offers additional inputs and its output, error
 and state relays under the same schema and parametrization rules, and keeps input predicates, collection
 bounds, materialized dependencies, and routes in visible order. It also edits its ordered
-`DEDUPLICATE ON` or `BY` expressions and its `MAX TIME` duration. Expressions can be added, removed,
-and moved, and their written order is the key or ordering order the preview and the stored Model
-keep. The form requires at least one expression, reads each as a typed expression before the
-preview appears, and requires a duration, which it keeps exactly as typed. The registry reports a
-key or ordering expression that does not compile against the input schema, or a duration it cannot
-read, inline while the draft stays editable. [Deduplicator](processors.md#deduplicator) and
+key construction and its `MAX TIME` duration. Both forms build the key the same way: choose a key
+schema, list any fields to inherit, and enter the ordered field assignments, under `DEDUPLICATE ON`
+for a deduplicator and under `BY` for a reorderer. Assignments can be added, removed, and moved,
+and their written order is the order the preview and the stored Model keep; a reorderer still
+compares keys in the order the schema declares its fields. The form requires a key schema and
+fields to inherit or at least one assignment, reads each assignment as a field name and a typed
+expression before the preview appears, and requires a duration, which it keeps exactly as typed. The registry reports a key that does not compile
+against the input schema or its key schema, or a duration it cannot read, inline while the draft
+stays editable. [Deduplicator](processors.md#deduplicator) and
 [Reorderer](processors.md#reorderer) describe the keyspace, ordering, and holding-time semantics.
 
 A window processor form follows the same parametrization, input, state, and relay rules. It edits
@@ -438,9 +486,11 @@ output field inline while the draft stays editable.
 A correlator form chooses its exact parametrizer, or none, before its `LEFT FROM` and
 `RIGHT FROM` relays. The first right relay may use another schema than the left side; each side
 offers additional relays with its own first relay's schema and parametrization, and keeps its own
-input predicates and collection bounds. The correlation section inserts the left and right relays'
-fields as `left.<field>` and `right.<field>` into `CORRELATE WHERE`, and requires an explicit `MATCH
-EARLIEST` or `MATCH LATEST`, a `MAX TIME` duration, and each side's timeout action: `DROP`, or `SEND
+input predicates and collection bounds. The correlation section chooses the key schema of `CORRELATE
+BY SCHEMA` and edits each side's key construction as a deduplicator key's is edited: inherited
+fields of that side's first relay and ordered assignments to key fields, whose values insert that
+side's fields as `left.<field>` or `right.<field>`. It requires an explicit `MATCH EARLIEST` or
+`MATCH LATEST`, a `MAX TIME` duration, and each side's timeout action: `DROP`, or `SEND
 TO` a relay with that side's schema and branch. A correlator has no node-wide filter and no default
 input scope. Its set-only routes insert left and right fields into their last output assignment,
 require at least one assignment, and require an explicit flush policy. The registry reports a scope
@@ -463,18 +513,26 @@ have; the registry reports such a scope inline while the draft stays editable.
 An inferencer form follows the junction form's parametrization, input, filter, acknowledgement,
 state and relay rules. It selects a resource and one of its completed versions or `LATEST`, which
 stays the requested version until the statement is applied, and the model `FILE` inside that
-version. Its tensor section edits the ordered `INPUTS`, the optional `STATE` and the ordered `OUTPUT
-SCHEMA`. Each tensor names its model port and declares its dense `F32` shape axis by axis: a
-positive fixed size, `DYNAMIC`, or `BATCH`. An `INPUTS` mapping holds an expression over the live
-input, into which a picker inserts `input.<field>`; a `STATE` binding names its input and the output
-it comes `FROM` and requires `INITIAL ZEROS` or an `INITIAL` constant. The form shows the execution
-mode the shapes imply, per message or batched, and the refusal of shapes that mix the two or
-give state a `BATCH` axis, by the inferencer Model's own rule; the registry applies it when the
-statement is created. Routes are set-only with an explicit flush policy: they insert each output
-tensor whose name is a field name as that generated field and, when parametrized, the branch key's
-fields, and never offer the live input. The model file is read when the inferencer is created, so
-a missing or unreadable file, like a mapping the model rejects, is reported inline while the
-draft, its tensors included, stays editable.
+version. Its tensor section edits the ordered `INPUTS`, the optional carried state and the ordered
+`OUTPUT SCHEMA`. Each tensor names its model port and declares its dense `F32` shape axis by axis: a
+positive fixed size, `DYNAMIC`, or `BATCH`. An `INPUTS` mapping holds either an expression over the
+live input, into which a picker inserts `input.<field>`, or one field of the state schema, which
+the model receives whole as `state.<field>`. The state section selects the internal schema
+`STATE SCHEMA` names and offers its fields in schema order. Each field it lists, once, takes
+`INITIALIZE` as `ZEROS` or a constant, the model output port `SAVE` takes its next value from, and
+the dense tensor the field is carried as, which the field's type implies: `F32` has no axis and
+`ARRAY<F32, 2>` one axis of 2. The form shows the field type that tensor carries and writes the
+tensor for the field's `INPUTS` binding and its `SAVE` output alike, so a mapping that reads a state
+field declares no shape of its own. `INITIALIZE` and `SAVE` list the fields in the order the section
+lists them, and the registry requires every field of the schema to be initialized and saved exactly
+once, at the tensor its type implies. The form shows the execution mode the shapes imply, per
+message or batched, and the refusal of shapes that mix the two or give state a `BATCH` axis, by the
+inferencer Model's own rule; the registry applies it when the statement is created. Routes are
+set-only with an explicit flush policy: they insert each output tensor whose name is a field name
+as that generated field and, when parametrized, the branch key's fields, and never offer the live
+input. The model file is read when the inferencer is created, so a missing or unreadable file, like
+a mapping the model rejects, is reported inline while the draft, its tensors and state included,
+stays editable.
 
 A WASM processor form follows the same parametrization, input, filter, acknowledgement, state and
 relay rules, and the same resource, version and `FILE` choices for its guest module. `MAX FUEL` is a
@@ -675,25 +733,26 @@ announces the schema of its rows, and streams records into it. The form reports 
 the tab is open. It reports **Failed** with the server's reason, such as a relay that no longer
 exists, a filter the server cannot compile, or an open transaction, and then no tab remains and the
 draft stays editable. A name an open tab already uses fails before anything is sent. After a
-reconnect or leader change, the console restores each open tab once under its name; the form does
-not submit it again. A restoration never changes which pane is shown: the REPL or the tab the
-operator selected stays in view while its tabs are restored.
+reconnect or leader change, the session restores each acknowledged tab under its name. The REPL
+or tab the operator selected stays in view throughout the restore.
 
 The console restores its tabs before it attaches the session's transaction again, because a session
 that holds a transaction refuses subscriptions, so an open transaction does not keep a tab from
 coming back. A tab stays **restoring** until the server answers. Restoration includes the complete
-schema the tab previously acknowledged. If the domain or relay no longer exists, or the relay's
-schema changed, the refusal turns the tab **ended**, retaining its rows and the reason. The tab
-offers the same **↻** resubscribe action as a subscription the server ended.
+schema the tab previously acknowledged. The typed refusals `DomainNotFound`, `RelayNotFound`,
+and `RelayChanged` end the tab. It keeps its rows and shows the reason, whether the relay changed
+on a live connection or while the console was reconnecting. Its **↻** action opens a new
+subscription generation.
 
 Other restoration failures leave the tab **interrupted**. Each attempt reports its typed refusal,
-server diagnostics and next wait in that tab, preserving the REPL's history. Retry waits start at
-the node's `--web-console-restoration-backoff`, one second by default, and double up to its
-`--web-console-retry-max-backoff`, five seconds by default, while the session holds no
-transaction. The shared retry timer ticks at the restoration backoff and may add up to one tick to
-that minimum wait. Closing the waiting tab stops its retries and frees its name immediately. A
-replacement connection restores desired tabs immediately before reattaching a transaction and
-starts a fresh retry sequence.
+server diagnostics and what the tab waits for in that tab, preserving the REPL's history. When the
+server announces that the subscription can be opened, the console restores the tab at once. A tab that
+waits while the session holds a transaction is restored when that transaction ends. Only a refusal
+whose end nothing announces takes a pause, which starts at the node's
+`--web-console-restoration-backoff`, one second by default, and doubles up to its
+`--web-console-retry-max-backoff`, five seconds by default. Closing the waiting tab ends its wait and
+frees its name immediately. A replacement connection restores desired tabs immediately before
+reattaching a transaction and starts a fresh retry sequence.
 
 When a relay is redefined or removed, the server ends the subscriptions that read it. Such a tab
 turns **ended**: it keeps the rows it showed together with the reason, receives nothing more, and
@@ -734,6 +793,18 @@ statement's options, because the browser cannot read the path the statement name
 `RESTORE`, and `DESCRIBE BACKUP` must each be sent on their own, and `DESCRIBE BACKUP`, which reads
 an archive file on the client's machine, runs only in `nervix-cli`.
 
+A typed `DELETE ... STATE` or `UPDATE ... STATE` shows what it changed in each partition once it is
+done. It waits while the domain is stopped or the node of a partition is gone, and the console's next
+command waits behind it. No control ends a waiting one: it ends with the `CANCEL AFTER <duration>` it
+was written with, or with the console's session when the page is closed or reloaded. So write a
+`CANCEL AFTER` where it may wait ([Changing State](./state-inspection.md#changing-state)).
+
+The server keeps no outcome of either statement. When the connection ends before the answer, the
+console sends a `DELETE` again on its next one, where it removes the rows that match then. It does not
+send an `UPDATE` again, because a second `SET quota = state.quota + 1` would raise a quota twice. The
+terminal names the statement and says that what it updated is unknown. A `SHOW` of the table lists the
+values its rows have now, and you decide whether to run the statement again.
+
 The REPL renders attachment outcomes, domain-clock state and tick frames, and attachment ends.
 Tick entries include the id, boundary, authority UTC observation, and serving node's logical
 reading. Every tick adds a line, so a fast clock can push earlier output out of the REPL's latest
@@ -758,10 +829,12 @@ to refresh it after another queued statement or a stale-preview refusal.
 Every persistent command keeps one execution reference while the browser waits, reconnects, or
 follows leadership. When its outcome is not known yet, the console repeats it on the open session
 after a wait that starts at the node's `--web-console-retry-backoff`, 250 milliseconds by default,
-and doubles to at most its `--web-console-retry-max-backoff`, five seconds by default. The command
+and doubles to at most its `--web-console-retry-max-backoff`, five seconds by default. It repeats the
+command at once when the node says that it leads again. The command
 keeps its position ahead of later held commands, while session messages continue to arrive. The
 selected domain, clock and relay tabs keep their existing attachments. A redirect or an ended
-connection triggers recovery; an uncertain reply alone leaves the connection open. A reply whose outcome names
+connection triggers recovery; an uncertain reply alone leaves the connection open, and so does an
+answer that no leader is known, which holds the command until the node names a leader. A reply whose outcome names
 another execution reference than its command's is a protocol violation: the console reports it with
 both references, takes nothing from that reply, neither its result nor its redirect, transaction or
 retry, and stops reading the connection. It reconnects as after a lost connection and sends the
@@ -775,8 +848,9 @@ reply carries, so it takes no listing, selection, subscription, clock attachment
 redirect from a reply of another kind and never shows it as the command's failure. It reports why
 the reply broke the contract and stops reading that connection. Every command still waiting keeps
 its whole original request and its place in the issue order, including its reference, transaction
-position, preview and uncertain-outcome retry history. The next connection restores the session before repeating those commands; a visual Create
-waits for its own recovered outcome.
+position, preview and uncertain-outcome retry history. The next connection restores the session
+before repeating those commands; a visual Create waits for its own recovered outcome. Only an `UPDATE
+... STATE` that was already sent is not repeated, after a lost connection or a violation alike.
 
 If the WebSocket closes
 unexpectedly or leadership changes, the console reconnects and attaches that id before resuming a
@@ -972,8 +1046,9 @@ Files or a whole directory can be uploaded from the browser as a new version of 
 the selected domain. The successful upload result arrives after every current live node has
 verified and installed the version. A refusal by a node that could not act as the leader, such as a
 leader that could not confirm its lease, decided nothing: the dialog keeps uploading and sends the
-same files again, waiting as the console waits before reconnecting, until the upload completes or
-fails, or the dialog is closed. An upload moves no binding: models keep the version they pin
+same files again as soon as the console's session names a leader. While the session knows of a leader,
+it also sends them after the wait the console takes before reconnecting. It goes on until the upload
+completes or fails, or the dialog is closed, which ends a waiting upload at once. An upload moves no binding: models keep the version they pin
 until [`REBIND RESOURCE`](resources.md#rebinding-existing-models) moves them. Version contents and
 how nodes consume them are covered in [Resources](resources.md).
 
@@ -1008,9 +1083,10 @@ only later uses, so the release never cuts a download short: the 60 seconds only
 browser keeps the archive's memory for the page after handing it over.
 
 A download that fails in transport, stalls, or ends early starts again from the first byte after a
-pause of the node's `--web-console-restoration-backoff`, one second by default, for as long as the
-leader retains the archive: until the instant the backup's summary names, which the console
-compares with the browser's clock. Each frame must arrive within the node's
+pause of the node's `--web-console-restoration-backoff`, one second by default, or sooner when the
+console's session names a leader, for as long as the leader retains the archive: until the instant the
+backup's summary names, which the console compares with the browser's clock. A download answered
+without a leader waits for the session to name one. Each frame must arrive within the node's
 `--web-console-request-timeout`, two minutes by default. A redirect to the leader or to the node
 that retains the archive is followed at once, unless it sends the download back to a console it
 reached since its last pause, which pauses first. **Download again** retries a download that
@@ -1065,7 +1141,8 @@ message.
 A restore runs outside transactions, so the form refuses while the session holds one. Every attempt
 sends the same execution reference, statement, and archive: a lost connection or an unknown outcome
 streams the archive again, from its first byte, after a pause of the node's
-`--web-console-restoration-backoff`, until the leader answers. Once the reference's retry validity
+`--web-console-restoration-backoff`, until the leader answers. A restore answered without a leader is
+streamed again as soon as the console's session names one. Once the reference's retry validity
 ends without the outcome, the dialog reports it as unknown and names its execution reference: the
 cluster's committed `COMMAND_RETRY_VALIDITY`, 15 minutes by default, after the console issued the
 reference, when the leader no longer holds a restore under it. The connection must take each chunk,

@@ -67,6 +67,31 @@ host_enum! { StopCutReason from StopCutReason {
     SessionEnded = 3 as "SESSION_ENDED",
 } }
 
+host_enum! { StateChangeOperation from StateChangeOperation {
+    Delete = 1 as "DELETE",
+    Update = 2 as "UPDATE",
+} }
+
+host_enum! { PartitionChangeOutcome from PartitionChangeOutcome {
+    Applied = 1 as "APPLIED",
+    Cancelled = 2 as "CANCELLED",
+    Failed = 3 as "FAILED",
+} }
+
+host_enum! { StateChangeCancellation from StateChangeCancellation {
+    Requested = 1 as "REQUESTED",
+    LimitPassed = 2 as "LIMIT_PASSED",
+    TargetChanged = 3 as "TARGET_CHANGED",
+} }
+
+host_enum! { StateChangeFailure from StateChangeFailure {
+    ConditionFailed = 1 as "CONDITION_FAILED",
+    RowsTooLarge = 2 as "ROWS_TOO_LARGE",
+    Interrupted = 3 as "INTERRUPTED",
+    Refused = 4 as "REFUSED",
+    AssignmentFailed = 5 as "ASSIGNMENT_FAILED",
+} }
+
 host_enum! { InspectionRejection from InspectionRejection {
     UnknownEntity = 1 as "UNKNOWN_ENTITY",
     NotMaterialized = 2 as "NOT_MATERIALIZED",
@@ -77,6 +102,16 @@ host_enum! { InspectionRejection from InspectionRejection {
     NotReady = 7 as "NOT_READY",
     Deadline = 8 as "DEADLINE",
     ReplyTooLarge = 9 as "REPLY_TOO_LARGE",
+    UnknownTable = 10 as "UNKNOWN_TABLE",
+    UnknownColumn = 11 as "UNKNOWN_COLUMN",
+    InvalidCondition = 12 as "INVALID_CONDITION",
+} }
+host_enum! { InspectionColumnScope from InspectionColumnScope {
+    Partition = 1 as "PARTITION",
+    Branch = 2 as "BRANCH",
+    State = 3 as "STATE",
+    OrderingKey = 4 as "ORDERING_KEY",
+    CorrelationKey = 5 as "CORRELATION_KEY",
 } }
 host_enum! { InspectionStage from InspectionStage {
     Live = 1 as "LIVE",
@@ -102,6 +137,7 @@ InvalidArgument = 1 as "INVALID_ARGUMENT",
         Closed = 11 as "CLOSED",
         Interrupted = 12 as "INTERRUPTED",
         ReopenRequired = 13 as "REOPEN_REQUIRED",
+        Fatal = 14 as "FATAL",
 } }
 
 host_enum! { Disposition from Disposition {
@@ -150,6 +186,13 @@ InTransaction = 1 as "IN_TRANSACTION",
         Failed = 7 as "FAILED",
 } }
 
+host_enum! { RestorationWait from RestorationWaitKind {
+    Announcement = 1 as "ANNOUNCEMENT",
+    TransactionEnd = 2 as "TRANSACTION_END",
+    RequestAnswered = 3 as "REQUEST_ANSWERED",
+    Retry = 4 as "RETRY",
+} }
+
 host_enum! { CellState from CellState {
 Value = 1 as "VALUE",
         Null = 2 as "NULL",
@@ -174,6 +217,7 @@ U8 = 1 as "U8",
         FixedList = 15 as "FIXED_LIST",
         List = 16 as "LIST",
         Duration = 17 as "DURATION",
+        Decimal = 18 as "DECIMAL",
 } }
 
 host_enum! { Part from Part {
@@ -267,7 +311,7 @@ Confirmed = 1 as "CONFIRMED",
 host_enum! { SubmissionResult from SubmissionResult {
 NotAdmitted = 1 as "NOT_ADMITTED",
         Completed = 2 as "COMPLETED",
-        ProcessingFailed = 3 as "PROCESSING_FAILED",
+        RowOutcomes = 3 as "ROW_OUTCOMES",
         OutcomeUnknown = 4 as "OUTCOME_UNKNOWN",
 } }
 
@@ -291,14 +335,14 @@ Malformed = 1 as "MALFORMED",
         InvalidData = 8 as "INVALID_DATA",
 } }
 
-host_enum! { ProcessingFailure from ProcessingFailure {
+host_enum! { SubmissionRowResult from SubmissionRowResult {
 AckTimedOut = 1 as "ACK_TIMED_OUT",
         Rejected = 2 as "REJECTED",
+        Interrupted = 3 as "INTERRUPTED",
 } }
 
 host_enum! { Uncertainty from Uncertainty {
-Interrupted = 1 as "INTERRUPTED",
-        OwnerLost = 2 as "OWNER_LOST",
+OwnerLost = 2 as "OWNER_LOST",
         SessionLost = 3 as "SESSION_LOST",
 } }
 
@@ -322,7 +366,7 @@ pub(crate) fn register(module: RModule) -> Result<(), Error> {
     UploadFailure::register(module)?;
     EventKind::register(module)?;
     EndReason::register(module)?;
-    RestorationCause::register(module)?;
+    register_restoration(module)?;
     CellState::register(module)?;
     FieldType::register(module)?;
     Part::register(module)?;
@@ -337,7 +381,7 @@ pub(crate) fn register(module: RModule) -> Result<(), Error> {
     SubmissionResult::register(module)?;
     SubmissionRefusal::register(module)?;
     BatchDefect::register(module)?;
-    ProcessingFailure::register(module)?;
+    SubmissionRowResult::register(module)?;
     Uncertainty::register(module)?;
     CompletionStatus::register(module)?;
     CompletionKind::register(module)?;
@@ -355,6 +399,13 @@ fn register_clocks(module: RModule) -> Result<(), Error> {
     Ok(())
 }
 
+/// The values a restoration failure reports: what failed and what the next attempt waits for.
+fn register_restoration(module: RModule) -> Result<(), Error> {
+    RestorationCause::register(module)?;
+    RestorationWait::register(module)?;
+    Ok(())
+}
+
 /// The values a server notice reports.
 fn register_notices(module: RModule) -> Result<(), Error> {
     NoticeLevel::register(module)?;
@@ -367,12 +418,17 @@ fn register_reports(module: RModule) -> Result<(), Error> {
     StopEnding::register(module)?;
     StopCutKind::register(module)?;
     StopCutReason::register(module)?;
+    StateChangeOperation::register(module)?;
+    PartitionChangeOutcome::register(module)?;
+    StateChangeCancellation::register(module)?;
+    StateChangeFailure::register(module)?;
     Ok(())
 }
 
 fn register_inspection(module: RModule) -> Result<(), Error> {
     EntityLabelViewKind::register(module)?;
     InspectionRejection::register(module)?;
+    InspectionColumnScope::register(module)?;
     InspectionStage::register(module)?;
     InspectionUnitKind::register(module)?;
     Ok(())

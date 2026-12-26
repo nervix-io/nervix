@@ -136,6 +136,128 @@ Feature: Parametrizers inherit their external producers' partitions
       | 1            | 16 INHERITED | 16        | 1      | 7               | 12, 13, 14, 15 |
       | 3            | 16 INHERITED | 16        | 3      | 7               | 12, 13, 14, 15 |
 
+  # A hop's class follows the declarations, so the rule accepted while the parametrizer awaits its
+  # topic stays valid once the topic is observed, and no rule covers a route from error arms.
+  Scenario Outline: A domain-wide colocation rule accepted before the topic is observed keeps every unit together after it on <cluster_size> nodes
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "colocated_input_{{test_id}}" exists with 4 partitions
+    And Kafka topic "colocated_audit_{{test_id}}" exists with 1 partitions
+    And Kafka topic "colocated_output_{{test_id}}" exists with 4 partitions
+    And Kafka topic "colocated_output_{{test_id}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY failed_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker
+        CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR colocated_reader
+        FROM broker TOPIC 'colocated_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER colocated_audit FROM events
+        TO broker TOPIC 'colocated_audit_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING event_codec INHERIT ALL
+        FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO failed_events SET tenant = input.tenant, seq = input.seq;
+      CREATE KAFKA TOPIC EMITTER colocated_writer FROM events INSTANCES PER PARTITION
+        TO broker TOPIC 'colocated_output_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
+        FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO failed_events SET tenant = input.tenant, seq = input.seq;
+      CREATE PLACEMENT local DOMAIN WIDE REQUIRE COLOCATION;
+      SHOW PLACEMENTS;
+      """
+    Then the last command output contains
+      """
+      class=fiber
+      """
+    And the last command output does not contain
+      """
+      failed_events
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      START;
+      """
+    Then within "60s" every instance of ingestor "colocated_reader" reports running and ready on its scheduled owner
+    And within "60s" every instance of emitter "colocated_writer" reports running on its scheduled owner
+    And within "30s" DESCRIBE EMITTER "colocated_audit" on the leader node contains
+      """
+      owner:
+      """
+    And the last command output owner is saved as placeholder "audit_owner"
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status places 4 partitions of relay "events" on node "{{audit_owner}}"
+    And the last cluster status colocates every instance of ingestor "colocated_reader" with the corresponding partition of relay "events"
+    And the last cluster status colocates every instance of emitter "colocated_writer" with the corresponding partition of relay "events"
+    When Kafka message is published to topic "colocated_input_{{test_id}}" partition 0
+      """
+      {"tenant":"alpha","seq":1}
+      """
+    And Kafka message is published to topic "colocated_input_{{test_id}}" partition 1
+      """
+      {"tenant":"beta","seq":2}
+      """
+    And Kafka message is published to topic "colocated_input_{{test_id}}" partition 0
+      """
+      {"tenant":"alpha","seq":3}
+      """
+    And Kafka message is published to topic "colocated_input_{{test_id}}" partition 1
+      """
+      {"tenant":"beta","seq":4}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                    | key base64 | partition |
+      | {"tenant":"alpha","seq":1} | none       | 0         |
+      | {"tenant":"beta","seq":2}  | none       | 1         |
+      | {"tenant":"alpha","seq":3} | none       | 0         |
+      | {"tenant":"beta","seq":4}  | none       | 1         |
+    Given Kafka topic "colocated_audit_{{test_id}}" is observed
+    Then within "30s" the observed broker receives payloads keeping the order of each key
+      """
+      "tenant":"alpha" | "seq":1
+      "tenant":"beta" | "seq":2
+      "tenant":"alpha" | "seq":3
+      "tenant":"beta" | "seq":4
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW PLACEMENTS;
+      """
+    Then the last command output contains
+      """
+      coverage=effective
+      """
+    And the last command output does not contain
+      """
+      failed_events
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # Relocation is topology-specific: a unit moves onto another node.
   Scenario: RELOCATE moves the published partitions of an inherited parametrizer with their reader instances
     Given Kafka is running
@@ -223,6 +345,36 @@ Feature: Parametrizers inherit their external producers' partitions
       | payload                    | key base64 | partition |
       | {"tenant":"alpha","seq":1} | none       | 3         |
       | {"tenant":"beta","seq":2}  | none       | 7         |
+
+    # The benchmark uses a counted emitter to put one branch across a server-to-server link
+    # while keeping its reader and relay together. Check that layout and its Kafka output.
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER KAFKA TOPIC EMITTER inherited_writer SET INSTANCES 12;
+      RELOCATE EMITTER inherited_writer INSTANCE 3 ONTO NODE {{before_3}} IGNORE PREFERENCES;
+      RELOCATE EMITTER inherited_writer INSTANCE 7 ONTO NODE {{destination}} IGNORE PREFERENCES;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status colocates every instance of ingestor "inherited_reader" with the corresponding partition of relay "events"
+    And the owner of every partition of relay "events" is saved with placeholder prefix "relay_owner"
+    And the owner of every instance of emitter "inherited_writer" is saved with placeholder prefix "writer_owner"
+    And placeholder "relay_owner_3" equals placeholder "destination"
+    And placeholder "writer_owner_3" equals placeholder "before_3"
+    And placeholder "relay_owner_7" equals placeholder "destination"
+    And placeholder "writer_owner_7" equals placeholder "destination"
+    And within "60s" every instance of emitter "inherited_writer" reports running on its scheduled owner
+    When Kafka message is published to topic "inherited_input_{{test_id}}" partition 3
+      """
+      {"tenant":"alpha","seq":2}
+      """
+    And Kafka message is published to topic "inherited_input_{{test_id}}" partition 7
+      """
+      {"tenant":"beta","seq":3}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                    | key base64 | partition |
+      | {"tenant":"alpha","seq":2} | none       | 3         |
+      | {"tenant":"beta","seq":3}  | none       | 7         |
 
   Scenario Outline: An HTTP producer cannot parametrize rows by an inherited parametrizer
     Given a <cluster_size> node nervix cluster is started
@@ -361,8 +513,9 @@ Feature: Parametrizers inherit their external producers' partitions
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA distinct_events_key (seq I64);
       CREATE DEDUPLICATOR distinct_events FROM events
-        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER inherited_writer FROM unique_events INSTANCES PER PARTITION
         TO broker TOPIC 'growing_output_{{test_id}}'
@@ -446,6 +599,188 @@ Feature: Parametrizers inherit their external producers' partitions
       | 1            | 0        | 1      | 4 INHERITED  | 4                 | 4                | OFFSET BY DOMAIN                                                 | PER TRANSPORT PARTITION | 4                    | 1             |
       | 3            | 1        | 3      | 4 INHERITED  | 4                 | 4                | OFFSET BY DOMAIN                                                 | PER TRANSPORT PARTITION | 4                    | 3             |
 
+  # Once the topic has grown, the producer writes the key to a new shard, and the junction drops every
+  # record it sends there. None of them reaches the deduplicator, while they keep the key in use.
+  Scenario Outline: A growing Kafka topology moves a key in use whose records a filter drops and lets the change end
+    Given Kafka is running
+    And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
+    And branch expiration scan interval is configured as "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "in_use_input_{{test_id}}" exists with 12 partitions
+    And Kafka topic "in_use_output_{{test_id}}" exists with 16 partitions
+    And Kafka topic "in_use_output_{{test_id}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY accepted SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR inherited_reader
+        FROM broker TOPIC 'in_use_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION positive FROM events FILTER WHERE input.seq > 0 PARAMETRIZED BY by_tenant
+        TO accepted INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SCHEMA distinct_events_key (seq I64);
+      CREATE DEDUPLICATOR distinct_events FROM accepted
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER inherited_writer FROM unique_events INSTANCES PER PARTITION
+        TO broker TOPIC 'in_use_output_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
+        FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    And within "60s" every instance of emitter "inherited_writer" reports running on its scheduled owner
+    When Kafka message is published to topic "in_use_input_{{test_id}}" partition 7
+      """
+      {"tenant":"alpha","seq":1}
+      """
+    Then within "30s" the observed broker receives payloads keeping the order of each key
+      """
+      "tenant":"alpha" | "seq":1
+      """
+    When Kafka topic "in_use_input_{{test_id}}" partition count is changed to 16
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" contains
+      """
+      external partitions: 16
+      partition epoch: 2
+      previous partitions: 12
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition while this Kafka message keeps being published to topic "in_use_input_{{test_id}}" partition 13
+      """
+      {"tenant":"alpha","seq":-1}
+      """
+    # The key is in its new partition now, and its deduplicator still knows sequence 1.
+    When Kafka message is published to topic "in_use_input_{{test_id}}" partition 13
+      """
+      {"tenant":"alpha","seq":1}
+      """
+    And Kafka message is published to topic "in_use_input_{{test_id}}" partition 13
+      """
+      {"tenant":"alpha","seq":2}
+      """
+    Then within "30s" the observed broker receives payloads keeping the order of each key
+      """
+      "tenant":"alpha" | "seq":2
+      """
+    And the observed broker does not receive a payload within "500ms"
+
+    Examples:
+      | cluster_size | replicas |
+      | 1            | 0        |
+      | 3            | 1        |
+
+  # Only a producer decides where a key lies, so after the topic grows nobody knows whether a key
+  # moved until its producer writes it again. "quiet" is not written again until the change is over:
+  # the partition that held it before the growth keeps it until its TTL passes. The change retires
+  # only once every unit let its state go, and the key then starts afresh. "acme" is written to a new
+  # partition, before and after the change retires. Both leave once they idle again.
+  Scenario Outline: Idle keys of a grown Kafka topology leave by TTL and let the change retire on <cluster_size> nodes
+    Given Kafka is running
+    And branch expiration scan interval is configured as "100ms"
+    And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "idle_input_{{test_id}}" exists with 4 partitions
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 20s PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR inherited_reader
+        FROM broker TOPIC 'idle_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE SCHEMA distinct_events_key (seq I64);
+      CREATE DEDUPLICATOR distinct_events FROM events
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION seen TO unique_events;
+      START;
+      """
+    Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "idle_input_{{test_id}}" partition 1
+      """
+      {"tenant":"acme","seq":1}
+      """
+    And Kafka message is published to topic "idle_input_{{test_id}}" partition 2
+      """
+      {"tenant":"quiet","seq":1}
+      """
+    Then within "30s" the relay subscription receives payloads keeping the order of each key
+      """
+      "tenant":"acme" | "seq":1
+      "tenant":"quiet" | "seq":1
+      """
+    When Kafka topic "idle_input_{{test_id}}" partition count is changed to 8
+    Then the current leader node is saved as placeholder "topology_reader"
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" contains
+      """
+      partitions: 8
+      external partitions: 8
+      partition epoch: 2
+      """
+    And within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "idle_input_{{test_id}}" partition 5
+      """
+      {"tenant":"acme","seq":2}
+      """
+    Then within "30s" the relay subscription receives payloads keeping the order of each key
+      """
+      "tenant":"acme" | "seq":2
+      """
+    And within "120s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" reports no partition transition
+    When Kafka message is published to topic "idle_input_{{test_id}}" partition 5
+      """
+      {"tenant":"acme","seq":3}
+      """
+    And Kafka message is published to topic "idle_input_{{test_id}}" partition 2
+      """
+      {"tenant":"quiet","seq":1}
+      """
+    Then within "30s" the relay subscription receives payloads keeping the order of each key
+      """
+      "tenant":"acme" | "seq":3
+      "tenant":"quiet" | "seq":1
+      """
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+
+    Examples:
+      | cluster_size | replicas |
+      | 1            | 0        |
+      | 3            | 1        |
+
   # Growing the topic from 12 to 16 partitions regroups a reader's 12 units into 16, which a
   # planned handoff moves before the new epoch is committed. Every checkpoint read of that handoff
   # is made slow here, as on a loaded cluster, and the handoff must still finish within one entity
@@ -481,8 +816,9 @@ Feature: Parametrizers inherit their external producers' partitions
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA distinct_events_key (seq I64);
       CREATE DEDUPLICATOR distinct_events FROM events
-        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER inherited_writer FROM unique_events INSTANCES PER PARTITION
         TO broker TOPIC 'growing_output_{{test_id}}'
@@ -531,14 +867,16 @@ Feature: Parametrizers inherit their external producers' partitions
   # While every checkpoint read takes 2 s, a move whose source units hold state needs more than a
   # minute to capture, so the publication attempt times out inside its entity gate deadline and the
   # leader reports it to its sessions. A failed attempt discards what it prepared and releases the
-  # readers, which keep delivering. Once the reads are fast again, a later attempt publishes the
-  # growth. Send directly from the reader to the writer so any replay reaches the broker.
+  # readers, which keep delivering. Once the reads are fast again, one later attempt publishes the
+  # growth. The leader makes no further one until an input changes, so the deadline leaves room for
+  # a handoff on a loaded machine. Send directly from the reader to the writer so any replay reaches
+  # the broker.
   @inherited_partition_lifecycle @deloxide_stress
   Scenario Outline: A growing Kafka topology whose handoff times out is published by a later attempt with every record delivered once
     Given Kafka is running
     And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And entity gate deadline is configured as "10s"
+    And entity gate deadline is configured as "20s"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -749,3 +1087,333 @@ Feature: Parametrizers inherit their external producers' partitions
       | cluster_size | replicas | owners |
       | 1            | 0        | 1      |
       | 3            | 1        | 3      |
+
+  # Leadership is topology-specific: the topic watchers run on the leader, and the supervisor's
+  # poll interval is set far beyond the bound below, so only leadership's own announcement can
+  # start them on the new leader in time.
+  Scenario: A new leader's topic watchers start as leadership moves, not on the supervisor's poll
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And node-1 starts with connector-partition-topology-poll-interval = 10m
+    And node-2 starts with connector-partition-topology-poll-interval = 10m
+    And node-3 starts with connector-partition-topology-poll-interval = 10m
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "watched_input_{{test_id}}" exists with 12 partitions
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR watched_reader
+        FROM broker TOPIC 'watched_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      """
+    Then the current leader node is saved as placeholder "first_leader"
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{first_leader}}" contains
+      """
+      partitions: 12
+      external partitions: 12
+      partition epoch: 1
+      """
+    And a node other than placeholder "first_leader" is saved as placeholder "next_leader"
+    When leadership is transferred to node "{{next_leader}}"
+    And Kafka topic "watched_input_{{test_id}}" partition count is changed to 16
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{next_leader}}" contains
+      """
+      partitions: 16
+      external partitions: 16
+      partition epoch: 2
+      """
+
+  Scenario Outline: A Kafka topic grows beside a generator
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "sampled_input_{{test_id}}" exists with 12 partitions
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY samples SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR inherited_reader
+        FROM broker TOPIC 'sampled_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE GENERATOR sampler USING MATERIALIZED STATE events EACH 200ms
+        PARAMETRIZED BY by_tenant
+        TO samples SET tenant = relay_state.events.tenant, seq = relay_state.events.seq
+        FLUSH EACH 1s MAX BATCH SIZE 1MiB;
+      CREATE SUBSCRIPTION observed TO samples;
+      START;
+      """
+    Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "sampled_input_{{test_id}}" partition 7
+      """
+      {"tenant":"alpha","seq":1}
+      """
+    Then within "15s" the relay subscription receives payloads containing all fragments
+      """
+      "tenant":"alpha" | "seq":1
+      """
+    When Kafka topic "sampled_input_{{test_id}}" partition count is changed to 16
+    Then the current leader node is saved as placeholder "topology_reader"
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" contains
+      """
+      partitions: 16
+      external partitions: 16
+      partition epoch: 2
+      previous partitions: 12
+      """
+    And within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "sampled_input_{{test_id}}" partition 13
+      """
+      {"tenant":"beta","seq":1}
+      """
+    Then within "15s" the relay subscription receives payloads containing all fragments
+      """
+      "tenant":"beta" | "seq":1
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A key moving to a new partition delivers rows a generator already buffered
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "buffered_gen_input_{{test_id}}" exists with 12 partitions
+    And Kafka topic "buffered_gen_live_{{test_id}}" exists with 1 partitions
+    And Kafka topic "buffered_gen_live_{{test_id}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY live_samples SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY buffered_samples SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR inherited_reader
+        FROM broker TOPIC 'buffered_gen_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE GENERATOR sampler USING MATERIALIZED STATE events EACH 200ms
+        PARAMETRIZED BY by_tenant
+        TO live_samples SET tenant = relay_state.events.tenant, seq = relay_state.events.seq
+        FLUSH IMMEDIATE
+        TO buffered_samples SET tenant = relay_state.events.tenant, seq = relay_state.events.seq
+        FLUSH EACH 40s MAX BATCH SIZE 1MiB;
+      CREATE KAFKA TOPIC EMITTER live_writer
+        FROM live_samples TO broker TOPIC 'buffered_gen_live_{{test_id}}'
+        MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "buffered_gen_input_{{test_id}}" partition 7
+      """
+      {"tenant":"alpha","seq":1}
+      """
+    Then within "15s" the observed broker receives payloads
+      """
+      {"tenant":"alpha","seq":1}
+      """
+    When Kafka topic "buffered_gen_input_{{test_id}}" partition count is changed to 16
+    Then the current leader node is saved as placeholder "topology_reader"
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" contains
+      """
+      partitions: 16
+      external partitions: 16
+      partition epoch: 2
+      previous partitions: 12
+      """
+    And within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    # Subscribe to buffered_samples only after growth has finished, so no pre-growth flush rows
+    # enter the stream. During the quiet second below, partition 7's post-growth generator unit
+    # ticks at 200ms and buffers fresh seq=1 rows on the 40s route without confirming alpha in
+    # partition 7.
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION observed TO buffered_samples;
+      """
+    Then the relay subscription does not receive a payload within "1s"
+    # Move alpha to partition 13 before the 40s flush deadline; partition 7's generator unit must
+    # flush the post-growth buffered seq=1 rows instead of dropping them.
+    When Kafka message is published to topic "buffered_gen_input_{{test_id}}" partition 13
+      """
+      {"tenant":"alpha","seq":2}
+      """
+    Then within "15s" the relay subscription receives payloads containing all fragments
+      """
+      "tenant":"alpha" | "seq":1
+      """
+    And within "15s" the observed broker receives payloads
+      """
+      {"tenant":"alpha","seq":2}
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # A Kafka topic that starts with 1 partition and grows twice (1 -> 4 -> 8) while keys from the
+  # original single partition are still idle keeps Unit::SINGLE scheduled as a lingering holding
+  # unit that belongs to neither the current count (8) nor the previous count (4). Every node must
+  # install the second growth, read all partitions, keep an idle key's state when it returns, and
+  # retire the transition once remaining idle keys expire.
+  Scenario Outline: A Kafka topic that began with one partition grows twice while a key stays idle on <cluster_size> nodes
+    Given Kafka is running
+    And branch expiration scan interval is configured as "100ms"
+    And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "twice_input_{{test_id}}" exists with 1 partitions
+    And Kafka topic "twice_output_{{test_id}}" exists with 8 partitions
+    And Kafka topic "twice_output_{{test_id}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30s PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR inherited_reader
+        FROM broker TOPIC 'twice_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE SCHEMA distinct_events_key (seq I64);
+      CREATE DEDUPLICATOR distinct_events FROM events
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER inherited_writer FROM unique_events INSTANCES PER PARTITION
+        TO broker TOPIC 'twice_output_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
+        FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    And the current leader node is saved as placeholder "topology_reader"
+    When Kafka message is published to topic "twice_input_{{test_id}}" partition 0
+      """
+      {"tenant":"quiet","seq":1}
+      """
+    And Kafka message is published to topic "twice_input_{{test_id}}" partition 0
+      """
+      {"tenant":"dormant","seq":1}
+      """
+    Then within "30s" the observed broker receives payloads keeping the order of each key
+      """
+      "tenant":"quiet" | "seq":1
+      "tenant":"dormant" | "seq":1
+      """
+    When Kafka topic "twice_input_{{test_id}}" partition count is changed to 4
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" contains
+      """
+      partitions: 4
+      external partitions: 4
+      partition epoch: 2
+      previous partitions: 1
+      """
+    And within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "twice_input_{{test_id}}" partition 3
+      """
+      {"tenant":"alpha","seq":1}
+      """
+    Then within "30s" the observed broker receives payloads keeping the order of each key
+      """
+      "tenant":"alpha" | "seq":1
+      """
+    When Kafka topic "twice_input_{{test_id}}" partition count is changed to 8
+    Then within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" contains
+      """
+      partitions: 8
+      external partitions: 8
+      partition epoch: 3
+      previous partitions: 4
+      """
+    And within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "twice_input_{{test_id}}" partition 6
+      """
+      {"tenant":"gamma","seq":1}
+      """
+    And Kafka message is published to topic "twice_input_{{test_id}}" partition 3
+      """
+      {"tenant":"alpha","seq":2}
+      """
+    Then within "30s" the observed broker receives payloads keeping the order of each key
+      """
+      "tenant":"gamma" | "seq":1
+      "tenant":"alpha" | "seq":2
+      """
+    # quiet stayed idle in Unit::SINGLE across both growths; returning to partition 6 must carry its
+    # deduplicator state so seq 1 is dropped and seq 2 arrives.
+    When Kafka message is published to topic "twice_input_{{test_id}}" partition 6
+      """
+      {"tenant":"quiet","seq":1}
+      """
+    And Kafka message is published to topic "twice_input_{{test_id}}" partition 6
+      """
+      {"tenant":"quiet","seq":2}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                    | key base64 | partition |
+      | {"tenant":"quiet","seq":2} | none       | 6         |
+    And the observed broker does not receive a payload within "500ms"
+    # dormant stays idle in Unit::SINGLE until its TTL passes and lets the transition retire.
+    And within "120s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" reports no partition transition
+
+    Examples:
+      | cluster_size | replicas |
+      | 1            | 0        |
+      | 3            | 1        |

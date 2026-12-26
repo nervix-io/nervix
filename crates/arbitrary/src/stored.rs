@@ -11,19 +11,19 @@ use std::convert::Infallible;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
-    CommandExecutionReference, DiscardedWork, DiscardedWorkKind, DomainClockAuthority,
-    DomainClockAuthorityRevision, DomainClockState, DomainConfig, DomainName, DomainPace,
-    DomainStartPoint, DomainState, DomainStatus, DomainStop, DomainStopCause, DomainStopEnding,
-    DomainStopReport, DomainStopping, DropReport, LicensingStopReason, Model, ModelName, NodeRef,
-    NodeSchedule, NodeStopReport, NodeUnitRef, OperatorStopRequest, OwnershipStateComponent,
-    OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause,
-    OwnershipTransition, PlacementGroup, RecordGeneration, RequestedResourceVersion,
-    ResolvedParametrization, ResourceId, ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey,
-    ResourceUpload, ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState,
-    ResourceVersion, RestoreStateAuthority, ScheduledDomain, SchemaFingerprint, StopCutKind,
-    StopCuts, StopEnding, StopReport, StopRequestId, Timestamp, WaitLimit, WasmSavedStateRejection,
-    WasmStateRecoveryAdmission, WasmStateRecoveryOutcome, WasmStateResetPhase,
-    WasmStateResetReason, WasmStateResetScope,
+    ClusterStatus, CommandExecutionReference, DiscardedWork, DiscardedWorkKind,
+    DomainClockAuthority, DomainClockAuthorityRevision, DomainClockState, DomainConfig, DomainName,
+    DomainPace, DomainStartPoint, DomainState, DomainStatus, DomainStop, DomainStopCause,
+    DomainStopEnding, DomainStopReport, DomainStopping, DropReport, LicensingStopReason, Model,
+    ModelName, NodeGraphs, NodeRef, NodeSchedule, NodeStopReport, NodeUnitRef, OperatorStopRequest,
+    OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipStateReset,
+    OwnershipStateResetCause, OwnershipTransition, PlacementGroup, RecordGeneration, RefusedGraphs,
+    RequestedResourceVersion, ResolvedParametrization, ResourceId, ResourceNodeState,
+    ResourceNodeStatus, ResourceReplicaKey, ResourceUpload, ResourceUploadIdentity,
+    ResourceUploadKey, ResourceUploadState, ResourceVersion, RestoreStateAuthority,
+    ScheduledDomain, SchemaFingerprint, StopCutKind, StopCuts, StopEnding, StopReport,
+    StopRequestId, Timestamp, WaitLimit, WasmSavedStateRejection, WasmStateRecoveryAdmission,
+    WasmStateRecoveryOutcome, WasmStateResetPhase, WasmStateResetReason, WasmStateResetScope,
 };
 
 use crate::Arbitrary;
@@ -437,7 +437,7 @@ impl Arbitrary<'_> {
             ),
             replication_lag_threshold: self.entropy.any_u64(),
         };
-        nervix_models::NodeCapabilityRecord {
+        let mut record = nervix_models::NodeCapabilityRecord {
             operational: nervix_primitives::sync::StdArc::new(
                 self.entropy.node_operational_capabilities(),
             ),
@@ -459,10 +459,12 @@ impl Arbitrary<'_> {
                 memory_bytes: memory,
                 receive,
                 listeners: self.listener_bounds(),
-                // Drawn last, so every value drawn before it keeps its place in the input.
                 database_volume_bytes: self.entropy.boundary_biased(0..=u64::MAX),
             },
-        }
+        };
+        // Keep every earlier capacity in the same place in the input.
+        record.capabilities.shutdown.fatal_shutdown_timeout = self.physical_duration();
+        record
     }
 
     /// A current node record: a capacity claim, detected properties of every outcome and tags.
@@ -578,7 +580,7 @@ impl Arbitrary<'_> {
             architecture: self.property_text(),
             cpu_model: self.detected(|arbitrary| arbitrary.property_text()),
             gpus: self.gpu_inventory(),
-            onnx: self.onnx_runtime_detection(),
+            onnx: self.onnx_runtime(),
         }
     }
 
@@ -607,10 +609,7 @@ impl Arbitrary<'_> {
         }
     }
 
-    fn onnx_runtime_detection(&mut self) -> nervix_models::OnnxRuntimeDetection {
-        if self.entropy.flag() {
-            return nervix_models::OnnxRuntimeDetection::Undetected(self.undetected_reason());
-        }
+    fn onnx_runtime(&mut self) -> nervix_models::OnnxRuntime {
         let providers = self.detected(|arbitrary| {
             let count = arbitrary
                 .entropy
@@ -622,7 +621,7 @@ impl Arbitrary<'_> {
             nervix_models::ExecutionProviders::try_from(providers)
                 .verified("at most the list bound of providers")
         });
-        nervix_models::OnnxRuntimeDetection::Loaded(nervix_models::OnnxRuntime {
+        nervix_models::OnnxRuntime {
             version: self.detected(|arbitrary| arbitrary.property_text()),
             providers,
             cuda: self.entropy.pick([
@@ -630,7 +629,7 @@ impl Arbitrary<'_> {
                 nervix_models::CudaProviderRegistration::NotInLibrary,
                 nervix_models::CudaProviderRegistration::RegistrationFailed,
             ]),
-        })
+        }
     }
 
     fn detected<T>(&mut self, value: impl FnOnce(&mut Self) -> T) -> nervix_models::Detected<T> {
@@ -780,7 +779,7 @@ impl Arbitrary<'_> {
     }
 
     /// A unit index, landing on zero and the largest index as often as elsewhere.
-    fn unit_index(&mut self) -> u32 {
+    pub(crate) fn unit_index(&mut self) -> u32 {
         let index = self.entropy.boundary_biased(0..=u64::from(u32::MAX));
         u32::try_from(index).verified("the range above ends at u32::MAX")
     }
@@ -1117,6 +1116,33 @@ impl Arbitrary<'_> {
         ])
     }
 
+    /// What a cluster status says of any node: any revision loaded or none, and any newer revision
+    /// refused for any domain and reason, or none.
+    pub fn cluster_status(&mut self) -> ClusterStatus {
+        let node = self.cluster_node();
+        let loaded_revision = if self.entropy.flag() {
+            Some(self.entropy.any_u64())
+        } else {
+            None
+        };
+        let refused = if self.entropy.flag() {
+            Some(RefusedGraphs {
+                revision: self.entropy.any_u64(),
+                domain: self.name(),
+                reason: self.string(),
+            })
+        } else {
+            None
+        };
+        ClusterStatus {
+            node,
+            graphs: NodeGraphs {
+                loaded_revision,
+                refused,
+            },
+        }
+    }
+
     /// How a stop of any domain ended, completed or enforced by any request, and what its teardown
     /// cut.
     pub fn stop_report(&mut self) -> StopReport {
@@ -1194,7 +1220,7 @@ impl Arbitrary<'_> {
     }
 
     /// One component an ownership move reset, and why.
-    fn ownership_state_reset(&mut self) -> OwnershipStateReset {
+    pub fn ownership_state_reset(&mut self) -> OwnershipStateReset {
         let component = self.entropy.pick([
             OwnershipStateComponent::BranchAggregated,
             OwnershipStateComponent::BranchLifecycle,
@@ -1204,12 +1230,19 @@ impl Arbitrary<'_> {
             OwnershipStateComponent::WasmProcessor,
             OwnershipStateComponent::WindowProcessor,
             OwnershipStateComponent::Inferencer,
+            OwnershipStateComponent::ReordererRows,
+            OwnershipStateComponent::CorrelatorRecords,
+            OwnershipStateComponent::RequiredWaitMessages,
+            OwnershipStateComponent::EmitterUncommittedRecords,
+            OwnershipStateComponent::IcebergStagedRows,
+            OwnershipStateComponent::RateLimitAllowances,
         ]);
         let cause = self.entropy.pick([
             OwnershipStateResetCause::MissingCheckpoint,
             OwnershipStateResetCause::InvalidCheckpoint,
             OwnershipStateResetCause::ConflictingCheckpoint,
             OwnershipStateResetCause::ExpiredBranchMetadata,
+            OwnershipStateResetCause::NoReplica,
         ]);
         OwnershipStateReset { component, cause }
     }

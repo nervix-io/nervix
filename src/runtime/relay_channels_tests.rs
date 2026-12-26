@@ -142,6 +142,62 @@ fn bolero_relay_sequences_preserve_exact_lifetimes_and_order() {
         });
 }
 
+/// Whether `slot` has learned that failover replaced the owner it delivers to.
+fn route_withdrawn(slot: &RelayOutboundSlot) -> bool {
+    use futures_util::FutureExt as _;
+    slot.route_withdrawn().now_or_never().is_some()
+}
+
+/// Only a forced swap that moves a unit's owner withdraws the unit's route, and only the ingress,
+/// which delivers to that owner, learns it. A route a successor replaces, one a forced swap retires
+/// because only consumers moved, and one a retiring relay ends are not withdrawn.
+#[nervix_primitives::test]
+async fn only_a_forced_swap_that_moves_the_owner_withdraws_its_route() {
+    let channels = RelayChannels::default();
+    let branch = channels.bind_relay(&None, Unit::SINGLE);
+
+    let replaced = branch.ingress();
+    channels.replace_owner_of(&[Unit::SINGLE]);
+    assert!(replaced.cancellation().is_cancelled());
+    assert!(
+        !route_withdrawn(&replaced),
+        "a successor replaced the route"
+    );
+
+    let consumers_moved = branch.ingress();
+    channels.fence_routing_of(&[Unit::SINGLE], &[], &[]);
+    assert!(consumers_moved.cancellation().is_cancelled());
+    assert!(
+        !route_withdrawn(&consumers_moved),
+        "the forced swap moved only the unit's consumers"
+    );
+
+    channels.replace_owner_of(&[Unit::SINGLE]);
+    let owner_moved = branch.ingress();
+    let outbound = branch.outbound(channel());
+    assert!(!route_withdrawn(&owner_moved));
+    channels.fence_routing_of(&[Unit::SINGLE], &[Unit::SINGLE], &[]);
+    assert!(owner_moved.cancellation().is_cancelled());
+    assert!(
+        route_withdrawn(&owner_moved),
+        "the forced swap moved the owner"
+    );
+    assert!(outbound.cancellation().is_cancelled());
+    assert!(
+        !route_withdrawn(&outbound),
+        "only the ingress delivers to the owner"
+    );
+
+    channels.replace_owner_of(&[Unit::SINGLE]);
+    let retiring = branch.ingress();
+    channels.retire_all();
+    assert!(retiring.cancellation().is_cancelled());
+    assert!(
+        !route_withdrawn(&retiring),
+        "a retiring relay withdraws nothing"
+    );
+}
+
 #[test]
 fn withdrawal_releases_the_branch_after_its_last_producer_ends() {
     let channels = RelayChannels::default();
@@ -202,6 +258,11 @@ fn relay_channel_cost() {
     let allocated = tikv_jemalloc_ctl::thread::allocatedp::read().expect("server uses jemalloc");
     let deallocated =
         tikv_jemalloc_ctl::thread::deallocatedp::read().expect("server uses jemalloc");
+    let read_counter = |counter: tikv_jemalloc_ctl::thread::ThreadLocal<u64>| {
+        // SAFETY: Only the two counters acquired by this synchronous test are read on its own
+        // thread, before that thread starts cleanup.
+        unsafe { counter.get() }
+    };
     let retained = branch.ingress();
     let references = StdArc::strong_count(&retained);
     let selected = branch.ingress();
@@ -210,7 +271,7 @@ fn relay_channel_cost() {
     for retained_branch in [false, true] {
         for sample in 0..5 {
             let mut timings = Vec::with_capacity(10_000);
-            let before = allocated.get();
+            let before = read_counter(allocated);
             let whole = Instant::now();
             for _ in 0..10_000 {
                 let start = Instant::now();
@@ -223,7 +284,7 @@ fn relay_channel_cost() {
                 timings.push(start.elapsed().as_nanos());
             }
             let elapsed = whole.elapsed();
-            let bytes = allocated.get() - before;
+            let bytes = read_counter(allocated) - before;
             timings.sort_unstable();
             println!(
                 "relay-channel retained_branch={retained_branch} sample={sample} operations=10000 \
@@ -236,8 +297,8 @@ fn relay_channel_cost() {
             assert_eq!(bytes, 0, "an established selection allocates no bytes");
         }
     }
-    let allocated_before = allocated.get();
-    let freed_before = deallocated.get();
+    let allocated_before = read_counter(allocated);
+    let freed_before = read_counter(deallocated);
     let start = Instant::now();
     for _ in 0..10_000 {
         channels.retire_branch(&key);
@@ -246,8 +307,8 @@ fn relay_channel_cost() {
         assert_eq!(channels.branches.load().len(), 1);
     }
     channels.retire_branch(&key);
-    let allocated_churn = allocated.get() - allocated_before;
-    let freed_churn = deallocated.get() - freed_before;
+    let allocated_churn = read_counter(allocated) - allocated_before;
+    let freed_churn = read_counter(deallocated) - freed_before;
     println!(
         "relay-channel-churn cycles=10000 ns_per_cycle={} allocated_bytes={allocated_churn} \
          deallocated_bytes={freed_churn} live_branches={}",
@@ -255,6 +316,68 @@ fn relay_channel_cost() {
         channels.branches.load().len()
     );
     assert!(channels.branches.load().is_empty());
+}
+
+/// A forced swap that moves a unit away from this node ends the unit's owner here once that owner
+/// has handed on what it holds. The channels it does that along stay open, and each receiver learns
+/// that it is withdrawn from this owner, whether a branch reaches it before the swap says so or
+/// after. The ingress learns nothing: it names the owner. Neither does another unit, whose owner
+/// stays.
+#[nervix_primitives::test]
+async fn withdrawing_a_leaving_owners_receivers_keeps_its_channels_open() {
+    use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation};
+    let (leaving, staying) = (Unit::partition(0), Unit::partition(1));
+    let channels = RelayChannels::for_units(&[leaving, staying]);
+    let branch = channels.bind_relay(&string_branch_key("tenant", "eta"), leaving);
+    let sibling = channels.bind_relay(&string_branch_key("tenant", "acme"), staying);
+    let domain = DomainName::parse("sales").expect("valid domain");
+    let relay = RelayName::parse("events").expect("valid relay");
+    let node = ClusterNodeName::parse("node-2").expect("valid node");
+    let mut index = SubscriptionInterestIndex::default();
+    index.record(
+        "sales",
+        "events",
+        &ClusterNodeIdentity::new(node.clone(), ClusterNodeIncarnation::new(1)),
+        1,
+    );
+    let snapshot = StdArc::new(index);
+    let subscriber = |branch: &RelayBranchChannels| {
+        branch
+            .subscriptions(snapshot.clone(), &domain, &relay)
+            .slot(&node, &relay)
+            .expect("live subscriber has a slot")
+    };
+    let consumer = branch.outbound(channel());
+    let subscribed = subscriber(&branch);
+
+    channels.withdraw_receivers_of(&BTreeSet::from([leaving]));
+
+    let first_reached_after = branch.outbound(RelayOutboundChannel {
+        node_id: ClusterNodeName::parse("node-3").expect("valid peer"),
+        ..channel()
+    });
+    for receiver in [&consumer, &subscribed, &first_reached_after] {
+        assert!(!receiver.cancellation().is_cancelled());
+        assert!(route_withdrawn(receiver));
+    }
+    let ingress = branch.ingress();
+    assert!(!ingress.cancellation().is_cancelled());
+    assert!(!route_withdrawn(&ingress));
+    for receiver in [sibling.outbound(channel()), subscriber(&sibling)] {
+        assert!(!route_withdrawn(&receiver), "the other unit's owner stays");
+    }
+
+    channels.replace_owner_of(&[leaving]);
+    for receiver in [&consumer, &subscribed, &first_reached_after] {
+        assert!(receiver.cancellation().is_cancelled());
+    }
+    for receiver in [branch.outbound(channel()), subscriber(&branch)] {
+        assert!(!receiver.cancellation().is_cancelled());
+        assert!(
+            !route_withdrawn(&receiver),
+            "the unit's next route withdraws nothing"
+        );
+    }
 }
 
 #[test]

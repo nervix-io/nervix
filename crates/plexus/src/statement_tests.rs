@@ -391,7 +391,8 @@ fn emitter_context_suggestions_do_not_leak_schema_keywords() {
 
 #[test]
 fn deduplicator_context_suggestions_do_not_leak_schema_keywords() {
-    let input = "CREATE DEDUPLICATOR dedup FROM ss1 DEDUPLICATE ON input.transaction_id MAX ";
+    let input = "CREATE DEDUPLICATOR dedup FROM ss1 DEDUPLICATE ON SCHEMA remembered INHERIT \
+                 transaction_id MAX ";
     let suggestions = suggest_statement(input, input.len());
     assert!(suggestions.contains(&"TIME".to_string()));
     assert!(!suggestions.contains(&"JSON".to_string()));
@@ -403,7 +404,7 @@ fn from_relay_context_suggests_where_without_schema_keyword_leakage() {
     let input = "CREATE DEDUPLICATOR dedup FROM ss1 ";
     let suggestions = suggest_statement(input, input.len());
     assert!(suggestions.contains(&"WHERE".to_string()));
-    assert!(suggestions.contains(&"DEDUPLICATE ON".to_string()));
+    assert!(suggestions.contains(&"DEDUPLICATE ON SCHEMA".to_string()));
     assert!(!suggestions.contains(&"JSON".to_string()));
     assert!(!suggestions.contains(&"AVRO".to_string()));
 }
@@ -425,13 +426,16 @@ fn calls_and_scopes_named_like_clause_keywords_keep_the_following_clauses_offere
             "FILTER",
         ),
         (
-            "CREATE DEDUPLICATOR distinct_peaks FROM sensors DEDUPLICATE ON input.id ",
-            "CREATE DEDUPLICATOR distinct_peaks FROM sensors DEDUPLICATE ON max(input.readings) ",
+            "CREATE DEDUPLICATOR distinct_peaks FROM sensors DEDUPLICATE ON SCHEMA remembered SET \
+             id = input.id ",
+            "CREATE DEDUPLICATOR distinct_peaks FROM sensors DEDUPLICATE ON SCHEMA remembered SET \
+             id = max(input.readings) ",
             "MAX",
         ),
         (
-            "CREATE REORDERER peaks_in_order FROM sensors BY input.id ",
-            "CREATE REORDERER peaks_in_order FROM sensors BY max(input.readings) ",
+            "CREATE REORDERER peaks_in_order FROM sensors BY SCHEMA peak_order SET id = input.id ",
+            "CREATE REORDERER peaks_in_order FROM sensors BY SCHEMA peak_order SET id = \
+             max(input.readings) ",
             "MAX",
         ),
         (
@@ -489,7 +493,7 @@ fn collection_expression_body_preserves_route_completion_context() {
         "[input.first, input.second]",
         "array(input.first, input.second)",
         "vec(input.first, input.second)",
-        "slice(input.items, 0, 2)",
+        "list_range(input.items, 0, 2)",
     ] {
         let input = format!(
             "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = {expression} "
@@ -503,56 +507,92 @@ fn collection_expression_body_preserves_route_completion_context() {
 }
 
 #[test]
-fn tolerant_conversion_body_does_not_change_route_completion_context() {
-    let literal = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = 1 ";
-    let converted = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = \
-                     TRY_CAST(input.raw AS I64) ";
-    assert_eq!(
-        suggest_statement(literal, literal.len()),
-        suggest_statement(converted, converted.len())
-    );
+fn conversion_completion_offers_the_call_and_the_declared_type() {
+    let junction = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = ";
+    for function in ["CAST", "TRY_CAST", "PARSE", "TRY_PARSE"] {
+        let call = format!("{junction}{function} ");
+        assert_eq!(suggest_statement(&call, call.len()), ["(", "::<"]);
 
-    let unfinished_conversion = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET \
-                                 result = TRY_CAST(input.raw AS ";
-    assert_eq!(
-        suggest_statement(unfinished_conversion, unfinished_conversion.len()),
-        Vec::<String>::new(),
-        "a conversion's type position is not an expression operand"
-    );
+        for open in ["::<", "::<VEC<", "::<ARRAY<VEC<"] {
+            let argument = format!("{junction}{function}{open}");
+            let suggestions = suggest_statement(&argument, argument.len());
+            for ty in ["ARRAY", "VEC", "I64", "BOOL", "STRING", "DATETIME"] {
+                assert!(
+                    suggestions.iter().any(|item| item == ty),
+                    "{argument}: {suggestions:?}"
+                );
+            }
+            assert!(
+                !suggestions
+                    .iter()
+                    .any(|item| item.starts_with("ref:expression"))
+            );
+            assert!(!suggestions.iter().any(|item| item == "WHERE"));
+        }
+
+        let argument = format!("{junction}{function}::<ARRAY<I64, ");
+        assert_eq!(
+            suggest_statement(&argument, argument.len()),
+            ["array_length"]
+        );
+        let literal = format!("{junction}1 ");
+        for body in [
+            "(input.raw)",
+            "::<I64>(input.raw)",
+            "::<VEC<ARRAY<I64, 2>>>(input.raw)",
+        ] {
+            let converted = format!("{junction}{function}{body} ");
+            assert_eq!(
+                suggest_statement(&literal, literal.len()),
+                suggest_statement(&converted, converted.len()),
+                "{converted}"
+            );
+        }
+    }
 }
 
 #[test]
-fn list_conversion_body_does_not_change_route_completion_context() {
-    let literal = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = 1 ";
-    for expression in [
-        "input.readings AS VEC<F32>",
-        "input.matrix AS ARRAY<F64, 64, 2>",
-        "TRY_CAST(input.matrix AS VEC<VEC<I32>>)",
-        "TRY_CAST(input.raw AS VEC<I64> AS ARRAY<STRING, 3>)",
+fn total_completion_offers_the_declared_type_after_a_total_only() {
+    let junction = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = ";
+    let window = "CREATE WINDOW PROCESSOR summary FROM readings WIDTH 3 MESSAGES STEP 3 MESSAGES \
+                  UNPARAMETRIZED TO summaries SET result = ";
+    for (route, function) in [
+        (junction, "sum"),
+        (junction, "MEAN"),
+        (window, "SUM"),
+        (window, "avg"),
     ] {
-        let input = format!(
-            "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = {expression} "
+        let head = format!("{route}{function}::");
+        assert_eq!(suggest_statement(&head, head.len()), ["<"], "{head}");
+
+        let argument = format!("{route}{function}::<");
+        let suggestions = suggest_statement(&argument, argument.len());
+        for ty in ["I64", "U8", "F32", "F64"] {
+            assert!(
+                suggestions.iter().any(|item| item == ty),
+                "{argument}: {suggestions:?}"
+            );
+        }
+        assert!(
+            !suggestions
+                .iter()
+                .any(|item| item.starts_with("ref:expression"))
         );
+
+        let literal = format!("{route}1 ");
+        let written = format!("{route}{function}::<I64>(input.raw) ");
         assert_eq!(
-            suggest_statement(literal, literal.len()),
-            suggest_statement(&input, input.len()),
-            "completion changed after {expression}",
+            suggest_statement(&literal, literal.len()),
+            suggest_statement(&written, written.len()),
+            "{written}"
         );
     }
-
-    for unfinished in [
-        "input.raw AS VEC<",
-        "input.raw AS ARRAY<F32, ",
-        "TRY_CAST(input.raw AS VEC<",
-        "TRY_CAST(input.raw AS ARRAY<VEC<",
-    ] {
-        let input = format!(
-            "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = {unfinished}"
-        );
-        assert_eq!(
-            suggest_statement(&input, input.len()),
-            Vec::<String>::new(),
-            "a list type position is not an expression operand: {unfinished}"
+    for function in ["abs", "count", "first"] {
+        let head = format!("{junction}{function}::");
+        let suggestions = suggest_statement(&head, head.len());
+        assert!(
+            !suggestions.iter().any(|item| item == "<"),
+            "{head}: {suggestions:?}"
         );
     }
 }
@@ -1157,8 +1197,9 @@ fn parses_junction_statement_with_implicit_attached_mode() {
 #[test]
 fn parses_deduplicator_statement_with_implicit_attached_mode() {
     let parsed = parse_statement(
-        "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.transaction_id MAX TIME 10m \
-         PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+        "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON SCHEMA remembered INHERIT \
+         transaction_id MAX TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms \
+         MAX BATCH SIZE 1MiB;",
     )
     .expect("parse should succeed");
 
@@ -1354,14 +1395,14 @@ fn every_node_with_routes_takes_its_own_error_arms_before_its_first_route() {
         ),
         (
             "deduplicator",
-            "CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON input.transaction_id MAX \
-             TIME 10m PARAMETRIZED BY tenant_branch",
+            "CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON SCHEMA remembered INHERIT \
+             transaction_id MAX TIME 10m PARAMETRIZED BY tenant_branch",
             "TO deduped INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB",
         ),
         (
             "reorderer",
-            "CREATE REORDERER order_txns FROM inbound BY input.sequence MAX TIME 10s PARAMETRIZED \
-             BY tenant_branch",
+            "CREATE REORDERER order_txns FROM inbound BY SCHEMA txn_order INHERIT sequence MAX \
+             TIME 10s PARAMETRIZED BY tenant_branch",
             "TO ordered INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB",
         ),
         (
@@ -1404,10 +1445,10 @@ fn a_generator_takes_no_error_arms_of_its_own() {
 fn parametrization_clauses_parse_and_complete_across_runtime_definitions() {
     for statement in [
         "CREATE RELAY raw SCHEMA metric UNPARAMETRIZED;",
-        "CREATE DEDUPLICATOR dedup FROM raw DEDUPLICATE ON input.value MAX TIME 10m \
+        "CREATE DEDUPLICATOR dedup FROM raw DEDUPLICATE ON SCHEMA remembered INHERIT value MAX \
+         TIME 10m UNPARAMETRIZED TO projected INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+        "CREATE REORDERER reorder FROM raw BY SCHEMA value_order INHERIT value MAX TIME 10s \
          UNPARAMETRIZED TO projected INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
-        "CREATE REORDERER reorder FROM raw BY input.value MAX TIME 10s UNPARAMETRIZED TO \
-         projected INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         "CREATE JUNCTION join_streams FROM left, right UNPARAMETRIZED TO joined INHERIT ALL FLUSH \
          EACH 100ms MAX BATCH SIZE 1MiB;",
         "CREATE WINDOW PROCESSOR window_metrics FROM raw WIDTH 2 MESSAGES STEP 2 MESSAGES \
@@ -1419,9 +1460,9 @@ fn parametrization_clauses_parse_and_complete_across_runtime_definitions() {
         "CREATE WASM PROCESSOR filter_even FROM raw USING RESOURCE wasm_filter VERSION 1 FILE \
          'processors/filter_even.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS \
          4096 UNPARAMETRIZED TO projected;",
-        "CREATE CORRELATOR joined LEFT FROM incoming RIGHT FROM settlements CORRELATE WHERE \
-         left.id = right.id MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
-         UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;",
+        "CREATE CORRELATOR joined LEFT FROM incoming RIGHT FROM settlements CORRELATE BY SCHEMA \
+         id_key LEFT INHERIT id RIGHT INHERIT id MATCH EARLIEST MAX TIME 5s ON CORRELATION \
+         TIMEOUT DROP, DROP UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;",
         "CREATE GENERATOR sample USING MATERIALIZED STATE readings EACH 100ms UNPARAMETRIZED TO \
          samples SET value = relay_state.readings.value FLUSH IMMEDIATE;",
         "ALTER RELAY raw SET UNPARAMETRIZED;",
@@ -1552,15 +1593,15 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
     )]
 #[case::alter_deduplicator(
         "ALTER DEDUPLICATOR dedup_events ADD FROM incoming_b WHERE input.active, SET \
-             DEDUPLICATE ON concat(input.tenant, ','), input.id, SET MAX TIME 20m, ADD ROUTE TO \
+             DEDUPLICATE ON SCHEMA remembered SET tenant = concat(input.tenant, ','), id = input.id, SET MAX TIME 20m, ADD ROUTE TO \
              audit INHERIT ALL FLUSH IMMEDIATE, SET DETACHED;",
         None,
         &[]
     )]
 #[case::alter_reorderer(
-        "ALTER REORDERER order_events ADD FROM incoming_b WHERE input.active, SET BY \
-             concat(input.tenant, ','), input.id, SET MAX TIME 20m, ADD ROUTE TO audit INHERIT \
-             ALL FLUSH IMMEDIATE, SET DETACHED;",
+        "ALTER REORDERER order_events ADD FROM incoming_b WHERE input.active, SET BY SCHEMA \
+             event_order SET tenant = concat(input.tenant, ','), id = input.id, SET MAX TIME \
+             20m, ADD ROUTE TO audit INHERIT ALL FLUSH IMMEDIATE, SET DETACHED;",
         None,
         &[]
     )]
@@ -1839,7 +1880,9 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 COLLECT FOR 10ms
                 RIGHT FROM right_current
                 COLLECT FOR 20ms MAX BATCH SIZE 1MiB
-                CORRELATE WHERE left.id = right.id
+                CORRELATE BY SCHEMA id_key
+                  LEFT INHERIT id
+                  RIGHT INHERIT id
                 MATCH EARLIEST
                 MAX TIME 5s
                 ON CORRELATION TIMEOUT DROP, DROP
@@ -1880,7 +1923,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE DEDUPLICATOR dedup_txns
                 FROM ss1
-                DEDUPLICATE ON input.transaction_id
+                DEDUPLICATE ON SCHEMA remembered INHERIT transaction_id
                 MAX TIME 10m
                 PARAMETRIZED BY tenant
                 TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -1892,7 +1935,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         "
             CREATE DEDUPLICATOR dedup_txns
                 FROM ss1
-                DEDUPLICATE ON input.transaction_id
+                DEDUPLICATE ON SCHEMA remembered INHERIT transaction_id
                 MAX TIME 10m
                 PARAMETRIZED BY tenant
                 TO ss2 INHERIT ALL WHERE note = $s$line\nbreak$s$
@@ -1917,7 +1960,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE DEDUPLICATOR dedup_txns
                 FROM ss1
-                DEDUPLICATE ON input.transaction_id
+                DEDUPLICATE ON SCHEMA remembered INHERIT transaction_id
                 MAX TIME 10m
                 PARAMETRIZED BY tenant
                 TO ss2 INHERIT ALL WHERE battery_pct < 15.0 AND score >= 80.0

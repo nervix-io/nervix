@@ -1,23 +1,34 @@
-//! Tests of how a parametrizer's `MAX BRANCHES` is divided among its partitions.
+//! Tests of the declaration kinds and of how a parametrizer's `MAX BRANCHES` is divided among its
+//! partitions.
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Coverage of the shares: exact totals, the order of the remainder, every partition
-//!   count up to the total, a count above the total, units and the rendered groups.
-//! - **Depends on.** Resolved partition layouts, execution units and the shares.
-//! - **Must not know.** Where the shares are enforced or how a layout is resolved.
+//! - **Owns.** Coverage of what each declaration kind writes, and of the shares: exact totals, the
+//!   order of the remainder, every partition count up to the total, a count above the total, units
+//!   and the rendered groups; and of the units a key can move between when the count changes.
+//! - **Depends on.** Partition declarations and their kinds, resolved partition layouts, execution
+//!   units and the shares.
+//! - **Must not know.** Where the shares are enforced, how a layout is resolved or who offers the
+//!   kinds.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::num::{NonZeroU16, NonZeroU64};
+use std::{
+    collections::BTreeSet,
+    num::{NonZeroU16, NonZeroU64},
+};
 
-use meticulous::OptionExt as _;
+use error_stack::Report;
+use meticulous::{OptionExt as _, ResultExt as _};
+use strum::IntoEnumIterator as _;
 
-use super::{BranchShareGroup, BranchShares, ResolvedParametrizerPartitions};
-use crate::Unit;
+use super::{
+    BranchShareGroup, BranchShares, ParametrizerPartitionsKind, ResolvedParametrizerPartitions,
+};
+use crate::{PartitionSeed, Unit};
 
 fn total(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).assured("the tests name positive totals")
@@ -177,4 +188,65 @@ fn the_largest_total_over_the_largest_count_divides_without_overflow() {
     }
     assert_eq!(sum, u128::from(u64::MAX));
     assert_eq!(shares.effective_total(), NonZeroU64::MAX);
+}
+
+#[test]
+fn each_declaration_kind_writes_the_count_and_text_of_its_declaration() {
+    let kinds: Vec<ParametrizerPartitionsKind> = ParametrizerPartitionsKind::iter().collect();
+    assert_eq!(
+        kinds,
+        [
+            ParametrizerPartitionsKind::Direct,
+            ParametrizerPartitionsKind::Inherited,
+            ParametrizerPartitionsKind::InheritedGrouped,
+        ],
+        "the kinds follow the order of the declarations"
+    );
+    for kind in kinds {
+        let declaration = kind
+            .declare(|| "4".parse::<NonZeroU16>().map_err(Report::new))
+            .assured("4 is a valid partition count");
+        assert_eq!(ParametrizerPartitionsKind::from(declaration), kind);
+        assert_eq!(
+            kind.writes_count(),
+            declaration.declared_count().is_some(),
+            "{kind:?} writes a count exactly when its declaration declares one"
+        );
+        assert_eq!(
+            kind.choice().replace("<count>", "4"),
+            declaration.to_string(),
+            "{kind:?} is spelled as its declaration is written"
+        );
+        let refused = kind.declare(|| "four".parse::<NonZeroU16>().map_err(Report::new));
+        assert_eq!(
+            refused.is_err(),
+            kind.writes_count(),
+            "{kind:?} reads a count only when it writes one"
+        );
+    }
+}
+
+#[test]
+fn a_key_moves_between_two_units_exactly_when_one_seed_belongs_to_both() {
+    for previous in 1..=12_u16 {
+        for next in 1..=12_u16 {
+            let before = ResolvedParametrizerPartitions::Direct(count(previous));
+            let after = ResolvedParametrizerPartitions::Direct(count(next));
+            // The remainders of a seed repeat after the product of the two counts at the latest.
+            let mut moves = BTreeSet::new();
+            for number in 0..u64::from(previous) * u64::from(next) {
+                let seed = PartitionSeed::from_le_bytes(number.to_le_bytes());
+                moves.insert((before.unit_of(seed), after.unit_of(seed)));
+            }
+            for unit in before.units() {
+                for target in after.units() {
+                    assert_eq!(
+                        before.may_move(unit, after, target),
+                        moves.contains(&(unit, target)),
+                        "from {unit:?} of {previous} to {target:?} of {next}",
+                    );
+                }
+            }
+        }
+    }
 }

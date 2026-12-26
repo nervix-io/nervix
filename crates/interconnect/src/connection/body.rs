@@ -17,17 +17,21 @@ use nervix_execution::{
 
 use super::BODY_CHUNK_BYTES;
 use crate::{
-    PoolClass, RemoteOperationFailureKind, TransportError, operation::OPERATION_FAILURE_HEADER,
-    request::RemoteRequestFailure, wire,
+    ExchangeDeadline, PoolClass, RemoteOperationFailureKind, TransportError,
+    operation::OPERATION_FAILURE_HEADER, request::RemoteRequestFailure, settings::within, wire,
 };
 
 /// Read a refused opening under its body bound, retaining a reported operation outcome. Protocol
 /// and transport errors do not carry an operation outcome.
+///
+/// The refusal's text may wait for memory until `waits_until`, when its request named a time to
+/// wait. A refusal whose text found no room by then stands without it.
 pub(super) async fn read_error_response(
     executor: &Executor,
     class: PoolClass,
     limit: u64,
     response: Response<RecvStream>,
+    waits_until: Option<ExchangeDeadline>,
 ) -> Report<TransportError> {
     let status = response.status();
     let kind = match response.headers().get(OPERATION_FAILURE_HEADER) {
@@ -51,13 +55,15 @@ pub(super) async fn read_error_response(
         Ok(declared) => declared,
         Err(error) => return error,
     };
-    let message = match read_body(executor, class.charge(), declared, response.into_body()).await {
-        Ok(message) => message,
-        Err(error) => return error,
+    let text = read_body(executor, class.charge(), declared, response.into_body());
+    let message = match within(waits_until, text).await {
+        Ok(Ok(message)) => String::from_utf8_lossy(message.as_ref()).into_owned(),
+        Ok(Err(error)) => return error,
+        Err(_) => "this node had no memory for the text of the refusal in time".to_string(),
     };
     let error = Report::new(TransportError::RemoteRejected {
         status: status.as_u16(),
-        message: String::from_utf8_lossy(message.as_ref()).into_owned(),
+        message,
     });
     match kind {
         Some(kind) => error.attach(kind),
@@ -289,14 +295,10 @@ where
     Ok(())
 }
 
-/// The length the sender declared for a body, which its receiver charges before reading any of it.
-/// Every interconnect body declares its length, so a body without one, or declared longer than
-/// `limit`, is malformed.
-pub(super) fn declared_length(
-    headers: &http::HeaderMap,
-    limit: u64,
-) -> Result<u64, Report<TransportError>> {
-    let declared = headers
+/// The length the sender declared for a body, whatever its receiver accepts. Every interconnect
+/// body declares its length, so a body without one is malformed.
+pub(super) fn declared_bytes(headers: &http::HeaderMap) -> Result<u64, Report<TransportError>> {
+    headers
         .get(http::header::CONTENT_LENGTH)
         .ok_or_else(|| {
             Report::new(TransportError::Decode(
@@ -306,7 +308,16 @@ pub(super) fn declared_length(
         .to_str()
         .map_err(|error| TransportError::with_cause(Report::new(error), TransportError::Decode))?
         .parse::<u64>()
-        .map_err(|error| TransportError::with_cause(Report::new(error), TransportError::Decode))?;
+        .map_err(|error| TransportError::with_cause(Report::new(error), TransportError::Decode))
+}
+
+/// The length the sender declared for a body, which its receiver charges before reading any of it.
+/// A body declared longer than `limit` is malformed, as one that declares no length is.
+pub(super) fn declared_length(
+    headers: &http::HeaderMap,
+    limit: u64,
+) -> Result<u64, Report<TransportError>> {
+    let declared = declared_bytes(headers)?;
     if declared > limit {
         return Err(Report::new(TransportError::Decode(format!(
             "the body declares {declared} bytes, more than its limit of {limit}"

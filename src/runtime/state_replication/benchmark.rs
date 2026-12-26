@@ -9,7 +9,10 @@ use nervix_interconnect::BranchCheckpointCursor;
 use nervix_models::{ClusterNodeName, DomainName, DomainNodeRef, ModelKind, ModelName, Timestamp};
 use nervix_primitives::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-use super::{replica_catch_up::StateOwner, *};
+use super::{
+    replica_catch_up::{CatchUpRound, StateOwner},
+    *,
+};
 use crate::runtime_schema::RuntimeValue;
 
 const TOPIC: &str = "orders";
@@ -34,7 +37,10 @@ impl StateReplicationBenchmark {
             &self.replica,
             StateSyncAck {
                 placement: self.offsets_placement.clone(),
-                lsm: 1,
+                revision: nervix_models::CheckpointRevision::new(
+                    self.offsets_placement.checkpoint_lineage.current(),
+                    1,
+                ),
             },
         );
     }
@@ -53,6 +59,7 @@ impl StateReplicationBenchmark {
         let owner = ClusterNodeName::parse("node-1").assured("the benchmark node name is valid");
         let replica = ClusterNodeName::parse("node-2").assured("the benchmark node name is valid");
         let offsets_placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(1).into(),
             domain: domain.clone(),
             state: RuntimeState::KafkaOffset,
             kind: ModelKind::Ingestor,
@@ -63,6 +70,7 @@ impl StateReplicationBenchmark {
         runtime.publish_state_assignment(
             offsets_placement.entity(),
             ScheduledStateAssignment {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(1),
                 identity: ScheduledStateIdentity {
                     inferencer_model: None,
                     schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
@@ -100,6 +108,7 @@ impl StateReplicationBenchmark {
                 deduplicator.clone(),
             ),
             ScheduledStateAssignment {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(1),
                 identity: ScheduledStateIdentity {
                     inferencer_model: None,
                     schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
@@ -109,7 +118,7 @@ impl StateReplicationBenchmark {
             },
         );
         let branch_lru = runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Deduplicator,
@@ -129,7 +138,7 @@ impl StateReplicationBenchmark {
             .assured("a benchmark branch key names one field");
             branch_checkpoints.push(
                 runtime
-                    .state_placement_for_unit(
+                    .owner_state_placement_for_unit(
                         &domain,
                         RuntimeStateKind::Deduplicator,
                         ModelKind::Deduplicator,
@@ -146,6 +155,7 @@ impl StateReplicationBenchmark {
             });
         }
         let lifecycle = PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(1),
             lsm: 1,
             payload: encode_branch_lru_snapshot(&entries)
                 .assured("the benchmark branch lifecycle encodes"),
@@ -190,7 +200,10 @@ impl StateReplicationBenchmark {
             &self.replica,
             StateSyncAck {
                 placement: self.offsets_placement.clone(),
-                lsm,
+                revision: nervix_models::CheckpointRevision::new(
+                    self.offsets_placement.checkpoint_lineage.current(),
+                    lsm,
+                ),
             },
         );
         committing
@@ -251,18 +264,18 @@ impl StateOwner for InProcessStateOwner {
     async fn checkpoint_after(
         &self,
         placement: &RuntimeStatePlacement,
-        after_lsm: Option<u64>,
+        after: Option<nervix_models::CheckpointRevision>,
     ) -> error_stack::Result<Option<ReceivedCopy>, StateReplicationError> {
         self.requests.fetch_add(1, AtomicOrdering::Relaxed);
         let Some(source) = self
             .runtime
-            .capture_state_checkpoint(placement, after_lsm)
+            .capture_state_checkpoint(placement, after.map(|revision| revision.lsm))
             .await?
         else {
             return Ok(None);
         };
         self.replica
-            .receive_in_process(&self.runtime, placement, source)
+            .receive_in_process(placement, source)
             .await
             .map(Some)
     }
@@ -270,7 +283,7 @@ impl StateOwner for InProcessStateOwner {
     async fn lifecycle_after(
         &self,
         placement: &RuntimeStatePlacement,
-        after_lsm: Option<u64>,
+        after: Option<nervix_models::CheckpointRevision>,
     ) -> error_stack::Result<
         Option<(PersistedRuntimeStateEntry, nervix_execution::Reservation)>,
         StateReplicationError,
@@ -278,7 +291,7 @@ impl StateOwner for InProcessStateOwner {
         self.requests.fetch_add(1, AtomicOrdering::Relaxed);
         let Some(source) = self
             .runtime
-            .capture_state_checkpoint(placement, after_lsm)
+            .capture_state_checkpoint(placement, after.map(|revision| revision.lsm))
             .await?
         else {
             return Ok(None);
@@ -299,6 +312,14 @@ impl StateOwner for InProcessStateOwner {
     ) -> error_stack::Result<OwnerCheckpointListing, StateReplicationError> {
         self.requests.fetch_add(1, AtomicOrdering::Relaxed);
         Ok(self.runtime.branch_checkpoint_listing(lifecycle, after))
+    }
+
+    /// No interconnect joins the two runtimes, so nothing carries an acknowledgement.
+    fn acknowledge(
+        &self,
+        _placement: &RuntimeStatePlacement,
+        _revision: nervix_models::CheckpointRevision,
+    ) {
     }
 }
 
@@ -322,6 +343,7 @@ impl ReplicaCatchUpBenchmark {
             runtime.publish_state_assignment(
                 identity.clone(),
                 ScheduledStateAssignment {
+                    checkpoint_lineage: nervix_models::CheckpointLineage::new(1),
                     identity: ScheduledStateIdentity {
                         inferencer_model: None,
                         schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
@@ -332,7 +354,7 @@ impl ReplicaCatchUpBenchmark {
             );
         }
         let branch_lru = owner
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Deduplicator,
@@ -351,7 +373,7 @@ impl ReplicaCatchUpBenchmark {
             )])
             .assured("a benchmark branch key names one field");
             let placement = owner
-                .state_placement_for_unit(
+                .owner_state_placement_for_unit(
                     &domain,
                     RuntimeStateKind::Deduplicator,
                     ModelKind::Deduplicator,
@@ -366,7 +388,7 @@ impl ReplicaCatchUpBenchmark {
             let checkpoint = state
                 .latest_snapshot()
                 .assured("an empty deduplicator state encodes");
-            lifecycle.hold_passive_checkpoint(&placement, checkpoint.lsm);
+            lifecycle.hold_passive_checkpoint(&placement, checkpoint.revision());
             entries.push(BranchSnapshotEntry {
                 key: Some(key),
                 last_ingestion: Timestamp::from_unix_nanos(1),
@@ -374,6 +396,7 @@ impl ReplicaCatchUpBenchmark {
             });
         }
         let lifecycle_snapshot = PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(1),
             lsm: 1,
             payload: encode_branch_lru_snapshot(&entries)
                 .assured("the benchmark branch lifecycle encodes"),
@@ -410,6 +433,7 @@ impl ReplicaCatchUpBenchmark {
                 &self.lifecycle,
                 &mut self.checkpoints,
                 Some(RuntimeStateKind::Deduplicator),
+                CatchUpRound::First,
             )
             .await;
         self.owner

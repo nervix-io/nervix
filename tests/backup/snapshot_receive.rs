@@ -1,7 +1,8 @@
 //! Public snapshot receive scenarios using identities from the archive's validated descriptors.
 //! Layer: test harness.
-//! Owns: bounded long branch keys and complete archived placement selection.
-//! Depends on: public archives and the authenticated snapshot probe.
+//! Owns: bounded long branch keys, complete archived placement selection, and following the copies
+//! that replicas take of running branches.
+//! Depends on: public archives, the authenticated snapshot probe and the scenario's fault controls.
 //! Must not know: runtime placement maps or native checkpoint encoding.
 
 #![cfg_attr(
@@ -9,11 +10,15 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_backup::DescribedRuntimeState;
+use nervix_backup::{BranchLifecycleRecord, DescribedRuntimeState};
 use nervix_interconnect::{RuntimeState, RuntimeStateKind, StatePlacementEnvelope};
 use nervix_models::{BranchKeyFields, ModelKind};
 
 use super::*;
+use crate::common::cluster::{ArchivedBranchList, node_name};
+
+/// Bounds the wait for a list of branches that its owner publishes every snapshot interval.
+const PUBLISHED_LIFECYCLE_WAIT: Duration = Duration::from_secs(90);
 
 #[then(
     expr = "in a multi-node cluster backup {string} inferencer {string} is installed on its \
@@ -147,6 +152,19 @@ async fn snapshot_receive_admission(world: &mut ScenarioWorld, file: String, nod
         );
 }
 
+/// The list of branches that survives the loss of a processor's owner, beside the copies of both its
+/// branches that a replica holds.
+///
+/// The parametrizer's partition keeps the list, and the list reaches a replica apart from the
+/// processor's copies. A promoted replica continues only the branches the list names.
+#[derive(Debug, Clone, Copy)]
+enum SurvivingBranchList {
+    /// The list names both branches.
+    Current,
+    /// The list is an earlier revision than the one that names both branches.
+    Older,
+}
+
 /// The archive supplies the production lifecycle identity without reconstructing a schema digest.
 /// Complete checkpoint bytes are then observed through authenticated checkpoint requests.
 #[given(
@@ -159,7 +177,15 @@ async fn inferencer_replica_checkpoints(
     replica: String,
     owner: String,
 ) {
-    branch_replica_checkpoints(world, ModelKind::Inferencer, entity, replica, owner).await;
+    branch_replica_checkpoints(
+        world,
+        ModelKind::Inferencer,
+        entity,
+        replica,
+        owner,
+        SurvivingBranchList::Current,
+    )
+    .await;
 }
 
 #[given(
@@ -172,7 +198,225 @@ async fn window_replica_checkpoints(
     replica: String,
     owner: String,
 ) {
-    branch_replica_checkpoints(world, ModelKind::WindowProcessor, entity, replica, owner).await;
+    branch_replica_checkpoints(
+        world,
+        ModelKind::WindowProcessor,
+        entity,
+        replica,
+        owner,
+        SurvivingBranchList::Current,
+    )
+    .await;
+}
+
+#[given(
+    expr = "deduplicator {string} has complete checkpoints for both branches on replica {string} \
+            of owner {string}"
+)]
+async fn deduplicator_replica_checkpoints(
+    world: &mut ScenarioWorld,
+    entity: String,
+    replica: String,
+    owner: String,
+) {
+    branch_replica_checkpoints(
+        world,
+        ModelKind::Deduplicator,
+        entity,
+        replica,
+        owner,
+        SurvivingBranchList::Current,
+    )
+    .await;
+}
+
+#[given(
+    expr = "reorderer {string} has complete checkpoints for both branches on replica {string} of \
+            owner {string}"
+)]
+async fn reorderer_replica_checkpoints(
+    world: &mut ScenarioWorld,
+    entity: String,
+    replica: String,
+    owner: String,
+) {
+    branch_replica_checkpoints(
+        world,
+        ModelKind::Reorderer,
+        entity,
+        replica,
+        owner,
+        SurvivingBranchList::Current,
+    )
+    .await;
+}
+
+#[given(
+    expr = "window processor {string} has complete checkpoints for both branches on replica \
+            {string} of owner {string}, beside an older list of branches"
+)]
+async fn window_replica_checkpoints_beside_an_older_list(
+    world: &mut ScenarioWorld,
+    entity: String,
+    replica: String,
+    owner: String,
+) {
+    branch_replica_checkpoints(
+        world,
+        ModelKind::WindowProcessor,
+        entity,
+        replica,
+        owner,
+        SurvivingBranchList::Older,
+    )
+    .await;
+}
+
+/// Waits until the list of branches `parametrizer`'s partition keeps now would survive the loss of
+/// `owner`.
+#[given(
+    expr = "a node other than {string} holds the current list of branches of parametrizer {string}"
+)]
+async fn branch_list_held_by_another_node(
+    world: &mut ScenarioWorld,
+    owner: String,
+    parametrizer: String,
+) {
+    let owner = expand_placeholders(world, &owner);
+    let lifecycles = archived_lifecycles(world, &owner, LifecycleCapture::Paused).await;
+    let list = lifecycles
+        .iter()
+        .find(|lifecycle| {
+            lifecycle.owner_kind == ModelKind::Parametrizer
+                && lifecycle.entity.as_str() == parametrizer
+        })
+        .expect("the parametrizer's list of branches is archived");
+    world
+        .cluster()
+        .wait_for_surviving_branch_list(&owner, &branch_list(list))
+        .await
+        .expect("another node holds the list the backup names");
+}
+
+/// From now on every replica of a parametrizer partition keeps the list of branches it holds, as
+/// one does that the owner's newest list has not reached when the owner is lost. Replicas go on
+/// taking every other checkpoint.
+#[when("replicas keep the lists of branches they hold")]
+fn replicas_keep_their_branch_lists(world: &mut ScenarioWorld) {
+    world.fault_injection.keep_replicated_branch_lists();
+}
+
+/// How a step's backup captures the branch lifecycles it reads.
+#[derive(Debug, Clone, Copy)]
+enum LifecycleCapture {
+    /// The domain pauses, and every owner saves its current lifecycles for the backup.
+    Paused,
+    /// The domain runs on, and the backup holds the lifecycle each processor published last.
+    Running,
+}
+
+/// The branch lifecycles a backup taken through `node` captures of the scenario's domain: one for
+/// each processor's unit, and the list of branches of each parametrizer partition.
+async fn archived_lifecycles(
+    world: &mut ScenarioWorld,
+    node: &str,
+    capture: LifecycleCapture,
+) -> Vec<BranchLifecycleRecord> {
+    let file = archive_path(
+        world,
+        &format!(
+            "branch-lifecycles-{}.nvxb",
+            crate::common::raw_session::fresh_execution_reference()
+        ),
+    );
+    let pause = match capture {
+        LifecycleCapture::Paused => "",
+        LifecycleCapture::Running => " WITHOUT PAUSE",
+    };
+    let command = format!(
+        "BACKUP DOMAIN {} TO '{}'{pause};",
+        world.domain,
+        file.display()
+    );
+    world
+        .cluster()
+        .run_command(node, &world.domain, &command)
+        .await
+        .expect("the public client captures lifecycle identities");
+    let archive = described_archive(file).await;
+    let domain = scenario_domain(world, &world.domain);
+    let populated = archive
+        .domains
+        .into_iter()
+        .find(|entry| entry.record.domain == domain)
+        .expect("the populated domain is archived");
+    let mut lifecycles = Vec::new();
+    for state in populated.state {
+        if let DescribedRuntimeState::BranchLifecycle { lifecycle, .. } = state {
+            lifecycles.push(lifecycle);
+        }
+    }
+    lifecycles
+}
+
+/// The lifecycles of the domain once the one that the running `kind` `entity` published last names
+/// both branches of the fixture. The backup that reads them lets the domain run on.
+async fn running_lifecycles(
+    world: &mut ScenarioWorld,
+    owner: &str,
+    kind: ModelKind,
+    entity: &str,
+) -> Vec<BranchLifecycleRecord> {
+    let deadline = Instant::now() + PUBLISHED_LIFECYCLE_WAIT;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let lifecycles = archived_lifecycles(world, owner, LifecycleCapture::Running).await;
+        let named = lifecycles.iter().any(|lifecycle| {
+            lifecycle.owner_kind == kind
+                && lifecycle.entity.as_str() == entity
+                && lifecycle.branches.len() == 2
+        });
+        if named {
+            return lifecycles;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} '{entity}' published no list of both its branches within \
+             {PUBLISHED_LIFECYCLE_WAIT:?}",
+            kind.as_str()
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Where the nodes that keep `lifecycle` keep it.
+fn lifecycle_placement(lifecycle: &BranchLifecycleRecord) -> StatePlacementEnvelope {
+    StatePlacementEnvelope {
+        domain: lifecycle.domain.clone(),
+        state: RuntimeState::BranchLru {
+            schema: lifecycle.schema,
+        },
+        kind: lifecycle.owner_kind,
+        identifier: lifecycle.entity.clone(),
+        unit: lifecycle.unit,
+        branch_key: BranchKeyFields::Unparametrized,
+    }
+}
+
+fn branch_list(lifecycle: &BranchLifecycleRecord) -> ArchivedBranchList {
+    ArchivedBranchList {
+        placement: lifecycle_placement(lifecycle),
+        revision: lifecycle.revision,
+    }
+}
+
+/// Whether `list` names every branch of `lifecycle` in the lifetime `lifecycle` gives it.
+fn names_every_branch(list: &BranchLifecycleRecord, lifecycle: &BranchLifecycleRecord) -> bool {
+    lifecycle.branches.iter().all(|branch| {
+        list.branches
+            .iter()
+            .any(|listed| listed.key == branch.key && listed.incarnation == branch.incarnation)
+    })
 }
 
 async fn branch_replica_checkpoints(
@@ -181,59 +425,142 @@ async fn branch_replica_checkpoints(
     entity: String,
     replica: String,
     owner: String,
+    surviving: SurvivingBranchList,
 ) {
     let state_kind = match owner_kind {
+        ModelKind::Deduplicator => RuntimeStateKind::Deduplicator,
         ModelKind::Inferencer => RuntimeStateKind::Inferencer,
+        ModelKind::Reorderer => RuntimeStateKind::Reorderer,
         ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,
         _ => unreachable!("the step names one supported branch checkpoint owner"),
     };
     let replica = expand_placeholders(world, &replica);
     let owner = expand_placeholders(world, &owner);
-    let file = archive_path(world, "branch-checkpoints.nvxb");
-    let command = format!("BACKUP DOMAIN {} TO '{}';", world.domain, file.display());
-    world
-        .cluster()
-        .run_command(&owner, &world.domain, &command)
-        .await
-        .expect("the public client captures lifecycle identities");
-    let archive = described_archive(file).await;
-    let domain = scenario_domain(world, &world.domain);
-    let lifecycle = archive
-        .domains
+    let lifecycles = match owner_kind {
+        // A backup that pauses the domain waits until the reorderer has released every row it holds.
+        ModelKind::Reorderer => running_lifecycles(world, &owner, owner_kind, &entity).await,
+        _ => archived_lifecycles(world, &owner, LifecycleCapture::Paused).await,
+    };
+    let lifecycle = lifecycles
         .iter()
-        .find(|d| d.record.domain == domain)
-        .expect("the populated domain is archived")
-        .state
-        .iter()
-        .find_map(|state| match state {
-            DescribedRuntimeState::BranchLifecycle { lifecycle, .. }
-                if lifecycle.owner_kind == owner_kind && lifecycle.entity.as_str() == entity =>
-            {
-                Some(lifecycle.clone())
-            }
-            _ => None,
-        })
+        .find(|lifecycle| lifecycle.owner_kind == owner_kind && lifecycle.entity.as_str() == entity)
         .expect("the populated branch lifecycle is archived");
     assert_eq!(
         lifecycle.branches.len(),
         2,
         "the fixture has both branch lifetimes"
     );
-    let placement = StatePlacementEnvelope {
-        domain,
-        state: RuntimeState::BranchLru {
-            schema: lifecycle.schema,
-        },
-        kind: owner_kind,
-        identifier: lifecycle.entity,
-        unit: lifecycle.unit,
-        branch_key: BranchKeyFields::Unparametrized,
-    };
-    world
-        .cluster()
-        .wait_for_branch_replica_checkpoints(&owner, &replica, placement, state_kind)
+    let list = lifecycles
+        .iter()
+        .find(|list| {
+            list.owner_kind == ModelKind::Parametrizer && names_every_branch(list, lifecycle)
+        })
+        .map(branch_list)
+        .expect("the parametrizer's partition lists both branches in the lifetimes they have");
+    let cluster = world.cluster();
+    cluster
+        .wait_for_branch_replica_checkpoints(
+            &owner,
+            &replica,
+            lifecycle_placement(lifecycle),
+            state_kind,
+        )
         .await
         .expect("both complete replica checkpoints cover the current branch publications");
+    match surviving {
+        SurvivingBranchList::Current => cluster
+            .wait_for_surviving_branch_list(&owner, &list)
+            .await
+            .expect("a promoted replica continues both branches, whose list it holds"),
+        SurvivingBranchList::Older => {
+            let held = cluster
+                .held_branch_list_revision(&owner, &list)
+                .await
+                .expect("every node answers which list of branches it holds")
+                .expect("a replica keeps the list of branches it held before");
+            assert!(
+                held < list.revision,
+                "the list held beside owner {owner} must be older than revision {}, found {held}",
+                list.revision
+            );
+        }
+    }
+}
+
+/// From now on every question `replica` asks about inferencer state another node owns reaches that
+/// node `delay` late, as one does that waits for its turn on a busy node.
+#[given(expr = "replica {string} asks for inferencer state {string} late")]
+fn replica_asks_for_inferencer_state_late(
+    world: &mut ScenarioWorld,
+    replica: String,
+    delay: String,
+) {
+    let replica = node_name(&expand_placeholders(world, &replica));
+    let delay = parse_duration_text(&delay).assured("the scenario names a valid delay");
+    world
+        .fault_injection
+        .delay_replica_questions(replica, RuntimeStateKind::Inferencer, delay);
+}
+
+/// From now on every fetch of a copy of inferencer state `replica` was told of reaches the owner
+/// `delay` late, as one does that waits for memory for the copy's first chunk.
+#[given(expr = "replica {string} fetches the inferencer state it was told of {string} late")]
+fn replica_fetches_inferencer_state_late(
+    world: &mut ScenarioWorld,
+    replica: String,
+    delay: String,
+) {
+    let replica = node_name(&expand_placeholders(world, &replica));
+    let delay = parse_duration_text(&delay).assured("the scenario names a valid delay");
+    world
+        .fault_injection
+        .delay_replica_fetches(replica, RuntimeStateKind::Inferencer, delay);
+}
+
+/// Follows what both replicas of a running inferencer store of its two branches until each took
+/// `copies` newer copies of each branch, one after another.
+///
+/// The owner tells its replicas of what changed at most once every publication interval, so a
+/// replica can take one newer copy of a branch in each. A bound well below two intervals for each
+/// copy therefore fails when a replica gets a copy only in every second interval.
+#[then(
+    expr = "within {string} replicas {string} and {string} of owner {string} each take {int} \
+            newer copies of both branches of inferencer {string}"
+)]
+async fn replicas_take_newer_inferencer_copies(
+    world: &mut ScenarioWorld,
+    within: String,
+    first: String,
+    second: String,
+    owner: String,
+    copies: usize,
+    entity: String,
+) {
+    let within = parse_duration_text(&within).assured("the scenario names a valid bound");
+    let owner = expand_placeholders(world, &owner);
+    let replicas = [
+        expand_placeholders(world, &first),
+        expand_placeholders(world, &second),
+    ];
+    let lifecycles = running_lifecycles(world, &owner, ModelKind::Inferencer, &entity).await;
+    let lifecycle = lifecycles
+        .iter()
+        .find(|lifecycle| {
+            lifecycle.owner_kind == ModelKind::Inferencer && lifecycle.entity.as_str() == entity
+        })
+        .assured("the wait above ended on the inferencer's own lifecycle");
+    world
+        .cluster()
+        .wait_for_newer_replica_copies(
+            &owner,
+            &replicas,
+            lifecycle_placement(lifecycle),
+            RuntimeStateKind::Inferencer,
+            copies,
+            within,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("inferencer '{entity}' on {owner}: {error}"));
 }
 
 #[then(expr = "within {string} inferencer {string} has no retained branch for tenant {string}")]

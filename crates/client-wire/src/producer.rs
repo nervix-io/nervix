@@ -18,10 +18,10 @@ use flatbuffers::WIPOffset;
 use meticulous::OptionExt as _;
 use nervix_models::{
     AckWindow, ClientAttachmentId, ClientBatchDefect, ClientEndpointContract,
-    ClientOutcomeUncertainty, ClientProcessingFailure, ClientProducerAdmission,
-    ClientProducerDescription, ClientProducerEndReason, ClientProducerGrant, ClientProducerLimits,
-    ClientProducerPolicy, ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal,
-    DomainName, IngestorName, SchemaField, SessionFrameBytes,
+    ClientOutcomeUncertainty, ClientProducerAdmission, ClientProducerDescription,
+    ClientProducerEndReason, ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy,
+    ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal, DomainName,
+    IngestorName, SchemaField, SessionFrameBytes,
 };
 
 use crate::{
@@ -29,6 +29,7 @@ use crate::{
     common::RequestId,
     frame::{ClientFrame, EncodedFrame, ServerFrame, VerifiedFrame},
     limits::SessionLimits,
+    refused_open::RefusalRecovery,
     row::{decode_field, encode_field},
     server::finish_server_message,
     wire,
@@ -176,13 +177,7 @@ wire_enum!(ALL_PRODUCER_REFUSALS: ClientProducerRefusal => wire::ProducerRefusal
     InTransaction,
 });
 
-wire_enum!(ALL_PROCESSING_FAILURES: ClientProcessingFailure => wire::ProcessingFailure {
-    AckTimedOut,
-    Rejected,
-});
-
 wire_enum!(ALL_OUTCOME_UNCERTAINTIES: ClientOutcomeUncertainty => wire::OutcomeUncertainty {
-    Interrupted,
     OwnerLost,
 });
 
@@ -409,7 +404,11 @@ pub struct ProducerOpened {
 pub enum OpenIngestorDisposition {
     Opened(Box<ProducerOpened>),
     /// Nothing was attached.
-    Refused(ClientProducerRefusal),
+    Refused {
+        refusal: ClientProducerRefusal,
+        /// What the client waits for before it opens the producer again.
+        recovery: RefusalRecovery,
+    },
 }
 
 /// The reply to a request to open a producer.
@@ -429,11 +428,12 @@ impl OpenIngestorOutcome {
                 wire::OpenIngestorDisposition::ProducerOpened,
                 opened.encode(encoder)?,
             ),
-            OpenIngestorDisposition::Refused(refusal) => {
+            OpenIngestorDisposition::Refused { refusal, recovery } => {
                 let refused = wire::ProducerRefused::create(
                     encoder.fbb(),
                     &wire::ProducerRefusedArgs {
                         refusal: Some((*refusal).into()),
+                        recovery: Some((*recovery).into()),
                     },
                 );
                 EncodedUnion::new(wire::OpenIngestorDisposition::ProducerRefused, refused)
@@ -461,9 +461,12 @@ impl OpenIngestorOutcome {
         let disposition = if let Some(opened) = outcome.disposition_as_producer_opened() {
             OpenIngestorDisposition::Opened(Box::new(ProducerOpened::decode(decoder, opened)?))
         } else if let Some(refused) = outcome.disposition_as_producer_refused() {
-            OpenIngestorDisposition::Refused(
-                decoder.required_enumeration("ProducerRefused.refusal", refused.refusal())?,
-            )
+            OpenIngestorDisposition::Refused {
+                refusal: decoder
+                    .required_enumeration("ProducerRefused.refusal", refused.refusal())?,
+                recovery: decoder
+                    .required_enumeration("ProducerRefused.recovery", refused.recovery())?,
+            }
         } else {
             return Err(decoder.unknown_union(
                 "OpenIngestorOutcome.disposition",
@@ -691,12 +694,12 @@ impl SubmissionOutcome {
         &self,
         encoder: &mut Encoder<'_>,
     ) -> Result<EncodedUnion<wire::ReplyBody>, Report<WireEncodeError>> {
-        let disposition = match self.outcome {
+        let disposition = match &self.outcome {
             ClientSubmissionOutcome::NotAdmitted(refusal) => {
                 let not_admitted = wire::SubmissionNotAdmitted::create(
                     encoder.fbb(),
                     &wire::SubmissionNotAdmittedArgs {
-                        refusal: Some(wire_refusal(refusal)),
+                        refusal: Some(wire_refusal(*refusal)),
                     },
                 );
                 EncodedUnion::new(
@@ -708,20 +711,17 @@ impl SubmissionOutcome {
                 wire::SubmissionDisposition::SubmissionCompleted,
                 wire::SubmissionCompleted::create(encoder.fbb(), &wire::SubmissionCompletedArgs {}),
             ),
-            ClientSubmissionOutcome::ProcessingFailed(failure) => {
-                let failed = wire::SubmissionFailed::create(
-                    encoder.fbb(),
-                    &wire::SubmissionFailedArgs {
-                        failure: Some(failure.into()),
-                    },
-                );
-                EncodedUnion::new(wire::SubmissionDisposition::SubmissionFailed, failed)
+            ClientSubmissionOutcome::Rows(_) => {
+                return Err(Report::new(WireEncodeError::InvalidValue {
+                    field: "SubmissionOutcome.disposition",
+                    kind: "whole-batch outcome or separately encoded row parts",
+                }));
             }
             ClientSubmissionOutcome::OutcomeUnknown(cause) => {
                 let unknown = wire::SubmissionOutcomeUnknown::create(
                     encoder.fbb(),
                     &wire::SubmissionOutcomeUnknownArgs {
-                        cause: Some(cause.into()),
+                        cause: Some((*cause).into()),
                     },
                 );
                 EncodedUnion::new(
@@ -749,31 +749,34 @@ impl SubmissionOutcome {
         decoder: Decoder<'_>,
         outcome: wire::SubmissionOutcome<'_>,
     ) -> Result<Self, Report<WireDecodeError>> {
-        let decoded = if let Some(not_admitted) = outcome.disposition_as_submission_not_admitted() {
-            let refusal =
-                decoder.required("SubmissionNotAdmitted.refusal", not_admitted.refusal())?;
-            let Some(refusal) = submission_refusal(refusal) else {
-                return Err(Report::new(WireDecodeError::UnknownEnumValue {
-                    field: "SubmissionNotAdmitted.refusal",
-                    value: refusal.0,
-                }));
-            };
-            ClientSubmissionOutcome::NotAdmitted(refusal)
-        } else if outcome.disposition_as_submission_completed().is_some() {
-            ClientSubmissionOutcome::Completed
-        } else if let Some(failed) = outcome.disposition_as_submission_failed() {
-            ClientSubmissionOutcome::ProcessingFailed(
-                decoder.required_enumeration("SubmissionFailed.failure", failed.failure())?,
-            )
-        } else if let Some(unknown) = outcome.disposition_as_submission_outcome_unknown() {
-            ClientSubmissionOutcome::OutcomeUnknown(
-                decoder.required_enumeration("SubmissionOutcomeUnknown.cause", unknown.cause())?,
-            )
-        } else {
-            return Err(decoder.unknown_union(
-                "SubmissionOutcome.disposition",
-                outcome.disposition_type().0,
-            ));
+        let decoded = match outcome.disposition_type() {
+            // Frame verification has checked the required member, which has no fields to read.
+            wire::SubmissionDisposition::SubmissionCompleted => ClientSubmissionOutcome::Completed,
+            wire::SubmissionDisposition::SubmissionNotAdmitted => {
+                let not_admitted = decoder.required(
+                    "SubmissionOutcome.disposition",
+                    outcome.disposition_as_submission_not_admitted(),
+                )?;
+                let refusal =
+                    decoder.required("SubmissionNotAdmitted.refusal", not_admitted.refusal())?;
+                let Some(refusal) = submission_refusal(refusal) else {
+                    return Err(Report::new(WireDecodeError::UnknownEnumValue {
+                        field: "SubmissionNotAdmitted.refusal",
+                        value: refusal.0,
+                    }));
+                };
+                ClientSubmissionOutcome::NotAdmitted(refusal)
+            }
+            wire::SubmissionDisposition::SubmissionOutcomeUnknown => {
+                let unknown = decoder.required(
+                    "SubmissionOutcome.disposition",
+                    outcome.disposition_as_submission_outcome_unknown(),
+                )?;
+                let cause = decoder
+                    .required_enumeration("SubmissionOutcomeUnknown.cause", unknown.cause())?;
+                ClientSubmissionOutcome::OutcomeUnknown(cause)
+            }
+            other => return Err(decoder.unknown_union("SubmissionOutcome.disposition", other.0)),
         };
         let message = decoder.text("SubmissionOutcome.message", outcome.message())?;
         Ok(Self {

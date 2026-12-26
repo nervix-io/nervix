@@ -350,6 +350,11 @@ impl ClientEmitterEndpoint {
         }
     }
 
+    /// Whether the endpoint's delivery owner still takes consumers.
+    pub(crate) fn takes_consumers(&self) -> bool {
+        !self.commands.is_closed()
+    }
+
     pub(crate) fn description(&self) -> ClientEmitterDescription {
         self.description.clone()
     }
@@ -468,6 +473,20 @@ impl ClientEmitterEndpoint {
 }
 
 impl Runtime {
+    /// Whether this node executes `emitter` of `domain` as a client emitter that takes consumers
+    /// now.
+    pub(crate) fn executes_client_emitter(
+        &self,
+        domain: &DomainName,
+        emitter: &EmitterName,
+    ) -> bool {
+        let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Emitter, emitter.clone());
+        let Some(endpoint) = self.inner.client_emitters.get(&key) else {
+            return false;
+        };
+        endpoint.takes_consumers()
+    }
+
     pub(crate) async fn open_client_consumer(
         &self,
         domain: &DomainName,
@@ -1346,37 +1365,71 @@ mod tests {
         }
     }
 
-    /// A clock bound to a domain that stops on this node, as a stopping node's save makes it.
-    fn stopping_clock() -> DomainClock {
-        let domain = super::super::domain("stopping");
-        let lifecycle = super::super::DomainClockLifecycle::new(domain.clone());
-        lifecycle.mark_node_saving();
-        lifecycle.synchronize(
-            &super::super::unpaced_domain_state(domain.as_str()),
-            &super::super::test_domain_clock_authority(),
-        );
-        lifecycle
+    /// The clock an emitter bound while its domain ran, once `stop` ended that.
+    fn clock_stopped_by(stop: impl FnOnce(&super::super::DomainClockLifecycle)) -> DomainClock {
+        let lifecycle = super::super::DomainClockLifecycle::new(super::super::domain("stopping"));
+        commit_domain(&lifecycle, nervix_models::DomainStatus::Running);
+        let clock = lifecycle
             .bind()
-            .assured("the fixture installs an unpaced domain clock")
+            .assured("the fixture installs an unpaced domain clock");
+        stop(&lifecycle);
+        clock
     }
 
+    fn commit_domain(
+        lifecycle: &super::super::DomainClockLifecycle,
+        status: nervix_models::DomainStatus,
+    ) {
+        let mut state = super::super::unpaced_domain_state("stopping");
+        state.status = status;
+        lifecycle.synchronize(&state, &super::super::test_domain_clock_authority());
+    }
+
+    /// While a stop of the domain drains, while the node saves, and once the domain has stopped
+    /// and its teardown still has to end the emitter, nobody is left to wait for: a consumer that
+    /// is not attached may never come.
     #[nervix_primitives::test(start_paused = true)]
     async fn a_delivery_no_consumer_can_take_while_its_domain_stops_returns_to_its_emitter() {
-        let endpoint = ClientEmitterEndpoint::new_on(
-            description(AckWindow::Sequential, Duration::from_secs(2)),
-            Executor::default(),
-            series(),
-            stopping_clock(),
-        );
+        let clocks = [
+            (
+                "a stop drains",
+                clock_stopped_by(|lifecycle| {
+                    commit_domain(lifecycle, nervix_models::DomainStatus::Stopping);
+                }),
+            ),
+            (
+                "the domain has stopped",
+                clock_stopped_by(|lifecycle| {
+                    commit_domain(lifecycle, nervix_models::DomainStatus::Stopped);
+                }),
+            ),
+            (
+                "the node saves",
+                clock_stopped_by(|lifecycle| {
+                    lifecycle.mark_node_saving(super::super::DomainStopping::EveryNode);
+                }),
+            ),
+        ];
+        for (stop, clock) in clocks {
+            let endpoint = ClientEmitterEndpoint::new_on(
+                description(AckWindow::Sequential, Duration::from_secs(2)),
+                Executor::default(),
+                series(),
+                clock,
+            );
 
-        let result = nervix_primitives::time::timeout(
-            Duration::from_secs(60),
-            endpoint.publish(test_payload()),
-        )
-        .await
-        .expect("a stopping domain's delivery with no consumer returns at once");
+            let result = nervix_primitives::time::timeout(
+                Duration::from_secs(60),
+                endpoint.publish(test_payload()),
+            )
+            .await;
 
-        assert_eq!(result, Ok(ClientEmitterResult::Unconsumed));
+            assert_eq!(
+                result,
+                Ok(Ok(ClientEmitterResult::Unconsumed)),
+                "{stop}: the delivery returns at once"
+            );
+        }
     }
 
     #[nervix_primitives::test(start_paused = true)]

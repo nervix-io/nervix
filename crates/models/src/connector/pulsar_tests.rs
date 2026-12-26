@@ -20,15 +20,19 @@ use super::*;
 use crate::{
     ClientConfigEntry, ClientConfigFile, ClientConfigOwner, ClientConfigPresence,
     ClientConfigSchema, ClientConfigSchemaError, ClientConfigValue, ClientPooling,
-    EmitterEntityKind, EmitterPublishingModeKind, IngestDeliveryKind, IngestQuiesceKind,
-    IngestorEntityKind,
+    EmitterEntityCapabilities, EmitterEntityKind, EmitterPublishingModeKind, IngestDeliveryKind,
+    IngestQuiesceKind, IngestorEntityCapabilities, IngestorEntityKind, PulsarEmitterEntity,
+    PulsarIngestorEntity, defined_names,
 };
+
+const PULSAR_MAX_MESSAGE_SIZE_KEY: &str =
+    nervix_connector_pulsar_declarations::MAX_MESSAGE_SIZE.name;
 
 /// A Pulsar producer declares its key, source partition selection and message times, with no
 /// properties.
 #[test]
 fn the_topic_emitter_declares_the_event_time_and_the_delivery_time_it_writes() {
-    let emit = EmitterEntityKind::Pulsar(PulsarEmitterEntity::Topic).capabilities();
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Pulsar(PulsarEmitterEntity::Topic));
 
     assert_eq!(
         emit.envelope,
@@ -39,13 +43,18 @@ fn the_topic_emitter_declares_the_event_time_and_the_delivery_time_it_writes() {
             EnvelopeClauseKind::DeliverAfter,
         ]
     );
-    assert!(emit.properties.is_empty());
+    assert!(
+        defined_names(ConnectorKind::Pulsar)
+            .properties_for(EmitterEntityKind::Pulsar(PulsarEmitterEntity::Topic))
+            .is_empty()
+    );
 }
 
 #[test]
 fn topic_declarations_match_the_subscription_and_producer_transport() {
-    let ingest = IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic).capabilities();
-    let emit = EmitterEntityKind::Pulsar(PulsarEmitterEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Pulsar(PulsarEmitterEntity::Topic));
 
     assert_eq!(
         ingest.delivery,
@@ -91,8 +100,9 @@ fn topic_declarations_match_the_subscription_and_producer_transport() {
 
 #[test]
 fn both_topic_directions_share_the_topic_rule_and_the_client() {
-    let ingest = IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic).capabilities();
-    let emit = EmitterEntityKind::Pulsar(PulsarEmitterEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Pulsar(PulsarEmitterEntity::Topic));
     let topic = Some(LocatorDeclaration {
         keywords: "TOPIC",
         name: LocatorName::External(PulsarTopicName::DECLARATION),
@@ -117,8 +127,9 @@ fn both_topic_directions_share_the_topic_rule_and_the_client() {
 
 #[test]
 fn topic_declares_message_properties_and_typed_metadata() {
-    let ingest = IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic).capabilities();
-    let emit = EmitterEntityKind::Pulsar(PulsarEmitterEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Pulsar(PulsarEmitterEntity::Topic));
 
     assert_eq!(
         ingest.headers,
@@ -146,7 +157,8 @@ fn topic_declares_message_properties_and_typed_metadata() {
 
 #[test]
 fn the_subscription_is_required_with_its_owner_and_instances_are_optional() {
-    let ingest = IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic));
     let [subscription, subscription_type, instances] = ingest.options else {
         panic!("a Pulsar topic ingestor declares its subscription, type and instance count");
     };
@@ -171,6 +183,7 @@ fn the_subscription_is_required_with_its_owner_and_instances_are_optional() {
     };
     assert_eq!(types.len(), PulsarSubscriptionType::iter().count());
     for (choice, kind) in types.iter().zip(PulsarSubscriptionType::iter()) {
+        assert_eq!(kind.keyword(), kind.to_string());
         assert_eq!(choice.name, kind.keyword());
         assert_eq!(choice.value, None);
         assert_eq!(choice.example, format!("TYPE {kind}"));
@@ -178,16 +191,29 @@ fn the_subscription_is_required_with_its_owner_and_instances_are_optional() {
     assert_eq!(*instances, OptionDeclaration::TRANSPORT_PARTITION_INSTANCES);
 }
 
+/// Each instance of a fixed count joins the whole topic's subscription, so the declaration requires a
+/// type more than one consumer reads for a count above one: it refuses such a count beside
+/// `FAILOVER` and `EXCLUSIVE`, naming the count, the types it needs and the type the statement
+/// writes, and requires nothing of one instance or of the transport-partition form beside any type.
 #[rstest]
 #[case(PulsarSubscriptionType::Shared, false)]
 #[case(PulsarSubscriptionType::KeyShared, false)]
 #[case(PulsarSubscriptionType::Failover, true)]
 #[case(PulsarSubscriptionType::Exclusive, true)]
-fn only_the_types_that_read_through_one_consumer_refuse_more_instances(
+fn only_the_types_that_read_through_one_consumer_refuse_a_count_above_one(
     #[case] kind: PulsarSubscriptionType,
     #[case] one_consumer: bool,
 ) {
-    assert_eq!(kind.reads_through_one_consumer(), one_consumer);
+    assert_eq!(
+        PulsarTopicIngestor::CAPABILITIES.instancing,
+        crate::IngestorInstancingCapability::PerTransportPartition {
+            requires: &[],
+            competing_requires: &[ChoiceRequirement {
+                option: "TYPE",
+                choices: &["SHARED", "KEY_SHARED"],
+            }],
+        }
+    );
 
     let mut ingestor = PulsarTopicIngestor {
         client: ClientName::parse("broker").assured("the fixture name is valid"),
@@ -202,21 +228,42 @@ fn only_the_types_that_read_through_one_consumer_refuse_more_instances(
         rate_limits: crate::RateLimits::NONE,
         quiesce: IngestQuiesceMode::Suspend,
     };
-    assert!(ingestor.instances_fit_subscription());
+    assert_eq!(ingestor.chosen("TYPE"), Some(kind.keyword()));
+    assert_eq!(ingestor.chosen("INSTANCES"), Some("<count>"));
+    assert_eq!(ingestor.chosen("SUBSCRIPTION"), None);
+    assert_eq!(ingestor.unmet_instancing(), None);
 
-    ingestor.instances =
-        crate::IngestorInstances::Count(NonZeroU64::new(2).assured("two is greater than zero"));
-    assert_eq!(ingestor.instances_fit_subscription(), !one_consumer);
+    for count in [2, 3, u64::MAX] {
+        ingestor.instances = crate::IngestorInstances::Count(
+            NonZeroU64::new(count).assured("the counts are greater than zero"),
+        );
+        let unmet = ingestor.unmet_instancing();
+        if !one_consumer {
+            assert_eq!(unmet, None, "{kind} reads any count");
+            continue;
+        }
+        let Some(unmet) = unmet else {
+            panic!("{kind} reads through one consumer yet accepts INSTANCES {count}");
+        };
+        assert_eq!(
+            unmet.to_string(),
+            format!(
+                "PULSAR TOPIC ingestors write INSTANCES {count} only with TYPE SHARED or \
+                 KEY_SHARED; the statement writes TYPE {kind}"
+            )
+        );
+    }
     // Transport-partition reading deals the partition topics among the instances, so each partition
     // topic keeps one consumer, which fits every type on every branch.
     ingestor.instances = crate::IngestorInstances::PerTransportPartition;
-    assert!(ingestor.instances_fit_subscription());
+    assert_eq!(ingestor.unmet_instancing(), None);
 }
 
 #[test]
 fn no_client_deadline_key_bounds_a_pulsar_wait() {
-    let ingest = IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic).capabilities();
-    let emit = EmitterEntityKind::Pulsar(PulsarEmitterEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Pulsar(PulsarEmitterEntity::Topic));
 
     assert!(ingest.bounds.deadline_keys().is_empty());
     assert!(emit.bounds.deadline_keys().is_empty());
@@ -224,14 +271,15 @@ fn no_client_deadline_key_bounds_a_pulsar_wait() {
 
 #[test]
 fn every_pulsar_connection_reads_a_frame_only_within_its_clients_own_limit() {
-    let ingest = IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic).capabilities();
-    let emit = EmitterEntityKind::Pulsar(PulsarEmitterEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Pulsar(PulsarEmitterEntity::Topic));
     for frame in [ingest.bounds.buffers[0], emit.bounds.buffers[0]] {
         assert!(frame.holds.starts_with("the frame the broker is sending"));
         assert_eq!(
             frame.bound,
             BufferBound::Bounded {
-                capacity: BufferCapacity::Setting(crate::PULSAR_MAX_MESSAGE_SIZE_KEY),
+                capacity: BufferCapacity::Setting(PULSAR_MAX_MESSAGE_SIZE_KEY),
                 overflow: BufferOverflow::StopClient,
             }
         );
@@ -331,7 +379,7 @@ fn client_schema_declares_exactly_the_keys_both_directions_read() {
         ClientConfigValue::Url(&["pulsar", "pulsar+ssl"])
     );
     let receive_limit = config
-        .key(crate::PULSAR_MAX_MESSAGE_SIZE_KEY)
+        .key(PULSAR_MAX_MESSAGE_SIZE_KEY)
         .assured("the declared key list above names the receive limit");
     assert_eq!(receive_limit.presence, ClientConfigPresence::Required);
     assert_eq!(receive_limit.value, ClientConfigValue::PositiveInteger);
@@ -651,7 +699,7 @@ fn client_schema_requires_a_positive_receive_limit() {
     assert_eq!(
         missing.current_context(),
         &ClientConfigSchemaError::MissingRequired {
-            key: crate::PULSAR_MAX_MESSAGE_SIZE_KEY
+            key: PULSAR_MAX_MESSAGE_SIZE_KEY
         }
     );
 
@@ -659,13 +707,13 @@ fn client_schema_requires_a_positive_receive_limit() {
         let refusal = client_schema()
             .validate(&[
                 config_entry("addr", "pulsar://broker.example.com:6650"),
-                config_entry(crate::PULSAR_MAX_MESSAGE_SIZE_KEY, value),
+                config_entry(PULSAR_MAX_MESSAGE_SIZE_KEY, value),
             ])
             .expect_err("the receive limit is a positive byte count");
         assert_eq!(
             refusal.current_context(),
             &ClientConfigSchemaError::InvalidValue {
-                key: crate::PULSAR_MAX_MESSAGE_SIZE_KEY.to_string(),
+                key: PULSAR_MAX_MESSAGE_SIZE_KEY.to_string(),
                 expected: "positive integer",
             },
             "{value:?} is not a receive limit"

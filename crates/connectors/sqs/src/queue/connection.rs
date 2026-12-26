@@ -6,8 +6,8 @@
 //!   into the SDK client, including checking its CA file. Installing the node resolver for new
 //!   connections and keeping the SDK's original error, lookup and deadline causes and the queue
 //!   service's answer.
-//! - **Depends on.** The node resolver, the connector contract's client keys, deadlines and TLS
-//!   failures, rustls's certificate parser, the AWS SDK's configuration loader and its Smithy HTTP
+//! - **Depends on.** The node resolver, the connector contract's client keys, deadlines, TLS files
+//!   and TLS failures, rustls's root store, the AWS SDK's configuration loader and its Smithy HTTP
 //!   client, and the SDK's request errors.
 //! - **Must not know.** Queues, messages, request signing, or the host's retry policy.
 //!
@@ -57,36 +57,25 @@ use aws_smithy_http_client::{
 use error_stack::{Context, Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    ConfiguredDeadline, DeadlineElapsed, TlsClientConfigError, client_config_value,
-    client_tls_paths, optional_client_config_value, read_tls_file,
+    ClientConfigKey, ClientConfigReader, ClientConfigReaderExt as _, ConfiguredDeadline,
+    DeadlineElapsed, TlsClientConfigError, TlsFile, client_tls_paths,
+};
+use nervix_connector_sqs_declarations::{
+    ACCESS_KEY_ID, ENDPOINT, REGION, SECRET_ACCESS_KEY, SESSION_TOKEN, SqsDeclarations, TIMEOUT,
+    TLS_CA,
 };
 use nervix_dns::{DnsLookupError, DnsResolver};
 use nervix_models::ClientConfigEntry;
 use rustls::RootCertStore;
-use rustls_pki_types::{
-    CertificateDer,
-    pem::{Error as PemError, PemObject as _},
-};
 use thiserror::Error;
 
 use crate::queue::{SQS, answer::SqsAnswer};
-
-/// The key that names a client's CA file.
-const TLS_CA_FILE: &str = "tls_ca_file";
 
 /// A key of an SQS client whose value its connections cannot use. The cause beneath says why.
 #[derive(Debug, Error)]
 #[error("invalid SQS client config key '{key}'")]
 pub struct InvalidSqsClientKey {
     pub key: &'static str,
-}
-
-/// A CA file without a certificate. A client that trusts it alone could complete no handshake, so
-/// it is a configuration failure rather than a trust store that every service fails.
-#[derive(Debug, Error)]
-#[error("TLS CA certificate '{path}' holds no certificate")]
-pub struct EmptyCaFile {
-    pub path: PathBuf,
 }
 
 /// The keys an SQS client's connections read, each checked once, before any client is built.
@@ -103,14 +92,15 @@ impl SqsClientConfig {
     /// access key, the optional session token, `timeout_ms`, and the CA file it trusts, whose every
     /// certificate is parsed here.
     pub(crate) fn parse(config: &[ClientConfigEntry]) -> Result<Self, Report<InvalidSqsClientKey>> {
-        let endpoint = Self::required(config, "endpoint")?;
-        let region = Self::required(config, "region")?;
-        let access_key_id = Self::required(config, "access_key_id")?;
-        let secret_access_key = Self::required(config, "secret_access_key")?;
-        let session_token = optional_client_config_value(config, "session_token");
-        let timeout = ConfiguredDeadline::timeout(config)
-            .change_context(InvalidSqsClientKey { key: "timeout_ms" })?;
-        let trust = match client_tls_paths(config).ca_file {
+        let reader = ClientConfigReader::for_connector::<SqsDeclarations>(config);
+        let endpoint = Self::required(reader, &ENDPOINT)?;
+        let region = Self::required(reader, &REGION)?;
+        let access_key_id = Self::required(reader, &ACCESS_KEY_ID)?;
+        let secret_access_key = Self::required(reader, &SECRET_ACCESS_KEY)?;
+        let session_token = reader.optional(&SESSION_TOKEN);
+        let timeout = ConfiguredDeadline::timeout(reader)
+            .change_context(InvalidSqsClientKey { key: TIMEOUT.name })?;
+        let trust = match client_tls_paths(reader).ca_file {
             Some(ca_file) => SqsTrust::ca(ca_file)?,
             None => SqsTrust::Platform,
         };
@@ -131,10 +121,13 @@ impl SqsClientConfig {
     }
 
     fn required(
-        config: &[ClientConfigEntry],
-        key: &'static str,
+        reader: ClientConfigReader<'_>,
+        key: &ClientConfigKey,
     ) -> Result<String, Report<InvalidSqsClientKey>> {
-        client_config_value(config, key, SQS).change_context(InvalidSqsClientKey { key })
+        reader
+            .required_config(key)
+            .map(ToOwned::to_owned)
+            .change_context(InvalidSqsClientKey { key: key.name })
     }
 
     /// The client every request of this configuration travels over, whose every new connection
@@ -253,34 +246,18 @@ impl SqsTrust {
     /// Smithy's TLS context parses a CA chain only when it builds a connector, and panics on a
     /// section it cannot parse or a certificate rustls does not take as a trust anchor. Every
     /// certificate is therefore parsed here first, with the same parser and root store, so a file
-    /// Smithy would refuse fails the configuration instead.
+    /// Smithy would refuse fails the configuration instead. So does a file without a certificate: a
+    /// client that trusts it alone could complete no handshake.
     pub(crate) fn ca(ca_file: PathBuf) -> Result<Self, Report<InvalidSqsClientKey>> {
-        let invalid = || InvalidSqsClientKey { key: TLS_CA_FILE };
-        let ca_pem = read_tls_file(&ca_file, "TLS CA certificate").change_context_lazy(invalid)?;
+        let invalid = || InvalidSqsClientKey { key: TLS_CA.name };
+        let ca =
+            TlsFile::read(ca_file.clone(), "TLS CA certificate").change_context_lazy(invalid)?;
+        let certificates = ca
+            .required_certificates()
+            .change_context(TlsClientConfigError::ParseCaCertificate)
+            .change_context_lazy(invalid)?;
         let mut anchors = RootCertStore::empty();
-        for certificate in CertificateDer::pem_slice_iter(&ca_pem) {
-            let certificate = match certificate {
-                Ok(certificate) => certificate,
-                Err(source) => {
-                    let context = TlsClientConfigError::ParseCaCertificate {
-                        path: ca_file.clone(),
-                    };
-                    // A malformed header or end marker can contain bytes from the file.
-                    let failure = match source {
-                        PemError::Base64Decode(_)
-                        | PemError::SectionTooLarge
-                        | PemError::NoItemsFound => Report::new(source).change_context(context),
-                        PemError::IllegalSectionStart { .. } => Report::new(context)
-                            .attach(source)
-                            .attach_printable("illegal PEM section start"),
-                        PemError::MissingSectionEnd { .. } => Report::new(context)
-                            .attach(source)
-                            .attach_printable("missing PEM section end marker"),
-                        _ => Report::new(context).attach(source),
-                    };
-                    return Err(failure.change_context(invalid()));
-                }
-            };
+        for certificate in certificates {
             anchors
                 .add(certificate)
                 .change_context_lazy(|| TlsClientConfigError::AddCaCertificate {
@@ -288,10 +265,7 @@ impl SqsTrust {
                 })
                 .change_context_lazy(invalid)?;
         }
-        if anchors.is_empty() {
-            return Err(Report::new(EmptyCaFile { path: ca_file }).change_context(invalid()));
-        }
-        let trust_store = TrustStore::empty().with_pem_certificate(ca_pem);
+        let trust_store = TrustStore::empty().with_pem_certificate(ca.into_pem());
         let context = TlsContext::builder()
             .with_trust_store(trust_store)
             .build()

@@ -3,8 +3,8 @@
 //! Layer: test harness.
 //! - **Owns.** Loopback endpoints and proxies that answer with exact bytes, an HTTP/2 endpoint
 //!   served by hyper, resolvers with chosen answers, and the assertions that hold the emitter's
-//!   requests, routes, redirects, budgets and descriptions to its contract, and that it opens only
-//!   on a node that provides its resolver.
+//!   requests, routes, redirects, budgets, judgement of response bodies and descriptions to its
+//!   contract, and that it opens only on a node that provides its resolver.
 //! - **Depends on.** The emitter, the scripted host handle it is opened with, hyper's server,
 //!   rustls and rcgen, and the node resolver.
 //! - **Must not know.** The server's emitter host, relays, branches or acknowledgements.
@@ -20,7 +20,10 @@ use base64::Engine as _;
 use error_stack::{AttachmentKind, FrameKind};
 use meticulous::ResultExt as _;
 use nervix_connector::{BackoffHint, BackoffHintSource};
-use nervix_models::{HttpBodyMode, HttpOrigin, HttpRequestHeaderValue, Timestamp};
+use nervix_models::{
+    HttpBodyMode, HttpOrigin, HttpRequestHeaderValue, MessageErrorOperation, RejectedErrorClass,
+    Timestamp,
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::{response::ResponseHeadError, *};
@@ -46,7 +49,7 @@ fn head_declaring(method: &str, body: HttpBodyMode, fields: &[(&str, &str)]) -> 
                 .assured("the test target is origin-relative"),
             headers,
         },
-        &[],
+        ClientConfigReader::for_connector::<http_decl::HttpDeclarations>(&[]),
         HttpHeaderLimits::default(),
     )
     .assured("the test head declares valid fields")
@@ -253,8 +256,11 @@ fn final_response(status: u16, fields: &[(&'static str, &'static str)]) -> Final
 #[test]
 fn a_retryable_status_carries_only_the_delay_its_retry_after_asks_for() {
     let limited = final_response(429, &[("retry-after", "30")]);
-    let error = HttpRequestEmitter::retryable_status_error(
-        HttpAttemptError::RetryableStatus { status: 429 },
+    let error = HttpRequestEmitter::retryable(
+        AnswerCode {
+            status: 429,
+            service: None,
+        },
         &limited,
     );
     assert_eq!(
@@ -264,7 +270,7 @@ fn a_retryable_status_carries_only_the_delay_its_retry_after_asks_for() {
     assert_eq!(
         *error.current_context(),
         EmitterWriteError::Publish {
-            connector: HTTP_EMITTER
+            connector: HTTP.keyword()
         }
     );
 
@@ -275,8 +281,11 @@ fn a_retryable_status_carries_only_the_delay_its_retry_after_asks_for() {
     );
 
     let unstated = final_response(401, &[]);
-    let error = HttpRequestEmitter::retryable_status_error(
-        HttpAttemptError::Authentication { status: 401 },
+    let error = HttpRequestEmitter::retryable(
+        AnswerCode {
+            status: 401,
+            service: None,
+        },
         &unstated,
     );
     assert!(error.downcast_ref::<BackoffHint>().is_none());
@@ -301,6 +310,30 @@ fn tls_server_name_uses_the_origin_host() {
     assert_eq!(name, ServerName::from(std::net::Ipv4Addr::LOCALHOST));
 }
 
+/// A URL's host can be longer in one label than DNS allows, which no certificate can name. The
+/// attempt then keeps rustls's refusal beneath its own error, and neither names the host.
+#[test]
+fn a_host_no_certificate_can_name_keeps_the_refusal_of_its_tls_name() {
+    let label = "a".repeat(64);
+    let url = Url::parse(&format!("https://{label}.example/events"))
+        .assured("a URL bounds no label of its host");
+
+    let error =
+        HttpRequestEmitter::server_name(&url).expect_err("a label of 64 characters is no DNS name");
+
+    assert!(matches!(
+        error.current_context(),
+        HttpAttemptError::Destination
+    ));
+    assert!(
+        error
+            .downcast_ref::<rustls_pki_types::InvalidDnsNameError>()
+            .is_some(),
+        "the refusal of the TLS name stays beneath: {error:?}"
+    );
+    assert!(!format!("{error:?}").contains(&label), "{error:?}");
+}
+
 /// The description a failed attempt carries, which the emitter reports as its transient error.
 fn description(error: &Report<EmitterWriteError>) -> Option<String> {
     for frame in error.frames() {
@@ -313,19 +346,37 @@ fn description(error: &Report<EmitterWriteError>) -> Option<String> {
 
 #[test]
 fn a_failed_attempt_describes_its_status_or_every_cause_beneath_it() {
-    let status =
-        HttpRequestEmitter::publish_error(Report::new(HttpAttemptError::RetryableStatus {
+    let status = HttpRequestEmitter::publish_error(Report::new(HttpAttemptError::Retryable {
+        code: AnswerCode {
             status: 503,
-        }));
+            service: None,
+        },
+    }));
     assert_eq!(
         *status.current_context(),
         EmitterWriteError::Publish {
-            connector: HTTP_EMITTER
+            connector: HTTP.keyword()
         }
     );
     assert_eq!(
         description(&status).as_deref(),
         Some("HTTP endpoint answered with retryable status 503")
+    );
+
+    // The service wrote this code, so a line break in it cannot break the status line.
+    let coded = HttpRequestEmitter::publish_error(Report::new(HttpAttemptError::Misconfigured {
+        code: AnswerCode {
+            status: 200,
+            service: ExternalErrorCode::new("invalid\nauth"),
+        },
+    }));
+    assert_eq!(
+        description(&coded).as_deref(),
+        Some("HTTP endpoint answered with misconfigured status 200 and code 'invalid\\nauth'")
+    );
+    assert_eq!(
+        coded.downcast_ref::<ExternalErrorCode>(),
+        ExternalErrorCode::new("invalid\nauth").as_ref()
     );
 
     let handshake = HttpRequestEmitter::publish_error(
@@ -352,10 +403,50 @@ fn a_failed_attempt_describes_its_status_or_every_cause_beneath_it() {
     );
 }
 
-/// The handle of a node that provides `dns` as its resolver, with the default outward TLS policy.
+/// Arms a statement could write for a service that reads its statuses as HTTP describes them:
+/// success delivers, a refused login is a wrong setup, a busy or failing server is retried, a
+/// request too large is refused as such, and every other status refuses the record.
+fn status_rules() -> HttpResponseRules {
+    use nervix_models::{
+        HttpResponseArm,
+        HttpStatusPattern::{Hundred, Status},
+    };
+    let arm = |statuses: Vec<nervix_models::HttpStatusPattern>, outcome| HttpResponseArm {
+        statuses,
+        condition: None,
+        outcome,
+    };
+    HttpResponseRules {
+        body: None,
+        arms: vec![
+            arm(vec![Hundred(2)], HttpResponseOutcome::Ok),
+            arm(vec![Status(403)], HttpResponseOutcome::Misconfigured),
+            arm(
+                vec![
+                    Status(401),
+                    Status(407),
+                    Status(408),
+                    Status(425),
+                    Status(429),
+                    Hundred(5),
+                ],
+                HttpResponseOutcome::Retry,
+            ),
+            arm(
+                vec![Status(413)],
+                HttpResponseOutcome::RefusedAsDestinationLimit,
+            ),
+        ],
+        any: HttpResponseOutcome::Refused,
+    }
+}
+
+/// The handle of a node that provides `dns` as its resolver and a bounded executor, with the
+/// default outward TLS policy.
 fn host_resolving_through(dns: DnsResolver) -> EmitterHost {
     nervix_connector_fake::FakeEmitterHost::default()
         .with_dns(dns)
+        .with_executor(Executor::default())
         .host()
 }
 
@@ -400,6 +491,7 @@ async fn emitter_with(
         HttpRequestEmitterConfig {
             config: declared,
             head,
+            responses: status_rules(),
             header_limits: HttpHeaderLimits::default(),
         },
         host_resolving_through(dns),
@@ -415,6 +507,7 @@ async fn an_emitter_on_a_node_without_its_resolver_fails_to_open_and_names_the_r
         HttpRequestEmitterConfig {
             config: Vec::new(),
             head: post_to("https://api.example.com", "/events"),
+            responses: status_rules(),
             header_limits: HttpHeaderLimits::default(),
         },
         nervix_connector_fake::FakeEmitterHost::default().host(),
@@ -429,7 +522,7 @@ async fn an_emitter_on_a_node_without_its_resolver_fails_to_open_and_names_the_r
     assert_eq!(
         *error.current_context(),
         EmitterOpenError::Initialize {
-            connector: HTTP_EMITTER
+            connector: HTTP.keyword()
         }
     );
     assert_eq!(
@@ -757,11 +850,21 @@ impl TestTls {
     }
 }
 
-/// Serves one HTTPS connection with hyper's HTTP/2 server and returns the version and target of
-/// the one request it answered.
+/// Serves one HTTPS connection with hyper's HTTP/2 server, answering `204`, and returns the version
+/// and target of the one request it answered.
 async fn serve_http2(
     listener: nervix_primitives::net::TcpListener,
     tls: StdArc<rustls::ServerConfig>,
+) -> (http::Version, String) {
+    serve_http2_with(listener, tls, http::StatusCode::NO_CONTENT, b"").await
+}
+
+/// As [`serve_http2`], answering `status` with `body`.
+async fn serve_http2_with(
+    listener: nervix_primitives::net::TcpListener,
+    tls: StdArc<rustls::ServerConfig>,
+    status: http::StatusCode,
+    body: &'static [u8],
 ) -> (http::Version, String) {
     let (stream, _) = listener
         .accept()
@@ -779,9 +882,9 @@ async fn serve_http2(
             sent.send((request.version(), request.uri().to_string()))
                 .discarded("the test reads what the server saw after the request completes");
         }
-        async {
-            let mut answer = Response::new(Full::new(Bytes::new()));
-            *answer.status_mut() = http::StatusCode::NO_CONTENT;
+        async move {
+            let mut answer = Response::new(Full::new(Bytes::from_static(body)));
+            *answer.status_mut() = status;
             Ok::<_, std::convert::Infallible>(answer)
         }
     });
@@ -789,7 +892,7 @@ async fn serve_http2(
         .serve_connection(TokioIo::new(stream), service);
     serving
         .await
-        .discarded("the emitter drops its connection once the head arrives");
+        .discarded("the emitter drops its connection once it has the answer it waits for");
     seen.await.assured("the server saw the request")
 }
 
@@ -863,7 +966,7 @@ async fn an_http2_exchange_ends_its_connection_even_while_its_writes_are_blocked
     let url = Url::parse("https://endpoint.example/events").assured("the test URL is valid");
     let head = SentHead::open(
         post_to("https://endpoint.example", "/events"),
-        &[],
+        ClientConfigReader::for_connector::<http_decl::HttpDeclarations>(&[]),
         HttpHeaderLimits::default(),
     )
     .assured("the test head is valid");
@@ -880,14 +983,22 @@ async fn an_http2_exchange_ends_its_connection_even_while_its_writes_are_blocked
         stream: Box::new(client),
         version: HttpVersion::Http2,
     };
+    let connector = emitter_with(
+        post_to("https://endpoint.example", "/events"),
+        Redirects::Refused,
+        None,
+        None,
+    )
+    .await;
+    let turn = RequestTurn {
+        url: &url,
+        followed: 0,
+    };
+    let mut reads_body = false;
 
     // The exchange ends unanswered here, as an attempt's timeout ends one: its future is dropped.
     nervix_primitives::select! {
-        _ = HttpRequestEmitter::exchange(
-            established,
-            prepared,
-            nervix_connector::Http2Windows::read(&[], "http").assured("the declared defaults"),
-        ) => {
+        _ = connector.exchange(established, prepared, turn, &mut reads_body) => {
             panic!("an endpoint that never answers settles no exchange")
         }
         () = read_until_the_first_body_frame(&mut endpoint) => {}
@@ -1011,6 +1122,7 @@ async fn emitter_resolving_through(
                 value: timeout_ms,
             }],
             head,
+            responses: status_rules(),
             header_limits: HttpHeaderLimits::default(),
         },
         host_resolving_through(dns),
@@ -1185,4 +1297,526 @@ async fn an_answer_that_never_connects_leaves_the_next_answer_its_share() {
     answering
         .await
         .assured("the answering task completes once it has answered");
+}
+
+/// Arms for a service that answers 200 to every request and says in the body, at most 64 bytes of
+/// JSON, whether it failed. A 502 is a failure of its gateway, which no arm reads a body of.
+fn body_rules() -> HttpResponseRules {
+    use nervix_models::{
+        HttpBodyCondition, HttpJudgedBody, HttpResponseArm, HttpResponseFormat, HttpStatusPattern,
+    };
+    let testing = |matcher: &str, outcome| HttpResponseArm {
+        statuses: vec![HttpStatusPattern::Status(200)],
+        condition: Some(HttpBodyCondition {
+            matcher: matcher.to_string(),
+            code: Some(".error".to_string()),
+        }),
+        outcome,
+    };
+    let by_status = |status, outcome| HttpResponseArm {
+        statuses: vec![status],
+        condition: None,
+        outcome,
+    };
+    let rules = HttpResponseRules {
+        body: Some(HttpJudgedBody {
+            format: HttpResponseFormat::Json,
+            max_size: Some("64B".parse().assured("a valid size")),
+        }),
+        arms: vec![
+            by_status(HttpStatusPattern::Status(502), HttpResponseOutcome::Retry),
+            testing(".error == \"ratelimited\"", HttpResponseOutcome::Retry),
+            testing(
+                ".error == \"invalid_auth\"",
+                HttpResponseOutcome::Misconfigured,
+            ),
+            testing(
+                ".error == \"too_large\"",
+                HttpResponseOutcome::RefusedAsDestinationLimit,
+            ),
+            testing(".ok == false", HttpResponseOutcome::Refused),
+            by_status(HttpStatusPattern::Hundred(2), HttpResponseOutcome::Ok),
+        ],
+        any: HttpResponseOutcome::Refused,
+    };
+    rules
+        .validate(nervix_models::HttpResponseReader::Emitter)
+        .assured("a statement can write these arms");
+    rules
+}
+
+/// An emitter posting to `origin` whose [`body_rules`] judge each answer, whose client follows
+/// redirects and sets `settings` beside a `timeout_ms` of ten seconds, on a node that runs its
+/// programs and counts its bodies through `executor`.
+async fn emitter_judging_bodies(
+    origin: &str,
+    settings: &[(&str, &str)],
+    executor: &Executor,
+    ca: Option<&std::path::Path>,
+) -> HttpRequestEmitter {
+    let dns = DnsResolver::load(
+        nervix_dns::DnsConfiguration::system(),
+        nervix_dns::DnsSettings::default(),
+    )
+    .await
+    .assured("the host resolver configuration loads in tests");
+    let mut config = vec![ClientConfigEntry {
+        key: "follow_redirects".to_string(),
+        value: "true".to_string(),
+    }];
+    for (key, value) in settings {
+        config.push(ClientConfigEntry {
+            key: (*key).to_string(),
+            value: (*value).to_string(),
+        });
+    }
+    if !settings.iter().any(|(key, _)| *key == "timeout_ms") {
+        config.push(ClientConfigEntry {
+            key: "timeout_ms".to_string(),
+            value: "10000".to_string(),
+        });
+    }
+    if let Some(ca) = ca {
+        config.push(ClientConfigEntry {
+            key: "tls_ca_file".to_string(),
+            value: ca.display().to_string(),
+        });
+    }
+    HttpRequestEmitter::prepare(
+        HttpRequestEmitterConfig {
+            config,
+            head: post_to(origin, "/events"),
+            responses: body_rules(),
+            header_limits: HttpHeaderLimits::default(),
+        },
+        nervix_connector_fake::FakeEmitterHost::default()
+            .with_dns(dns)
+            .with_executor(executor.clone())
+            .host(),
+    )
+    .assured("the tests declare only valid clients")
+}
+
+/// What one publish of as many records as `answers` made of them, each record answered on its own
+/// connection, in order.
+async fn published(
+    answers: Vec<&'static [u8]>,
+) -> nervix_connector::PerRecordOutcomeParts<EmitterRecordId> {
+    let records = answers.len();
+    let (listener, address) = loopback_listener().await;
+    let served = nervix_primitives::task::spawn(serve_connections(listener, answers));
+    let mut connector = emitter_judging_bodies(
+        &format!("http://{address}"),
+        &[],
+        &Executor::default(),
+        None,
+    )
+    .await;
+    let requests = (0..records)
+        .map(|id| EmitterHttpRequest {
+            id: EmitterRecordId::new(id),
+            ..carrying(b"{}")
+        })
+        .collect();
+    let outcome = connector.publish(requests).await.into_parts();
+    served.abort();
+    outcome
+}
+
+/// One publish sends every record whose answer is final, whatever the body says of the ones before
+/// it, and each rejection keeps the service's own code.
+#[nervix_primitives::test]
+async fn a_body_the_arms_test_decides_its_record_and_gives_its_code() {
+    let outcome = published(vec![
+        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\n{\"ok\":false,\"error\":\"no_room\"}",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+          c\r\n{\"ok\":false,\r\n14\r\n\"error\":\"too_large\"}\r\n0\r\nX-Trailer: a\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"ok\":false}",
+        b"HTTP/1.1 204 No Content\r\n\r\n",
+    ])
+    .await;
+
+    assert!(outcome.infrastructure_error.is_none());
+    assert_eq!(
+        outcome.delivered,
+        [EmitterRecordId::new(0), EmitterRecordId::new(4)]
+    );
+    let rejected: Vec<_> = outcome
+        .rejected
+        .iter()
+        .map(|member| {
+            (
+                member.id,
+                member.error.class,
+                member.error.operation,
+                member.error.message.as_str(),
+                member
+                    .error
+                    .external_code
+                    .as_ref()
+                    .map(|code| code.as_str()),
+            )
+        })
+        .collect();
+    let message = "HTTP endpoint answered with status 200";
+    assert_eq!(
+        rejected,
+        [
+            (
+                EmitterRecordId::new(1),
+                RejectedErrorClass::Refused,
+                MessageErrorOperation::Publish,
+                message,
+                Some("no_room")
+            ),
+            (
+                EmitterRecordId::new(2),
+                RejectedErrorClass::DestinationLimit,
+                MessageErrorOperation::Publish,
+                message,
+                Some("too_large")
+            ),
+            (
+                EmitterRecordId::new(3),
+                RejectedErrorClass::Refused,
+                MessageErrorOperation::Publish,
+                message,
+                Some("200")
+            ),
+        ]
+    );
+}
+
+/// The endpoint answered, so a body the arms cannot read rejects its record rather than sending it
+/// again, with the answer's status, and the records after it are sent.
+#[nervix_primitives::test]
+async fn a_body_above_its_bound_or_not_in_its_format_rejects_only_its_record() {
+    let outcome = published(vec![
+        // The announced length alone is past the bound: the body is never awaited.
+        b"HTTP/1.1 200 OK\r\nContent-Length: 65\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+          22\r\n{\"ok\":false,\"error\":\"private-body\"\r\n\
+          21\r\n,\"rest\":\"private-body-private-bod\r\n0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 25\r\n\r\n<html>private-body</html>",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+    ])
+    .await;
+
+    assert!(outcome.infrastructure_error.is_none());
+    assert_eq!(outcome.delivered, [EmitterRecordId::new(3)]);
+    let [announced, carried, unreadable] = outcome.rejected.as_slice() else {
+        panic!("three answers cannot be judged: {:?}", outcome.rejected);
+    };
+    for oversized in [announced, carried] {
+        assert_eq!(oversized.error.class, RejectedErrorClass::Limit);
+        assert_eq!(
+            oversized.error.message,
+            "HTTP endpoint answered with status 200 and a body above MAX RESPONSE SIZE 64B"
+        );
+    }
+    assert_eq!(unreadable.error.class, RejectedErrorClass::Codec);
+    assert!(
+        unreadable.error.message.starts_with(
+            "HTTP endpoint answered with status 200 and a body RESPONSE FORMAT JSON cannot read: \
+             failed to decode JSON payload"
+        ),
+        "{}",
+        unreadable.error.message
+    );
+    for member in &outcome.rejected {
+        assert_eq!(member.error.operation, MessageErrorOperation::Publish);
+        assert_eq!(
+            member.error.external_code,
+            ExternalErrorCode::new("200"),
+            "nothing but the status is known of the answer"
+        );
+        assert!(
+            !member.error.message.contains("private-body"),
+            "{}",
+            member.error.message
+        );
+    }
+}
+
+/// An answer that settles nothing keeps its record and every one after it, described with the
+/// service's own code, which a record the emitter gives up on reports. Only a retry takes the wait
+/// the answer asks for.
+#[nervix_primitives::test]
+async fn a_body_that_asks_for_another_attempt_keeps_its_record_with_the_services_code() {
+    for (answer, context, wait, described, code) in [
+        (
+            b"HTTP/1.1 200 OK\r\nRetry-After: 30\r\nContent-Length: 34\r\n\r\n\
+              {\"ok\":false,\"error\":\"ratelimited\"}"
+                .as_slice(),
+            EmitterWriteError::Publish {
+                connector: HTTP.keyword(),
+            },
+            Some(Duration::from_secs(30)),
+            "HTTP endpoint answered with retryable status 200 and code 'ratelimited'",
+            "ratelimited",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nRetry-After: 30\r\nContent-Length: 35\r\n\r\n\
+              {\"ok\":false,\"error\":\"invalid_auth\"}",
+            EmitterWriteError::Misconfigured {
+                connector: HTTP.keyword(),
+            },
+            None,
+            "HTTP endpoint answered with misconfigured status 200 and code 'invalid_auth'",
+            "invalid_auth",
+        ),
+    ] {
+        let outcome = published(vec![
+            answer,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+        ])
+        .await;
+        assert!(outcome.delivered.is_empty(), "{code}");
+        assert!(outcome.rejected.is_empty(), "{code}");
+        let failure = outcome
+            .infrastructure_error
+            .assured("the answer settles nothing");
+        assert_eq!(*failure.current_context(), context);
+        assert_eq!(
+            failure
+                .downcast_ref::<BackoffHint>()
+                .map(|hint| hint.delay()),
+            wait,
+            "{code}"
+        );
+        assert_eq!(description(&failure).as_deref(), Some(described));
+        assert_eq!(
+            failure.downcast_ref::<ExternalErrorCode>(),
+            ExternalErrorCode::new(code).as_ref()
+        );
+    }
+}
+
+/// Answers one request on `listener` with `first`, then, once `release` resolves, with `rest`. A
+/// `release` whose sender is gone closes the connection instead.
+async fn answer_in_two_parts(
+    listener: nervix_primitives::net::TcpListener,
+    first: &'static [u8],
+    release: nervix_primitives::sync::oneshot::Receiver<()>,
+    rest: &'static [u8],
+) {
+    let (mut stream, _) = listener
+        .accept()
+        .await
+        .assured("the emitter connects to the endpoint");
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        nervix_primitives::task::consume_budget().await;
+        let byte = stream
+            .read_u8()
+            .await
+            .assured("the emitter writes its whole request head");
+        head.push(byte);
+    }
+    stream
+        .write_all(first)
+        .await
+        .assured("the emitter reads the answer");
+    if release.await.is_ok() {
+        stream
+            .write_all(rest)
+            .await
+            .assured("the emitter waits for the rest of the answer");
+    }
+}
+
+/// What a publish of one record made of an answer whose first part is `first` and which then goes
+/// on no further, for a client that sets `settings`.
+async fn published_to_a_silent_endpoint(
+    first: &'static [u8],
+    settings: &[(&str, &str)],
+) -> nervix_connector::PerRecordOutcomeParts<EmitterRecordId> {
+    let (listener, address) = loopback_listener().await;
+    let (_held, release) = nervix_primitives::sync::oneshot::channel();
+    let served = nervix_primitives::task::spawn(answer_in_two_parts(listener, first, release, b""));
+    let mut connector = emitter_judging_bodies(
+        &format!("http://{address}"),
+        settings,
+        &Executor::default(),
+        None,
+    )
+    .await;
+    let outcome = connector.publish(vec![bodyless()]).await.into_parts();
+    served.abort();
+    outcome
+}
+
+/// Only an answer whose first matching arm tests the body waits for one: an endpoint that never
+/// sends it holds up no other answer.
+#[nervix_primitives::test]
+async fn an_answer_its_status_decides_is_final_without_its_body() {
+    let created =
+        published_to_a_silent_endpoint(b"HTTP/1.1 201 Created\r\nContent-Length: 10\r\n\r\n", &[])
+            .await;
+    assert_eq!(created.delivered.len(), 1);
+    let gateway = published_to_a_silent_endpoint(
+        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 10\r\n\r\n<",
+        &[],
+    )
+    .await;
+    let failure = gateway
+        .infrastructure_error
+        .assured("the arms retry a failing gateway");
+    assert_eq!(
+        description(&failure).as_deref(),
+        Some("HTTP endpoint answered with retryable status 502")
+    );
+
+    // A redirect its client follows is followed without its body, which no arm judges.
+    let (listener, address) = loopback_listener().await;
+    let served = nervix_primitives::task::spawn(serve_connections(
+        listener,
+        vec![
+            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /moved\r\nContent-Length: 10\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+        ],
+    ));
+    let mut connector = emitter_judging_bodies(
+        &format!("http://{address}"),
+        &[],
+        &Executor::default(),
+        None,
+    )
+    .await;
+    let outcome = connector.publish(vec![carrying(b"{}")]).await.into_parts();
+    assert_eq!(outcome.delivered.len(), 1);
+    served.await.assured("the endpoint served both requests");
+}
+
+/// A body the arms test that never completes keeps its record: it ends at the client's
+/// `idle_timeout_ms` where it sets one, at what is left of `timeout_ms` otherwise, and at once when
+/// the connection closes. None of these has a code, because the answer never completed.
+#[nervix_primitives::test]
+async fn a_body_that_never_completes_keeps_its_record_within_the_clients_deadlines() {
+    const PARTIAL: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"ok\":";
+    let idle = published_to_a_silent_endpoint(PARTIAL, &[("idle_timeout_ms", "100")]).await;
+    let whole = published_to_a_silent_endpoint(
+        PARTIAL,
+        &[("timeout_ms", "300"), ("idle_timeout_ms", "60000")],
+    )
+    .await;
+    let broken = published(vec![PARTIAL]).await;
+    for (outcome, described) in [
+        (
+            idle,
+            "HTTP response body could not be read: waiting for the next bytes of the response \
+             body did not finish within idle_timeout_ms 100ms",
+        ),
+        (
+            whole,
+            "HTTP request timed out before its complete response body",
+        ),
+        (broken, "HTTP response body could not be read: "),
+    ] {
+        assert!(outcome.delivered.is_empty(), "{described}");
+        assert!(outcome.rejected.is_empty(), "{described}");
+        let failure = outcome
+            .infrastructure_error
+            .assured("an incomplete answer settles nothing");
+        assert_eq!(
+            *failure.current_context(),
+            EmitterWriteError::Publish {
+                connector: HTTP.keyword()
+            }
+        );
+        let text = description(&failure).assured("a failed attempt is always described");
+        assert!(text.starts_with(described), "{text}");
+        assert_eq!(failure.downcast_ref::<ExternalErrorCode>(), None);
+    }
+}
+
+/// What the emitter holds of a body is counted on its held-memory line from the first bytes until
+/// the arms judged it.
+#[nervix_primitives::test]
+async fn a_body_is_counted_from_its_first_bytes_until_it_is_judged() {
+    let executor = Executor::default();
+    let held = || {
+        executor
+            .held_memory()
+            .report()
+            .bytes_of(nervix_models::HeldMemoryHolder::Emitters)
+            .assured("every node reports its emitters' line")
+    };
+    let (listener, address) = loopback_listener().await;
+    let (release, released) = nervix_primitives::sync::oneshot::channel();
+    let served = nervix_primitives::task::spawn(answer_in_two_parts(
+        listener,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":",
+        released,
+        b"true}",
+    ));
+    let mut connector =
+        emitter_judging_bodies(&format!("http://{address}"), &[], &executor, None).await;
+    let publishing =
+        nervix_primitives::task::spawn(async move { connector.publish(vec![bodyless()]).await });
+
+    let counted = nervix_primitives::time::timeout(Duration::from_secs(30), async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let counted = held();
+            if counted > 0 {
+                return counted;
+            }
+            nervix_primitives::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .assured("the first part arrives and is counted");
+    assert!(
+        (6..=64).contains(&counted),
+        "at least the part, at most the bound: {counted}"
+    );
+    release
+        .send(())
+        .assured("the endpoint waits for its release");
+    let outcome = publishing
+        .await
+        .assured("the publish ends with its answer")
+        .into_parts();
+    assert_eq!(outcome.delivered.len(), 1);
+    assert_eq!(held(), 0);
+    served.await.assured("the endpoint answered");
+}
+
+/// Over HTTP/2 the connection's own tasks deliver the body, and end with the exchange that read it.
+#[nervix_primitives::test]
+async fn a_body_over_http2_decides_its_record() {
+    let tls = TestTls::issue();
+    let (listener, address) = loopback_listener().await;
+    let served = nervix_primitives::task::spawn(serve_http2_with(
+        listener,
+        tls.server.clone(),
+        http::StatusCode::OK,
+        br#"{"ok":false,"error":"no_room"}"#,
+    ));
+    let mut connector = emitter_judging_bodies(
+        &format!("https://{address}"),
+        &[],
+        &Executor::default(),
+        Some(&tls.ca),
+    )
+    .await;
+
+    let outcome = connector.publish(vec![carrying(b"{}")]).await.into_parts();
+
+    assert!(
+        outcome.infrastructure_error.is_none(),
+        "{:?}",
+        outcome.infrastructure_error
+    );
+    let [rejected] = outcome.rejected.as_slice() else {
+        panic!("the service refused the one record");
+    };
+    assert_eq!(
+        rejected.error.external_code,
+        ExternalErrorCode::new("no_room")
+    );
+    let (version, _) = served.await.assured("the endpoint served the request");
+    assert_eq!(version, http::Version::HTTP_2);
 }

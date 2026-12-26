@@ -1,8 +1,9 @@
 """Judge the Python binding's public submission, effect and settlement ledger.
 
 This external test owner never imports product code. An uncertain submission is allowed to have
-an effect, but never authorizes replay. Completed work requires its exact effect; an ACK's lost
-answer stays unknown. Repeated delivery identities keep their content and each attempt has one ACK.
+an effect, but never authorizes replay. The producer outlives every fault, so no submission may end
+not admitted. Completed work requires its exact effect; an ACK's lost answer stays unknown. Repeated
+delivery identities keep their content and each attempt has one ACK.
 """
 
 import argparse
@@ -10,6 +11,9 @@ from collections import Counter
 import json
 from pathlib import Path
 import sys
+
+SUBMISSION_REFUSALS = ("invalid_batch", "suspended", "busy", "draining", "producer_ended",
+                       "credit_exceeded")
 
 
 def read_ledger(path):
@@ -38,6 +42,8 @@ class Evidence:
             self.failures.append("no input records")
         self.submissions = {}
         self.outcomes = {}
+        self.held_at_interruption = set()
+        self.carried = set()
         self.processing_failure_kinds = Counter()
         self.deliveries = {}
         self.references = {}
@@ -66,14 +72,43 @@ class Evidence:
             self.failures.append(f"record {sequence} has more than one outcome")
         if self.submissions.get(sequence) != event["submission"]:
             self.failures.append(f"outcome for record {sequence} has no matching submission")
-        if event["result"] == "processing_failed":
-            failure = event["failure"]
-            if failure not in ("rejected", "ack_timed_out") or not isinstance(event["message"], str):
-                raise ValueError("processing failure needs its declared typed cause and server message")
-            self.processing_failure_kinds[failure] += 1
-        if event["result"] not in ("completed", "processing_failed", "outcome_unknown"):
-            self.failures.append(f"record {sequence} ended with {event['result']}")
-        self.outcomes[sequence] = event["result"]
+        result = event["result"]
+        if result == "row_outcomes":
+            entries = event.get("incomplete")
+            if event.get("row_count") != 1 or not isinstance(entries, list) or len(entries) != 1:
+                raise ValueError("a row outcome needs exactly the one submitted row")
+            entry = entries[0]
+            if not isinstance(entry, dict) or entry.get("row") != 0:
+                raise ValueError("a row outcome needs the original row index")
+            cause, message = entry.get("result"), entry.get("message")
+            if not isinstance(message, str) or len(message.encode("utf-8")) > 256:
+                raise ValueError("a row outcome needs a bounded textual diagnostic")
+            if cause == "interrupted" and not message:
+                result = "outcome_unknown"
+            elif cause in ("rejected", "ack_timed_out"):
+                result = "processing_failed"
+                self.processing_failure_kinds[cause] += 1
+            else:
+                raise ValueError("a row outcome needs a declared typed cause")
+        elif result == "not_admitted":
+            refusal = event.get("refusal")
+            message = event.get("message")
+            if refusal not in SUBMISSION_REFUSALS or not isinstance(message, str):
+                raise ValueError("a record that was not admitted needs its declared refusal and message")
+            self.failures.append(f"record {sequence} was not admitted: {refusal}: {message}")
+        elif result == "completed":
+            if sequence in self.held_at_interruption:
+                self.carried.add(sequence)
+        elif result != "outcome_unknown":
+            self.failures.append(f"record {sequence} ended with {result}")
+        self.outcomes[sequence] = result
+
+    def interrupted(self):
+        """The client lost its session. A batch it had sent has no outcome any more, so a record it
+        holds now and that completes later was sent on the session the client restored."""
+        for sequence in self.submissions:
+            if sequence not in self.outcomes:
+                self.held_at_interruption.add(sequence)
 
     def delivery(self, event):
         identity, reference = event["identity"], event["reference"]
@@ -122,11 +157,13 @@ class Evidence:
             self.effect(event)
         elif kind == "settlement":
             self.settlement(event)
+        elif kind == "interrupted":
+            self.interrupted()
         elif kind == "finished":
             self.finished.append(event["records"])
         elif kind == "error":
             self.failures.append(f"client error: {event['message']}")
-        elif kind not in ("started", "interrupted", "publisher_finished"):
+        elif kind not in ("started", "publisher_finished"):
             self.failures.append(f"unknown event {kind}")
 
     def finish(self):
@@ -159,6 +196,7 @@ class Evidence:
             "failures": self.failures,
             "records": len(self.expected),
             "completed": sum(result == "completed" for result in self.outcomes.values()),
+            "carried_submissions": len(self.carried),
             "processing_failed": sum(result == "processing_failed" for result in self.outcomes.values()),
             "processing_failure_kinds": dict(sorted(self.processing_failure_kinds.items())),
             "unknown": sum(result == "outcome_unknown" for result in self.outcomes.values()),

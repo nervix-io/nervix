@@ -31,8 +31,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Boat machines set en_US.UTF-8, whose collation orders `sort` output differently. Keep the
-  # C.UTF-8 locale of GitHub's runner image, which the scripts and their tests expect.
+  # Keep the C.UTF-8 locale that the scripts and their tests expect.
   LC_ALL: C.UTF-8
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   # scripts/kache_remote.py lets each job's local store hold a quarter of its cache volume, so a
@@ -59,7 +58,7 @@ jobs:
   bolero-random:
     name: bolero-random
     if: (inputs.event-name || github.event_name) != 'pull_request' || contains(fromJSON(inputs.labels-json || '[]'), 'bolero-random')
-    runs-on: boat-xlarge
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     # Run 39649567371 took 47m10s; 90 minutes covers 1.5 times that duration plus publication.
     timeout-minutes: 90
     steps:
@@ -71,7 +70,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100"
+          toolchain: "1.101"
           targets: wasm32-unknown-unknown
 
       - name: Setup Ruby for native-gem properties
@@ -95,8 +94,7 @@ jobs:
         with:
           version: "25.12.19"
 
-      # Boat's base image has Ubuntu's git 2.43, and the test selection passes `--no-lazy-fetch`,
-      # which git 2.44 added. GitHub's runner image takes the current git from this PPA too.
+      # The test selection needs Git 2.44's `--no-lazy-fetch`.
       - name: Install the current git
         run: |
           sudo add-apt-repository --yes --no-update ppa:git-core/ppa
@@ -120,7 +118,7 @@ jobs:
 
       - name: Configure cargo
         run: |
-          # A machine whose rustup is installed system-wide, as on Boat, has no Cargo home yet.
+          # A machine with system-wide rustup may have no Cargo home yet.
           mkdir -p ~/.cargo
           tee <<EOF > ~/.cargo/config.toml
           [target.x86_64-unknown-linux-gnu]
@@ -139,11 +137,11 @@ jobs:
       - name: Start kache remote
         env:
           KACHE_MANIFEST_KEY: bolero-random-${{ runner.os }}-${{ runner.arch }}
-          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_BUCKET: ${{ vars.KACHE_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
-          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
-          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
-          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+          KACHE_S3_ENDPOINT: ${{ vars.KACHE_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_BUCKET_SECRET_ACCESS_KEY }}
         run: python3 scripts/kache_remote.py start
 
       - name: Start recording runner load
@@ -229,8 +227,8 @@ jobs:
       matrix:
         # Each shard runs whole harnesses of the inventory; `just fuzz-plan 3` shows the division.
         shard: [1, 2, 3]
-    # The address-sanitized server build needs more than the 32 GB of Boat's largest machine, even
-    # with eight compilers, so the shards run on Blacksmith's 64 GB machine in the US.
+    # The address-sanitized server build needs more than 32 GB, even with eight compilers.
+    # The shards run on Blacksmith's 64 GB machine.
     runs-on: blacksmith-16vcpu-ubuntu-2404
     # The 205-target plan estimates up to 114 minutes per shard before discovery, qualification
     # and uploads. Fund 1.5 times that estimate plus their overhead on a slow runner.
@@ -246,7 +244,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100"
+          toolchain: "1.101"
           targets: wasm32-unknown-unknown
 
       - name: Setup Ruby for native-gem properties
@@ -298,7 +296,7 @@ jobs:
 
       - name: Configure cargo
         run: |
-          # A machine whose rustup is installed system-wide, as on Boat, has no Cargo home yet.
+          # A machine with system-wide rustup may have no Cargo home yet.
           mkdir -p ~/.cargo
           tee <<EOF > ~/.cargo/config.toml
           [target.x86_64-unknown-linux-gnu]

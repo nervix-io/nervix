@@ -24,12 +24,14 @@
 //! that used it has its reply. The credit's memory is reserved by a task of its own, in this node's
 //! total as new work from a source and, for a producer forwarded to another node, in that node's
 //! total too, taking the two in the order of the nodes' names so that producers forwarded both ways
-//! between two nodes never wait for each other's memory. The pump grants the credit once the memory is held, and the
-//! batch that uses it keeps that memory until its reply is queued. A batch without granted credit,
-//! or larger than its credit, and a credit request beyond the window are refused, and the producer
-//! is closed and ended as a protocol violation; the batches it already submitted still receive
-//! their outcomes. A credit request within the window but above the largest batch is not granted
-//! and holds nothing, and the producer stays open.
+//! between two nodes never wait for each other's memory. The pump grants the credit once the memory
+//! is held, and the batch that uses it keeps that memory until its reply is queued. This node's
+//! share shows in the node's held memory, in its `ingest` line and its total, for as long as it is
+//! held, through the line the producer resolved when it opened. A batch without granted credit, or
+//! larger than its credit, and a credit request beyond the window are refused, and the producer is
+//! closed and ended as a protocol violation; the batches it already submitted still receive their
+//! outcomes. A credit request within the window but above the largest batch is not granted and
+//! holds nothing, and the producer stays open.
 
 #![cfg_attr(
     nervix_lint,
@@ -46,23 +48,29 @@ use nervix_client_wire::{
     CloseIngestorDisposition, CloseIngestorOutcome, CloseIngestorRequest, OpenIngestorDisposition,
     OpenIngestorOutcome, OpenIngestorRequest, ProducerAdmissionChanged, ProducerCreditDisposition,
     ProducerCreditId, ProducerCreditOutcome, ProducerCreditRefusal, ProducerCreditRequest,
-    ProducerEnded, ProducerId, ProducerOpened, ProgressInterval, ReplyBody, RequestId,
-    SubmissionOutcome, SubmitBatchRequest,
+    ProducerEnded, ProducerId, ProducerOpened, ProgressInterval, RefusedOpenAvailable,
+    RefusedOpenKind, Reply, ReplyBody, ReplyDelivery, RequestId, SubmissionOutcome,
+    SubmissionRowsParts, SubmitBatchRequest,
 };
-use nervix_execution::{DataKind, Executor, Reservation};
+use nervix_execution::{DataKind, Executor, HeldLine, Reservation};
+use nervix_interconnect::{ClientEndpoint, ClientEndpointEntity};
 use nervix_models::{
     ClientOutcomeUncertainty, ClientProducerEndReason, ClientProducerGrant, ClientProducerRefusal,
-    ClientSubmissionOutcome, ClientSubmissionRefusal, ClusterNodeName, DomainStatus, IngestorInput,
-    MAX_CLIENT_PRODUCERS_PER_SESSION, UserName,
+    ClientSubmissionOutcome, ClientSubmissionRefusal, ClientSubmissionRows, ClusterNodeName,
+    DomainStatus, HeldMemoryHolder, IngestorInput, MAX_CLIENT_PRODUCERS_PER_SESSION, UserName,
 };
-use nervix_primitives::sync::{Arc, CancellationToken, blocking::Mutex, mpsc};
+use nervix_primitives::sync::{Arc, CancellationToken, blocking::Mutex, mpsc, watch};
 use nervix_recovery::{Discarded as _, NoReceiver as _};
-use tracing::debug;
+use tracing::{debug, warn};
 
-use super::{InFlightKind, QueuedReply, SessionShared};
+use super::{
+    InFlightKind, QueuedReply, SessionShared,
+    refused_opens::{EndpointRefusalCause, RefusalWatch, RegisteredOpen},
+};
 use crate::{
     application::client_producers::{
-        CreditRoute, OpenedRoute, OwnerShare, ProducerOpen, ProducerRoute, RouteEnded,
+        CreditRoute, OpenedRoute, OwnerShare, ProducerOpen, ProducerOpenFailure, ProducerRoute,
+        RouteEnded,
     },
     runtime::{ClientProducerEvent, ClientProducerEvents, ClientSubmissionId},
 };
@@ -72,6 +80,8 @@ use crate::{
 #[derive(Default)]
 pub(super) struct SessionProducers {
     state: Mutex<ProducersState>,
+    /// Changes whenever a producer returns the room it held of the session's limits.
+    released: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -91,6 +101,8 @@ struct OpenProducer {
     commands: mpsc::UnboundedSender<PumpCommand>,
     /// Where the producer's credits need memory besides this node's own share.
     route: CreditRoute,
+    /// The node's `ingest` line, which shows this node's share of each credit while it is held.
+    ingest: HeldLine,
 }
 
 /// What the receive loop and the producer's credit reservations hand its pump.
@@ -262,6 +274,8 @@ enum CreditRouting {
 /// What reserving one credit's memory needs, away from the receive loop and the pump.
 struct ReservingCredit {
     route: CreditRoute,
+    /// Shows this node's share in the node's held memory while it is held.
+    ingest: HeldLine,
     commands: mpsc::UnboundedSender<PumpCommand>,
     released: CancellationToken,
 }
@@ -278,12 +292,13 @@ impl ReservingCredit {
     ) {
         let ReservingCredit {
             route,
+            ingest,
             commands,
             released,
         } = self;
         let credit = request.get();
         let charge = nervix_primitives::select! {
-            charge = hold_credit(&executor, &local_node, &route, credit, bytes) => charge,
+            charge = hold_credit(&executor, &ingest, &local_node, &route, credit, bytes) => charge,
             () = released.cancelled() => None,
         };
         let command = match charge {
@@ -303,34 +318,39 @@ impl ReservingCredit {
 /// memory while waiting for the other's. `None` when a share could not be held.
 async fn hold_credit(
     executor: &Executor,
+    ingest: &HeldLine,
     local_node: &ClusterNodeName,
     route: &CreditRoute,
     credit: NonZeroU64,
     bytes: NonZeroU64,
 ) -> Option<Reservation> {
     let shares = match route {
-        CreditRoute::Local => return reserve_share(executor, bytes).await,
+        CreditRoute::Local => return reserve_share(executor, ingest, bytes).await,
         CreditRoute::Forwarded(shares) => shares,
     };
     if local_node < shares.owner() {
-        let charge = reserve_share(executor, bytes).await?;
+        let charge = reserve_share(executor, ingest, bytes).await?;
         match shares.hold(credit, bytes).await {
             OwnerShare::Held => Some(charge),
             OwnerShare::NotHeld => None,
         }
     } else {
         match shares.hold(credit, bytes).await {
-            OwnerShare::Held => reserve_share(executor, bytes).await,
+            OwnerShare::Held => reserve_share(executor, ingest, bytes).await,
             OwnerShare::NotHeld => None,
         }
     }
 }
 
 /// This node's share of a credit, waiting for room in Data, as new work from a source, while
-/// holding nothing.
-async fn reserve_share(executor: &Executor, bytes: NonZeroU64) -> Option<Reservation> {
+/// holding nothing, and shown in `ingest` from the moment it is held until it is given back.
+async fn reserve_share(
+    executor: &Executor,
+    ingest: &HeldLine,
+    bytes: NonZeroU64,
+) -> Option<Reservation> {
     match executor.reserve(DataKind::Source, bytes.get()).await {
-        Ok(charge) => Some(charge),
+        Ok(charge) => Some(charge.held_as(ingest)),
         Err(error) => {
             debug!(
                 error = %format_args!("{error:#}"),
@@ -373,6 +393,14 @@ impl SessionProducers {
             .held_bytes
             .checked_sub(bytes)
             .verified("a producer releases exactly the bytes it reserved");
+        drop(state);
+        self.released.send_replace(());
+    }
+
+    /// Subscribes to the producers of the session returning their room. Subscribe before an open
+    /// reserves room, so a release while it is judged wakes the wait.
+    pub(super) fn subscribe_released(&self) -> watch::Receiver<()> {
+        self.released.subscribe()
     }
 
     fn insert(&self, producer: ProducerId, open: OpenProducer) {
@@ -461,6 +489,7 @@ impl SessionProducers {
             if open.commands.send(command).is_ok() {
                 return CreditRouting::Reserving(ReservingCredit {
                     route: open.route.clone(),
+                    ingest: open.ingest.clone(),
                     commands: open.commands.clone(),
                     released: open.credit.released.clone(),
                 });
@@ -493,15 +522,36 @@ impl SessionProducers {
     }
 }
 
-/// Why an open was refused, with the message the client reads.
+/// Why an open was refused, with the message the client reads and, for a refusal that can pass,
+/// what the session announces it after.
 struct OpenRefusal {
     refusal: ClientProducerRefusal,
     message: String,
+    /// Boxed, since a cause that names a link carries that link's subscription.
+    cause: Option<Box<EndpointRefusalCause>>,
 }
 
 impl OpenRefusal {
+    /// A refusal nothing announces: opening again cannot cure it, or nothing can say when it can.
     fn new(refusal: ClientProducerRefusal, message: String) -> Self {
-        Self { refusal, message }
+        Self {
+            refusal,
+            message,
+            cause: None,
+        }
+    }
+
+    /// A refusal the session announces once `cause` has passed.
+    fn passing(
+        refusal: ClientProducerRefusal,
+        message: String,
+        cause: EndpointRefusalCause,
+    ) -> Self {
+        Self {
+            refusal,
+            message,
+            cause: Some(Box::new(cause)),
+        }
     }
 }
 
@@ -532,23 +582,48 @@ impl SessionProducers {
         let producer = ProducerId::opened_by(request_id);
         let domain = open.domain.clone();
         let ingestor = open.ingestor.clone();
+        // Every input a refusal's cause can read is subscribed to before the open is judged.
+        let inputs = shared.endpoint_refusal_inputs(self.subscribe_released());
         let opened = self.attach(shared, open, user, in_transaction).await;
         let (route, hold) = match opened {
             Ok(attached) => attached,
-            Err(OpenRefusal { refusal, message }) => {
+            Err(OpenRefusal {
+                refusal,
+                message,
+                cause,
+            }) => {
+                let watch = match cause {
+                    Some(cause) => {
+                        let passed = Box::pin(inputs.passed(*cause, shared.service.clone()));
+                        let available = RefusedOpenAvailable {
+                            kind: RefusedOpenKind::Producer,
+                            request_id,
+                        };
+                        shared
+                            .refused_opens
+                            .register(RegisteredOpen::Producer, available, passed)
+                    }
+                    None => None,
+                };
+                let recovery = RefusalWatch::recovery(watch.as_ref());
                 debug!(
                     domain = domain.as_str(),
                     ingestor = ingestor.as_str(),
                     refusal = refusal.as_ref(),
+                    ?recovery,
                     "a producer open was refused"
                 );
                 let outcome = OpenIngestorOutcome {
-                    disposition: OpenIngestorDisposition::Refused(refusal),
+                    disposition: OpenIngestorDisposition::Refused { refusal, recovery },
                     message,
                 };
-                shared
-                    .finish_with(request_id, ReplyBody::OpenIngestor(outcome))
-                    .await;
+                SessionShared::finish_refused(
+                    shared,
+                    request_id,
+                    ReplyBody::OpenIngestor(outcome),
+                    watch,
+                )
+                .await;
                 return;
             }
         };
@@ -562,12 +637,20 @@ impl SessionProducers {
         // The producer accepts credit requests and batches before its reply is queued: a client
         // sends the first one only after reading that reply, which the transport takes after it is
         // queued.
+        let ingest = shared
+            .service
+            .inner
+            .runtime
+            .executor()
+            .held_memory()
+            .line(HeldMemoryHolder::Ingest);
         self.insert(
             producer,
             OpenProducer {
                 credit: credit.clone(),
                 commands,
                 route: route.credit_route(),
+                ingest,
             },
         );
         let message = format!(
@@ -636,9 +719,10 @@ impl SessionProducers {
         }
         let service = &shared.service;
         let parameters = service.available_cluster_parameters().map_err(|error| {
-            OpenRefusal::new(
+            OpenRefusal::passing(
                 ClientProducerRefusal::EndpointUnavailable,
                 format!("{error:#}"),
+                EndpointRefusalCause::NodeNotReady,
             )
         })?;
         let maximum_bytes = parameters.client_producer_session_bytes();
@@ -655,9 +739,10 @@ impl SessionProducers {
             ));
         }
         if !service.inner.runtime_admission.is_admitted() {
-            return Err(OpenRefusal::new(
+            return Err(OpenRefusal::passing(
                 ClientProducerRefusal::EndpointUnavailable,
                 "the serving node is catching up with committed domain state".to_string(),
+                EndpointRefusalCause::NodeNotReady,
             ));
         }
         let Some(state) = service.inner.consensus.current_domain(&domain).await else {
@@ -676,9 +761,10 @@ impl SessionProducers {
             .ingestor_target_from_schedule(&domain, &ingestor)
             .await
             .map_err(|error| {
-                OpenRefusal::new(
+                OpenRefusal::passing(
                     ClientProducerRefusal::EndpointUnavailable,
                     format!("ingestor target could not be inspected: {error:#}"),
+                    EndpointRefusalCause::Schedule,
                 )
             })?;
         let Some((model, scheduled)) = target else {
@@ -702,12 +788,13 @@ impl SessionProducers {
             ));
         }
         let Some(owner) = scheduled.placed().execution_node().cloned() else {
-            return Err(OpenRefusal::new(
+            return Err(OpenRefusal::passing(
                 ClientProducerRefusal::EndpointUnavailable,
                 format!(
                     "ingestor '{}' is not scheduled on any node",
                     ingestor.as_str()
                 ),
+                EndpointRefusalCause::Schedule,
             ));
         };
         let bytes = limits.bytes.get();
@@ -721,7 +808,11 @@ impl SessionProducers {
                      bytes"
                 ),
             };
-            return Err(OpenRefusal::new(refusal, message));
+            return Err(OpenRefusal::passing(
+                refusal,
+                message,
+                EndpointRefusalCause::SessionCapacity,
+            ));
         }
         let hold = ProducerHold {
             shared: shared.clone(),
@@ -751,27 +842,93 @@ impl SessionProducers {
             max_batch_bytes,
         };
         let opened = service.inner.client_producers.open(&owner, request).await;
+        let endpoint = ClientEndpoint {
+            domain,
+            entity: ClientEndpointEntity::Ingestor(ingestor.clone()),
+        };
         match opened {
             Ok(route) => Ok((route, hold)),
-            Err(refusal) => {
+            Err(ProducerOpenFailure::Refused(ClientProducerRefusal::EndpointUnavailable)) => {
+                Err(OpenRefusal::passing(
+                    ClientProducerRefusal::EndpointUnavailable,
+                    format!(
+                        "ingestor '{}' is not running on node '{owner}' right now",
+                        ingestor.as_str()
+                    ),
+                    EndpointRefusalCause::EndpointNotExecuting { owner, endpoint },
+                ))
+            }
+            Err(ProducerOpenFailure::Refused(refusal)) => {
                 let message = match refusal {
                     ClientProducerRefusal::SchemaMismatch => format!(
                         "the expected fields are not exactly the input schema of ingestor '{}'",
-                        ingestor.as_str()
-                    ),
-                    ClientProducerRefusal::EndpointUnavailable => format!(
-                        "ingestor '{}' is not running on node '{owner}' right now",
                         ingestor.as_str()
                     ),
                     other => format!("ingestor '{}': {}", ingestor.as_str(), other.as_ref()),
                 };
                 Err(OpenRefusal::new(refusal, message))
             }
+            Err(ProducerOpenFailure::LinkEnded(link)) => Err(OpenRefusal::passing(
+                ClientProducerRefusal::EndpointUnavailable,
+                format!(
+                    "the link to node '{owner}', which runs ingestor '{}', ended before it \
+                     answered",
+                    ingestor.as_str()
+                ),
+                EndpointRefusalCause::LinkFailed {
+                    owner,
+                    endpoint,
+                    link,
+                },
+            )),
+            Err(ProducerOpenFailure::Unanswered) => Err(OpenRefusal::passing(
+                ClientProducerRefusal::EndpointUnavailable,
+                format!(
+                    "node '{owner}', which runs ingestor '{}', did not answer the open in time",
+                    ingestor.as_str()
+                ),
+                EndpointRefusalCause::EndpointNotExecuting { owner, endpoint },
+            )),
         }
     }
 }
 
 impl SessionShared {
+    async fn finish_submission_rows(&self, request_id: RequestId, rows: ClientSubmissionRows) {
+        if !self.finish(request_id) {
+            return;
+        }
+        let parts = match SubmissionRowsParts::new(rows, *self.limits()) {
+            Ok(parts) => parts,
+            Err(error) => {
+                warn!(
+                    %request_id,
+                    error = %format_args!("{error:#}"),
+                    "invalid producer row outcomes"
+                );
+                self.delivery.outbound.end(None);
+                return;
+            }
+        };
+        for part in parts {
+            nervix_primitives::task::consume_budget().await;
+            let reply = Reply {
+                request_id,
+                body: ReplyBody::SubmissionRowsPart(Box::new(part)),
+            };
+            let Ok(ReplyDelivery::Frame(frame)) = reply.encode(self.limits()) else {
+                warn!(%request_id, "a producer row outcome part did not fit one session frame");
+                self.delivery.outbound.end(None);
+                return;
+            };
+            if self.send_frame(frame).await.is_err() {
+                return;
+            }
+        }
+        self.traffic()
+            .reply(self.transport, super::ReplyEnding::Served);
+    }
+
     /// Takes one batch from the client. It never waits for the batch's outcome, which the
     /// producer's pump sends.
     pub(super) async fn submit_batch(
@@ -1076,6 +1233,10 @@ impl ProducerPump {
         };
         self.credit.release(granted.share);
         drop(granted);
+        if let ClientSubmissionOutcome::Rows(rows) = outcome {
+            self.shared.finish_submission_rows(submission, *rows).await;
+            return;
+        }
         let outcome = SubmissionOutcome {
             outcome,
             message: detail.unwrap_or_default(),
@@ -1149,27 +1310,15 @@ impl ProducerPump {
             self.not_granted(request).await;
         }
         self.credit.release_unused();
-        let (reason, cause) = match end {
-            PumpEnd::Ended(reason) => {
-                let cause = match reason {
-                    ClientProducerEndReason::OwnerLost => ClientOutcomeUncertainty::OwnerLost,
-                    _ => ClientOutcomeUncertainty::Interrupted,
-                };
-                (Some(reason), cause)
-            }
-            PumpEnd::Released if self.violated => (
-                Some(ClientProducerEndReason::ProtocolViolated),
-                ClientOutcomeUncertainty::Interrupted,
-            ),
+        let reason = match end {
+            PumpEnd::Ended(reason) => Some(reason),
+            PumpEnd::Released if self.violated => Some(ClientProducerEndReason::ProtocolViolated),
             PumpEnd::Released if self.closers.is_empty() => {
                 // The endpoint let the producer go without a close or an end, which only a lost
                 // owner does.
-                (
-                    Some(ClientProducerEndReason::OwnerLost),
-                    ClientOutcomeUncertainty::OwnerLost,
-                )
+                Some(ClientProducerEndReason::OwnerLost)
             }
-            PumpEnd::Released => (None, ClientOutcomeUncertainty::Interrupted),
+            PumpEnd::Released => None,
         };
         let outstanding = std::mem::take(&mut self.outstanding);
         for (submission, granted) in outstanding {
@@ -1177,7 +1326,9 @@ impl ProducerPump {
             self.credit.release(granted.share);
             drop(granted);
             let outcome = SubmissionOutcome {
-                outcome: ClientSubmissionOutcome::OutcomeUnknown(cause),
+                outcome: ClientSubmissionOutcome::OutcomeUnknown(
+                    ClientOutcomeUncertainty::OwnerLost,
+                ),
                 message: format!(
                     "producer {} ended before the batch's outcome was established",
                     self.producer
@@ -1223,6 +1374,10 @@ impl ProducerPump {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "producers_tests.rs"]
+mod tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[cfg_attr(

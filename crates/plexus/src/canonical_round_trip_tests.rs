@@ -366,6 +366,21 @@ fn codec_corpus_reaches_every_family_head() {
 }
 
 #[test]
+fn the_prometheus_endpoint_corpus_reaches_its_kinded_head() {
+    let input = include_bytes!(
+        "__fuzz__/canonical_round_trip_tests__bolero_model_roundtrip_canonical_plexus/corpus/\
+         prometheus-endpoint"
+    );
+    let model = Arbitrary::new(input, Domain::Plexus).model();
+    let Model::Endpoint(endpoint) = &model else {
+        panic!("the seed must generate an endpoint");
+    };
+    assert_eq!(endpoint.kind, nervix_models::EndpointKind::Prometheus);
+    let statement = Statement::Create(CreateStatement::new(Box::new(model), false));
+    assert_statement_round_trips(&ClientStatement::Server(statement));
+}
+
+#[test]
 fn bolero_model_roundtrip_canonical_plexus() {
     bolero::check!()
         .with_iterations(256)
@@ -547,26 +562,32 @@ fn every_statement_form_round_trips_canonically() {
 #[test]
 fn calls_and_scopes_named_like_clause_keywords_round_trip_in_every_region() {
     for source in [
-        "CREATE REORDERER peaks_in_order FROM sensors WHERE max(input.readings) > 0 BY \
-         (input.first + input.second) * 2 MAX TIME 10s UNPARAMETRIZED TO ordered_readings INHERIT \
-         ALL FLUSH IMMEDIATE;",
+        "CREATE REORDERER peaks_in_order FROM sensors WHERE max(input.readings) > 0 BY SCHEMA \
+         peak_order SET total = (input.first + input.second) * 2 MAX TIME 10s UNPARAMETRIZED TO \
+         ordered_readings INHERIT ALL FLUSH IMMEDIATE;",
         "CREATE HTTP REQUEST EMITTER send FROM source WHERE output.total > 0 TO api METHOD 'POST' \
-         PATH '/events' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY FLUSH IMMEDIATE;",
+         PATH '/events' ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, \
+         408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY \
+         REFUSED MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY FLUSH IMMEDIATE;",
         "CREATE JUNCTION peaks FROM sensors WHERE (max(input.readings) > 10) FILTER WHERE \
          (output.total > 0) UNPARAMETRIZED TO alerts INHERIT ALL FLUSH IMMEDIATE;",
         "CREATE DEDUPLICATOR distinct_peaks FROM sensors FILTER WHERE max(input.readings) > 0 \
-         DEDUPLICATE ON max(input.readings), input.id MAX TIME 10m UNPARAMETRIZED TO \
-         distinct_readings INHERIT ALL FLUSH IMMEDIATE;",
-        "CREATE REORDERER peaks_in_order FROM sensors BY (max(input.readings)) MAX TIME 10s \
-         UNPARAMETRIZED TO ordered_readings INHERIT ALL FLUSH IMMEDIATE;",
+         DEDUPLICATE ON SCHEMA remembered INHERIT id SET peak = max(input.readings) MAX TIME 10m \
+         UNPARAMETRIZED TO distinct_readings INHERIT ALL FLUSH IMMEDIATE;",
+        "CREATE REORDERER peaks_in_order FROM sensors BY SCHEMA peak_order SET peak = \
+         (max(input.readings)) MAX TIME 10s UNPARAMETRIZED TO ordered_readings INHERIT ALL FLUSH \
+         IMMEDIATE;",
+        "ALTER REORDERER peaks_in_order SET BY SCHEMA peak_order INHERIT id SET name = \
+         replace(input.name, 'a', 'b'), SET MAX TIME 20m;",
         "CREATE CORRELATOR suffix_matches LEFT FROM sensors WHERE (right(left.name, 2) = \
-         right.suffix) RIGHT FROM labels WHERE max(right.readings) > output.id CORRELATE WHERE \
-         left.id = right.id MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
+         right.suffix) RIGHT FROM labels WHERE max(right.readings) > output.id CORRELATE BY \
+         SCHEMA id_key LEFT INHERIT id SET suffix = right(left.name, 2) RIGHT INHERIT id SET \
+         suffix = right.suffix MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
          UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;",
         "ALTER JUNCTION peaks SET FILTER WHERE concat(input.name, replace(input.name, 'a', 'b')) \
          != '', ADD FROM labels WHERE max(input.readings) > output.total, SET DETACHED;",
-        "ALTER DEDUPLICATOR distinct_peaks SET DEDUPLICATE ON input.id, replace(input.name, 'a', \
-         'b'), SET MAX TIME 20m;",
+        "ALTER DEDUPLICATOR distinct_peaks SET DEDUPLICATE ON SCHEMA remembered INHERIT id SET \
+         name = replace(input.name, 'a', 'b'), SET MAX TIME 20m;",
     ] {
         let statement = parse_client_statement(source)
             .unwrap_or_else(|error| panic!("{source}\nmust parse: {error:?}"));
@@ -578,7 +599,7 @@ fn calls_and_scopes_named_like_clause_keywords_round_trip_in_every_region() {
 /// tokens, the `.` of a float with and without spaces beside it, exponent letters, digits and a
 /// minus, the punctuation of statements that an expression never reads, and keywords only an
 /// expression reserves beside ones it reads as names.
-const EXPRESSION_EDIT_PIECES: [&str; 36] = [
+const EXPRESSION_EDIT_PIECES: [&str; 40] = [
     " ",
     "\n",
     "\t",
@@ -612,7 +633,11 @@ const EXPRESSION_EDIT_PIECES: [&str; 36] = [
     " IS ",
     " end ",
     " between ",
+    " CAST ",
     " TRY_CAST ",
+    " PARSE ",
+    " TRY_PARSE ",
+    "::<",
     " max ",
     " first ",
 ];
@@ -723,4 +748,22 @@ fn bolero_statement_text_is_canonical_or_rejected() {
                 }
             }
         });
+}
+
+/// A key schema is a statement-level reference, so one named like a keyword is written as it is and
+/// reads back as itself, in a deduplicator and in an alteration of its key.
+#[test]
+fn key_schemas_named_like_keywords_round_trip() {
+    for source in [
+        "CREATE DEDUPLICATOR d FROM s DEDUPLICATE ON SCHEMA case INHERIT id MAX TIME 10m \
+         UNPARAMETRIZED TO t INHERIT ALL FLUSH IMMEDIATE;",
+        "CREATE DEDUPLICATOR d FROM s DEDUPLICATE ON SCHEMA set SET id = input.id MAX TIME 10m \
+         UNPARAMETRIZED TO t INHERIT ALL FLUSH IMMEDIATE;",
+        "ALTER DEDUPLICATOR d SET DEDUPLICATE ON SCHEMA when INHERIT id;",
+        "ALTER DEDUPLICATOR d SET DEDUPLICATE ON SCHEMA inherit SET id = input.id;",
+    ] {
+        let statement = parse_client_statement(source)
+            .unwrap_or_else(|error| panic!("{source}\nmust parse: {error:?}"));
+        assert_statement_round_trips(&statement);
+    }
 }

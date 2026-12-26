@@ -65,8 +65,10 @@ mod emitter_start_plan;
 mod fault_injection;
 mod inferencer_state_snapshot;
 pub mod licensing;
+pub(crate) mod local_database;
 pub mod memory_pressure;
 pub mod metrics;
+pub mod node_files;
 pub(crate) mod registry;
 pub mod resource;
 pub(crate) mod resource_interconnect;
@@ -89,8 +91,8 @@ pub use fault_injection::{
     BackupCutBoundary, ClockAuthorityProposalProbe, DomainResumeBoundary, FaultInjection,
     ForeignExecutionObservation, HeldDomainQuestion, LinkBreakRequest, ModelPublicationRefusalKind,
     ObservedOwnershipHandoffReconciliations, OwnershipHandoffReleaseEvent, RelayCapabilityRefusal,
-    RestoreStagingKind, StandaloneTransactionBoundary, StartPlacementBoundary,
-    WasmCheckpointWindow, WasmStatePageFault, WasmStateResetRequestError,
+    RemoteAcknowledgementStep, RestoreStagingKind, StandaloneTransactionBoundary,
+    StartPlacementBoundary, WasmStatePageFault, WasmStateResetRequestError,
 };
 #[cfg(feature = "testing")]
 pub use registry::SchedulerMode;
@@ -122,6 +124,14 @@ impl ConfiguredFaultInjection {
         std::time::Duration::ZERO
     }
 
+    /// Use ordinary key import when the test harness is absent.
+    pub(crate) const fn take_first_cluster_key_import_failure(
+        &self,
+        _node: &nervix_models::ClusterNodeName,
+    ) -> bool {
+        false
+    }
+
     pub(crate) const fn gossip_send_delay(
         &self,
         _destination: &nervix_models::ClusterNodeName,
@@ -148,6 +158,13 @@ impl ConfiguredFaultInjection {
 
     /// A node built without the test harness never holds a health round.
     pub(crate) async fn hold_health_round_if_armed(&self, _node: &nervix_models::ClusterNodeName) {}
+
+    /// A node built without the test harness never holds a registry view build.
+    pub(crate) async fn pause_registry_view_build_if_armed(
+        &self,
+        _node: &nervix_models::ClusterNodeName,
+    ) {
+    }
 
     /// A node built without the test harness composes every health round from the whole of what its
     /// gossip knows.

@@ -11,6 +11,7 @@
 )]
 
 use super::*;
+use crate::runtime::parametrizer_partition::FollowedBranch;
 
 fn notification_schedule(domain: &DomainName, relay: Option<bool>) -> ScheduledDomain {
     let schema = named::<SchemaName>("notification");
@@ -152,32 +153,37 @@ async fn a_subscriber_cannot_attach_to_a_relay_this_node_does_not_declare() {
     assert_eq!(format!("{undeclared:#}"), not_instantiated);
 }
 
+/// The parametrization the relays of the following tests declare: tenant branches of the
+/// parametrizer `test_branch`.
+fn tenant_parametrization() -> ResolvedParametrization {
+    test_named_parametrization("test_branch", &[("tenant", ParseAsType::String)])
+}
+
 #[nervix_primitives::test]
-async fn the_console_lists_the_branches_the_relay_owner_holds() {
+async fn the_console_lists_the_branches_the_partition_table_holds_for_the_relay() {
     let runtime = Runtime::default();
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
     let relay = named::<RelayName>("orders");
-    let services = test_relay_boundary_services();
-    let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            services.clone(),
-            RelayRetention::default(),
-        )
-        .expect("a whole relay schedules its single unit");
     let beta = string_branch_key("tenant", "beta");
     let acme = string_branch_key("tenant", "acme");
-    fan_out_through_owner(&services, &beta).await;
-    fan_out_through_owner(&services, &acme).await;
+    runtime.install_test_branch_partition(
+        &domain,
+        &named("test_branch"),
+        Unit::SINGLE,
+        named("node-1"),
+        [
+            (acme.clone().expect("a concrete key"), 1),
+            (beta.clone().expect("a concrete key"), 2),
+        ],
+    );
     install_test_domain_execution(
         &runtime,
         &domain,
         Vec::new(),
         DomainRoutingSnapshot {
-            relay_services: HashMap::from_iter([(relay.clone(), services.clone())]),
+            relay_services: HashMap::from_iter([(relay.clone(), test_relay_boundary_services())]),
+            relay_parametrizations: HashMap::from_iter([(relay.clone(), tenant_parametrization())]),
             ..DomainRoutingSnapshot::default()
         },
     );
@@ -207,27 +213,36 @@ async fn the_console_lists_the_branches_the_relay_owner_holds() {
             .dataflow_relay_branch_statistics(&domain, &named("absent"))
             .is_empty()
     );
-    owner_task
-        .stop(crate::runtime::TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
 }
 
 #[nervix_primitives::test]
-async fn an_unscheduled_materialized_record_is_visible_only_while_its_owner_holds_the_branch() {
+async fn an_unscheduled_materialized_record_is_visible_only_while_its_partition_holds_the_branch() {
     let runtime = Runtime::default();
     let domain = domain("default");
     let relay = named::<RelayName>("notifications");
     let untracked = named::<RelayName>("untracked");
     publish_state_identity(&runtime, &domain, ModelKind::Relay, &relay);
     publish_state_identity(&runtime, &domain, ModelKind::Relay, &untracked);
-    let presence = runtime
-        .relay_branch_presence(&domain, &relay, Unit::SINGLE)
-        .expect("the relay's state identity is published");
+    let acme = string_branch_key("tenant", "acme");
+    let beta = string_branch_key("tenant", "beta");
+    let partition = runtime.install_test_branch_partition(
+        &domain,
+        &named("test_branch"),
+        Unit::SINGLE,
+        named("node-1"),
+        [(acme.clone().expect("a concrete key"), 1)],
+    );
+    install_test_domain_execution(
+        &runtime,
+        &domain,
+        tenant_parametrizer_schedule(),
+        DomainRoutingSnapshot::default(),
+    );
     let routing = DomainRoutingSnapshot {
-        relay_services: [(relay.clone(), services_reporting_to(presence.clone()))]
+        relay_services: [(relay.clone(), test_relay_boundary_services())]
+            .into_iter()
+            .collect(),
+        relay_parametrizations: [(relay.clone(), tenant_parametrization())]
             .into_iter()
             .collect(),
         ..DomainRoutingSnapshot::default()
@@ -243,17 +258,6 @@ async fn an_unscheduled_materialized_record_is_visible_only_while_its_owner_hold
             )
             .expect("the relay's state identity is published")
     };
-    let acme = string_branch_key("tenant", "acme");
-    let beta = string_branch_key("tenant", "beta");
-    let mut owner = OwnedBranches::<BranchKey, ()>::claim(presence);
-    owner
-        .admit(
-            acme.as_ref(),
-            Timestamp::from_unix_nanos(1),
-            None,
-            |_, _| Ok::<(), std::convert::Infallible>(()),
-        )
-        .expect("the test constructor cannot fail");
 
     let placement = placement_of(&relay);
     assert!(runtime.materialized_stream_key_is_visible(Some(&routing), &placement, &acme));
@@ -264,9 +268,16 @@ async fn an_unscheduled_materialized_record_is_visible_only_while_its_owner_hold
             &placement_of(&untracked),
             &beta
         ),
-        "a relay without a presence restricts nothing"
+        "a relay this node does not route restricts nothing"
     );
-    drop(owner);
+    partition.publish(
+        2,
+        [(
+            acme.clone().expect("a concrete key"),
+            1,
+            nervix_interconnect::BranchDecisionKind::Remove,
+        )],
+    );
     assert!(!runtime.materialized_stream_key_is_visible(Some(&routing), &placement, &acme));
 }
 
@@ -303,7 +314,7 @@ async fn a_payload_for_a_relay_this_node_has_not_instantiated_names_its_domain_a
     let absent = domain("absent");
     let stream = match runtime
         .handle_remote_stream_payload_with_owner_ingress(
-            payload(RelayPayloadRoute::Ingress, &absent),
+            payload(RelayPayloadRoute::Ingress { installed_by: None }, &absent),
             true,
         )
         .await
@@ -353,4 +364,69 @@ async fn a_payload_for_a_relay_this_node_has_not_instantiated_names_its_domain_a
             "relay 'incoming' in domain 'installed' is not instantiated"
         );
     }
+}
+
+/// A follower reads a branch its table holds at once. A branch its table lacks counts as removed
+/// only once the partition's owner confirms it: with no owner reachable from this runtime the
+/// answer is unknown, so it never authorizes dropping a value. DESCRIBE reports a relay's branch as
+/// existing exactly while the table holds it, and an unparametrized relay's one instance always.
+#[nervix_primitives::test]
+async fn a_follower_asks_the_owner_before_a_branch_its_table_lacks_counts_as_removed() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    let parametrizer = named::<ParametrizerName>("test_branch");
+    let orders = named::<RelayName>("orders");
+    let events = named::<RelayName>("events");
+    let acme = string_branch_key("tenant", "acme").expect("a concrete key");
+    let beta = string_branch_key("tenant", "beta").expect("a concrete key");
+    let partition = runtime.install_test_branch_partition(
+        &domain,
+        &parametrizer,
+        Unit::SINGLE,
+        named("node-1"),
+        [(acme.clone(), 1)],
+    );
+    install_test_domain_execution(
+        &runtime,
+        &domain,
+        tenant_parametrizer_schedule(),
+        DomainRoutingSnapshot {
+            relay_services: HashMap::from_iter([
+                (orders.clone(), test_relay_boundary_services()),
+                (events.clone(), test_relay_boundary_services()),
+            ]),
+            relay_parametrizations: HashMap::from_iter([(
+                orders.clone(),
+                tenant_parametrization(),
+            )]),
+            ..DomainRoutingSnapshot::default()
+        },
+    );
+
+    assert_eq!(
+        runtime.follow_branch(&domain, &parametrizer, &acme).await,
+        FollowedBranch::Held(1)
+    );
+    assert_eq!(
+        runtime.follow_branch(&domain, &parametrizer, &beta).await,
+        FollowedBranch::Unknown,
+        "a table without the key asks its owner, and no owner answers this runtime"
+    );
+    let exists = |relay: &RelayName, key: Option<BranchKey>| {
+        runtime
+            .describe_local_stream_exists(&domain, relay, &key)
+            .expect("the relay is instantiated")
+    };
+    assert!(exists(&orders, Some(acme.clone())));
+    assert!(!exists(&orders, Some(beta)));
+    assert!(
+        exists(&events, None),
+        "an unparametrized relay's one instance exists as long as the relay"
+    );
+    assert!(!exists(&events, Some(acme.clone())));
+    partition.publish(2, [(acme.clone(), 1, BranchDecisionKind::Remove)]);
+    assert!(
+        !exists(&orders, Some(acme)),
+        "a branch the table removed no longer exists in the relay"
+    );
 }

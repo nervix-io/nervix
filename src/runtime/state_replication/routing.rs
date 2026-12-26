@@ -72,13 +72,41 @@ pub(in crate::runtime) struct MaterializedRelayPublication {
         )
     )]
     current: Arc<ArcSwap<MaterializedRoutes>>,
+    /// Announces each change of the states installed for this relay unit, once the change is
+    /// published: a state installed, ended or reclaimed. A message that `REQUIRED WAIT` parks for
+    /// a row of this unit waits for it beside the announcements of the states it read.
+    installed: Arc<nervix_primitives::sync::watch::Sender<u64>>,
 }
 
 impl MaterializedRelayPublication {
     fn new() -> Self {
         Self {
             current: Arc::new(ArcSwap::from_pointee(MaterializedRoutes::default())),
+            installed: Arc::new(nervix_primitives::sync::watch::Sender::new(0)),
         }
+    }
+
+    /// The announcements of each change of the states installed for this relay unit. A waiter
+    /// subscribes before it reads them.
+    pub(in crate::runtime) fn installed_state_changes(
+        &self,
+    ) -> nervix_primitives::sync::watch::Receiver<u64> {
+        self.installed.subscribe()
+    }
+
+    /// Whether `other` publishes the same relay unit's states, as every routing revision that
+    /// binds the unit shares one publication.
+    pub(in crate::runtime) fn is_same_unit(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.current, &other.current)
+    }
+
+    /// Announces a published change of this unit's installed states.
+    fn announce_installed(&self) {
+        self.installed.send_modify(|announced| {
+            *announced = announced
+                .checked_add(1)
+                .assured("a node installs fewer than 2^64 states of one relay unit");
+        });
     }
 
     pub(in crate::runtime) fn record(
@@ -100,6 +128,27 @@ impl MaterializedRelayPublication {
         None
     }
 
+    /// The states a read of `branch`'s record consults, as [`Self::record`] reads them: the
+    /// branch's own state and the relay-owned one.
+    pub(in crate::runtime) fn key_states(
+        &self,
+        branch: &Option<BranchKey>,
+    ) -> impl Iterator<Item = MaterializedRelayStateRead> {
+        let routes = self.current.load();
+        let own = branch
+            .is_some()
+            .then(|| {
+                routes
+                    .get(branch)
+                    .and_then(|route| route.materialized_read())
+            })
+            .flatten();
+        let relay = routes
+            .get(&None)
+            .and_then(|route| route.materialized_read());
+        own.into_iter().chain(relay)
+    }
+
     /// Visit one immutable publication without allocating a second list of its routes.
     #[cfg_attr(
         nervix_lint,
@@ -118,6 +167,42 @@ impl MaterializedRelayPublication {
             }
         }
         Ok(())
+    }
+
+    /// Visit the route of every branch state of this relay unit in one immutable publication, so
+    /// the owner applies a replica's readiness for the unit to each branch's replication.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the owner applies one replica's readiness switch to each \
+                                   route of one immutable publication; the visit is synchronous \
+                                   and holds no guard")
+    )]
+    pub(in crate::runtime) fn visit_routes(
+        &self,
+        mut visit: impl FnMut(&Arc<StateReplicationRoute>),
+    ) {
+        let routes = self.current.load();
+        for route in routes.values() {
+            visit(route);
+        }
+    }
+
+    /// Whether any state of this relay unit is installed, of the whole unit or of one branch.
+    pub(in crate::runtime) fn holds_state(&self) -> bool {
+        let routes = self.current.load();
+        routes
+            .values()
+            .any(|route| route.materialized_read().is_some())
+    }
+
+    /// The state installed for the whole unit, which holds the records of all of its branches.
+    pub(in crate::runtime) fn unit_state(&self) -> Option<MaterializedRelayStateRead> {
+        self.current.load().get(&None)?.materialized_read()
+    }
+
+    /// Whether a copy of any branch state of this relay unit is installed and current.
+    pub(in crate::runtime) fn holds_current_state(&self) -> bool {
+        self.current.load().values().any(|route| route.is_current())
     }
 
     pub(in crate::runtime) fn states(&self) -> Vec<MaterializedRelayStateRead> {
@@ -148,9 +233,13 @@ impl MaterializedRelayPublication {
         )
     )]
     fn install(&self, route: &Arc<StateReplicationRoute>) {
+        // RCU may run the update again after another publication wins; the announcement follows
+        // the attempt that was stored.
+        let installed = std::cell::Cell::new(false);
         self.current.rcu(|current| {
             #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"))]
             let mut next = current.as_ref().clone();
+            installed.set(false);
             if !route.is_current() {
                 return next;
             }
@@ -159,8 +248,12 @@ impl MaterializedRelayPublication {
             {
                 previous.end();
             }
+            installed.set(true);
             next
         });
+        if installed.get() {
+            self.announce_installed();
+        }
     }
 
     #[cfg_attr(
@@ -171,17 +264,23 @@ impl MaterializedRelayPublication {
         )
     )]
     fn retire(&self, ended: &Arc<StateReplicationRoute>) {
+        let retired = std::cell::Cell::new(false);
         self.current.rcu(|current| {
             #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"))]
             let mut next = current.as_ref().clone();
+            retired.set(false);
             if let Some(route) = next.get(&ended.placement.branch_key)
                 && Arc::ptr_eq(route, ended)
             {
                 route.end();
                 next.remove(&ended.placement.branch_key);
+                retired.set(true);
             }
             next
         });
+        if retired.get() {
+            self.announce_installed();
+        }
     }
 
     #[cfg_attr(
@@ -192,12 +291,18 @@ impl MaterializedRelayPublication {
         )
     )]
     fn purge_stale(&self) {
+        let purged = std::cell::Cell::new(false);
         self.current.rcu(|current| {
             #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"))]
             let mut next = current.as_ref().clone();
+            let before = next.len();
             next.retain(|_, route| route.is_current());
+            purged.set(next.len() != before);
             next
         });
+        if purged.get() {
+            self.announce_installed();
+        }
     }
 }
 
@@ -206,6 +311,20 @@ impl MaterializedRelayPublication {
 pub(crate) struct StateReplicationRequest {
     pub(in crate::runtime) placement: RuntimeStatePlacement,
     pub(in crate::runtime) state: Option<StdArc<ReplicatedState>>,
+    pub(in crate::runtime) owner: bool,
+    /// The other node that asks. A state that goes on changing keeps the copy it told the node of
+    /// until the node has fetched it. Absent when this node reads its own state.
+    pub(in crate::runtime) asked_by: Option<ClusterNodeName>,
+}
+
+impl StateReplicationRequest {
+    /// This request as `node`, another node, sent it.
+    pub(crate) fn asked_by(self, node: &ClusterNodeName) -> Self {
+        Self {
+            asked_by: Some(node.clone()),
+            ..self
+        }
+    }
 }
 
 /// The relationship established when a state is installed. Ending it clears its intake before
@@ -224,6 +343,7 @@ pub(in crate::runtime) enum ReplicatedState {
     Inferencer(Arc<ReplicatedInferencerState>),
     KafkaOffset(Arc<ReplicatedKafkaOffsetState>),
     MaterializedRelay(Arc<ReplicatedMaterializedRelayState>),
+    Reorderer(Arc<ReplicatedReordererState>),
     WasmProcessor(Arc<ReplicatedWasmProcessorState>),
     WindowProcessor(Arc<ReplicatedWindowProcessorState>),
 }
@@ -237,8 +357,18 @@ impl ReplicatedState {
             Self::Inferencer(state) => state.replication(),
             Self::KafkaOffset(state) => state.replication(),
             Self::MaterializedRelay(state) => state.replication(),
+            Self::Reorderer(state) => state.replication(),
             Self::WasmProcessor(state) => state.replication(),
             Self::WindowProcessor(state) => state.replication(),
+        }
+    }
+
+    /// Offer the newest state of a guest's branch, for a reader that needs everything the guest
+    /// saved and not only what its replicas were last told of. A state of every other kind is
+    /// offered as it is published, so it has nothing newer.
+    pub(in crate::runtime) fn offer_newest(&self) {
+        if let Self::WasmProcessor(state) = self {
+            state.offer_newest();
         }
     }
 }
@@ -291,20 +421,25 @@ impl StateReplicationRoute {
     ) -> Option<BTreeSet<ClusterNodeName>> {
         let assignment = self.assignment.load();
         let assignment = assignment.as_deref()?;
-        if !assignment.names(&self.placement) || self.state.load().is_none() {
+        if self.state.load().is_none() {
             return None;
         }
-        let owners = assignment.checkpoint_owners.as_ref()?;
-        match owners.primary.as_ref() {
-            Some(primary) if primary != local => return None,
-            None if !owners.executors.contains(local) => return None,
-            _ => {}
-        }
-        Some(owners.replicas.clone())
+        assignment.owned_replicas(&self.placement, local).cloned()
     }
 
     pub(in crate::runtime) fn placement(&self) -> &RuntimeStatePlacement {
         &self.placement
+    }
+
+    pub(in crate::runtime) fn checkpoint_lineage(
+        &self,
+    ) -> Option<nervix_models::CheckpointLineage> {
+        let assignment = self.assignment.load();
+        let assignment = assignment.as_deref()?;
+        if !assignment.names(&self.placement) {
+            return None;
+        }
+        Some(assignment.checkpoint_lineage)
     }
 
     #[cfg_attr(
@@ -331,6 +466,28 @@ impl Default for StateReplicationRouting {
 }
 
 impl StateReplicationRouting {
+    /// Take the replication of every published route of the units in `lineages` into the later
+    /// owner history each names, which the placements of those routes carry already.
+    pub(in crate::runtime) fn set_checkpoint_lineages(
+        &self,
+        lineages: &std::collections::BTreeMap<
+            nervix_models::DomainNodeUnitRef,
+            nervix_models::CheckpointLineage,
+        >,
+    ) {
+        // The routes are read by a read-modify-write, which orders this read against every
+        // publication of a route. One that this read misses is published after it, and reads the
+        // later history from its placement itself ([`Self::install`]).
+        let published = self.current.rcu(StdArc::clone);
+        for route in published.routes.values() {
+            if let Some(state) = route.state.load_full()
+                && let Some(lineage) = lineages.get(&route.placement.unit_ref())
+            {
+                state.replication().set_lineage(*lineage);
+            }
+        }
+    }
+
     /// Visit scalar facts only, on the caller's charged worker, without retaining a tensor or key.
     #[cfg_attr(
         nervix_lint,
@@ -341,12 +498,16 @@ impl StateReplicationRouting {
         target: &DomainNodeUnitRef,
         expected: Option<nervix_interconnect::RuntimeState>,
         bytes_per_branch: u64,
+        sessions: crate::metrics::InferencerSessionTotals,
         replicas: Vec<ClusterNodeName>,
     ) -> Result<nervix_models::InferencerStateSummary, Report<RuntimeObservationError>> {
         use nervix_models::{InferencerReplicaProgress, InferencerStateSummary};
         let mut summary = InferencerStateSummary {
             branches: 0,
             state_bytes: 0,
+            sessions: sessions.sessions,
+            session_bytes: sessions.bytes,
+            run_bytes: sessions.run_bytes,
             published_revision: None,
             persisted_revision: None,
             replicas: replicas
@@ -426,8 +587,7 @@ impl StateReplicationRouting {
             .collect()
     }
 
-    /// The inference state `placement` names while its route currently holds one, as
-    /// [`Self::visit_inferencers`] visits it.
+    /// The inference state `placement` names, while its route currently holds one.
     pub(in crate::runtime) fn inferencer(
         &self,
         placement: &RuntimeStatePlacement,
@@ -440,31 +600,17 @@ impl StateReplicationRouting {
         }
     }
 
-    /// Inspect current inference handles from one immutable routing cut. The visitor admits
-    /// retained handles before cloning them and can stop at cancellation or admission refusal.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "the observer owns admitted capture and cancellation over an immutable \
-                      routing cut"
-        )
-    )]
-    pub(in crate::runtime) fn visit_inferencers<E>(
+    /// The held rows `placement` names while its route currently holds them.
+    pub(in crate::runtime) fn reorderer(
         &self,
-        mut visit: impl FnMut(Option<&Arc<ReplicatedInferencerState>>) -> error_stack::Result<(), E>,
-    ) -> error_stack::Result<(), E> {
-        let routing = self.current.load();
-        for route in routing.routes.values() {
-            let current = route.current_state();
-            let state = match current.as_deref() {
-                Some(ReplicatedState::Inferencer(state)) => Some(state),
-                _ => None,
-            };
-            // Invoke the observer for every route, including another kind or an ended one,
-            // so its cancellation checks bound a scan with no matching inference state too.
-            visit(state)?;
+        placement: &RuntimeStatePlacement,
+    ) -> Option<Arc<ReplicatedReordererState>> {
+        let route = self.resolve(placement)?;
+        let current = route.current_state()?;
+        match current.as_ref() {
+            ReplicatedState::Reorderer(state) => Some(Arc::clone(state)),
+            _ => None,
         }
-        Ok(())
     }
 
     pub(in crate::runtime) fn assigned_request(
@@ -479,13 +625,33 @@ impl StateReplicationRouting {
         if !assignment.names(placement) || !assignment.assigned_to(local) {
             return None;
         }
-        let state = match published.routes.get(placement) {
+        let route = published.routes.get(placement);
+        let state = match route {
             Some(route) => Some(route.current_state()?),
             None => None,
         };
+        let owner = assignment.checkpoint_owners.as_ref().is_some_and(|owners| {
+            owners.primary.as_ref() == Some(local)
+                || (owners.primary.is_none() && owners.executors.contains(local))
+        });
+        let mut placement = placement.clone();
+        // A local request may share the live owner's history handle. Describe the actual live
+        // history when it has one, and give the request its own handle so an older assignment
+        // cannot relabel the owner's state while a schedule is being installed.
+        let lineage = if owner {
+            match route {
+                Some(route) => route.placement.checkpoint_lineage.current(),
+                None => assignment.checkpoint_lineage,
+            }
+        } else {
+            assignment.checkpoint_lineage
+        };
+        placement.checkpoint_lineage = lineage.into();
         Some(StateReplicationRequest {
-            placement: placement.clone(),
+            placement,
             state,
+            owner,
+            asked_by: None,
         })
     }
 
@@ -520,9 +686,19 @@ impl StateReplicationRouting {
         &self,
         placement: &RuntimeStatePlacement,
         node: &ClusterNodeName,
-        lsm: u64,
+        revision: nervix_models::CheckpointRevision,
     ) {
-        self.with_replication(placement, |replication| replication.record(node, lsm));
+        let published = self.current.load();
+        let Some(route) = published.routes.get(placement) else {
+            return;
+        };
+        let Some(state) = route.state.load_full() else {
+            return;
+        };
+        if route.checkpoint_lineage() != Some(revision.lineage) {
+            return;
+        }
+        state.replication().record_in_line(node, revision);
     }
 
     pub(in crate::runtime) fn resolve(
@@ -607,11 +783,15 @@ impl StateReplicationRouting {
         assignment: SharedStateAssignment,
         state: ReplicatedState,
     ) {
-        let materialized = matches!(&state, ReplicatedState::MaterializedRelay(_));
+        let state = StdArc::new(state);
+        state
+            .replication()
+            .set_lineage(placement.checkpoint_lineage.current());
+        let materialized = matches!(state.as_ref(), ReplicatedState::MaterializedRelay(_));
         let route = Arc::new(StateReplicationRoute {
             placement: placement.clone(),
             assignment,
-            state: ArcSwapOption::from(Some(StdArc::new(state))),
+            state: ArcSwapOption::from(Some(state.clone())),
         });
         self.current.rcu(|current| {
             let mut next = current.as_ref().clone();
@@ -629,6 +809,11 @@ impl StateReplicationRouting {
             }
             next
         });
+        // A later history of the owner can begin before the route is there to be taken into it
+        // ([`Self::set_checkpoint_lineages`]), so the history is read once more now that it is.
+        state
+            .replication()
+            .set_lineage(placement.checkpoint_lineage.current());
         if materialized && let Some(published) = self.materialized_unit(&placement.unit_ref()) {
             published.install(&route);
         }
@@ -679,6 +864,8 @@ impl StateReplicationRouting {
                         RuntimeState::Deduplicator { .. }
                             | RuntimeState::Inferencer { .. }
                             | RuntimeState::MaterializedRelay { .. }
+                            | RuntimeState::Reorderer { .. }
+                            | RuntimeState::WasmProcessor { .. }
                             | RuntimeState::WindowProcessor { .. }
                     )
                     && local.is_none_or(|local| {
@@ -731,12 +918,55 @@ impl StateReplicationRouting {
         )
     )]
     pub(in crate::runtime) fn retire_inferencer(&self, expected: &Arc<ReplicatedInferencerState>) {
+        self.retire_exact(&expected.placement, |state| {
+            matches!(state, ReplicatedState::Inferencer(current) if Arc::ptr_eq(current, expected))
+        });
+    }
+
+    /// As [`Self::retire_inferencer`], for a reorderer branch's held rows.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "exact branch eviction ends only its retained held rows"
+        )
+    )]
+    pub(in crate::runtime) fn retire_reorderer(&self, expected: &Arc<ReplicatedReordererState>) {
+        self.retire_exact(&expected.placement, |state| {
+            matches!(state, ReplicatedState::Reorderer(current) if Arc::ptr_eq(current, expected))
+        });
+    }
+
+    /// End and remove the route of `placement` only while it leads to the state `is_expected`
+    /// recognizes.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "exact branch eviction ends only its retained state"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller compares one retained state handle by identity")
+    )]
+    fn retire_exact(
+        &self,
+        placement: &RuntimeStatePlacement,
+        is_expected: impl Fn(&ReplicatedState) -> bool,
+    ) {
         self.current.rcu(|current| {
             let mut next = current.as_ref().clone();
-            let matches = next.routes.get(&expected.placement).and_then(|route| route.state()).is_some_and(|state| {
-                matches!(state.as_ref(), ReplicatedState::Inferencer(current) if Arc::ptr_eq(current, expected))
-            });
-            if matches && let Some(route) = next.routes.remove(&expected.placement) { route.end(); }
+            let mut held = None;
+            if let Some(route) = next.routes.get(placement) {
+                held = route.state();
+            }
+            if let Some(state) = held
+                && is_expected(state.as_ref())
+                && let Some(route) = next.routes.remove(placement)
+            {
+                route.end();
+            }
             next
         });
     }

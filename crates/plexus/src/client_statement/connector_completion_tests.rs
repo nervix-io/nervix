@@ -15,7 +15,7 @@
 
 use meticulous::ResultExt as _;
 use nervix_arbitrary::{Arbitrary, Domain};
-use nervix_models::{HttpIngestorEntity, KafkaEmitterEntity};
+use nervix_models::{HttpIngestorEntity, IngestorEntityCapabilities, KafkaEmitterEntity};
 
 use super::*;
 
@@ -62,8 +62,7 @@ fn every_declared_ingestor_completes_its_filter_functions_and_metadata() {
             "{kind}: {input}"
         );
         let input = format!("{prefix}FILTER WHERE metadata.");
-        let expected: Vec<_> = kind
-            .capabilities()
+        let expected: Vec<_> = IngestorEntityCapabilities::of(kind)
             .metadata
             .fields()
             .iter()
@@ -76,8 +75,7 @@ fn every_declared_ingestor_completes_its_filter_functions_and_metadata() {
         );
         let input = format!("{prefix}TIMESTAMP AT metadata.");
         let payload_input = format!("{prefix}FILTER WHERE payload.");
-        let expected_payload: Vec<_> = kind
-            .capabilities()
+        let expected_payload: Vec<_> = IngestorEntityCapabilities::of(kind)
             .payload
             .fields()
             .iter()
@@ -89,7 +87,7 @@ fn every_declared_ingestor_completes_its_filter_functions_and_metadata() {
             "{kind}: {payload_input}"
         );
         let mut expected = Vec::new();
-        for field in kind.capabilities().metadata.fields() {
+        for field in IngestorEntityCapabilities::of(kind).metadata.fields() {
             if field.ty() == nervix_models::IngestorMetadataType::Datetime {
                 expected.push(CompletionExpectation::Literal(field.name().to_string()));
             }
@@ -169,7 +167,9 @@ fn connector_completion_does_not_escape_the_composed_grammar() {
     for input in [
         "CREATE HTTP ENDPOINT INGESTOR i FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB \
          RESPOND IMMEDIATE DECODE USING codec TO outgoing FLUSH EACH co",
-        "CREATE HTTP REQUEST EMITTER e FROM incoming TO client METHOD 'GET' PATH '/' MODE co",
+        "CREATE HTTP REQUEST EMITTER e FROM incoming TO client METHOD 'GET' PATH '/' ON RESPONSE \
+         2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON \
+         RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE co",
         "CREATE HTTP REQUEST EMITTER e FROM incoming WHERE input.value IS co",
         "ALTER HTTP ENDPOINT INGESTOR i SET FROM read_",
     ] {
@@ -191,12 +191,17 @@ fn metadata_completion_reads_the_entity_declaration() {
                  FILTER WHERE metadata.";
     let expectations = suggest_client_expectations(input, input.len());
     let kind = IngestorEntityKind::Kafka(nervix_models::KafkaIngestorEntity::Topic);
-    for field in kind.capabilities().metadata.fields() {
+    for field in IngestorEntityCapabilities::of(kind).metadata.fields() {
         assert!(
             expectations.contains(&CompletionExpectation::Literal(field.name().to_string())),
             "{}: {expectations:?}",
             field.name()
         );
     }
-    assert!(!kind.capabilities().metadata.fields().is_empty());
+    assert!(
+        !IngestorEntityCapabilities::of(kind)
+            .metadata
+            .fields()
+            .is_empty()
+    );
 }

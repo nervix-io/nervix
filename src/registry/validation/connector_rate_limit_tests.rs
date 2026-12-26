@@ -95,9 +95,10 @@ fn a_measure_over_payload_facts_is_admitted() {
     let measure = Expression::Binary {
         operator: BinaryOperator::Subtract,
         left: Box::new(payload("bytes")),
-        right: Box::new(Expression::Cast {
+        right: Box::new(Expression::Conversion {
             expression: Box::new(Expression::Literal(Literal::I64(10))),
-            target: ParseAsType::U64,
+            function: nervix_models::ConversionFunction::Cast,
+            target: Some(ParseAsType::U64),
         }),
     };
     let ingestor = kafka(vec![
@@ -124,10 +125,12 @@ fn a_measure_calling_a_function_the_payload_does_not_determine_is_refused() {
     let now = Expression::Call {
         function: BuiltinFunctionName::parse("now").assured("now is a builtin name"),
         arguments: Vec::new(),
+        result_type: None,
     };
-    let measure = Expression::Cast {
+    let measure = Expression::Conversion {
         expression: Box::new(now),
-        target: ParseAsType::U64,
+        function: nervix_models::ConversionFunction::Cast,
+        target: Some(ParseAsType::U64),
     };
     let issue = measure_issue(measures(&kafka(vec![clause("10", Some(measure), "1s")])), 1);
     assert_eq!(issue, RateLimitMeasureIssue::Nondeterministic);
@@ -135,8 +138,19 @@ fn a_measure_calling_a_function_the_payload_does_not_determine_is_refused() {
 
 #[test]
 fn a_measure_that_is_not_an_exact_unsigned_count_is_refused() {
-    let signed = Expression::Literal(Literal::I64(5));
+    let signed = Expression::Conversion {
+        expression: Box::new(payload("bytes")),
+        function: nervix_models::ConversionFunction::Cast,
+        target: Some(ParseAsType::I64),
+    };
     let issue = measure_issue(measures(&kafka(vec![clause("10", Some(signed), "1s")])), 1);
+    assert_eq!(issue, RateLimitMeasureIssue::Program);
+
+    let negative = Expression::Literal(Literal::I64(-5));
+    let issue = measure_issue(
+        measures(&kafka(vec![clause("10", Some(negative), "1s")])),
+        1,
+    );
     assert_eq!(issue, RateLimitMeasureIssue::Program);
 }
 

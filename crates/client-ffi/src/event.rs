@@ -12,7 +12,9 @@
 
 use std::mem::ManuallyDrop;
 
-use nervix_client_host::{EndReason, Event, EventKind, Failure, RestorationCause, Schema};
+use nervix_client_host::{
+    EndReason, Event, EventKind, Failure, RestorationCause, RestorationWaitKind, Schema,
+};
 use nervix_primitives::sync::Arc;
 
 use crate::abi;
@@ -22,8 +24,10 @@ use crate::abi;
 /// `event` is a live event this library returned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_event_kind_of(event: *const Event) -> EventKind {
-    // SAFETY: the header requires a live event.
-    unsafe { abi::accessor(event) }.kind()
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live event.
+        unsafe { abi::accessor(event) }.kind()
+    })
 }
 
 /// # Safety
@@ -36,12 +40,14 @@ pub unsafe extern "C" fn nx_event_subscription(
     name_len: *mut usize,
     generation: *mut u64,
 ) {
-    // SAFETY: the header requires a live event and writable out-parameters.
-    unsafe {
-        let subscription = abi::accessor(event).subscription_event().subscription();
-        abi::write_bytes(name, name_len, subscription.name.as_str().as_bytes());
-        abi::write(generation, subscription.generation.get());
-    }
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live event and writable out-parameters.
+        unsafe {
+            let subscription = abi::accessor(event).subscription_event().subscription();
+            abi::write_bytes(name, name_len, subscription.name.as_str().as_bytes());
+            abi::write(generation, subscription.generation.get());
+        }
+    })
 }
 
 /// # Safety
@@ -49,8 +55,10 @@ pub unsafe extern "C" fn nx_event_subscription(
 /// `event` is a live event this library returned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_event_row_count(event: *const Event) -> u64 {
-    // SAFETY: the header requires a live event.
-    unsafe { abi::accessor(event) }.row_count()
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live event.
+        unsafe { abi::accessor(event) }.row_count()
+    })
 }
 
 /// # Safety
@@ -61,8 +69,10 @@ pub unsafe extern "C" fn nx_event_end_reason(
     event: *const Event,
     reason: *mut EndReason,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_end_reason(event, reason) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_end_reason(event, reason) })
+    })
 }
 
 /// # Safety
@@ -74,14 +84,16 @@ pub unsafe extern "C" fn nx_event_restoration_message(
     message: *mut *const u8,
     message_len: *mut usize,
 ) -> *mut Failure {
-    // SAFETY: the caller guarantees a live event and writable out-parameters.
-    abi::outcome((|| unsafe {
-        abi::require_out(message, "message")?;
-        abi::require_out(message_len, "message_len")?;
-        let value = abi::handle(event, "event")?.restoration_message()?;
-        abi::write_bytes(message, message_len, value.as_bytes());
-        Ok(())
-    })())
+    abi::guarded(None, || {
+        // SAFETY: the caller guarantees a live event and writable out-parameters.
+        abi::outcome((|| unsafe {
+            abi::require_out(message, "message")?;
+            abi::require_out(message_len, "message_len")?;
+            let value = abi::handle(event, "event")?.restoration_message()?;
+            abi::write_bytes(message, message_len, value.as_bytes());
+            Ok(())
+        })())
+    })
 }
 
 /// # Safety
@@ -104,8 +116,10 @@ pub unsafe extern "C" fn nx_event_restoration_cause(
     event: *const Event,
     cause: *mut RestorationCause,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_restoration_cause(event, cause) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_restoration_cause(event, cause) })
+    })
 }
 
 /// # Safety
@@ -125,25 +139,56 @@ unsafe fn write_restoration_cause(
 
 /// # Safety
 ///
+/// `event` is a live event; a non-null `wait` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nx_event_restoration_wait(
+    event: *const Event,
+    wait: *mut RestorationWaitKind,
+) -> *mut Failure {
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_restoration_wait(event, wait) })
+    })
+}
+
+/// # Safety
+///
+/// As [`nx_event_restoration_wait`].
+unsafe fn write_restoration_wait(
+    event: *const Event,
+    wait: *mut RestorationWaitKind,
+) -> Result<(), Failure> {
+    abi::require_out(wait, "wait")?;
+    // SAFETY: the caller guarantees a live event.
+    let value = unsafe { abi::handle(event, "event") }?.restoration_wait()?;
+    // SAFETY: `wait` is non-null, and the caller guarantees it is writable.
+    unsafe { abi::write(wait, value) };
+    Ok(())
+}
+
+/// # Safety
+///
 /// `event` is live; `retry_after_nanos` is writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_event_restoration_retry_after(
     event: *const Event,
     retry_after_nanos: *mut u64,
 ) -> *mut Failure {
-    // SAFETY: the caller guarantees a live event and a writable out-parameter.
-    abi::outcome((|| unsafe {
-        abi::require_out(retry_after_nanos, "retry_after_nanos")?;
-        let value = abi::handle(event, "event")?.restoration_retry_after()?;
-        let nanos = u64::try_from(value.as_nanos()).map_err(|_| {
-            Failure::new(
-                nervix_client_host::FailureKind::Protocol,
-                "restoration wait exceeds u64 nanoseconds",
-            )
-        })?;
-        abi::write(retry_after_nanos, nanos);
-        Ok(())
-    })())
+    abi::guarded(None, || {
+        // SAFETY: the caller guarantees a live event and a writable out-parameter.
+        abi::outcome((|| unsafe {
+            abi::require_out(retry_after_nanos, "retry_after_nanos")?;
+            let value = abi::handle(event, "event")?.restoration_retry_after()?;
+            let nanos = u64::try_from(value.as_nanos()).map_err(|_| {
+                Failure::new(
+                    nervix_client_host::FailureKind::Protocol,
+                    "restoration wait exceeds u64 nanoseconds",
+                )
+            })?;
+            abi::write(retry_after_nanos, nanos);
+            Ok(())
+        })())
+    })
 }
 
 /// # Safety
@@ -151,10 +196,12 @@ pub unsafe extern "C" fn nx_event_restoration_retry_after(
 /// `event` is a live reference to an event this library returned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_event_retain(event: *mut Event) -> *mut Event {
-    // SAFETY: the header requires a live reference, which `into_shared` or this function made
-    // from an `Arc`. Wrapping it in `ManuallyDrop` leaves the caller's reference in place.
-    let shared = ManuallyDrop::new(unsafe { Arc::from_raw(event.cast_const()) });
-    Arc::into_raw(Arc::clone(&shared)).cast_mut()
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live reference, which `into_shared` or this function made
+        // from an `Arc`. Wrapping it in `ManuallyDrop` leaves the caller's reference in place.
+        let shared = ManuallyDrop::new(unsafe { Arc::from_raw(event.cast_const()) });
+        Arc::into_raw(Arc::clone(&shared)).cast_mut()
+    })
 }
 
 /// # Safety
@@ -162,12 +209,14 @@ pub unsafe extern "C" fn nx_event_retain(event: *mut Event) -> *mut Event {
 /// A non-null `event` is a reference this library returned that has not been released.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_event_release(event: *mut Event) {
-    if event.is_null() {
-        return;
-    }
-    // SAFETY: the header requires an unreleased reference, which `into_shared` or
-    // `nx_event_retain` made from an `Arc`.
-    drop(unsafe { Arc::from_raw(event.cast_const()) });
+    abi::guarded_value(None, || {
+        if event.is_null() {
+            return;
+        }
+        // SAFETY: the header requires an unreleased reference, which `into_shared` or
+        // `nx_event_retain` made from an `Arc`.
+        drop(unsafe { Arc::from_raw(event.cast_const()) });
+    })
 }
 
 /// # Safety
@@ -178,8 +227,10 @@ pub unsafe extern "C" fn nx_event_schema(
     event: *const Event,
     out: *mut *mut Schema,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_schema(event, out) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_schema(event, out) })
+    })
 }
 
 /// # Safety
@@ -203,8 +254,10 @@ pub unsafe extern "C" fn nx_event_frame(
     frame: *mut *const u8,
     frame_len: *mut usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_frame(event, frame, frame_len) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_frame(event, frame, frame_len) })
+    })
 }
 
 /// # Safety
@@ -234,8 +287,10 @@ pub unsafe extern "C" fn nx_event_column_states(
     states: *mut u8,
     states_len: usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_states(event, part, column, states, states_len) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_states(event, part, column, states, states_len) })
+    })
 }
 
 /// # Safety
@@ -269,8 +324,10 @@ pub unsafe extern "C" fn nx_event_column_fixed(
     values: *mut std::ffi::c_void,
     values_len: usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_fixed(event, part, column, values.cast::<u8>(), values_len) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_fixed(event, part, column, values.cast::<u8>(), values_len) })
+    })
 }
 
 /// # Safety
@@ -309,18 +366,20 @@ pub unsafe extern "C" fn nx_event_column_varlen(
     data_capacity: usize,
     data_len: *mut usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe {
-        write_varlen(
-            event,
-            part,
-            column,
-            offsets,
-            offsets_len,
-            data,
-            data_capacity,
-            data_len,
-        )
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe {
+            write_varlen(
+                event,
+                part,
+                column,
+                offsets,
+                offsets_len,
+                data,
+                data_capacity,
+                data_len,
+            )
+        })
     })
 }
 
@@ -380,8 +439,10 @@ pub unsafe extern "C" fn nx_event_cell_varlen(
     value: *mut *const u8,
     value_len: *mut usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_cell(event, part, row, column, value, value_len) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_cell(event, part, row, column, value, value_len) })
+    })
 }
 
 /// # Safety

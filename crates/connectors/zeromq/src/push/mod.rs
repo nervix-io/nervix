@@ -3,9 +3,11 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** Binding the PUSH socket on resume for at most the client's `max_connections` peers,
-//!   or connecting it, with the client's `max_message_size` on every handshake frame its peers
-//!   send, the client's `connect_timeout_ms` and `timeout_ms` deadlines, per-record publication of
-//!   one message at a time, and dropping the socket after a failed send.
+//!   each with the client's `handshake_timeout_ms` to complete its handshake and the node's accept
+//!   retry delay after a failed accept, or connecting it, with the client's `max_message_size` on
+//!   every handshake frame its peers send, the client's `connect_timeout_ms` and `timeout_ms`
+//!   deadlines, per-record publication of one message at a time, and dropping the socket after a
+//!   failed send.
 //! - **Depends on.** The connector contract, typed client configuration, `error-stack`,
 //!   `nervix-primitives` for deadlines and cooperative scheduling, and the ZeroMQ driver.
 //! - **Must not know.** Host retry cadence, runtime batches, relays, branches, schedules, registry
@@ -23,6 +25,11 @@
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
 
+impl nervix_connector::ConnectorDeclarations for ZeroMqPushEmitter {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_connector_zeromq_declarations::ZeroMqDeclarations::DEFINED_NAMES;
+}
+
 impl nervix_connector::EmitterConnector for ZeroMqPushEmitter {
     const KIND: nervix_models::EmitterEntityKind = Self::KIND;
     type Plan = ZeroMqPushEmitterConfig;
@@ -38,13 +45,17 @@ impl nervix_connector::EmitterConnector for ZeroMqPushEmitter {
 )]
 mod emitter_tests;
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
-    ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle,
-    EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError,
-    EmitterWriteResult, PerRecordOutcome, RecordEmitter, client_config_value,
+    ClientConfigReader, ClientConfigReaderExt as _, ConfiguredDeadline, EmitterFinish,
+    EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecord,
+    EmitterRecordId, EmitterStartResult, EmitterWriteError, EmitterWriteResult, PerRecordOutcome,
+    RecordEmitter,
 };
+use nervix_connector_zeromq_declarations::{ADDR, ZeroMqDeclarations};
 use nervix_models::{ClientConfigEntry, ConnectorKind};
 use nervix_primitives::time::{Instant, timeout};
 use thiserror::Error;
@@ -54,9 +65,13 @@ use crate::{attachment::ZeroMqAttachment, message_size::ZeroMqMessageSize};
 
 const ZEROMQ: ConnectorKind = ConnectorKind::ZeroMq;
 
-/// What one ZeroMQ emitter publishes through: the entries its client configures its socket with.
+/// What one ZeroMQ emitter publishes through: the entries its client configures its socket with,
+/// and the node's accept retry delay.
 pub struct ZeroMqPushEmitterConfig {
     pub config: Vec<ClientConfigEntry>,
+    /// How long a listening socket waits after an accept failed for a reason of its own, the
+    /// node's `listener-accept-retry-delay`.
+    pub accept_retry_delay: Duration,
 }
 
 /// Why a ZeroMQ emitter could not take up its PUSH socket or send a message on it.
@@ -88,6 +103,8 @@ pub struct ZeroMqPushEmitter {
     send_timeout: Option<ConfiguredDeadline>,
     /// The client's `max_message_size`, which holds every frame a peer sends in the handshake.
     message_size: ZeroMqMessageSize,
+    /// How long a listening socket waits after an accept failed for a reason of its own.
+    accept_retry_delay: Duration,
 }
 
 impl ZeroMqPushEmitter {
@@ -95,11 +112,12 @@ impl ZeroMqPushEmitter {
         config: ZeroMqPushEmitterConfig,
         _host: EmitterHost,
     ) -> EmitterStartResult<Self> {
-        let connect_timeout = Self::connect_timeout(&config.config)?;
-        let send_timeout = Self::send_timeout(&config.config)?;
-        let addr = Self::addr_from_config(&config.config)?;
-        let attachment = Self::attachment_from_config(&config.config)?;
-        let message_size = Self::message_size_from_config(&config.config)?;
+        let reader = ClientConfigReader::for_connector::<ZeroMqDeclarations>(&config.config);
+        let connect_timeout = Self::connect_timeout(reader)?;
+        let send_timeout = Self::send_timeout(reader)?;
+        let addr = Self::addr_from_config(reader)?;
+        let attachment = Self::attachment_from_config(reader)?;
+        let message_size = Self::message_size_from_config(reader)?;
         Ok(Self {
             socket: None,
             addr,
@@ -107,6 +125,7 @@ impl ZeroMqPushEmitter {
             connect_timeout,
             send_timeout,
             message_size,
+            accept_retry_delay: config.accept_retry_delay,
         })
     }
 
@@ -152,17 +171,17 @@ impl ZeroMqPushEmitter {
 
     /// The deadline the client's `connect_timeout_ms` sets on connecting to the peer, its ZMTP
     /// handshake included.
-    fn connect_timeout(config: &[ClientConfigEntry]) -> EmitterStartResult<ConfiguredDeadline> {
-        ConfiguredDeadline::connect(config).change_context(EmitterOpenError::InvalidConfiguration {
+    fn connect_timeout(reader: ClientConfigReader<'_>) -> EmitterStartResult<ConfiguredDeadline> {
+        ConfiguredDeadline::connect(reader).change_context(EmitterOpenError::InvalidConfiguration {
             connector: ZEROMQ.keyword(),
         })
     }
 
     /// The deadline the client's `timeout_ms` sets on each send, where it sets one.
     fn send_timeout(
-        config: &[ClientConfigEntry],
+        reader: ClientConfigReader<'_>,
     ) -> EmitterStartResult<Option<ConfiguredDeadline>> {
-        ConfiguredDeadline::timeout(config).change_context(EmitterOpenError::InvalidConfiguration {
+        ConfiguredDeadline::timeout(reader).change_context(EmitterOpenError::InvalidConfiguration {
             connector: ZEROMQ.keyword(),
         })
     }
@@ -223,19 +242,16 @@ impl ZeroMqPushEmitter {
             .attach_printable(message)
     }
 
-    fn addr_from_config(config: &[ClientConfigEntry]) -> EmitterStartResult<String> {
-        {
-            let mapping_input = client_config_value(config, "addr", ZEROMQ);
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err({
-                    let message = error.current_context().to_string();
-                    error
-                        .change_context(EmitterOpenError::InvalidConfiguration {
-                            connector: ZEROMQ.keyword(),
-                        })
-                        .attach_printable(message)
-                }),
+    fn addr_from_config(reader: ClientConfigReader<'_>) -> EmitterStartResult<String> {
+        match reader.required_config(&ADDR) {
+            Ok(mapped_value) => Ok(mapped_value.to_owned()),
+            Err(error) => {
+                let message = error.current_context().to_string();
+                Err(error
+                    .change_context(EmitterOpenError::InvalidConfiguration {
+                        connector: ZEROMQ.keyword(),
+                    })
+                    .attach_printable(message))
             }
         }
     }
@@ -243,9 +259,9 @@ impl ZeroMqPushEmitter {
     /// Whether the client's socket listens for at most its `max_connections` peers, one beyond
     /// them closed at once, or connects to its one peer.
     fn attachment_from_config(
-        config: &[ClientConfigEntry],
+        reader: ClientConfigReader<'_>,
     ) -> EmitterStartResult<ZeroMqAttachment> {
-        ZeroMqAttachment::from_config(config).change_context(
+        ZeroMqAttachment::from_config(reader).change_context(
             EmitterOpenError::InvalidConfiguration {
                 connector: ZEROMQ.keyword(),
             },
@@ -256,9 +272,9 @@ impl ZeroMqPushEmitter {
     /// handshake, so the size holds the `READY` command a peer sends in it: a peer that announces a
     /// larger one loses its connection, or fails the connect, before anything is reserved for it.
     fn message_size_from_config(
-        config: &[ClientConfigEntry],
+        reader: ClientConfigReader<'_>,
     ) -> EmitterStartResult<ZeroMqMessageSize> {
-        ZeroMqMessageSize::from_config(config).change_context(
+        ZeroMqMessageSize::from_config(reader).change_context(
             EmitterOpenError::InvalidConfiguration {
                 connector: ZEROMQ.keyword(),
             },
@@ -322,8 +338,10 @@ impl EmitterLifecycle for ZeroMqPushEmitter {
         }
         nervix_connector::EmitterLifecycleStep::run(async move {
             if self.socket.is_none() {
-                let mut socket =
-                    PushSocket::with_options(self.attachment.socket_options(self.message_size));
+                let mut socket = PushSocket::with_options(
+                    self.attachment
+                        .socket_options(self.message_size, self.accept_retry_delay),
+                );
                 let opened = match self.attachment {
                     ZeroMqAttachment::Listen { .. } => Self::bind(&mut socket, &self.addr).await,
                     ZeroMqAttachment::Connect => {

@@ -7,10 +7,10 @@ use crate::{
     CreateIngestor, CreateJunction, CreateRelay, CreateSchema, DomainName, DomainSchedule,
     DomainWrites, EndpointIngestMode, FlushPolicy, HttpEndpointIngestor, HttpIngestor,
     IngestQuiesceMode, IngestorEntity, Model, ModelKind, NodeParametrization, NodeRef,
-    NodeSchedule, OwnershipStateComponent, PlacementGroup, ProcessorInputs, ProcessorOutput,
-    ProcessorOutputs, RelayParametrization, ResolvedParametrization, ScheduledDomain,
-    ScheduledNode, SchemaFingerprint, SyslogIngestMode, SyslogIngestor, SyslogListenerIngestor,
-    Unit, UnitRecord, WasmStateResetReason, WasmStateResetScope,
+    NodeSchedule, PlacementGroup, ProcessorInputs, ProcessorOutput, ProcessorOutputs,
+    RelayParametrization, ResolvedParametrization, ScheduledDomain, ScheduledNode,
+    SchemaFingerprint, SyslogIngestMode, SyslogIngestor, SyslogListenerIngestor, Unit, UnitRecord,
+    WasmStateResetReason, WasmStateResetScope,
 };
 
 #[test]
@@ -47,6 +47,18 @@ fn execution_units_preserve_order_and_round_trip_every_boundary() {
             rkyv::from_bytes::<Unit, rkyv::rancor::Error>(&bytes).assured("a unit decodes"),
             unit
         );
+    }
+}
+
+#[test]
+fn only_a_partition_has_a_partition_number() {
+    for index in [0, 7, u32::MAX] {
+        assert_eq!(Unit::partition(index).partition_index(), Some(index));
+    }
+    assert_eq!(Unit::SINGLE.partition_index(), None);
+    for index in [0, 7] {
+        let instance = Unit::try_instance(index).assured("the index is within the unit range");
+        assert_eq!(instance.partition_index(), None);
     }
 }
 
@@ -159,6 +171,7 @@ fn bolero_scheduled_units_round_trip_through_current_storage_shape() {
                 let decoded_unit: Unit = in_this_instance(unit);
                 assert_eq!(decoded_unit, *unit);
                 let record = UnitRecord {
+                    owner_revision: arbitrary.entropy().any_u64(),
                     generation: in_this_instance(&arbitrary.record_generation()),
                     actual: scheduled.clone(),
                 };
@@ -713,21 +726,6 @@ fn a_domain_names_the_owner_of_each_unit_a_gate_holds() {
         std::collections::BTreeMap::from([(member("orders"), None)]),
         "a unit without an owner keeps its entry"
     );
-}
-
-#[test]
-fn every_ownership_component_but_branch_aggregated_metrics_is_archived() {
-    assert!(!OwnershipStateComponent::BranchAggregated.is_archived());
-    for component in [
-        OwnershipStateComponent::BranchLifecycle,
-        OwnershipStateComponent::Deduplicator,
-        OwnershipStateComponent::KafkaOffsets,
-        OwnershipStateComponent::MaterializedRelay,
-        OwnershipStateComponent::WasmProcessor,
-        OwnershipStateComponent::WindowProcessor,
-    ] {
-        assert!(component.is_archived(), "{component:?}");
-    }
 }
 
 #[test]

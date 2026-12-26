@@ -10,6 +10,7 @@ Feature: Typed inspection of published deduplicator keys and window state
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event (tenant STRING, event_id I64, secret STRING SENSITIVE);
+      CREATE SCHEMA remembered_event (event_id I64, secret STRING SENSITIVE);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, event_id integer, secret string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
@@ -23,7 +24,8 @@ Feature: Typed inspection of published deduplicator keys and window state
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR remembered FROM incoming
-        DEDUPLICATE ON input.event_id, input.secret MAX TIME 1h PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA remembered_event INHERIT event_id, secret
+        MAX TIME 1h PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION unique_evidence TO unique_events;
       START;
@@ -56,26 +58,26 @@ Feature: Typed inspection of published deduplicator keys and window state
     Then the last processor state counts 4 rows in 2 branches
     And the last processor state section "keys" rows match
       """
-      {"branch":{"tenant":"east"},"fields":{"key_1":1,"key_2":"\u003cmasked\u003e"}}
-      {"branch":{"tenant":"east"},"fields":{"key_1":2,"key_2":"\u003cmasked\u003e"}}
-      {"branch":{"tenant":"west"},"fields":{"key_1":1,"key_2":"\u003cmasked\u003e"}}
-      {"branch":{"tenant":"west"},"fields":{"key_1":2,"key_2":"\u003cmasked\u003e"}}
+      {"branch":{"tenant":"east"},"fields":{"event_id":1,"secret":"\u003cmasked\u003e"}}
+      {"branch":{"tenant":"east"},"fields":{"event_id":2,"secret":"\u003cmasked\u003e"}}
+      {"branch":{"tenant":"west"},"fields":{"event_id":1,"secret":"\u003cmasked\u003e"}}
+      {"branch":{"tenant":"west"},"fields":{"event_id":2,"secret":"\u003cmasked\u003e"}}
       """
     And the last deduplicator state dates every visible key
-    And the last processor state redacts "key_2" in section "keys"
+    And the last processor state redacts "secret" in section "keys"
     And the last processor state never carries the bytes of "east-one", "east-two", "west-one" or "west-two"
     And the last inspection JSON is the complete typed envelope
     And client "reader" reads deduplicator "remembered" state one row per page with unchanged complete counts
     When inspection client "reader" connects away from the last relay owner when possible
     And client "reader" executes these Plexus commands
       """
-      SHOW DEDUPLICATOR remembered STATE FOR BRANCH KEY { tenant = 'west' } LIMIT 1 FORMAT JSON;
+      SHOW DEDUPLICATOR remembered STATE keys WHERE branch.tenant = 'west' LIMIT 1 FORMAT JSON;
       """
-    Then the last processor state counts 2 rows in 1 branches
+    Then the last processor state counts 1 rows in 1 branches
     And the typed inspection used its unit owner and a remote page when the cluster permits it
     When client "reader" executes these Plexus commands
       """
-      SHOW DEDUPLICATOR remembered STATE FORMAT JSON;
+      SHOW DEDUPLICATOR remembered STATE keys FORMAT JSON;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -196,17 +198,21 @@ Feature: Typed inspection of published deduplicator keys and window state
     When inspection client "reader" connects away from the last relay owner when possible
     And client "reader" executes these Plexus commands
       """
-      SHOW WINDOW PROCESSOR retained STATE FOR BRANCH KEY { tenant = 'west' } LIMIT 1 FORMAT JSON;
+      SHOW WINDOW PROCESSOR retained STATE rows WHERE branch.tenant = 'west' LIMIT 1 FORMAT JSON;
       """
-    Then the last processor state counts 2 rows in 1 branches
+    Then the last processor state counts 1 rows in 1 branches
     And the typed inspection used its unit owner and a remote page when the cluster permits it
 
     When client "reader" executes these Plexus commands
       """
-      SHOW WINDOW PROCESSOR retained STATE FOR BRANCH KEY { tenant = 'east' } LIMIT 1 FORMAT JSON;
+      SHOW WINDOW PROCESSOR retained STATE rows WHERE branch.tenant = 'east' LIMIT 1 FORMAT JSON;
       """
-    Then the last processor state counts 0 rows in 1 branches
-    And the last processor state has no "rows" rows
+    Then the last processor state has no "rows" rows
+    When client "reader" executes these Plexus commands
+      """
+      SHOW WINDOW PROCESSOR retained STATE header WHERE branch.tenant = 'east' FORMAT JSON;
+      """
+    Then the last processor state counts 1 rows in 1 branches
     And the last window state keeps an empty branch header after sequence 3
     And the last inspection JSON is the complete typed envelope
     When these Plexus commands are executed on the leader node
@@ -243,8 +249,9 @@ Feature: Typed inspection of published deduplicator keys and window state
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA remembered_key (event_id I64, secret STRING SENSITIVE);
       CREATE DEDUPLICATOR remembered FROM incoming
-        DEDUPLICATE ON input.event_id, input.secret MAX TIME 5s PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA remembered_key INHERIT event_id, secret MAX TIME 5s PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION unique_evidence TO unique_events;
       START;
@@ -313,12 +320,12 @@ Feature: Typed inspection of published deduplicator keys and window state
     Then within "30s" client "reader" sees window "retained" hold 6 rows
     And the last processor state counts 6 rows in 2 branches
     # Each retained row carries its 512 KiB message as input and as the COUNT argument, 1 MiB.
-    # Gathering also needs selection indices, metadata columns and run records. A page read
-    # through another node sets aside the body that carries the row. With 5 MiB left on every node,
-    # the owner can fit four rows. A remote read fits one row beside its decoding charge and
-    # continues with the remaining rows on later pages.
+    # Gathering also needs selection indices, metadata columns and run records. A page for another
+    # node also sets aside the body that carries the row. With 5 MiB left on every node, a page for a
+    # reader on the owner's own node holds four rows, and one for another node fewer. The read goes on
+    # with the owner's next page until it has every row.
     When bulk memory on every node keeps only "5242880" bytes free
-    Then a client of every node reads window "retained" state at the default limit in more than one page with unchanged complete counts
+    Then a client of every node reads window "retained" state at the default limit with every row once from more than one page of its owner
     When bulk memory on every node is released
     Then within "30s" every node reserves only the bulk memory the scenario holds
 

@@ -24,10 +24,10 @@ use nervix_client_wire::{
 use nervix_consensus::{Administrator, CommandExecutionTransactionTarget, Proposer};
 use nervix_interconnect::Transport;
 use nervix_models::{
-    BuiltinFunctionScope, CodecDirection, CommandExecutionReference, DomainName, Model, ModelIndex,
-    ModelName, PlacementPolicy, RelayQuestion, ReportedError, RequestedResourceVersion, ResourceId,
-    ResourceName, ResourceVersionStatus, SemanticReference, Setting, Statement,
-    TransactionPosition,
+    BuiltinFunctionScope, CodecDirection, CommandExecutionReference, DomainName, KeyedProcessor,
+    Model, ModelIndex, ModelKind, ModelName, NodeRef, PlacementPolicy, RelayQuestion,
+    ReportedError, RequestedResourceVersion, ResourceId, ResourceName, ResourceVersionStatus,
+    SchemaField, SemanticReference, Setting, Statement, TransactionPosition,
 };
 use nervix_plexus::{
     Token, Word,
@@ -59,6 +59,7 @@ use super::{
     configured_choices::{ConfiguredChoices, ConfiguredQuery},
     describe_output::placement_runtime_node_ref_suggestions,
     model_mutation::command_error,
+    observability_http::ObservedNode,
     resource::{
         ResourceUploadExecutions, completed_resource_version_suggestions,
         resource_named_before_version, resource_ref_suggestions, resource_version_suggestions,
@@ -66,7 +67,7 @@ use super::{
     restore::ServerRestoreArchives,
     runtime_admission::RuntimeAdmission,
     service_tasks::ServiceTasks,
-    session::admission::{CancelledBeforeAdmission, RequestAdmission},
+    session::admission::{CallingOff, CancelledBeforeAdmission, RequestAdmission},
     statement_grammar::with_statement_grammar,
     subscription::{
         SessionCommandOperation, SessionSubscriptions, SessionView, SubscriptionInterests,
@@ -75,14 +76,10 @@ use super::{
     tls::HttpsListenerCertificates,
     transaction::{SessionTransactionBindingError, TransactionRecovery},
 };
-use crate::{
-    cluster,
-    registry::{Registry, RegistryError},
-    resource::ResourceStore,
-    runtime::Runtime,
-};
+use crate::{cluster, registry::RegistryError, resource::ResourceStore, runtime::Runtime};
 
 mod runtime_application;
+mod state_table_completion;
 
 pub(in crate::application) use runtime_application::ApplicationBound;
 
@@ -204,8 +201,6 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) consensus: Proposer,
     /// Membership changes requested by authenticated cluster commands.
     pub(in crate::application) consensus_administrator: Administrator,
-    /// Also held by the application and by the registry reconciliation tasks it spawns.
-    pub(in crate::application) registry: Arc<Registry>,
     /// Also held by the application startup that opened it, and published by the runtime.
     pub(in crate::application) resource_store: StdArc<ResourceStore>,
     /// Also held by the HTTPS server, which reads the current certificate on every accept, and by
@@ -230,6 +225,10 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) subscription_sampler: SubscriptionSampler,
     pub(in crate::application) interconnect: Transport,
     pub(in crate::application) drain_peers: super::entity_gate::DrainPeers,
+    /// The ends of the holds this node coordinates or takes part in, which go on while it saves.
+    pub(in crate::application) hold_endings: super::entity_gate::HoldEndings,
+    /// The runs of state changes other nodes asked this node for.
+    pub(in crate::application) state_change_runs: super::state_change::StateChangeRuns,
     /// The exchanges this node keeps open with other nodes for its revision barriers, shared by
     /// every barrier of the node. Also held by the task that keeps them open.
     pub(in crate::application) completion_exchanges: super::completion::CompletionExchanges,
@@ -244,6 +243,10 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) client_producers: ClientProducerRouter,
     /// Routes each client emitter consumer to its current execution owner.
     pub(in crate::application) client_consumers: ClientConsumerRouter,
+    /// Learns when the client endpoints the refused opens of this node's sessions wait for
+    /// execute, and answers other nodes that wait for this node's own.
+    pub(in crate::application) client_endpoint_availability:
+        super::client_endpoint_availability::ClientEndpointAvailability,
     pub(in crate::application) service_tasks: ServiceTasks,
     pub(in crate::application) authentication_pacing: AuthenticationPacing,
     pub(in crate::application) authentication_salts: AuthenticationSalts,
@@ -290,6 +293,20 @@ pub(in crate::application) struct SessionServiceInner {
     /// The verified archives this node's restores read, until each restore finishes or its retry
     /// validity ends.
     pub(in crate::application) restore_archives: ServerRestoreArchives,
+    /// Seals the state inspection continuations this node issues.
+    pub(in crate::application) continuations: crate::state_inspection_cursor::ContinuationSeal,
+}
+
+impl SessionServiceInner {
+    /// What the probes of this node are answered from.
+    pub(in crate::application) fn observed_node(&self) -> ObservedNode {
+        ObservedNode {
+            consensus: self.consensus.observer(),
+            initialization: self.initialization.clone(),
+            runtime_admission: self.runtime_admission.clone(),
+            runtime: self.runtime.clone(),
+        }
+    }
 }
 
 pub(in crate::application) fn error_response(
@@ -353,10 +370,12 @@ pub(in crate::application) fn create_registry_error_response(
             }
         }
         RegistryError::NotFound { .. }
-        | RegistryError::StoredModelKindMismatch { .. }
         | RegistryError::DeleteInUse { .. }
         | RegistryError::InvalidModel { .. } => {
             failed_at(format!("{err}"), find_identifier_span(query, model_id))
+        }
+        RegistryError::ProcessorKey { .. } => {
+            failed_at(format!("{err:#}"), find_identifier_span(query, model_id))
         }
         RegistryError::MissingReference { reference, .. } => {
             // A reference that is not a model name has nothing to underline in the query, and a
@@ -377,12 +396,20 @@ pub(in crate::application) fn create_registry_error_response(
             format!("{err}"),
             find_identifier_span(query, &ModelName::from(endpoint)),
         ),
+        // The vhost that claims another domain's hostname is what the statement got wrong.
+        RegistryError::HostnameServedByAnotherDomain { vhost, .. } => failed_at(
+            format!("{err}"),
+            find_identifier_span(query, &ModelName::from(vhost)),
+        ),
         // The refused key is the frame beneath the binding's context.
         RegistryError::IngestorClientConfig { client, .. }
         | RegistryError::EmitterClientConfig { client, .. } => failed_at(
             format!("{err:#}"),
             find_identifier_span(query, &ModelName::from(client)),
         ),
+        RegistryError::WindowRouteLower { .. } => {
+            failed_at(format!("{err:#}"), find_identifier_span(query, model_id))
+        }
         RegistryError::LowerRouteParametrization { .. }
         | RegistryError::CompileRouteParametrization { .. } => failed_at(format!("{err:#}"), None),
         _ => failed_at(format!("{err}"), None),
@@ -593,34 +620,60 @@ impl CompletionSnapshot<'_> {
                 .filter(|name| name.starts_with(&prefix))
                 .collect(),
             SemanticReference::RelayField(relay_name) => {
-                let Some(relay) = self.models.relay(&relay_name) else {
+                self.relay_field_candidates(&relay_name, &prefix)
+            }
+            SemanticReference::KeyInputField(processor) => {
+                let inputs = match &processor {
+                    KeyedProcessor::Deduplicator(name) => {
+                        let node = NodeRef::new(ModelKind::Deduplicator, name);
+                        let Some(Model::Deduplicator(deduplicator)) = self.models.get(&node) else {
+                            return Vec::new();
+                        };
+                        &deduplicator.from
+                    }
+                    KeyedProcessor::Reorderer(name) => {
+                        let node = NodeRef::new(ModelKind::Reorderer, name);
+                        let Some(Model::Reorderer(reorderer)) = self.models.get(&node) else {
+                            return Vec::new();
+                        };
+                        &reorderer.from
+                    }
+                };
+                let Some(relay) = inputs.first() else {
                     return Vec::new();
                 };
-                let schema_name = &relay.schema;
-                self.models
-                    .models()
-                    .filter_map(|model| match model {
-                        Model::Schema(schema) if &schema.name == schema_name => Some(schema),
-                        _ => None,
-                    })
-                    .flat_map(|schema| &schema.fields)
-                    .filter(|field| field.name.as_str().starts_with(&prefix))
-                    .map(|field| field.name.to_string())
-                    .collect()
+                self.relay_field_candidates(relay, &prefix)
+            }
+            SemanticReference::StateTableBranchField(target) => {
+                self.state_table_branch_field_candidates(&target, &prefix)
+            }
+            SemanticReference::StateTableColumn { target, table } => {
+                self.state_table_column_candidates(&target, &table, &prefix)
+            }
+            SemanticReference::StateTableOrderingKeyField(reorderer) => {
+                self.state_table_ordering_key_candidates(&reorderer, &prefix)
+            }
+            SemanticReference::StateTableCorrelationKeyField(correlator) => {
+                self.state_table_correlation_key_candidates(&correlator, &prefix)
             }
             SemanticReference::BuiltinFunction(scope) => {
                 let mut names = FunctionName::ordinary_completion_names();
                 match scope {
                     BuiltinFunctionScope::Ordinary => {}
+                    BuiltinFunctionScope::StateRowValue => {
+                        names = FunctionName::deterministic_completion_names();
+                    }
                     BuiltinFunctionScope::NodeSelector => {
                         names = FunctionName::node_selector_completion_names();
                     }
-                    BuiltinFunctionScope::IngestorEntity(kind) if kind.reads_headers() => {
+                    BuiltinFunctionScope::IngestorEntity(kind)
+                        if nervix_models::IngestorEntityCapabilities::of(kind).reads_headers() =>
+                    {
                         names.push(FunctionName::ReadHeader.as_str().to_string());
                         names.push(FunctionName::ReadHeaders.as_str().to_string());
                     }
                     BuiltinFunctionScope::EmitterInvocation(kind)
-                        if kind.capabilities().writes_headers() =>
+                        if nervix_models::EmitterEntityCapabilities::of(kind).writes_headers() =>
                     {
                         names.push(FunctionName::WriteHeader.as_str().to_string());
                     }
@@ -668,6 +721,31 @@ impl CompletionSnapshot<'_> {
 }
 
 impl CompletionSnapshot<'_> {
+    /// The fields of the relay's declared schema whose names start with `prefix`.
+    fn relay_field_candidates(&self, name: &nervix_models::RelayName, prefix: &str) -> Vec<String> {
+        let Some(fields) = self.relay_schema_fields(name) else {
+            return Vec::new();
+        };
+        fields
+            .iter()
+            .filter(|field| field.name.as_str().starts_with(prefix))
+            .map(|field| field.name.to_string())
+            .collect()
+    }
+
+    fn relay_schema_fields(&self, name: &nervix_models::RelayName) -> Option<&[SchemaField]> {
+        let relay = self.models.relay(name)?;
+        self.schema_fields(&relay.schema)
+    }
+
+    fn schema_fields(&self, name: &nervix_models::SchemaName) -> Option<&[SchemaField]> {
+        let node = NodeRef::new(ModelKind::Schema, name);
+        let Model::Schema(schema) = self.models.get(&node)? else {
+            return None;
+        };
+        Some(&schema.fields)
+    }
+
     /// The codecs that work in `direction`, by the rule the decoding- and encoding-codec choices
     /// apply, whose names start with `prefix`.
     fn codecs(&self, direction: CodecDirection, prefix: &str) -> Vec<String> {
@@ -1076,6 +1154,7 @@ fn choices_for(request: &ChoiceLookupRequest) -> Result<Vec<Choice>, ChoiceStatu
         | ChoiceTarget::EmitterMySqlTableReference
         | ChoiceTarget::EmitterMongoDbCollectionReference
         | ChoiceTarget::EmitterIcebergTableReference
+        | ChoiceTarget::EmitterPrometheusExpositionReference
         | ChoiceTarget::EmitterIcebergCatalog
         | ChoiceTarget::EmitterCodec
         | ChoiceTarget::EmitterCompatibleInputRelay
@@ -1378,6 +1457,7 @@ impl SessionServiceImpl {
             | ChoiceTarget::EmitterMySqlTableReference
             | ChoiceTarget::EmitterMongoDbCollectionReference
             | ChoiceTarget::EmitterIcebergTableReference
+            | ChoiceTarget::EmitterPrometheusExpositionReference
             | ChoiceTarget::EmitterIcebergCatalog
             | ChoiceTarget::EmitterCodec
             | ChoiceTarget::EmitterCompatibleInputRelay
@@ -1430,17 +1510,12 @@ impl SessionServiceImpl {
                 )
             })
             .map_err(|_| ChoiceStatus::StaleContext)?;
-        let models = self
-            .inner
-            .registry
-            .resulting_models(domain, &queued.models)
-            .inspect_err(|error| {
-                nervix_recovery::Reported::reported(
-                    Err::<(), _>(error),
-                    "resolve configured choices",
-                )
-            })
-            .map_err(|_| ChoiceStatus::LookupFailed)?;
+        // A node that has not installed an admitted revision yet has no Models to offer choices
+        // from, and says so rather than wait inside an interactive lookup.
+        let Some(view) = self.inner.runtime_admission.registry_view() else {
+            return Err(ChoiceStatus::LookupFailed);
+        };
+        let models = view.resulting_models(domain, &queued.models);
         let resources = self.inner.consensus.current_resources().await;
         let staged_resources = queued.resource_suggestions("");
         let resolved = ConfiguredChoices::new(domain.clone(), models, resources, staged_resources)
@@ -1508,13 +1583,13 @@ impl SessionServiceImpl {
             }
             let models = if selected_exists {
                 match domain.as_ref() {
-                    Some(selected) => match self
-                        .inner
-                        .registry
-                        .resulting_models(selected, &queued.models)
-                    {
-                        Ok(models) => models.into_iter().collect::<ModelIndex<_>>(),
-                        Err(_) => {
+                    // Without an admitted revision there are no Models to complete from yet.
+                    Some(selected) => match self.inner.runtime_admission.registry_view() {
+                        Some(view) => view
+                            .resulting_models(selected, &queued.models)
+                            .into_iter()
+                            .collect::<ModelIndex<_>>(),
+                        None => {
                             return SuggestOutcome {
                                 status: SuggestionStatus::LookupFailed,
                                 continuation: None,
@@ -1669,9 +1744,10 @@ impl SessionServiceImpl {
                 )
             )
         });
-        // A DESCRIBE of a stateful entity waits for every unit's owner with no limit and changes
-        // nothing, so it never admits itself: a cancellation always stops it and frees the lane.
-        let describes_summaries_only = client_statements.iter().all(|parsed| {
+        // A read of an entity's state changes nothing and can wait long for the owners of its
+        // units, a DESCRIBE with no limit, so it never admits itself: a cancellation always stops it
+        // and frees the lane.
+        let reads_entity_state_only = client_statements.iter().all(|parsed| {
             matches!(
                 parsed.statement,
                 ClientStatement::Server(
@@ -1682,9 +1758,21 @@ impl SessionServiceImpl {
                         | Statement::DescribeInferencer(_)
                         | Statement::DescribeRelay(_)
                         | Statement::DescribeParametrizer(_)
+                        | Statement::ShowRelayMaterializedState(_)
+                        | Statement::ShowProcessorState(_)
+                        | Statement::ShowWasmProcessorState(_)
                 )
             )
         });
+        // A change of state rows may wait for a unit without an owner, and its answer says how far
+        // it came, so a cancellation calls it off and leaves the answer to it.
+        let answers_its_cancellation = matches!(
+            client_statements.as_slice(),
+            [parsed] if matches!(
+                parsed.statement,
+                ClientStatement::Server(Statement::ChangeState(_))
+            )
+        );
         // A request that only inspects a transaction reads it rather than changing it, so it
         // takes none of the durable admission, replay and queue-position fencing a transaction
         // request needs, even while the session has one attached.
@@ -1939,12 +2027,15 @@ impl SessionServiceImpl {
                 origin: CommandOrigin::Recovered,
             },
             None => {
-                if !describes_summaries_only {
+                if answers_its_cancellation {
+                    admission.admit_answering()?;
+                } else if !reads_entity_state_only {
                     admission.admit()?;
                 }
                 let result = Box::pin(self.process_session_command_operations(
                     operations,
                     subscriptions,
+                    CallingOff::WithRequest(admission),
                     output,
                 ))
                 .await;
@@ -2171,6 +2262,39 @@ mod tests {
             String::new(),
         );
         assert_eq!(choices_for(&pace), Err(ChoiceStatus::MissingContext));
+    }
+
+    #[test]
+    fn window_output_diagnostic_keeps_cause_and_model_span() {
+        use nervix_models::{ConversionFunction, RelayName};
+        use nervix_vm::{FrontendError, FrontendErrorKind, window::WindowAggregateError};
+
+        let query = "CREATE WINDOW PROCESSOR hourly_total";
+        let domain = DomainName::parse("default").assured("default is a valid domain name");
+        let identifier = named::<ModelName>("hourly_total");
+        let error = error_stack::Report::new(FrontendError {
+            span: (0..0).into(),
+            kind: FrontendErrorKind::MissingConversionTarget {
+                function: ConversionFunction::Parse,
+            },
+        })
+        .change_context(WindowAggregateError::LowerExpression)
+        .change_context(RegistryError::WindowRouteLower {
+            domain: domain.clone(),
+            processor: identifier.clone(),
+            route: RelayName::parse("summaries").assured("summaries is a valid relay name"),
+        });
+        let response = create_registry_error_response(query, &domain, &identifier, &error);
+
+        assert!(!response.succeeded());
+        assert!(response.message.starts_with(
+            "model 'hourly_total' in domain 'default' is invalid: window output 'summaries' is \
+             invalid:"
+        ));
+        assert!(response.message.contains("Write PARSE::<I64>(...)"));
+        assert_eq!(response.diagnostics.len(), 1);
+        assert_eq!(response.diagnostics[0].span, Some(24..36));
+        assert_eq!(response.diagnostics[0].message, response.message);
     }
 
     #[test]

@@ -46,19 +46,19 @@ use crate::{
     CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema, DescribeBackup,
     DescribeTransaction, DomainPace, DomainStartPoint, EmitterBatchPolicy, EmitterBody,
     EmitterEntity, EmitterEnvelope, EmitterPublishing, EmitterRetryPolicy, EmitterValueMapping,
-    EnvelopeClause, ExistingUserPolicy, Expression, FieldScope, Float64Literal, FlushPolicy,
-    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
-    InferencerTensorDimension, InferencerTensorMapping, InferencerTensorSchema,
-    IngestTimestampSource, IngestorInput, Inheritance, InputCollectPolicy, InspectionFormat,
-    Invocation, JsonType, Literal, MaterializedStateDependency, MaterializedStatePolicy,
-    MembershipOperator, Model, ModelName, MongoDbConflictAction, MySqlConflictAction, NamePosition,
-    NodeParametrization, ParametrizerName, ParametrizerPartitions, ParseAsType,
-    PostgresConflictAction, ProcessorInputWhere, ProcessorInputs, ProcessorOutputs, RangeOperator,
-    RelayName, RelayParametrization, Restore, RestoreLifecycle, RestoreMode, RestoreScope,
-    RestoreState, RetryPolicy, RouteConstruction, RouteParametrization, SchemaField,
-    SignalingProtocolName, SignalingStep, SignalingWaitStep, SignalingWireFormat, Statement,
-    SubscriptionLiteral, TransactionInspectionTarget, UnaryOperator, WindowBound, WindowStateLimit,
-    WireSchemaField,
+    EnvelopeClause, ExistingUserPolicy, Expression, FieldReference, FieldScope, Float64Literal,
+    FlushPolicy, InferencerInputSource, InferencerStateDeclaration, InferencerStateInitial,
+    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorMapping,
+    InferencerTensorSchema, IngestTimestampSource, IngestorInput, Inheritance, InputCollectPolicy,
+    InspectionFormat, Invocation, JsonType, Literal, MaterializedStateDependency,
+    MaterializedStatePolicy, MembershipOperator, Model, ModelName, MongoDbConflictAction,
+    MySqlConflictAction, NamePosition, NodeParametrization, ParametrizerName,
+    ParametrizerPartitions, ParseAsType, PostgresConflictAction, ProcessorInputWhere,
+    ProcessorInputs, ProcessorOutputs, RangeOperator, RelayName, RelayParametrization, Restore,
+    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, RetryPolicy, RouteConstruction,
+    RouteParametrization, SchemaField, SignalingProtocolName, SignalingStep, SignalingWaitStep,
+    SignalingWireFormat, Statement, SubscriptionLiteral, TransactionInspectionTarget,
+    UnaryOperator, WindowBound, WindowStateLimit, WireSchemaField,
 };
 
 /// The Plexus release canonical rendering writes.
@@ -268,20 +268,11 @@ const PRECEDENCE_UNARY: u8 = 5;
     nervix::constant(
         fixed,
         reason = "the renderer ranks the Expression Functions precedence levels loosest first \
-                  from zero, and AS binds one level tighter than unary - and NOT"
-    )
-)]
-const PRECEDENCE_CAST: u8 = 6;
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the renderer ranks the Expression Functions precedence levels loosest first \
                   from zero, and literals, fields, calls and parentheses bind tightest, one level \
-                  tighter than AS"
+                  tighter than unary - and NOT"
     )
 )]
-const PRECEDENCE_ATOM: u8 = 7;
+const PRECEDENCE_ATOM: u8 = 6;
 
 fn binary_precedence(operator: &BinaryOperator) -> u8 {
     match operator {
@@ -308,7 +299,6 @@ fn precedence(expression: &Expression) -> u8 {
         Expression::Binary { operator, .. } => binary_precedence(operator),
         Expression::Membership { .. } | Expression::Range { .. } => PRECEDENCE_COMPARISON,
         Expression::Unary { .. } => PRECEDENCE_UNARY,
-        Expression::Cast { .. } => PRECEDENCE_CAST,
         _ => PRECEDENCE_ATOM,
     }
 }
@@ -346,6 +336,50 @@ fn node_property_path(field: &str) -> Option<String> {
     Some(format!("{}.{group}.{property}", crate::NODE_SCOPE))
 }
 
+/// A field is written as an expression spells it, so a diagnostic names it the way the statement
+/// does.
+impl std::fmt::Display for FieldReference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&field_reference_to_plexus(self))
+    }
+}
+
+/// The field an expression reads, as the expression spells it: the bare field, or its scope and the
+/// field.
+fn field_reference_to_plexus(reference: &FieldReference) -> String {
+    if let FieldScope::Node = reference.scope
+        && let Some(path) = node_property_path(reference.field.as_str())
+    {
+        return path;
+    }
+    let prefix = match &reference.scope {
+        FieldScope::Bare => None,
+        FieldScope::Message => Some("message".to_string()),
+        FieldScope::Input => Some("input".to_string()),
+        FieldScope::Output => Some("output".to_string()),
+        FieldScope::Branch => Some("branch".to_string()),
+        FieldScope::Left => Some("left".to_string()),
+        FieldScope::Right => Some("right".to_string()),
+        FieldScope::RelayState { relay } => Some(format!(
+            "relay_state.{}",
+            NamePosition::Qualified.spell(relay.as_str())
+        )),
+        FieldScope::Metadata => Some("metadata".to_string()),
+        FieldScope::Payload => Some("payload".to_string()),
+        FieldScope::PartialOutput => Some("partial_output".to_string()),
+        FieldScope::Error => Some("error".to_string()),
+        FieldScope::Node => Some(crate::NODE_SCOPE.to_string()),
+        FieldScope::State => Some("state".to_string()),
+        FieldScope::OrderingKey => Some(crate::ORDERING_KEY_SCOPE.to_string()),
+        FieldScope::CorrelationKey => Some(crate::CORRELATION_KEY_SCOPE.to_string()),
+    };
+    let field = reference.field.as_str();
+    match prefix {
+        Some(prefix) => format!("{prefix}.{}", NamePosition::Qualified.spell(field)),
+        None => NamePosition::Bare.spell(field).into_owned(),
+    }
+}
+
 pub fn expression_to_plexus(
     expression: &Expression,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
@@ -356,36 +390,7 @@ pub fn expression_to_plexus(
         Expression::Literal(Literal::String(value)) => Ok(string_literal(value)),
         Expression::Literal(Literal::Duration(value)) => Ok(value.to_string()),
         Expression::Literal(Literal::Null) => Ok("NULL".to_string()),
-        Expression::Field(reference) => {
-            if let FieldScope::Node = reference.scope
-                && let Some(path) = node_property_path(reference.field.as_str())
-            {
-                return Ok(path);
-            }
-            let prefix = match &reference.scope {
-                FieldScope::Bare => None,
-                FieldScope::Message => Some("message".to_string()),
-                FieldScope::Input => Some("input".to_string()),
-                FieldScope::Output => Some("output".to_string()),
-                FieldScope::Branch => Some("branch".to_string()),
-                FieldScope::Left => Some("left".to_string()),
-                FieldScope::Right => Some("right".to_string()),
-                FieldScope::RelayState { relay } => Some(format!(
-                    "relay_state.{}",
-                    NamePosition::Qualified.spell(relay.as_str())
-                )),
-                FieldScope::Metadata => Some("metadata".to_string()),
-                FieldScope::Payload => Some("payload".to_string()),
-                FieldScope::PartialOutput => Some("partial_output".to_string()),
-                FieldScope::Error => Some("error".to_string()),
-                FieldScope::Node => Some(crate::NODE_SCOPE.to_string()),
-            };
-            let field = reference.field.as_str();
-            Ok(match prefix {
-                Some(prefix) => format!("{prefix}.{}", NamePosition::Qualified.spell(field)),
-                None => NamePosition::Bare.spell(field).into_owned(),
-            })
-        }
+        Expression::Field(reference) => Ok(field_reference_to_plexus(reference)),
         Expression::Unary {
             operator,
             expression,
@@ -395,7 +400,7 @@ pub fn expression_to_plexus(
                 UnaryOperator::Negate => "-",
                 UnaryOperator::Not => "NOT ",
             },
-            operand_to_plexus(expression, PRECEDENCE_CAST)?
+            operand_to_plexus(expression, PRECEDENCE_ATOM)?
         )),
         Expression::Binary {
             operator,
@@ -456,37 +461,30 @@ pub fn expression_to_plexus(
             operand_to_plexus(low, PRECEDENCE_ADDITIVE)?,
             operand_to_plexus(high, PRECEDENCE_ADDITIVE)?
         )),
-        Expression::Cast { expression, target } => Ok(format!(
-            "{} AS {}",
-            operand_to_plexus(expression, PRECEDENCE_CAST)?,
-            parse_as_to_keyword(target)
-        )),
-        // The operand is the whole expression before the final `AS`, so it needs no parentheses.
-        Expression::TryCast { expression, target } => Ok(format!(
-            "TRY_CAST({} AS {})",
-            expression_to_plexus(expression)?,
-            parse_as_to_keyword(target)
-        )),
+        Expression::Conversion {
+            expression,
+            function,
+            target,
+        } => {
+            let operand = expression_to_plexus(expression)?;
+            match target {
+                Some(target) => Ok(format!(
+                    "{function}::<{}>({operand})",
+                    parse_as_to_keyword(target)
+                )),
+                None => Ok(format!("{function}({operand})")),
+            }
+        }
         Expression::JsonValue {
             document,
             path,
             target,
-        } => Ok(format!(
-            "JSON_VALUE({}, {} AS {})",
-            expression_to_plexus(document)?,
-            string_literal(&path.to_string()),
-            parse_as_to_keyword(target)
-        )),
+        } => json_value_read_to_plexus("JSON_VALUE", document, path, target.as_ref()),
         Expression::TryJsonValue {
             document,
             path,
             target,
-        } => Ok(format!(
-            "TRY_JSON_VALUE({}, {} AS {})",
-            expression_to_plexus(document)?,
-            string_literal(&path.to_string()),
-            parse_as_to_keyword(target)
-        )),
+        } => json_value_read_to_plexus("TRY_JSON_VALUE", document, path, target.as_ref()),
         Expression::JsonExists { document, path } => Ok(format!(
             "JSON_EXISTS({}, {})",
             expression_to_plexus(document)?,
@@ -495,15 +493,22 @@ pub fn expression_to_plexus(
         Expression::Call {
             function,
             arguments,
-        } => Ok(format!(
-            "{}({})",
-            NamePosition::Called.spell(function.as_str()),
-            arguments
+            result_type,
+        } => {
+            let function = NamePosition::Called.spell(function.as_str());
+            let arguments = arguments
                 .iter()
                 .map(expression_to_plexus)
                 .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
-        )),
+                .join(", ");
+            match result_type {
+                Some(result_type) => Ok(format!(
+                    "{function}::<{}>({arguments})",
+                    parse_as_to_keyword(result_type)
+                )),
+                None => Ok(format!("{function}({arguments})")),
+            }
+        }
         Expression::UdfCall {
             function,
             arguments,
@@ -557,6 +562,28 @@ pub fn expression_to_plexus(
             rendered.push_str(" END");
             Ok(rendered)
         }
+    }
+}
+
+/// A JSON value read written as `name`, with its type argument exactly when its author wrote one, so
+/// that `SHOW CREATE` keeps whether the read names its type or takes the type of the field it fills.
+fn json_value_read_to_plexus(
+    name: &str,
+    document: &Expression,
+    path: &crate::JsonPath,
+    target: Option<&ParseAsType>,
+) -> error_stack::Result<String, CanonicalPlexusError> {
+    let arguments = format!(
+        "{}, {}",
+        expression_to_plexus(document)?,
+        string_literal(&path.to_string())
+    );
+    match target {
+        Some(target) => Ok(format!(
+            "{name}::<{}>({arguments})",
+            parse_as_to_keyword(target)
+        )),
+        None => Ok(format!("{name}({arguments})")),
     }
 }
 
@@ -1110,43 +1137,27 @@ impl Statement {
             Self::ShowIngestors(_) => Ok("SHOW INGESTORS;".to_string()),
             Self::ShowEmitters(_) => Ok("SHOW EMITTERS;".to_string()),
             Self::ShowPlacements(_) => Ok("SHOW PLACEMENTS;".to_string()),
-            Self::ShowRelayMaterializedState(show) => state_inspection_text(
-                format!("SHOW RELAY {} MATERIALIZED STATE", show.relay.as_str()),
-                show.selection.as_ref(),
+            Self::ShowRelayMaterializedState(show) => state_table_text(
+                format!("SHOW {}", materialized_state_head(&show.relay)),
+                &show.table,
+                show.where_clause.as_ref(),
                 show.page.as_ref(),
                 show.format.as_ref(),
             ),
-            Self::ShowProcessorState(show) => {
-                let head = match &show.processor {
-                    crate::StateInspectedProcessor::Inferencer(name) => {
-                        format!("SHOW INFERENCER {} STATE", name.as_str())
-                    }
-                    crate::StateInspectedProcessor::Reorderer(name) => {
-                        format!("SHOW REORDERER {} STATE", name.as_str())
-                    }
-                    crate::StateInspectedProcessor::Correlator(name) => {
-                        format!("SHOW CORRELATOR {} STATE", name.as_str())
-                    }
-                    crate::StateInspectedProcessor::Deduplicator(name) => {
-                        format!("SHOW DEDUPLICATOR {} STATE", name.as_str())
-                    }
-                    crate::StateInspectedProcessor::WindowProcessor(name) => {
-                        format!("SHOW WINDOW PROCESSOR {} STATE", name.as_str())
-                    }
-                };
-                state_inspection_text(
-                    head,
-                    show.selection.as_ref(),
-                    show.page.as_ref(),
-                    show.format.as_ref(),
-                )
-            }
+            Self::ShowProcessorState(show) => state_table_text(
+                format!("SHOW {}", processor_state_head(&show.processor)),
+                &show.table,
+                show.where_clause.as_ref(),
+                show.page.as_ref(),
+                show.format.as_ref(),
+            ),
             Self::ShowWasmProcessorState(show) => state_inspection_text(
                 format!("SHOW WASM PROCESSOR {} STATE", show.processor.as_str()),
                 show.selection.as_ref(),
                 show.page.as_ref(),
                 show.format.as_ref(),
             ),
+            Self::ChangeState(change) => change.to_canonical_plexus(),
             Self::ShowClusterStatus(_) => Ok("SHOW CLUSTER STATUS;".to_string()),
             Self::ShowNodes(show) => {
                 let mut text = "SHOW NODES".to_string();
@@ -1173,11 +1184,89 @@ impl Statement {
             Self::RefreshLicense(_) => Ok("REFRESH LICENSE;".to_string()),
             Self::ReleaseLicense(_) => Ok("RELEASE LICENSE;".to_string()),
             Self::RotateLicenseClusterKey(_) => Ok("ROTATE LICENSE CLUSTER KEY;".to_string()),
+            Self::RotateContinuationSecret(_) => Ok("ROTATE CONTINUATION SECRET;".to_string()),
             Self::DescribeLicense(_) => Ok("DESCRIBE LICENSE;".to_string()),
             Self::ShowTransactions(_) => Ok("SHOW TRANSACTIONS;".to_string()),
             Self::DescribeTransaction(describe) => Ok(describe.to_canonical_plexus()),
         }
     }
+}
+
+/// A materialized relay as a statement names it to read or change its state table.
+fn materialized_state_head(relay: &crate::RelayName) -> String {
+    format!("RELAY {} MATERIALIZED STATE", relay.as_str())
+}
+
+/// A stateful processor as a statement names it to read or change one of its state tables.
+fn processor_state_head(processor: &crate::StateInspectedProcessor) -> String {
+    let node = processor.node_ref();
+    format!(
+        "{} {} STATE",
+        node.kind.keyword_phrase(),
+        node.identifier.as_str()
+    )
+}
+
+impl crate::ChangeState {
+    /// Renders the statement with the clauses it needs, omitting the default of changing every row
+    /// and of waiting without a limit.
+    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        let head = match &self.target {
+            crate::StateTableTarget::MaterializedRelay(relay) => materialized_state_head(relay),
+            crate::StateTableTarget::Processor(processor) => processor_state_head(processor),
+        };
+        let mut text = format!(
+            "{} {head} {}",
+            self.change.operation().keyword(),
+            self.table.as_str()
+        );
+        match &self.change {
+            crate::StateRowChange::Delete => {}
+            crate::StateRowChange::Update(assignments) => {
+                text.push_str(" SET ");
+                text.push_str(&assignments_to_plexus(assignments.iter())?);
+            }
+        }
+        if let Some(condition) = &self.where_clause {
+            text.push_str(" WHERE ");
+            text.push_str(&expression_to_plexus(condition)?);
+        }
+        if let Some(after) = self.cancel_after {
+            text.push_str(&format!(
+                " CANCEL AFTER {}",
+                duration_literal(after.as_nanos())
+            ));
+        }
+        text.push(';');
+        Ok(text)
+    }
+}
+
+/// A state-table inspection statement's head followed by its required table name, optional `WHERE`,
+/// optional `LIMIT`/`AFTER`, and always-written `FORMAT`.
+fn state_table_text(
+    mut text: String,
+    table: &crate::FieldName,
+    where_clause: Option<&Expression>,
+    page: Option<&crate::StateInspectionPageRequest>,
+    format: &str,
+) -> error_stack::Result<String, CanonicalPlexusError> {
+    text.push(' ');
+    text.push_str(table.as_str());
+    if let Some(condition) = where_clause {
+        text.push_str(" WHERE ");
+        text.push_str(&expression_to_plexus(condition)?);
+    }
+    if let Some(page) = page {
+        text.push_str(&format!(" LIMIT {}", page.limit));
+        if let Some(after) = &page.after {
+            text.push_str(&format!(" AFTER {}", string_literal(after)));
+        }
+    }
+    text.push_str(" FORMAT ");
+    text.push_str(format);
+    text.push(';');
+    Ok(text)
 }
 
 /// A state inspection statement's head followed by the clauses every such statement takes, in
@@ -1336,9 +1425,7 @@ impl<Version: Display + Clone> Model<Version> {
     pub fn to_public_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
         let mut presented = self.clone();
         if let Some(client) = self.configured_client() {
-            let declaration = client
-                .connector
-                .client()
+            let declaration = crate::ClientDeclaration::of(client.connector)
                 .assured("a configured client has a declaration on its connector");
             let redacted = presented
                 .client_config_mut()
@@ -2132,10 +2219,7 @@ impl<Version: Display> CreateCodec<Version> {
 fn config_entry_items(
     entries: &[ClientConfigEntry],
 ) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
-    entries
-        .iter()
-        .map(ClientConfigEntry::to_canonical_plexus)
-        .collect()
+    entries.iter().map(client_config_entry_to_plexus).collect()
 }
 
 fn client_config_clauses(
@@ -2370,17 +2454,13 @@ fn collect_policy_to_plexus(policy: &InputCollectPolicy) -> String {
     format!("COLLECT FOR {}{max_batch_size}", policy.collect_for)
 }
 
-/// The comma-separated assignments of a `SET` that constructs a record, in their written order.
-fn assignments_to_plexus(
-    assignments: &[Assignment],
+/// The comma-separated assignments of a list on one line, in their written order.
+fn assignments_to_plexus<'a>(
+    assignments: impl IntoIterator<Item = &'a Assignment>,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
-    let mut texts = Vec::with_capacity(assignments.len());
+    let mut texts = Vec::new();
     for assignment in assignments {
-        texts.push(format!(
-            "{} = {}",
-            assignment_target_to_plexus(&assignment.target),
-            expression_to_plexus(&assignment.value)?
-        ));
+        texts.push(assignment_to_plexus(assignment)?);
     }
     Ok(texts.join(", "))
 }
@@ -2436,6 +2516,41 @@ impl CreateJunction {
     }
 }
 
+impl crate::ProcessorKey {
+    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        // The key schema is a statement-level reference, which reads any word as it is written.
+        let construction = route_construction_to_plexus(&self.construction())?;
+        Ok(format!("SCHEMA {} {construction}", self.schema.as_str()))
+    }
+}
+
+impl crate::CorrelationKey {
+    /// The key on one line, as `CORRELATE BY` writes it after its keywords.
+    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        let name = NamePosition::Bare.spell(self.schema.as_str());
+        let left = route_construction_to_plexus(&self.left.construction())?;
+        let right = route_construction_to_plexus(&self.right.construction())?;
+        Ok(format!("SCHEMA {name} LEFT {left} RIGHT {right}"))
+    }
+
+    /// The `CORRELATE BY` clause, with each side's construction on its own line.
+    fn clause(&self) -> error_stack::Result<Clause, CanonicalPlexusError> {
+        let mut sides = Vec::with_capacity(crate::CorrelatorSide::BOTH.len());
+        for side in crate::CorrelatorSide::BOTH {
+            let construction =
+                route_construction_to_plexus(&self.construction(side).construction())?;
+            sides.push(Clause::line(format!("{side} {construction}")));
+        }
+        Ok(Clause::group(
+            format!(
+                "CORRELATE BY SCHEMA {}",
+                NamePosition::Bare.spell(self.schema.as_str())
+            ),
+            sides,
+        ))
+    }
+}
+
 impl CreateDeduplicator {
     pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
         Ok(entity_labels::append_labels(
@@ -2450,13 +2565,12 @@ impl CreateDeduplicator {
         let mut clauses = processor_input_clauses(&self.from, self.mode)?;
         clauses.extend(filter_where_clause(&self.filter_where)?);
         clauses.push(Clause::line(format!(
-            "DEDUPLICATE ON {}",
-            self.deduplicate_on
-                .iter()
-                .map(expression_to_plexus)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
+            "DEDUPLICATE ON SCHEMA {}",
+            self.deduplicate_on.schema.as_str()
         )));
+        clauses.extend(route_construction_clauses(
+            &self.deduplicate_on.construction(),
+        )?);
         clauses.push(Clause::line(format!("MAX TIME {}", self.max_time)));
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
@@ -2487,10 +2601,7 @@ impl CreateCorrelator {
             Clause::line(prefixed_processor_inputs_to_plexus("LEFT", &self.left)?),
             Clause::line(prefixed_processor_inputs_to_plexus("RIGHT", &self.right)?),
             Clause::line(self.mode.as_ref()),
-            Clause::line(format!(
-                "CORRELATE WHERE {}",
-                expression_to_plexus(&self.correlate_where)?
-            )),
+            self.correlate_by.clause()?,
             Clause::line(format!("MATCH {}", self.match_policy.as_ref())),
             Clause::line(format!("MAX TIME {}", self.max_time)),
             Clause::line(format!(
@@ -2534,13 +2645,10 @@ impl CreateReorderer {
         let mut clauses = processor_input_clauses(&self.from, self.mode)?;
         clauses.extend(filter_where_clause(&self.filter_where)?);
         clauses.push(Clause::line(format!(
-            "BY {}",
-            self.order_by
-                .iter()
-                .map(expression_to_plexus)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
+            "BY SCHEMA {}",
+            NamePosition::Bare.spell(self.order_by.schema.as_str())
         )));
+        clauses.extend(route_construction_clauses(&self.order_by.construction())?);
         clauses.push(Clause::line(format!("MAX TIME {}", self.max_time)));
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
@@ -2707,8 +2815,8 @@ impl<Version: Display> CreateInferencer<Version> {
             "INPUTS",
             inference_mapping_items(&self.inputs)?,
         ));
-        if !self.state.is_empty() {
-            clauses.push(Clause::braced("STATE", inference_state_items(&self.state)?));
+        if let Some(state) = &self.state {
+            clauses.push(inference_state_clause(state)?);
         }
         clauses.push(Clause::braced(
             "OUTPUT SCHEMA",
@@ -2774,6 +2882,20 @@ impl<Version: Display> CreateWasmProcessor<Version> {
     }
 }
 
+impl InferencerTensorSchema {
+    /// The tensor type as canonical Plexus writes it, such as `DENSE TENSOR<F32>[2, 3]`.
+    pub fn to_canonical_plexus(&self) -> String {
+        inference_tensor_schema(self)
+    }
+}
+
+impl ParseAsType {
+    /// The field type as canonical Plexus writes it in a schema, such as `ARRAY<F32, 2, 3>`.
+    pub fn to_canonical_plexus(&self) -> String {
+        parse_as_to_keyword(self)
+    }
+}
+
 fn inference_tensor_schema(schema: &InferencerTensorSchema) -> String {
     let dimensions = schema
         .dimensions
@@ -2798,14 +2920,33 @@ fn inference_mapping_items(
     mappings
         .iter()
         .map(|mapping| {
+            let source = match &mapping.source {
+                InferencerInputSource::Expression(expression) => {
+                    model_input_expression_to_plexus(expression)?
+                }
+                InferencerInputSource::State(field) => {
+                    format!("state.{}", NamePosition::Qualified.spell(field.as_str()))
+                }
+            };
             Ok(format!(
-                "{} {} = {}",
+                "{} {} = {source}",
                 string_literal(&mapping.tensor),
                 inference_tensor_schema(&mapping.schema),
-                expression_to_plexus(&mapping.expression)?,
             ))
         })
         .collect()
+}
+
+/// An ordinary model input as written. `INPUTS` reads a leading `state.<field>` as the whole value,
+/// so an expression that begins with one keeps parentheses around it.
+fn model_input_expression_to_plexus(
+    expression: &Expression,
+) -> error_stack::Result<String, CanonicalPlexusError> {
+    let text = expression_to_plexus(expression)?;
+    if text.starts_with("state.") {
+        return Ok(format!("({text})"));
+    }
+    Ok(text)
 }
 
 fn inference_output_schema_items(
@@ -2823,26 +2964,53 @@ fn inference_output_schema_items(
         .collect())
 }
 
-fn inference_state_items(
-    bindings: &[InferencerStateBinding],
-) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
-    bindings
+/// `STATE SCHEMA <schema>` with its `INITIALIZE` record and its `SAVE` outputs one level deeper,
+/// each in its written order.
+fn inference_state_clause(
+    state: &InferencerStateDeclaration,
+) -> error_stack::Result<Clause, CanonicalPlexusError> {
+    let mut initialize = Vec::with_capacity(state.initialize.len());
+    for entry in &state.initialize {
+        let value = match &entry.value {
+            InferencerStateInitial::Zeros => "ZEROS".to_string(),
+            InferencerStateInitial::Constant(expression) => initial_constant_to_plexus(expression)?,
+        };
+        initialize.push(format!(
+            "{} = {value}",
+            NamePosition::Bare.spell(entry.field.as_str())
+        ));
+    }
+    let save = state
+        .save
         .iter()
-        .map(|binding| {
-            let initial = match &binding.initial {
-                InferencerStateInitial::Zeros => "ZEROS".to_string(),
-                InferencerStateInitial::Constant(expression) => {
-                    format!("({})", expression_to_plexus(expression)?)
-                }
-            };
-            Ok(format!(
-                "{} FROM {} {} INITIAL {initial}",
-                string_literal(&binding.input),
-                string_literal(&binding.output),
-                inference_tensor_schema(&binding.schema),
-            ))
+        .map(|entry| {
+            format!(
+                "{} = {} {}",
+                NamePosition::Bare.spell(entry.field.as_str()),
+                string_literal(&entry.output.tensor),
+                inference_tensor_schema(&entry.output.schema),
+            )
         })
-        .collect()
+        .collect();
+    Ok(Clause::group(
+        format!("STATE SCHEMA {}", state.schema.as_str()),
+        vec![
+            Clause::braced("INITIALIZE", initialize),
+            Clause::braced("SAVE", save),
+        ],
+    ))
+}
+
+/// A constant `INITIALIZE` value as written. A bare field spelled like `ZEROS` would read back as
+/// the zero fill, so it keeps its backticks.
+fn initial_constant_to_plexus(
+    expression: &Expression,
+) -> error_stack::Result<String, CanonicalPlexusError> {
+    let text = expression_to_plexus(expression)?;
+    if text.eq_ignore_ascii_case("zeros") {
+        return Ok(format!("`{text}`"));
+    }
+    Ok(text)
 }
 
 fn from_relay_to_plexus(
@@ -3009,14 +3177,9 @@ fn alter_deduplicator_operation_to_plexus(
         AlterDeduplicatorOperation::Processor(operation) => {
             alter_processor_operation_to_plexus(operation)
         }
-        AlterDeduplicatorOperation::SetDeduplicateOn { expressions } => Ok(format!(
-            "SET DEDUPLICATE ON {}",
-            expressions
-                .iter()
-                .map(expression_to_plexus)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
-        )),
+        AlterDeduplicatorOperation::SetDeduplicateOn { key } => {
+            Ok(format!("SET DEDUPLICATE ON {}", key.to_canonical_plexus()?))
+        }
         AlterDeduplicatorOperation::SetMaxTime { max_time } => {
             Ok(format!("SET MAX TIME {max_time}"))
         }
@@ -3030,14 +3193,9 @@ fn alter_reorderer_operation_to_plexus(
         AlterReordererOperation::Processor(operation) => {
             alter_processor_operation_to_plexus(operation)
         }
-        AlterReordererOperation::SetOrderBy { expressions } => Ok(format!(
-            "SET BY {}",
-            expressions
-                .iter()
-                .map(expression_to_plexus)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
-        )),
+        AlterReordererOperation::SetOrderBy { key } => {
+            Ok(format!("SET BY {}", key.to_canonical_plexus()?))
+        }
         AlterReordererOperation::SetMaxTime { max_time } => Ok(format!("SET MAX TIME {max_time}")),
     }
 }
@@ -3515,12 +3673,12 @@ fn optional_suffix(optional: bool) -> &'static str {
     if optional { " OPTIONAL" } else { "" }
 }
 
-impl ClientConfigEntry {
-    fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-        let key = string_literal(&self.key);
-        let value = string_literal(&self.value);
-        Ok(format!("{key} = {value}"))
-    }
+fn client_config_entry_to_plexus(
+    entry: &ClientConfigEntry,
+) -> error_stack::Result<String, CanonicalPlexusError> {
+    let key = string_literal(&entry.key);
+    let value = string_literal(&entry.value);
+    Ok(format!("{key} = {value}"))
 }
 
 pub fn ingest_quiesce_to_plexus(quiesce: &crate::IngestQuiesceMode) -> String {
@@ -3627,7 +3785,7 @@ fn ack_window_to_plexus(window: &AckWindow) -> String {
 }
 
 impl EmitterPublishing<'_> {
-    pub fn to_canonical_plexus(&self) -> String {
+    pub fn to_canonical_plexus_opt(&self) -> Option<String> {
         let retry = |policy: &EmitterRetryPolicy| {
             format!("RETRY POLICY {}", emitter_retry_policy_to_plexus(policy))
         };
@@ -3640,23 +3798,28 @@ impl EmitterPublishing<'_> {
                 )
             };
         match self {
+            EmitterPublishing::None => None,
             EmitterPublishing::ClientAck {
                 window,
                 ack_timeout,
                 retry_policy,
-            } => confirmed("ACK", window, ack_timeout, retry_policy),
+            } => Some(confirmed("ACK", window, ack_timeout, retry_policy)),
             EmitterPublishing::NoAck { retry_policy } => {
-                format!("NO ACK {}", retry(retry_policy))
+                Some(format!("NO ACK {}", retry(retry_policy)))
             }
             EmitterPublishing::BrokerAck {
                 window,
                 ack_timeout,
                 retry_policy,
-            } => confirmed("ACK", window, ack_timeout, retry_policy),
+            } => Some(confirmed("ACK", window, ack_timeout, retry_policy)),
             EmitterPublishing::RequestAck { retry_policy } => {
-                format!("ACK {}", retry(retry_policy))
+                Some(format!("ACK {}", retry(retry_policy)))
             }
         }
+    }
+
+    pub fn to_canonical_plexus(&self) -> String {
+        self.to_canonical_plexus_opt().unwrap_or_default()
     }
 }
 
@@ -3669,10 +3832,10 @@ fn emitter_destination_parts(
 ) -> error_stack::Result<(String, Vec<Clause>), CanonicalPlexusError> {
     let presentation = destination.entity_presentation()?;
     let reference = presentation.reference_to_plexus();
-    let mut clauses = vec![Clause::line(format!(
-        "MODE {}",
-        destination.publishing().to_canonical_plexus()
-    ))];
+    let mut clauses = Vec::new();
+    if let Some(mode) = destination.publishing().to_canonical_plexus_opt() {
+        clauses.push(Clause::line(format!("MODE {mode}")));
+    }
     match body {
         EmitterBody::Codec { codec } => {
             clauses.push(Clause::line(format!("ENCODE USING {}", codec.as_str())))
@@ -3871,6 +4034,7 @@ fn parse_as_to_keyword(parse_as: &ParseAsType) -> String {
         ParseAsType::Bytes => "BYTES".to_string(),
         ParseAsType::Datetime => "DATETIME".to_string(),
         ParseAsType::Duration => "DURATION".to_string(),
+        ParseAsType::Decimal(decimal) => decimal.to_string(),
         ParseAsType::F32 => "F32".to_string(),
         ParseAsType::F64 => "F64".to_string(),
         ParseAsType::Array { .. } => {
@@ -4148,6 +4312,7 @@ mod tests {
         Expression::Call {
             function: named(name),
             arguments,
+            result_type: None,
         }
     }
 
@@ -4978,7 +5143,14 @@ mod tests {
             from: ProcessorInputs::single(named("orders_in")),
             output_routes: flushed_outputs("orders_out"),
             parametrized_by: processor_parametrized_by("tenant_branch"),
-            deduplicate_on: vec![scoped_field(FieldScope::Input, "transaction_id")],
+            deduplicate_on: crate::ProcessorKey {
+                schema: named("order_key"),
+                inherit: None,
+                assignments: vec![crate::Assignment {
+                    target: crate::AssignmentTarget::bare(named("transaction_id")),
+                    value: scoped_field(FieldScope::Input, "transaction_id"),
+                }],
+            },
             max_time: "10m".to_string(),
             mode: AckMode::Detached,
             filter_where: None,
@@ -4988,8 +5160,9 @@ mod tests {
         assert_eq!(
             deduplicator.to_canonical_plexus().expect("must render"),
             "CREATE DEDUPLICATOR orders_dedup\n  FROM orders_in\n  DETACHED\n  DEDUPLICATE ON \
-             input.transaction_id\n  MAX TIME 10m\n  PARAMETRIZED BY by_tenant_branch\n  TO \
-             orders_out\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"
+             SCHEMA order_key\n  SET transaction_id = input.transaction_id\n  MAX TIME 10m\n  \
+             PARAMETRIZED BY by_tenant_branch\n  TO orders_out\n    FLUSH EACH 100ms MAX BATCH \
+             SIZE 1MiB;"
         );
 
         let correlator = CreateCorrelator {
@@ -5010,10 +5183,27 @@ mod tests {
                 )),
             )]),
             parametrized_by: processor_parametrized_by("tenant_branch"),
-            correlate_where: equals(
-                scoped_field(FieldScope::Left, "id"),
-                scoped_field(FieldScope::Right, "id"),
-            ),
+            correlate_by: crate::CorrelationKey {
+                schema: named("order_key"),
+                left: crate::KeyConstruction {
+                    inherit: Some(crate::Inheritance::Fields(vec![crate::InheritedField {
+                        field: named("id"),
+                        leak_sensitive: false,
+                    }])),
+                    assignments: Vec::new(),
+                },
+                right: crate::KeyConstruction {
+                    inherit: None,
+                    assignments: vec![crate::Assignment {
+                        target: crate::AssignmentTarget::bare(named("id")),
+                        value: Expression::Call {
+                            function: named("lower"),
+                            arguments: vec![scoped_field(FieldScope::Right, "order_ref")],
+                            result_type: None,
+                        },
+                    }],
+                },
+            },
             match_policy: CorrelatorMatchPolicy::Earliest,
             max_time: "5s".to_string(),
             timeout_policy: CorrelationTimeoutPolicy {
@@ -5029,9 +5219,10 @@ mod tests {
             correlator.to_canonical_plexus().expect("must render"),
             "CREATE CORRELATOR orders_correlator\n  LEFT FROM orders_left, orders_left_archive \
              COLLECT FOR 10ms\n  RIGHT FROM orders_right COLLECT FOR 20ms MAX BATCH SIZE 1MiB\n  \
-             ATTACHED\n  CORRELATE WHERE left.id = right.id\n  MATCH EARLIEST\n  MAX TIME 5s\n  \
-             ON CORRELATION TIMEOUT DROP, DROP\n  PARAMETRIZED BY by_tenant_branch\n  TO \
-             orders_matched\n    SET id = left.id\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"
+             ATTACHED\n  CORRELATE BY SCHEMA order_key\n    LEFT INHERIT id\n    RIGHT SET id = \
+             lower(right.order_ref)\n  MATCH EARLIEST\n  MAX TIME 5s\n  ON CORRELATION TIMEOUT \
+             DROP, DROP\n  PARAMETRIZED BY by_tenant_branch\n  TO orders_matched\n    SET id = \
+             left.id\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"
         );
 
         let window_processor = CreateWindowProcessor {
@@ -5052,6 +5243,7 @@ mod tests {
                             Expression::Literal(Literal::I64(10000)),
                             string_value("2s"),
                         ],
+                        result_type: None,
                     },
                 ),
                 flush_policy: None,
@@ -5716,13 +5908,16 @@ mod tests {
                         method: "GET".to_owned(),
                         headers: Vec::new(),
                         max_body_size: None,
+                        responses: crate::HttpResponseRules::every_status(
+                            crate::HttpResponseOutcome::Retry,
+                        ),
                         every: every("30s"),
                         mode: HttpRequestIngestMode::NoAck,
                         quiesce: crate::IngestQuiesceMode::Suspend,
                     }),
                 ),
-                "CREATE HTTP REQUEST INGESTOR http_ingestor\n  FROM http_main METHOD 'GET' EVERY \
-                 30s MODE NO ACK ON QUIESCE SUSPEND",
+                "CREATE HTTP REQUEST INGESTOR http_ingestor\n  FROM http_main METHOD 'GET' ON \
+                 RESPONSE ANY RETRY EVERY 30s MODE NO ACK ON QUIESCE SUSPEND",
             ),
             (
                 orders_ingestor(
@@ -6289,7 +6484,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_json_extractions_with_their_canonical_path_and_declared_type() {
+    fn renders_json_extractions_with_their_canonical_path_and_written_type() {
         let path = |text: &str| crate::JsonPath::parse(text).expect("test paths are valid");
         let document = || Box::new(scoped_field(FieldScope::Input, "doc"));
         let vector = ParseAsType::Vec {
@@ -6302,19 +6497,37 @@ mod tests {
             expression_to_plexus(&Expression::JsonValue {
                 document: document(),
                 path: path(r#"$["plain"][0]"#),
-                target: ParseAsType::I64,
+                target: Some(ParseAsType::I64),
             })
             .expect("must render"),
-            "JSON_VALUE(input.doc, '$.plain[0]' AS I64)"
+            "JSON_VALUE::<I64>(input.doc, '$.plain[0]')"
+        );
+        assert_eq!(
+            expression_to_plexus(&Expression::JsonValue {
+                document: document(),
+                path: path(r#"$["plain"][0]"#),
+                target: None,
+            })
+            .expect("must render"),
+            "JSON_VALUE(input.doc, '$.plain[0]')"
         );
         assert_eq!(
             expression_to_plexus(&Expression::TryJsonValue {
                 document: document(),
                 path: path(r#"$["odd key"]"#),
-                target: vector,
+                target: Some(vector),
             })
             .expect("must render"),
-            r#"TRY_JSON_VALUE(input.doc, '$["odd key"]' AS VEC<ARRAY<F32, 2>>)"#
+            r#"TRY_JSON_VALUE::<VEC<ARRAY<F32, 2>>>(input.doc, '$["odd key"]')"#
+        );
+        assert_eq!(
+            expression_to_plexus(&Expression::TryJsonValue {
+                document: document(),
+                path: path(r#"$["odd key"]"#),
+                target: None,
+            })
+            .expect("must render"),
+            r#"TRY_JSON_VALUE(input.doc, '$["odd key"]')"#
         );
         assert_eq!(
             expression_to_plexus(&Expression::JsonExists {
@@ -6327,43 +6540,71 @@ mod tests {
     }
 
     #[test]
+    fn renders_a_total_with_the_result_type_its_call_wrote_or_without_one() {
+        let small = || scoped_field(FieldScope::Input, "small");
+        let written = Expression::Call {
+            function: named("SUM"),
+            arguments: vec![small()],
+            result_type: Some(ParseAsType::U16),
+        };
+        assert_eq!(
+            expression_to_plexus(&written).expect("must render"),
+            "sum::<U16>(input.small)"
+        );
+        let from_field = Expression::Call {
+            function: named("mean"),
+            arguments: vec![small()],
+            result_type: None,
+        };
+        assert_eq!(
+            expression_to_plexus(&from_field).expect("must render"),
+            "mean(input.small)"
+        );
+    }
+
+    #[test]
     fn renders_a_tolerant_conversion_around_its_whole_operand() {
         let sum = Expression::Binary {
             operator: BinaryOperator::Add,
             left: Box::new(scoped_field(FieldScope::Input, "low")),
             right: Box::new(scoped_field(FieldScope::Input, "high")),
         };
-        let converted_sum = Expression::TryCast {
+        let converted_sum = Expression::Conversion {
             expression: Box::new(sum),
-            target: ParseAsType::String,
+            function: crate::ConversionFunction::TryCast,
+            target: None,
         };
         assert_eq!(
             expression_to_plexus(&converted_sum).expect("must render"),
-            "TRY_CAST(input.low + input.high AS STRING)"
+            "TRY_CAST(input.low + input.high)"
         );
 
-        let reparsed = Expression::TryCast {
-            expression: Box::new(Expression::Cast {
+        let reparsed = Expression::Conversion {
+            expression: Box::new(Expression::Conversion {
                 expression: Box::new(scoped_field(FieldScope::Input, "raw")),
-                target: ParseAsType::I64,
+                function: crate::ConversionFunction::Parse,
+                target: Some(ParseAsType::I64),
             }),
-            target: ParseAsType::String,
+            function: crate::ConversionFunction::TryCast,
+            target: Some(ParseAsType::String),
         };
         assert_eq!(
             expression_to_plexus(&reparsed).expect("must render"),
-            "TRY_CAST(input.raw AS I64 AS STRING)"
+            "TRY_CAST::<STRING>(PARSE::<I64>(input.raw))"
         );
 
-        let narrowed = Expression::Cast {
-            expression: Box::new(Expression::TryCast {
+        let narrowed = Expression::Conversion {
+            expression: Box::new(Expression::Conversion {
                 expression: Box::new(scoped_field(FieldScope::Input, "raw")),
-                target: ParseAsType::I64,
+                function: crate::ConversionFunction::TryParse,
+                target: Some(ParseAsType::I64),
             }),
-            target: ParseAsType::U8,
+            function: crate::ConversionFunction::Cast,
+            target: Some(ParseAsType::U8),
         };
         assert_eq!(
             expression_to_plexus(&narrowed).expect("must render"),
-            "TRY_CAST(input.raw AS I64) AS U8"
+            "CAST::<U8>(TRY_PARSE::<I64>(input.raw))"
         );
     }
 }

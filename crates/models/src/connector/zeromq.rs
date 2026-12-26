@@ -19,52 +19,33 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DEFAULT_CONNECT_TIMEOUT, DeadlineKey,
-        DeclaredBounds, DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
+        OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
 };
 use crate::{
-    AcknowledgementConfirmation, ClientName, ConnectorKind, DeclaredDelivery, DeclaredQuiesce,
-    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
-    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
-    ExternalAnswers, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
+    AcknowledgementConfirmation, ClientConfigKey, ClientName, ConnectorKind,
+    DEFAULT_CONNECT_TIMEOUT, DeclaredDelivery, DeclaredQuiesce, EmitterBatchLegality,
+    EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
+    EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, ExternalAnswers,
+    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
     IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
     IngestorMetadataDeclaration, IngestorReference, IngestorReferenceKind, IntakeFlush,
     NodeResolverUse, PositionClass,
 };
 
-configured_client!(ZeroMq: unpooled, config CLIENT_CONFIG, CreateClientZeroMq => ZeroMqConfigEntry);
+configured_client!(ZeroMq: unpooled, CreateClientZeroMq => ZeroMqConfigEntry);
 
-/// The current keys this connector reads, shared by validation, completion and inspection.
-///
-/// `max_message_size` holds every message a peer sends to one of the client's sockets, and each
-/// frame of its opening handshake: a PULL ingestor's peers send messages, and a PUSH emitter's
-/// peers send only their handshake. It has no default, so every client states the largest message
-/// it admits.
-///
-/// `max_connections` is the most connections a listening client's socket holds from the peers
-/// that connect to it, one beyond them closed at once. A listening client requires it, with no
-/// default, and a connecting client, which opens its one connection itself, refuses it.
-const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
-    ClientConfigSchema::new(
-        &[
-            K::required("addr", V::String),
-            K::optional("bind", V::Boolean),
-            K::CONNECT_TIMEOUT,
-            K::required("max_connections", V::PositiveInteger).only_for_choice("bind", LISTENING),
-            K::required("max_message_size", V::PositiveInteger),
-            K::TIMEOUT,
-        ],
-        &[],
-        &[],
-    )
-};
+/// What a listening socket waits for after an accept failed. A failure that concerns only the
+/// arriving connection is retried at once.
+const ACCEPTING_AGAIN: &str = "accepting again after an accept failed for a reason of the \
+                               listening socket's own, such as running out of file descriptors";
 
-/// The `bind` value of a client whose sockets listen for their peers.
-const LISTENING: &[&str] = &["true"];
+/// The node setting that pauses a listener after an accept failed for a reason of its own, as its
+/// definition names it.
+const LISTENER_ACCEPT_RETRY_DELAY: &str = "listener-accept-retry-delay";
 
 /// The pull socket of a ZeroMQ client, which the client's configuration addresses.
 #[derive(
@@ -84,7 +65,8 @@ const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredBuffer {
             holds: "connections a listening socket holds from the peers that connect to it, each \
                     counted from its accept, handshake included, until it closes; one beyond the \
-                    ceiling is accepted and closed at once",
+                    ceiling is accepted and closed at once, and one that has not completed its \
+                    handshake within handshake_timeout_ms is closed then",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("max_connections"),
                 overflow: BufferOverflow::RefuseRequest,
@@ -106,8 +88,22 @@ const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Unbounded,
         },
         DeclaredWait {
-            wait: "the ZMTP handshake",
+            wait: "the ZMTP handshake of a connecting socket",
             bound: WaitBound::Unbounded,
+        },
+        DeclaredWait {
+            wait: "the ZMTP handshake of a peer a listening socket accepted",
+            bound: WaitBound::Key {
+                key: ClientConfigKey::HANDSHAKE_TIMEOUT,
+                omitted: OmittedDeadline::Required,
+            },
+        },
+        DeclaredWait {
+            wait: ACCEPTING_AGAIN,
+            bound: WaitBound::NodeSetting {
+                setting: LISTENER_ACCEPT_RETRY_DELAY,
+                expiry: "accepts again",
+            },
         },
         DeclaredWait {
             wait: "receiving the next message",
@@ -156,7 +152,8 @@ const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredBuffer {
             holds: "connections a listening socket holds from the peers that connect to it, each \
                     counted from its accept, handshake included, until it closes; one beyond the \
-                    ceiling is accepted and closed at once",
+                    ceiling is accepted and closed at once, and one that has not completed its \
+                    handshake within handshake_timeout_ms is closed then",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("max_connections"),
                 overflow: BufferOverflow::RefuseRequest,
@@ -183,16 +180,30 @@ const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     ],
     waits: &[
         DeclaredWait {
-            wait: "connecting and the ZMTP handshake",
+            wait: "connecting and the ZMTP handshake of a connecting socket",
             bound: WaitBound::Key {
-                key: DeadlineKey::ConnectTimeout,
+                key: ClientConfigKey::CONNECT_TIMEOUT,
                 omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
+            },
+        },
+        DeclaredWait {
+            wait: "the ZMTP handshake of a peer a listening socket accepted",
+            bound: WaitBound::Key {
+                key: ClientConfigKey::HANDSHAKE_TIMEOUT,
+                omitted: OmittedDeadline::Required,
+            },
+        },
+        DeclaredWait {
+            wait: ACCEPTING_AGAIN,
+            bound: WaitBound::NodeSetting {
+                setting: LISTENER_ACCEPT_RETRY_DELAY,
+                expiry: "accepts again",
             },
         },
         DeclaredWait {
             wait: "a send",
             bound: WaitBound::Key {
-                key: DeadlineKey::Timeout,
+                key: ClientConfigKey::TIMEOUT,
                 omitted: OmittedDeadline::Unbounded,
             },
         },
@@ -358,7 +369,6 @@ impl EmitterDeclaration for ZeroMqPushEmitter {
         locator: None,
         options: &[],
         envelope: &[],
-        properties: &[],
         external_code: None,
         bounds: ZEROMQ_EMITTER_BOUNDS,
     };

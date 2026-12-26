@@ -33,8 +33,9 @@
     nervix::host_services(
         executor,
         cancellation,
-        reason = "the NATS subject ingestor runs its client's credential work on its node's \
-                  bounded executor and stops its instance on a receive-limit failure"
+        reason = "the NATS subject ingestor runs its client's credential work and the look at its \
+                  refused TLS files on its node's bounded executor, and stops its instance on a \
+                  receive-limit failure"
     )
 )]
 
@@ -53,7 +54,10 @@ use nervix_connector::{
     IngestorResume,
 };
 use nervix_execution::Executor;
-use nervix_models::{ClientConfigEntry, ConnectorKind, NatsQueueGroupName, NatsSubjectName};
+use nervix_models::{
+    ClientConfigEntry, ConnectorKind, IngestorEntityCapabilities, NatsQueueGroupName,
+    NatsSubjectName,
+};
 use nervix_primitives::sync::mpsc::{self, error::TrySendError};
 use thiserror::Error;
 
@@ -189,8 +193,9 @@ impl NatsSubjectIngestorPlan {
         receive_stop: nervix_connector::ClientReceiveStop,
     ) -> NatsSubjectIngestorResult<NatsSubscription> {
         let (lost, connection_lost) = mpsc::channel(PENDING_LOSS_SIGNALS);
-        let (refusals, refused) =
-            NatsRefusals::channel(NatsSubjectIngestor::KIND.external_outcomes());
+        let (refusals, refused) = NatsRefusals::channel(
+            IngestorEntityCapabilities::external_outcomes_of(NatsSubjectIngestor::KIND),
+        );
         let client = Self::client_from_config(
             executor,
             &self.config,
@@ -270,9 +275,13 @@ impl NatsSubjectIngestorPlan {
             options = options.subscription_capacity(capacity.get());
         }
         let connected = options.connect(prepared.address).await;
-        match connected {
-            Ok(client) => Ok(client),
-            Err(source) => Err(Self::connection_failure(source)),
+        let source = match connected {
+            Ok(client) => return Ok(client),
+            Err(source) => source,
+        };
+        match prepared.tls_files.refusal(&source).await {
+            Some(refused) => Err(refused.change_context(NatsSubjectIngestorError::Connect)),
+            None => Err(Self::connection_failure(source)),
         }
     }
 
@@ -387,13 +396,21 @@ impl NatsSubjectIngestor {
         failure: Report<NatsSubjectIngestorError>,
         operation: IngestorError,
     ) -> Report<IngestorError> {
-        if NatsAnswer::misconfigures(&failure, Self::KIND.external_outcomes()) {
+        if NatsAnswer::misconfigures(
+            &failure,
+            IngestorEntityCapabilities::external_outcomes_of(Self::KIND),
+        ) {
             return failure.change_context(IngestorError::Misconfigured {
                 connector: ConnectorKind::Nats.keyword(),
             });
         }
         failure.change_context(operation)
     }
+}
+
+impl nervix_connector::ConnectorDeclarations for NatsSubjectIngestor {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_connector_nats_declarations::NatsDeclarations::DEFINED_NAMES;
 }
 
 #[async_trait]
@@ -546,8 +563,9 @@ mod tests {
 
     /// Where the client of a check that reads no refusal leaves its server's refusals.
     fn ingestor_refusals() -> NatsRefusals {
-        let (refusals, _refused) =
-            NatsRefusals::channel(NatsSubjectIngestor::KIND.external_outcomes());
+        let (refusals, _refused) = NatsRefusals::channel(
+            IngestorEntityCapabilities::external_outcomes_of(NatsSubjectIngestor::KIND),
+        );
         refusals
     }
 

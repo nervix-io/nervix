@@ -1080,6 +1080,9 @@ Feature: Web console Plexus REPL
         operation STRING,
         tenant STRING
       );
+      CREATE SCHEMA profile_name_key (
+        first_name STRING
+      );
       CREATE WIRE JSON SCHEMA left_profile_wire MODE STRICT (
         tenant string,
         first_name string,
@@ -1106,7 +1109,9 @@ Feature: Web console Plexus REPL
       CREATE CORRELATOR correlate_profiles
         LEFT FROM left_profiles
         RIGHT FROM right_profiles
-        CORRELATE WHERE lower(left.first_name) = lower(right.first_name)
+        CORRELATE BY SCHEMA profile_name_key
+          LEFT SET first_name = lower(left.first_name)
+          RIGHT SET first_name = lower(right.first_name)
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT SEND TO uncorrelated_left_profiles, SEND TO uncorrelated_right_profiles
@@ -1852,8 +1857,10 @@ Feature: Web console Plexus REPL
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT raw_metrics_endpoint ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE DEDUPLICATOR rust_filter FROM raw_metrics FILTER WHERE input.rust_keep DEDUPLICATE ON input.value MAX TIME 10m UNPARAMETRIZED TO rust_filtered_metrics INHERIT ALL FLUSH IMMEDIATE;
-      CREATE DEDUPLICATOR go_filter FROM rust_filtered_metrics FILTER WHERE input.go_keep DEDUPLICATE ON input.value MAX TIME 10m UNPARAMETRIZED TO go_filtered_metrics INHERIT ALL FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA rust_filter_key (value I32);
+      CREATE DEDUPLICATOR rust_filter FROM raw_metrics FILTER WHERE input.rust_keep DEDUPLICATE ON SCHEMA rust_filter_key INHERIT value MAX TIME 10m UNPARAMETRIZED TO rust_filtered_metrics INHERIT ALL FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA go_filter_key (value I32);
+      CREATE DEDUPLICATOR go_filter FROM rust_filtered_metrics FILTER WHERE input.go_keep DEDUPLICATE ON SCHEMA go_filter_key INHERIT value MAX TIME 10m UNPARAMETRIZED TO go_filtered_metrics INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And the web console is opened on the leader node
@@ -1936,8 +1943,8 @@ Feature: Web console Plexus REPL
       CREATE RELAY priority_notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RELAY default_notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RELAY ordered_notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE DEDUPLICATOR route_notifications FROM notifications DEDUPLICATE ON input.user_id MAX TIME 10m UNPARAMETRIZED TO priority_notifications INHERIT ALL WHERE user_id = 1 FLUSH EACH 100ms MAX BATCH SIZE 1MiB TO default_notifications INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
-      CREATE REORDERER order_notifications FROM default_notifications BY input.user_id MAX TIME 10s UNPARAMETRIZED TO ordered_notifications INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE DEDUPLICATOR route_notifications FROM notifications DEDUPLICATE ON SCHEMA notification INHERIT ALL MAX TIME 10m UNPARAMETRIZED TO priority_notifications INHERIT ALL WHERE user_id = 1 FLUSH EACH 100ms MAX BATCH SIZE 1MiB TO default_notifications INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE REORDERER order_notifications FROM default_notifications BY SCHEMA notification INHERIT ALL MAX TIME 10s UNPARAMETRIZED TO ordered_notifications INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -2105,35 +2112,35 @@ Feature: Web console Plexus REPL
         SET tenant_id = message.tenant_id, device_id = message.device_id
         FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       CREATE DEDUPLICATOR connect_without_authorization FROM auth_activity_landing
-        DEDUPLICATE ON input.tenant_id, input.device_id, input.event_type, input.value
+        DEDUPLICATE ON SCHEMA activity INHERIT ALL
         MAX TIME 30m
         PARAMETRIZED BY by_iot_device_activity
         TO security_events
         INHERIT ALL
         FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       CREATE DEDUPLICATOR connection_distance_alert_mapper FROM device_activity_landing
-        DEDUPLICATE ON input.tenant_id, input.device_id, input.event_type, input.value
+        DEDUPLICATE ON SCHEMA activity INHERIT ALL
         MAX TIME 30m
         PARAMETRIZED BY by_iot_device_activity
         TO connected_sessions
         INHERIT ALL
         FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       CREATE DEDUPLICATOR location_distance_alert_mapper FROM device_activity_landing
-        DEDUPLICATE ON input.tenant_id, input.device_id, input.event_type, input.value
+        DEDUPLICATE ON SCHEMA activity INHERIT ALL
         MAX TIME 30m
         PARAMETRIZED BY by_iot_device_activity
         TO location_distance_alerts
         INHERIT ALL
         FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       CREATE DEDUPLICATOR edge_location_lookup FROM edge_activity_landing
-        DEDUPLICATE ON input.tenant_id, input.device_id, input.event_type, input.value
+        DEDUPLICATE ON SCHEMA activity INHERIT ALL
         MAX TIME 30m
         PARAMETRIZED BY by_iot_device_activity
         TO edge_activity_enriched_landing
         INHERIT ALL
         FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       CREATE DEDUPLICATOR edge_activity_splitter FROM edge_activity_enriched_landing
-        DEDUPLICATE ON input.tenant_id, input.device_id, input.event_type, input.value
+        DEDUPLICATE ON SCHEMA activity INHERIT ALL
         MAX TIME 30m
         PARAMETRIZED BY by_iot_device_activity
         TO edge_connect_events
@@ -2256,7 +2263,7 @@ Feature: Web console Plexus REPL
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT raw_events_endpoint ON edge PATH '/raw';
       CREATE HTTP ENDPOINT INGESTOR ingest_events FROM raw_events_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TO raw_events INHERIT ALL PARAMETRIZED BY by_ingest_events SET value = message.value FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
-      CREATE DEDUPLICATOR dedup_events FROM raw_events DEDUPLICATE ON input.value MAX TIME 10m PARAMETRIZED BY by_ingest_events TO deduped_events INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE DEDUPLICATOR dedup_events FROM raw_events DEDUPLICATE ON SCHEMA event INHERIT ALL MAX TIME 10m PARAMETRIZED BY by_ingest_events TO deduped_events INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -2334,7 +2341,7 @@ Feature: Web console Plexus REPL
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE DEDUPLICATOR notification_forwarder FROM notifications
-        DEDUPLICATE ON input.tenant, input.user_id
+        DEDUPLICATE ON SCHEMA notification INHERIT ALL
         MAX TIME 10m
         PARAMETRIZED BY by_reingestor_metrics_source
         TO validated_notifications
@@ -2400,8 +2407,9 @@ Feature: Web console Plexus REPL
         PARAMETRIZED BY by_http_telemetry
         SET site = message.site
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE IF NOT EXISTS SCHEMA quality_gate_key (site STRING, device_id STRING);
       CREATE DEDUPLICATOR quality_gate FROM telemetry_by_site
-        DEDUPLICATE ON input.site, input.device_id
+        DEDUPLICATE ON SCHEMA quality_gate_key INHERIT site, device_id
         MAX TIME 10m
         PARAMETRIZED BY by_http_telemetry
         TO battery_alerts
@@ -2416,8 +2424,9 @@ Feature: Web console Plexus REPL
         PARAMETRIZED BY by_device_repartition
         SET device_id = message.device_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE IF NOT EXISTS SCHEMA anomaly_splitter_key (device_id STRING);
       CREATE DEDUPLICATOR anomaly_splitter FROM telemetry_by_device
-        DEDUPLICATE ON input.device_id
+        DEDUPLICATE ON SCHEMA anomaly_splitter_key INHERIT device_id
         MAX TIME 10m
         PARAMETRIZED BY by_device_repartition
         TO maintenance_alerts
@@ -2477,7 +2486,7 @@ Feature: Web console Plexus REPL
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE DEDUPLICATOR relay_buffer_forwarder FROM notifications
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA notification INHERIT ALL
         MAX TIME 10m
         PARAMETRIZED BY by_relay_buffer_source
         TO forwarded_notifications
@@ -2543,7 +2552,7 @@ Feature: Web console Plexus REPL
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT source_txns_endpoint ON edge PATH '/source';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns FROM source_txns_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING txn_codec TO ss1 INHERIT ALL PARAMETRIZED BY by_source_txns SET value = message.value FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
-      CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.value MAX TIME 10m PARAMETRIZED BY by_source_txns TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON SCHEMA txn INHERIT ALL MAX TIME 10m PARAMETRIZED BY by_source_txns TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     Then selector ".graph-hit-layer" contains "ingestor_txns"
     And selector ".graph-hit-layer" contains "dedup_txns"

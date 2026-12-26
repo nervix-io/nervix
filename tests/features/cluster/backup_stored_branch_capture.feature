@@ -32,9 +32,19 @@ Feature: Admitted capture of stored deduplicator and window checkpoints
     # The quiesced cut archived each window as a final copy while its branch kept running; the STOP
     # publishes the unchanged window once more as its final copy, one generation later.
     And backup archives "running.nvxb" and "stopped.nvxb" have identical deduplicator and window state, each window published once more as the stop's final copy
+    # A hostname belongs to one domain, so the original gives its own up before its copy is
+    # restored beside it.
+    When these Plexus commands are executed on the leader node
+      """
+      DROP INGESTOR payment_source;
+      DROP INGESTOR metric_ingestor;
+      DROP ENDPOINT payment_ingress;
+      DROP ENDPOINT metric_ingress;
+      DROP VHOST edge;
+      """
     Given the restore coordinator uses remote placement in a multi-node cluster
     When the CLI restores "domain {{domain}} --as {{domain}}_copy" from "stopped.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore succeeded, restoring domain "{{domain}}_copy" with 0 resource versions and 21 models
+    Then the CLI restore succeeded, restoring domain "{{domain}}_copy" with 0 resource versions and 22 models
     And the CLI restore reports domain "{{domain}}_copy" as "STOPPED" at start version 1
     When the CLI backs up "domain {{domain}}_copy --timeout 120s" from node "{{leader}}" into "re-export.nvxb" reporting JSON with memory measurements
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}_copy"

@@ -41,10 +41,11 @@ pub(crate) struct ConnectionArgs {
     /// Ceiling for doubled reconnect and recovery delays.
     #[arg(long = client_caps::ClientRetryMaxBackoff::NAME, env = "NERVIX_CLI_RETRY_MAX_BACKOFF", global = true, default_value = humantime::format_duration(client_caps::ClientRetryMaxBackoff::default_value(&())).to_string(), value_parser = nervix_models::parse_duration_text)]
     pub(crate) retry_max_backoff: Duration,
-    /// First wait before a restoration the new session refused is sent again on it.
+    /// First declared retry before a restoration the new session refused, with nothing to
+    /// announce its end, is sent again on it.
     #[arg(long = client_caps::ClientRestorationBackoff::NAME, env = "NERVIX_CLI_RESTORATION_BACKOFF", global = true, default_value = humantime::format_duration(client_caps::ClientRestorationBackoff::default_value(&())).to_string(), value_parser = nervix_models::parse_duration_text)]
     pub(crate) restoration_backoff: Duration,
-    /// Ceiling for doubled restoration waits.
+    /// Ceiling for doubled declared restoration retries.
     #[arg(long = client_caps::ClientRestorationMaxBackoff::NAME, env = "NERVIX_CLI_RESTORATION_MAX_BACKOFF", global = true, default_value = humantime::format_duration(client_caps::ClientRestorationMaxBackoff::default_value(&())).to_string(), value_parser = nervix_models::parse_duration_text)]
     pub(crate) restoration_max_backoff: Duration,
     /// Events retained per subscription.

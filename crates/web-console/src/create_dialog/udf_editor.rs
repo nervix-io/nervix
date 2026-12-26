@@ -13,11 +13,12 @@
 )]
 
 use leptos::prelude::*;
-use nervix_models::{ParseAsType, UdfLanguage};
+use nervix_models::{ScalarKind, UdfLanguage};
 
 use super::{
     CreateSignals, event_target_checked, event_target_textarea_value, event_target_value,
     schema_draft::{CollectionLayer, SchemaTypeDraft},
+    schema_editor::DecimalDigitsFields,
     udf_draft::{UdfArgumentDraft, UdfDraft},
 };
 
@@ -66,25 +67,41 @@ fn UdfTypeEditor(
     class_name: &'static str,
 ) -> impl IntoView {
     let pending = move || signals.progress.get().is_pending();
+    let digits = Signal::derive(move || {
+        signals.udf.with(|draft| match target.of(draft) {
+            Some(ty) => ty.decimal.clone(),
+            None => Default::default(),
+        })
+    });
     view! {
         <fieldset class=format!("create-field-type {class_name}")>
             <legend>"Type"</legend>
             <div class="create-type-options">
-                <For each=move || ParseAsType::scalar_variants().to_vec()
-                    key=|ty| ty.to_string()
-                    children=move |ty| {
-                        let label = ty.to_string();
-                        let selected = ty.clone();
+                <For each=|| ScalarKind::ALL
+                    key=|kind| kind.to_string()
+                    children=move |kind| {
+                        let label = kind.to_string();
                         view! {
                             <button type="button" data-type=label.clone()
-                                class:active=move || target.of(&signals.udf.get()).is_some_and(|draft| draft.scalar.as_ref() == Some(&selected))
+                                class:active=move || target.of(&signals.udf.get()).is_some_and(|draft| draft.scalar == Some(kind))
                                 disabled=pending
-                                on:click=move |_| change_type(signals, target, |draft| draft.scalar = Some(ty.clone()))>
+                                on:click=move |_| change_type(signals, target, |draft| draft.scalar = Some(kind))>
                                 {label.clone()}
                             </button>
                         }
                     } />
             </div>
+            <Show when=move || signals.udf.with(|draft| {
+                target.of(draft).is_some_and(|ty| ty.scalar == Some(ScalarKind::Decimal))
+            }) fallback=|| ()>
+                <DecimalDigitsFields digits=digits pending=Signal::derive(pending)
+                    set_precision=Callback::new(move |value| {
+                        change_type(signals, target, |ty| ty.decimal.precision = value);
+                    })
+                    set_scale=Callback::new(move |value| {
+                        change_type(signals, target, |ty| ty.decimal.scale = value);
+                    }) />
+            </Show>
             <div class="create-type-layers">
                 <span>"Collection layers · inner to outer"</span>
                 <For each=move || {
@@ -297,7 +314,7 @@ pub(super) fn UdfEditor(
 #[cfg(test)]
 mod tests {
     use leptos::prelude::*;
-    use nervix_models::ParseAsType;
+    use nervix_models::ScalarKind;
 
     use super::{TypeTarget, change_type};
     use crate::create_dialog::{CreateSignals, udf_draft::UdfArgumentDraft};
@@ -310,17 +327,21 @@ mod tests {
                 .udf
                 .update(|draft| draft.arguments.push(UdfArgumentDraft::default()));
             change_type(signals, TypeTarget::Argument(0), |ty| {
-                ty.scalar = Some(ParseAsType::I64);
+                ty.scalar = Some(ScalarKind::Decimal);
+                ty.decimal.precision = "40".to_string();
+                ty.decimal.scale = "4".to_string();
             });
             change_type(signals, TypeTarget::Return, |ty| {
-                ty.scalar = Some(ParseAsType::String);
+                ty.scalar = Some(ScalarKind::String);
             });
             change_type(signals, TypeTarget::Argument(1), |ty| {
-                ty.scalar = Some(ParseAsType::Bool);
+                ty.scalar = Some(ScalarKind::Bool);
             });
             let draft = signals.udf.get_untracked();
-            assert_eq!(draft.arguments[0].ty.scalar, Some(ParseAsType::I64));
-            assert_eq!(draft.returns.scalar, Some(ParseAsType::String));
+            assert_eq!(draft.arguments[0].ty.scalar, Some(ScalarKind::Decimal));
+            assert_eq!(draft.arguments[0].ty.decimal.precision, "40");
+            assert_eq!(draft.arguments[0].ty.decimal.scale, "4");
+            assert_eq!(draft.returns.scalar, Some(ScalarKind::String));
             assert_eq!(draft.arguments.len(), 1);
         });
     }

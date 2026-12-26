@@ -1,0 +1,573 @@
+//! The one charge of relay memory each delivery to another node takes, while it holds none of
+//! the class, for everything the delivery keeps until it ends.
+//!
+//! Layer: data plane.
+//!
+//! - **Owns.** The parts of a delivery's charge (its encoded body, the records of its rows and its
+//!   question to the receiver), taking them as one charge while the delivery holds nothing of the
+//!   relay class, giving all of it back to take a larger one when the body outgrows its share, and
+//!   the question every attempt asks in the room the charge kept for it.
+//! - **Depends on.** The execution budgets, the dispatcher's record storage, the batch's Arrow body
+//!   and the interconnect's relay question.
+//! - **Must not know.** Branches, routes, relay units, or what a row carries.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
+)]
+#![cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "every relay delivery to another node takes its one charge here"
+    )
+)]
+
+use error_stack::{Report, ResultExt as _};
+use meticulous::OptionExt as _;
+use nervix_execution::{AdmissionError, Charge, ChargedBytes, DataKind, Reservation};
+use nervix_interconnect::{
+    RelayDelivery, RelayPayload, RelayQuestion, RelayQuestionWrite, Transport, TransportError,
+};
+use nervix_models::{ClusterNodeName, RemoteAckRegistration, RemoteAckTiming};
+use nervix_primitives::time::{Instant, timeout_at};
+
+use super::{
+    relay_boundary::RelayDeliveryChannel,
+    relay_slicing::{EncodedRelayBody, OutboundRelayBody},
+    remote_ack_owner::RemoteDispatchRegistry,
+    remote_dispatch::{PendingRemoteAckDelivery, RemoteDispatchError, RemoteDispatcher},
+};
+use crate::{
+    runtime_ack::AckSet,
+    runtime_schema::{RelayBodyWrite, batch_payload_bytes},
+};
+
+/// The question a delivery asks its receiver, kept across the delivery's attempts in the room its
+/// charge took for it.
+///
+/// Every question of one delivery fits that room: the first one fills it exactly, a later attempt's
+/// question names another position and admission, integers of a fixed width, and a part's question
+/// describes fewer rows than the whole batch's.
+pub(super) struct OutboundQuestion {
+    /// The room, while no written question holds it.
+    room: Option<Reservation>,
+    /// The question written last, which holds the room.
+    asked: Option<RelayQuestion>,
+}
+
+impl OutboundQuestion {
+    fn new(room: Reservation) -> Self {
+        Self {
+            room: Some(room),
+            asked: None,
+        }
+    }
+
+    /// The question `payload` asks along `course`: the one written last when it names the payload's
+    /// position and admission, and otherwise one written into the room the last one held, once the
+    /// room comes back. Asking again with the same position and admission therefore writes nothing,
+    /// and no question waits for memory others can take.
+    pub(super) async fn asked_by(
+        &mut self,
+        transport: &Transport,
+        course: DeliveryCourse<'_>,
+        payload: &RelayPayload,
+    ) -> Result<&RelayQuestion, Report<RemoteDispatchError>> {
+        let sequence = payload.delivery.sequence;
+        let current = matches!(&self.asked, Some(question) if question.asks_for(payload));
+        if !current {
+            if let Some(earlier) = self.asked.take() {
+                // The room comes back once no send holds the last question: at once, unless the
+                // transport is still letting go of bytes of it that it sent.
+                let room = course.room_back(earlier.into_room(), sequence).await?;
+                self.room = Some(room);
+            }
+            // A failed write, or a room that did not come back in time, ended the delivery, which
+            // asks nothing more; the room went back to its class.
+            let room = self
+                .room
+                .take()
+                .ok_or_else(|| Report::new(course.send_failed()))?;
+            let written = transport
+                .relay_question(payload, room)
+                .await
+                .change_context(course.send_failed())?;
+            let failure = match written {
+                RelayQuestionWrite::Asked(question) => {
+                    let asked: &RelayQuestion = self.asked.insert(question);
+                    return Ok(asked);
+                }
+                // A question that describes more rows than this node writes in one message sends
+                // its batch in parts, whose questions the room keeps holding.
+                RelayQuestionWrite::TooLong { room, limit } => {
+                    self.room = Some(room);
+                    Report::new(TransportError::RelayRowDescriptions { limit }).change_context(
+                        RemoteDispatchError::DescriptionLimit {
+                            target: course.node.clone(),
+                            limited_by: transport.node_id().clone(),
+                        },
+                    )
+                }
+                RelayQuestionWrite::Short { room, needed } => {
+                    self.room = Some(room);
+                    let exhausted = AdmissionError::BudgetExhausted {
+                        class: Charge::Data(DataKind::Transfer).as_str(),
+                        requested: needed,
+                    };
+                    Report::new(exhausted).change_context(course.send_failed())
+                }
+            };
+            return Err(failure);
+        }
+        self.asked
+            .as_ref()
+            .ok_or_else(|| Report::new(course.send_failed()))
+    }
+}
+
+/// Where one delivery goes and what bounds it.
+#[derive(Clone, Copy)]
+pub(super) struct DeliveryCourse<'a> {
+    pub(super) node: &'a ClusterNodeName,
+    /// The channel the delivery holds, whose end, or its producer's, ends the delivery.
+    pub(super) channel: RelayDeliveryChannel<'a>,
+    /// The delivery's bound, which its wait for its charge counts towards.
+    pub(super) deadline: Instant,
+    pub(super) timing: RemoteAckTiming,
+}
+
+impl DeliveryCourse<'_> {
+    /// The room `returned` gives back to the delivery at the position of `sequence`, once nothing
+    /// holds the bytes written into it: at once, unless the transport still holds bytes it sent
+    /// from it, which it lets go of as it writes them out or as their exchange or connection ends.
+    /// No other work takes the room meanwhile, so the wait is never one behind work waiting for
+    /// memory. It ends with the delivery's channel or producer, and fails once the delivery's
+    /// bound passes.
+    pub(super) async fn room_back(
+        self,
+        returned: impl std::future::Future<Output = Reservation>,
+        sequence: u64,
+    ) -> Result<Reservation, Report<RemoteDispatchError>> {
+        let waited = nervix_primitives::select! {
+            biased;
+            () = self.channel.cancelled() => None,
+            waited = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds a delivery's wait for its room to come back by the delivery's operation \
+                 ceiling",
+                timeout_at(self.deadline, returned)
+            ) => Some(waited),
+        };
+        match waited {
+            Some(Ok(room)) => Ok(room),
+            Some(Err(_)) => Err(Report::new(RemoteDispatchError::AdmissionTotalTimeout {
+                target: self.node.clone(),
+                timeout: self.timing.remote_relay_total_timeout,
+            })),
+            None => Err(Report::new(RemoteDispatchError::BranchEvicted {
+                target: self.node.clone(),
+                sequence,
+            })),
+        }
+    }
+
+    /// The failure of a send to the delivery's receiver.
+    fn send_failed(self) -> RemoteDispatchError {
+        RemoteDispatchError::Send {
+            target: self.node.clone(),
+        }
+    }
+}
+
+/// What a delivery's payload is, once its body is encoded and its records are stored: the payload
+/// at the channel position `delivery` carrying `body`, whose rows carry `registrations`.
+pub(super) type PayloadOf<'a> = dyn Fn(EncodedRelayBody, Vec<Option<RemoteAckRegistration>>, RelayDelivery) -> RelayPayload
+    + Send
+    + Sync
+    + 'a;
+
+/// The position a delivery's question is counted at before the delivery takes one. A position is
+/// integers of a fixed width, so the question at any position takes as many bytes; this one never
+/// leaves the count.
+const COUNTED_POSITION: RelayDelivery = RelayDelivery {
+    channel_incarnation: [0; 16],
+    sequence: 0,
+};
+
+/// A delivery ready to be sent: its payload, the records of its rows stored in its charge, and the
+/// room its questions are written in.
+pub(super) struct PreparedDelivery {
+    pub(super) payload: RelayPayload,
+    /// The records of the rows, when the delivery reports acknowledgements to their sources.
+    pub(super) records: Option<PendingRemoteAckDelivery>,
+    pub(super) question: OutboundQuestion,
+}
+
+/// How preparing a delivery ended.
+pub(super) enum DeliveryPreparation {
+    Prepared(Box<PreparedDelivery>),
+    /// The delivery's channel or producer ended while it waited for its charge or encoded its
+    /// body. Nothing was stored, and the shares it was handed come back unresolved: whatever ends
+    /// the delivery resolves them.
+    Cancelled {
+        unstored: Vec<AckSet>,
+    },
+    /// The delivery's charge could not be taken or its records not be stored, or its body or its
+    /// question could not be encoded, as `step` says. Nothing was stored, and the shares it was
+    /// handed come back unresolved beside the failure.
+    Failed {
+        unstored: Vec<AckSet>,
+        failure: Report<RemoteDispatchError>,
+        step: PreparationStep,
+    },
+}
+
+/// The step of a delivery's preparation that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreparationStep {
+    /// Taking the delivery's charge, or storing its records in it.
+    Charge,
+    /// Encoding the delivery's body, or measuring its question.
+    Encoding,
+}
+
+/// The sizes of the three parts of a delivery's charge.
+#[derive(Debug, Clone, Copy)]
+struct ChargeParts {
+    body: u64,
+    /// Whether `body` is the estimate encoding starts from rather than what an encoding needed.
+    estimated: bool,
+    records: u64,
+    question: u64,
+}
+
+impl ChargeParts {
+    /// Everything but the body.
+    fn rest(self) -> Option<u64> {
+        self.records.checked_add(self.question)
+    }
+
+    fn total(self) -> Option<u64> {
+        self.body.checked_add(self.rest()?)
+    }
+}
+
+/// A delivery's charge, divided between its parts.
+struct TakenCharge {
+    /// The body's share, `None` when the delivery keeps the body an earlier destination encoded.
+    body: Option<Reservation>,
+    /// The records' share, `None` when the delivery stores no records.
+    records: Option<Reservation>,
+    question: Reservation,
+}
+
+impl TakenCharge {
+    /// Divides `charge`, which holds the records' and the question's shares of `parts` and, unless
+    /// the delivery keeps a body it holds already, the body's share too.
+    fn divide(
+        charge: Reservation,
+        parts: ChargeParts,
+        with_body: bool,
+    ) -> Result<Self, Report<RemoteDispatchError>> {
+        let (body, rest) = if with_body {
+            let (body, rest) = charge
+                .split(parts.body)
+                .change_context(RemoteDispatchError::CorrelationMemory)?;
+            (Some(body), rest)
+        } else {
+            (None, charge)
+        };
+        let (records, question) = rest
+            .split(parts.records)
+            .change_context(RemoteDispatchError::CorrelationMemory)?;
+        Ok(Self {
+            body,
+            records: (parts.records > 0).then_some(records),
+            question,
+        })
+    }
+}
+
+impl RemoteDispatcher {
+    /// Takes the one charge the delivery of `outbound`'s rows along `course` needs, while the
+    /// delivery holds none of the relay class, and divides it: the encoded body, which `outbound`
+    /// keeps for the rows' next destination, the records of `acks`, the shares the delivery reports
+    /// to their sources, and the room the delivery's questions are written in. No step after the
+    /// charge waits for relay memory, so a delivery its receiver holds back asks again without
+    /// waiting, and so does a delivery asked for in parts. The delivery takes its channel position
+    /// last, after every wait, so a delivery that ends before it is sent leaves the channel's
+    /// sequence as it found it.
+    ///
+    /// A body `outbound` already holds for an earlier destination is kept only while this
+    /// destination's records and question find room at once: otherwise `outbound` gives it back
+    /// before the delivery waits, and the delivery encodes it again in its own charge. A body that
+    /// outgrows its share gives everything back as well, before anything is stored, and the
+    /// delivery waits for a charge with room for all of it. The wait for the charge ends with the
+    /// delivery's channel or producer and fails once the delivery's bound passes, and a charge
+    /// larger than the whole class is refused at once.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the delivery's owner supplies how the encoded body, the \
+                                   records and the channel position become its relay payload; \
+                                   it builds that value and waits for nothing")
+    )]
+    pub(super) async fn prepare_delivery(
+        &self,
+        course: DeliveryCourse<'_>,
+        outbound: &mut OutboundRelayBody<'_>,
+        acks: Option<Vec<AckSet>>,
+        payload_of: &PayloadOf<'_>,
+    ) -> DeliveryPreparation {
+        let rows = outbound.rows().batch().num_rows();
+        let shares = acks.unwrap_or_default();
+        let records = match RemoteDispatchRegistry::record_storage_bytes(course.node, &shares) {
+            Ok(records) => records.unwrap_or(0),
+            Err(failure) => {
+                return DeliveryPreparation::Failed {
+                    unstored: shares,
+                    failure,
+                    step: PreparationStep::Charge,
+                };
+            }
+        };
+        let reports = !shares.is_empty();
+        let question = match self.question_len(outbound, &shares, rows, payload_of).await {
+            Ok(question) => question,
+            Err(failure) => {
+                return DeliveryPreparation::Failed {
+                    unstored: shares,
+                    failure: failure.change_context(RemoteDispatchError::Send {
+                        target: course.node.clone(),
+                    }),
+                    step: PreparationStep::Encoding,
+                };
+            }
+        };
+        let mut parts = ChargeParts {
+            body: outbound.estimate(course.channel.executor()),
+            estimated: true,
+            records,
+            question,
+        };
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let charge = match self
+                .take_charge(course, outbound, &mut parts, &shares)
+                .await
+            {
+                Ok(Some(charge)) => charge,
+                Ok(None) => return DeliveryPreparation::Cancelled { unstored: shares },
+                Err(failure) => {
+                    return DeliveryPreparation::Failed {
+                        unstored: shares,
+                        failure,
+                        step: PreparationStep::Charge,
+                    };
+                }
+            };
+            let TakenCharge {
+                body,
+                records,
+                question,
+            } = charge;
+            if let Some(room) = body {
+                let encoding = outbound.encode_within(self, course.channel.executor(), room);
+                match course.channel.while_producer_lives(encoding).await {
+                    None => return DeliveryPreparation::Cancelled { unstored: shares },
+                    Some(Ok(RelayBodyWrite::Written { body, room })) => outbound.keep(body, room),
+                    Some(Ok(RelayBodyWrite::Short { needed })) => {
+                        // Nothing is stored yet, so the delivery gives back the rest of its charge
+                        // and waits, holding nothing, for a charge its whole body fits.
+                        drop((records, question));
+                        parts.body = needed;
+                        parts.estimated = false;
+                        continue;
+                    }
+                    Some(Err(error)) => {
+                        return DeliveryPreparation::Failed {
+                            unstored: shares,
+                            failure: error.change_context(RemoteDispatchError::Send {
+                                target: course.node.clone(),
+                            }),
+                            step: PreparationStep::Encoding,
+                        };
+                    }
+                }
+            }
+            let body = outbound
+                .held()
+                .verified("the body was encoded above or kept from an earlier destination");
+            let registrations = match records {
+                None => vec![None; rows],
+                Some(room) => {
+                    let stored = self.registry.store_charged_acks(
+                        course.node.clone(),
+                        shares,
+                        room,
+                        course.timing,
+                    );
+                    match stored {
+                        Ok(ids) => ids
+                            .into_iter()
+                            .map(|id| id.map(|id| self.registration(id)))
+                            .collect(),
+                        Err(failure) => {
+                            return DeliveryPreparation::Failed {
+                                unstored: Vec::new(),
+                                failure,
+                                step: PreparationStep::Charge,
+                            };
+                        }
+                    }
+                }
+            };
+            let records = reports.then(|| {
+                PendingRemoteAckDelivery::new(self.registry.clone(), registrations.clone())
+            });
+            let delivery = course.channel.slot.next_delivery_with_policy(course.timing);
+            return DeliveryPreparation::Prepared(Box::new(PreparedDelivery {
+                payload: payload_of(body, registrations, delivery),
+                records,
+                question: OutboundQuestion::new(question),
+            }));
+        }
+    }
+
+    /// The room the questions of `outbound`'s delivery take: the bytes of one about its `rows` rows,
+    /// with registrations of the rows `shares` covers and an admission, counted before any of them
+    /// exists, and no more than this node writes in one message. Registrations and positions are
+    /// integers of a fixed width, so the ones this node hands out later take exactly as many bytes
+    /// as the ones counted here, and so does the body's length.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the delivery's owner supplies how a body, records and a \
+                                   channel position become its relay payload; it builds the \
+                                   value whose question is counted and waits for nothing")
+    )]
+    async fn question_len(
+        &self,
+        outbound: &OutboundRelayBody<'_>,
+        shares: &[AckSet],
+        rows: usize,
+        payload_of: &PayloadOf<'_>,
+    ) -> Result<u64, Report<TransportError>> {
+        let counted = self.registration(0);
+        let registrations = if shares.is_empty() {
+            vec![None; rows]
+        } else {
+            shares
+                .iter()
+                .map(|acks| (!acks.is_empty()).then(|| counted.clone()))
+                .collect()
+        };
+        let nothing = self.executor().charge_nothing(DataKind::Transfer);
+        let body = EncodedRelayBody {
+            batch_ipc: ChargedBytes::from_owned(Vec::new(), nothing),
+            decoded_bytes: batch_payload_bytes(outbound.rows().batch()),
+        };
+        let mut payload = payload_of(body, registrations, COUNTED_POSITION);
+        payload.admission = Some(counted);
+        let len = self.interconnect.relay_question_len(&payload).await?;
+        // A question longer than this node writes in one message is never written whole: its batch
+        // goes in parts, each described by a question no longer than that, so no question of the
+        // delivery needs more room.
+        let limit = self.executor().limits().relay_encoded_bytes.as_u64();
+        Ok(len.min(limit))
+    }
+
+    /// Takes the charge `parts` make up, while the delivery holds none of the relay class, and
+    /// divides it. A body `outbound` holds already needs no share as long as the rest finds room at
+    /// once beside it; otherwise `outbound` gives it back and the charge takes room for it too.
+    /// `None` when the delivery's channel or producer ended first.
+    async fn take_charge(
+        &self,
+        course: DeliveryCourse<'_>,
+        outbound: &mut OutboundRelayBody<'_>,
+        parts: &mut ChargeParts,
+        shares: &[AckSet],
+    ) -> Result<Option<TakenCharge>, Report<RemoteDispatchError>> {
+        let executor = course.channel.executor();
+        let rest = parts
+            .rest()
+            .ok_or_else(|| Report::new(RemoteDispatchError::CorrelationMemory))?;
+        if outbound.held().is_some() {
+            // The body the rows' last destination encoded is an extra this destination keeps only
+            // while the rest of its charge finds room at once, so a delivery never waits holding it.
+            match executor.try_reserve(DataKind::Transfer, rest) {
+                Ok(charge) => return TakenCharge::divide(charge, *parts, false).map(Some),
+                Err(_) => outbound.give_back(),
+            }
+        }
+        // An estimate larger than what transfer work leaves beside the rest of the charge belongs
+        // to a body that may well need less: its encoding reports what it needs if it does need
+        // more, and only a need transfer work can never hold is refused.
+        if parts.estimated {
+            let capacity = executor
+                .data_limits()
+                .ceiling(DataKind::Transfer)
+                .assured("Data and the Transfer Extra add up to a byte count");
+            if let Some(left) = capacity.checked_sub(rest) {
+                parts.body = parts.body.min(left);
+            }
+        }
+        if shares.iter().any(|acks| !acks.is_empty()) {
+            self.fault_injection
+                .fill_transfer_room_before_record_storage_if_armed(self.local_node_id(), executor);
+        }
+        let total = parts
+            .total()
+            .ok_or_else(|| Report::new(RemoteDispatchError::CorrelationMemory))?;
+        let reserve = executor.reserve(DataKind::Transfer, total);
+        let reserved = nervix_primitives::select! {
+            biased;
+            () = course.channel.cancelled() => return Ok(None),
+            reserved = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds a delivery's wait for its charge by the delivery's operation ceiling",
+                timeout_at(course.deadline, reserve)
+            ) => reserved,
+        };
+        let charge = match reserved {
+            Ok(charge) => charge.change_context(RemoteDispatchError::CorrelationMemory)?,
+            Err(_) => {
+                // Transfer work had no room for the charge within the delivery's bound.
+                let exhausted = AdmissionError::BudgetExhausted {
+                    class: Charge::Data(DataKind::Transfer).as_str(),
+                    requested: total,
+                };
+                return Err(Report::new(exhausted).change_context(
+                    RemoteDispatchError::AdmissionTotalTimeout {
+                        target: course.node.clone(),
+                        timeout: course.timing.remote_relay_total_timeout,
+                    },
+                ));
+            }
+        };
+        TakenCharge::divide(charge, *parts, true).map(Some)
+    }
+}
+
+#[cfg(test)]
+impl RemoteDispatcher {
+    /// The room of the question a delivery of `payload`, a payload its caller built whole, asks,
+    /// taken at once from an idle Data total, for a test that delivers such a payload itself.
+    pub(super) async fn question_room_for(&self, payload: &RelayPayload) -> OutboundQuestion {
+        let mut counted = payload.clone();
+        counted.admission = Some(self.registration(0));
+        let len = self
+            .interconnect
+            .relay_question_len(&counted)
+            .await
+            .expect("the fixture's question is counted");
+        let room = self
+            .executor()
+            .try_reserve(DataKind::Transfer, len)
+            .expect("an idle Data total takes the fixture's question");
+        OutboundQuestion::new(room)
+    }
+}
+
+#[cfg(test)]
+#[path = "relay_delivery_charge_tests.rs"]
+pub(super) mod tests;

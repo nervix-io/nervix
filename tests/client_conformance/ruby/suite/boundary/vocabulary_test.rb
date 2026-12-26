@@ -14,6 +14,16 @@ module RubySuite
           NX::InspectionRejection::NOT_READY => 7,
           NX::InspectionRejection::DEADLINE => 8,
           NX::InspectionRejection::REPLY_TOO_LARGE => 9,
+          NX::InspectionRejection::UNKNOWN_TABLE => 10,
+          NX::InspectionRejection::UNKNOWN_COLUMN => 11,
+          NX::InspectionRejection::INVALID_CONDITION => 12,
+        },
+        NX::InspectionColumnScope => {
+          NX::InspectionColumnScope::PARTITION => 1,
+          NX::InspectionColumnScope::BRANCH => 2,
+          NX::InspectionColumnScope::STATE => 3,
+          NX::InspectionColumnScope::ORDERING_KEY => 4,
+          NX::InspectionColumnScope::CORRELATION_KEY => 5,
         },
         NX::InspectionStage => {
           NX::InspectionStage::LIVE => 1,
@@ -58,6 +68,27 @@ module RubySuite
           NX::StopCutReason::NOT_SAVED_YET => 2,
           NX::StopCutReason::SESSION_ENDED => 3,
         },
+        NX::StateChangeOperation => {
+          NX::StateChangeOperation::DELETE => 1,
+          NX::StateChangeOperation::UPDATE => 2,
+        },
+        NX::PartitionChangeOutcome => {
+          NX::PartitionChangeOutcome::APPLIED => 1,
+          NX::PartitionChangeOutcome::CANCELLED => 2,
+          NX::PartitionChangeOutcome::FAILED => 3,
+        },
+        NX::StateChangeCancellation => {
+          NX::StateChangeCancellation::REQUESTED => 1,
+          NX::StateChangeCancellation::LIMIT_PASSED => 2,
+          NX::StateChangeCancellation::TARGET_CHANGED => 3,
+        },
+        NX::StateChangeFailure => {
+          NX::StateChangeFailure::CONDITION_FAILED => 1,
+          NX::StateChangeFailure::ROWS_TOO_LARGE => 2,
+          NX::StateChangeFailure::INTERRUPTED => 3,
+          NX::StateChangeFailure::REFUSED => 4,
+          NX::StateChangeFailure::ASSIGNMENT_FAILED => 5,
+        },
         NX::FailureKind => {
           NX::FailureKind::INVALID_ARGUMENT => 1,
           NX::FailureKind::CONNECT => 2,
@@ -72,6 +103,7 @@ module RubySuite
           NX::FailureKind::CLOSED => 11,
           NX::FailureKind::INTERRUPTED => 12,
           NX::FailureKind::REOPEN_REQUIRED => 13,
+          NX::FailureKind::FATAL => 14,
         },
         NX::Disposition => {
           NX::Disposition::COMPLETED => 1,
@@ -114,6 +146,12 @@ module RubySuite
           NX::RestorationCause::REJECTED => 6,
           NX::RestorationCause::FAILED => 7,
         },
+        NX::RestorationWait => {
+          NX::RestorationWait::ANNOUNCEMENT => 1,
+          NX::RestorationWait::TRANSACTION_END => 2,
+          NX::RestorationWait::REQUEST_ANSWERED => 3,
+          NX::RestorationWait::RETRY => 4,
+        },
         NX::CellState => {
           NX::CellState::VALUE => 1,
           NX::CellState::NULL => 2,
@@ -137,6 +175,7 @@ module RubySuite
           NX::FieldType::FIXED_LIST => 15,
           NX::FieldType::LIST => 16,
           NX::FieldType::DURATION => 17,
+          NX::FieldType::DECIMAL => 18,
         },
         NX::Part => {
           NX::Part::ROWS => 1,
@@ -217,7 +256,7 @@ module RubySuite
         NX::SubmissionResult => {
           NX::SubmissionResult::NOT_ADMITTED => 1,
           NX::SubmissionResult::COMPLETED => 2,
-          NX::SubmissionResult::PROCESSING_FAILED => 3,
+          NX::SubmissionResult::ROW_OUTCOMES => 3,
           NX::SubmissionResult::OUTCOME_UNKNOWN => 4,
         },
         NX::SubmissionRefusal => {
@@ -238,12 +277,12 @@ module RubySuite
           NX::BatchDefect::TOO_LARGE => 7,
           NX::BatchDefect::INVALID_DATA => 8,
         },
-        NX::ProcessingFailure => {
-          NX::ProcessingFailure::ACK_TIMED_OUT => 1,
-          NX::ProcessingFailure::REJECTED => 2,
+        NX::SubmissionRowResult => {
+          NX::SubmissionRowResult::ACK_TIMED_OUT => 1,
+          NX::SubmissionRowResult::REJECTED => 2,
+          NX::SubmissionRowResult::INTERRUPTED => 3,
         },
         NX::Uncertainty => {
-          NX::Uncertainty::INTERRUPTED => 1,
           NX::Uncertainty::OWNER_LOST => 2,
           NX::Uncertainty::SESSION_LOST => 3,
         },
@@ -289,6 +328,7 @@ module RubySuite
         NX::ClosedError,
         NX::ConsumerInterruptedError,
         NX::ReopenRequiredError,
+        NX::FatalError,
       ]
       classes.each { |klass| assert_operator klass, :<, NX::ClientError }
     end

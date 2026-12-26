@@ -6,7 +6,7 @@
 //!   payload per line, for every other codec, a line longer than the read buffer counted in the
 //!   node's total while it is held; the lookup's record batch and key index; and naming where
 //!   in the file each entry came from.
-//! - **Depends on.** The resource store's content paths, the shared payload decoding, the compiled
+//! - **Depends on.** The resource store's content reader, the shared payload decoding, the compiled
 //!   codec, the bounded executor and the byte-class kernels.
 //! - **Must not know.** Plexus parsing, registry validation, placement, or the graph nodes that
 //!   call the lookup.
@@ -27,7 +27,6 @@ use std::{
     fmt,
     io::{self, SeekFrom},
     ops::RangeInclusive,
-    path::Path,
 };
 
 use bytes::Bytes;
@@ -35,22 +34,23 @@ use error_stack::ResultExt as _;
 use nervix_execution::{AdmissionError, DataKind, Executor, Reservation};
 use nervix_jaq::JaqStreamingFormat;
 use nervix_simd_kernels::ByteClass;
-use tokio::{
-    fs::File,
-    io::{AsyncReadExt as _, AsyncSeekExt as _},
-};
 
 use super::{
     ingest_decoding::{SourcedDecodeFailure, stopped_decoding, unfold_whole_payload},
     *,
 };
-use crate::runtime_schema::{
-    ChargedSet, CodecError, CompiledCodec, JsonDecoder, PayloadDecoding, PayloadSource,
-    PieceHistory, RuntimeRecordBatch, RuntimeRecordBatchBuilder, SetEnd, SetLimit, SourcedStop,
-    UnfoldPosition,
+use crate::{
+    node_files::NodeFileReader,
+    resource::ResourceContentFile,
+    runtime_schema::{
+        ChargedSet, CodecError, CompiledCodec, JsonDecoder, PayloadDecoding, PayloadSource,
+        PieceHistory, RuntimeRecordBatch, RuntimeRecordBatchBuilder, SetEnd, SetLimit, SourcedStop,
+        UnfoldPosition,
+    },
 };
 
 pub(in crate::runtime) type LookupRuntimeResult<T> = Result<T, Report<LookupRuntimeError>>;
+type LookupFileReader = NodeFileReader<tokio::fs::File>;
 
 /// Where in a lookup's resource file an entry came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,26 +147,26 @@ impl Runtime {
         let Some(resource_store) = self.inner.resource_store.load_full() else {
             return Err(Report::new(LookupRuntimeError::ResourceStoreUnavailable));
         };
-        let path = resource_store
-            .resolve_content_path(&lookup.resource, &lookup.path)
+        let content = resource_store
+            .resolve_content_file(&lookup.resource, &lookup.path)
             .change_context(LookupRuntimeError::ResolveContentPath {
                 domain: domain.clone(),
                 lookup: lookup.name.clone(),
                 resource: lookup.resource.identifier.clone(),
                 path: lookup.path.clone(),
             })?;
-        let file = File::open(&path).await.map_err(|source| {
+        let file = content.open_async().await.map_err(|source| {
             Report::new(source).change_context(LookupRuntimeError::OpenFile {
                 domain: domain.clone(),
                 lookup: lookup.name.clone(),
-                path: path.clone(),
+                path: content.path().to_path_buf(),
             })
         })?;
         let executor = self.executor();
         let reading = LookupFileReading {
             executor,
             lookup: &lookup.name,
-            path: &path,
+            content: &content,
             codec: &codec,
             set_messages: self.inner.data_plane.ingest_group_max_rows().arch_into(),
             chunk_bytes: executor.limits().bulk_chunk_bytes.as_u64().arch_into(),
@@ -201,7 +201,7 @@ impl Runtime {
 struct LookupFileReading<'r> {
     executor: &'r Executor,
     lookup: &'r LookupName,
-    path: &'r Path,
+    content: &'r ResourceContentFile,
     codec: &'r Arc<CompiledCodec>,
     /// The most messages one job of a value-by-value read produces before they join the batch, the
     /// bound an ingest group closes at.
@@ -247,13 +247,13 @@ struct ValueStart {
 
 /// A lookup file read piece by piece from `base` on, as one payload for the shared decoding.
 struct FilePieces {
-    file: File,
+    file: LookupFileReader,
     base: u64,
 }
 
 impl FilePieces {
-    async fn open(path: &Path, base: u64) -> io::Result<Self> {
-        let file = File::open(path).await?;
+    async fn open(content: &ResourceContentFile, base: u64) -> io::Result<Self> {
+        let file = content.open_async().await?;
         Ok(Self { file, base })
     }
 }
@@ -298,7 +298,7 @@ enum NextLine<'b> {
 /// The buffer is the one memory this reader holds outside its class, and its size is fixed: a
 /// line longer than it is handed back by where it starts, for its caller to read counted.
 struct LookupLines {
-    file: File,
+    file: LookupFileReader,
     buffer: Vec<u8>,
     capacity: usize,
     /// Where the next line starts in the buffer.
@@ -312,7 +312,7 @@ struct LookupLines {
 }
 
 impl LookupLines {
-    fn new(file: File, capacity: usize) -> Self {
+    fn new(file: LookupFileReader, capacity: usize) -> Self {
         Self {
             file,
             buffer: Vec::with_capacity(capacity),
@@ -451,7 +451,7 @@ impl LookupFileReading<'_> {
     /// in sets through the shared decoding.
     async fn read_values(
         &self,
-        file: File,
+        file: LookupFileReader,
         format: JaqStreamingFormat,
     ) -> LookupRuntimeResult<DecodedEntries> {
         let metadata = file
@@ -502,19 +502,15 @@ impl LookupFileReading<'_> {
                 Ok(charged) => charged,
                 Err(SourcedStop::Source(error)) => return Err(self.read_failed(error)),
                 Err(SourcedStop::Decoding(stopped)) => {
-                    let report = match stopped_decoding(self.codec, stopped) {
-                        Ok(report) => report,
-                        Err(refusal) => {
-                            return Err(refusal.change_context(LookupRuntimeError::NotAdmitted {
-                                lookup: self.lookup.clone(),
-                                place: LookupFilePlace::Value {
-                                    position: start.position,
-                                    line: None,
-                                },
-                            }));
-                        }
-                    };
-                    return Err(self.value_failed(&values, report, start.position).await);
+                    return Err(stopped_decoding(stopped).change_context(
+                        LookupRuntimeError::NotAdmitted {
+                            lookup: self.lookup.clone(),
+                            place: LookupFilePlace::Value {
+                                position: start.position,
+                                line: None,
+                            },
+                        },
+                    ));
                 }
             };
             // Each row remembers the value it came from; the rows of messages that were not
@@ -558,7 +554,7 @@ impl LookupFileReading<'_> {
 
     /// Reads every line of a file whose codec reads a payload whole, each non-blank line one
     /// payload.
-    async fn read_lines(&self, file: File) -> LookupRuntimeResult<DecodedEntries> {
+    async fn read_lines(&self, file: LookupFileReader) -> LookupRuntimeResult<DecodedEntries> {
         let schema = self.codec.schema();
         // The whole file is one batch, so it is decoded into one set of Arrow columns rather than
         // one batch per line. Blank lines are skipped and a JAQ-backed codec may unfold one line
@@ -690,7 +686,7 @@ impl LookupFileReading<'_> {
         // its charge go first: nothing waits for room while it holds part of the class.
         drop(bytes);
         drop(charge);
-        let mut source = FilePieces::open(self.path, start)
+        let mut source = FilePieces::open(self.content, start)
             .await
             .map_err(|error| self.read_failed(error))?;
         let unfolded =
@@ -731,7 +727,11 @@ impl LookupFileReading<'_> {
 
     async fn read_long_line_counted(&self, start: u64) -> Result<LongLine, LongLineFailure> {
         let chunk: u64 = self.chunk_bytes.arch_into();
-        let mut file = File::open(self.path).await.map_err(LongLineFailure::Read)?;
+        let mut file = self
+            .content
+            .open_async()
+            .await
+            .map_err(LongLineFailure::Read)?;
         let held = super::state_memory::line(self.executor);
         let mut needed = chunk;
         'admission: loop {
@@ -902,7 +902,7 @@ impl LookupFileReading<'_> {
     /// The line, numbered from one, of the first byte of the file at or after `offset` that is not
     /// blank, or none when only blank bytes follow it.
     async fn line_at_first_text(&self, offset: u64) -> io::Result<Option<usize>> {
-        let mut file = File::open(self.path).await?;
+        let mut file = self.content.open_async().await?;
         let mut buffer = vec![0_u8; self.chunk_bytes];
         let mut buffer_offset = 0_u64;
         let mut line_ends = 0_usize;
@@ -977,7 +977,7 @@ impl LookupFileReading<'_> {
         let decoding = PayloadDecoding::new(self.codec, rest.arch_into(), PieceHistory::default())
             .change_context_lazy(|| self.value_decode_failed(job.position))?;
         let mut decoding = Some(decoding);
-        let mut source = FilePieces::open(self.path, job.offset)
+        let mut source = FilePieces::open(self.content, job.offset)
             .await
             .map_err(|error| self.read_failed(error))?;
         loop {
@@ -999,20 +999,15 @@ impl LookupFileReading<'_> {
                 Ok(charged) => charged,
                 Err(SourcedStop::Source(error)) => return Err(self.read_failed(error)),
                 Err(SourcedStop::Decoding(stopped)) => {
-                    return match stopped_decoding(self.codec, stopped) {
-                        Ok(report) => {
-                            Err(report.change_context(self.value_decode_failed(position)))
-                        }
-                        Err(refusal) => {
-                            Err(refusal.change_context(LookupRuntimeError::NotAdmitted {
-                                lookup: self.lookup.clone(),
-                                place: LookupFilePlace::Value {
-                                    position,
-                                    line: None,
-                                },
-                            }))
-                        }
-                    };
+                    return Err(stopped_decoding(stopped).change_context(
+                        LookupRuntimeError::NotAdmitted {
+                            lookup: self.lookup.clone(),
+                            place: LookupFilePlace::Value {
+                                position,
+                                line: None,
+                            },
+                        },
+                    ));
                 }
             };
             // The values before the one sought are read only to find where it starts.
@@ -1092,7 +1087,7 @@ impl LookupFileReading<'_> {
     fn read_failed(&self, error: io::Error) -> Report<LookupRuntimeError> {
         Report::new(error).change_context(LookupRuntimeError::ReadFile {
             lookup: self.lookup.clone(),
-            path: self.path.to_path_buf(),
+            path: self.content.path().to_path_buf(),
         })
     }
 }

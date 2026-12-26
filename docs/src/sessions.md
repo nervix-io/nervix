@@ -40,9 +40,9 @@ Current session behavior:
   as sensitive relay fields
 - subscriptions are read-only views; only an optional `WHERE` predicate is supported, and a
   selected record is delivered without construction or transformation
-- the predicate is an ordinary `BOOL` expression, including membership, range, and null-safe
-  equality tests such as `input.status IN ('open', 'held')`; it selects a record only where it is
-  true, so a null predicate, such as `IN` over a null field, does not select it
+- the predicate is an ordinary `BOOL` expression and selects a record where it is true.
+  `input.region = input.home_region` selects a record with both regions missing.
+  `input.status IN ('open', 'held', NULL)` includes records with a missing status
 - bare fields, `message.<field>`, and `input.<field>` all read the subscribed relay record; the
   compiler rejects `output`, `branch`, and `relay_state` scopes when the subscription is created
 - subscription syntax does not accept `INHERIT`, `SET`, `VALUES`, `INVOKE`, or other side effects
@@ -81,7 +81,8 @@ new generation, so a frame about an earlier generation is never taken for a late
 subscription belongs to the session that created it and moves through one lifecycle:
 
 - **Creating.** The server validates the statement, makes the node's interest in the relay visible
-  to every live node, and attaches to the relay. A refusal at any step leaves nothing behind: no
+  to every node that may own the relay, a node that has just crashed included until the cluster
+  finds it unavailable, and attaches to the relay. A refusal at any step leaves nothing behind: no
   interest, no attachment, and the name remains free. Reopening after the last subscription closed
   waits for the renewed interest to become visible; an advertisement from before that closure does
   not establish readiness.
@@ -122,9 +123,12 @@ Subscriptions are live views. They do not replay rows, keep durable offsets, or 
 once. A session is told of the rows it lost where the server knows of them: a `DROPPING`
 subscription reports the rows it discarded, and rows a filter could not evaluate, rows of a batch
 whose domain time could not be read, and every selected row of a batch the encoder could not fit
-into a frame are reported as skipped. Rows in transit can also be lost without a report while
-relay ownership moves between nodes or a node-to-node delivery fails. [Row
-Subscriptions](./client-session-protocol.md#row-subscriptions) lists every gap and whether it is
+into a frame are reported as skipped. A node the session is attached to that falls silent, frozen or
+overloaded, keeps its subscriptions and receives the rows of that time afterwards, unless it stays
+silent for `NODE_UNAVAILABILITY_TIMEOUT`, 10 seconds by default. The relay waits for it meanwhile, so
+its other readers wait too. Rows sent after that are lost to the subscription without a report, as
+rows in transit can be while relay ownership moves between nodes or a node-to-node delivery fails.
+[Row Subscriptions](./client-session-protocol.md#row-subscriptions) lists every gap and whether it is
 reported.
 
 Typed Row subscription frames carry a `BYTES` field as raw octets in a `BytesCell`; clients read
@@ -135,6 +139,13 @@ A `DURATION` field travels in a `DurationCell` as a signed count of nanoseconds,
 reads as a 64-bit integer. Text views, the CLI and the web console write it in its literal form,
 such as `"1h 30m"`. A subscription binds a `DURATION` branch key field with a duration literal
 written as in an expression, `WHERE (window = 5m)`; a quoted string or a number does not bind one.
+
+A `DECIMAL` field travels in a `DecimalCell` as its unscaled integer, 16 bytes up to 38 digits and 32
+above, and its field's type names the precision and scale it is read under. A JSON subscription row
+writes the decimal as an unquoted number with every digit of its scale, such as `19.90`. In a
+subscription predicate, `price = PARSE::<DECIMAL<10, 2>>('19.9')` compares the field with the exact
+decimal 19.90. To name one branch of a decimal key, use the key's text in
+`DESCRIBE RELAY … WHERE (price = '19.9')`.
 
 Persistent administrative commands carry a stable execution reference. The cluster binds that
 reference to the authenticated owner, selected domain, and semantic command, continues admitted
@@ -247,7 +258,9 @@ exposes it as `Client::open_ingestor`; see [Client Library](client-library.md#pr
   memory, and no node refuses a producer for lack of memory.
 - Before sending a batch, a client asks for credit for its bytes. The serving node, and the node
   the producer is forwarded to, each reserve those bytes in their `intake` memory pool and then
-  grant the credit; while memory is short, the credit waits and the producer slows down. An idle
+  grant the credit; while memory is short, the credit waits and the producer slows down. Each
+  node's reservation shows in its held memory, in the `ingest` line and the total, until the batch
+  that used the credit has its outcome or the producer gives the credit back unused. An idle
   producer holds no memory.
 - A credit request and a submitted batch are handed on without the session's receive loop waiting
   on them, so commands, subscriptions, domain clock frames, and every other request keep moving
@@ -271,7 +284,9 @@ exposes it as `Client::open_ingestor`; see [Client Library](client-library.md#pr
 - When the session ends, its producers detach. Admitted batches continue through the graph with
   nobody left to answer them, so a client reports them as of unknown outcome. The Rust client keeps
   the producer handle and restores a fresh attachment if the domain generation and endpoint
-  contract still match; it does not resend those uncertain batches.
+  contract still match; it does not resend those uncertain batches. A batch the server holds nothing
+  of, because it was never sent or was refused as its producer's attachment ended, stays with the
+  handle: the client reopens the session for it and sends it on the fresh attachment.
 
 ## Emitter consumers
 
@@ -280,7 +295,8 @@ exact output fields, including order, optionality, and sensitivity. Its window m
 maximum-sized Arrow delivery. A session holds at most 32 consumers and 32 MiB of consumer windows
 by default. No node refuses a consumer for lack of memory. Each batch the emitter's node prepares
 for a consumer is charged to its `bulk` memory pool until the application acknowledges or rejects
-it, and while the pool is full the emitter waits, which holds back the graph feeding it. No
+it, and while the pool is full the emitter waits, which holds back the graph feeding it. Until then
+the prepared batch counts once in that node's held memory, in the `emitters` line and the total. No
 consumer reserves anything when it opens, and no open waits for memory. When the emitter runs on
 another node than the session's, the session's node asks that node for one delivery at a time, the
 next as soon as the application takes the last one, so it holds at most one delivery the
@@ -549,14 +565,24 @@ The Protocol](./client-session-protocol.md#transactions-over-the-protocol).
 
 A materialized relay inspection returns the typed `CommandOutcome.state` envelope beside its text
 or JSON message, as every `SHOW ... STATE` statement and `DESCRIBE LICENSE` do. Clients read
-verified Row frames using their section schemas; sensitive cells use the subscription redaction
-policy. Bounded pages carry complete counts and an opaque continuation. A changed generation,
-source lifetime, committed control revision or captured row set refuses a resume as stale. See
+verified Row frames under the columns the reply declares; sensitive cells use the subscription
+redaction policy. A reply is bounded. One that has not come to the end of its read carries an opaque
+continuation, also when it holds few rows or none, so a client goes on until a reply carries none.
+The state may change between two replies. See
 [Inspect Materialized State](./relay.md#inspect-materialized-state) for clause order,
+[Continuations](./state-inspection.md#continuations) for what ends one,
 [State Inspection](./state-inspection.md) for how a read is answered and
 [the protocol](./client-session-protocol.md#state-inspection-envelope) for wire ownership and reply
 bounds. A WASM processor state read returns the same envelope with typed guest-state facts per
 unit; see [WASM State And Recovery](./wasm-state.md#observability).
+
+`DELETE ... STATE` and `UPDATE ... STATE` return the typed `CommandOutcome.state_change` report: what
+the statement changed in each partition and the branches it could not change. A session that ends
+while the statement runs cancels it, as `CANCEL AFTER` and Ctrl-C do, and what it changed by then
+stays changed. The client sends a `DELETE` again on its next session, and leaves an `UPDATE` to its
+caller, because running one twice could correct a row twice. See
+[Changing State](./state-inspection.md#changing-state) and [State Change
+Report](./client-session-protocol.md#state-change-report).
 
 ## Listener Lifetimes
 

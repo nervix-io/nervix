@@ -37,8 +37,8 @@ owns:
 - secure random values;
 - password derivation, PBKDF2-HMAC-SHA-512;
 - key derivation, NIST SP 800-108 counter mode with HMAC-SHA-256;
-- authenticated encryption, AES-256-GCM, with nonces that never repeat under one key and the
-  invocation and length limits of NIST SP 800-38D;
+- authenticated encryption, AES-256-GCM, with nonces that never repeat under one key or that the
+  module generates for each invocation, and the invocation and length limits of NIST SP 800-38D;
 - key wrapping, AES-256 KW of NIST SP 800-38F (RFC 3394), for 256-bit data keys;
 - keyed lookup tags, full-width HMAC-SHA-256;
 - fixed-width secrets, held in one heap cell, compared in constant time and cleared when dropped;
@@ -52,7 +52,9 @@ algorithm identities: exact names, IANA identifiers, alias membership and bounde
 selections. Models, settings and the browser console share those typed identities without a
 native TLS or runtime dependency. `nervix-tls`, in `crates/tls`, is the engine that publishes a
 node's committed outward algorithm pair and caches the connection configurations new connections
-capture; it takes every provider from `nervix-crypto`.
+capture; it takes every provider from `nervix-crypto`. It also reads the PEM text of TLS files with
+the maintained parser and says what is wrong with one by the [kind of its
+damage](./errors-and-diagnostics.md#tls-files), never by what it holds.
 
 No other Nervix crate implements cryptography or builds or installs a provider. [The
 check](#the-check-and-the-count) refuses an authored use of another implementation anywhere in
@@ -97,8 +99,8 @@ it runs in an image with no configuration.
 | Backend status | `nervix_crypto::provider` reports the linked AWS-LC module's runtime FIPS status as `ModuleMode` and its version string, independently of TLS algorithm selection, and in a FIPS build verifies its approved mode, integrity test, self-tests and version. |
 | Secure randomness | `nervix_crypto::random` obtains bytes and unsigned 64-bit values from AWS-LC's operating-system-seeded generator, for interconnect entropy, password salts and the cluster identity's UID. |
 | Password derivation | `nervix_crypto::password` uses AWS-LC PBKDF2-HMAC-SHA-512 and its constant-time verifier, only with the iteration count, salt and password lengths the FIPS module approves. |
-| Key derivation | `nervix_crypto::kdf` uses AWS-LC's SP 800-108 counter-mode KBKDF with HMAC-SHA-256; the [storage key provider](storage-keys.md#the-derivation-input) owns the fixed input it derives from. |
-| Authenticated encryption | `nervix_crypto::aead` uses AWS-LC's AES-256-GCM: a `Sealer` owns one key and numbers its 96-bit nonces deterministically, refusing a plaintext above the SP 800-38D length and the invocation after 2^32. |
+| Key derivation | `nervix_crypto::kdf` uses AWS-LC's SP 800-108 counter-mode KBKDF with HMAC-SHA-256; the [storage key provider](storage-keys.md#the-derivation-input) and the [state inspection continuation codec](state-inspection.md#sealing) own the fixed inputs they derive from. |
+| Authenticated encryption | `nervix_crypto::aead` uses AWS-LC's AES-256-GCM: a `Sealer` owns one key and numbers its 96-bit nonces deterministically, and a `RandomNonceSealer` owns one key and takes each 96-bit nonce from the module's internal generation; both refuse a plaintext above the SP 800-38D length and the invocation after 2^32. Sealed state inspection continuations use the `RandomNonceSealer`. |
 | Key wrapping | `nervix_crypto::key_wrap` uses AWS-LC's SP 800-38F AES-256 KW to wrap a 256-bit data key into 40 bytes and refuses a wrapped key that fails its integrity check. |
 | Keyed lookup tags | `nervix_crypto::mac` uses AWS-LC's HMAC-SHA-256 and returns the full 32-byte tag, verified in constant time. |
 | Secrets | `nervix_crypto::secret::SecretBytes` holds a fixed-width secret in one heap cell, compares it in constant time and clears it on drop; `Debug` names only its width. |
@@ -223,15 +225,21 @@ The maintained rustls connection-resolution seam and Tonic prebuilt-configuratio
 preserve the dependencies' handshake, protocol and connection machinery. The interconnect retains
 its independent fixed provider and TLS 1.3 mutual authentication under every outward policy.
 Client tools, client-core and native bindings use the boundary's explicit `fips` provider, independent
-of a provider an embedding host installed. Rustls's process default remains AWS-LC's default
-provider for SDKs that construct their own configurations; its first-installation ownership stays
-unchanged.
+of a provider an embedding host installed; the AWS KMS client of `nervix-cli`'s offline
+`storage-keys metadata` commands is the driver-owned gap listed below. The storage keys' Google
+Cloud KMS client takes its algorithms from the outward policy its caller supplies, through Tonic's
+explicit provider; the command line supplies the default policy, whose algorithms are the `fips`
+provider's. Rustls's process default remains AWS-LC's default provider for SDKs that construct their
+own configurations; its first-installation ownership stays unchanged.
 
 The governed shared-provider paths are HTTP requests, ClickHouse, Iceberg catalog/object storage,
 Pulsar, Redis subscriptions and command pools, WebSocket connections, Syslog, Prometheus, Sentry and
 OTEL HTTP. Driver-owned TLS configurations are known gaps: Kafka/librdkafka, MQTT, NATS, RabbitMQ,
-Postgres/MySQL pools, MongoDB, SQS/Smithy and OTEL gRPC. Their existing AWS-LC/provider and driver
-filtering contracts remain in place; the cluster policy does not claim to govern them. A new outward
+Postgres/MySQL pools, MongoDB, SQS/Smithy, the storage keys' AWS KMS client in `nervix-cli`
+(Smithy) and OTEL gRPC. Their existing AWS-LC/provider and driver filtering contracts remain in
+place; the cluster policy does not claim to govern them. The AWS KMS client, like SQS, projects the
+boundary's typed outward choice into Smithy's mode and keeps the SDK's cipher filtering, and it
+trusts the platform's roots or the provider's CA file alone. A new outward
 TLS listener or client takes the committed policy through `nervix-tls`, or, when its driver owns
 the configuration, joins this list of gaps in the same change.
 
@@ -258,9 +266,12 @@ facts; private cluster keys never enter its Row sections.
 does not depend on which digest byte differs; the width is public.
 
 The boundary's random fill returns only a complete value. AWS-LC's `RAND_bytes` contract aborts
-if sufficient entropy cannot be obtained, and otherwise returns success; it provides no partial,
-default or deterministic substitute. The transport still accepts an environment-owned entropy
-callback for deterministic simulation, without changing the production cryptographic generator.
+if sufficient entropy cannot be obtained and otherwise returns success. An unexpected error
+returned to Rust takes the immediate process exit path ([Fatal
+Shutdown](./shutdown.md#fatal-shutdown)). A controlled exit uses status `1`, including before the
+runtime starts. An abort in the provider keeps the operating system's termination signal. The
+transport's deterministic simulation callback belongs to the simulation and production draws from
+AWS-LC. [AWS-LC random generator contract](https://aws.github.io/aws-lc/rand.h.html)
 
 ## Password Credentials
 
@@ -372,6 +383,11 @@ interoperability oracle and scenario fixture, outside the release product graph.
 adds no non-AWS-LC cryptography edge. Seed decoding clears both its intermediate record and its
 returned bytes; neither the codec nor credentials parser includes secret values in refusals.
 
+Review codec updates in the organization's NKey fork and merge them into `nervix-integration`.
+When updating the upstream version, merge the chosen release into that branch. Run the
+format-only and default/XKey test suites, then update the immutable Nervix pin and lockfile
+together. [Maintained NKey branch](https://github.com/nervix-io/nkeys/tree/nervix-integration)
+
 The signing operation lives in `nervix_crypto::ed25519`.
 `crates/connectors/nats/src/client/authentication.rs` owns wire decoding and maps the boundary's
 typed errors into the driver's authentication callback. The
@@ -448,10 +464,12 @@ the identity; public backup archives carry only its source UUID as display metad
 
 ## Symmetric Encryption And Storage Keys
 
-The boundary's symmetric operations serve storage encryption, and the node's local key provider,
-`nervix-storage-keys`, is their first consumer. [Storage Keys](storage-keys.md) owns the operator's
-key document, the replacement rules, the derivation input and the metadata authority; this section
-owns how the boundary's operations behave.
+The boundary's symmetric operations serve storage encryption and the sealing of state inspection
+continuations. The node's local key provider, `nervix-storage-keys`, was their first consumer.
+[Storage Keys](storage-keys.md) owns the operator's key document, the replacement rules, the
+derivation input and the metadata authority, and [State Inspection](state-inspection.md#sealing)
+owns the continuation's fixed input, associated data and layout; this section owns how the
+boundary's operations behave.
 
 A `Sealer` is the one owner that seals under its key. Its nonce is a zero 32-bit field followed by
 a 64-bit big-endian invocation counter, the deterministic construction of SP 800-38D section
@@ -463,6 +481,14 @@ fresh 128-bit object identity, so no GCM nonce space is shared across nodes or r
 Opening checks the full 128-bit tag; a value shorter than its tag, or one whose key, nonce,
 associated data or bytes differ, is refused with a typed error and leaves no plaintext.
 
+A `RandomNonceSealer` owns one key too, but takes each 96-bit nonce from AWS-LC's internal IV
+generation, the construction the module's security policy approves for AES-GCM encryption outside
+TLS, and returns the nonce to store beside the sealed value. It counts its invocations and refuses
+the one after 2^32, the bound SP 800-38D section 8.3 places on random nonces, so a caller that seals
+more derives a key of its next generation. A `Key` opens what it sealed. The state inspection
+continuation codec is its consumer: each node derives its own key from the cluster's continuation
+secret, its name and a random identity of its start, so no key is shared across nodes or starts.
+
 Key wrapping takes 256-bit keys only, so the wrapped form is always 40 bytes; `aws-lc-rs` clears
 its copy of the key-encryption key when each operation drops it, while the expanded AES key
 schedule it builds on the stack is not cleared. Derivation places
@@ -471,6 +497,48 @@ caller's encoding of that input keeps two different inputs from deriving the sam
 secret, an unwrapped key and every secret the provider reads are `SecretBytes`; buffers that held
 encoded secrets are cleared after decoding, which leaves the copies the operating system, a file
 cache, an environment block or a command line keep outside Nervix's control.
+
+The offline `storage-keys metadata` commands of `nervix-cli` use the same operations. A local
+wrapping key wraps the 32-byte metadata secret with key wrapping, a fresh secret and the random name
+of the file a document is staged in come from AWS-LC's random generator, and each wrapped document's
+binding is a 256-bit derivation from the secret under the storage keys' purpose 5, over the scope
+and the authority that wrapped it. [Storage Keys](storage-keys.md#protecting-the-metadata-secret)
+owns the document, its binding and the authorities' contract; an authority that a key service
+provides wraps through its own service, and the binding authenticates the scope and the authority
+whatever the service binds itself.
+
+An AWS KMS key wraps inside AWS KMS: `GenerateDataKey` draws a fresh secret there, and `Encrypt` and
+`Decrypt` wrap and open it under the key the document records. The encryption context each request
+carries is the boundary's SHA-256 of the association, so AWS KMS binds the ciphertext to the scope
+and the authority too. The AWS SDK signs each request with SigV4 through `aws-sigv4`, whose
+HMAC-SHA-256 and SHA-256 run outside AWS-LC ([Inventory Outside AWS-LC](#inventory-outside-aws-lc)),
+and sends it over TLS on AWS-LC through its Smithy client, a driver-owned configuration ([Outward TLS
+Policy](#outward-tls-policy)). Which service performs the wrapping, a FIPS endpoint or another, is the
+provider's `endpoint` and region, the customer's choice ([Customer connector
+uses](#customer-connector-uses)).
+
+Azure Key Vault wrapping uses RSA-OAEP-256 at that service. Nervix generates the metadata secret
+through AWS-LC and sends it to the trusted vault over TLS. The Azure Identity SDK obtains the
+credential, and its transport and the vault connection use the Nervix outbound TLS policy.
+The wrapped document's binding authenticates the exact vault key version and tenant. The
+offline CLI never uses the key identifier in a document as a network destination.
+
+HashiCorp Vault Transit wrapping uses the provisioned `aes256-gcm96` key at that service: Transit's
+`datakey/plaintext` operation generates a fresh metadata secret, and `encrypt` and `decrypt` wrap and
+open an existing one, so the secret travels to the configured Vault address over TLS. That HTTPS
+client takes the Nervix outbound TLS policy and trusts only the certificate authorities of the
+provider's declared CA file. The request body and answer that carry the secret, and the token, are
+held in buffers that never grow and are cleared when dropped; the copies the HTTP and TLS stack makes
+are outside that reach. The wrapped document's binding authenticates the key's mount and namespace,
+and a document never names a network destination.
+
+Google Cloud KMS wrapping uses `GOOGLE_SYMMETRIC_ENCRYPTION` at that service. Nervix generates the
+metadata secret through AWS-LC and sends it to the configured Cloud KMS endpoint over TLS within the
+outward policy. The workload's token comes from its metadata server over that server's link-local
+plain HTTP endpoint, or the operator supplies a short-lived token; neither carries key material.
+Encrypt and Decrypt bind the document's scope and authority as additional authenticated data, and
+the wrapped document's binding authenticates the CryptoKeyVersion Encrypt reported. The offline CLI
+reaches only the endpoint its configuration names.
 
 ## Classification Register
 
@@ -503,8 +571,11 @@ preserves their digest bytes, ordering, prefixes and stored representations.
 | `crates/client-core/src/restore.rs` and `crates/web-console/src/backup_dialog/restore_stream.rs`: `measure_archive` | Bind a restore attempt to the operator-selected file's bytes. The digest does not authenticate the file or authorize a restore. |
 | `src/resource.rs`: archive staging, bundle construction, extraction and manifest checksums | Identify immutable content and detect mismatched copies. The authenticated user and committed catalog own the upload; the interconnect authenticates replicas. Archives and manifests are not signed. |
 | `src/runtime/snapshot_staging.rs` and `snapshot_staging/encoding.rs` | Identify and measure an immutable staged artifact for its selected checkpoint or archive section. Staging ownership and the selected descriptor determine where it belongs. |
+| `src/runtime/reorderer_state/fixture.rs`: `ReordererCopy::into_bytes` | Check in tests that a staged copy of held rows reads back as the bytes its artifact recorded. The fixture owns both sides. |
+| `src/runtime/published_processor_state_inspection/key_order.rs`: `DeduplicatorKey::digest`, `ReorderKeyPart::write_to` | Name and order the remembered keys a deduplicator's branch first saw at one time, so a read of its state can go on behind one of them. The digest neither hides a key's values nor proves where they came from. |
+| `src/runtime/checkpoint_server_fixtures.rs`: `CheckpointServer::description` | Describe in tests the checkpoint one node serves, so the node that reads it can check what arrived. The fixture owns both sides. |
 | `src/runtime/state_checkpoint_transfer.rs` | Compare fetched bytes with the exact descriptor selected over the authenticated interconnect. Peer and placement admission are independent. |
-| `src/runtime/state_store.rs` and `src/runtime/state_store/{generation,checkpoint_reader,checkpoint_stream,copies,backup}.rs` | Check segmented checkpoint consistency against node-owned metadata during reading, publication, receipt and restore, and name each chunk set by its digest so two copies of one revision never share chunks. The database and installation authority select the generation, and the authenticated interconnect delivers a received copy's description; the digest does not authenticate an adversarially rewritten store. |
+| `src/runtime/state_store/{generation,checkpoint_reader,checkpoint_stream,copies,shared_snapshot,backup}.rs` | Check segmented checkpoint consistency against node-owned metadata during reading, publication, receipt and restore, and name each chunk set by its digest so two copies of one revision never share chunks. The database and installation authority select the generation, and the authenticated interconnect delivers a received copy's description; the digest does not authenticate an adversarially rewritten store. |
 | `crates/models/src/schema_fingerprint.rs` and `src/registry/graph.rs` | Identify schema-dependent state and domain-start generations. Configuration admission and schema validation happen independently. |
 | `crates/models/src/window_model_digest.rs` | Identify a canonical window definition for state matching, not authorize it. |
 | `crates/models/src/quiesce/impact.rs`: `BranchKeyFingerprint` | Identify a typed branch and derive its partition seed. The fingerprint neither encrypts nor authenticates branch values. |
@@ -533,7 +604,8 @@ mismatched transfer bodies inside authenticated node requests. The existing chec
 owner computes and verifies them under bounded execution and memory admission.
 
 The inferencer model identity in `src/registry/execution_revision.rs` uses the boundary's SHA-256
-over the resource, pinned version, file and ordered `STATE` declarations. This is a non-security
+over the resource, pinned version, file, state declaration (`STATE SCHEMA`, `INITIALIZE` and
+`SAVE`) and the `INPUTS` bindings that read state. This is a non-security
 cache and placement identity; it neither authenticates model contents nor authorizes a resource.
 The vocabulary carries only the resulting `InferencerModelFingerprint` bytes.
 
@@ -555,6 +627,16 @@ The maintained format-only [NKey fork](https://github.com/nervix-io/nkeys), call
 `crates/connectors/nats/src/client/authentication.rs`, uses CRC-16/XMODEM only to detect transcription
 errors in a seed or public-key encoding, as the [NATS nkeys format](https://github.com/nats-io/nkeys/blob/main/strkey.go)
 requires. It makes no authenticity decision from the checksum; AWS-LC signs the server nonce.
+
+The storage keys' Google Cloud KMS authority, in
+`crates/storage-keys/src/provisioning/google_cloud_kms/answer.rs`, computes CRC-32C (Castagnoli)
+through the maintained `crc` crate over the data each Encrypt and Decrypt request sends and each
+answer returns, as [Cloud KMS's data integrity
+guidelines](https://cloud.google.com/kms/docs/data-integrity-guidelines) ask. Its purpose is
+non-security: it detects data damaged between the client and Cloud KMS, and a mismatch is tried
+again or refused. Cloud KMS's authenticated encryption, bound to the document's scope and authority
+as additional authenticated data, and the wrapped document's binding, an AWS-LC HMAC-SHA-256
+derivation, authenticate. The site records this purpose.
 
 `tests/web_console_restore_faults/unrecorded_failure.rs` uses BLAKE3 only to check that its controlled
 test-generated archive bytes match the captured restore start. The fixture owns both inputs and
@@ -587,8 +669,8 @@ Libraries bring:
 | `hkdf`, with `hmac` | `sqlx` → `sqlx-postgres` | Advisory-lock keys derived from lock names | Non-security |
 | `sha2` | `sqlx` → `sqlx-core` | Migration checksums | Non-security |
 | `sha1`, `sha2` | `nervix-connector-mysql` → `mysql_async` → `mysql_common` | `mysql_native_password` and `caching_sha2_password` authentication | Security |
-| `sha2`, `hmac` | `nervix-connector-sqs` → `aws-config` → `aws-runtime` → `aws-sigv4` | SigV4 request signing | Security |
-| `sha1` | `nervix-connector-sqs` → `aws-config` | SSO token cache file names | Non-security |
+| `sha2`, `hmac` | `nervix-connector-sqs` → `aws-config` → `aws-runtime` → `aws-sigv4`; `nervix-storage-keys` → `aws-sdk-kms` → `aws-runtime` → `aws-sigv4` | SigV4 request signing: SQS requests, and the AWS KMS requests of `nervix-cli`'s offline `storage-keys metadata` commands | Security |
+| `sha1` | `nervix-connector-sqs`, `nervix-storage-keys` → `aws-config` | SSO token cache file names | Non-security |
 | `sha1`, `sha2`, `hmac`, `rsa` | `nervix-connector-iceberg` → `opendal` → `reqsign-core`, `reqsign-azure-storage`, `reqsign-google` | Object-storage request signing: S3 SigV4, Azure Shared Key and client certificates, and GCS service-account keys | Security |
 | `sha1` | `opendal` → `reqsign-aws-v4` → `reqsign-aws-core` | SSO token cache file names | Non-security |
 | `sha2`, `aes`, `cbc`, `pbkdf2`, `scrypt`, with `hmac` and `salsa20` | `reqsign-core` → `rsa` → `pkcs8` → `pkcs5` | Encrypted PKCS#8 private keys, and RSA's own digests | Security |
@@ -938,11 +1020,12 @@ stopped the operation before its effect. For a non-security or unreachable opera
 call path or build and configuration evidence that justifies the classification. A checksum
 with a documented non-security purpose needs no approved-service indication.
 
-For the optional ONNX engine, exercise the CPU provider and the CUDA provider where the image
-ships it. Observe the native dependencies the providers load as well as the main model library.
-The FIPS server refuses a configured replacement path before it opens the library. A successful
-run must still identify the actual packaged bytes and the provider libraries from the image
-identified by its digest. Mounted replacements for image files fall outside the reviewed
+For the ONNX engine, which every server loads at startup whether or not it runs an inferencer,
+exercise the CPU provider and the CUDA provider where the image ships it. Observe the native
+dependencies the providers load as well as the main model library; the server loads all of them
+before it serves, and none afterwards. The FIPS server refuses a configured replacement path before
+it opens the library, and so refuses to start. A successful run must still identify the actual
+packaged bytes and the provider libraries from the image identified by its digest. Mounted replacements for image files fall outside the reviewed
 deployment. See [Detected node properties](node-settings.md#detected-properties).
 
 The official engine also carries its own HTTPS client, a static libcurl with mbedTLS, for its
@@ -959,6 +1042,30 @@ in the storage sealer differs from the approved non-TLS encryption path describe
 2.7 of the [AWS-LC 4 security policy](https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/security-policies/140sp5596.pdf#page=20).
 When a production caller makes that operation reachable, the release review needs evidence of
 an approved service or an exercised refusal before it can take effect.
+
+For offline Azure metadata provisioning, exercise the vault and Microsoft Entra HTTPS
+connections from the packaged CLI and record the negotiated TLS parameters. The deployment
+qualifies the configured Azure Key Vault service and key for its RSA-OAEP-256 operations.
+
+For offline Vault metadata provisioning, exercise the Vault HTTPS connection from the packaged CLI
+and record the negotiated TLS parameters. The deployment qualifies the configured Vault server and
+its Transit key for its `aes256-gcm96` operations.
+
+For offline AWS KMS metadata provisioning, the deployment qualifies the configured AWS KMS endpoint
+and key, the credential sources the SDK's default chain reaches and the SDK's request signing, as
+the `storage-metadata-aws-kms` customer-managed row records; the SDK owns the TLS configuration of
+those connections ([Outward TLS Policy](#outward-tls-policy)).
+
+For offline Google Cloud KMS metadata provisioning, exercise the Cloud KMS HTTPS connection from the
+packaged CLI and record the negotiated TLS parameters. The deployment qualifies the configured Cloud
+KMS service and CryptoKey, whose protection level it chooses, for its `GOOGLE_SYMMETRIC_ENCRYPTION`
+operations.
+
+For state inspection continuations, follow a paged `SHOW ... STATE` read through the continuation
+key's derivation and its sealing, an opening on another node, and `ROTATE CONTINUATION SECRET`. The
+module generates every nonce the continuation sealer uses, through the approved AES-GCM encryption
+with internal IV generation, and a node derives the next key before one key's invocations pass
+2^32. Retain the service indication for the derivation, the sealing and the opening.
 
 ### Customer connector uses
 
@@ -1056,9 +1163,11 @@ The preparation and the FIPS build guarantee:
   one its module does not approve.
 - The private-key owners Nervix holds clear their material when dropped and never print it, and a
   cluster signer signs without exporting its key.
-- A sealer never repeats a nonce under its key and refuses an invocation or plaintext beyond the
-  SP 800-38D limits; a key wrap, an AES-GCM opening and an HMAC verification refuse every altered
-  bit they cover.
+- A sealer never repeats a nonce under its key, a random-nonce sealer seals only with nonces the
+  module generates, and both refuse an invocation or plaintext beyond the SP 800-38D limits; a key
+  wrap, an AES-GCM opening and an HMAC verification refuse every altered bit they cover.
+- The continuation secret lives only in the consensus store and memory: no `DESCRIBE`, log line,
+  metric, settings report or archive carries it, and its record shows only its generation.
 - No storage key, derived key or metadata secret is persisted: each comes from the operator's key
   document whenever a node reads it ([Storage Keys](storage-keys.md#what-is-never-stored)).
 
@@ -1094,8 +1203,10 @@ Its evidence:
 | Claim | Evidence |
 | --- | --- |
 | The boundary's digests, randomness, providers, signing and module status | `just test-crypto`, including the interconnect provider's exact approved members and order; `just test-signature-vectors` with the NIST CAVP P-256 vectors and the cross-build vectors both builds verify, and `just test-signature-vectors fips` on the FIPS module; the registered `crypto-*` properties through `just test-crypto-properties` |
-| AES-256-GCM, key wrapping, HMAC-SHA-256 and SP 800-108 derivation | `just test-crypto symmetric`: GCM test cases 13 to 16 of McGrew and Viega, RFC 3394 section 4.6, RFC 4231 cases 1 and 2, and NIST ACVP KDF-1.0 counter-mode HMAC-SHA2-256 cases 1283 and 1291; the `crypto-aes256-gcm`, `crypto-aes256-key-wrap` and `crypto-kbkdf-hmac` properties |
+| AES-256-GCM, key wrapping, HMAC-SHA-256 and SP 800-108 derivation | `just test-crypto symmetric`: GCM test cases 13 to 16 of McGrew and Viega, RFC 3394 section 4.6, RFC 4231 cases 1 and 2, and NIST ACVP KDF-1.0 counter-mode HMAC-SHA2-256 cases 1283 and 1291, which a random-nonce sealer's opening also reads; the `crypto-aes256-gcm`, `crypto-aes256-gcm-random-nonce`, `crypto-aes256-key-wrap` and `crypto-kbkdf-hmac` properties |
+| Sealed state inspection continuations | The continuation codec's owner tests, the `state-inspection-sealed-continuation` and `state-inspection-sealed-continuation-malformed` properties, the Shuttle check of a rotation while tokens are sealed and opened, and `tests/features/runtime/state_inspection_continuations.feature` on one and three nodes, which also finds the secret in no command output, metric or backup archive |
 | The storage key provider | `just test-storage-keys`, the `storage-keys-*` properties, the Shuttle check `just test-shuttle-package nervix-storage-keys` runs, and `tests/features/cluster/storage_keys.feature` on one and three nodes |
+| The offline metadata commands | The provisioning owner tests, the AWS KMS authority's conformance run against the AWS KMS emulator, the `storage-keys-wrapped-metadata*`, `storage-keys-providers-config*`, `storage-keys-association-encoding` and `storage-keys-aws-kms-*` properties, and `tests/features/tools/storage_keys_metadata.feature` for the local and AWS KMS kinds, which also finds no AWS credential in any output |
 | The algorithm catalog, aliases and typed selections | `just test-crypto-policy` and the `tls-algorithm-selections` and `tls-algorithm-unknown-names` properties |
 | Outward policy publication and capture | `just test-tls-policy` and the production-owner Shuttle check `just test-outward-tls-publication` runs ([Data-Plane Concurrency](data-plane-concurrency.md#outward-tls-snapshot-capture)) |
 | Public behavior | `just test-outward-tls-policy`, the outward TLS policy scenarios on one and three nodes; `just test-crypto-scenarios`, the hashing, authentication and internal TLS scenarios; `tests/features/cluster/password_credentials.feature` |
@@ -1113,3 +1224,7 @@ Its evidence:
 
 These are algorithm, representation and behavior checks. None of them qualifies a FIPS build; the
 migration's qualification runs them on the FIPS module.
+
+The FIPS forms of the Kafka, password and interconnect scenario recipes require the packaged ONNX
+Runtime in the test environment. [FIPS Authentication Scenarios](developing-nervix.md#fips-authentication-scenarios)
+describes the required library and how to run the tests.

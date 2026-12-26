@@ -2,9 +2,9 @@
 //! received.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Classifying a complete final status, refusing a status outside the range HTTP
-//!   defines, keeping the back-off hint a final head states, and reading the one `Location` a
-//!   redirect states.
+//! - **Owns.** Reading a complete final status, refusing a status outside the range HTTP defines,
+//!   keeping the back-off hint a final head states, and reading the one `Location` a redirect
+//!   states. The statement's arms, not this module, say what a status means.
 //! - **Depends on.** The `http` types hyper hands back, the contract's one reading of a
 //!   `Retry-After` field, the vocabulary timestamp and typed connector errors.
 //! - **Must not know.** How the response was received, emitter buffers, acknowledgements or retry
@@ -25,7 +25,7 @@
 use error_stack::Report;
 use http::{HeaderMap, Response, header::LOCATION};
 use nervix_connector::BackoffHint;
-use nervix_models::{ConnectorOutcome, EmitterDeclaration as _, ExternalResponseCode, Timestamp};
+use nervix_models::Timestamp;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -40,15 +40,6 @@ type ResponseHeadResult<T> = Result<T, Report<ResponseHeadError>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct FinalStatus(u16);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Disposition {
-    Delivered,
-    Rejected,
-    AuthenticationFailure,
-    RetryableFailure,
-    Misconfigured,
-}
-
 /// A complete final response head: its status, the back-off hint its one `Retry-After` value
 /// states, and the one `Location` a redirect states.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,8 +51,8 @@ pub(super) struct FinalResponse {
 
 impl FinalResponse {
     /// The final response `response` is, which hyper delivers once its head is complete, as it
-    /// arrived at `received_at`, the actual UTC its `Retry-After` date is compared with. Its body
-    /// is neither awaited nor read.
+    /// arrived at `received_at`, the actual UTC its `Retry-After` date is compared with. This reads
+    /// the head alone.
     pub(super) fn read<B>(
         response: &Response<B>,
         received_at: Timestamp,
@@ -114,25 +105,6 @@ impl FinalStatus {
     pub(super) fn code(self) -> u16 {
         self.0
     }
-
-    pub(super) fn disposition(self) -> Disposition {
-        let answer = ExternalResponseCode::Number(u32::from(self.0));
-        if let Some(codes) = nervix_models::HttpRequestEmitter::CAPABILITIES.external_code
-            && let Some(outcome) = codes.outcome_of(answer)
-        {
-            return match outcome {
-                ConnectorOutcome::RecordRejection => Disposition::Rejected,
-                ConnectorOutcome::Transient => Disposition::RetryableFailure,
-                ConnectorOutcome::Misconfiguration => Disposition::Misconfigured,
-            };
-        }
-        match self.0 {
-            200..=299 => Disposition::Delivered,
-            401 | 407 => Disposition::AuthenticationFailure,
-            408 | 425 | 429 | 500..=599 => Disposition::RetryableFailure,
-            _ => Disposition::Rejected,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -160,29 +132,6 @@ mod tests {
     fn final_response(status: u16, fields: &[(&'static str, &[u8])]) -> FinalResponse {
         FinalResponse::read(&response(status, fields), received_at())
             .expect("the test status is in range")
-    }
-
-    #[test]
-    fn valid_final_statuses_have_one_disposition() {
-        for code in [200, 202, 204, 299] {
-            assert_eq!(FinalStatus(code).disposition(), Disposition::Delivered);
-        }
-        for code in [101, 300, 304, 400, 404, 409, 413, 499] {
-            assert_eq!(FinalStatus(code).disposition(), Disposition::Rejected);
-        }
-        for code in [401, 407] {
-            assert_eq!(
-                FinalStatus(code).disposition(),
-                Disposition::AuthenticationFailure
-            );
-        }
-        assert_eq!(FinalStatus(403).disposition(), Disposition::Misconfigured);
-        for code in [408, 425, 429, 500, 503, 599] {
-            assert_eq!(
-                FinalStatus(code).disposition(),
-                Disposition::RetryableFailure
-            );
-        }
     }
 
     #[test]

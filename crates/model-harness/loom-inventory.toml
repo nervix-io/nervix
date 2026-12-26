@@ -271,9 +271,9 @@ weakened = "let in_flight_dispatches = self.in_flight_dispatches.load(Ordering::
 failure = "a dispatch entered the reopened gate without the change made while it was closed"
 id = "runtime.relay-dispatch-gate.relaxed-reopen"
 invariant = "runtime.relay-dispatch-gate.reopen-publication"
-original = ".store(!state.engagements.is_empty(), Ordering::Release);"
+original = "self.closed.store(holds_dispatch, Ordering::Release);"
 path = "src/runtime/relay_channel.rs"
-weakened = ".store(!state.engagements.is_empty(), Ordering::Relaxed);"
+weakened = "self.closed.store(holds_dispatch, Ordering::Relaxed);"
 
 [[invariant]]
 claim = "A fence of an engagement that holds hand-on back counts every hand-on that finds the gate open: the engagement stores the hand-on flag before its fence reads the dispatch count by read-modify-write, and a hand-on raises the count by read-modify-write before it reads the flag, so one observes the other."
@@ -302,6 +302,20 @@ invariant = "runtime.relay-dispatch-gate.hand-on-reopen-publication"
 original = "self.fanout_closed.store(holds_hand_on, Ordering::Release);"
 path = "src/runtime/relay_channel.rs"
 weakened = "self.fanout_closed.store(holds_hand_on, Ordering::Relaxed);"
+
+[[invariant]]
+claim = "A read of a relay's state that finds the gate reopened for such reads observes what the protected mutation changed while they were held: reopening releases their flag and the read's look at it acquires."
+id = "runtime.relay-dispatch-gate.state-read-reopen-publication"
+package = "nervix-server"
+test = "runtime::relay_channel::loom_models::loom_a_state_read_that_finds_the_gate_reopened_observes_the_protected_change"
+
+[[qualification]]
+failure = "a read passed the reopened gate without the change made while reads were held"
+id = "runtime.relay-dispatch-gate.relaxed-state-read-reopen"
+invariant = "runtime.relay-dispatch-gate.state-read-reopen-publication"
+original = ".store(holds_state_reads, Ordering::Release);"
+path = "src/runtime/relay_channel.rs"
+weakened = ".store(holds_state_reads, Ordering::Relaxed);"
 
 [[invariant]]
 claim = "A consumer that frees room a waiting publisher needs either admits it or wakes it: the publisher raises the waiting count before it reads the admission count, the consumer lowers the admission count before it reads the waiting count, and both reach the admission count by read-modify-write, so one observes the other."
@@ -370,6 +384,48 @@ path = "src/runtime/state_store.rs"
 weakened = ".fetch_sub(1, Ordering::Relaxed)"
 
 [[invariant]]
+claim = "A reading of an acknowledgement tracker never counts a confirmation without the resolution before it: a confirmed root counts its resolution before its owner can confirm it, the confirmation releases the resolution, and the reading takes the confirmed total first and acquires it, so the resolved total it takes next covers every root the confirmed one counts."
+id = "runtime.acknowledgement.confirmed-after-resolved"
+package = "nervix-server"
+test = "runtime_ack::loom_models::loom_a_reading_never_counts_a_confirmation_without_its_resolution"
+
+[[qualification]]
+failure = "a root resolves before its owner confirms it"
+id = "runtime.acknowledgement.relaxed-confirmation"
+invariant = "runtime.acknowledgement.confirmed-after-resolved"
+original = "self.confirmed.hand_on(Ordering::Release);"
+path = "src/runtime_ack.rs"
+weakened = "self.confirmed.hand_on(Ordering::Relaxed);"
+
+[[invariant]]
+claim = "A reader that finds a row's holder at rest finds the row's answer on its way to its source: the holder answers for the row, which counts the root's resolution, before it lets go of the work the row was, and the reader acquires that work count before it reads the tracker."
+id = "runtime.acknowledgement.answered-before-let-go"
+package = "nervix-server"
+test = "runtime_ack::loom_models::loom_a_reader_that_finds_a_rows_holder_at_rest_finds_the_answer_on_its_way"
+
+[[qualification]]
+failure = "a reader found a row's holder at rest and no answer on its way"
+id = "runtime.acknowledgement.relaxed-work-release"
+invariant = "runtime.acknowledgement.answered-before-let-go"
+original = "self.word.fetch_sub(items, Ordering::AcqRel)"
+path = "src/runtime_drain_count.rs"
+weakened = "self.word.fetch_sub(items, Ordering::Relaxed)"
+
+[[invariant]]
+claim = "Observing that the batch root has settled implies that all row results are already published, even when the last two rows complete on different threads and one is rejected."
+id = "runtime.acknowledgement.client-rows-before-completion"
+package = "nervix-server"
+test = "runtime_ack::loom_models::loom_a_completed_batch_has_already_published_its_rejected_row"
+
+[[qualification]]
+failure = "a completed batch lost its published row rejection"
+id = "runtime.acknowledgement.relaxed-client-row-release"
+invariant = "runtime.acknowledgement.client-rows-before-completion"
+original = "                next,\n                Ordering::AcqRel,\n                Ordering::Acquire,\n            ) {\n                Ok(_) if next == 0 => return AckShareResolution::Complete,"
+path = "src/runtime_ack.rs"
+weakened = "                next,\n                Ordering::Relaxed,\n                Ordering::Acquire,\n            ) {\n                Ok(_) if next == 0 => return AckShareResolution::Complete,"
+
+[[invariant]]
 claim = "A client batch whose admission races a quiesce is either counted by the drain that follows the quiesce or refused before anything is dispatched under it: the admission tracks its root by read-modify-write before it reads the quiesce publication, the quiesce publishes before the drain reads the root counts, and the drain reads each count by read-modify-write, so one side observes the other."
 id = "runtime.client-ingestor.admission-fence"
 package = "nervix-server"
@@ -390,6 +446,48 @@ invariant = "runtime.client-ingestor.admission-fence"
 original = "self.ownership_handoff_outstanding.read()"
 path = "src/runtime_ack.rs"
 weakened = "self.ownership_handoff_outstanding.load(Ordering::Acquire)"
+
+[[invariant]]
+claim = "A client batch whose admission races a stop is either in the work the stop's drain reads or refused before anything is dispatched under it: the admission counts the batch among its ingestor's work by read-modify-write before it reads the quiesce publication, the stop publishes its quiesce before its drain reads the work, and the drain reads it by read-modify-write, so one side observes the other. A stop's drain waits for no root that has yet to resolve, so the work is all that tells it of the batch."
+id = "runtime.client-ingestor.stop-fence"
+package = "nervix-server"
+test = "runtime::client_ingestor::loom_models::loom_a_client_batch_racing_a_stop_is_work_its_drain_counts_or_refused"
+
+[[qualification]]
+failure = "a client batch was admitted after a stop whose drain did not count its work"
+id = "runtime.client-ingestor.stop-drain-loads-the-work"
+invariant = "runtime.client-ingestor.stop-fence"
+original = "self.admitted.read()"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.admitted.load(Ordering::Acquire)"
+
+[[invariant]]
+claim = "An endpoint request whose admission races a quiesce is either counted by the drain that follows the quiesce or kept out of the graph: the admission counts the request among its ingestor's work by read-modify-write before the read of the quiesce publication that lets it in, the quiesce publishes before the drain reads the work, and the drain reads it by read-modify-write, so one side observes the other."
+id = "runtime.endpoint-request.admission-fence"
+package = "nervix-server"
+test = "runtime::ingestor_quiesce::endpoint_loom_models::loom_an_endpoint_request_racing_a_quiesce_is_counted_by_its_drain_or_kept_out"
+
+[[qualification]]
+failure = "an endpoint request was let in after a quiesce whose drain did not count it"
+id = "runtime.endpoint-request.drain-loads-the-work"
+invariant = "runtime.endpoint-request.admission-fence"
+original = "self.admitted.read()"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.admitted.load(Ordering::Acquire)"
+
+[[invariant]]
+claim = "A read an ingestor's loop begins while the ingestor is being suspended is either counted by the drain that follows the suspension or never begins: the loop counts its read by read-modify-write before it looks at the quiesce publication, the suspension publishes before the drain reads the count, and the drain reads it by read-modify-write, so one side observes the other."
+id = "runtime.ingestor-read.suspension-fence"
+package = "nervix-server"
+test = "runtime::ingestor_quiesce::reads::loom_models::loom_a_read_racing_a_suspension_is_counted_by_its_drain_or_never_begins"
+
+[[qualification]]
+failure = "a read began although the drain that followed its ingestor's suspension found none"
+id = "runtime.ingestor-read.drain-loads-the-count"
+invariant = "runtime.ingestor-read.suspension-fence"
+original = "self.reads.read()"
+path = "src/runtime/ingestor_quiesce_reads.rs"
+weakened = "self.reads.load(Ordering::Acquire)"
 
 [[invariant]]
 claim = "A batch a node publishes into a relay while a drain observes the domain is never missing from the observation: the relay admits the batch before the node lets it go, the observation reads every relay's admission sequence before and after the node's count, and acquiring the node's release makes the admission visible to the closing read."
@@ -452,6 +550,34 @@ path = "src/runtime_drain_count.rs"
 weakened = "self.word.fetch_or(0, Ordering::AcqRel);"
 
 [[invariant]]
+claim = "Work a unit counts before it looks at its freeze either shows in the reading a drain makes after it published that freeze, or its unit finds the freeze published: the drain updates the same work-count word between publishing and reading, so one of the two updates acquires the other."
+id = "runtime.entity-drain.own-work"
+package = "nervix-server"
+test = "runtime_drain_count::loom_models::loom_counted_work_shows_in_a_drains_reading_or_sees_what_the_drain_published"
+
+[[qualification]]
+failure = "a drain missed the work of a unit that missed what the drain had published"
+id = "runtime.entity-drain.relaxed-synchronization"
+invariant = "runtime.entity-drain.own-work"
+original = "self.word.fetch_add(0, Ordering::AcqRel);"
+path = "src/runtime_drain_count.rs"
+weakened = "self.word.fetch_add(0, Ordering::Relaxed);"
+
+[[invariant]]
+claim = "A row an ingestor takes in from a read while a drain observes the domain is never missing from the observation: the ingestor counts the row as its work before the read ends, the observation reads the unfinished reads before the nodes' work, and ending the read releases the row's count to the observation that acquires it."
+id = "runtime.local-drain.taken-in-row"
+package = "nervix-server"
+test = "runtime::local_drain::loom_models::loom_a_row_an_ingestor_takes_in_while_a_drain_observes_is_never_missing_from_it"
+
+[[qualification]]
+failure = "a drain observation reported no work while an ingestor took a row in from its read"
+id = "runtime.local-drain.relaxed-read-end"
+invariant = "runtime.local-drain.taken-in-row"
+original = "self.word.fetch_sub(items, Ordering::AcqRel)"
+path = "src/runtime_drain_count.rs"
+weakened = "self.word.fetch_sub(items, Ordering::Relaxed)"
+
+[[invariant]]
 claim = "A message a force flush resumed is admitted work to a drain observation that sees the flush complete: the participant resumes the message before it completes its obligation, the observation reads the obligations before the node's work, and acquiring the completion makes the resumed message visible."
 id = "runtime.local-drain.flush-completion"
 package = "nervix-server"
@@ -466,6 +592,118 @@ path = "src/runtime/entity_gate.rs"
 weakened = "self.force_flushes.load(Ordering::Relaxed)"
 
 [[invariant]]
+claim = "A batch a route takes into a buffer a force flush releases while a drain observes the node's admitted work, and whose arrival ends before the drain arms its next wake (the window between two of a drain's passes, in which no wake of it is armed), is in the work the drain's synchronized reading holds, and when the arrival saw the registration its count is read too: the arrival counts itself before it publishes the arrival with a second update of the work-count word, which the drain's synchronization acquires. The drain registers as the domain drain does, with the node's admitted work and then the relay's transit, before it arms any wake."
+id = "runtime.local-drain.buffered-arrival"
+package = "nervix-server"
+test = "runtime::local_drain::loom_models::loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it"
+
+[[qualification]]
+failure = "a drain read an arrival that saw it registered without its count, and was not woken"
+id = "runtime.local-drain.relaxed-arrival-publication"
+invariant = "runtime.local-drain.buffered-arrival"
+original = "self.word.fetch_add(0, Ordering::AcqRel);"
+path = "src/runtime_drain_count.rs"
+weakened = "self.word.fetch_add(0, Ordering::Relaxed);"
+
+[[invariant]]
+claim = "A batch a node took in from a relay that leaves the node's hands while a drain observes the node's admitted work, and has left them before the drain arms its next wake, is either still in the work the drain's synchronized reading holds, or, when the leaving saw the registration, its arrival is read: the leaving counts the arrival before it publishes the arrival with a second update of the work-count word, which the drain's synchronization acquires."
+id = "runtime.local-drain.kept-arrival"
+package = "nervix-server"
+test = "runtime::local_drain::loom_models::loom_a_batch_that_left_a_nodes_hands_is_counted_for_the_drain_that_reads_after_it"
+
+[[qualification]]
+failure = "a drain read past a batch that left its node's hands without its arrival"
+id = "runtime.local-drain.relaxed-kept-arrival-publication"
+invariant = "runtime.local-drain.kept-arrival"
+original = "self.word.fetch_add(0, Ordering::AcqRel);"
+path = "src/runtime_drain_count.rs"
+weakened = "self.word.fetch_add(0, Ordering::Relaxed);"
+
+[[invariant]]
+claim = "A unit of a paused domain that starts a result behind a still reading of its node knows that it rests: the node puts the unit to rest before it reads the unit's admitted work by read-modify-write, the unit counts a turn as admitted work before it looks up its course, and it lets go of that work only once a row it started has a root, so either the reading holds the turn or its row, or the turn acquires the reading and with it the rest."
+id = "runtime.domain-rest.turn-behind-reading"
+package = "nervix-server"
+test = "runtime::domain_rest::loom_models::loom_a_turn_behind_a_still_reading_starts_no_row_in_time"
+
+[[qualification]]
+failure = "a turn started a result behind a reading that found its unit still"
+id = "runtime.domain-rest.reading-loads-the-work"
+invariant = "runtime.domain-rest.turn-behind-reading"
+original = "self.admitted.read()"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.admitted.load(Ordering::Acquire)"
+
+[[invariant]]
+claim = "A flush asked of a unit of a paused domain behind a still reading of its node starts no result in time: the node puts the unit to rest before it reads the flushes the unit owes by read-modify-write, and the unit owes a flush before it looks up its course for it, so either the reading holds the flush or a row it started, or the flush acquires the reading and with it the rest."
+id = "runtime.domain-rest.flush-behind-reading"
+package = "nervix-server"
+test = "runtime::domain_rest::loom_models::loom_a_flush_behind_a_still_reading_starts_no_row_in_time"
+
+[[qualification]]
+failure = "a flush started a result behind a reading that found its unit still"
+id = "runtime.domain-rest.reading-loads-the-flushes"
+invariant = "runtime.domain-rest.flush-behind-reading"
+original = "self.force_flushes.fetch_add(0, Ordering::AcqRel)"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.force_flushes.load(Ordering::Acquire)"
+
+[[invariant]]
+claim = "A result that a unit starts after one still reading of its node, and whose outcome is known before the next, shows in the rows the next one counts: the count rises within the turn that starts the row, and a reading that no longer holds the turn acquires its end before it takes the count."
+id = "runtime.domain-rest.row-between-readings"
+package = "nervix-server"
+test = "runtime::domain_rest::loom_models::loom_a_row_that_came_and_went_between_two_still_readings_shows_in_the_count"
+
+[[qualification]]
+failure = "a result came and went between two still readings that count the same rows"
+id = "runtime.domain-rest.later-reading-loads-the-work"
+invariant = "runtime.domain-rest.row-between-readings"
+original = "self.admitted.read()"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.admitted.load(Ordering::Acquire)"
+
+[[invariant]]
+claim = "No still reading counts a result whose outcome is open: a row counts only once its root has begun, and the reading takes the count before it takes the roots by read-modify-write, so a count that holds the row leaves the root for the roots' reading to find."
+id = "runtime.domain-rest.row-on-its-way"
+package = "nervix-server"
+test = "runtime::domain_rest::loom_models::loom_a_still_reading_counts_no_row_that_is_on_its_way"
+
+[[qualification]]
+failure = "a still reading counted a result whose outcome is open"
+id = "runtime.domain-rest.reading-loads-the-roots"
+invariant = "runtime.domain-rest.row-on-its-way"
+original = "self.outstanding.read()"
+path = "src/runtime_ack.rs"
+weakened = "self.outstanding.load(Ordering::Acquire)"
+
+[[invariant]]
+claim = "A reading of a domain at rest that finds a turn over also finds the share that the turn parked on REQUIRED WAIT: the turn counts the parked share before it lets go of its admitted work, and the reading acquires the end of that work before it looks for parked shares, so the count of those needs no ordering of its own."
+id = "runtime.domain-rest.record-left-parked"
+package = "nervix-server"
+test = "runtime::domain_rest::loom_models::loom_a_reading_that_finds_a_turn_over_finds_the_share_it_parked"
+
+[[qualification]]
+failure = "a reading found a turn over without the share it parked"
+id = "runtime.domain-rest.relaxed-work-before-parked-shares"
+invariant = "runtime.domain-rest.record-left-parked"
+original = "self.admitted.read()"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.admitted.load(Ordering::Relaxed)"
+
+[[invariant]]
+claim = "A reading of a domain at rest that finds a turn over also finds the record that the branch keeps for another one, as a correlator does until the partner arrives and a WASM guest until it decides: the branch publishes that it keeps one before the turn lets go of its admitted work, and the reading acquires the end of that work before it looks at what the branch published."
+id = "runtime.domain-rest.record-left-waiting"
+package = "nervix-server"
+test = "runtime::domain_rest::loom_models::loom_a_reading_that_finds_a_turn_over_finds_the_record_its_branch_keeps"
+
+[[qualification]]
+failure = "a reading found a turn over without the record its branch keeps"
+id = "runtime.domain-rest.relaxed-work-before-kept-records"
+invariant = "runtime.domain-rest.record-left-waiting"
+original = "self.admitted.read()"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.admitted.load(Ordering::Relaxed)"
+
+[[invariant]]
 claim = "The production ownership handoff counter reader sees either an unfinished flush or the admitted message it resumed, because it acquires flush completion before reading admitted work. Parked work is retained for transfer and does not hold this drain."
 id = "runtime.ownership-handoff.flush-completion"
 package = "nervix-server"
@@ -478,6 +716,28 @@ invariant = "runtime.ownership-handoff.flush-completion"
 original = "self.force_flushes.load(Ordering::Acquire)"
 path = "src/runtime/entity_gate.rs"
 weakened = "self.force_flushes.load(Ordering::Relaxed)"
+
+[[invariant]]
+claim = "The drain of a planned move sees a row on its way through a WASM guest: the row counts as admitted work, then as input its guest has yet to be asked to flush, then as admitted work again in a route's buffer, it counts at each place before it leaves the last one, and the drain reads the admitted work on both sides of the guests, each read acquiring the update it reads."
+id = "runtime.ownership-handoff.unflushed-input"
+package = "nervix-server"
+test = "runtime::local_drain::loom_models::loom_an_ownership_handoff_drain_sees_a_row_on_its_way_through_a_guest"
+
+[[qualification]]
+failure = "an ownership drain missed a row on its way through a guest"
+id = "runtime.ownership-handoff.relaxed-admitted-work"
+invariant = "runtime.ownership-handoff.unflushed-input"
+original = "self.admitted.load(Ordering::Acquire)"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.admitted.load(Ordering::Relaxed)"
+
+[[qualification]]
+failure = "an ownership drain missed a row on its way through a guest"
+id = "runtime.ownership-handoff.relaxed-unflushed-guests"
+invariant = "runtime.ownership-handoff.unflushed-input"
+original = "self.unflushed_guests.load(Ordering::Acquire)"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.unflushed_guests.load(Ordering::Relaxed)"
 
 [[invariant]]
 claim = "A captured Kafka offset checkpoint stamped with a commit's revision encodes that commit's offset after releasing the assignment barrier: the commit stores the partition's offset before it advances the revision, capture reads the revision before retaining the table and encoding its offsets, and advancing releases what reading the revision acquires."
@@ -523,19 +783,19 @@ weakened = ".compare_exchange_weak(state, state + 1, Ordering::Release, Ordering
 
 [[qualification]]
 failure = "the cut omitted a publication registered before it closed"
-id = "server.backup.relaxed-drain-observation"
+id = "server.backup.missing-cut-acquire"
 invariant = "server.backup.cut-includes-publication"
-original = "while fence.state.load(Ordering::Acquire) & ACTIVE != 0 {"
+original = ".compare_exchange_weak(state, state | CLOSED, Ordering::AcqRel, Ordering::Relaxed)"
 path = "src/runtime/backup_capture_fence.rs"
-weakened = "while fence.state.load(Ordering::Relaxed) & ACTIVE != 0 {"
+weakened = ".compare_exchange_weak(state, state | CLOSED, Ordering::Release, Ordering::Relaxed)"
 
 [[qualification]]
 failure = "a publisher observed the cut generation without its prior writes"
-id = "server.backup.relaxed-cut-close"
+id = "server.backup.missing-cut-release"
 invariant = "server.backup.cut-generation"
-original = "let previous = fence.state.fetch_or(CLOSED, Ordering::Release);"
+original = ".compare_exchange_weak(state, state | CLOSED, Ordering::AcqRel, Ordering::Relaxed)"
 path = "src/runtime/backup_capture_fence.rs"
-weakened = "let previous = fence.state.fetch_or(CLOSED, Ordering::Relaxed);"
+weakened = ".compare_exchange_weak(state, state | CLOSED, Ordering::Acquire, Ordering::Relaxed)"
 
 [[invariant]]
 claim = "Concurrent runtime admission and transport cancellation choose exactly one irreversible relay verdict; later participants cannot overwrite the winner."

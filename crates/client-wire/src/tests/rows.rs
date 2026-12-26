@@ -7,7 +7,9 @@ use bytes::Bytes;
 use error_stack::Report;
 use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector, WIPOffset};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{DurationValue, FieldName, ParseAsType, SchemaField, Timestamp};
+use nervix_models::{
+    DecimalType, DecimalValue, DurationValue, FieldName, ParseAsType, SchemaField, Timestamp,
+};
 
 use super::{
     fixtures::{
@@ -567,7 +569,7 @@ fn malformed_cells_are_refused() {
         let inner = wire::Cell::create(
             builder,
             &wire::CellArgs {
-                value_type: wire::CellValue(19),
+                value_type: wire::CellValue(20),
                 value: Some(inner.as_union_value()),
             },
         );
@@ -590,9 +592,128 @@ fn malformed_cells_are_refused() {
         decode_error(ServerMessage::decode(&raw_server(bytes))),
         WireDecodeError::UnknownUnionVariant {
             field: "Cell.value",
-            discriminant: 19,
+            discriminant: 20,
         }
     );
+
+    // An unscaled decimal of a width no decimal has: neither 16 nor 32 bytes.
+    for width in [0_usize, 15, 17, 31, 33] {
+        let bytes = one_cell_rows(|builder| {
+            let unscaled = builder.create_vector(&vec![0_u8; width]);
+            let value = wire::DecimalCell::create(
+                builder,
+                &wire::DecimalCellArgs {
+                    unscaled: Some(unscaled),
+                },
+            );
+            wire::Cell::create(
+                builder,
+                &wire::CellArgs {
+                    value_type: wire::CellValue::DecimalCell,
+                    value: Some(value.as_union_value()),
+                },
+            )
+        });
+        assert_eq!(
+            decode_error(ServerMessage::decode(&raw_server(bytes))),
+            WireDecodeError::InvalidValue {
+                field: "DecimalCell.unscaled",
+                kind: "16- or 32-byte unscaled decimal",
+            },
+            "{width} bytes"
+        );
+    }
+}
+
+fn decimal(precision: u64, scale: u64) -> ParseAsType {
+    ParseAsType::Decimal(DecimalType::new(precision, scale).assured("valid test digits"))
+}
+
+fn decimal_value(text: &str, precision: u64, scale: u64) -> DecimalValue {
+    let digits = DecimalType::new(precision, scale)
+        .assured("valid test digits")
+        .digits();
+    DecimalValue::read(text, digits).assured("the test text is a value of its digits")
+}
+
+#[test]
+fn decimal_cells_must_hold_a_value_of_their_fields_digits() {
+    let price: FieldName = name("price");
+    let rows = unparametrized_rows(&[|cells| cells.push_decimal(decimal_value("19.90", 10, 2))]);
+    rows.batch()
+        .conform(&unparametrized_schema(vec![field("price", decimal(10, 2))]))
+        .assured("a value of the field's digits conforms");
+    let CellView::Decimal(cell) = rows
+        .batch()
+        .row(0)
+        .assured("one row")
+        .get(0)
+        .assured("one cell")
+    else {
+        panic!("a decimal reads as a decimal view");
+    };
+    assert_eq!(cell.unscaled_bytes(), 1990_i128.to_le_bytes());
+
+    // Another scale reads the same integer as another number, and its digits decide nothing about
+    // the cell; the width and the precision do.
+    rows.batch()
+        .conform(&unparametrized_schema(vec![field("price", decimal(38, 4))]))
+        .assured("the cell's width and digits fit DECIMAL<38, 4> too");
+    for (expected, precision, scale) in [(decimal(39, 2), 39, 2), (decimal(3, 0), 3, 0)] {
+        let ParseAsType::Decimal(expected) = expected else {
+            unreachable!("the test types are decimals");
+        };
+        assert_eq!(
+            conformance_error(
+                &rows,
+                &unparametrized_schema(vec![field("price", decimal(precision, scale))])
+            ),
+            RowConformanceError::DecimalOutsideField {
+                location: RowLocation::Row { index: 0 },
+                field: price.clone(),
+                expected,
+            }
+        );
+    }
+    assert_eq!(
+        conformance_error(
+            &rows,
+            &unparametrized_schema(vec![field("price", ParseAsType::I64)])
+        ),
+        RowConformanceError::TypeMismatch {
+            location: RowLocation::Row { index: 0 },
+            field: price.clone(),
+            expected: ParseAsType::I64,
+            actual: "DECIMAL",
+        }
+    );
+    let rows = unparametrized_rows(&[|cells| cells.push_i64(1990)]);
+    assert!(matches!(
+        conformance_error(
+            &rows,
+            &unparametrized_schema(vec![field("price", decimal(10, 2))])
+        ),
+        RowConformanceError::TypeMismatch { actual: "I64", .. }
+    ));
+    // A list element is held to the list's decimal digits.
+    let rows = unparametrized_rows(&[|cells| {
+        cells.push_list(|items| items.push_decimal(decimal_value("-1.5", 40, 1)))
+    }]);
+    let listed = |precision, scale| {
+        unparametrized_schema(vec![field(
+            "prices",
+            ParseAsType::Vec {
+                element: Box::new(decimal(precision, scale)),
+            },
+        )])
+    };
+    rows.batch()
+        .conform(&listed(40, 1))
+        .assured("a list element of the list's digits conforms");
+    assert!(matches!(
+        conformance_error(&rows, &listed(38, 1)),
+        RowConformanceError::DecimalOutsideField { .. }
+    ));
 }
 
 #[test]
@@ -794,6 +915,25 @@ fn every_cell_kind_stays_within_its_table_bound() {
             })
             .assured("a row of small cells fits the default limits");
     }
+    // A decimal cell holds its unscaled integer beyond its tables, as a string cell its text.
+    for value in [
+        decimal_value("-99999999.99", 10, 2),
+        decimal_value("1.000000", 76, 6),
+    ] {
+        batch
+            .push_row(|cells| {
+                let before = cells.encoded_bytes();
+                cells.push_decimal(value)?;
+                let grown = cells.encoded_bytes() - before;
+                let payload = value.to_le_bytes().as_slice().len();
+                assert!(
+                    grown <= CELL_TABLES_BYTES + payload,
+                    "a decimal cell grew the frame by {grown} bytes"
+                );
+                Ok(())
+            })
+            .assured("a row of one decimal fits the default limits");
+    }
 }
 
 fn schema_reply(
@@ -962,6 +1102,42 @@ fn malformed_schemas_are_refused() {
         Some(2),
     );
     assert!(ServerMessage::decode(&raw_server(bytes)).is_ok());
+
+    // A decimal field type outside the digits a decimal can declare.
+    for (precision, scale) in [(0, 0), (77, 0), (10, 11), (u8::MAX, 2)] {
+        let bytes = schema_reply(|builder| decimal_type(builder, precision, scale), None);
+        assert_eq!(
+            decode_error(ServerMessage::decode(&raw_server(bytes))),
+            WireDecodeError::InvalidValue {
+                field: "DecimalFieldType",
+                kind: "DECIMAL precision and scale",
+            },
+            "DECIMAL<{precision}, {scale}>"
+        );
+    }
+    for (precision, scale) in [(1, 0), (1, 1), (38, 38), (39, 0), (76, 76)] {
+        let bytes = schema_reply(|builder| decimal_type(builder, precision, scale), None);
+        assert!(
+            ServerMessage::decode(&raw_server(bytes)).is_ok(),
+            "DECIMAL<{precision}, {scale}>"
+        );
+    }
+}
+
+fn decimal_type(
+    builder: &mut FlatBufferBuilder<'static>,
+    precision: u8,
+    scale: u8,
+) -> WIPOffset<wire::FieldType<'static>> {
+    let decimal =
+        wire::DecimalFieldType::create(builder, &wire::DecimalFieldTypeArgs { precision, scale });
+    wire::FieldType::create(
+        builder,
+        &wire::FieldTypeArgs {
+            shape_type: wire::FieldTypeShape::DecimalFieldType,
+            shape: Some(decimal.as_union_value()),
+        },
+    )
 }
 
 /// A small schema whose display text is known exactly: fields out of name order, an optional, a
@@ -1000,6 +1176,13 @@ fn display_schema(parametrized: bool) -> RowSchema {
                     element: Box::new(ParseAsType::String),
                 },
             ),
+            field("price", decimal(10, 2)),
+            field(
+                "rates",
+                ParseAsType::Vec {
+                    element: Box::new(decimal(40, 4)),
+                },
+            ),
         ],
         parametrization: parametrized.then_some(parametrization),
     }
@@ -1023,6 +1206,11 @@ fn write_display_row(
         tags.push_string("a")?;
         tags.push_string("b")?;
         Ok(())
+    })?;
+    cells.push_decimal(decimal_value("-0.05", 10, 2))?;
+    cells.push_list(|rates| {
+        rates.push_decimal(decimal_value("19.9", 40, 4))?;
+        rates.push_decimal(decimal_value("0", 40, 4))
     })
 }
 
@@ -1053,13 +1241,19 @@ fn rows_display_as_json_objects_in_field_name_order_after_their_branch_key() {
     assert_eq!(
         lines,
         [
-            "key={\"tenant\":\"acme\",\"region\":7} \
-             payload={\"amount\":0.5,\"secret\":\"<masked>\",\"seen_at\":\"1970-01-01T00:00:01.\
-             500+00:00\",\"tags\":[\"a\",\"b\"],\"user_id\":1}",
-            "key={\"tenant\":\"acme\",\"region\":7} \
-             payload={\"amount\":0.10000000149011612,\"note\":\"say \
-             \\\"hi\\\"\\n\",\"secret\":\"<masked>\",\"seen_at\":\"1970-01-01T00:00:01.500+00:00\"\
-             ,\"tags\":[\"a\",\"b\"],\"user_id\":2}",
+            concat!(
+                r#"key={"tenant":"acme","region":7} "#,
+                r#"payload={"amount":0.5,"price":-0.05,"rates":[19.9000,0.0000],"#,
+                r#""secret":"<masked>","seen_at":"1970-01-01T00:00:01.500+00:00","#,
+                r#""tags":["a","b"],"user_id":1}"#,
+            ),
+            concat!(
+                r#"key={"tenant":"acme","region":7} "#,
+                r#"payload={"amount":0.10000000149011612,"note":"say \"hi\"\n","#,
+                r#""price":-0.05,"rates":[19.9000,0.0000],"#,
+                r#""secret":"<masked>","seen_at":"1970-01-01T00:00:01.500+00:00","#,
+                r#""tags":["a","b"],"user_id":2}"#,
+            ),
         ]
     );
 
@@ -1093,9 +1287,10 @@ fn unparametrized_rows_display_without_a_key() {
         .assured("the batch follows the display schema");
     assert_eq!(
         lines,
-        [
-            "{\"amount\":-1.25,\"note\":\"\",\"secret\":\"<masked>\",\"seen_at\":\"1970-01-01T00:\
-             00:01.500+00:00\",\"tags\":[\"a\",\"b\"],\"user_id\":3}"
-        ]
+        [concat!(
+            r#"{"amount":-1.25,"note":"","price":-0.05,"rates":[19.9000,0.0000],"#,
+            r#""secret":"<masked>","seen_at":"1970-01-01T00:00:01.500+00:00","#,
+            r#""tags":["a","b"],"user_id":3}"#,
+        )]
     );
 }

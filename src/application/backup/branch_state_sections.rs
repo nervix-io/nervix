@@ -53,10 +53,12 @@ impl SessionServiceImpl {
         if captured.is_empty() {
             return Ok(staged);
         }
-        let models = self
-            .inner
-            .registry
-            .transaction_planning_models(&request.domain);
+        // The schemas come from the Models of the same configuration capture the cut placed its
+        // units by.
+        let models = match scheduled {
+            Some(scheduled) => scheduled.schedule.models(),
+            None => nervix_models::ModelIndex::new(),
+        };
         let schemas =
             BranchStateSchemas::resolve(&request.domain, &models).change_context_lazy(|| {
                 failure_context(&request.domain, "backup state section operation failed")
@@ -76,7 +78,7 @@ impl SessionServiceImpl {
             let sections = match captured.state {
                 CapturedBranchStateKind::Inferencer(_)
                 | CapturedBranchStateKind::StoredInferencer(_) => {
-                    self.stage_inferencer_sections(executor, captured, node, request)
+                    self.stage_inferencer_sections(executor, captured, node, scheduled, request)
                         .await?
                 }
                 CapturedBranchStateKind::Deduplicator(_)
@@ -113,7 +115,7 @@ impl SessionServiceImpl {
         let keyspace = match captured.state {
             CapturedBranchStateKind::Deduplicator(keyspace) => keyspace,
             CapturedBranchStateKind::StoredDeduplicator(checkpoint) => checkpoint
-                .open_keyspace(&self.inner.runtime, executor)
+                .open_keyspace(&self.inner.runtime, executor, key_schema)
                 .await
                 .map_err(|error| {
                     error.change_context(failure_context(
@@ -124,7 +126,16 @@ impl SessionServiceImpl {
             _ => return Ok(Vec::new()),
         };
         let branch = captured.branch_fingerprint;
-        let groups = keyspace.groups(BRANCH_STATE_GROUP_BYTES / 2);
+        let incarnation = keyspace.incarnation();
+        // A branch that never published a key has no lifetime to name and restores empty.
+        if branch.is_some() && incarnation.is_none() {
+            return Ok(Vec::new());
+        }
+        let groups = keyspace
+            .groups(key_schema, BRANCH_STATE_GROUP_BYTES / 2)
+            .change_context_lazy(|| {
+                failure_context(domain, "deduplicator keys could not be grouped")
+            })?;
         let descriptor = DeduplicatorStateDescriptor {
             domain: domain.clone(),
             entity: entity.clone(),
@@ -133,6 +144,7 @@ impl SessionServiceImpl {
             branch_fingerprint: branch,
             branch: archive_branch(captured.placement.branch_key),
             revision: keyspace.revision(),
+            incarnation,
             keys: u64::try_from(keyspace.key_count()).verified("an addressable key count fits"),
             groups: u32::try_from(groups.len())
                 .map_err(|_| failed(domain, "too many deduplicator key groups"))?,

@@ -23,13 +23,13 @@ use arrow_ipc::writer::StreamWriter;
 use async_trait::async_trait;
 use bytes::Bytes;
 use error_stack::Report;
-use futures_util::future::join_all;
+use futures_util::{future::Either, stream::FuturesUnordered};
 use nervix_connector::{
     EmitterFinish, EmitterFinishResult, EmitterLifecycle, EmitterRecordId, EmitterRecordPosition,
-    EmitterWriteError, PerRecordOutcome, RejectedEmitterMember,
+    EmitterWriteError, RejectedEmitterMember,
 };
 use nervix_models::{EmitterBatchPolicy, MessageErrorOperation, Timestamp};
-use nervix_primitives::time::uuid_v7;
+use nervix_primitives::{stream, time::uuid_v7};
 
 use super::{
     internal_batch_payloads::{PreparedContent, PreparedPayload},
@@ -60,6 +60,11 @@ pub(super) struct ClientConsumerConnector {
     key: DomainNodeRef,
     output_schema: Arc<CompiledSchema>,
     batch: EmitterBatchPolicy,
+}
+
+impl nervix_connector::ConnectorDeclarations for ClientConsumerConnector {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_models::defined_names(nervix_models::ConnectorKind::Client);
 }
 
 impl ClientConsumerConnector {
@@ -120,6 +125,12 @@ impl ClientConsumerConnector {
         if let Some(previous) = replaced {
             previous.replace();
         }
+        // A consumer opened from now on reaches the endpoint inserted above.
+        context
+            .runtime
+            .inner
+            .client_endpoint_starts
+            .send_replace(());
         Self {
             endpoint,
             runtime: context.runtime.clone(),
@@ -319,71 +330,91 @@ impl EmitterConnector for ClientConsumerConnector {
             return Ok(());
         }
         let write = client_payloads.next_write();
-        let endpoint = self.endpoint.clone();
-        let results = join_all(
-            write
-                .records
-                .into_iter()
-                .enumerate()
-                .map(|(index, payload)| {
-                    let endpoint = endpoint.clone();
-                    async move {
-                        (
-                            EmitterRecordId::new(index),
-                            payload.execution_now,
-                            endpoint.publish(payload).await,
-                        )
-                    }
-                }),
-        )
-        .await;
+        let one_payload = write.records.len() == 1;
+        let deliveries = write
+            .records
+            .into_iter()
+            .enumerate()
+            .map(|(index, payload)| {
+                let endpoint = self.endpoint.clone();
+                async move {
+                    (
+                        EmitterRecordId::new(index),
+                        payload.execution_now,
+                        endpoint.publish(payload).await,
+                    )
+                }
+            });
+        // An answer belongs to one delivery. Apply it before waiting for other consumers or
+        // deliveries, so an enforced stop cannot hide an acknowledgement already in hand.
+        let mut results = std::pin::pin!(if one_payload {
+            Either::Left(stream::iter(deliveries).then(std::convert::identity))
+        } else {
+            Either::Right(deliveries.collect::<FuturesUnordered<_>>())
+        });
         // A failed delivery names this emitter's connector, as the vocabulary displays it.
         let connector = self.kind().connector().keyword();
-        let mut outcome = PerRecordOutcome::with_capacity(results.len());
-        let mut given_up = Vec::new();
-        for (id, occurred_at, result) in results {
-            match result {
-                Ok(ClientEmitterResult::Acknowledged) => outcome.deliver(id),
+        let mut last_failure = None;
+        while let Some((id, occurred_at, result)) = results.next().await {
+            let failure = match result {
+                Ok(ClientEmitterResult::Acknowledged) => {
+                    client_payloads.confirm_written(batches, &write.payloads, id)?;
+                    continue;
+                }
                 Ok(ClientEmitterResult::Rejected(reason)) => {
                     // A consumer refuses a delivery with a reason of its own text and no code.
-                    outcome.reject(RejectedEmitterMember::external(
-                        id,
-                        occurred_at,
-                        reason,
-                        None,
-                    ));
+                    let answer = RejectedEmitterMember::external(id, occurred_at, reason, None);
+                    let mut rejected = Vec::new();
+                    client_payloads.reject_written(
+                        batches,
+                        &write.payloads,
+                        answer,
+                        &mut rejected,
+                    )?;
+                    finish_rejected_records(
+                        context,
+                        batches,
+                        rejected,
+                        MessageErrorOperation::Publish,
+                    )
+                    .await?;
+                    continue;
                 }
                 // The delivery owner retries a delivery by itself and measured the emitter's
                 // GIVE UP AFTER from its first failed attempt, so the emitter gives the payload's
                 // batches up rather than retrying it once more.
                 Ok(ClientEmitterResult::GivenUp(latest)) => {
-                    given_up.push(id);
-                    outcome.fail(
-                        Report::new(EmitterWriteError::Publish { connector })
-                            .attach_printable(latest.to_string()),
-                    );
+                    client_payloads.give_up_written(batches, &write.payloads, id)?;
+                    Report::new(EmitterWriteError::Publish { connector })
+                        .attach_printable(latest.to_string())
                 }
-                Ok(ClientEmitterResult::Unconsumed) => outcome.fail(
+                Ok(ClientEmitterResult::Unconsumed) => {
                     Report::new(EmitterWriteError::Publish { connector }).attach_printable(
                         "no consumer was attached to take the delivery while its domain stopped",
-                    ),
-                ),
-                Err(refusal) => outcome.fail(
-                    Report::new(EmitterWriteError::Publish { connector })
-                        .attach_printable(format!("client delivery unavailable: {refusal:?}")),
-                ),
+                    )
+                }
+                Err(refusal) => Report::new(EmitterWriteError::Publish { connector })
+                    .attach_printable(format!("client delivery unavailable: {refusal:?}")),
+            };
+            // Preserve the last failure in write order even when deliveries answer out of order.
+            if last_failure
+                .as_ref()
+                .is_none_or(|(index, _)| *index < id.index())
+            {
+                last_failure = Some((id.index(), failure));
             }
         }
-        for id in given_up {
-            client_payloads.give_up_written(batches, &write.payloads, id)?;
+        match last_failure {
+            Some((_, error)) => Err(emitter_publish_failure(error)),
+            None => Ok(()),
         }
-        client_payloads
-            .answers(batches, write.payloads, outcome, context.lost_in_flight)?
-            .apply(context, batches, DeliveredAcknowledgements::Host)
-            .await
     }
 }
 
 #[cfg(test)]
 #[path = "emitter_client_properties.rs"]
 mod properties;
+
+#[cfg(test)]
+#[path = "emitter_client_tests.rs"]
+mod tests;

@@ -101,7 +101,8 @@ pub(crate) struct IngestorSpec {
 impl IngestorSpec {
     /// Whether the ingestor's programs may read the transport headers of its messages.
     pub(crate) fn reads_headers(&self) -> bool {
-        self.declared_input.entity_kind().reads_headers()
+        nervix_models::IngestorEntityCapabilities::of(self.declared_input.entity_kind())
+            .reads_headers()
     }
 }
 
@@ -161,6 +162,7 @@ client_plan!(HttpRequestIngestorStartPlan {
     method: String,
     headers: Vec<nervix_models::HttpRequestHeader>,
     response: nervix_models::HttpBodyReading,
+    responses: nervix_models::HttpResponseRules,
     every: nervix_models::DomainClockPeriod,
 });
 
@@ -538,6 +540,22 @@ impl IngestorStartPlan {
         plan
     }
 
+    /// The endpoint whose requests this ingestor takes, for one that reads a server endpoint.
+    pub(in crate::registry) fn endpoint(&self) -> Option<&EndpointName> {
+        let IngestorInputPlan::Transport(input) = &self.input else {
+            return None;
+        };
+        match &input.source {
+            IngestorConnectorPlan::Http(HttpIngestorStartPlan::Endpoint(
+                HttpEndpointIngestorStartPlan(intake),
+            ))
+            | IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Endpoint(
+                WebsocketsEndpointIngestorStartPlan(intake),
+            )) => Some(&intake.endpoint),
+            _ => None,
+        }
+    }
+
     /// Whether replacing this input retires external state that outlives its execution.
     /// Routes and codecs do not identify the MQTT session, so changing them alone retains it.
     /// A changed owned Pulsar ingestor needs a resolved subscription comparison at composition;
@@ -681,15 +699,14 @@ impl IngestorStartPlan {
             declared_input: DeclaredIngestorInput {
                 entity: ingestor.input.entity_kind(),
                 quiesce: ingestor.input.quiesce().clone(),
-                allowed_quiesce: ingestor
-                    .input
-                    .entity_kind()
-                    .capabilities()
-                    .quiesce
-                    .iter()
-                    .map(|declared| declared.kind)
-                    .filter(|kind| ingestor.input.supports_quiesce_kind(*kind))
-                    .collect(),
+                allowed_quiesce: nervix_models::IngestorEntityCapabilities::of(
+                    ingestor.input.entity_kind(),
+                )
+                .quiesce
+                .iter()
+                .map(|declared| declared.kind)
+                .filter(|kind| ingestor.input.supports_quiesce_kind(*kind))
+                .collect(),
             },
         };
         Ok(Self {
@@ -697,23 +714,6 @@ impl IngestorStartPlan {
             input,
             suspended: false,
         })
-    }
-
-    /// Whether this ingestor keeps the offsets it resumes from as domain state, which its
-    /// placement then replicates.
-    pub(crate) fn keeps_domain_offsets(&self) -> bool {
-        matches!(
-            &self.input,
-            IngestorInputPlan::Transport(TransportInputPlan {
-                source: IngestorConnectorPlan::Kafka(KafkaIngestorStartPlan::Topic(
-                    KafkaTopicIngestorStartPlan {
-                        offsets: KafkaOffsetPlan::Domain(_),
-                        ..
-                    }
-                )),
-                ..
-            })
-        )
     }
 }
 
@@ -1090,6 +1090,7 @@ impl IngestorConnectorPlan {
                         client: expected,
                         method,
                         headers,
+                        responses,
                         every,
                         ..
                     },
@@ -1108,8 +1109,10 @@ impl IngestorConnectorPlan {
                     headers: headers.clone(),
                     response: nervix_models::HttpBodyReading::of(
                         polled.max_body_size_in_effect(),
+                        responses,
                         codec.decodes_value_by_value(),
                     ),
+                    responses: responses.clone(),
                     every: *every,
                 },
             ))),
@@ -1454,6 +1457,9 @@ mod tests {
                 method: "GET".to_owned(),
                 headers: Vec::new(),
                 max_body_size: None,
+                responses: nervix_models::HttpResponseRules::every_status(
+                    nervix_models::HttpResponseOutcome::Retry,
+                ),
                 every: cadence(),
                 mode: nervix_models::HttpRequestIngestMode::NoAck,
                 quiesce: IngestQuiesceMode::Suspend,
@@ -1473,6 +1479,9 @@ mod tests {
                     response: nervix_models::HttpBodyReading::Whole {
                         max_body_size: nervix_models::HTTP_DEFAULT_MAX_BODY_SIZE,
                     },
+                    responses: nervix_models::HttpResponseRules::every_status(
+                        nervix_models::HttpResponseOutcome::Retry,
+                    ),
                     every: cadence(),
                 },
             )),
@@ -1879,7 +1888,6 @@ mod tests {
             plan.ingestor.declared_input.quiesce_mode(),
             declared.quiesce()
         );
-        assert!(!plan.keeps_domain_offsets());
     }
 
     /// A WebSockets connection whose client names the signaling protocol `handshake`.
@@ -2114,7 +2122,6 @@ mod tests {
             &transport_plan(plan).source,
             IngestorConnectorPlan::Kafka(KafkaIngestorStartPlan::Topic(source)) if source.offsets == domain_offsets
         ));
-        assert!(plan.keeps_domain_offsets());
     }
 
     #[test]

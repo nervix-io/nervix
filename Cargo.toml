@@ -81,6 +81,7 @@ shuttle = [
   "nervix-connector-nats/shuttle",
   "nervix-connector-otel/shuttle",
   "nervix-connector-postgres/shuttle",
+  "nervix-connector-prometheus/shuttle",
   "nervix-connector-pulsar/shuttle",
   "nervix-connector-rabbitmq/shuttle",
   "nervix-connector-redis/shuttle",
@@ -103,6 +104,7 @@ shuttle = [
 testing = [
   "nervix-interconnect/testing",
   "dep:nervix-connector-fake",
+  "nervix-connector-iceberg/testing",
   "nervix-connector-kafka/testing",
   "nervix-connector-syslog/testing",
   "nervix-consensus/testing",
@@ -145,6 +147,7 @@ arrow-select = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 base64-simd = { workspace = true }
+bigdecimal = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
 chitchat = { workspace = true }
@@ -153,6 +156,7 @@ ciborium = { workspace = true }
 ciborium-ll = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 clap_complete = { workspace = true }
+equivalent = { workspace = true }
 error-stack = { workspace = true }
 eventsource-stream = { workspace = true }
 faster-hex = { workspace = true }
@@ -226,6 +230,8 @@ nervix-plexus = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
 nervix-rate-limit = { workspace = true }
 nervix-recovery = { workspace = true }
+nervix-relay-slicing = { workspace = true }
+nervix-revision-installation = { workspace = true }
 nervix-roto = { workspace = true }
 nervix-simd-kernels = { workspace = true }
 nervix-storage-keys = { workspace = true }
@@ -234,7 +240,6 @@ nervix-vm = { workspace = true }
 nervix-wasm = { workspace = true }
 nix = { workspace = true, features = ["fs"] }
 nonzero_ext = { workspace = true }
-notify = { workspace = true }
 num-rational = { workspace = true }
 nvml-wrapper = { workspace = true }
 opentelemetry = { workspace = true }
@@ -266,7 +271,7 @@ rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 ryu = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 shuttle = { workspace = true, optional = true }
 signal-hook = { workspace = true }
 simd-json = { workspace = true }
@@ -296,6 +301,14 @@ uuid = { workspace = true, features = ["v7"] }
 webpki-roots = { workspace = true }
 zeroize = { workspace = true }
 
+# ONNX Runtime and the server's other C libraries allocate through jemalloc too, so the process's
+# memory figures cover them and a thread's counters include what they take. A fuzz build keeps the C
+# library's allocator, which its sanitizer stands in for.
+[target.'cfg(not(fuzzing))'.dependencies]
+tikv-jemallocator = { workspace = true, features = [
+  "override_allocator_on_supported_platforms",
+] }
+
 [dev-dependencies]
 alloc_count = { workspace = true }
 # Resource tests build uploaded archives.
@@ -307,6 +320,8 @@ nervix-arbitrary = { workspace = true }
 nervix-client-core = { workspace = true, features = ["arrow"] }
 nervix-connector-fake = { workspace = true }
 nervix-consensus = { workspace = true, features = ["testing"] }
+# The continuation seal's tests start a key at its invocation limit.
+nervix-crypto = { workspace = true, features = ["testing"] }
 nervix-licensing-protocol = { workspace = true, features = ["testing"] }
 nervix-model-harness = { workspace = true }
 # The runtime's timer tests advance a paused clock.
@@ -367,6 +382,16 @@ required-features = ["benchmarks"]
 
 [[bench]]
 harness = false
+name = "branch_table"
+required-features = ["benchmarks"]
+
+[[bench]]
+harness = false
+name = "state_units"
+required-features = ["benchmarks"]
+
+[[bench]]
+harness = false
 name = "window_sketches"
 required-features = ["benchmarks"]
 
@@ -404,32 +429,53 @@ members = [
   "crates/client-wire",
   "crates/columnar-json",
   "crates/connector",
+  "crates/connector/declarations",
   "crates/connector-fake",
   "crates/connectors/clickhouse",
+  "crates/connectors/clickhouse/declarations",
   "crates/connectors/http",
+  "crates/connectors/http/declarations",
   "crates/connectors/iceberg",
+  "crates/connectors/iceberg/declarations",
   "crates/connectors/kafka",
+  "crates/connectors/kafka/declarations",
   "crates/connectors/mongodb",
+  "crates/connectors/mongodb/declarations",
   "crates/connectors/mqtt",
+  "crates/connectors/mqtt/declarations",
   "crates/connectors/mysql",
+  "crates/connectors/mysql/declarations",
   "crates/connectors/nats",
+  "crates/connectors/nats/declarations",
   "crates/connectors/otel",
+  "crates/connectors/otel/declarations",
   "crates/connectors/postgres",
+  "crates/connectors/postgres/declarations",
   "crates/connectors/prometheus",
+  "crates/connectors/prometheus/declarations",
   "crates/connectors/pulsar",
+  "crates/connectors/pulsar/declarations",
   "crates/connectors/rabbitmq",
+  "crates/connectors/rabbitmq/declarations",
   "crates/connectors/redis",
+  "crates/connectors/redis/declarations",
   "crates/connectors/sentry",
+  "crates/connectors/sentry/declarations",
   "crates/connectors/sqs",
+  "crates/connectors/sqs/declarations",
   "crates/connectors/syslog",
+  "crates/connectors/syslog/declarations",
   "crates/connectors/websockets",
+  "crates/connectors/websockets/declarations",
   "crates/connectors/zeromq",
+  "crates/connectors/zeromq/declarations",
   "crates/consensus",
   "crates/crypto",
   "crates/crypto/policy",
   "crates/tls",
   "crates/dataflow-graph",
   "crates/deadlock",
+  "crates/decimal",
   "crates/dns",
   "crates/duration-interchange",
   "crates/execution",
@@ -454,6 +500,8 @@ members = [
   "crates/rate-limit",
   "crates/recovery",
   "crates/relay-channel",
+  "crates/relay-slicing",
+  "crates/revision-installation",
   "crates/simd-kernels",
   "crates/storage-keys",
   "crates/test-environment",
@@ -491,12 +539,14 @@ ahash-compile-time = { package = "ahash", version = "0.8", default-features = fa
   "std",
 ] }
 aho-corasick = "1"
+# The test allocator counts per thread. Version 0.4 also updates process-wide atomics on every allocation.
 alloc_count = "0.3.1"
 anyhow = "1"
-apache-avro = "0.21.0"
+# 0.23 adds a decode depth limit of 32, below the depth of valid Plexus array schemas.
+apache-avro = "0.22.0"
 arc-swap = "1.9.1"
-arch-into = { version = "0.0.1-alpha.5", features = ["no-arch-32"] }
-ariadne = "0.5"
+arch-into = { version = "0.1.1", features = ["no-arch-32"] }
+ariadne = "0.6.0"
 arrow-arith = "58"
 arrow-array = "58"
 arrow-buffer = "58"
@@ -507,14 +557,16 @@ arrow-ord = "58"
 arrow-schema = "58"
 arrow-select = "58"
 arrow-string = "58"
-ascii-dag = "0.9"
-astral-tokio-tar = { version = "0.6.4", default-features = false }
+ascii-dag = "0.11.0"
+astral-tokio-tar = { version = "0.7.1", default-features = false }
 axum = { version = "0.8.9", default-features = false, features = [
   "http1",
   "http2",
   "json",
   "tokio",
 ] }
+azure_core = { version = "1.1", default-features = false }
+azure_identity = { version = "1.0", default-features = false }
 # RFC 9964 support and key-import fixes live in the maintained Nervix integration branch.
 jsonwebtoken = { git = "https://github.com/nervix-io/jsonwebtoken.git", rev = "2529d56b4769837a11e29e9375827db1cb60f6f3", default-features = false, features = [
   "aws_lc_rs",
@@ -536,7 +588,7 @@ async-nats = { version = "0.49.1", default-features = false, features = [
 async-rs = { version = "0.8.12", default-features = false, features = [
   "tokio",
 ] }
-async-tar = { version = "0.6", default-features = false }
+async-tar = { version = "0.7.0", default-features = false }
 async-trait = "0.1"
 aws-config = "1.8"
 aws-credential-types = "1.2"
@@ -553,18 +605,30 @@ aws-sdk-sqs = { version = "1.76", default-features = false, features = [
   "default-https-client",
   "rt-tokio",
 ] }
+# The KMS client of the storage keys' `aws_kms` wrapping authority. Like SQS, it disables the SDK's TLS
+# defaults so the Smithy client the authority builds owns AWS-LC selection.
+aws-sdk-kms = { version = "1.120", default-features = false, features = [
+  "default-https-client",
+  "rt-tokio",
+] }
 aws-smithy-http-client = "1.1.12"
 # The DNS hook trait a Smithy HTTP client resolves hosts through, implemented by nervix-dns.
 aws-smithy-runtime-api = { version = "1.18", features = ["client"] }
-base64 = "0.22"
+base64 = "0.23.1"
 base64-simd = "0.8"
 bb8 = "0.9.1"
+bigdecimal = { version = "0.4.11", default-features = false, features = [
+  "std",
+] }
 blake3 = "1"
-bolero = "=0.13.4"
+bnum = { version = "0.13.0", default-features = false }
+# The newest generator derive requires indexmap 2.11.2 exactly. The workspace needs newer IndexMap.
+bolero = "0.13.4"
 byte-unit = "5.2"
 bytes = "1.11"
 chitchat = "0.10.1"
 chrono = "0.4.44"
+# A client reuses its composed parser through the Cache API that 0.13 removed.
 chumsky = "0.12.0"
 ciborium = "0.2"
 ciborium-ll = "0.2"
@@ -578,17 +642,19 @@ combine = { version = "4.6.8", features = ["tokio"] }
 concurrent-queue = "2.5.0"
 console_error_panic_hook = "0.1"
 crc = "3.4"
-criterion = "0.5"
-cucumber = "0.22"
+criterion = "0.8.2"
+cucumber = "0.23.0"
 dashmap = "6"
 data-encoding = "2.11"
-# The deadlock detector of the `deloxide` diagnostic mode. Pinned to the exact release its adapter
-# in nervix-primitives was qualified against: a later release may change what it tracks or reports.
-deloxide = { version = "=1.1.0", default-features = false }
+# The deadlock detector of the `deloxide` diagnostic mode. Qualify release updates through the
+# nervix-primitives adapter and the Deloxide lanes.
+deloxide = { version = "1.1.0", default-features = false }
+equivalent = "1"
+# Product signatures use the Result alias and context contracts of 0.5.
 error-stack = "0.5"
 # The maintained fork strips the full UTF-8 BOM; upstream 0.2.3 slices inside that character.
 eventsource-stream = { git = "https://github.com/nervix-io/eventsource-stream.git", rev = "b318ee5447771317391e72669d876725a1d8a6cf" }
-faster-hex = "0.10"
+faster-hex = "2.1.0"
 fastrand = "2.4.1"
 fearless_simd = { version = "1.0", features = ["force_support_fallback"] }
 fjall = "3.0.4"
@@ -598,7 +664,10 @@ flate2 = "1"
 futures-channel = "0.3"
 futures-util = "0.3"
 globwalk = "0.9.1"
-gloo-net = "0.7"
+gloo-net = "0.8.0"
+# The generated Cloud KMS gRPC messages and client, for the storage keys' Google Cloud KMS
+# authority. It enables tonic's code generation only, so the channel's TLS stays the workspace's.
+googleapis-tonic-google-cloud-kms-v1 = "0.46.0"
 governor = "0.10.4"
 h2 = "0.4.21"
 hdrhistogram = "7.5.4"
@@ -639,11 +708,12 @@ jaq-core = "3"
 jaq-fmts = "0.1"
 jaq-json = "2"
 jaq-std = "3"
-jni = "0.22.4"
+jni = "0.22.5"
+lexical-core = "1"
 # The VM resolves time zone names only against the IANA database `jiff-tzdb` bundles, never against
 # the host, so every node running one build computes the same local times.
-jiff = { version = "0.2.35", default-features = false, features = ["std"] }
-jiff-tzdb = "0.1.9"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+jiff-tzdb = "1.0.0"
 js-sys = "0.3"
 # The RabbitMQ connector resolves its broker through the node resolver and hands Lapin the
 # established transport through `Connection::connector`. The `hickory-dns` feature stays off: it
@@ -680,8 +750,8 @@ mongodb = { version = "3.6.0", default-features = false, features = [
   "rustls-tls-aws-lc",
 ] }
 multer = "3"
-mysql_async = "0.36.2"
-mysql_common = { version = "0.35.5", default-features = false }
+mysql_async = "0.37.1"
+mysql_common = { version = "0.37.3", default-features = false }
 nervix-approx-into = { package = "nervix-approx-into", path = "crates/approx-into" }
 nervix-arbitrary = { package = "nervix-arbitrary", path = "crates/arbitrary" }
 nervix-backup = { package = "nervix-backup", path = "crates/backup" }
@@ -695,30 +765,51 @@ nervix-client-wire = { package = "nervix-client-wire", path = "crates/client-wir
 nervix-columnar-json = { package = "nervix-columnar-json", path = "crates/columnar-json" }
 nervix-connector = { package = "nervix-connector", path = "crates/connector" }
 nervix-connector-clickhouse = { package = "nervix-connector-clickhouse", path = "crates/connectors/clickhouse" }
+nervix-connector-clickhouse-declarations = { package = "nervix-connector-clickhouse-declarations", path = "crates/connectors/clickhouse/declarations" }
+nervix-connector-declarations = { package = "nervix-connector-declarations", path = "crates/connector/declarations" }
 nervix-connector-fake = { package = "nervix-connector-fake", path = "crates/connector-fake" }
 nervix-connector-http = { package = "nervix-connector-http", path = "crates/connectors/http" }
+nervix-connector-http-declarations = { package = "nervix-connector-http-declarations", path = "crates/connectors/http/declarations" }
 nervix-connector-iceberg = { package = "nervix-connector-iceberg", path = "crates/connectors/iceberg" }
+nervix-connector-iceberg-declarations = { package = "nervix-connector-iceberg-declarations", path = "crates/connectors/iceberg/declarations" }
 nervix-connector-kafka = { package = "nervix-connector-kafka", path = "crates/connectors/kafka" }
+nervix-connector-kafka-declarations = { package = "nervix-connector-kafka-declarations", path = "crates/connectors/kafka/declarations" }
 nervix-connector-mongodb = { package = "nervix-connector-mongodb", path = "crates/connectors/mongodb" }
+nervix-connector-mongodb-declarations = { package = "nervix-connector-mongodb-declarations", path = "crates/connectors/mongodb/declarations" }
 nervix-connector-mqtt = { package = "nervix-connector-mqtt", path = "crates/connectors/mqtt" }
+nervix-connector-mqtt-declarations = { package = "nervix-connector-mqtt-declarations", path = "crates/connectors/mqtt/declarations" }
 nervix-connector-mysql = { package = "nervix-connector-mysql", path = "crates/connectors/mysql" }
+nervix-connector-mysql-declarations = { package = "nervix-connector-mysql-declarations", path = "crates/connectors/mysql/declarations" }
 nervix-connector-nats = { package = "nervix-connector-nats", path = "crates/connectors/nats" }
+nervix-connector-nats-declarations = { package = "nervix-connector-nats-declarations", path = "crates/connectors/nats/declarations" }
 nervix-connector-otel = { package = "nervix-connector-otel", path = "crates/connectors/otel" }
+nervix-connector-otel-declarations = { package = "nervix-connector-otel-declarations", path = "crates/connectors/otel/declarations" }
 nervix-connector-postgres = { package = "nervix-connector-postgres", path = "crates/connectors/postgres" }
+nervix-connector-postgres-declarations = { package = "nervix-connector-postgres-declarations", path = "crates/connectors/postgres/declarations" }
 nervix-connector-prometheus = { package = "nervix-connector-prometheus", path = "crates/connectors/prometheus" }
+nervix-connector-prometheus-declarations = { package = "nervix-connector-prometheus-declarations", path = "crates/connectors/prometheus/declarations" }
 nervix-connector-pulsar = { package = "nervix-connector-pulsar", path = "crates/connectors/pulsar" }
+nervix-connector-pulsar-declarations = { package = "nervix-connector-pulsar-declarations", path = "crates/connectors/pulsar/declarations" }
 nervix-connector-rabbitmq = { package = "nervix-connector-rabbitmq", path = "crates/connectors/rabbitmq" }
+nervix-connector-rabbitmq-declarations = { package = "nervix-connector-rabbitmq-declarations", path = "crates/connectors/rabbitmq/declarations" }
 nervix-connector-redis = { package = "nervix-connector-redis", path = "crates/connectors/redis" }
+nervix-connector-redis-declarations = { package = "nervix-connector-redis-declarations", path = "crates/connectors/redis/declarations" }
 nervix-connector-sentry = { package = "nervix-connector-sentry", path = "crates/connectors/sentry" }
+nervix-connector-sentry-declarations = { package = "nervix-connector-sentry-declarations", path = "crates/connectors/sentry/declarations" }
 nervix-connector-sqs = { package = "nervix-connector-sqs", path = "crates/connectors/sqs" }
+nervix-connector-sqs-declarations = { package = "nervix-connector-sqs-declarations", path = "crates/connectors/sqs/declarations" }
 nervix-connector-syslog = { package = "nervix-connector-syslog", path = "crates/connectors/syslog" }
+nervix-connector-syslog-declarations = { package = "nervix-connector-syslog-declarations", path = "crates/connectors/syslog/declarations" }
 nervix-connector-websockets = { package = "nervix-connector-websockets", path = "crates/connectors/websockets" }
+nervix-connector-websockets-declarations = { package = "nervix-connector-websockets-declarations", path = "crates/connectors/websockets/declarations" }
 nervix-connector-zeromq = { package = "nervix-connector-zeromq", path = "crates/connectors/zeromq" }
+nervix-connector-zeromq-declarations = { package = "nervix-connector-zeromq-declarations", path = "crates/connectors/zeromq/declarations" }
 nervix-consensus = { package = "nervix-consensus", path = "crates/consensus" }
 nervix-crypto = { package = "nervix-crypto", path = "crates/crypto" }
 nervix-crypto-policy = { path = "crates/crypto/policy" }
 nervix-dataflow-graph = { package = "nervix-dataflow-graph", path = "crates/dataflow-graph" }
 nervix-deadlock = { package = "nervix-deadlock", path = "crates/deadlock" }
+nervix-decimal = { package = "nervix-decimal", path = "crates/decimal" }
 nervix-dns = { package = "nervix-dns", path = "crates/dns" }
 nervix-duration-interchange = { package = "nervix-duration-interchange", path = "crates/duration-interchange" }
 nervix-execution = { package = "nervix-execution", path = "crates/execution" }
@@ -737,6 +828,8 @@ nervix-primitives = { package = "nervix-primitives", path = "crates/primitives" 
 nervix-primitives-macros = { package = "nervix-primitives-macros", path = "crates/primitives/macros" }
 nervix-rate-limit = { package = "nervix-rate-limit", path = "crates/rate-limit" }
 nervix-recovery = { package = "nervix-recovery", path = "crates/recovery" }
+nervix-relay-slicing = { package = "nervix-relay-slicing", path = "crates/relay-slicing" }
+nervix-revision-installation = { package = "nervix-revision-installation", path = "crates/revision-installation" }
 nervix-roto = { package = "nervix-roto", path = "crates/nervix-roto" }
 nervix-server = { package = "nervix-server", path = "." }
 nervix-simd-kernels = { package = "nervix-simd-kernels", path = "crates/simd-kernels" }
@@ -746,45 +839,44 @@ nervix-tls = { path = "crates/tls" }
 nervix-vm = { package = "nervix-vm", path = "crates/nervix-vm" }
 nervix-wasm = { package = "nervix-wasm", path = "crates/nervix-wasm" }
 nervix-wasm-protocol = { package = "nervix-wasm-protocol", path = "crates/nervix-wasm-protocol" }
-nix = "0.30"
+nix = "0.32.0"
 # Compile-time checked non-zero literals, so a constant that must not be zero is rejected by the
 # compiler rather than by a runtime guard.
 nonzero_ext = "0.3"
-# File-change notifications (inotify, FSEvents, kqueue) that start a re-read of the storage key
-# document and its secret files.
-notify = "8"
 nvml-wrapper = "0.13.0"
 opendal = "0.58"
 # The Reqwest transport an Iceberg object-store operator carries in its context, built over the
 # emitter's own client. Its TLS features stay off: that client brings its AWS-LC configuration.
 opendal-http-transport-reqwest = { version = "0.58", default-features = false }
 # OpenRaft prereleases change snapshot APIs without semver compatibility.
-openraft = { version = "=0.10.0-alpha.33", default-features = false, features = [
+openraft = { version = "0.10.0-alpha.33", default-features = false, features = [
   "tokio-rt",
 ] }
-openraft-rt = "=0.10.0"
-openraft-rt-tokio = "=0.10.0"
+openraft-rt = "0.10.2"
+openraft-rt-tokio = "0.10.2"
 opentelemetry = "0.31"
+# 0.32 adds profiling indices to every OTLP attribute; the emitter accounts for its request layout.
 opentelemetry-proto = { version = "0.31", default-features = false }
 opentelemetry_sdk = "0.31"
-ordered-float = "4"
-ort = { version = "2.0.0-rc.15", default-features = false }
-otel-prost = { package = "prost", version = "0.14" }
+ordered-float = "5.4.0"
+# A session runs through `&self` on ort's main branch (pykeio/ort#685, after 2.0.0-rc.15), so the
+# one session a node loads of a model runs the model for every branch at once.
+ort = { git = "https://github.com/pykeio/ort.git", rev = "bb62cfd0ae37077e1617a7a2ad27ea56e3e9afd5", default-features = false }
 parking_lot = "0.12"
 percent-encoding = "2"
 pin-project-lite = "0.2"
 # Match Iceberg's Arrow 58 major so RecordBatch and writer types are identical.
 parquet = { version = "58", features = ["async"] }
 petgraph = "0.8"
-playwright-rs = { version = "0.16", default-features = false, features = [
+playwright-rs = { version = "0.22.0", default-features = false, features = [
   "rustls-tls-webpki-roots",
   "aws-lc",
 ] }
 prometheus = "0.14.0"
-prost = "0.13"
-prost-reflect = "0.15.3"
-prost-types = "0.13"
-protox = "0.8.0"
+prost = "0.14.6"
+prost-reflect = "0.16.5"
+prost-types = "0.14.6"
+protox = "0.10.0"
 # The Python package of the client: pyo3 on the stable ABI, built with maturin.
 pyo3 = { version = "0.30", default-features = false, features = ["macros"] }
 pyo3-build-config = "0.30"
@@ -807,13 +899,15 @@ pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", rev = "8e600fb8f2
   "compression",
   "tokio-rustls-runtime",
 ] }
-# 0.13 provides explicit AWS-LC selection while retaining the PEM support used by tests.
+# The Pulsar batch fixture encodes messages with the Prost version the fork generated them with.
+pulsar-prost = { package = "prost", version = "0.13.5" }
+# The general TLS fixtures use the certificate and signing-key inputs of rcgen 0.13.
 rcgen = { version = "0.13", default-features = false, features = [
   "aws_lc_rs",
   "pem",
 ] }
-# The cluster test fixture uses the newer maintained generator for ML-DSA-65 certificates.
-rcgen-pq = { package = "rcgen", version = "0.14.10", default-features = false }
+# The cluster test fixture uses the latest AWS-LC API for ML-DSA-65 certificates.
+rcgen-pq = { package = "rcgen", version = "0.14.12", default-features = false }
 # Keep the AWS-LC support from PR #850 and the librdkafka 2.12.1 backport of duplicate FETCH_STOP fix #5574.
 # The fork builds librdkafka's TLS on the aws-lc-sys that aws-lc-rs links, so an aws-lc-rs upgrade
 # that moves to another aws-lc-sys or aws-lc-fips-sys moves the fork too; `just ratchet` refuses a
@@ -825,11 +919,19 @@ rcgen-pq = { package = "rcgen", version = "0.14.10", default-features = false }
 # name's size, and skips a name that is not UTF-8 instead of panicking (upstream PRs
 # confluentinc/librdkafka#5706 and fede1024/rust-rdkafka#884). And it gives every failed
 # OAUTHBEARER OIDC token request a message, which librdkafka needs to report the failure and ask
-# again; without one a client stayed without a token, silently.
+# again; without one a client stayed without a token, silently. And it lets an offset commit that was
+# never sent wait for its group's coordinator; librdkafka took it for a failure of that coordinator,
+# so a broker restart could hold a commit back for a whole group session, and a lost broker forever.
+# And it numbers a partition's command and queues it in one step. librdkafka did that in two and
+# drops a command that a newer one overtook, so a pause or resume between them lost the start of the
+# partition, which stayed assigned and unread without an error (upstream PR
+# confluentinc/librdkafka#5614 does the same).
 # Its `fips` feature builds librdkafka, and libcurl's Rustls backend beneath its OIDC token
 # requests, on aws-lc-fips-sys, the FIPS module aws-lc-rs selects with its own `fips`, and takes
 # precedence over `aws-lc` as aws-lc-rs's does, so a FIPS server links that module alone.
-rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", branch = "nervix-aws-lc-fetch-stop-error-names", default-features = false }
+# Pin a commit of the fork's nervix-integration branch, which carries all of this and bundles
+# librdkafka from the nervix-integration branch of its own fork.
+rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", rev = "e8d56381fbdb0c310da7981fa5c9bb7e6774a35a", default-features = false }
 redis = { version = "1.8.4", default-features = false, features = [
   "aio",
   "bb8",
@@ -851,9 +953,9 @@ reqwest_iceberg = { package = "reqwest", version = "0.12.28", default-features =
 ] }
 resolv-conf = "0.7.6"
 rkyv = { version = "0.8", features = ["indexmap-2"] }
-roto = "0.13"
-rpassword = "7"
-rstest = "0.26.1"
+roto = "0.14.0"
+rpassword = "8"
+rstest = "0.29.1"
 # This rumqttc-next line exposes the MQTT 5 facade with explicit AWS-LC selection.
 rumqttc = { package = "rumqttc-next", version = "0.34.0-alpha", default-features = false, features = [
   "use-rustls-aws-lc",
@@ -870,16 +972,16 @@ rustls = { version = "0.23", default-features = false, features = [
 ] }
 rustls-native-certs = "0.8"
 rustls-pki-types = "1"
-rustyline = "17"
+rustyline = "19.0.0"
 ryu = "1"
-sentry-types = "0.48.5"
+sentry-types = "0.49.6"
 serde = { version = "1", features = ["derive"] }
 # `float_roundtrip` reads a decimal as the float nearest to it. serde_json's default reader is
 # best-effort and names a neighbouring float for 10 to 25 percent of the sixteen- and
 # seventeen-digit decimals that computed floats print as, which changed an F64 on its way through
 # a JAQ program and through a protobuf message's JSON view.
 serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
-sha2 = "0.10"
+sha2 = "0.11.3"
 shuttle = "0.9"
 shuttle-dashmap = { package = "shuttle-dashmap", version = "6" }
 shuttle-parking-lot = { package = "shuttle-parking_lot", version = "0.12" }
@@ -887,7 +989,7 @@ shuttle-tokio = { package = "shuttle-tokio", version = "1" }
 shuttle-tokio-stream = { package = "shuttle-tokio-stream", version = "0.1" }
 shuttle-tokio-util = { package = "shuttle-tokio-util", version = "0.7" }
 signal-hook = "0.4"
-simd-json = { version = "0.17.0", features = ["known-key"] }
+simd-json = { version = "0.19.0", features = ["known-key"] }
 simdutf8 = "0.1.5"
 socket2 = "0.6"
 sorted-vec = "0.8"
@@ -897,39 +999,44 @@ sqlx = { version = "0.9", default-features = false, features = [
   "tls-rustls-aws-lc-rs",
 ] }
 storekey = "0.5"
-strum = "0.26"
+strum = "0.28.0"
 sync_wrapper = "1"
-sysinfo = { version = "0.39.6", default-features = false }
+sysinfo = { version = "0.40.5", default-features = false }
 syslog_rfc5424 = "0.11.0"
 tar = "0.4"
 tempfile = "3"
-testcontainers = { version = "0.27.3", default-features = false, features = [
+testcontainers = { version = "0.29.2", default-features = false, features = [
   "aws-lc-rs",
   "http_wait",
   "reusable-containers",
 ] }
 thiserror = "2"
-tikv-jemalloc-ctl = { version = "0.7.0", features = ["stats", "use_std"] }
-tikv-jemallocator = { version = "0.7.0", features = ["stats"] }
+tikv-jemalloc-ctl = { version = "0.8.0", features = ["stats", "use_std"] }
+tikv-jemallocator = { version = "0.8.0", features = ["stats"] }
+# Tokio 1.55 requires Mio 1.2.5 or newer. The registry's Mio 1.2.6 still needs the
+# vectored-write SIGPIPE fix carried by the Mio fork below.
 tokio = "1"
 turmoil = "0.7.2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # 0.14 adds explicit AWS-LC support; the previous 0.13 line depended on Ring.
 tokio-rustls = "0.26"
 tokio-stream = "0.1"
+# Version 0.25 and later change the frame buffers and message ownership at the WebSocket boundary.
 tokio-tungstenite = "0.24"
 tokio-util = { version = "0.7", features = ["rt"] }
-toml = "0.8"
+toml = "1.2.3"
 # The resolver service `hyper-util`'s connector resolves hosts through, implemented by nervix-dns.
 tower = { version = "0.5", default-features = false }
-tower-service = "0.3"
-# Keep tonic/build on 0.13 for the workspace's Prost 0.13 API while selecting AWS-LC TLS.
+# The storage keys' Google Cloud KMS authority sets each request's bearer authorization through its
+# maintained `auth` layer, which brings no cryptography into the product graph.
 any_spawner = "0.3.0"
-nkeys = "0.4.5"
+nkeys = "0.6.0"
+tower-http = { version = "0.7.1", default-features = false }
+tower-service = "0.3"
 # Maintained NKey format APIs without a signing or random backend; nkeys remains the independent
 # test-only SDK. Production signing stays with Nervix's cryptography owner.
 cc = "1"
-nkeys-codec = { package = "nkeys", git = "https://github.com/nervix-io/nkeys.git", rev = "248dc49a1a8d4ebc47504358cc011f5c26583dfe", default-features = false }
+nkeys-codec = { package = "nkeys", git = "https://github.com/nervix-io/nkeys.git", rev = "5383bd2c596a4de806c11138a18ff72d34a24995", default-features = false }
 rb-sys = { version = "0.9.124", default-features = false }
 rb-sys-env = "0.2.3"
 tonic = { version = "0.14.10", features = [
@@ -937,15 +1044,16 @@ tonic = { version = "0.14.10", features = [
   "tls-aws-lc",
   "tls-webpki-roots",
 ] }
+tonic-prost = "0.14"
 tonic-types = "0.14"
 tracing = "0.1"
 tracing-opentelemetry = "0.32"
 tracing-subscriber = "0.3"
 triomphe = "0.1"
-typed-builder = "0.20"
+typed-builder = "0.24.0"
 typetag = "0.2"
 ubyte = "0.10.4"
-upon = { version = "0.10", default-features = false, features = ["serde"] }
+upon = { version = "0.11.0", default-features = false, features = ["serde"] }
 url = "2.5"
 uuid = "1.18"
 wasm-bindgen = "0.2"
@@ -964,6 +1072,13 @@ wat = "1.263"
 web-sys = "0.3"
 webpki-roots = "1"
 x509-parser = "0.18"
+# Google authentication for the storage keys' Google Cloud KMS authority, on a hyper client the
+# authority builds over the governed resolver. `service-account` is the feature that exposes the
+# metadata server's flow; `aws-lc-rs` gives rustls, which that feature needs, its AWS-LC provider.
+yup-oauth2 = { version = "12.1.2", default-features = false, features = [
+  "aws-lc-rs",
+  "service-account",
+] }
 zeroize = "1.9"
 zeromq = "0.4"
 
@@ -994,8 +1109,10 @@ rumqttc-v5-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "18e1
 tonic = { git = "https://github.com/nervix-io/grpc-rust.git", rev = "c5174edbeaba1fc5c26815ab847b8a07ca6ceb33" }
 # h2 0.4.21 fixes its limit on empty DATA frames without END_STREAM at 100 per connection; take it
 # as a builder setting. The `tokio-time` feature lets Turmoil expire locally reset streams on the
-# host's paused clock.
-h2 = { git = "https://github.com/nervix-io/h2.git", rev = "1799e262b00fdaa5c74ba1a5e49d3812f5c70f5e" }
+# host's paused clock. Take hyperium/h2#1016, not yet released, so that small DATA frames h2
+# discards, on a stream it reset or whose body was dropped, cost nothing of the small DATA frame
+# budget, and a cancelled call never ends a connection.
+h2 = { git = "https://github.com/nervix-io/h2.git", rev = "36781ab409b9e7f097b24db8d468c1111a78dcea" }
 # hyper 1.13.1 exposes neither h2's small DATA frame budget nor its empty DATA frame limit, nor the
 # server's reset stream memory; take them as client and server builder settings.
 hyper = { git = "https://github.com/nervix-io/hyper.git", rev = "961ed5ac5157371b00cc9925791b0a5cf4f833c3" }
@@ -1006,17 +1123,20 @@ hyper-util = { git = "https://github.com/nervix-io/hyper-util.git", rev = "f9360
 rustls = { git = "https://github.com/nervix-io/rustls.git", rev = "3a454c70e431a25b88cd117e8f7458fb74f7e0b3" }
 # curl-sys 0.4.91 defines the obsolete HAVE_POLL_FINE for bundled libcurl 8.22.
 # Its select() fallback rejects sockets at descriptor 1024 and above, so Kafka
-# OIDC token requests can fail before sending. Pin the same release with poll().
-curl-sys = { git = "https://github.com/nervix-io/curl-rust.git", rev = "d4680bb841c388f15aeeca44279673f4ccb2b8b6" }
-# The alpha.33 heartbeat worker stopped waiting after one heartbeat interval, discarding follower
-# answers that still arrived inside the leader lease. Keep its response wait aligned with that lease.
-openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "1fa0ac5345475d6f00d219ad55bea39b7f40a87d" }
+# OIDC token requests can fail before sending. Pin the poll() fix from the fork's
+# nervix-integration branch. Qualify updates with ordinary and FIPS Kafka sign-in.
+curl-sys = { git = "https://github.com/nervix-io/curl-rust.git", rev = "69a4fd7a6f55208f6fe14eae254a9b4560ce14d2" }
+# The nervix-integration branch keeps the alpha.33 heartbeat deadline aligned with the leader lease,
+# completes interrupted joint memberships, and resolves OpenRaft's runtime and macros from the registry.
+openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "de36a3fbdaa8025efa9c3690e9cf0036aaa1dd37" }
 # A flush must drain async-nats' queued bytes before flushing the transport. The connection
 # generation lets a Core NATS write reject a replacement connection's flush after buffer loss.
 # Header pairs retain their wire order, including interleaved names; JetStream metadata can be
 # parsed from an acknowledgement subject without constructing another client context.
-# The same maintained driver also exposes borrowed credentials for external nonce signers.
-async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "f5d1603b99b63832eddfbbfeeaaeeb2c363c5807" }
+# The same maintained driver also exposes borrowed credentials for external nonce signers. A
+# client's own receive limit stops it on a frame above the limit and on a server announcing a
+# larger max_payload, at connect, on reconnect or in an updated INFO.
+async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "58f6def6b1c7c313934ff2195a12a04fe029e0cb" }
 # Chitchat 0.10.1 lists every run it knows in a digest and fits nothing but the delta after it into
 # one 65,507-byte message: a digest close to that size panics the gossip server task, and a larger
 # one makes a message too large to send. Pin the 0.10.1 fork whose digests leave out the oldest dead
@@ -1033,9 +1153,13 @@ chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "668d8becb
 # whose PULL socket drops a peer that sends a command after its handshake, whose
 # SocketOptions::max_connections closes a connection beyond the limit at once, whose sockets close
 # the connection of a peer that went away, whose PUSH socket skips the PING commands of a peer's
-# ZMTP 3.1 heartbeats rather than drop that peer, and whose writer sends a message from its own
-# bytes under SocketOptions::send_high_water_mark, until a release does the same.
-zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "775ff3209f45e885a4fac8b814caa0172fd63f3a" }
+# ZMTP 3.1 heartbeats rather than drop that peer, whose writer sends a message from its own bytes
+# under SocketOptions::send_high_water_mark, whose SocketOptions::handshake_timeout closes an
+# accepted peer that has not completed its handshake in time (upstream #313), and whose
+# SocketOptions::accept_retry_delay sets the pause after an accept fails for a reason of the
+# listener's own while a failure of the arriving connection is retried at once, until a release
+# does the same.
+zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "311e6119b0d277d40960673044c3ea257bbc8871" }
 # lapin 4.13.0 queues every delivery a consumer receives without a bound, and a consumer with
 # automatic acknowledgements has no prefetch window to bound it, so a RabbitMQ ingestor in MODE NO
 # ACK held whatever its broker sent. RabbitMQ lets no client pause a channel. lapin also assembles
@@ -1051,19 +1175,23 @@ lapin = { git = "https://github.com/nervix-io/lapin.git", rev = "f2dbeb4bb4759c8
 # max_message_size without holding it and reports it, so the next reply still arrives.
 redis = { git = "https://github.com/nervix-io/redis-rs.git", rev = "a7c08f9884278111288775a8d23f901bad1876ab" }
 # rkyv 0.8.18 leaks partial allocations when semantic deserialization refuses
-# an element. Pin its 0.8.18 ownership fix until https://github.com/rkyv/rkyv/pull/710 ships.
-rkyv = { git = "https://github.com/glebpom/rkyv.git", rev = "868fa9c3c268560ad3459ddb95e271c7167bc097" }
+# an element. Pin its ownership fix from nervix-integration until
+# https://github.com/rkyv/rkyv/pull/710 ships.
+rkyv = { git = "https://github.com/nervix-io/rkyv.git", rev = "868fa9c3c268560ad3459ddb95e271c7167bc097" }
 # fjall up to 3.1.12 closes a database with a blocking send of each worker's stop message, which
 # waits forever once a worker has failed and the bounded channel is full, so terminal teardown could
-# hang (https://github.com/fjall-rs/fjall/issues/260). Pin the 3.1.10 fix that never blocks on that
-# channel until a release carries one.
-fjall = { git = "https://github.com/glebpom/fjall.git", rev = "f2fad4eeb774943c0ed03af6f1db0319b6af7db5" }
+# hang (https://github.com/fjall-rs/fjall/issues/260). It also tells nobody when a background worker
+# fails: the database refuses later writes, but a node that only reads, or writes rarely, kept running
+# on it, and a write held back for background work that will never run waited forever. Pin the 3.1.10
+# fixes from nervix-integration until a release carries them. They keep that channel from blocking
+# a close, notify the application when the database is poisoned, and end held-back writes.
+fjall = { git = "https://github.com/nervix-io/fjall.git", rev = "1c15795950cec32a130ac4fdf5a4c56469491d2b" }
 # mio 1.2.4 writes a vectored TCP buffer with `writev`, which raises SIGPIPE when the peer has gone,
 # while single-buffer writes send with MSG_NOSIGNAL. A C or C++ host that keeps SIGPIPE's default
 # disposition was terminated when a session's connection broke instead of seeing the transport
-# failure. Pin the 1.2.4 fix that sends vectored TCP writes with MSG_NOSIGNAL on Linux and Android
-# until a release carries one.
-mio = { git = "https://github.com/glebpom/mio.git", rev = "2d7c39e458c66c958c95a0f261c5ee4f452f3cbc" }
+# failure. Pin the 1.2.4 fix from nervix-integration until a release sends vectored TCP writes with
+# MSG_NOSIGNAL on Linux and Android.
+mio = { git = "https://github.com/nervix-io/mio.git", rev = "2d7c39e458c66c958c95a0f261c5ee4f452f3cbc" }
 # jaq-json 2.0.3's slice reader never says where a value it read ends, so a reader that goes on from
 # that value, such as a payload decoded in pieces, had to find it again with jaq's slower byte
 # reader. Pin the v3.1.2 fork whose `read::Values` reports how far it read until a release carries

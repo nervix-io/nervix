@@ -36,12 +36,18 @@
     nervix::host_services(
         executor,
         cancellation,
-        reason = "the NATS subject emitter runs its client's credential work on its node's \
-                  bounded executor and stops its instance on a receive-limit failure"
+        reason = "the NATS subject emitter runs its client's credential work and the look at its \
+                  refused TLS files on its node's bounded executor, and stops its instance on a \
+                  receive-limit failure"
     )
 )]
 
 mod ingestor;
+impl nervix_connector::ConnectorDeclarations for NatsSubjectEmitter {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_connector_nats_declarations::NatsDeclarations::DEFINED_NAMES;
+}
+
 impl nervix_connector::EmitterConnector for NatsSubjectEmitter {
     const KIND: nervix_models::EmitterEntityKind = Self::KIND;
     type Plan = NatsSubjectEmitterConfig;
@@ -73,12 +79,16 @@ pub use ingestor::{
 pub(crate) use ingestor::{NatsSubscriptionCapacity, PENDING_LOSS_SIGNALS};
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    ConfiguredDeadline, EmitterFinish, EmitterFinishError, EmitterFinishResult, EmitterHost,
-    EmitterLifecycle, EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult,
-    EmitterWriteError, ParsedRetryPolicy, PerRecordOutcome, RecordEmitter, RejectedEmitterMember,
+    ClientConfigReader, ConfiguredDeadline, EmitterFinish, EmitterFinishError, EmitterFinishResult,
+    EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecord, EmitterRecordId,
+    EmitterStartResult, EmitterWriteError, ParsedRetryPolicy, PerRecordOutcome, RecordEmitter,
+    RejectedEmitterMember,
 };
+use nervix_connector_nats_declarations::NatsDeclarations;
 use nervix_execution::Executor;
-use nervix_models::{ClientConfigEntry, ConnectorKind, NatsPublishSubjectName};
+use nervix_models::{
+    ClientConfigEntry, ConnectorKind, EmitterEntityCapabilities, NatsPublishSubjectName,
+};
 use nervix_primitives::{
     sync::{
         StdArc,
@@ -459,7 +469,8 @@ impl NatsSubjectEmitter {
         // Read before the client connects, so a value that breaks the deadline rule fails the
         // start as configuration whether or not the server answers.
         let write_timeout = Self::write_timeout(&config.config)?;
-        let (refusals, refused) = NatsRefusals::channel(Self::KIND.external_outcomes());
+        let (refusals, refused) =
+            NatsRefusals::channel(EmitterEntityCapabilities::external_outcomes_of(Self::KIND));
         let prepared = Self::prepare_client(
             &host.executor(),
             &config.config,
@@ -481,7 +492,8 @@ impl NatsSubjectEmitter {
     fn write_timeout(
         config: &[ClientConfigEntry],
     ) -> EmitterStartResult<Option<ConfiguredDeadline>> {
-        ConfiguredDeadline::timeout(config).change_context(EmitterOpenError::InvalidConfiguration {
+        let reader = ClientConfigReader::for_connector::<NatsDeclarations>(config);
+        ConfiguredDeadline::timeout(reader).change_context(EmitterOpenError::InvalidConfiguration {
             connector: ConnectorKind::Nats.keyword(),
         })
     }
@@ -542,12 +554,21 @@ impl NatsSubjectEmitter {
     pub(crate) async fn connect_client(
         prepared: &NatsClientOptions,
     ) -> EmitterStartResult<NatsClient> {
-        prepared
+        let connected = prepared
             .options
             .clone()
             .connect(prepared.address.clone())
-            .await
-            .map_err(Self::connection_failure)
+            .await;
+        let source = match connected {
+            Ok(client) => return Ok(client),
+            Err(source) => source,
+        };
+        match prepared.tls_files.refusal(&source).await {
+            Some(refused) => Err(refused.change_context(EmitterOpenError::Initialize {
+                connector: ConnectorKind::Nats.keyword(),
+            })),
+            None => Err(Self::connection_failure(source)),
+        }
     }
 
     /// The failure of a connection the server or the network refused. A refused login is the
@@ -709,8 +730,8 @@ mod tests {
 
     use async_nats::connection::State;
     use meticulous::ResultExt as _;
-    use nervix_connector::{DeadlineElapsed, EmitterFinishError};
-    use nervix_models::{DeadlineKey, Timestamp};
+    use nervix_connector::{ClientConfigKey, DeadlineElapsed, EmitterFinishError};
+    use nervix_models::Timestamp;
 
     use super::*;
     use crate::subject::scripted_server::{DownServer, ScriptedServer, close_client};
@@ -751,7 +772,10 @@ mod tests {
                 },
             ],
             policy,
-            NatsRefusals::channel(NatsSubjectEmitter::KIND.external_outcomes()).0,
+            NatsRefusals::channel(EmitterEntityCapabilities::external_outcomes_of(
+                NatsSubjectEmitter::KIND,
+            ))
+            .0,
             nervix_connector::ClientReceiveStop::default(),
         )
         .await;
@@ -800,22 +824,23 @@ mod tests {
     }
 
     /// A core emitter publishing to subject `events` through the server at `addr`, with the client
-    /// entries `config` adds to its address.
+    /// entries `config` adds to its address. Its `max_message_size` is 1 MiB unless `config` sets
+    /// it.
     async fn core_emitter(addr: &str, config: &[(&str, &str)]) -> NatsSubjectEmitter {
         let policy = ParsedRetryPolicy {
             backoff: Duration::from_millis(50),
             max_backoff: Duration::from_millis(200),
         };
-        let mut entries = vec![
-            ClientConfigEntry {
-                key: "addr".to_string(),
-                value: addr.to_string(),
-            },
-            ClientConfigEntry {
+        let mut entries = vec![ClientConfigEntry {
+            key: "addr".to_string(),
+            value: addr.to_string(),
+        }];
+        if !config.iter().any(|(key, _)| *key == "max_message_size") {
+            entries.push(ClientConfigEntry {
                 key: "max_message_size".into(),
                 value: "1048576".into(),
-            },
-        ];
+            });
+        }
         for (key, value) in config {
             entries.push(ClientConfigEntry {
                 key: (*key).to_string(),
@@ -824,8 +849,9 @@ mod tests {
         }
         let write_timeout = NatsSubjectEmitter::write_timeout(&entries)
             .expect("the checks configure a valid timeout_ms");
-        let (refusals, refused) =
-            NatsRefusals::channel(NatsSubjectEmitter::KIND.external_outcomes());
+        let (refusals, refused) = NatsRefusals::channel(
+            EmitterEntityCapabilities::external_outcomes_of(NatsSubjectEmitter::KIND),
+        );
         let prepared = NatsSubjectEmitter::prepare_client(
             &nervix_execution::Executor::default(),
             &entries,
@@ -860,8 +886,9 @@ mod tests {
                 value: "1048576".into(),
             },
         ];
-        let (refusals, refused) =
-            NatsRefusals::channel(NatsSubjectEmitter::KIND.external_outcomes());
+        let (refusals, refused) = NatsRefusals::channel(
+            EmitterEntityCapabilities::external_outcomes_of(NatsSubjectEmitter::KIND),
+        );
         let prepared = NatsSubjectEmitter::prepare_client(
             &nervix_execution::Executor::default(),
             &entries,
@@ -1085,7 +1112,7 @@ mod tests {
         let elapsed = failure
             .downcast_ref::<DeadlineElapsed>()
             .expect("the failure names the deadline the write ran out of");
-        assert_eq!(elapsed.key, DeadlineKey::Timeout);
+        assert_eq!(elapsed.key, &ClientConfigKey::TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(200));
         assert_eq!(printable_description(&failure), Some(elapsed.to_string()));
     }
@@ -1127,6 +1154,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_core_write_does_not_deliver_a_record_its_failed_connection_discarded() {
         const PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+        const PAYLOAD_LIMIT: &str = "16777216";
         let server = ScriptedServer::with_receive_buffer(4_096).await;
         let addr = server.addr();
         let script = nervix_primitives::task::spawn(async move {
@@ -1136,7 +1164,8 @@ mod tests {
             connection.end().await;
             server.accept(PAYLOAD_BYTES).await
         });
-        let mut connector = core_emitter(&addr, &[]).await;
+        // The client takes the 16 MiB the server announces, which a 1 MiB client would refuse.
+        let mut connector = core_emitter(&addr, &[("max_message_size", PAYLOAD_LIMIT)]).await;
         let mut payload = vec![b'x'; PAYLOAD_BYTES];
         payload[..9].copy_from_slice(b"discarded");
 
@@ -1180,6 +1209,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_core_finish_does_not_certify_records_its_failed_connection_discarded() {
         const PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+        const PAYLOAD_LIMIT: &str = "16777216";
         let server = ScriptedServer::with_receive_buffer(4_096).await;
         let addr = server.addr();
         let (end, ended) = nervix_primitives::sync::oneshot::channel();
@@ -1193,7 +1223,15 @@ mod tests {
             connection.end().await;
             server.accept(PAYLOAD_BYTES).await
         });
-        let mut connector = core_emitter(&addr, &[("timeout_ms", WRITE_TIMEOUT_MS)]).await;
+        // The client takes the 16 MiB the server announces, which a 1 MiB client would refuse.
+        let mut connector = core_emitter(
+            &addr,
+            &[
+                ("timeout_ms", WRITE_TIMEOUT_MS),
+                ("max_message_size", PAYLOAD_LIMIT),
+            ],
+        )
+        .await;
         let mut payload = vec![b'x'; PAYLOAD_BYTES];
         payload[..9].copy_from_slice(b"discarded");
         let outcome = bounded(connector.publish(vec![record(0, &payload, &[])]))
@@ -1548,7 +1586,7 @@ mod tests {
         }])
         .expect("1500 ms is a valid deadline")
         .expect("the client sets timeout_ms");
-        assert_eq!(configured.key(), DeadlineKey::Timeout);
+        assert_eq!(configured.key(), &ClientConfigKey::TIMEOUT);
         assert_eq!(configured.bound(), Duration::from_millis(1500));
 
         let omitted =

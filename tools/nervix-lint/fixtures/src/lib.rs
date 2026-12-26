@@ -28,6 +28,8 @@ use std::{
 pub use bytecheck;
 pub use error_stack;
 pub use futures_core;
+/// A future's panic adapter, which the panic boundary rule refuses outside a declared boundary.
+pub use futures_util;
 use indexmap::IndexMap;
 pub use meticulous;
 /// The policy APIs whose numeric arguments the hidden-tunable rule recognizes.
@@ -45,6 +47,8 @@ pub use nervix_primitives::{
 pub use nervix_recovery;
 use nervix_recovery::Discarded as _;
 pub use thiserror;
+/// A task's join error, whose panic accessors the panic boundary rule refuses outside the join.
+pub use tokio;
 pub use tracing;
 pub use web_sys;
 
@@ -56,6 +60,9 @@ pub struct FixtureFailure;
 pub struct BranchKey(pub u32);
 pub struct BranchTask(pub u32);
 pub struct BranchIncarnation(pub u64);
+/// A branch key as the bytes a partition's table sorts it by.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+pub struct BranchSortKey(pub Vec<u8>);
 pub struct BranchSnapshot {
     pub incarnation: u64,
 }
@@ -209,18 +216,24 @@ pub async fn asynchronous_lock(lock: &nervix_primitives::sync::Mutex<u32>) {
 pub mod branch_ownership {
     use std::collections::BTreeMap;
 
-    use crate::{BranchKey, BranchTask};
+    use crate::{BranchKey, BranchSortKey, BranchTask};
 
     pub struct ParametrizerPartition {
         pub registry: BTreeMap<BranchKey, BranchTask>,
     }
 
+    /// One table's branches, found by their keys and kept in the order of them.
+    pub struct LinkedBranches {
+        pub entries: BTreeMap<BranchKey, u32>,
+        pub sorted: BTreeMap<BranchSortKey, BranchKey>,
+    }
+
     pub struct BranchTable {
-        pub branches: BTreeMap<BranchKey, BranchTask>,
+        pub branches: LinkedBranches,
     }
 
     pub struct BranchTableView {
-        pub branches: BTreeMap<BranchKey, BranchTask>,
+        pub branches: LinkedBranches,
     }
 }
 

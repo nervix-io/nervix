@@ -54,6 +54,14 @@ pub enum Token {
     Percent,
 }
 
+impl Token {
+    /// Whether this token is the keyword `expected`. A name written between backticks is never a
+    /// keyword, whatever it spells.
+    pub(crate) fn is_keyword(&self, expected: Identifier) -> bool {
+        matches!(self, Self::Word(Word::KnownWord { iden, .. }) if *iden == expected)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Word {
     KnownWord {
@@ -83,7 +91,6 @@ pub enum Identifier {
     EntityGateDeadline,
     OwnershipForcedRecoveryBudget,
     OwnershipHandoffPollInterval,
-    DomainDrainPollInterval,
     RuntimeReadinessPropagationBound,
     TransactionIdleTimeout,
     TransactionTombstoneRetention,
@@ -156,6 +163,7 @@ pub enum Identifier {
     Refresh,
     Release,
     Rotate,
+    Continuation,
     Ephemeral,
     License,
     Status,
@@ -307,7 +315,8 @@ pub enum Identifier {
     Released,
     Retained,
     Inputs,
-    Initial,
+    Initialize,
+    Save,
     Zeros,
     InnerInput,
     InnerOutput,
@@ -327,6 +336,10 @@ pub enum Identifier {
     Iceberg,
     IcebergRest,
     Prometheus,
+    Exposition,
+    Help,
+    Counter,
+    Series,
     Mqtt,
     Nats,
     Rabbitmq,
@@ -424,6 +437,11 @@ pub enum Identifier {
     Revert,
     Immediate,
     Retry,
+    Response,
+    Ok,
+    Misconfigured,
+    /// The `xx` of a whole hundred of HTTP statuses, such as `4xx`.
+    Xx,
     Policy,
     Backoff,
     Give,
@@ -469,10 +487,17 @@ pub enum Identifier {
     Between,
     Is,
     Distinct,
+    Cast,
     TryCast,
+    TryParse,
     JsonValue,
     TryJsonValue,
     JsonExists,
+    /// `AVG`, the window average whose call chooses its result type. `SUM`, the other total a
+    /// window computes, is declared with the OpenTelemetry metric kinds. Neither is reserved.
+    Avg,
+    /// `mean`, the list average whose call chooses its result type. It is not reserved.
+    Mean,
     Deduplicate,
     Match,
     Correlate,
@@ -541,6 +566,7 @@ pub enum Identifier {
     I64,
     Bool,
     Datetime,
+    Decimal,
     F32,
     F64,
     Udf,
@@ -578,8 +604,10 @@ impl Identifier {
                 | Self::Leak
                 | Self::Sensitive
                 | Self::Invoke
-                | Self::As
+                | Self::Cast
                 | Self::TryCast
+                | Self::Parse
+                | Self::TryParse
                 | Self::JsonValue
                 | Self::TryJsonValue
                 | Self::JsonExists
@@ -954,8 +982,8 @@ mod tests {
     fn lexes_the_keywords_of_expression_forms_case_insensitively() {
         assert_eq!(
             keywords(
-                "if CASE when Then ELSE end in NOT Between is Distinct fRoM TRY_CAST try_cast \
-                 Json_Value TRY_JSON_VALUE json_exists"
+                "if CASE when Then ELSE end in NOT Between is Distinct fRoM CAST try_cast paRSE \
+                 TRY_PARSE Json_Value TRY_JSON_VALUE json_exists"
             ),
             [
                 Identifier::If,
@@ -970,8 +998,10 @@ mod tests {
                 Identifier::Is,
                 Identifier::Distinct,
                 Identifier::From,
+                Identifier::Cast,
                 Identifier::TryCast,
-                Identifier::TryCast,
+                Identifier::Parse,
+                Identifier::TryParse,
                 Identifier::JsonValue,
                 Identifier::TryJsonValue,
                 Identifier::JsonExists,
@@ -982,7 +1012,7 @@ mod tests {
             keywords("try cast json value from_unix input"),
             [
                 None,
-                None,
+                Some(Identifier::Cast),
                 Some(Identifier::Json),
                 None,
                 None,
@@ -993,7 +1023,7 @@ mod tests {
 
     #[test]
     fn an_expression_reserves_only_the_keywords_of_its_own_grammar() {
-        let reserved = "WHERE SET INHERIT ALL EXCEPT LEAK SENSITIVE INVOKE AS TRY_CAST JSON_VALUE \
+        let reserved = "WHERE SET INHERIT ALL EXCEPT LEAK SENSITIVE INVOKE TRY_CAST JSON_VALUE \
                         TRY_JSON_VALUE JSON_EXISTS AND OR NOT TRUE FALSE NULL IF CASE WHEN THEN \
                         ELSE END IN BETWEEN IS DISTINCT FROM UDF";
         for keyword in keywords(reserved) {
@@ -1004,7 +1034,7 @@ mod tests {
             );
         }
         let names = "max min sum first last count input output message branch left right error \
-                     status key time timestamp type value replace filter by method path";
+                     status key time timestamp type value replace filter by method path as";
         for keyword in keywords(names).into_iter().flatten() {
             assert!(
                 !keyword.is_expression_keyword(),

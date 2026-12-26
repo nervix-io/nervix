@@ -33,24 +33,21 @@ use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, EnumIter};
 
 use super::{
-    ChoiceRequirement, ClientIngestorAlteration, ClientIngestorEntity, DeclaredBounds,
-    ExternalAnswers, ExternalOutcomeDeclaration, HeaderModel, HttpIngestor, HttpIngestorEntity,
-    HttpRequestIngestorAlteration, IngestorHostPolicy, KafkaIngestor, KafkaIngestorEntity,
-    KafkaTopicIngestorAlteration, LocatorDeclaration, MqttIngestor, MqttIngestorEntity,
-    MqttTopicIngestorAlteration, NatsIngestor, NatsIngestorEntity, NatsSubjectIngestorAlteration,
-    OptionDeclaration, PrometheusIngestor, PrometheusIngestorEntity,
-    PrometheusQueryIngestorAlteration, PulsarIngestor, PulsarIngestorEntity,
-    PulsarTopicIngestorAlteration, QuiescedIntake, RabbitMqIngestor, RabbitMqIngestorEntity,
-    RabbitMqQueueIngestorAlteration, RedisIngestor, RedisIngestorAlteration, RedisIngestorEntity,
-    RuntimeCapability, SqsIngestor, SqsIngestorEntity, SqsQueueIngestorAlteration, SyslogIngestor,
-    SyslogIngestorEntity, SyslogListenerIngestorAlteration, WebsocketsIngestor,
-    WebsocketsIngestorAlteration, WebsocketsIngestorEntity, WrittenChoice, ZeroMqIngestor,
-    ZeroMqIngestorEntity, ZeroMqPullIngestorAlteration,
+    ChoiceRequirement, ClientIngestorAlteration, DeclaredBounds, ExternalAnswers,
+    ExternalOutcomeDeclaration, HeaderModel, HttpIngestor, HttpRequestIngestorAlteration,
+    IngestorHostPolicy, KafkaIngestor, KafkaTopicIngestorAlteration, LocatorDeclaration,
+    MqttIngestor, MqttTopicIngestorAlteration, NatsIngestor, NatsSubjectIngestorAlteration,
+    OptionDeclaration, PrometheusIngestor, PrometheusQueryIngestorAlteration, PulsarIngestor,
+    PulsarTopicIngestorAlteration, QuiescedIntake, RabbitMqIngestor,
+    RabbitMqQueueIngestorAlteration, RedisIngestor, RedisIngestorAlteration, RuntimeCapability,
+    SqsIngestor, SqsQueueIngestorAlteration, SyslogIngestor, SyslogListenerIngestorAlteration,
+    WebsocketsIngestor, WebsocketsIngestorAlteration, WrittenChoice, ZeroMqIngestor,
+    ZeroMqPullIngestorAlteration,
     entity_union::{entity_union, ingestor_alteration_union},
 };
 use crate::{
-    AlterIngestorError, ClientName, ConnectorKind, EndpointName, EndpointType, IngestorInput,
-    IngestorMetadataDeclaration, Model, ModelKind, ModelName, RetryPolicy,
+    AlterIngestorError, ClientName, ConnectorKind, EndpointName, EndpointType, IngestorEntityKind,
+    IngestorInput, IngestorMetadataDeclaration, Model, ModelKind, ModelName, RetryPolicy,
 };
 
 /// How an entity may instantiate its intake; a single ingestor has no `INSTANCES` clause.
@@ -66,7 +63,17 @@ pub enum IngestorInstancingCapability {
     Instances,
     /// A fixed count, or `INSTANCES PER TRANSPORT PARTITION`: one instance per partition of the
     /// parametrizer its routes parametrize by, with the transport's partitions dealt among them.
-    PerTransportPartition,
+    PerTransportPartition {
+        /// The choices of the entity's options a statement must make to write `INSTANCES PER
+        /// TRANSPORT PARTITION`, such as the domain-owned offsets each instance of a Kafka topic
+        /// keeps for the partitions dealt to it. Empty where every statement can write it.
+        requires: &'static [ChoiceRequirement],
+        /// The choices of the entity's options a statement must make to write a fixed count above
+        /// one, whose instances compete for the whole source, such as the Pulsar subscription
+        /// types more than one consumer reads at a time. Empty where every statement can write
+        /// any count.
+        competing_requires: &'static [ChoiceRequirement],
+    },
 }
 
 impl IngestorInstancingCapability {
@@ -74,13 +81,48 @@ impl IngestorInstancingCapability {
         matches!(
             (self, instances),
             (
-                Self::Instances | Self::PerTransportPartition,
+                Self::Instances | Self::PerTransportPartition { .. },
                 IngestorInstances::Count(_)
             ) | (
-                Self::PerTransportPartition,
+                Self::PerTransportPartition { .. },
                 IngestorInstances::PerTransportPartition
             )
         )
+    }
+
+    /// The choices of the entity's options a statement must make to write `instances`: none for one
+    /// instance, and what the entity declares for a fixed count above one and for the
+    /// transport-partition form. A form this capability does not permit requires nothing here,
+    /// because the grammar refuses it.
+    pub const fn requires(self, instances: IngestorInstances) -> &'static [ChoiceRequirement] {
+        match (self, instances) {
+            (
+                Self::PerTransportPartition { requires, .. },
+                IngestorInstances::PerTransportPartition,
+            ) => requires,
+            (Self::PerTransportPartition { .. }, IngestorInstances::Count(_))
+                if instances.competes() =>
+            {
+                self.competing_requires()
+            }
+            (
+                Self::Single | Self::Instances | Self::PerTransportPartition { .. },
+                IngestorInstances::Count(_),
+            )
+            | (Self::Single | Self::Instances, IngestorInstances::PerTransportPartition) => &[],
+        }
+    }
+
+    /// The choices of the entity's options a statement must make to write a fixed count above one,
+    /// whose instances compete for the whole source. A capability that declares none leaves every
+    /// count to every statement.
+    pub const fn competing_requires(self) -> &'static [ChoiceRequirement] {
+        match self {
+            Self::PerTransportPartition {
+                competing_requires, ..
+            } => competing_requires,
+            Self::Single | Self::Instances => &[],
+        }
     }
 }
 
@@ -100,6 +142,16 @@ impl IngestorInstances {
         match self {
             Self::Count(_) => "<count>",
             Self::PerTransportPartition => "PER TRANSPORT PARTITION",
+        }
+    }
+
+    /// Whether this declares instances that compete for the whole source: a fixed count above one.
+    /// One instance competes with none, and the transport-partition form deals the transport's
+    /// partitions among its instances instead.
+    pub const fn competes(self) -> bool {
+        match self {
+            Self::Count(count) => count.get() > 1,
+            Self::PerTransportPartition => false,
         }
     }
 
@@ -806,6 +858,57 @@ impl IngestorEntityCapabilities {
             written: WrittenChoice::of(declared.requires, chosen),
         })
     }
+
+    /// The requirement of the instancing form `instances` that a statement of the pair `entity`
+    /// leaves unmet: the option choices the entity declares the form needs written beside it,
+    /// where the statement does not make every one. `chosen` names the choice the statement makes
+    /// for an option, by the option's keywords. A form the entity does not offer is the grammar's
+    /// to refuse, so it has no requirement here.
+    pub fn unmet_instancing(
+        &self,
+        entity: IngestorEntityKind,
+        instances: IngestorInstances,
+        chosen: &dyn Fn(&str) -> Option<&'static str>,
+    ) -> Option<UnmetInstancingRequirement> {
+        let requires = self.instancing.requires(instances);
+        if ChoiceRequirement::all_met(requires, chosen) {
+            return None;
+        }
+        Some(UnmetInstancingRequirement {
+            entity,
+            instances,
+            requires,
+            written: WrittenChoice::of(requires, chosen),
+        })
+    }
+}
+
+/// An instancing form a statement writes without the option choices its entity declares the form
+/// needs written beside it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "checking an instancing form against its entity's declaration is a pure refusal"
+    )
+)]
+#[error(
+    "{entity} ingestors write INSTANCES {instances} only with {required}; the statement writes \
+     {written}",
+    required = ChoiceRequirement::conjunction(.requires),
+    written = WrittenChoice::conjunction(.written)
+)]
+pub struct UnmetInstancingRequirement {
+    /// The pair the statement reads.
+    pub entity: IngestorEntityKind,
+    /// The instancing form the statement writes.
+    pub instances: IngestorInstances,
+    /// Every choice requirement the entity declares for the form, all of which a statement meets.
+    pub requires: &'static [ChoiceRequirement],
+    /// The choice the statement makes for each option a requirement names, in the order the
+    /// requirements name them.
+    pub written: Vec<WrittenChoice>,
 }
 
 /// A delivery mode a statement names without the option choices its entity declares the mode
@@ -854,7 +957,9 @@ pub trait IngestorDeclaration {
     /// Whether this entity's outside system answers its connector at all, and what an answer can
     /// judge. An entity whose transport carries no answer declares [`ExternalAnswers::None`] and,
     /// having nothing to classify, no external outcome; one whose every answer judges a whole
-    /// operation declares [`ExternalAnswers::WholeOperation`] and no record rejection.
+    /// operation declares [`ExternalAnswers::WholeOperation`] and no record rejection; one whose
+    /// statement writes what every answer means declares [`ExternalAnswers::Statement`] and no
+    /// outcome of its own.
     const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::Classified;
 
     /// Whether this ingestor can honor `quiesce`, as its entity declares.
@@ -873,6 +978,16 @@ pub trait IngestorDeclaration {
     {
         let delivery = self.acknowledgement().kind();
         Self::CAPABILITIES.unmet_delivery(Self::KIND, delivery, &|option| self.chosen(option))
+    }
+
+    /// The requirement of this ingestor's instancing form its statement leaves unmet, as its
+    /// entity declares the form. A body that declares no instances writes no form.
+    fn unmet_instancing(&self) -> Option<UnmetInstancingRequirement>
+    where
+        Self: IngestorEntityBody + IngestorEntityModel + Sized,
+    {
+        let instances = self.instances()?;
+        Self::CAPABILITIES.unmet_instancing(Self::KIND, instances, &|option| self.chosen(option))
     }
 }
 
@@ -991,30 +1106,6 @@ pub(crate) trait AlteredIngestorEntity: IngestorEntityModel + Clone {
     fn rate_limits_of_mut(input: &mut IngestorInput) -> Option<&mut crate::RateLimits>;
 }
 
-/// What the kind of one connector's ingestor entities answers for each of them.
-pub trait IngestorEntityMetadata {
-    fn connector(&self) -> ConnectorKind;
-
-    /// The keyword that names the entity within its connector.
-    fn keyword(&self) -> &'static str;
-
-    /// The name of the pair: the connector's keyword, then the entity's.
-    fn phrase(&self) -> &'static str;
-
-    /// The label a form shows for an ingestor of this entity.
-    fn form_label(&self) -> &'static str;
-
-    /// The names a body may locate what it reads by instead of the declared locator, none for an
-    /// entity that declares no alternative.
-    fn alternative_locators(&self) -> &'static [LocatorDeclaration];
-
-    /// The outcomes the entity declares for specific answers of its outside system.
-    fn external_outcomes(&self) -> &'static [ExternalOutcomeDeclaration];
-
-    /// Whether the entity's outside system answers its connector at all.
-    fn external_answers(&self) -> ExternalAnswers;
-}
-
 entity_union! {
     /// An external transport an ingestor reads, nested by the connector that serves it and the
     /// entity it consumes.
@@ -1022,27 +1113,20 @@ entity_union! {
     /// A client ingestor is not one of these: its batches need no codec, so
     /// [`IngestorInput`](crate::IngestorInput) holds it beside the transport contract instead.
     pub enum IngestorEntity as IngestorEntityBody;
-    /// The connector and entity of an ingestor, as capability decisions read them before an
-    /// ingestor is fully parsed.
-    pub enum IngestorEntityKind as IngestorEntityMetadata;
-    /// What every ingestor of this pair declares.
-    capabilities IngestorEntityCapabilities;
-    kinds {
-        Client(ClientIngestorEntity),
-    }
+    kind IngestorEntityKind;
     models {
-        Http(HttpIngestor, HttpIngestorEntity),
-        Kafka(KafkaIngestor, KafkaIngestorEntity),
-        Pulsar(PulsarIngestor, PulsarIngestorEntity),
-        Mqtt(MqttIngestor, MqttIngestorEntity),
-        Nats(NatsIngestor, NatsIngestorEntity),
-        RabbitMq(RabbitMqIngestor, RabbitMqIngestorEntity),
-        Redis(RedisIngestor, RedisIngestorEntity),
-        Prometheus(PrometheusIngestor, PrometheusIngestorEntity),
-        ZeroMq(ZeroMqIngestor, ZeroMqIngestorEntity),
-        Sqs(SqsIngestor, SqsIngestorEntity),
-        Websockets(WebsocketsIngestor, WebsocketsIngestorEntity),
-        Syslog(SyslogIngestor, SyslogIngestorEntity),
+        Http(HttpIngestor),
+        Kafka(KafkaIngestor),
+        Pulsar(PulsarIngestor),
+        Mqtt(MqttIngestor),
+        Nats(NatsIngestor),
+        RabbitMq(RabbitMqIngestor),
+        Redis(RedisIngestor),
+        Prometheus(PrometheusIngestor),
+        ZeroMq(ZeroMqIngestor),
+        Sqs(SqsIngestor),
+        Websockets(WebsocketsIngestor),
+        Syslog(SyslogIngestor),
     }
 }
 
@@ -1065,72 +1149,148 @@ ingestor_alteration_union! {
     Syslog(SyslogListenerIngestorAlteration),
 }
 
-/// A pair is written as its phrase: the connector's keyword, then the entity's.
-impl Display for IngestorEntityKind {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.phrase())
+impl IngestorEntityCapabilities {
+    /// What every ingestor of `kind` declares.
+    pub const fn of(kind: IngestorEntityKind) -> Self {
+        match kind {
+            IngestorEntityKind::Client(entity) => {
+                super::client::ingestor_entity_capabilities(entity)
+            }
+            IngestorEntityKind::Http(entity) => super::http::ingestor_entity_capabilities(entity),
+            IngestorEntityKind::Kafka(entity) => super::kafka::ingestor_entity_capabilities(entity),
+            IngestorEntityKind::Pulsar(entity) => {
+                super::pulsar::ingestor_entity_capabilities(entity)
+            }
+            IngestorEntityKind::Mqtt(entity) => super::mqtt::ingestor_entity_capabilities(entity),
+            IngestorEntityKind::Nats(entity) => super::nats::ingestor_entity_capabilities(entity),
+            IngestorEntityKind::RabbitMq(entity) => {
+                super::rabbitmq::ingestor_entity_capabilities(entity)
+            }
+            IngestorEntityKind::Redis(entity) => super::redis::ingestor_entity_capabilities(entity),
+            IngestorEntityKind::Prometheus(entity) => {
+                super::prometheus::ingestor_entity_capabilities(entity)
+            }
+            IngestorEntityKind::ZeroMq(entity) => {
+                super::zeromq::ingestor_entity_capabilities(entity)
+            }
+            IngestorEntityKind::Sqs(entity) => super::sqs::ingestor_entity_capabilities(entity),
+            IngestorEntityKind::Websockets(entity) => {
+                super::websockets::ingestor_entity_capabilities(entity)
+            }
+            IngestorEntityKind::Syslog(entity) => {
+                super::syslog::ingestor_entity_capabilities(entity)
+            }
+        }
     }
-}
 
-impl IngestorEntityKind {
-    /// The connector that serves this ingestor.
-    pub fn connector(self) -> ConnectorKind {
-        self.entity().connector()
+    /// Alternative locators declared for `kind`, beyond its primary `locator`.
+    pub const fn alternative_locators_of(
+        kind: IngestorEntityKind,
+    ) -> &'static [LocatorDeclaration] {
+        match kind {
+            IngestorEntityKind::Client(entity) => {
+                super::client::ingestor_alternative_locators(entity)
+            }
+            IngestorEntityKind::Http(entity) => super::http::ingestor_alternative_locators(entity),
+            IngestorEntityKind::Kafka(entity) => {
+                super::kafka::ingestor_alternative_locators(entity)
+            }
+            IngestorEntityKind::Pulsar(entity) => {
+                super::pulsar::ingestor_alternative_locators(entity)
+            }
+            IngestorEntityKind::Mqtt(entity) => super::mqtt::ingestor_alternative_locators(entity),
+            IngestorEntityKind::Nats(entity) => super::nats::ingestor_alternative_locators(entity),
+            IngestorEntityKind::RabbitMq(entity) => {
+                super::rabbitmq::ingestor_alternative_locators(entity)
+            }
+            IngestorEntityKind::Redis(entity) => {
+                super::redis::ingestor_alternative_locators(entity)
+            }
+            IngestorEntityKind::Prometheus(entity) => {
+                super::prometheus::ingestor_alternative_locators(entity)
+            }
+            IngestorEntityKind::ZeroMq(entity) => {
+                super::zeromq::ingestor_alternative_locators(entity)
+            }
+            IngestorEntityKind::Sqs(entity) => super::sqs::ingestor_alternative_locators(entity),
+            IngestorEntityKind::Websockets(entity) => {
+                super::websockets::ingestor_alternative_locators(entity)
+            }
+            IngestorEntityKind::Syslog(entity) => {
+                super::syslog::ingestor_alternative_locators(entity)
+            }
+        }
     }
 
-    /// The keyword that names the entity this ingestor consumes.
-    pub fn entity_keyword(self) -> &'static str {
-        self.entity().keyword()
-    }
-
-    /// The name of this pair: its connector's keyword, then its entity's.
-    pub fn phrase(self) -> &'static str {
-        self.entity().phrase()
-    }
-
-    /// Every name a body of this pair may locate what it reads by: the declared locator, then its
-    /// alternatives. A body writes exactly one of them, and a pair whose body names none has none.
-    pub fn locators(self) -> Vec<LocatorDeclaration> {
+    /// Every name a body of `kind` may locate what it reads by: the declared locator, then its
+    /// alternatives.
+    pub fn locators_of(kind: IngestorEntityKind) -> Vec<LocatorDeclaration> {
         let mut locators = Vec::new();
-        if let Some(locator) = self.capabilities().locator {
+        if let Some(locator) = Self::of(kind).locator {
             locators.push(locator);
         }
-        locators.extend_from_slice(self.entity().alternative_locators());
+        locators.extend_from_slice(Self::alternative_locators_of(kind));
         locators
     }
 
-    /// The outcomes this pair declares for specific answers of its outside system.
-    pub fn external_outcomes(self) -> &'static [ExternalOutcomeDeclaration] {
-        self.entity().external_outcomes()
+    /// The outcomes `kind` declares for specific answers of its outside system.
+    pub const fn external_outcomes_of(
+        kind: IngestorEntityKind,
+    ) -> &'static [ExternalOutcomeDeclaration] {
+        match kind {
+            IngestorEntityKind::Client(entity) => super::client::ingestor_external_outcomes(entity),
+            IngestorEntityKind::Http(entity) => super::http::ingestor_external_outcomes(entity),
+            IngestorEntityKind::Kafka(entity) => super::kafka::ingestor_external_outcomes(entity),
+            IngestorEntityKind::Pulsar(entity) => super::pulsar::ingestor_external_outcomes(entity),
+            IngestorEntityKind::Mqtt(entity) => super::mqtt::ingestor_external_outcomes(entity),
+            IngestorEntityKind::Nats(entity) => super::nats::ingestor_external_outcomes(entity),
+            IngestorEntityKind::RabbitMq(entity) => {
+                super::rabbitmq::ingestor_external_outcomes(entity)
+            }
+            IngestorEntityKind::Redis(entity) => super::redis::ingestor_external_outcomes(entity),
+            IngestorEntityKind::Prometheus(entity) => {
+                super::prometheus::ingestor_external_outcomes(entity)
+            }
+            IngestorEntityKind::ZeroMq(entity) => super::zeromq::ingestor_external_outcomes(entity),
+            IngestorEntityKind::Sqs(entity) => super::sqs::ingestor_external_outcomes(entity),
+            IngestorEntityKind::Websockets(entity) => {
+                super::websockets::ingestor_external_outcomes(entity)
+            }
+            IngestorEntityKind::Syslog(entity) => super::syslog::ingestor_external_outcomes(entity),
+        }
     }
 
-    /// Whether this pair's outside system answers its connector at all.
-    pub fn external_answers(self) -> ExternalAnswers {
-        self.entity().external_answers()
-    }
-
-    /// The key a form identifies this pair by: its phrase in lower case, joined by a hyphen.
-    pub fn form_key(self) -> String {
-        self.phrase().to_ascii_lowercase().replace(' ', "-")
-    }
-
-    /// The label a form shows for this pair.
-    pub fn form_label(self) -> &'static str {
-        self.entity().form_label()
-    }
-
-    pub fn reads_headers(self) -> bool {
-        self.capabilities().reads_headers()
-    }
-
-    /// The connector a client this ingestor reads through must configure. An ingestor that names an
-    /// endpoint or a schema reads through no client.
-    pub fn client_connector(self) -> Option<ConnectorKind> {
-        self.capabilities().reference.client_connector()
+    /// Whether `kind`'s outside system answers its connector at all.
+    pub const fn external_answers_of(kind: IngestorEntityKind) -> ExternalAnswers {
+        match kind {
+            IngestorEntityKind::Client(entity) => super::client::ingestor_external_answers(entity),
+            IngestorEntityKind::Http(entity) => super::http::ingestor_external_answers(entity),
+            IngestorEntityKind::Kafka(entity) => super::kafka::ingestor_external_answers(entity),
+            IngestorEntityKind::Pulsar(entity) => super::pulsar::ingestor_external_answers(entity),
+            IngestorEntityKind::Mqtt(entity) => super::mqtt::ingestor_external_answers(entity),
+            IngestorEntityKind::Nats(entity) => super::nats::ingestor_external_answers(entity),
+            IngestorEntityKind::RabbitMq(entity) => {
+                super::rabbitmq::ingestor_external_answers(entity)
+            }
+            IngestorEntityKind::Redis(entity) => super::redis::ingestor_external_answers(entity),
+            IngestorEntityKind::Prometheus(entity) => {
+                super::prometheus::ingestor_external_answers(entity)
+            }
+            IngestorEntityKind::ZeroMq(entity) => super::zeromq::ingestor_external_answers(entity),
+            IngestorEntityKind::Sqs(entity) => super::sqs::ingestor_external_answers(entity),
+            IngestorEntityKind::Websockets(entity) => {
+                super::websockets::ingestor_external_answers(entity)
+            }
+            IngestorEntityKind::Syslog(entity) => super::syslog::ingestor_external_answers(entity),
+        }
     }
 }
 
 impl IngestorEntity {
+    pub fn capabilities(&self) -> IngestorEntityCapabilities {
+        IngestorEntityCapabilities::of(self.kind())
+    }
+
     pub fn instances(&self) -> Option<IngestorInstances> {
         self.body().instances()
     }
@@ -1149,7 +1309,7 @@ impl IngestorEntity {
     }
 
     pub fn executes_on_every_cluster_node(&self) -> bool {
-        self.kind().capabilities().host.execution.is_every_node()
+        self.capabilities().host.execution.is_every_node()
     }
 
     /// The client or endpoint this ingestor's body names.
@@ -1164,13 +1324,13 @@ impl IngestorEntity {
 
     /// The kind of the model [`Self::source_ref`] names.
     pub fn entity_kind(&self) -> ModelKind {
-        self.kind().capabilities().reference.model_kind()
+        self.capabilities().reference.model_kind()
     }
 
     /// Whether the messages this ingestor reads carry transport headers that `read_header` and
     /// `read_headers` can read.
     pub fn reads_headers(&self) -> bool {
-        self.kind().reads_headers()
+        self.capabilities().reads_headers()
     }
 
     /// The acknowledgement this ingestor's delivery mode declares. An ingestor whose statement declares
@@ -1191,15 +1351,11 @@ impl IngestorEntity {
     /// Whether this ingestor can honor `quiesce`: its entity declares the mode, and this ingestor's
     /// statement makes every option choice the declaration requires for it.
     pub fn supports_quiesce(&self, quiesce: &IngestQuiesceMode) -> bool {
-        self.kind()
-            .capabilities()
-            .honors_quiesce(quiesce, self.body())
+        self.capabilities().honors_quiesce(quiesce, self.body())
     }
 
     pub fn supports_quiesce_kind(&self, kind: IngestQuiesceKind) -> bool {
-        self.kind()
-            .capabilities()
-            .honors_quiesce_kind(kind, self.body())
+        self.capabilities().honors_quiesce_kind(kind, self.body())
     }
 
     /// The requirement of this ingestor's delivery mode its statement leaves unmet: its entity
@@ -1208,8 +1364,18 @@ impl IngestorEntity {
     pub fn unmet_delivery(&self) -> Option<UnmetDeliveryRequirement> {
         let kind = self.kind();
         let delivery = self.acknowledgement().kind();
-        kind.capabilities()
+        self.capabilities()
             .unmet_delivery(kind, delivery, &|option| self.chosen(option))
+    }
+
+    /// The requirement of this ingestor's instancing form its statement leaves unmet: its entity
+    /// declares option choices the form needs written beside it, and the statement does not make
+    /// every one. A body that declares no instances writes no form.
+    pub fn unmet_instancing(&self) -> Option<UnmetInstancingRequirement> {
+        let kind = self.kind();
+        let instances = self.instances()?;
+        self.capabilities()
+            .unmet_instancing(kind, instances, &|option| self.chosen(option))
     }
 
     /// The choice this ingestor's statement makes, or holds by default, for the declared option

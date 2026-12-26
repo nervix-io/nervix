@@ -79,7 +79,7 @@ async fn open_emitter(environment: &DependencyEnvironment) -> PostgresTableEmitt
     }];
     let bounds = ClientPoolBounds::new(0, NonZeroU32::MIN)
         .assured("one connection admits one checkout at a time");
-    let pool = PostgresPool::open(&config, bounds)
+    let pool = PostgresPool::open(&config, bounds, &Executor::default())
         .await
         .assured("the fixture accepts the emitter's pool options");
     let waits = FakePooledClientWaits::default();

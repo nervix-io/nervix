@@ -429,6 +429,102 @@ fn nested_appenders_preserve_typed_builder_and_shape_errors() {
     ));
 }
 
+#[test]
+fn decimal_appenders_build_both_widths_and_refuse_other_digits() {
+    let price = nervix_models::DecimalType::new(10, 2).verified("ten digits are declared");
+    let notional = nervix_models::DecimalType::new(40, 4).verified("forty digits are declared");
+    let value = |text: &str, decimal: nervix_models::DecimalType| {
+        RuntimeValue::Decimal(Box::new(
+            nervix_models::DecimalValue::read(text, decimal.digits())
+                .verified("each text below fits its digits"),
+        ))
+    };
+    let price_type = price.arrow_data_type();
+    let price_field = arrow_schema::Field::new("price", price_type.clone(), true);
+    let mut builder = make_builder(&price_type, 3);
+    for cell in [
+        Some(value("19.90", price)),
+        Some(value("-0.05", price)),
+        None,
+    ] {
+        append_filter_map_nested_value(builder.as_mut(), &price_type, cell.as_ref(), &price_field)
+            .verified("a DECIMAL<10, 2> value or null fills its column");
+    }
+    let built = builder.finish();
+    let built = built
+        .as_any()
+        .downcast_ref::<arrow_array::Decimal128Array>()
+        .verified("a DECIMAL<10, 2> column is 128 bits wide");
+    assert_eq!(built.data_type(), &price_type);
+    assert_eq!(built.value(0), 1990);
+    assert_eq!(built.value(1), -5);
+    assert!(built.is_null(2));
+
+    let notional_type = notional.arrow_data_type();
+    let notional_field = arrow_schema::Field::new("notional", notional_type.clone(), false);
+    let mut builder = make_builder(&notional_type, 1);
+    let largest = nervix_models::DecimalValue::read(
+        "999999999999999999999999999999999999.9999",
+        notional.digits(),
+    )
+    .verified("the largest DECIMAL<40, 4> fits its digits");
+    append_filter_map_nested_value(
+        builder.as_mut(),
+        &notional_type,
+        Some(&RuntimeValue::Decimal(Box::new(largest))),
+        &notional_field,
+    )
+    .verified("the largest DECIMAL<40, 4> fills its column");
+    let built = builder.finish();
+    let built = built
+        .as_any()
+        .downcast_ref::<arrow_array::Decimal256Array>()
+        .verified("a DECIMAL<40, 4> column is 256 bits wide");
+    assert_eq!(built.value(0), largest.unscaled());
+
+    // A decimal of other digits is no value of the column's type, even of the same width.
+    let mut builder = make_builder(&price_type, 1);
+    let wider = value(
+        "19.9",
+        nervix_models::DecimalType::new(12, 1).verified("declared"),
+    );
+    let error =
+        append_filter_map_nested_value(builder.as_mut(), &price_type, Some(&wider), &price_field)
+            .err()
+            .verified("a DECIMAL<12, 1> does not fill a DECIMAL<10, 2> column");
+    assert!(matches!(
+        error.current_context(),
+        RuntimeSchemaError::RuntimeValueTypeMismatch {
+            expected: ParseAsType::Decimal(_),
+            found: RuntimeValueKind::Decimal,
+            ..
+        }
+    ));
+    let error = append_filter_map_nested_value(
+        builder.as_mut(),
+        &price_type,
+        Some(&RuntimeValue::I64(1990)),
+        &price_field,
+    )
+    .err()
+    .verified("an integer does not fill a decimal column");
+    assert!(matches!(
+        error.current_context(),
+        RuntimeSchemaError::RuntimeValueTypeMismatch {
+            found: RuntimeValueKind::I64,
+            ..
+        }
+    ));
+    let mut wrong_builder = BooleanBuilder::new();
+    let error = append_filter_map_nested_value(&mut wrong_builder, &price_type, None, &price_field)
+        .err()
+        .verified("a BOOL builder cannot accept a decimal");
+    assert!(matches!(
+        error.current_context(),
+        RuntimeSchemaError::ArrowBuilderTypeMismatch { .. }
+    ));
+}
+
 #[nervix_primitives::test]
 async fn filter_map_can_read_branch_namespace() {
     let input_schema = test_schema(&[
@@ -963,17 +1059,28 @@ async fn emitter_invocations_run_after_set_for_selected_rows_and_append_headers(
         .collect::<Vec<_>>();
     let batch = RelayRecordBatch::from_messages(input_schema, messages).expect("batch must build");
 
-    let plan = plan_emitter_filter_map_batch(
-        &Executor::default(),
-        &SharedRemoteAckTiming::default(),
-        &emitter.name,
+    let execution_now = Timestamp::from_unix_nanos(1);
+    let executed = execute_emitter_filter_map(
+        ProgramRun {
+            executor: &Executor::default(),
+            now: execution_now,
+            ack_timing: &SharedRemoteAckTiming::default(),
+        },
         &program,
-        batch,
-        Timestamp::from_unix_nanos(1),
+        &batch,
         &HashMap::default(),
     )
     .await
     .expect("emitter filter-map must execute");
+    let plan = settle_emitter_filter_map(
+        &emitter.name,
+        &program,
+        batch,
+        executed,
+        execution_now,
+        &HashMap::default(),
+    )
+    .expect("emitter filter-map must settle");
 
     let output = plan
         .batch
@@ -1047,7 +1154,7 @@ async fn subscription_predicate_reports_a_typed_evaluation_error() {
 #[nervix_primitives::test]
 async fn subscription_predicate_evaluates_only_selected_arrow_row() {
     let schema = test_schema(&[("tenant", ParseAsType::String), ("value", ParseAsType::U32)]);
-    let where_clause = expression("input.value = (3 AS U32)");
+    let where_clause = expression("input.value = (CAST::<U32>(3))");
     let predicate = compile_subscription_predicate(
         &named("selected_row_subscription"),
         &where_clause,
@@ -1208,14 +1315,15 @@ async fn filter_map_internal_types_roundtrip_matches_http_logic_fixture() {
         IngestorMetadataDeclaration::NONE,
         true,
         &construction(
-            "INHERIT tenant SET u8_next = input.u8 + (1 AS U8), i8_abs = abs(input.i8), u16_keep \
-             = coalesce(input.u16, (0 AS U16)), i16_prev = input.i16 - (1 AS I16), u32_same = \
-             coalesce(nullif(input.u32, (999 AS U32)), (0 AS U32)), i32_neg = -input.i32, \
-             u64_next = input.u64 + (2 AS U64), i64_keep = input.i64, f32_next = input.f32 + (1.5 \
-             AS F32), f64_keep = input.f64, bool_copy = input.active, occurred_text = \
-             input.occurred_at AS STRING, occurred_copy = (input.occurred_at AS STRING) AS \
-             DATETIME WHERE input.active AND input.occurred_at > ('2026-04-07T00:00:00Z' AS \
-             DATETIME)",
+            "INHERIT tenant SET u8_next = input.u8 + (CAST::<U8>(1)), i8_abs = abs(input.i8), \
+             u16_keep = coalesce(input.u16, (CAST::<U16>(0))), i16_prev = input.i16 - \
+             (CAST::<I16>(1)), u32_same = coalesce(nullif(input.u32, (CAST::<U32>(999))), \
+             (CAST::<U32>(0))), i32_neg = -input.i32, u64_next = input.u64 + (CAST::<U64>(2)), \
+             i64_keep = input.i64, f32_next = input.f32 + (CAST::<F32>(1.5)), f64_keep = \
+             input.f64, bool_copy = input.active, occurred_text = \
+             CAST::<STRING>(input.occurred_at), occurred_copy = \
+             PARSE::<DATETIME>(CAST::<STRING>(input.occurred_at)) WHERE input.active AND \
+             input.occurred_at > (PARSE::<DATETIME>('2026-04-07T00:00:00Z'))",
         ),
         RuntimeVmSchemaPair {
             input: input_schema.arrow_schema(),
@@ -1315,9 +1423,8 @@ async fn large_vm_batches_preserve_results_through_public_vm_api() {
     ]);
     let program = compile_reorderer_program(
         &named("order_notifications"),
-        &[named("incoming_notifications")],
-        &[expression("input.sequence")],
-        input_schema.arrow_schema(),
+        &test_inherited_key_plan("sequence", ParseAsType::U32),
+        &input_schema,
         None,
         nervix_vm::VmSettings::default(),
     )

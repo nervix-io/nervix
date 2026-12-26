@@ -16,19 +16,21 @@
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_jaq::StatefulJaqProgram;
+use nervix_jaq::{CompiledJaqProgram, StatefulJaqProgram};
 use nervix_models::{
     Assignment, AssignmentTarget, ClientConfigBlock, ClientConfigEntity, ClientConfigEntry,
     ClientDeadline, ClientIngestMode, CodecBatchContainer, CreateClientHttp, CreateCodec,
     CreateEmitter, CreateIngestor, CreateSchema, CreateSignalingProtocol, DomainName,
     EmitterEntity, EmitterEntityModel, EmitterEnvelope, EndpointName, EnvelopeClauseForm,
-    EnvelopeClauseKind, EnvelopeValueType, Expression, FieldName, FieldScope, HttpBodyMode,
-    HttpEmitter, HttpMethod, HttpOrigin, IcebergCatalogProperties, IcebergStorageBackend,
-    IcebergTableEmitter, IngestTimestampSource, IngestorEntity, IngestorInput,
-    IngestorMetadataType, LiteralHeaderWrite, Model, ModelIndex, ModelKind, ModelName, NodeRef,
-    OtelEmitter, OtelMappings, OtelMetricKind, OtelMetricsEmitter, ParseAsType, ProcessorOutput,
-    PropertyType, RelayName, RouteConstruction, SQS_DELAY_MAXIMUM, SchemaField, SchemaName,
-    SignalingWireFormat, SqsEmitter, SqsQueueEmitter, SqsQueueName, VhostName, parse_duration_text,
+    EnvelopeClauseKind, EnvelopeValueType, Expression, FieldName, FieldScope,
+    HTTP_BODY_CODE_CLAUSE, HTTP_BODY_CONDITION_CLAUSE, HostnameOwners, HttpBodyMode, HttpEmitter,
+    HttpMethod, HttpOrigin, HttpRequestIngestor, HttpResponseReader, HttpResponseRules,
+    IcebergCatalogProperties, IcebergStorageBackend, IcebergTableEmitter, IngestTimestampSource,
+    IngestorEntity, IngestorInput, IngestorMetadataType, LiteralHeaderWrite, Model, ModelIndex,
+    ModelKind, ModelName, NodeRef, OtelEmitter, OtelMappings, OtelMetricKind, OtelMetricsEmitter,
+    ParseAsType, ProcessorOutput, PropertyType, RelayName, RouteConstruction, SQS_DELAY_MAXIMUM,
+    SchemaField, SchemaName, SignalingWireFormat, SqsEmitter, SqsQueueEmitter, SqsQueueName,
+    VhostName, parse_duration_text,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -42,6 +44,7 @@ use nervix_vm::{
 use crate::{
     emitter_execution_plan::{EmitterExecutionPlan, EmitterOrderingGroupPlan},
     registry::{
+        domain_state::in_node_order,
         error::{
             ConnectorDeclarationIssue, ConnectorDurationSetting, EnvelopeValueSite,
             IngestorPayloadReadSite, OtelMappingIssue, OtelMappingSection, OtelMappingSignal,
@@ -113,22 +116,6 @@ pub(in crate::registry) fn validate_ingestor_source(
             }
         })?;
     }
-    if let Some(nervix_models::IngestorEntity::Pulsar(nervix_models::PulsarIngestor::Topic(source))) =
-        ingestor.input.transport_entity()
-        && !source.instances_fit_subscription()
-    {
-        return Err(Report::new(RegistryError::InvalidConnectorDeclaration {
-            domain: domain.clone(),
-            node: nervix_models::NodeRef::new(
-                nervix_models::ModelKind::Ingestor,
-                identifier.clone(),
-            ),
-            issue: ConnectorDeclarationIssue::PulsarSingleConsumerType {
-                kind: source.subscription.kind,
-                instances: source.instances,
-            },
-        }));
-    }
     if let Some(unmet) = ingestor.input.unmet_delivery() {
         return Err(Report::new(RegistryError::InvalidConnectorDeclaration {
             domain: domain.clone(),
@@ -148,10 +135,7 @@ pub(in crate::registry) fn validate_ingestor_source(
             quiesce.kind_label()
         );
         if let Some(acknowledgement) = ingestor.input.transport_acknowledgement()
-            && ingestor
-                .input
-                .entity_kind()
-                .capabilities()
+            && nervix_models::IngestorEntityCapabilities::of(ingestor.input.entity_kind())
                 .reference
                 .endpoint_type()
                 .is_some()
@@ -294,23 +278,22 @@ pub(in crate::registry) fn validate_emitter_client(
         }
         Some(entry.value.clone())
     };
-    match kind.capabilities().lost_in_flight.check(
-        kind,
-        publishing.kind(),
-        publishing.retry_policy().lost_in_flight,
-        &chosen,
-    ) {
-        Ok(()) => schema
-            .validate_entity_requirements(&entries, entity)
-            .change_context_lazy(context),
-        Err(refusal) => Err(Report::new(refusal).change_context(context())),
+    if let (Some(mode_kind), Some(retry)) = (publishing.kind(), publishing.retry_policy())
+        && let Err(refusal) = nervix_models::EmitterEntityCapabilities::of(kind)
+            .lost_in_flight
+            .check(kind, mode_kind, retry.lost_in_flight, &chosen)
+    {
+        return Err(Report::new(refusal).change_context(context()));
     }
+    schema
+        .validate_entity_requirements(&entries, entity)
+        .change_context_lazy(context)
 }
 
 pub(in crate::registry) fn validate_emitter_publishing_contract(
     domain: &DomainName,
     identifier: &ModelName,
-    _models: &ModelIndex,
+    models: &ModelIndex,
     emitter: &CreateEmitter,
 ) -> Result<(), Report<RegistryError>> {
     let invalid = |reason: String| {
@@ -352,12 +335,11 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
     let kind = emitter.connector.kind();
     let publishing = emitter.connector.publishing();
     let unwritten = |_: &str| -> Option<String> { None };
-    if let Err(refusal) = kind.capabilities().lost_in_flight.check(
-        kind,
-        publishing.kind(),
-        publishing.retry_policy().lost_in_flight,
-        &unwritten,
-    ) {
+    if let (Some(mode_kind), Some(retry)) = (publishing.kind(), publishing.retry_policy())
+        && let Err(refusal) = nervix_models::EmitterEntityCapabilities::of(kind)
+            .lost_in_flight
+            .check(kind, mode_kind, retry.lost_in_flight, &unwritten)
+    {
         return Err(Report::new(RegistryError::InvalidConnectorDeclaration {
             domain: domain.clone(),
             node: nervix_models::NodeRef::new(
@@ -372,50 +354,7 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
         .validate_batch()
         .map_err(|error| invalid(error.current_context().to_string()))?;
     validate_emitter_envelope_declaration(domain, identifier, emitter)?;
-
-    let retry = emitter.connector.publishing().retry_policy();
-    let pacing = &retry.pacing;
-    let backoff = parse_duration_text(&pacing.backoff).map_err(|error| {
-        invalid(format!(
-            "invalid MODE RETRY POLICY BACKOFF '{}': {error}",
-            pacing.backoff
-        ))
-    })?;
-    let max_backoff = parse_duration_text(&pacing.max_backoff).map_err(|error| {
-        invalid(format!(
-            "invalid MODE RETRY POLICY MAX '{}': {error}",
-            pacing.max_backoff
-        ))
-    })?;
-    if backoff.is_zero() {
-        return Err(invalid(
-            "MODE RETRY POLICY BACKOFF must be greater than zero".to_string(),
-        ));
-    }
-    if max_backoff < backoff {
-        return Err(invalid(format!(
-            "MODE RETRY POLICY MAX '{}' must be at least BACKOFF '{}'",
-            pacing.max_backoff, pacing.backoff
-        )));
-    }
-    // `GIVE UP AFTER 0s` is a limit too: the emitter never retries.
-    if let Some(give_up_after) = &retry.give_up_after {
-        parse_duration_text(give_up_after).map_err(|error| {
-            invalid(format!(
-                "invalid MODE RETRY POLICY GIVE UP AFTER '{give_up_after}': {error}"
-            ))
-        })?;
-    }
-
-    if let Some(timeout) = emitter.connector.publishing().ack_timeout() {
-        let timeout = parse_duration_text(timeout)
-            .map_err(|error| invalid(format!("invalid MODE ACK TIMEOUT '{timeout}': {error}")))?;
-        if timeout.is_zero() {
-            return Err(invalid(
-                "MODE ACK TIMEOUT must be greater than zero".to_string(),
-            ));
-        }
-    }
+    validate_emitter_publishing_durations(domain, identifier, emitter)?;
 
     match emitter.connector.as_ref() {
         EmitterEntity::Sqs(SqsEmitter::Queue(SqsQueueEmitter {
@@ -440,6 +379,11 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
         EmitterEntity::Nats(nervix_models::NatsEmitter::Subject(_)) => {
             validate_nats_reply_subject(domain, identifier, &emitter.envelope)?;
         }
+        EmitterEntity::Prometheus(nervix_models::PrometheusEmitter::Exposition(exposition)) => {
+            validate_prometheus_exposition_contract(
+                domain, identifier, models, emitter, exposition,
+            )?;
+        }
         EmitterEntity::Client(_)
         | EmitterEntity::Http(_)
         | EmitterEntity::Kafka(_)
@@ -459,6 +403,175 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
     }
 
     validate_emitter_value_keys(domain, identifier, emitter)?;
+    Ok(())
+}
+
+/// Validates the durations declared in an emitter's `MODE` retry policy and acknowledgement
+/// timeout, when the entity carries them.
+fn validate_emitter_publishing_durations(
+    domain: &DomainName,
+    identifier: &ModelName,
+    emitter: &CreateEmitter,
+) -> Result<(), Report<RegistryError>> {
+    let invalid = |reason: String| {
+        Report::new(RegistryError::InvalidModel {
+            domain: domain.as_str().to_string(),
+            identifier: identifier.as_str().to_string(),
+            reason,
+        })
+    };
+
+    if let Some(retry) = emitter.connector.publishing().retry_policy() {
+        let pacing = &retry.pacing;
+        let backoff = parse_duration_text(&pacing.backoff).map_err(|error| {
+            invalid(format!(
+                "invalid MODE RETRY POLICY BACKOFF '{}': {error}",
+                pacing.backoff
+            ))
+        })?;
+        let max_backoff = parse_duration_text(&pacing.max_backoff).map_err(|error| {
+            invalid(format!(
+                "invalid MODE RETRY POLICY MAX '{}': {error}",
+                pacing.max_backoff
+            ))
+        })?;
+        if backoff.is_zero() {
+            return Err(invalid(
+                "MODE RETRY POLICY BACKOFF must be greater than zero".to_string(),
+            ));
+        }
+        if max_backoff < backoff {
+            return Err(invalid(format!(
+                "MODE RETRY POLICY MAX '{}' must be at least BACKOFF '{}'",
+                pacing.max_backoff, pacing.backoff
+            )));
+        }
+        // `GIVE UP AFTER 0s` is a limit too: the emitter never retries.
+        if let Some(give_up_after) = &retry.give_up_after {
+            parse_duration_text(give_up_after).map_err(|error| {
+                invalid(format!(
+                    "invalid MODE RETRY POLICY GIVE UP AFTER '{give_up_after}': {error}"
+                ))
+            })?;
+        }
+    }
+
+    if let Some(timeout) = emitter.connector.publishing().ack_timeout() {
+        let timeout = parse_duration_text(timeout)
+            .map_err(|error| invalid(format!("invalid MODE ACK TIMEOUT '{timeout}': {error}")))?;
+        if timeout.is_zero() {
+            return Err(invalid(
+                "MODE ACK TIMEOUT must be greater than zero".to_string(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates a `PROMETHEUS EXPOSITION EMITTER`'s `HELP`, required `'value'` key, `LABELS` names,
+/// and cross-emitter family consistency within `domain`.
+fn validate_prometheus_exposition_contract(
+    domain: &DomainName,
+    identifier: &ModelName,
+    models: &ModelIndex,
+    emitter: &CreateEmitter,
+    exposition: &nervix_models::PrometheusExpositionEmitter,
+) -> Result<(), Report<RegistryError>> {
+    let invalid = |issue| {
+        Report::new(RegistryError::InvalidConnectorDeclaration {
+            domain: domain.clone(),
+            node: NodeRef::new(ModelKind::Emitter, identifier.clone()),
+            issue,
+        })
+    };
+    if exposition.metric.help.as_deref() == Some("") {
+        return Err(invalid(ConnectorDeclarationIssue::EmptyPrometheusHelp));
+    }
+    let required_value = nervix_models::defined_names(nervix_models::ConnectorKind::Prometheus)
+        .values_for(nervix_models::EmitterEntityKind::Prometheus(
+            nervix_models::PrometheusEmitterEntity::Exposition,
+        ))
+        .assured("Prometheus exposition declares a closed VALUES contract")
+        .shapes[0]
+        .fields
+        .first()
+        .assured("Prometheus exposition declares the value field")
+        .key;
+    if !exposition
+        .values
+        .iter()
+        .any(|mapping| mapping.column == required_value)
+    {
+        return Err(invalid(ConnectorDeclarationIssue::MissingRequiredValue {
+            key: required_value,
+        }));
+    }
+    let mut labels = std::collections::BTreeSet::new();
+    for mapping in &exposition.labels {
+        if let Err(cause) = nervix_models::PrometheusLabelName::parse(&mapping.column) {
+            return Err(
+                cause.change_context(RegistryError::InvalidConnectorDeclaration {
+                    domain: domain.clone(),
+                    node: NodeRef::new(ModelKind::Emitter, identifier.clone()),
+                    issue: ConnectorDeclarationIssue::InvalidPrometheusLabelName {
+                        key: mapping.column.clone(),
+                    },
+                }),
+            );
+        }
+        if !labels.insert(mapping.column.as_str()) {
+            return Err(invalid(ConnectorDeclarationIssue::DuplicateLabel {
+                key: mapping.column.clone(),
+            }));
+        }
+    }
+    for model in models.models() {
+        let Model::Emitter(other) = model else {
+            continue;
+        };
+        if other.name == emitter.name {
+            continue;
+        }
+        let EmitterEntity::Prometheus(nervix_models::PrometheusEmitter::Exposition(
+            other_exposition,
+        )) = other.connector.as_ref()
+        else {
+            continue;
+        };
+        if other_exposition.metric.name != exposition.metric.name {
+            continue;
+        }
+        let mismatch = if other_exposition.metric.kind != exposition.metric.kind {
+            Some(format!(
+                "metric kind {} does not match {}",
+                exposition.metric.kind.as_ref(),
+                other_exposition.metric.kind.as_ref()
+            ))
+        } else if other_exposition.metric.help != exposition.metric.help {
+            Some("HELP text does not match".to_owned())
+        } else {
+            let other_labels: std::collections::BTreeSet<&str> = other_exposition
+                .labels
+                .iter()
+                .map(|mapping| mapping.column.as_str())
+                .collect();
+            if other_labels != labels {
+                Some("label names do not match".to_owned())
+            } else {
+                None
+            }
+        };
+        if let Some(reason) = mismatch {
+            return Err(Report::new(RegistryError::PrometheusMetricFamilyMismatch {
+                domain: domain.clone(),
+                emitter: identifier.clone(),
+                other: ModelName::from(&other.name),
+                metric: exposition.metric.name.as_str().to_owned(),
+                reason,
+            }));
+        }
+    }
     Ok(())
 }
 
@@ -641,16 +754,32 @@ pub(in crate::registry) fn validate_direct_value_mappings(
                 })
             })?;
         if let nervix_models::MappedValueTypes::Columns(encodings) = types
-            && let Some(position) = nervix_models::StoreScalar::innermost_of(&field.data_type)
-            && let nervix_models::StoreEncoding::Rejected { reason } = encodings.at(position)
+            && let Some(refusal) = encodings.type_refusal(&field.data_type)
         {
-            return Err(invalid(ConnectorDeclarationIssue::RejectedType {
-                section: mapping.section,
-                key: mapping.mapping.column.clone(),
-                position,
-                entity: emitter.connector.kind(),
-                reason,
-            }));
+            let issue = match refusal {
+                nervix_models::StoreTypeRefusal::Unsupported { position, reason } => {
+                    ConnectorDeclarationIssue::RejectedType {
+                        section: mapping.section,
+                        key: mapping.mapping.column.clone(),
+                        position,
+                        entity: emitter.connector.kind(),
+                        reason,
+                    }
+                }
+                nervix_models::StoreTypeRefusal::DecimalPrecision {
+                    decimal,
+                    maximum_digits,
+                    nested,
+                } => ConnectorDeclarationIssue::StoreDecimalPrecision {
+                    section: mapping.section,
+                    key: mapping.mapping.column.clone(),
+                    entity: emitter.connector.kind(),
+                    decimal,
+                    maximum_digits,
+                    nested,
+                },
+            };
+            return Err(invalid(issue));
         }
         if !expected.admits(&field.data_type) {
             return Err(invalid(ConnectorDeclarationIssue::MappedType {
@@ -763,7 +892,7 @@ fn validate_otel_mapping_contract(
     }
     for field in connector.value_fields() {
         if let Some(expression) = value_expressions.get(field.key) {
-            if !field.rule.admits_literal(expression) {
+            if !nervix_models::value_rule_admits_literal(field.rule, expression) {
                 return Err(invalid(OtelMappingIssue::LiteralValue {
                     signal,
                     key: field.key,
@@ -776,12 +905,12 @@ fn validate_otel_mapping_contract(
             continue;
         }
         let issue = match field.presence {
-            nervix_models::OtelValuePresence::Delta => OtelMappingIssue::MissingDeltaValue {
+            nervix_models::ValueFieldPresence::Delta => OtelMappingIssue::MissingDeltaValue {
                 signal,
                 key: field.key,
             },
-            nervix_models::OtelValuePresence::Required
-            | nervix_models::OtelValuePresence::Optional => OtelMappingIssue::MissingValue {
+            nervix_models::ValueFieldPresence::Required
+            | nervix_models::ValueFieldPresence::Optional => OtelMappingIssue::MissingValue {
                 signal,
                 key: field.key,
             },
@@ -1062,9 +1191,10 @@ fn envelope_values(emitter: &CreateEmitter) -> Vec<EnvelopeValue<'_>> {
             expected,
         });
     }
-    let declared = emitter.connector.capabilities();
+    let kind = emitter.connector.kind();
+    let defined_names = nervix_models::defined_names(kind.connector());
     for property in &emitter.envelope.properties {
-        let Some(declaration) = declared.property(&property.name) else {
+        let Some(declaration) = defined_names.property(kind, &property.name) else {
             continue;
         };
         values.push(EnvelopeValue {
@@ -1334,9 +1464,10 @@ pub(in crate::registry) fn validate_http_emitter_client(
     Ok(origin)
 }
 
-/// Holds an HTTP emitter's fixed request head to what every request it sends can carry: its
+/// Holds an HTTP emitter's fixed request head to what every request it sends can carry, its
 /// `METHOD` for the body it selects, its `PATH` on `origin`, the origin of its `client`, and its
-/// `HEADERS`, each client secret read from `client`.
+/// `HEADERS`, each client secret read from `client`; and its `ON RESPONSE` arms to ones that can
+/// judge every answer.
 pub(in crate::registry) fn validate_http_request_head(
     domain: &DomainName,
     identifier: &ModelName,
@@ -1377,6 +1508,82 @@ pub(in crate::registry) fn validate_http_request_head(
             emitter: identifier.clone(),
         }
     })?;
+    request
+        .responses
+        .validate(HttpResponseReader::Emitter)
+        .change_context_lazy(|| RegistryError::InvalidHttpEmitterResponseArms {
+            domain: domain.clone(),
+            emitter: identifier.clone(),
+        })?;
+    ensure_response_programs_compile(&request.responses, |clause, arm| {
+        RegistryError::InvalidHttpEmitterResponseProgram {
+            domain: domain.clone(),
+            emitter: identifier.clone(),
+            clause,
+            arm,
+        }
+    })
+}
+
+/// Holds a polled request to what its `client` can send, its arms can judge and `codec` can read of
+/// its answers. It is checked against the client and codec the ingestor reads through now, so
+/// changing either is refused too when it leaves the pair unable to read its answers.
+pub(in crate::registry) fn ensure_http_poll_is_valid(
+    domain: &DomainName,
+    identifier: &ModelName,
+    polled: &HttpRequestIngestor,
+    client: &CreateClientHttp,
+    codec: &CreateCodec,
+) -> Result<(), Report<RegistryError>> {
+    polled.validate_headers(client).change_context_lazy(|| {
+        RegistryError::InvalidHttpRequestHeaders {
+            domain: domain.clone(),
+            ingestor: identifier.clone(),
+        }
+    })?;
+    polled
+        .responses
+        .validate(HttpResponseReader::PollingIngestor)
+        .change_context_lazy(|| RegistryError::InvalidHttpIngestorResponseArms {
+            domain: domain.clone(),
+            ingestor: identifier.clone(),
+        })?;
+    ensure_response_programs_compile(&polled.responses, |clause, arm| {
+        RegistryError::InvalidHttpIngestorResponseProgram {
+            domain: domain.clone(),
+            ingestor: identifier.clone(),
+            clause,
+            arm,
+        }
+    })?;
+    polled
+        .validate_answer_reading(client, codec)
+        .change_context_lazy(|| RegistryError::InvalidHttpRequestAnswers {
+            domain: domain.clone(),
+            ingestor: identifier.clone(),
+        })
+}
+
+/// Compiles every JAQ program `responses` writes, so that none reaches a node that cannot run it.
+/// `refusal` names the clause that writes a program that does not compile and its arm, counted from
+/// 1 as the statement writes them.
+fn ensure_response_programs_compile(
+    responses: &HttpResponseRules,
+    refusal: impl Fn(&'static str, usize) -> RegistryError,
+) -> Result<(), Report<RegistryError>> {
+    for (index, arm) in responses.arms.iter().enumerate() {
+        let Some(condition) = &arm.condition else {
+            continue;
+        };
+        let mut programs = vec![(HTTP_BODY_CONDITION_CLAUSE, &condition.matcher)];
+        if let Some(code) = &condition.code {
+            programs.push((HTTP_BODY_CODE_CLAUSE, code));
+        }
+        for (clause, program) in programs {
+            CompiledJaqProgram::compile(program)
+                .change_context_lazy(|| refusal(clause, index + 1))?;
+        }
+    }
     Ok(())
 }
 
@@ -1485,7 +1692,7 @@ fn refuse_undeclared_metadata_reads(
     program: &Program,
 ) -> Result<(), Report<RegistryError>> {
     let kind = ingestor.input.entity_kind();
-    let declared = kind.capabilities().metadata;
+    let declared = nervix_models::IngestorEntityCapabilities::of(kind).metadata;
     for (namespace, field) in collect_program_field_refs(program) {
         if namespace != "metadata" || declared.position(&field).is_some() {
             continue;
@@ -1597,7 +1804,7 @@ pub(in crate::registry) fn validate_ingestor_rate_limit_measures(
             }));
         }
         let schema = measure_schema();
-        let capabilities = input.entity_kind().capabilities();
+        let capabilities = nervix_models::IngestorEntityCapabilities::of(input.entity_kind());
         let mut bindings = vec![CompileBinding::readonly(
             "payload",
             StdArc::new(capabilities.payload.arrow_schema()),
@@ -1656,7 +1863,7 @@ fn refuse_undeclared_payload_reads(
     program: &Program,
 ) -> Result<(), Report<RegistryError>> {
     let kind = input.entity_kind();
-    let declared = kind.capabilities().payload;
+    let declared = nervix_models::IngestorEntityCapabilities::of(kind).payload;
     for (namespace, field) in collect_program_field_refs(program) {
         if namespace != "payload" {
             continue;
@@ -1679,7 +1886,7 @@ fn refuse_undeclared_payload_reads(
         let Some(codec_model) = models.configured::<CreateCodec>(ModelName::from(codec)) else {
             continue;
         };
-        if !declared.offers_with(fact, codec_model.wire_format.decodes_value_by_value()) {
+        if !declared.offers_with(fact, input.decodes_value_by_value(codec_model)) {
             return Err(Report::new(RegistryError::WithheldIngestorPayload {
                 domain: domain.clone(),
                 ingestor: identifier.clone(),
@@ -1703,7 +1910,10 @@ pub(in crate::registry) fn ensure_ingestor_timestamp_source(
         None | Some(IngestTimestampSource::Now) => Ok(()),
         Some(IngestTimestampSource::AtMetadata(field)) => {
             let kind = ingestor.input.entity_kind();
-            let Some(declared) = kind.capabilities().metadata.field(field.as_str()) else {
+            let Some(declared) = nervix_models::IngestorEntityCapabilities::of(kind)
+                .metadata
+                .field(field.as_str())
+            else {
                 return Err(Report::new(
                     RegistryError::UndeclaredIngestorTimestampMetadata {
                         domain: domain.clone(),
@@ -1802,7 +2012,7 @@ pub(in crate::registry) fn validate_ingestor_filter_where_for_internal_schemas(
             ),
         }));
     }
-    let capabilities = input.entity_kind().capabilities();
+    let capabilities = nervix_models::IngestorEntityCapabilities::of(input.entity_kind());
     let mut bindings = vec![CompileBinding::readonly(
         "payload",
         StdArc::new(capabilities.payload.arrow_schema()),
@@ -1880,17 +2090,11 @@ pub(in crate::registry) fn effective_ingestor_output_filter_map_schema(
         readonly_binding_for_internal_schema("input", input_schema),
         writable_binding_for_internal_schema("output", output_schema),
     ];
-    let declared_metadata = ingestor.input.entity_kind().capabilities().metadata;
+    let capabilities = nervix_models::IngestorEntityCapabilities::of(ingestor.input.entity_kind());
+    let declared_metadata = capabilities.metadata;
     bindings.push(CompileBinding::readonly(
         "payload",
-        StdArc::new(
-            ingestor
-                .input
-                .entity_kind()
-                .capabilities()
-                .payload
-                .arrow_schema(),
-        ),
+        StdArc::new(capabilities.payload.arrow_schema()),
     ));
     if let Some(metadata_schema) = declared_metadata.arrow_schema() {
         bindings.push(CompileBinding::readonly(
@@ -2139,7 +2343,7 @@ pub(in crate::registry) fn validate_vhost_hostnames(
 ) -> Result<(), Report<RegistryError>> {
     let mut owners = HashMap::<String, VhostName>::new();
 
-    for (key, model) in models {
+    for (key, model) in in_node_order(models) {
         let Model::Vhost(vhost) = model else {
             continue;
         };
@@ -2172,13 +2376,39 @@ pub(in crate::registry) fn validate_vhost_hostnames(
     Ok(())
 }
 
+/// Refuses a vhost of `domain` that claims a hostname a vhost of another domain serves, in any
+/// letter case. A hostname the domain served in `before` is no claim, so a change that leaves a
+/// hostname where it was keeps it. The first claim is reported: the vhosts in name order, and each
+/// one's hostnames as it writes them.
+pub(in crate::registry) fn validate_vhost_hostname_claims(
+    domain: &DomainName,
+    before: &ModelIndex,
+    after: &ModelIndex,
+    owners: &HostnameOwners,
+) -> Result<(), Report<RegistryError>> {
+    let claim = owners.first_claim(
+        nervix_models::vhosts_among(before.models()),
+        nervix_models::vhosts_among(after.models()),
+    );
+    let Some(claim) = claim else {
+        return Ok(());
+    };
+    Err(Report::new(RegistryError::HostnameServedByAnotherDomain {
+        domain: domain.clone(),
+        vhost: claim.vhost,
+        hostname: claim.hostname,
+        owner_domain: claim.owner.domain,
+        owner_vhost: claim.owner.vhost,
+    }))
+}
+
 pub(in crate::registry) fn validate_endpoint_paths(
     domain: &DomainName,
     models: &ModelIndex,
 ) -> Result<(), Report<RegistryError>> {
     let mut routes = HashMap::<(VhostName, String), EndpointName>::new();
 
-    for (key, model) in models {
+    for (key, model) in in_node_order(models) {
         let Model::Endpoint(endpoint) = model else {
             continue;
         };
@@ -2238,10 +2468,6 @@ pub(in crate::registry) fn validate_iceberg_client_pairing(
 mod tests;
 
 #[cfg(test)]
-#[path = "connector_pulsar_tests.rs"]
-mod pulsar_tests;
-
-#[cfg(test)]
 #[path = "connector_lost_in_flight_tests.rs"]
 mod lost_in_flight_tests;
 
@@ -2252,3 +2478,7 @@ mod syslog_tests;
 #[cfg(test)]
 #[path = "connector_http_tests.rs"]
 mod http_tests;
+
+#[cfg(test)]
+#[path = "connector_prometheus_tests.rs"]
+mod prometheus_tests;

@@ -27,6 +27,8 @@ type Branches =
     GenericHashMap<Option<BranchKey>, StdArc<RelayBranchChannels>, RandomState, DefaultSharedPtr>;
 type Destinations =
     GenericHashMap<RelayOutboundChannel, StdArc<RelayOutboundSlot>, RandomState, DefaultSharedPtr>;
+type ConsumerWithdrawals =
+    GenericHashMap<RelayOutboundChannel, CancellationToken, RandomState, DefaultSharedPtr>;
 
 #[derive(Clone, Copy)]
 enum RelayBranchBinding {
@@ -71,7 +73,59 @@ pub(super) struct RelayChannels {
 /// unit's owner retires only the channels of the branches that unit owns.
 #[derive(Debug)]
 struct RoutingGenerations {
-    by_unit: BTreeMap<Unit, StdArc<ArcSwap<CancellationToken>>>,
+    by_unit: BTreeMap<Unit, StdArc<ArcSwap<RoutingGeneration>>>,
+}
+
+/// One routing generation of a unit: what ends its channels, and which of their receivers a
+/// forced swap replaced.
+#[derive(Debug)]
+struct RoutingGeneration {
+    /// Cancelled when the generation ends, whether a successor replaces it or it ends without one.
+    ended: CancellationToken,
+    /// Cancelled before `ended` when a forced schedule swap moves the unit away from the owner the
+    /// generation names: failover replaced that owner. A generation a successor replaces, and one
+    /// that ends because the relay's channels retire, never cancel it.
+    withdrawn: CancellationToken,
+    /// Cancelled when a forced schedule swap moves the unit away from its owner on this node. That
+    /// owner delivers to no receiver after it, so every consumer and subscriber node is withdrawn
+    /// from it, while the generation lives on: the owner first hands on what it holds along it.
+    receivers_withdrawn: CancellationToken,
+    /// One withdrawal signal per routed destination, shared by all branches of this unit, each a
+    /// child of `receivers_withdrawn`. A forced swap can withdraw the exact destination before or
+    /// after a branch first binds it.
+    consumer_withdrawals: ArcSwap<ConsumerWithdrawals>,
+}
+
+impl Default for RoutingGeneration {
+    fn default() -> Self {
+        Self {
+            ended: CancellationToken::new(),
+            withdrawn: CancellationToken::new(),
+            receivers_withdrawn: CancellationToken::new(),
+            consumer_withdrawals: ArcSwap::from_pointee(ConsumerWithdrawals::default()),
+        }
+    }
+}
+
+impl RoutingGeneration {
+    fn consumer_withdrawal(&self, channel: &RelayOutboundChannel) -> CancellationToken {
+        if let Some(withdrawal) = self.consumer_withdrawals.load().get(channel) {
+            return withdrawal.clone();
+        }
+        self.consumer_withdrawals.rcu(|current| {
+            if current.contains_key(channel) {
+                return current.clone();
+            }
+            let mut next = (**current).clone();
+            next.insert(channel.clone(), self.receivers_withdrawn.child_token());
+            StdArc::new(next)
+        });
+        self.consumer_withdrawals
+            .load()
+            .get(channel)
+            .assured("the generation keeps each withdrawal signal it publishes")
+            .clone()
+    }
 }
 
 impl RoutingGenerations {
@@ -82,7 +136,7 @@ impl RoutingGenerations {
                 .map(|unit| {
                     (
                         *unit,
-                        StdArc::new(ArcSwap::from_pointee(CancellationToken::new())),
+                        StdArc::new(ArcSwap::from_pointee(RoutingGeneration::default())),
                     )
                 })
                 .collect(),
@@ -90,7 +144,7 @@ impl RoutingGenerations {
     }
 
     /// The generation slot of `unit`, or `None` for a unit the relay is not scheduled as.
-    fn of(&self, unit: Unit) -> Option<StdArc<ArcSwap<CancellationToken>>> {
+    fn of(&self, unit: Unit) -> Option<StdArc<ArcSwap<RoutingGeneration>>> {
         self.by_unit.get(&unit).cloned()
     }
 
@@ -98,7 +152,30 @@ impl RoutingGenerations {
     fn fence(&self, units: &[Unit]) {
         for unit in units {
             if let Some(routing) = self.by_unit.get(unit) {
-                routing.load().cancel();
+                routing.load().ended.cancel();
+            }
+        }
+    }
+
+    /// Withdraws the current generation of each of `units` from the owner it names, then ends it
+    /// without publishing a successor. A channel's holder that sees the generation end therefore
+    /// already sees it withdrawn.
+    fn withdraw(&self, units: &[Unit]) {
+        for unit in units {
+            if let Some(routing) = self.by_unit.get(unit) {
+                let generation = routing.load();
+                generation.withdrawn.cancel();
+                generation.ended.cancel();
+            }
+        }
+    }
+
+    /// Withdraws every receiver of the current generation of each of `units` from the owner on this
+    /// node, and leaves the generation open.
+    fn withdraw_receivers(&self, units: &BTreeSet<Unit>) {
+        for unit in units {
+            if let Some(routing) = self.by_unit.get(unit) {
+                routing.load().receivers_withdrawn.cancel();
             }
         }
     }
@@ -107,8 +184,8 @@ impl RoutingGenerations {
     fn replace(&self, units: &[Unit]) {
         for unit in units {
             if let Some(routing) = self.by_unit.get(unit) {
-                routing.load().cancel();
-                routing.store(StdArc::new(CancellationToken::new()));
+                routing.load().ended.cancel();
+                routing.store(StdArc::new(RoutingGeneration::default()));
             }
         }
     }
@@ -125,13 +202,13 @@ pub(super) struct RelayBranchChannels {
     bindings: AtomicUsize,
     retired: CancellationToken,
     closed: CancellationToken,
-    routing: StdArc<ArcSwap<CancellationToken>>,
+    routing: StdArc<ArcSwap<RoutingGeneration>>,
     routes: ArcSwap<BranchRoutes>,
 }
 
 #[derive(Debug)]
 struct BranchRoutes {
-    generation: StdArc<CancellationToken>,
+    generation: StdArc<RoutingGeneration>,
     lifetime: CancellationToken,
     ingress: StdArc<RelayOutboundSlot>,
     destinations: ArcSwap<Destinations>,
@@ -201,7 +278,7 @@ impl RelayChannels {
     ) -> StdArc<RelayBranchChannels> {
         let Some(routing) = self.routing.of(unit) else {
             let retired = StdArc::new(RelayBranchChannels::new(
-                StdArc::new(ArcSwap::from_pointee(CancellationToken::new())),
+                StdArc::new(ArcSwap::from_pointee(RoutingGeneration::default())),
                 self.closed.clone(),
                 binding,
             ));
@@ -293,9 +370,11 @@ impl RelayChannels {
         }
     }
 
-    /// End the current routing generation of each of `units` without publishing a successor.
-    /// A forced schedule swap does this after closing dispatch gates, so a retained or first-use
-    /// channel cannot wait for the preceding destination or open another delivery toward it.
+    /// End the current routing generation of each of `units` without publishing a successor,
+    /// first withdrawing the generation of each of `moved_owners`, the units among them whose owner
+    /// the swap moves, and withdrawing the routed destinations it removes. A forced schedule swap
+    /// does this after closing dispatch gates. Any delivery still waiting to learn what its exact
+    /// former receiver admitted can then end if this node cannot reach that receiver.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -303,8 +382,35 @@ impl RelayChannels {
             reason = "a committed forced move retires the preceding routes of the units it moved"
         )
     )]
-    pub(super) fn fence_routing_of(&self, units: &[Unit]) {
+    pub(super) fn fence_routing_of(
+        &self,
+        units: &[Unit],
+        moved_owners: &[Unit],
+        removed_consumers: &[(Unit, RelayOutboundChannel)],
+    ) {
+        for (unit, channel) in removed_consumers {
+            if let Some(routing) = self.routing.by_unit.get(unit) {
+                routing.load().consumer_withdrawal(channel).cancel();
+            }
+        }
+        self.routing.withdraw(moved_owners);
         self.routing.fence(units);
+    }
+
+    /// Withdraws every consumer and subscriber node of `units` from their owners on this node,
+    /// which a forced schedule swap ends once each has handed on what it holds. The units' routing
+    /// generations stay open for that. A delivery to one of those receivers ends once it has failed
+    /// this node's probes for the whole node-unavailability interval, and until then waits for a
+    /// consumer's node that membership lists as gone.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a committed forced move withdraws the receivers of the owners it ends here"
+        )
+    )]
+    pub(super) fn withdraw_receivers_of(&self, units: &BTreeSet<Unit>) {
+        self.routing.withdraw_receivers(units);
     }
 
     /// Lifecycle writers are serialized by schedule application and its dispatch fence. Cancelling
@@ -352,10 +458,15 @@ impl Drop for RelayChannels {
 }
 
 impl BranchRoutes {
-    fn new(generation: StdArc<CancellationToken>) -> Self {
-        let lifetime = generation.child_token();
+    fn new(generation: StdArc<RoutingGeneration>) -> Self {
+        let lifetime = generation.ended.child_token();
         Self {
-            ingress: StdArc::new(RelayOutboundSlot::with_cancellation(lifetime.child_token())),
+            // Only the ingress delivers to the owner the generation names, so only its holder
+            // learns that failover replaced that owner.
+            ingress: StdArc::new(RelayOutboundSlot::with_route_withdrawal(
+                lifetime.child_token(),
+                generation.withdrawn.clone(),
+            )),
             destinations: ArcSwap::from_pointee(Destinations::default()),
             subscriptions: ArcSwap::from_pointee(SubscriptionChannels {
                 snapshot: None,
@@ -371,7 +482,7 @@ impl BranchRoutes {
 
 impl RelayBranchChannels {
     fn new(
-        routing: StdArc<ArcSwap<CancellationToken>>,
+        routing: StdArc<ArcSwap<RoutingGeneration>>,
         closed: CancellationToken,
         binding: RelayBranchBinding,
     ) -> Self {
@@ -431,7 +542,7 @@ impl RelayBranchChannels {
     pub(super) fn is_retired(&self) -> bool {
         self.retired.is_cancelled()
             || self.closed.is_cancelled()
-            || self.routing.load().is_cancelled()
+            || self.routing.load().ended.is_cancelled()
     }
 
     /// Whether this branch incarnation still lives: neither evicted nor closed with its relay. A
@@ -474,8 +585,9 @@ impl RelayBranchChannels {
         if let Some(slot) = current.get(&channel) {
             return slot.clone();
         }
-        let slot = StdArc::new(RelayOutboundSlot::with_cancellation(
+        let slot = StdArc::new(RelayOutboundSlot::with_route_withdrawal(
             routes.lifetime.child_token(),
+            routes.generation.consumer_withdrawal(&channel),
         ));
         loop {
             if let Some(winner) = current.get(&channel) {
@@ -536,8 +648,9 @@ impl RelayBranchChannels {
                                 relay: relay.clone(),
                                 kind: RelayPayloadKind::SubscriptionFanout,
                             },
-                            StdArc::new(RelayOutboundSlot::with_cancellation(
+                            StdArc::new(RelayOutboundSlot::with_route_withdrawal(
                                 lifetime.child_token(),
+                                routes.generation.receivers_withdrawn.clone(),
                             )),
                         )
                     })

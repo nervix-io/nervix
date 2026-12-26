@@ -143,6 +143,11 @@ the entry keyed by the same name, every NaN alike. These are read-only control-p
 require a running domain clock, so a loaded hash map remains directly queryable while its domain is
 stopped.
 
+A decimal key matches by its exact numeric value. For example, a key stored as `19.90` matches
+`LOOKUP rates KEY '19.9';` and a Plexus expression that supplies `19.9` from a field declared with
+one decimal place. Decimal fields in the result are written as JSON numbers with all their
+declared decimal places.
+
 Expressions can call `LOOKUP_HASH_MAP`:
 
 ```plexus,ignore
@@ -155,11 +160,13 @@ Example enrichment:
 
 ```plexus
 CREATE PARAMETRIZER by_zip
-  SCHEMA zip_branch TTL 5m MAX BRANCHES 100 EVICT LRU;
+  SCHEMA zip_branch TTL 10m MAX BRANCHES 100 EVICT LRU;
+
+CREATE SCHEMA zip_key (zip STRING);
 
 CREATE DEDUPLICATOR enrich_zip
   FROM inbound
-  DEDUPLICATE ON input.zip
+  DEDUPLICATE ON SCHEMA zip_key INHERIT zip
   MAX TIME 10m
   PARAMETRIZED BY by_zip
   TO enriched

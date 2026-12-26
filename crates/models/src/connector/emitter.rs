@@ -22,30 +22,27 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ChoiceRequirement, ClickHouseEmitter, ClickHouseEmitterChange, ClickHouseEmitterEntity,
-    ClientEmitter, ClientEmitterChange, ClientEmitterEntity, DeclaredBounds, EnvelopeClauseKind,
-    ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration, HeaderModel, HttpEmitter,
-    HttpEmitterChange, HttpEmitterEntity, IcebergEmitter, IcebergEmitterChange,
-    IcebergEmitterEntity, KafkaEmitter, KafkaEmitterChange, KafkaEmitterEntity, LocatorDeclaration,
-    MongoDbEmitter, MongoDbEmitterChange, MongoDbEmitterEntity, MqttEmitter, MqttEmitterChange,
-    MqttEmitterEntity, MySqlEmitter, MySqlEmitterChange, MySqlEmitterEntity, NatsEmitter,
-    NatsEmitterChange, NatsEmitterEntity, OptionDeclaration, OtelEmitter, OtelEmitterChange,
-    OtelEmitterEntity, PostgresEmitter, PostgresEmitterChange, PostgresEmitterEntity,
-    PropertyDeclaration, PulsarEmitter, PulsarEmitterChange, PulsarEmitterEntity, RabbitMqEmitter,
-    RabbitMqEmitterChange, RabbitMqEmitterEntity, RedisEmitter, RedisEmitterChange,
-    RedisEmitterEntity, RuntimeCapability, SentryEmitter, SentryEmitterChange, SentryEmitterEntity,
-    SqsEmitter, SqsEmitterChange, SqsEmitterEntity, SyslogEmitter, SyslogEmitterChange,
-    SyslogEmitterEntity, WrittenChoice, ZeroMqEmitter, ZeroMqEmitterChange, ZeroMqEmitterEntity,
-    entity_union::emitter_destinations,
+    ChoiceRequirement, ClickHouseEmitter, ClickHouseEmitterChange, ClientEmitter,
+    ClientEmitterChange, DeclaredBounds, EnvelopeClauseKind, ExternalAnswers,
+    ExternalCodeDeclaration, ExternalOutcomeDeclaration, HeaderModel, HttpEmitter,
+    HttpEmitterChange, IcebergEmitter, IcebergEmitterChange, KafkaEmitter, KafkaEmitterChange,
+    LocatorDeclaration, MongoDbEmitter, MongoDbEmitterChange, MqttEmitter, MqttEmitterChange,
+    MySqlEmitter, MySqlEmitterChange, NatsEmitter, NatsEmitterChange, OptionDeclaration,
+    OtelEmitter, OtelEmitterChange, PostgresEmitter, PostgresEmitterChange, PrometheusEmitter,
+    PrometheusEmitterChange, PulsarEmitter, PulsarEmitterChange, RabbitMqEmitter,
+    RabbitMqEmitterChange, RedisEmitter, RedisEmitterChange, RuntimeCapability, SentryEmitter,
+    SentryEmitterChange, SqsEmitter, SqsEmitterChange, SyslogEmitter, SyslogEmitterChange,
+    WrittenChoice, ZeroMqEmitter, ZeroMqEmitterChange, entity_union::emitter_destinations,
 };
 use crate::{
     AlterEmitterError, ClickHouseTableEmitterMode, ClientEmitterMode, ClientName, ConnectorKind,
-    EmitterBatchLegality, EmitterPublishing, EmitterPublishingModeKind, Expression,
-    HttpRequestEmitterMode, IcebergTableEmitterMode, KafkaTopicEmitterMode,
-    MongoDbCollectionEmitterMode, MqttTopicEmitterMode, MySqlTableEmitterMode, NatsEmitterMode,
-    OtelEmitterMode, PostgresTableEmitterMode, PulsarTopicEmitterMode, RabbitMqEmitterMode,
-    RedisPubSubEmitterMode, SchemaName, SentryEventEmitterMode, SqsQueueEmitterMode,
-    SyslogCollectorEmitterMode, ZeroMqPushEmitterMode,
+    EmitterBatchLegality, EmitterEntityKind, EmitterPublishing, EmitterPublishingModeKind,
+    EndpointName, EndpointType, Expression, HttpRequestEmitterMode, IcebergTableEmitterMode,
+    KafkaTopicEmitterMode, MongoDbCollectionEmitterMode, MqttTopicEmitterMode,
+    MySqlTableEmitterMode, NatsEmitterMode, OtelEmitterMode, PostgresTableEmitterMode,
+    PrometheusEmitterMode, PulsarTopicEmitterMode, RabbitMqEmitterMode, RedisPubSubEmitterMode,
+    SchemaName, SentryEventEmitterMode, SqsQueueEmitterMode, SyslogCollectorEmitterMode,
+    ZeroMqPushEmitterMode,
 };
 
 /// One column, attribute or field a direct `VALUES` emitter writes, and the expression that computes
@@ -65,6 +62,7 @@ pub struct EmitterValueMappings<'a> {
     pub values: &'a [EmitterValueMapping],
     pub attributes: &'a [EmitterValueMapping],
     pub resource: &'a [EmitterValueMapping],
+    pub labels: &'a [EmitterValueMapping],
 }
 
 impl<'a> EmitterValueMappings<'a> {
@@ -92,6 +90,14 @@ impl<'a> EmitterValueMappings<'a> {
                         mapping,
                     }),
             )
+            .chain(
+                self.labels
+                    .iter()
+                    .map(|mapping| crate::DeclaredValueMapping {
+                        section: crate::MappedValueSection::Labels,
+                        mapping,
+                    }),
+            )
     }
 
     /// The mappings of an emitter whose payload a codec encodes, which writes no direct value.
@@ -100,6 +106,7 @@ impl<'a> EmitterValueMappings<'a> {
             values: &[],
             attributes: &[],
             resource: &[],
+            labels: &[],
         }
     }
 
@@ -109,15 +116,17 @@ impl<'a> EmitterValueMappings<'a> {
             values,
             attributes: &[],
             resource: &[],
+            labels: &[],
         }
     }
 
-    /// Every mapping in written order: values, then attributes, then resource attributes.
+    /// Every mapping in written order: values, attributes, resource attributes, then labels.
     pub fn iter(self) -> impl Iterator<Item = &'a EmitterValueMapping> {
         self.values
             .iter()
             .chain(self.attributes)
             .chain(self.resource)
+            .chain(self.labels)
     }
 }
 
@@ -135,6 +144,8 @@ pub enum EmitterReference<'a> {
     Client(EmitterClientReference<'a>),
     /// An object-store client whose concrete connector is resolved during planning.
     StorageClient(&'a ClientName),
+    /// A server endpoint the emitter exposes its output on.
+    Endpoint(&'a EndpointName),
     /// The schema of the native batches session consumers receive.
     Schema(&'a SchemaName),
 }
@@ -146,6 +157,8 @@ pub enum EmitterReferenceKind {
     Client(ConnectorKind),
     /// A configured client of any one of these connectors, resolved from its configured client: the object store an Iceberg destination writes its data files to.
     StorageClient(&'static [ConnectorKind]),
+    /// A server endpoint of one type this cluster serves.
+    Endpoint(EndpointType),
     /// The schema of the native batches session consumers receive.
     Schema,
 }
@@ -158,8 +171,13 @@ impl EmitterReferenceKind {
         match self {
             Self::Client(declared) => declared == connector,
             Self::StorageClient(declared) => declared.contains(&connector),
-            Self::Schema => false,
+            Self::Endpoint(_) | Self::Schema => false,
         }
+    }
+
+    /// Whether a body of this reference kind can expose through an endpoint of `endpoint_type`.
+    pub fn admits_endpoint(self, endpoint_type: EndpointType) -> bool {
+        matches!(self, Self::Endpoint(declared) if declared == endpoint_type)
     }
 }
 
@@ -176,6 +194,7 @@ impl Display for EmitterReferenceKind {
                 }
                 Ok(())
             }
+            Self::Endpoint(endpoint_type) => write!(f, "{endpoint_type} ENDPOINT"),
             Self::Schema => f.write_str("SCHEMA"),
         }
     }
@@ -242,6 +261,8 @@ pub enum EmitterPayloadFormat {
     Bson,
     #[strum(serialize = "Parquet data file")]
     Parquet,
+    #[strum(serialize = "Prometheus exposition")]
+    PrometheusExposition,
 }
 
 /// One publishing mode an emitter entity offers, and what a statement writes beside it.
@@ -306,8 +327,6 @@ pub struct EmitterEntityCapabilities {
     pub options: &'static [OptionDeclaration],
     /// The envelope clauses its emitters may write, each kind at most once.
     pub envelope: &'static [EnvelopeClauseKind],
-    /// The closed set of keys its emitters' `PROPERTIES { … }` may set.
-    pub properties: &'static [PropertyDeclaration],
     /// The codes its outside system answers a refused record or a failed write with, which an
     /// emitter's error route reads as `error.external_code`, or `None` where that system answers
     /// with no code of its own.
@@ -340,6 +359,19 @@ impl EmitterEntityCapabilities {
     /// Whether an emitter may name a publishing mode of `kind`.
     pub fn accepts_publishing_mode_kind(&self, kind: EmitterPublishingModeKind) -> bool {
         self.declared_publishing(kind).is_some()
+    }
+
+    /// Whether an emitter's publishing configuration matches its declared publishing modes.
+    ///
+    /// Entities with no declared modes accept only [`EmitterPublishing::None`]; entities with
+    /// declared modes accept only one of those modes.
+    pub fn accepts_publishing(&self, publishing: EmitterPublishing<'_>) -> bool {
+        if self.publishing_modes.is_empty() {
+            return matches!(publishing, EmitterPublishing::None);
+        }
+        publishing
+            .kind()
+            .is_some_and(|kind| self.accepts_publishing_mode_kind(kind))
     }
 
     /// The requirement of the publishing mode `mode` that a statement of the pair `entity` leaves
@@ -382,27 +414,155 @@ impl EmitterEntityCapabilities {
         self.envelope.contains(&kind)
     }
 
-    /// The property its emitters' `PROPERTIES { … }` may set as `name`, where it declares one.
-    ///
-    /// An entity declares its closed property set in one constant, so scanning it is bounded by the
-    /// declaration rather than by any statement.
-    pub fn property(&self, name: &str) -> Option<&'static PropertyDeclaration> {
-        self.properties
-            .iter()
-            .find(|property| property.name == name)
+    /// What every emitter of `kind` declares.
+    pub const fn of(kind: EmitterEntityKind) -> Self {
+        match kind {
+            EmitterEntityKind::Client(entity) => super::client::emitter_entity_capabilities(entity),
+            EmitterEntityKind::Http(entity) => super::http::emitter_entity_capabilities(entity),
+            EmitterEntityKind::Kafka(entity) => super::kafka::emitter_entity_capabilities(entity),
+            EmitterEntityKind::Pulsar(entity) => super::pulsar::emitter_entity_capabilities(entity),
+            EmitterEntityKind::RabbitMq(entity) => {
+                super::rabbitmq::emitter_entity_capabilities(entity)
+            }
+            EmitterEntityKind::Redis(entity) => super::redis::emitter_entity_capabilities(entity),
+            EmitterEntityKind::Mqtt(entity) => super::mqtt::emitter_entity_capabilities(entity),
+            EmitterEntityKind::Nats(entity) => super::nats::emitter_entity_capabilities(entity),
+            EmitterEntityKind::ZeroMq(entity) => super::zeromq::emitter_entity_capabilities(entity),
+            EmitterEntityKind::Sqs(entity) => super::sqs::emitter_entity_capabilities(entity),
+            EmitterEntityKind::Sentry(entity) => super::sentry::emitter_entity_capabilities(entity),
+            EmitterEntityKind::Syslog(entity) => super::syslog::emitter_entity_capabilities(entity),
+            EmitterEntityKind::Prometheus(entity) => {
+                super::prometheus::emitter_entity_capabilities(entity)
+            }
+            EmitterEntityKind::Otel(entity) => super::otel::emitter_entity_capabilities(entity),
+            EmitterEntityKind::ClickHouse(entity) => {
+                super::clickhouse::emitter_entity_capabilities(entity)
+            }
+            EmitterEntityKind::Postgres(entity) => {
+                super::postgres::emitter_entity_capabilities(entity)
+            }
+            EmitterEntityKind::MySql(entity) => super::mysql::emitter_entity_capabilities(entity),
+            EmitterEntityKind::MongoDb(entity) => {
+                super::mongodb::emitter_entity_capabilities(entity)
+            }
+            EmitterEntityKind::Iceberg(entity) => {
+                super::iceberg::emitter_entity_capabilities(entity)
+            }
+        }
     }
 
-    /// What a statement can make every emitter of the entity do at run time: publish in each
-    /// declared mode, write each option or choice, batch where batching is available, set each
-    /// envelope clause and property, and give its error route the outside system's code where that
+    /// Whether `kind`'s outside system answers its connector at all.
+    pub const fn external_answers_of(kind: EmitterEntityKind) -> ExternalAnswers {
+        match kind {
+            EmitterEntityKind::Client(entity) => super::client::emitter_external_answers(entity),
+            EmitterEntityKind::Http(entity) => super::http::emitter_external_answers(entity),
+            EmitterEntityKind::Kafka(entity) => super::kafka::emitter_external_answers(entity),
+            EmitterEntityKind::Pulsar(entity) => super::pulsar::emitter_external_answers(entity),
+            EmitterEntityKind::RabbitMq(entity) => {
+                super::rabbitmq::emitter_external_answers(entity)
+            }
+            EmitterEntityKind::Redis(entity) => super::redis::emitter_external_answers(entity),
+            EmitterEntityKind::Mqtt(entity) => super::mqtt::emitter_external_answers(entity),
+            EmitterEntityKind::Nats(entity) => super::nats::emitter_external_answers(entity),
+            EmitterEntityKind::ZeroMq(entity) => super::zeromq::emitter_external_answers(entity),
+            EmitterEntityKind::Sqs(entity) => super::sqs::emitter_external_answers(entity),
+            EmitterEntityKind::Sentry(entity) => super::sentry::emitter_external_answers(entity),
+            EmitterEntityKind::Syslog(entity) => super::syslog::emitter_external_answers(entity),
+            EmitterEntityKind::Prometheus(entity) => {
+                super::prometheus::emitter_external_answers(entity)
+            }
+            EmitterEntityKind::Otel(entity) => super::otel::emitter_external_answers(entity),
+            EmitterEntityKind::ClickHouse(entity) => {
+                super::clickhouse::emitter_external_answers(entity)
+            }
+            EmitterEntityKind::Postgres(entity) => {
+                super::postgres::emitter_external_answers(entity)
+            }
+            EmitterEntityKind::MySql(entity) => super::mysql::emitter_external_answers(entity),
+            EmitterEntityKind::MongoDb(entity) => super::mongodb::emitter_external_answers(entity),
+            EmitterEntityKind::Iceberg(entity) => super::iceberg::emitter_external_answers(entity),
+        }
+    }
+
+    /// How `kind`'s row store holds each mapped value, where it declares a store.
+    pub const fn store_encodings_of(
+        kind: EmitterEntityKind,
+    ) -> Option<&'static crate::StoreEncodings> {
+        match kind {
+            EmitterEntityKind::Client(entity) => super::client::emitter_store_encodings(entity),
+            EmitterEntityKind::Http(entity) => super::http::emitter_store_encodings(entity),
+            EmitterEntityKind::Kafka(entity) => super::kafka::emitter_store_encodings(entity),
+            EmitterEntityKind::Pulsar(entity) => super::pulsar::emitter_store_encodings(entity),
+            EmitterEntityKind::RabbitMq(entity) => super::rabbitmq::emitter_store_encodings(entity),
+            EmitterEntityKind::Redis(entity) => super::redis::emitter_store_encodings(entity),
+            EmitterEntityKind::Mqtt(entity) => super::mqtt::emitter_store_encodings(entity),
+            EmitterEntityKind::Nats(entity) => super::nats::emitter_store_encodings(entity),
+            EmitterEntityKind::ZeroMq(entity) => super::zeromq::emitter_store_encodings(entity),
+            EmitterEntityKind::Sqs(entity) => super::sqs::emitter_store_encodings(entity),
+            EmitterEntityKind::Sentry(entity) => super::sentry::emitter_store_encodings(entity),
+            EmitterEntityKind::Syslog(entity) => super::syslog::emitter_store_encodings(entity),
+            EmitterEntityKind::Prometheus(entity) => {
+                super::prometheus::emitter_store_encodings(entity)
+            }
+            EmitterEntityKind::Otel(entity) => super::otel::emitter_store_encodings(entity),
+            EmitterEntityKind::ClickHouse(entity) => {
+                super::clickhouse::emitter_store_encodings(entity)
+            }
+            EmitterEntityKind::Postgres(entity) => super::postgres::emitter_store_encodings(entity),
+            EmitterEntityKind::MySql(entity) => super::mysql::emitter_store_encodings(entity),
+            EmitterEntityKind::MongoDb(entity) => super::mongodb::emitter_store_encodings(entity),
+            EmitterEntityKind::Iceberg(entity) => super::iceberg::emitter_store_encodings(entity),
+        }
+    }
+
+    /// The outcomes `kind` declares for specific answers of its outside system.
+    pub const fn external_outcomes_of(
+        kind: EmitterEntityKind,
+    ) -> &'static [ExternalOutcomeDeclaration] {
+        match kind {
+            EmitterEntityKind::Client(entity) => super::client::emitter_external_outcomes(entity),
+            EmitterEntityKind::Http(entity) => super::http::emitter_external_outcomes(entity),
+            EmitterEntityKind::Kafka(entity) => super::kafka::emitter_external_outcomes(entity),
+            EmitterEntityKind::Pulsar(entity) => super::pulsar::emitter_external_outcomes(entity),
+            EmitterEntityKind::RabbitMq(entity) => {
+                super::rabbitmq::emitter_external_outcomes(entity)
+            }
+            EmitterEntityKind::Redis(entity) => super::redis::emitter_external_outcomes(entity),
+            EmitterEntityKind::Mqtt(entity) => super::mqtt::emitter_external_outcomes(entity),
+            EmitterEntityKind::Nats(entity) => super::nats::emitter_external_outcomes(entity),
+            EmitterEntityKind::ZeroMq(entity) => super::zeromq::emitter_external_outcomes(entity),
+            EmitterEntityKind::Sqs(entity) => super::sqs::emitter_external_outcomes(entity),
+            EmitterEntityKind::Sentry(entity) => super::sentry::emitter_external_outcomes(entity),
+            EmitterEntityKind::Syslog(entity) => super::syslog::emitter_external_outcomes(entity),
+            EmitterEntityKind::Prometheus(entity) => {
+                super::prometheus::emitter_external_outcomes(entity)
+            }
+            EmitterEntityKind::Otel(entity) => super::otel::emitter_external_outcomes(entity),
+            EmitterEntityKind::ClickHouse(entity) => {
+                super::clickhouse::emitter_external_outcomes(entity)
+            }
+            EmitterEntityKind::Postgres(entity) => {
+                super::postgres::emitter_external_outcomes(entity)
+            }
+            EmitterEntityKind::MySql(entity) => super::mysql::emitter_external_outcomes(entity),
+            EmitterEntityKind::MongoDb(entity) => super::mongodb::emitter_external_outcomes(entity),
+            EmitterEntityKind::Iceberg(entity) => super::iceberg::emitter_external_outcomes(entity),
+        }
+    }
+
+    /// What a statement can make every emitter of `kind` do at run time: publish in each declared
+    /// mode, write each option or choice, batch where batching is available, set each envelope
+    /// clause and declared property, and give its error route the outside system's code where that
     /// system answers with one.
-    pub fn runtime_capabilities(&self) -> Vec<RuntimeCapability> {
+    pub fn runtime_capabilities(&self, kind: EmitterEntityKind) -> Vec<RuntimeCapability> {
         let mut capabilities = Vec::new();
         for mode in self.publishing_modes {
             capabilities.push(RuntimeCapability::Publishing(mode.kind));
         }
         // Every publishing mode's retry policy takes GIVE UP AFTER, and the host applies it.
-        capabilities.push(RuntimeCapability::GiveUp);
+        if !self.publishing_modes.is_empty() {
+            capabilities.push(RuntimeCapability::GiveUp);
+        }
         // Where a transfer can break partway, the host applies each ON LOST IN FLIGHT action.
         if self.lost_in_flight.offered() {
             for action in crate::LostInFlightAction::ALL {
@@ -416,7 +576,7 @@ impl EmitterEntityCapabilities {
         for clause in self.envelope {
             capabilities.push(RuntimeCapability::Envelope(*clause));
         }
-        for property in self.properties {
+        for property in crate::defined_names(kind.connector()).properties_for(kind) {
             capabilities.push(RuntimeCapability::Property {
                 name: property.name,
             });
@@ -471,7 +631,9 @@ pub trait EmitterDeclaration {
     /// Whether this entity's outside system answers its connector at all, and what an answer can
     /// judge. An entity whose transport carries no answer declares [`ExternalAnswers::None`] and,
     /// having nothing to classify, no external code; one whose every answer judges a whole
-    /// operation declares [`ExternalAnswers::WholeOperation`] and no record rejection.
+    /// operation declares [`ExternalAnswers::WholeOperation`] and no record rejection; one whose
+    /// statement writes what every answer means declares [`ExternalAnswers::Statement`] and no
+    /// outcome of its own.
     const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::Classified;
 
     /// How this entity's row store holds each mapped value, for an entity that writes `VALUES` into
@@ -491,7 +653,7 @@ pub trait EmitterDeclaration {
     where
         Self: EmitterEntityBody + EmitterEntityModel + Sized,
     {
-        let mode = self.publishing().kind();
+        let mode = self.publishing().kind()?;
         Self::CAPABILITIES.unmet_publishing(Self::KIND, mode, &|option| self.chosen(option))
     }
 }
@@ -541,97 +703,35 @@ pub trait EmitterEntityBody: EmitterPublication {
     }
 }
 
-/// What the kind of one connector's emitter entities answers for each of them.
-pub trait EmitterEntityMetadata {
-    fn connector(&self) -> ConnectorKind;
-
-    /// The keyword that names the entity within its connector.
-    fn keyword(&self) -> &'static str;
-
-    /// The name of the pair: the connector's keyword, then the entity's.
-    fn phrase(&self) -> &'static str;
-
-    /// Whether the entity's outside system answers its connector at all.
-    fn external_answers(&self) -> ExternalAnswers;
-
-    /// How the entity's row store holds each mapped value, where it declares a store.
-    fn store_encodings(&self) -> Option<&'static crate::StoreEncodings>;
-
-    /// The outcomes the entity declares for specific answers of its outside system, wherever its
-    /// declaration states them.
-    fn external_outcomes(&self) -> &'static [ExternalOutcomeDeclaration];
-}
-
 emitter_destinations! {
     /// The destination an emitter publishes to, nested by the connector that serves it and the
     /// entity it writes.
     pub enum EmitterEntity as EmitterEntityBody;
-    /// The connector and entity of an emitter, as capability decisions read them before an emitter is
-    /// fully parsed.
-    pub enum EmitterEntityKind as EmitterEntityMetadata;
+    kind EmitterEntityKind;
     pub enum EmitterModeChange;
     /// One change an `ALTER … EMITTER` writes to the body of an emitter's entity, nested by the
     /// connector that serves the entity and the entity itself.
     pub enum EmitterChange;
     models {
-        Client(ClientEmitter, ClientEmitterEntity, ClientEmitterMode, ClientEmitterChange),
-        Http(HttpEmitter, HttpEmitterEntity, HttpRequestEmitterMode, HttpEmitterChange),
-        Kafka(KafkaEmitter, KafkaEmitterEntity, KafkaTopicEmitterMode, KafkaEmitterChange),
-        Pulsar(PulsarEmitter, PulsarEmitterEntity, PulsarTopicEmitterMode, PulsarEmitterChange),
-        RabbitMq(RabbitMqEmitter, RabbitMqEmitterEntity, RabbitMqEmitterMode, RabbitMqEmitterChange),
-        Redis(RedisEmitter, RedisEmitterEntity, RedisPubSubEmitterMode, RedisEmitterChange),
-        Mqtt(MqttEmitter, MqttEmitterEntity, MqttTopicEmitterMode, MqttEmitterChange),
-        Nats(NatsEmitter, NatsEmitterEntity, NatsEmitterMode, NatsEmitterChange),
-        ZeroMq(ZeroMqEmitter, ZeroMqEmitterEntity, ZeroMqPushEmitterMode, ZeroMqEmitterChange),
-        Sqs(SqsEmitter, SqsEmitterEntity, SqsQueueEmitterMode, SqsEmitterChange),
-        Sentry(SentryEmitter, SentryEmitterEntity, SentryEventEmitterMode, SentryEmitterChange),
-        Syslog(SyslogEmitter, SyslogEmitterEntity, SyslogCollectorEmitterMode, SyslogEmitterChange),
-        Otel(OtelEmitter, OtelEmitterEntity, OtelEmitterMode, OtelEmitterChange),
-        ClickHouse(ClickHouseEmitter, ClickHouseEmitterEntity, ClickHouseTableEmitterMode, ClickHouseEmitterChange),
-        Postgres(PostgresEmitter, PostgresEmitterEntity, PostgresTableEmitterMode, PostgresEmitterChange),
-        MySql(MySqlEmitter, MySqlEmitterEntity, MySqlTableEmitterMode, MySqlEmitterChange),
-        MongoDb(MongoDbEmitter, MongoDbEmitterEntity, MongoDbCollectionEmitterMode, MongoDbEmitterChange),
-        Iceberg(IcebergEmitter, IcebergEmitterEntity, IcebergTableEmitterMode, IcebergEmitterChange),
-    }
-}
-
-/// A pair is written as its phrase: the connector's keyword, then the entity's.
-impl Display for EmitterEntityKind {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.phrase())
-    }
-}
-
-impl EmitterEntityKind {
-    /// The connector that serves this emitter.
-    pub fn connector(self) -> ConnectorKind {
-        self.entity().connector()
-    }
-
-    /// The keyword that names the entity this emitter writes.
-    pub fn entity_keyword(self) -> &'static str {
-        self.entity().keyword()
-    }
-
-    /// The name of this pair: its connector's keyword, then its entity's.
-    pub fn phrase(self) -> &'static str {
-        self.entity().phrase()
-    }
-
-    /// Whether this pair's outside system answers its connector at all.
-    pub fn external_answers(self) -> ExternalAnswers {
-        self.entity().external_answers()
-    }
-
-    /// How this pair's row store holds each mapped value, where it declares a store.
-    pub fn store_encodings(self) -> Option<&'static crate::StoreEncodings> {
-        self.entity().store_encodings()
-    }
-
-    /// The outcomes this pair declares for specific answers of its outside system: those beside
-    /// the code its outside system answers with, or, where that system answers with none, its own.
-    pub fn external_outcomes(self) -> &'static [ExternalOutcomeDeclaration] {
-        self.entity().external_outcomes()
+        Client(ClientEmitter, ClientEmitterMode, ClientEmitterChange),
+        Http(HttpEmitter, HttpRequestEmitterMode, HttpEmitterChange),
+        Kafka(KafkaEmitter, KafkaTopicEmitterMode, KafkaEmitterChange),
+        Pulsar(PulsarEmitter, PulsarTopicEmitterMode, PulsarEmitterChange),
+        RabbitMq(RabbitMqEmitter, RabbitMqEmitterMode, RabbitMqEmitterChange),
+        Redis(RedisEmitter, RedisPubSubEmitterMode, RedisEmitterChange),
+        Mqtt(MqttEmitter, MqttTopicEmitterMode, MqttEmitterChange),
+        Nats(NatsEmitter, NatsEmitterMode, NatsEmitterChange),
+        ZeroMq(ZeroMqEmitter, ZeroMqPushEmitterMode, ZeroMqEmitterChange),
+        Sqs(SqsEmitter, SqsQueueEmitterMode, SqsEmitterChange),
+        Sentry(SentryEmitter, SentryEventEmitterMode, SentryEmitterChange),
+        Syslog(SyslogEmitter, SyslogCollectorEmitterMode, SyslogEmitterChange),
+        Prometheus(PrometheusEmitter, PrometheusEmitterMode, PrometheusEmitterChange),
+        Otel(OtelEmitter, OtelEmitterMode, OtelEmitterChange),
+        ClickHouse(ClickHouseEmitter, ClickHouseTableEmitterMode, ClickHouseEmitterChange),
+        Postgres(PostgresEmitter, PostgresTableEmitterMode, PostgresEmitterChange),
+        MySql(MySqlEmitter, MySqlTableEmitterMode, MySqlEmitterChange),
+        MongoDb(MongoDbEmitter, MongoDbCollectionEmitterMode, MongoDbEmitterChange),
+        Iceberg(IcebergEmitter, IcebergTableEmitterMode, IcebergEmitterChange),
     }
 }
 
@@ -651,8 +751,8 @@ impl EmitterEntity {
     /// not make every one.
     pub fn unmet_publishing(&self) -> Option<UnmetPublishingRequirement> {
         let kind = self.kind();
-        let mode = self.publishing().kind();
-        kind.capabilities()
+        let mode = self.publishing().kind()?;
+        EmitterEntityCapabilities::of(kind)
             .unmet_publishing(kind, mode, &|option| self.chosen(option))
     }
 
@@ -686,7 +786,7 @@ impl EmitterEntity {
     }
 
     pub fn capabilities(&self) -> EmitterEntityCapabilities {
-        self.kind().capabilities()
+        EmitterEntityCapabilities::of(self.kind())
     }
 
     /// The Plexus connector and entity phrase, as inspection and diagnostics name it.
@@ -699,12 +799,23 @@ impl EmitterEntity {
         self.body().reference()
     }
 
-    /// The client this emitter publishes through. A emitter that serves session consumers has none.
+    /// The client this emitter publishes through. An emitter that serves session consumers or a
+    /// server endpoint has none.
     pub fn client(&self) -> Option<&ClientName> {
         match self.reference() {
             EmitterReference::Client(reference) => Some(reference.client),
             EmitterReference::StorageClient(client) => Some(client),
-            EmitterReference::Schema(_) => None,
+            EmitterReference::Endpoint(_) | EmitterReference::Schema(_) => None,
+        }
+    }
+
+    /// The server endpoint this emitter publishes onto, where its reference is an endpoint.
+    pub fn endpoint(&self) -> Option<&EndpointName> {
+        match self.reference() {
+            EmitterReference::Endpoint(endpoint) => Some(endpoint),
+            EmitterReference::Client(_)
+            | EmitterReference::StorageClient(_)
+            | EmitterReference::Schema(_) => None,
         }
     }
 
