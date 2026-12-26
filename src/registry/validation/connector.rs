@@ -508,6 +508,10 @@ fn validate_prometheus_exposition_contract(
         }));
     }
     let mut labels = std::collections::BTreeSet::new();
+    let is_histogram = matches!(
+        exposition.metric.kind,
+        nervix_models::PrometheusMetricKind::Histogram { .. }
+    );
     for mapping in &exposition.labels {
         if let Err(cause) = nervix_models::PrometheusLabelName::parse(&mapping.column) {
             return Err(
@@ -519,6 +523,13 @@ fn validate_prometheus_exposition_contract(
                     },
                 }),
             );
+        }
+        if is_histogram && mapping.column == nervix_models::PROMETHEUS_HISTOGRAM_BUCKET_LABEL {
+            return Err(invalid(
+                ConnectorDeclarationIssue::ReservedPrometheusHistogramLabel {
+                    key: mapping.column.clone(),
+                },
+            ));
         }
         if !labels.insert(mapping.column.as_str()) {
             return Err(invalid(ConnectorDeclarationIssue::DuplicateLabel {
@@ -542,24 +553,32 @@ fn validate_prometheus_exposition_contract(
         if other_exposition.metric.name != exposition.metric.name {
             continue;
         }
-        let mismatch = if other_exposition.metric.kind != exposition.metric.kind {
-            Some(format!(
+        let mismatch = match (&other_exposition.metric.kind, &exposition.metric.kind) {
+            (
+                nervix_models::PrometheusMetricKind::Histogram {
+                    buckets: other_buckets,
+                },
+                nervix_models::PrometheusMetricKind::Histogram { buckets },
+            ) if other_buckets != buckets => Some("histogram buckets do not match".to_owned()),
+            (other_kind, kind) if other_kind != kind => Some(format!(
                 "metric kind {} does not match {}",
-                exposition.metric.kind.as_ref(),
-                other_exposition.metric.kind.as_ref()
-            ))
-        } else if other_exposition.metric.help != exposition.metric.help {
-            Some("HELP text does not match".to_owned())
-        } else {
-            let other_labels: std::collections::BTreeSet<&str> = other_exposition
-                .labels
-                .iter()
-                .map(|mapping| mapping.column.as_str())
-                .collect();
-            if other_labels != labels {
-                Some("label names do not match".to_owned())
-            } else {
-                None
+                kind.as_ref(),
+                other_kind.as_ref()
+            )),
+            _ if other_exposition.metric.help != exposition.metric.help => {
+                Some("HELP text does not match".to_owned())
+            }
+            _ => {
+                let other_labels: std::collections::BTreeSet<&str> = other_exposition
+                    .labels
+                    .iter()
+                    .map(|mapping| mapping.column.as_str())
+                    .collect();
+                if other_labels != labels {
+                    Some("label names do not match".to_owned())
+                } else {
+                    None
+                }
             }
         };
         if let Some(reason) = mismatch {

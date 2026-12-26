@@ -1263,11 +1263,14 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   After `TO`, write its reference, quoted external locator and entity options, then `MODE`, then
   its codec, `VALUES` mapping or `WITHOUT BODY`. Client consumers use `TO SCHEMA <schema> MODE ACK`.
   `PROMETHEUS EXPOSITION EMITTER` targets a domain `PROMETHEUS ENDPOINT` (`TO <endpoint>`), takes
-  no `MODE` and no `INSTANCES`, writes `METRIC '<name>' [HELP '<text>'] (COUNTER | GAUGE)`,
-  `MAX SERIES <n>`, closed `VALUES { value = <expr> }`, and optional
+  no `MODE` and no `INSTANCES`, writes
+  `METRIC '<name>' [HELP '<text>'] (COUNTER | GAUGE | HISTOGRAM BUCKETS (<bound>, ...))` (buckets
+  are required for `HISTOGRAM`, refused for `COUNTER`/`GAUGE`, non-empty, finite, strictly
+  increasing, with no explicit `+Inf`), `MAX SERIES <n>` (documented histogram memory bound:
+  `MAX SERIES × (buckets + 3)` samples), closed `VALUES { value = <expr> }`, and optional
   `LABELS { '<name>' = <expr>, ... }` (STRING only; `__`-prefixed, `domain`, and `emitter` are
-  reserved; emitters in one domain sharing a metric family must agree on kind, `HELP`, and label
-  names).
+  reserved, and `le` is additionally reserved on `HISTOGRAM`; emitters in one domain sharing a
+  metric family must agree on kind, `HELP`, label names, and histogram buckets).
   Iceberg resolves its storage backend from its client; put required `NAMESPACE`, then `LOCATION`,
   `CATALOG` and `COMMIT EACH` before `MODE`. Put OTEL attributes, resource and scope with `VALUES`
   after `MODE`, then the required `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`. Write closed `VALUES`

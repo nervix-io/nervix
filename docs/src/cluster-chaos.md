@@ -274,6 +274,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/stopped-retry.plexus`, `fixtures/generate-stopped-retry.jq`, `retry-destination.py` | The [stopped-retry](#stopped-retry) domain's graph, its burst records, and its external HTTP destination server: an acknowledged Kafka source, one relay, and an HTTP emitter retrying behind a 503 destination that recovers during `STOP` teardown |
 | `fixtures/relocated-chain.plexus`, `fixtures/generate-relocated-chain.jq` | The [relocated-chain](#relocated-chain) domain's graph and its burst readings: a collecting junction that feeds a window from an acknowledged and an unacknowledged source, a second window with an unacknowledged source of its own, and six interleaved branches per source |
 | `fixtures/moved-timers.plexus`, `fixtures/generate-moved-timers.jq` | The [moved-timers](#moved-timers) domain's graph and its readings: a window three seconds wide behind a source without acknowledgements, and payloads that each hold the three readings of a branch of their own |
+| `fixtures/moved-relay-order.plexus`, `moved-relay-order-target.py` | The [moved-relay-order](#moved-relay-order) domain's graph and external HTTP target: a Kafka ingestor on node 2, an unpartitioned `CAPACITY 1` relay moving from node 1 to node 2, and a `MAX REQUESTS 1` HTTP emitter on node 3 whose target holds the first request open and then drains paced while the next owner's bursts arrive |
 | `fixtures/observed-handoff.plexus`, `fixtures/generate-observed-handoff.jq` | The [observed-handoff](#observed-handoff) domain's graph and its burst records: a Kafka reader with one instance for each of its topic's 32 partitions, and one record for every partition in each burst |
 | `fixtures/moved-partition.plexus`, `fixtures/generate-moved-partition.jq` | The [moved-partition](#moved-partition) domain's graph and its payments: a deduplicator behind an acknowledged and an unacknowledged source, and one payment for each new customer, every customer a branch of its own |
 | `fixtures/moved-rows.plexus`, `fixtures/generate-moved-rows.jq` | The [moved-rows](#moved-rows) domain's graph and its orders: a materialized relay that remembers the first order of every customer, a junction that names each second order after it, and a first and a second order for each customer, every customer a branch of its own |
@@ -570,9 +571,10 @@ take. Besides the scenarios the table names for it, [held-rows](#held-rows) and
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
 | `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-rate-limit`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `cbor-decimal`, `window-terminal`, `returning-branch`, `moved-branch`, `replaced-owner`, `returned-replica`, `replaced-state`, `relocated-chain`, `observed-handoff`, `moved-partition`, `moved-rows`, `interrupted-copy`, `stale-claim`, `traded-keys`, `new-keys`, `grown-topic`, `reset-moving-keys`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `stopped-retry`, `iceberg-commit-drop`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `kept-records`, `wasm-replica-loss`, `wasm-reset-owner-loss`, `crowded-relays`, `many-rows`, `crowded-links` and `crowded-sender` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
-`hostname-handover`, `restarted-replica` and `moved-timers` take `--expect-failure` as well. The
-sections [Hostname Handover](#hostname-handover), [Restarted Replica](#restarted-replica) and
-[Moved Timers](#moved-timers) show the commands.
+`hostname-handover`, `restarted-replica`, `moved-timers` and `moved-relay-order` take
+`--expect-failure` as well. The sections [Hostname Handover](#hostname-handover),
+[Restarted Replica](#restarted-replica), [Moved Timers](#moved-timers) and
+[Moved Relay Order](#moved-relay-order) show the commands.
 
 The focused checks run parts of the runner on their own:
 
@@ -625,6 +627,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-stopped-retry` | The option rules of [stopped-retry](#stopped-retry), its record generator, its placement and retrying checks, its reading of statements, and its verdict on a clean run and on a run where `STOP` delivered during teardown without telling the source |
 | `just test-chaos-relocated-chain` | The option rules of [relocated-chain](#relocated-chain), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on exact ledgers, readings either window passed over, a last result that is missing, a result produced twice, a window without results, negative outcomes and a refused move |
 | `just test-chaos-moved-timers` | The option rules of [moved-timers](#moved-timers), its load generator, the width and the branch limit its graph declares, the results it expects from accepted readings, its count of the windows that fell due during a move, and its verdict on an exact ledger, a result both servers sent, a result neither sent, results of too many and too few readings, and a refused move |
+| `just test-chaos-moved-relay-order` | The option rules of [moved-relay-order](#moved-relay-order), its Compose overlay, its HTTP target hold and paced release controls, and its verdict (`verify-moved-relay-order.jq`) on an exact in-order delivery, out-of-order branches (`order-broken`), missing, duplicate, changed or unexpected records, and a move that did not finish while the reader stayed held |
 | `just test-chaos-observed-handoff` | The option rules of [observed-handoff](#observed-handoff), its record generator, the transaction it makes, the changes that count as exercised, and its verdict on an exact ledger, a stalled reader whose change was reported as failed, a record delivered twice, a committed change reported as failed although its records arrived, and a change refused before its commit |
 | `just test-chaos-moved-partition` | The option rules of [moved-partition](#moved-partition), its record generator, the node it reads from a drain's answer, the drains that count as exercised, and its verdict on an exact ledger, customers whose second payment passed after their first one or instead of it, a payment that never arrived, one delivered twice, one no source accepted, a refused drain and a negative answer to a source |
 | `just test-chaos-moved-rows` | The option rules of [moved-rows](#moved-rows), its order generator and the orders its output must hold, where it places the graph, the statements of its change, the partitions it reads from a parametrizer's description, the drains that count as exercised, when the change counts as ended, and its verdict on an exact ledger, customers whose row was lost, a row another order replaced, a missing order, one delivered twice, a refused drain, a change that stays open and a negative answer to the source |
@@ -1263,6 +1266,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `resumed-owner` | 3 | A pause of the node that runs a junction and the relays around it, while the error arm of the junction's route holds 1,000 failed orders. The pause lasts until the other nodes have taken the four over, and the node then gives them up | 1 s, and one burst load of an unacknowledged source | 1,000, 1,800 s |
 | `relocated-chain` | 3 | Four rounds of `RELOCATE` while readings cross a slow link on their way to a window: a collecting junction together with the window it feeds, from two nodes, and a window alone | 1 s, and burst loads of one acknowledged and two unacknowledged sources | 180, 1,800 s |
 | `moved-timers` | 3 | Six rounds of one `RELOCATE` of a window whose results fall due one after another while it moves | 1 s, and 900 payloads per round one by one from a source without acknowledgements | 180, 1,200 s |
+| `moved-relay-order` | 3 | `DRAIN NODE node-1` moves an unpartitioned `CAPACITY 1` relay from node 1 to node 2 while an HTTP emitter on node 3 is held on its first request; then paced draining races ten reverse-ordered bursts from node 2 | 1 s, and two 200-branch waves (400 records) from an unacknowledged Kafka source | 1,000, 1,800 s |
 | `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
 | `moved-partition` | 3 | None; 25 ms on every link between two nodes while `DRAIN NODE` moves the partition that owns the branches of a stream, three times | 1 s, and before every drain a burst of 400 new customers' payments per source, all of them sent again at the end | 180, 1,200 s |
 | `moved-rows` | 3 | None; 180 ms on the link from the leader to a follower while a declared parametrizer goes from 4 to 12 partitions and `DRAIN NODE` moves the new partitions of a materialized relay from the leader to that follower | 1 s, and a burst of an order for each of 4,000 customers before the change and after it | 180, 1,800 s |
@@ -5165,6 +5169,39 @@ ledger would say nothing about that move. `moved-timers/` holds the nodes, the a
 expected and observed results, each `RELOCATE` answer with its times, those counts, the settlement
 observations and the counter evidence. `just test-chaos-moved-timers` checks the option rules, the
 load generator, the expected results, those counts and the verdict without Docker.
+
+### Moved Relay Order
+
+```bash
+just chaos run moved-relay-order --image nervix:al2023
+just chaos run moved-relay-order --image <image of the base revision> --expect-failure order-broken
+```
+
+`moved-relay-order` reproduces the defect [Keep a customer's records in order when a relay moves to
+another server while a reader's queue is full](https://app.clickup.com/t/1k5v1m79c74) repairs: a
+reader's node confirmed the former relay owner's batch before that batch took a place in the
+reader's queue, so `DRAIN NODE` moved the relay while the former owner's batches still waited behind
+the full queue, and the next owner's batches could overtake them.
+
+The domain `chaos_moved_order` installs `fixtures/moved-relay-order.plexus` with a `KAFKA TOPIC
+INGESTOR` on `node-2`, an unpartitioned `CAPACITY 1` relay `moved_orders` on `node-1`, and an
+attached `HTTP REQUEST EMITTER` (`MAX REQUESTS 1`) on `node-3` posting to the auxiliary HTTP target
+`moved-relay-order-target` (`moved-relay-order-target.py`):
+
+1. While the target holds the first `POST /events` open, wave 1 sends sequence `0` for 200 branches
+   (`k0`–`k199`) through `node-1`. `node-3` confirms each routed batch and parks it behind the full
+   emitter queue.
+2. With `node-3` cordoned and still held on its first request, `DRAIN NODE node-1` moves
+   `moved_orders` to `node-2`. Because `node-3` runs only the staying emitter, the drain completes
+   without waiting for the held target.
+3. The target switches from full hold to 25 ms paced responses while wave 2 sends sequence `1` for
+   the same 200 branches in ten reverse-ordered bursts of 20 through `node-2`, then switches to
+   0 ms once wave 2 is ingested.
+
+`verify-moved-relay-order.jq` checks exact-once delivery of all 400 records, verifies that the move
+completed while the reader remained held (`move-waited-for-reader`), and reports every branch whose
+sequence `1` arrived before sequence `0` under `order-broken`. `just test-chaos-moved-relay-order`
+checks the scenario's options, Compose overlay, HTTP target and verdict without Docker.
 
 ### Observed Handoff
 

@@ -2506,8 +2506,18 @@ their observation ordering. Per-unit drains count dedicated audience queues; a c
 queue belongs to that consumer's lifecycle. Cancelling a publication before delivery returns every
 reservation acquired before its wait and wakes publishers that can use the returned capacity.
 A common consumer's queue survives a sibling unit's handoff. The preceding owner keeps its transit
-admission until its batches reach each local queue or complete remote runtime admission; the next
-owner's deliveries append to those same retained queues, preserving order for each concrete key.
+admission until its batches reach each local queue or complete remote runtime admission, and before
+the receiving node confirms a routed batch or subscription delivery with `RemoteAckOutcome::Ack` it
+takes a turn on each target fan-out (scoped to the relay or partition audience so unrelated
+partitions never block one another). A publication reserves capacity and pushes into a consumer's
+queue only once its turn is at the front for that consumer, and dropping an early turn on
+cancellation or refusal wakes later turns. Planned moves therefore need not wait on a stuck staying
+reader, while the next owner's deliveries still append after every earlier-confirmed batch in those
+retained queues, preserving order for each concrete key. Under failover or forced recovery, where
+the former owner was not drained before the new owner started, earlier-confirmed turns still precede
+later ones on the reader's node, but unconfirmed batches still arriving from the former owner or
+retried by a source are not ordered across the disruption boundary until the former owner stops
+delivering.
 
 Each branch has one dispatch lane and one mutable processor runtime. The lane admits one
 batch for that branch and queues later batches, which preserves processor order. Different branches
