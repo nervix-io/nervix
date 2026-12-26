@@ -8619,3 +8619,149 @@ workloads = [
   "scenario.inferencer-promoted-acknowledgement",
   "stress.inferencer-promoted-acknowledgement",
 ]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed workloads pass batches through every relay reader's inbox on single and partitioned graphs. The inbox lock covers only in-memory slot and waker bookkeeping, never crosses an await, and releases every dropped item outside the lock; crates/relay-channel Shuttle, Loom, Miri, mutation and Bolero checks also cover it."
+path = "crates/relay-channel/src/inbox.rs"
+workloads = [
+  "scenario.processor-partitions-deduplicator",
+  "stress.processor-partitions-deduplicator",
+  "scenario.processor-partitions-window",
+  "stress.processor-partitions-window",
+  "scenario.diagnostic-nodes",
+  "stress.diagnostic-nodes",
+  "scenario.relay-partition-failover",
+  "stress.relay-partition-failover",
+]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed workloads exercise arrival-order place reservation, resize, cancellation and release across relays. The places lock covers only queue and waker state, wakes waiters outside the lock, and never crosses an await; crates/relay-channel Shuttle, Loom, Miri, mutation and Bolero checks also cover it."
+path = "crates/relay-channel/src/places.rs"
+workloads = [
+  "scenario.processor-partitions-deduplicator",
+  "stress.processor-partitions-deduplicator",
+  "scenario.processor-partitions-window",
+  "stress.processor-partitions-window",
+  "scenario.diagnostic-nodes",
+  "stress.diagnostic-nodes",
+  "scenario.relay-partition-failover",
+  "stress.relay-partition-failover",
+]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed ingestor workloads reach the tracked replacement buffer lock when an ingestor pauses, buffers or drains across a planned replacement; the guard covers one synchronous buffer update and never crosses an await."
+path = "src/runtime/ingestor_quiesce_replacement.rs"
+workloads = [
+  "scenario.ingestor-instance-01",
+  "stress.ingestor-instance-01",
+  "scenario.ingestor-instance-02",
+  "stress.ingestor-instance-02",
+  "scenario.ingestor-instance-03",
+  "stress.ingestor-instance-03",
+]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed ingestor workloads reach the tracked connector replacement state lock during planned ingestor restart and handover; the guard covers one synchronous state update and never crosses an await."
+path = "src/runtime/ingestors/connector_replacement.rs"
+workloads = [
+  "scenario.ingestor-instance-01",
+  "stress.ingestor-instance-01",
+  "scenario.ingestor-instance-02",
+  "stress.ingestor-instance-02",
+  "scenario.ingestor-instance-03",
+  "stress.ingestor-instance-03",
+]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed workloads reach the partition service's tracked structure lock as relay parts bind, release, visit and end across partition views; Shuttle checks in src/runtime/relay_binding_shuttle_tests.rs also cover concurrent bindings, replacements and teardown."
+path = "src/runtime/parametrizer_partition/relay_parts.rs"
+workloads = [
+  "scenario.processor-partitions-deduplicator",
+  "stress.processor-partitions-deduplicator",
+  "scenario.processor-partitions-window",
+  "stress.processor-partitions-window",
+  "scenario.branch-state-resume",
+  "stress.branch-state-resume",
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed workloads reach the partition service's tracked deciding and structure locks when applying branch decisions, full tables and service handovers; each guard stays synchronous and never crosses an await."
+path = "src/runtime/parametrizer_partition/view_decisions.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "stress.branch-state-resume",
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+  "scenario.processor-partitions-deduplicator",
+  "stress.processor-partitions-deduplicator",
+]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed processor workloads reach each branch's tracked latest-input lock as branch tasks record input and units snapshot lifecycle activity; Shuttle checks in src/runtime/processor_branch_activity_shuttle_tests.rs also cover lock ordering with lifecycle revision reads."
+path = "src/runtime/processor_branch_activity.rs"
+workloads = [
+  "scenario.processor-partitions-deduplicator",
+  "stress.processor-partitions-deduplicator",
+  "scenario.processor-partitions-window",
+  "stress.processor-partitions-window",
+  "scenario.processor-partitions-wasm",
+  "stress.processor-partitions-wasm",
+]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed processor workloads reach each branch's tracked ReadingOffer lock when a processor unit hands relay reading to a branch task and when the task yields it back; the lock covers one Option swap with no nested locks or awaits."
+path = "src/runtime/processor_branch_task/branch_inputs.rs"
+workloads = [
+  "scenario.processor-partitions-deduplicator",
+  "stress.processor-partitions-deduplicator",
+  "scenario.processor-partitions-window",
+  "stress.processor-partitions-window",
+  "scenario.processor-partitions-wasm",
+  "stress.processor-partitions-wasm",
+]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed workloads reach each relay unit's tracked after-branches fallback lock when resolving, visiting and ending parts outside active branch lifetimes; Shuttle checks in src/runtime/relay_binding_shuttle_tests.rs also cover binding races."
+path = "src/runtime/relay_binding.rs"
+workloads = [
+  "scenario.processor-partitions-deduplicator",
+  "stress.processor-partitions-deduplicator",
+  "scenario.processor-partitions-window",
+  "stress.processor-partitions-window",
+  "scenario.relay-partition-failover",
+  "stress.relay-partition-failover",
+]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed workloads reach each branch relay part's tracked contents lock across batch storage, reader attachment, remote forwarding, route reassignment and teardown; every settlement and drop runs after releasing the lock, and Shuttle checks in src/runtime/relay_boundary_shuttle_tests.rs and src/runtime/relay_part_shuttle_tests.rs cover its interleavings."
+path = "src/runtime/relay_part.rs"
+workloads = [
+  "scenario.processor-partitions-deduplicator",
+  "stress.processor-partitions-deduplicator",
+  "scenario.processor-partitions-window",
+  "stress.processor-partitions-window",
+  "scenario.diagnostic-nodes",
+  "stress.diagnostic-nodes",
+  "scenario.forced-failover-delivery",
+  "stress.forced-failover-delivery",
+  "scenario.relay-partition-failover",
+  "stress.relay-partition-failover",
+]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed workloads reach each relay unit's tracked changing lock when replacing local readers, remote readers and owner routes during schedule installation and drop withdrawal; the guard is never held across an await."
+path = "src/runtime/relay_unit.rs"
+workloads = [
+  "scenario.processor-partitions-deduplicator",
+  "stress.processor-partitions-deduplicator",
+  "scenario.processor-partitions-window",
+  "stress.processor-partitions-window",
+  "scenario.diagnostic-nodes",
+  "stress.diagnostic-nodes",
+  "scenario.forced-failover-delivery",
+  "stress.forced-failover-delivery",
+  "scenario.relay-partition-failover",
+  "stress.relay-partition-failover",
+]
