@@ -335,10 +335,10 @@ connection, retry and deadline limits.
   per-branch or per-consumer bound; nonowner producer and remote consumer nodes each have one
   additional fixed dispatch slot. `ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` changes the count on a
   running domain and moves each key's state to its new partition; confirm with `DESCRIBE PARAMETRIZER`
-  that no previous count is still moving before changing it again; read `Streams And State` →
+  that no previous count is still moving before changing it again; read `Relays And State` →
   `Changing the partition count`. `MAX BRANCHES` is the parametrizer's total, which its partitions
   share, so it must be at least the partition count; `ALTER PARAMETRIZER <parametrizer> SET MAX
-  BRANCHES <n>` changes it, and `DESCRIBE PARAMETRIZER` shows each partition's share; read `Streams
+  BRANCHES <n>` changes it, and `DESCRIBE PARAMETRIZER` shows each partition's share; read `Relays
   And State` → `The Branch Maximum`.
   For automatic or grouped transport partition inheritance, source agreement and Kafka/Pulsar
   reader placement, read `Partitioned Branches` → `Inherited Partitions` before choosing a

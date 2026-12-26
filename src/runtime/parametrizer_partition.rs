@@ -14,7 +14,10 @@
     )
 )]
 
-use std::{collections::BTreeSet, num::NonZeroUsize};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    num::NonZeroUsize,
+};
 
 mod confirmation;
 #[cfg(test)]
@@ -718,6 +721,189 @@ impl ParametrizerPartition {
     }
 }
 
+/// Bounds the per-parametrizer ring of recently removed branch keys before a lagging subscriber
+/// falls back to one linear reconciliation pass over its retained branches.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "bounds the per-parametrizer recent-removal ring before falling back to a full \
+                  reconciliation scan"
+    )
+)]
+const PARAMETRIZER_CHANGE_RING_CAPACITY: usize = 256;
+
+/// One incremental branch-removal event recorded in a parametrizer's bounded recent-change ring.
+#[derive(Clone, Debug)]
+struct ParametrizerBranchChangeEntry {
+    seq: u64,
+    key: BranchKey,
+}
+
+/// Bounded log of branch-removal and partition-replacement events shared across all partitions of
+/// one parametrizer on this node.
+#[derive(Clone, Debug, Default)]
+struct ParametrizerChangeLog {
+    next_seq: u64,
+    rescan_seq: u64,
+    recent: VecDeque<ParametrizerBranchChangeEntry>,
+}
+
+impl ParametrizerChangeLog {
+    fn record_removed(&mut self, key: BranchKey) {
+        self.next_seq = self
+            .next_seq
+            .checked_add(1)
+            .assured("a parametrizer records fewer than 2^64 branch changes");
+        if self.recent.len() == PARAMETRIZER_CHANGE_RING_CAPACITY {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(ParametrizerBranchChangeEntry {
+            seq: self.next_seq,
+            key,
+        });
+    }
+
+    fn record_rescan(&mut self) {
+        self.next_seq = self
+            .next_seq
+            .checked_add(1)
+            .assured("a parametrizer records fewer than 2^64 branch changes");
+        self.rescan_seq = self.next_seq;
+        self.recent.clear();
+    }
+}
+
+/// What a parametrizer-wide change subscription delivers to an entry-point route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ParametrizerBranchChange {
+    /// One branch was removed or drained from its partition's view.
+    Removed(BranchKey),
+    /// A partition service was installed, replaced, or withdrawn, a whole table replaced a
+    /// partition view, or more removals happened since this subscriber's last wakeup than the
+    /// bounded ring holds; reconcile all retained branches against the current views.
+    Rescan,
+}
+
+/// Node-local change feed shared by every partition service of one parametrizer.
+///
+/// Entry-point routes subscribe once to this feed rather than to a single partition service's
+/// `watch::Receiver`, so removals reach the route across any number of partitions, any number of
+/// ingestor instances, and any owner failover, planned move, or partition epoch replacement.
+pub(in crate::runtime) struct ParametrizerBranchChanges {
+    log: watch::Sender<ParametrizerChangeLog>,
+}
+
+impl Default for ParametrizerBranchChanges {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ParametrizerBranchChanges {
+    pub(super) fn new() -> Self {
+        Self {
+            log: watch::channel(ParametrizerChangeLog::default()).0,
+        }
+    }
+
+    pub(super) fn subscribe(&self) -> ParametrizerBranchChangesReceiver {
+        let rx = self.log.subscribe();
+        let cursor = rx.borrow().next_seq;
+        ParametrizerBranchChangesReceiver { rx, cursor }
+    }
+
+    /// Records every `Remove` or `Drain` entry from `changes` into the recent-change ring, falling
+    /// back to a rescan if a key fails to decode. Returns whether any removal or drain was found.
+    pub(super) fn announce_publication_removals(&self, changes: &[BranchDecisionChange]) -> bool {
+        let has_removal = changes.iter().any(|change| {
+            matches!(
+                change.kind,
+                BranchDecisionKind::Remove | BranchDecisionKind::Drain
+            )
+        });
+        if !has_removal {
+            return false;
+        }
+        self.log.send_modify(|log| {
+            for change in changes {
+                if !matches!(
+                    change.kind,
+                    BranchDecisionKind::Remove | BranchDecisionKind::Drain
+                ) {
+                    continue;
+                }
+                match BranchKey::from_remote_key(change.key.clone()) {
+                    Ok(Some(key)) => log.record_removed(key),
+                    Ok(None) | Err(_) => log.record_rescan(),
+                }
+            }
+        });
+        true
+    }
+
+    /// Announces that a partition's service or whole table view changed, so subscribers must
+    /// reconcile their retained branches against the current installed views.
+    pub(super) fn announce_rescan(&self) {
+        self.log.send_modify(ParametrizerChangeLog::record_rescan);
+    }
+}
+
+/// Cancel-safe receiver for [`ParametrizerBranchChanges`].
+pub(super) struct ParametrizerBranchChangesReceiver {
+    rx: watch::Receiver<ParametrizerChangeLog>,
+    cursor: u64,
+}
+
+impl ParametrizerBranchChangesReceiver {
+    fn take_pending(&mut self) -> Option<ParametrizerBranchChange> {
+        let log = self.rx.borrow_and_update();
+        if log.next_seq <= self.cursor {
+            return None;
+        }
+        if log.rescan_seq > self.cursor {
+            self.cursor = log.next_seq;
+            return Some(ParametrizerBranchChange::Rescan);
+        }
+        let Some(oldest_seq) = log.recent.front().map(|entry| entry.seq) else {
+            self.cursor = log.next_seq;
+            return Some(ParametrizerBranchChange::Rescan);
+        };
+        let next_expected = self
+            .cursor
+            .checked_add(1)
+            .assured("a parametrizer records fewer than 2^64 branch changes");
+        if oldest_seq > next_expected {
+            self.cursor = log.next_seq;
+            return Some(ParametrizerBranchChange::Rescan);
+        }
+        let offset = usize::try_from(next_expected - oldest_seq)
+            .ok()
+            .assured("ring offset fits within PARAMETRIZER_CHANGE_RING_CAPACITY");
+        match log.recent.get(offset) {
+            Some(entry) if entry.seq == next_expected => {
+                self.cursor = entry.seq;
+                Some(ParametrizerBranchChange::Removed(entry.key.clone()))
+            }
+            _ => {
+                self.cursor = log.next_seq;
+                Some(ParametrizerBranchChange::Rescan)
+            }
+        }
+    }
+
+    pub(super) async fn next_change(&mut self) -> ParametrizerBranchChange {
+        loop {
+            if let Some(change) = self.take_pending() {
+                return change;
+            }
+            if self.rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
 /// A node's one view of a partition, and its owner state only when the schedule places the
 /// partition here. Tokio's mutex admits place requests in their arrival order.
 pub(super) struct ParametrizerPartitionService {
@@ -739,6 +925,9 @@ pub(super) struct ParametrizerPartitionService {
     pub(super) owner: Mutex<Option<ParametrizerPartition>>,
     pub(super) view: ArcSwap<BranchTableView>,
     changed: watch::Sender<u64>,
+    /// Shared across all partitions of this parametrizer on this node so entry-point routes hear
+    /// every removal, view replacement, and service replacement regardless of partition or unit.
+    pub(super) parametrizer_changes: Arc<ParametrizerBranchChanges>,
     /// How many branches the published table has created, a claimed key's included. The owner's
     /// offers of its registry follow it.
     created: watch::Sender<u64>,
@@ -749,6 +938,11 @@ pub(super) struct ParametrizerPartitionService {
 }
 
 impl ParametrizerPartitionService {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructs one partition service with its immutable identity, owner, view \
+                  order, freeze handle, and shared parametrizer change feed"
+    )]
     pub(super) fn new(
         subject: BranchPartitionSubject,
         owner: Option<ParametrizerPartition>,
@@ -757,6 +951,7 @@ impl ParametrizerPartitionService {
         order: BranchKeyOrder,
         generation: u64,
         freeze: Arc<OwnershipHandoffFreezeState>,
+        parametrizer_changes: Arc<ParametrizerBranchChanges>,
     ) -> Arc<Self> {
         let view = match &owner {
             Some(owner) => BranchTableView::of_table(&owner.table, scheduled_owner.clone()),
@@ -777,6 +972,7 @@ impl ParametrizerPartitionService {
             owner: Mutex::new(owner),
             view: ArcSwap::from(StdArc::new(view)),
             changed: watch::channel(version).0,
+            parametrizer_changes,
             created: watch::channel(0).0,
             maintenance: blocking::Mutex::new(None),
             freeze,
@@ -883,13 +1079,11 @@ impl ParametrizerPartitionService {
         // Only a removal or drain can make a follower's retained handle stale. A create
         // already answers its waiting entry point; waking every follower to scan all its
         // handles would make admitting many distinct keys quadratic.
-        if publication.changes.iter().any(|change| {
-            matches!(
-                change.kind,
-                BranchDecisionKind::Remove | BranchDecisionKind::Drain
-            )
-        }) {
-            self.announce_view();
+        if self
+            .parametrizer_changes
+            .announce_publication_removals(&publication.changes)
+        {
+            self.changed.send_replace(self.view.load().version);
         }
         self.count_created(
             publication
@@ -903,6 +1097,7 @@ impl ParametrizerPartitionService {
     /// Wake whoever retains a branch of this node's view, to look whether the view still names it.
     fn announce_view(&self) {
         self.changed.send_replace(self.view.load().version);
+        self.parametrizer_changes.announce_rescan();
     }
 
     /// Count `branches` more branches the published table created. A replica of the partition
@@ -1079,6 +1274,42 @@ impl Runtime {
             .as_ref()
             .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
         owner.registry_checkpoint()
+    }
+
+    pub(super) fn parametrizer_branch_changes(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+    ) -> Arc<ParametrizerBranchChanges> {
+        let key = (domain.clone(), parametrizer.clone());
+        if let Some(existing) = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short lookup returns the parametrizer's shared change feed and releases the map \
+             guard immediately",
+            self.inner.parametrizer_branch_changes.get(&key),
+        ) {
+            return existing.value().clone();
+        }
+        nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short entry installs the parametrizer's shared change feed if absent and \
+             releases the map guard immediately",
+            self.inner
+                .parametrizer_branch_changes
+                .entry(key)
+                .or_insert_with(|| Arc::new(ParametrizerBranchChanges::new())),
+        )
+        .value()
+        .clone()
+    }
+
+    pub(super) fn subscribe_parametrizer_branch_changes(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+    ) -> ParametrizerBranchChangesReceiver {
+        self.parametrizer_branch_changes(domain, parametrizer)
+            .subscribe()
     }
 
     pub(super) fn branch_partition_changes(
@@ -1262,9 +1493,8 @@ impl Runtime {
         key: &BranchKey,
     ) -> error_stack::Result<Option<u64>, BranchOwnershipError> {
         let service = self.branch_partition_service(subject)?;
-        let owner = self.branch_partition_owner(subject)?;
         let view = service.view.load();
-        if view.owner.as_ref() != Some(&owner) {
+        if view.owner.as_ref() != Some(&service.scheduled_owner) {
             return Err(Report::new(BranchOwnershipError::Unavailable));
         }
         Ok(match view.entry(key) {
@@ -1284,9 +1514,8 @@ impl Runtime {
     ) -> error_stack::Result<Option<u64>, BranchOwnershipError> {
         let subject = self.branch_partition_subject(domain, parametrizer, key)?;
         let service = self.branch_partition_service(&subject)?;
-        let owner = self.branch_partition_owner(&subject)?;
         let view = service.view.load();
-        if view.owner.as_ref() != Some(&owner) {
+        if view.owner.as_ref() != Some(&service.scheduled_owner) {
             return Err(Report::new(BranchOwnershipError::Unavailable));
         }
         Ok(view.entry(key).map(|entry| entry.incarnation))
@@ -1821,6 +2050,9 @@ impl Runtime {
         }
         self.retire_previous_parametrizer_partitions(Some(domain))
             .await;
+        self.inner
+            .parametrizer_branch_changes
+            .retain(|(entry_domain, _), _| entry_domain != domain);
     }
 
     /// Ends this node's partition services of `domain`, and stores nothing of them.
@@ -2428,6 +2660,7 @@ impl Runtime {
         owner: ClusterNodeName,
     ) -> TestBranchPartition {
         let freeze = OwnershipHandoffFreezeState::of_unit(self, partition_key(&subject));
+        let changes = self.parametrizer_branch_changes(&subject.domain, &subject.parametrizer);
         let service = ParametrizerPartitionService::new(
             subject,
             registry,
@@ -2436,6 +2669,7 @@ impl Runtime {
             tenant_order(),
             1,
             freeze,
+            changes,
         );
         self.install_partition_service(&service);
         TestBranchPartition { service }
@@ -2497,6 +2731,7 @@ mod tests {
             tenant_order(),
             1,
             Default::default(),
+            Arc::default(),
         );
         assert!(
             follower.view.load().owner.is_none(),
@@ -2882,6 +3117,7 @@ mod shuttle_tests {
                         tenant_order(),
                         1,
                         Default::default(),
+                        Arc::default(),
                     );
                     let writer = service.clone();
                     let b_writer = b.clone();

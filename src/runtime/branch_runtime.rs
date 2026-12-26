@@ -98,14 +98,65 @@ pub(super) const ENFORCED_ROUTE_STOP: &str =
 pub(super) const UNNAMED_BRANCH_AT_ROUTE_STOP: &str =
     "the parametrized route stopped before it knew the branch of this batch";
 
-async fn wait_for_entrypoint_branch_table_change(receiver: &mut Option<watch::Receiver<u64>>) {
-    match receiver {
-        Some(receiver) => {
-            if receiver.changed().await.is_err() {
-                std::future::pending::<()>().await;
-            }
+/// Keeps the `nervix_entrypoint_branches` gauge and `DESCRIBE` entry-point branch count in sync
+/// with a parametrized route's retained branches and withdraws the series when the route ends.
+struct EntrypointBranchMetricGuard {
+    runtime: Runtime,
+    key: Option<crate::metrics::EntrypointBranchMetricKey>,
+    physical_node_id: Option<ClusterNodeName>,
+    last_reported: Option<usize>,
+}
+
+impl EntrypointBranchMetricGuard {
+    fn new(runtime: Runtime, domain: &DomainName, template: &BranchTemplate) -> Self {
+        let physical_node_id = runtime.local_physical_node_id();
+        let key =
+            template
+                .parametrizer
+                .as_ref()
+                .map(|_| crate::metrics::EntrypointBranchMetricKey {
+                    domain: domain.clone(),
+                    target_kind: template.owner.node.kind,
+                    target: ModelName::from(&template.owner.node.identifier),
+                    unit: template.owner.unit,
+                    relay: template.root_relay.clone(),
+                });
+        Self {
+            runtime,
+            key,
+            physical_node_id,
+            last_reported: None,
         }
-        None => std::future::pending::<()>().await,
+    }
+
+    fn record(&mut self, count: usize) {
+        let Some(key) = &self.key else {
+            return;
+        };
+        if self.last_reported == Some(count) {
+            return;
+        }
+        self.runtime
+            .set_entrypoint_branches(key, self.physical_node_id.as_ref(), count);
+        self.last_reported = Some(count);
+    }
+}
+
+impl Drop for EntrypointBranchMetricGuard {
+    fn drop(&mut self) {
+        if let Some(key) = &self.key {
+            self.runtime
+                .remove_entrypoint_branches(key, self.physical_node_id.as_ref());
+        }
+    }
+}
+
+async fn wait_for_entrypoint_branch_table_change(
+    receiver: &mut Option<super::parametrizer_partition::ParametrizerBranchChangesReceiver>,
+) -> super::parametrizer_partition::ParametrizerBranchChange {
+    match receiver {
+        Some(receiver) => receiver.next_change().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1391,6 +1442,54 @@ use entrypoint::{refuse_batch_for_stop, refuse_unnamed_batch};
 use owner_question::{OwnerQuestion, ReportedActivity, RouteBranch};
 
 impl BranchExecutionRuntime {
+    /// Applies one parametrizer-wide branch-table change to the route's retained branches: an
+    /// individual removal inspects only that key in O(1), while a rescan (after a partition
+    /// replacement, whole-table install, or ring wrap) reconciles all retained branches in one
+    /// linear pass.
+    async fn handle_entrypoint_branch_table_change(
+        runtime: &Runtime,
+        domain: &DomainName,
+        template: &BranchTemplate,
+        instances: &mut EntrypointBranches,
+        change: super::parametrizer_partition::ParametrizerBranchChange,
+    ) {
+        match change {
+            super::parametrizer_partition::ParametrizerBranchChange::Removed(branch_key) => {
+                Self::remove_branch_if_absent_from_owner(
+                    runtime,
+                    domain,
+                    template,
+                    instances,
+                    &branch_key,
+                )
+                .await;
+            }
+            super::parametrizer_partition::ParametrizerBranchChange::Rescan => {
+                Self::remove_branches_absent_from_owner(runtime, domain, template, instances).await;
+            }
+        }
+    }
+
+    /// Ends one branch when its partition's owner no longer holds it in the lifetime this entry
+    /// point runs, unless a dispatch still delivers it.
+    async fn remove_branch_if_absent_from_owner(
+        runtime: &Runtime,
+        domain: &DomainName,
+        template: &BranchTemplate,
+        instances: &mut EntrypointBranches,
+        branch_key: &BranchKey,
+    ) {
+        let Some(parametrizer) = template.parametrizer.as_ref() else {
+            return;
+        };
+        let key = Some(branch_key.clone());
+        if instances.get(&key).is_some_and(|state| !state.delivers())
+            && Self::absent_from_owner(runtime, domain, parametrizer, instances, &key)
+        {
+            Self::end_branch(instances, &key).await;
+        }
+    }
+
     /// Ends every branch whose partition's owner no longer holds it in the lifetime this entry
     /// point runs, as the parametrizer's limit, its TTL or a claim retires it, unless a dispatch
     /// still delivers it. Ending a branch whose delivery is in hand would refuse that batch and
@@ -1406,14 +1505,17 @@ impl BranchExecutionRuntime {
         let Some(parametrizer) = template.parametrizer.as_ref() else {
             return;
         };
-        loop {
-            let stale = instances.branches().find_map(|(key, state)| {
-                (Self::absent_from_owner(runtime, domain, parametrizer, instances, key)
-                    && !state.delivers())
-                .then(|| key.clone())
-            });
-            let Some(key) = stale else { break };
-            Self::end_branch(instances, &key).await;
+        let removed = instances.remove_matching_states(|key, incarnation, state| {
+            let Some(branch_key) = key.as_ref() else {
+                return false;
+            };
+            !state.delivers()
+                && runtime
+                    .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
+                    .is_ok_and(|owner| owner != Some(incarnation))
+        });
+        for state in removed {
+            Self::evict_branch_state(state).await;
         }
     }
 
@@ -1440,6 +1542,10 @@ impl BranchExecutionRuntime {
         let Some(state) = instances.remove(key) else {
             return;
         };
+        Self::evict_branch_state(state).await;
+    }
+
+    async fn evict_branch_state(state: Arc<BranchLaneRuntime>) {
         state.delivery_lifetime.cancel();
         let mut branch = state.lock().await;
         branch.evict().await;
@@ -1992,8 +2098,10 @@ impl BranchExecutionRuntime {
                 )
             )]
             let mut instances = EntrypointBranches::new();
-            let mut branch_changes = template.parametrizer.as_ref().and_then(|parametrizer| {
-                runtime_handle.branch_partition_changes(&domain, parametrizer, template.owner.unit)
+            let mut branch_metric =
+                EntrypointBranchMetricGuard::new(runtime_handle.clone(), &domain, &template);
+            let mut branch_changes = template.parametrizer.as_ref().map(|parametrizer| {
+                runtime_handle.subscribe_parametrizer_branch_changes(&domain, parametrizer)
             });
             let mut last_persisted_lru_lsm = match nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
@@ -2029,6 +2137,7 @@ impl BranchExecutionRuntime {
                 );
             }
             let mut next_expiration_scan = Instant::now() + expiration_scan_interval;
+            branch_metric.record(instances.len());
             let mut next_lru_snapshot = Instant::now() + runtime_handle.state_snapshot_interval();
             let restored_snapshot = match domain_clock.snapshot() {
                 Ok(snapshot) => snapshot,
@@ -2148,8 +2257,10 @@ impl BranchExecutionRuntime {
                     did_scheduled_work = true;
                 }
                 if did_scheduled_work {
+                    branch_metric.record(instances.len());
                     continue;
                 }
+                branch_metric.record(instances.len());
 
                 // Maintenance wakeups are physical, so their interval is a plain monotonic sleep.
                 // The branch's own deadline is logical and is awaited on the domain clock below. A
@@ -2171,9 +2282,9 @@ impl BranchExecutionRuntime {
                 };
                 nervix_primitives::select! {
                     biased;
-                    () = wait_for_entrypoint_branch_table_change(&mut branch_changes) => {
-                        Self::remove_branches_absent_from_owner(
-                            &runtime_handle, &domain, &template, &mut instances,
+                    change = wait_for_entrypoint_branch_table_change(&mut branch_changes) => {
+                        Self::handle_entrypoint_branch_table_change(
+                            &runtime_handle, &domain, &template, &mut instances, change,
                         ).await;
                     }
                     checkpoint = checkpoint_requests.recv(), if checkpoint_requests_open && !lanes.holds_checkpoint() => {
@@ -2656,6 +2767,14 @@ pub(super) async fn restore_branch_lru_snapshot(
     let mut restored = Vec::with_capacity(lifetimes.len());
     for (entry, lifetime) in lifetimes.into_iter().enumerate() {
         nervix_primitives::task::consume_budget().await;
+        if let (Some(parametrizer), Some(branch_key)) =
+            (template.parametrizer.as_ref(), lifetime.key.as_ref())
+            && runtime
+                .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
+                .is_ok_and(|owner| owner != Some(lifetime.incarnation))
+        {
+            continue;
+        }
         let state = template
             .instantiate(
                 runtime,
@@ -2897,6 +3016,9 @@ pub(super) async fn flush_branch_junction(
 #[cfg(test)]
 #[path = "branch_runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod table_following_tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 mod retirement_shuttle_tests;

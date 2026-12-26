@@ -109,6 +109,7 @@ const MESSAGES_PER_BATCH: &str = "messages_per_batch";
 const DELIVERY_LATENCY_SECONDS: &str = "delivery_latency_seconds";
 const RELAY_BUFFER_LEN: &str = "relay_buffer_len";
 const BRANCHES: &str = "branches";
+const ENTRYPOINT_BRANCHES: &str = "entrypoint_branches";
 const PLACEMENT_VIOLATING_UNITS: &str = "placement_violating_units";
 const PLACEMENT_WAITING_UNITS: &str = "placement_waiting_units";
 /// A domain's placement gauges carry only the domain: no label names a node, a rule or a tag.
@@ -209,6 +210,15 @@ const PROMETHEUS_LABELS: &[&str] = &[
     "instance",
 ];
 const BRANCH_PROMETHEUS_LABELS: &[&str] = &["domain", "parametrizer", "physical_node_id"];
+const ENTRYPOINT_BRANCH_PROMETHEUS_LABELS: &[&str] = &[
+    "domain",
+    "target_kind",
+    "target",
+    "physical_node_id",
+    "relay",
+    "partition",
+    "instance",
+];
 const WINDOW_STATE_RECOVERY_PROMETHEUS_LABELS: &[&str] = &["domain", "window", "physical_node_id"];
 const BRANCH_EVICTION_PROMETHEUS_LABELS: &[&str] =
     &["domain", "parametrizer", "physical_node_id", "reason"];
@@ -1896,7 +1906,18 @@ struct MetricSeries {
         )
     )]
     branch_references: DashMap<LiveBranchMetricKey, BranchReferences>,
+    entrypoint_branches: DashMap<EntrypointBranchMetricKey, usize>,
     prometheus: PrometheusMetrics,
+}
+
+/// Identifies one parametrized ingestor or reingestor route's retained-branch gauge on this node.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct EntrypointBranchMetricKey {
+    pub(crate) domain: DomainName,
+    pub(crate) target_kind: ModelKind,
+    pub(crate) target: ModelName,
+    pub(crate) unit: Unit,
+    pub(crate) relay: RelayName,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr, EnumIter)]
@@ -1938,6 +1959,7 @@ struct PrometheusMetrics {
     delivery_latency_seconds: HistogramVec,
     relay_buffer_len: HistogramVec,
     branches: IntGaugeVec,
+    entrypoint_branches: IntGaugeVec,
     placement_violating_units: IntGaugeVec,
     placement_waiting_units: IntGaugeVec,
     branch_evictions_total: IntCounterVec,
@@ -2031,6 +2053,7 @@ impl Default for RuntimeMetrics {
                 branch_counters: DashMap::new(),
                 branch_histograms: DashMap::new(),
                 branch_references: DashMap::new(),
+                entrypoint_branches: DashMap::new(),
                 prometheus,
             }),
         }
@@ -2126,6 +2149,19 @@ impl PrometheusMetrics {
         let branches = IntGaugeVec::new(
             Opts::new(BRANCHES, "Live branches observed on this Nervix node.").namespace("nervix"),
             BRANCH_PROMETHEUS_LABELS,
+        )
+        .assured(
+            "the metric name, help text and label names are constants that satisfy Prometheus \
+             naming rules",
+        );
+        let entrypoint_branches = IntGaugeVec::new(
+            Opts::new(
+                ENTRYPOINT_BRANCHES,
+                "Current branch runtimes retained by a parametrized ingestor or reingestor route \
+                 on this Nervix node.",
+            )
+            .namespace("nervix"),
+            ENTRYPOINT_BRANCH_PROMETHEUS_LABELS,
         )
         .assured(
             "the metric name, help text and label names are constants that satisfy Prometheus \
@@ -2446,6 +2482,12 @@ impl PrometheusMetrics {
         registry.register(Box::new(branches.clone())).assured(
             "this registry is built here and each metric is registered once under a distinct name",
         );
+        registry
+            .register(Box::new(entrypoint_branches.clone()))
+            .assured(
+                "this registry is built here and each metric is registered once under a distinct \
+                 name",
+            );
         for collector in [&placement_violating_units, &placement_waiting_units] {
             registry.register(Box::new(collector.clone())).assured(
                 "this registry is built here and each metric is registered once under a distinct \
@@ -2790,6 +2832,7 @@ impl PrometheusMetrics {
             delivery_latency_seconds,
             relay_buffer_len,
             branches,
+            entrypoint_branches,
             placement_violating_units,
             placement_waiting_units,
             branch_evictions_total,
@@ -4623,6 +4666,71 @@ impl RuntimeMetrics {
         nervix_lint,
         nervix::context(
             lifecycle,
+            reason = "entry-point route branch count updates only when a branch is added to or \
+                      removed from the route"
+        )
+    )]
+    pub(crate) fn set_entrypoint_branches(
+        &self,
+        key: &EntrypointBranchMetricKey,
+        physical_node_id: Option<&ClusterNodeName>,
+        count: usize,
+    ) {
+        self.series.entrypoint_branches.insert(key.clone(), count);
+        let target_kind = key.target_kind.as_str().to_ascii_uppercase();
+        let partition = partition_label(key.unit);
+        let instance = instance_label(key.unit);
+        let value = i64::try_from(count).assured("retained branch count fits in Prometheus i64");
+        self.series
+            .prometheus
+            .entrypoint_branches
+            .with_label_values(&[
+                key.domain.as_str(),
+                target_kind.as_str(),
+                key.target.as_str(),
+                physical_node_label(physical_node_id),
+                key.relay.as_str(),
+                partition.as_ref(),
+                instance.as_ref(),
+            ])
+            .set(value);
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "entry-point route teardown withdraws its retained-branch gauge series once"
+        )
+    )]
+    pub(crate) fn remove_entrypoint_branches(
+        &self,
+        key: &EntrypointBranchMetricKey,
+        physical_node_id: Option<&ClusterNodeName>,
+    ) {
+        self.series.entrypoint_branches.remove(key);
+        let target_kind = key.target_kind.as_str().to_ascii_uppercase();
+        let partition = partition_label(key.unit);
+        let instance = instance_label(key.unit);
+        self.series
+            .prometheus
+            .entrypoint_branches
+            .remove_label_values(&[
+                key.domain.as_str(),
+                target_kind.as_str(),
+                key.target.as_str(),
+                physical_node_label(physical_node_id),
+                key.relay.as_str(),
+                partition.as_ref(),
+                instance.as_ref(),
+            ])
+            .discarded(WITHDRAWN_SERIES_MAY_NOT_EXIST);
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
             reason = "this operation installs or retires the exact retained task or branch \
                       lifetime"
         )
@@ -5310,11 +5418,13 @@ impl RuntimeMetrics {
         target: impl Into<ModelName>,
     ) -> Vec<String> {
         let target = target.into();
-        self.describe_global_matching(kind, |key| {
+        let mut lines = self.describe_global_matching(kind, |key| {
             key.domain == domain.as_str()
                 && key.target_kind == kind
                 && key.target == target.as_str()
-        })
+        });
+        self.append_entrypoint_branch_describe_lines(&mut lines, domain, kind, &target, None);
+        lines
     }
 
     #[cfg(test)]
@@ -5325,9 +5435,18 @@ impl RuntimeMetrics {
         target: &ModelName,
         unit: Unit,
     ) -> Vec<String> {
-        self.describe_global_matching(kind, |key| {
+        let mut lines = self.describe_global_matching(kind, |key| {
             key_matches_unit(key, domain, kind, target, unit)
-        })
+        });
+        let units = BTreeSet::from([unit]);
+        self.append_entrypoint_branch_describe_lines(
+            &mut lines,
+            domain,
+            kind,
+            target,
+            Some(&units),
+        );
+        lines
     }
 
     pub(crate) fn describe_global_units(
@@ -5337,9 +5456,57 @@ impl RuntimeMetrics {
         target: &ModelName,
         units: &BTreeSet<Unit>,
     ) -> Vec<String> {
-        self.describe_global_matching(kind, |key| {
+        let mut lines = self.describe_global_matching(kind, |key| {
             units.contains(&key.unit) && key_matches_unit(key, domain, kind, target, key.unit)
-        })
+        });
+        self.append_entrypoint_branch_describe_lines(&mut lines, domain, kind, target, Some(units));
+        lines
+    }
+
+    fn append_entrypoint_branch_describe_lines(
+        &self,
+        lines: &mut Vec<String>,
+        domain: &DomainName,
+        kind: &str,
+        target: &ModelName,
+        units: Option<&BTreeSet<Unit>>,
+    ) {
+        let mut entries = self
+            .series
+            .entrypoint_branches
+            .iter()
+            .filter(|entry| {
+                let key = entry.key();
+                key.domain == *domain
+                    && key.target_kind.as_str().eq_ignore_ascii_case(kind)
+                    && key.target == *target
+                    && match units {
+                        Some(units) => units.contains(&key.unit),
+                        None => true,
+                    }
+            })
+            .map(|entry| (entry.key().clone(), *entry.value()))
+            .collect::<Vec<_>>();
+        if entries.is_empty() {
+            return;
+        }
+        entries.sort_by(|left, right| {
+            left.0
+                .relay
+                .cmp(&right.0.relay)
+                .then_with(|| left.0.unit.cmp(&right.0.unit))
+        });
+        if lines.is_empty() {
+            lines.push("metrics:".to_string());
+        }
+        lines.push("  entrypoint_branches:".to_string());
+        for (key, count) in entries {
+            lines.push(format!(
+                "    nervix_entrypoint_branches relay={}{} retained_branches={count}",
+                key.relay.as_str(),
+                partition_field(key.unit),
+            ));
+        }
     }
 
     fn describe_global_matching(

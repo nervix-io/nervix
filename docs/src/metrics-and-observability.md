@@ -149,6 +149,9 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_delivery_latency_seconds`: histogram of delivery latency between graph nodes
 - `nervix_relay_buffer_len`: histogram of runtime relay buffer occupancy in queued batches
 - `nervix_branches`: live branches with at least one runtime part on the physical node
+- `nervix_entrypoint_branches`: branches currently retained by each parametrized ingestor or
+  reingestor route on the physical node, labelled by `domain`, `target_kind`, `target`,
+  `physical_node_id`, `relay`, `partition`, and `instance`
 - `nervix_branch_evictions_total`: total branches evicted on the physical node, split by
   `reason="lru"` or `reason="ttl"`
 - `nervix_message_errors_total{domain,node_kind,node,class,operation}`: total message errors each
@@ -1253,6 +1256,14 @@ Prometheus exposes branch lifecycle state without a branch-key label:
 - `nervix_branches{domain,parametrizer,physical_node_id}` is a gauge of live branch
   keys owned by parametrizer partitions on that physical node. Entry points, processors and
   generators do not add another count for the same key.
+- `nervix_entrypoint_branches{domain,target_kind,target,physical_node_id,relay,partition,instance}`
+  is a gauge of branches currently retained by each parametrized ingestor or reingestor route on
+  that physical node (`partition` and `instance` are empty strings when the execution unit does not
+  carry them). The same count appears under `entrypoint_branches:` in `DESCRIBE INGESTOR` and
+  `DESCRIBE REINGESTOR` as
+  `nervix_entrypoint_branches relay=<relay>[ partition=<p>| instance=<i>] retained_branches=<n>`.
+  It carries no branch-key label and drops back to `0` as the parametrizer's partitions retire
+  branches, with the series removed when the route stops.
 - `nervix_branch_evictions_total{domain,parametrizer,physical_node_id,reason}` counts each concrete key
   once when its parametrizer partition decides to evict it, even if multiple local graph nodes
   hold the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction of a branch

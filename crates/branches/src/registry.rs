@@ -301,6 +301,27 @@ where
         entry.map(|entry| entry.state)
     }
 
+    /// Removes every branch that `selects` names in one linear pass, preserving the eviction order
+    /// of the remaining branches, and returns their states for asynchronous teardown.
+    pub fn remove_matching_states(
+        &mut self,
+        mut selects: impl FnMut(&K, u64, &Arc<V>) -> bool,
+    ) -> Vec<Arc<V>> {
+        let mut removed = Vec::new();
+        self.entries.retain(|key, entry| {
+            if selects(key, entry.incarnation, &entry.state) {
+                removed.push(entry.state.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !removed.is_empty() {
+            self.bump_version();
+        }
+        removed
+    }
+
     pub fn expire(&mut self, now: Timestamp, max_idle: Duration) -> Vec<(K, Arc<V>)> {
         let mut expired = Vec::new();
         while let Some((key, entry)) = self.entries.get_index(0) {
@@ -976,5 +997,29 @@ mod tests {
         }
 
         assert_eq!(drops.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn remove_matching_states_preserves_order_and_bumps_version_only_on_removal() {
+        let mut registry = BranchRegistry::<String, usize>::new();
+        registry.get_or_create_with("acme".to_string(), timestamp(1, 0), |_| 10);
+        registry.get_or_create_with("globex".to_string(), timestamp(2, 0), |_| 20);
+        registry.get_or_create_with("initech".to_string(), timestamp(3, 0), |_| 30);
+        registry.get_or_create_with("umbrella".to_string(), timestamp(4, 0), |_| 40);
+
+        let before_noop = registry.version();
+        let none_removed = registry.remove_matching_states(|_, _, _| false);
+        assert!(none_removed.is_empty());
+        assert_eq!(registry.version(), before_noop);
+
+        let removed =
+            registry.remove_matching_states(|key, _, state| key == "acme" || **state == 30);
+        let removed_values: Vec<usize> = removed.into_iter().map(|state| *state).collect();
+        assert_eq!(removed_values, vec![10, 30]);
+        assert!(registry.version() > before_noop);
+        assert_eq!(
+            registry.ordered_keys(),
+            vec!["globex".to_string(), "umbrella".to_string()]
+        );
     }
 }

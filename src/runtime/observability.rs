@@ -274,6 +274,34 @@ impl Runtime {
         // The partition's decision records the one removal, never a follower's local teardown.
     }
 
+    pub(super) fn local_physical_node_id(&self) -> Option<ClusterNodeName> {
+        let dispatcher = self.inner.remote_dispatcher.load();
+        dispatcher
+            .as_deref()
+            .map(|dispatcher| dispatcher.local_node_id().clone())
+    }
+
+    pub(super) fn set_entrypoint_branches(
+        &self,
+        key: &crate::metrics::EntrypointBranchMetricKey,
+        physical_node_id: Option<&ClusterNodeName>,
+        count: usize,
+    ) {
+        self.inner
+            .metrics
+            .set_entrypoint_branches(key, physical_node_id, count);
+    }
+
+    pub(super) fn remove_entrypoint_branches(
+        &self,
+        key: &crate::metrics::EntrypointBranchMetricKey,
+        physical_node_id: Option<&ClusterNodeName>,
+    ) {
+        self.inner
+            .metrics
+            .remove_entrypoint_branches(key, physical_node_id);
+    }
+
     pub(super) fn observe_owned_branch_created(
         &self,
         domain: &DomainName,

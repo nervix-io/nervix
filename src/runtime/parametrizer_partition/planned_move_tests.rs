@@ -2698,14 +2698,18 @@ async fn a_claim_changes_nothing_at_an_owner_that_was_replaced_while_it_waited()
         poll!(claiming.as_mut()).is_pending(),
         "the claim waits for the owner"
     );
+    let next_subject = planned.subject(moved.holder);
     let next = ParametrizerPartitionService::new(
-        planned.subject(moved.holder),
+        next_subject.clone(),
         None,
         named("node-2"),
         replaced.service.partitioning,
         tenant_order(),
         planned.runtime.next_branch_place_request(),
         replaced.service.freeze.clone(),
+        planned
+            .runtime
+            .parametrizer_branch_changes(&next_subject.domain, &next_subject.parametrizer),
     );
     planned.runtime.install_partition_service(&next);
     drop(deciding);
@@ -2745,10 +2749,11 @@ async fn a_move_copies_no_owner_that_was_replaced_while_the_copy_waited() {
         poll!(copying.as_mut()).is_pending(),
         "the copy waits for the owner"
     );
+    let next_subject = planned.subject(planned.moving);
     let next = ParametrizerPartitionService::new(
-        planned.subject(planned.moving),
+        next_subject.clone(),
         Some(ParametrizerPartition::new(
-            planned.subject(planned.moving),
+            next_subject.clone(),
             nonzero_capacity(1),
             WAIT,
             Vec::new(),
@@ -2760,6 +2765,9 @@ async fn a_move_copies_no_owner_that_was_replaced_while_the_copy_waited() {
         tenant_order(),
         planned.runtime.next_branch_place_request(),
         replaced.service.freeze.clone(),
+        planned
+            .runtime
+            .parametrizer_branch_changes(&next_subject.domain, &next_subject.parametrizer),
     );
     planned.runtime.install_partition_service(&next);
     drop(deciding);

@@ -1,4 +1,4 @@
-# Streams And State
+# Relays And State
 
 `RELAY` declares a named, schedulable runtime node between producers and consumers. A relay has
 one primary owner for each partition its parametrizer declares. A relay with one partition or
@@ -12,7 +12,7 @@ CREATE IF NOT EXISTS RELAY notifications
   CAPACITY 1;
 ```
 
-## Streams, Branch Keys, And Branches
+## Relays, Branch Keys, And Branches
 
 A relay carries records along the path formed by the graph nodes that share a parametrizer.
 A branch of that path has one key, such as a tenant and user pair. A parametrized relay's owner

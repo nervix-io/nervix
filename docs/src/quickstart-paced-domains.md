@@ -22,7 +22,7 @@ USE quickstart_replay;
   posts records with fixed historical timestamps, and they must fall inside a window anchored to
   the clock. Live feeds whose timestamps track the clock use small skews like `1s`.
 
-## A Timestamped Stream
+## Timestamped Records
 
 Paced ingestion needs an event time, so this schema finally carries a `DATETIME` — which is also
 the promised demonstration of the codec's datetime encoding: the wire field is a string, and
