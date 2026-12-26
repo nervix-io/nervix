@@ -545,10 +545,9 @@ impl IngestorDeclaration for MqttTopicIngestor {
         ],
         // The broker keeps what an acknowledging session has not acknowledged and sends no more
         // than its window; without acknowledgements it sends every message the moment it arrives.
-        rate_limit: crate::RateLimitDeclaration::HeldIn(&[
-            crate::IngestDeliveryKind::AckSequential,
-            crate::IngestDeliveryKind::AckParallel,
-        ]),
+        rate_limit: crate::RateLimitDeclaration::SkipOnly {
+            pause_refusal: crate::RateLimitPauseRefusal::ReadCannotReturn,
+        },
         locator: Some(LocatorDeclaration {
             keywords: "TOPIC",
             name: LocatorName::External(MqttTopicFilter::DECLARATION),

@@ -416,8 +416,15 @@ impl BrokerIngestorConnector for FakeIngestor {
             IngestorInput::Channel(messages) => {
                 match cancellation.unless_cancelled(messages.recv()).await {
                     Some(Some(message)) => {
+                        let mut gathered = vec![message];
+                        while gathered.len() < request.max_messages.get() {
+                            match messages.try_recv() {
+                                Ok(next) => gathered.push(next),
+                                Err(_) => break,
+                            }
+                        }
                         self.decode();
-                        IngestorBatch::Messages(vec![message])
+                        IngestorBatch::Messages(gathered)
                     }
                     Some(None) => IngestorBatch::Closed,
                     None => IngestorBatch::Interrupted {

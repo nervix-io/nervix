@@ -1,0 +1,65 @@
+BEGIN;
+
+CREATE SCHEMA order_row (
+  seq I64
+);
+CREATE SCHEMA throttled_row (
+  class STRING,
+  body BYTES OPTIONAL
+);
+CREATE WIRE JSON SCHEMA order_wire MODE STRICT (
+  seq INTEGER
+);
+CREATE WIRE JSON CODEC order_codec
+  FROM WIRE SCHEMA order_wire
+  TO SCHEMA order_row;
+CREATE WIRE JSON SCHEMA throttled_wire MODE STRICT (
+  class STRING,
+  body BYTES OPTIONAL
+);
+CREATE WIRE JSON CODEC throttled_codec
+  FROM WIRE SCHEMA throttled_wire
+  TO SCHEMA throttled_row;
+
+CREATE RELAY orders SCHEMA order_row UNPARAMETRIZED CAPACITY 16;
+CREATE RELAY throttled SCHEMA throttled_row UNPARAMETRIZED CAPACITY 16;
+
+CREATE KAFKA CLIENT order_broker
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+
+CREATE KAFKA TOPIC INGESTOR limited
+  FROM order_broker TOPIC 'chaos_rate_skip_input'
+    OFFSET BY CONSUMER GROUP 'chaos_rate_skip' START AT EARLIEST
+    MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s
+      RETRY POLICY BACKOFF 100ms MAX 1s
+    RATE LIMIT 1 PER 1h BURST 2 SKIP
+    ON QUIESCE SUSPEND
+  DECODE USING order_codec
+  ON THROTTLED ERROR SEND TO throttled
+    SET class = error.class, body = leak_sensitive(error.payload)
+  TO orders
+    INHERIT ALL
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER published
+  FROM orders
+  ATTACHED
+  TO order_broker TOPIC 'chaos_rate_skip_output'
+    MODE ACK PARALLEL MAX 16 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+    ENCODE USING order_codec
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER throttled_published
+  FROM throttled
+  ATTACHED
+  TO order_broker TOPIC 'chaos_rate_skip_throttled'
+    MODE ACK PARALLEL MAX 16 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+    ENCODE USING throttled_codec
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

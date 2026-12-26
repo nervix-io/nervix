@@ -63,16 +63,16 @@ fn format_rate_limit_counter_lines(
 ) -> [String; 5] {
     [
         format!(
-            "nervix_ingestor_rate_limit_held_total: {}",
-            totals.held_total
+            "nervix_ingestor_rate_limit_paused_total: {}",
+            totals.paused_total
         ),
         format!(
             "nervix_ingestor_rate_limit_throttled_total: {}",
             totals.throttled_total
         ),
         format!(
-            "nervix_ingestor_rate_limit_hold_seconds_total: {}",
-            format_millis_as_seconds(totals.hold_millis_total)
+            "nervix_ingestor_rate_limit_pause_seconds_total: {}",
+            format_millis_as_seconds(totals.pause_millis_total)
         ),
         format!(
             "nervix_ingestor_rate_limit_rejected_total: {}",
@@ -137,9 +137,9 @@ pub(in crate::application) fn runtime_ingestor_describe_to_envelope(
         }),
         rate_limit: summary.rate_limit.map(|totals| {
             nervix_interconnect::IngestorRateLimitDescribeEnvelope {
-                held_total: totals.held_total,
+                paused_total: totals.paused_total,
                 throttled_total: totals.throttled_total,
-                hold_millis_total: totals.hold_millis_total,
+                pause_millis_total: totals.pause_millis_total,
                 rejected_total: totals.rejected_total,
                 program_rejections_total: totals.program_rejections_total,
             }
@@ -196,9 +196,9 @@ pub(in crate::application) fn runtime_ingestor_describe_from_envelope(
             rate_limit: summary
                 .rate_limit
                 .map(|totals| crate::runtime::IngestorRateLimitTotals {
-                    held_total: totals.held_total,
+                    paused_total: totals.paused_total,
                     throttled_total: totals.throttled_total,
-                    hold_millis_total: totals.hold_millis_total,
+                    pause_millis_total: totals.pause_millis_total,
                     rejected_total: totals.rejected_total,
                     program_rejections_total: totals.program_rejections_total,
                 }),

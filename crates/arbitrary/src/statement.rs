@@ -1916,8 +1916,12 @@ impl Arbitrary<'_> {
                 alteration: self.construction_alteration(RouteShape::Transforming),
             },
             12 if accepts_rate_limit || self.domain != Domain::Plexus => {
+                let allowed = Source::KIND
+                    .capabilities()
+                    .rate_limit
+                    .allowed_behaviors_in_any_mode();
                 AlterIngestorOperation::SetRateLimit {
-                    limits: self.written_rate_limits(),
+                    limits: self.written_rate_limits_for(allowed),
                 }
             }
             13 if accepts_rate_limit || self.domain != Domain::Plexus => {

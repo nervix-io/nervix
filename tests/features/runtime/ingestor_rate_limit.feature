@@ -1,13 +1,13 @@
 @ingestor_rate_limit
 Feature: Ingestor rate limits
   An unkeyed RATE LIMIT caps how fast an ingestor admits payloads, counted one each or measured by
-  an expression over what the transport knows before decoding. Every clause is one allowance that
-  holds at most its BURST and refills at its count per period, starting full when the ingestor's
-  execution starts. An ingestor that can hold its source back uses the allowance to budget its
-  next read. A measured limit can judge the exact charge once it reads the payload. An ingestor
-  consumes an already-read payload that exceeds the current allowance as a THROTTLED error. A
-  payload whose cost exceeds a clause's BURST, or whose measure fails, is also refused. The
-  ingestor offers each refusal to its own error arms with operation rate_limit.
+  an expression over what the transport knows before decoding. Every clause ends with PAUSE or
+  SKIP, holds at most its BURST and refills at its count per period, starting full when the
+  ingestor's execution starts. Clauses are judged in written order and the first clause that
+  refuses decides with its own word. SKIP consumes an excess payload as a THROTTLED error and
+  settles it with its batch; PAUSE leaves excess messages at the source until the allowance
+  refills. A payload whose cost exceeds a clause's BURST, or whose measure fails, is also refused.
+  The ingestor offers each refusal to its own error arms with operation rate_limit.
 
   Every timing check records an instant before the ingestor could admit its first payload and
   requires the n-th arrival no sooner than the allowance permits after it, which a loaded host can
@@ -30,7 +30,7 @@ Feature: Ingestor rate limits
       CREATE NATS SUBJECT INGESTOR limited
         FROM nats_main SUBJECT 'rate_throttled_{{test_id}}' QUEUE GROUP 'rate_throttled_{{test_id}}'
         INSTANCES 1 MODE NO ACK
-        RATE LIMIT 1 PER 1h BURST 1
+        RATE LIMIT 1 PER 1h BURST 1 SKIP
         ON QUIESCE DROP DECODE USING event_codec
         ON THROTTLED ERROR WHERE error.retry_after > 10s SEND TO throttled
           SET class = error.class, operation = error.operation, clause = error.operation_index,
@@ -49,7 +49,7 @@ Feature: Ingestor rate limits
       """
     And within "30s" DESCRIBE INGESTOR "limited" on the leader node contains
       """
-      rate limit: 1 PER 1h BURST 1 (throttles excess payloads)
+      rate limit: 1 PER 1h BURST 1 SKIP
       """
     When One NATS message is published to subject "rate_throttled_{{test_id}}"
       """
@@ -96,7 +96,7 @@ Feature: Ingestor rate limits
       CREATE NATS SUBJECT INGESTOR limited
         FROM nats_main SUBJECT 'rate_sensitive_{{test_id}}' QUEUE GROUP 'rate_sensitive_{{test_id}}'
         INSTANCES 1 MODE NO ACK
-        RATE LIMIT 1 PER 1h BURST 1
+        RATE LIMIT 1 PER 1h BURST 1 SKIP
         ON QUIESCE DROP DECODE USING event_codec
         ON THROTTLED ERROR SEND TO exposed SET body = error.payload
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -106,7 +106,7 @@ Feature: Ingestor rate limits
       CREATE NATS SUBJECT INGESTOR limited
         FROM nats_main SUBJECT 'rate_sensitive_{{test_id}}' QUEUE GROUP 'rate_sensitive_{{test_id}}'
         INSTANCES 1 MODE NO ACK
-        RATE LIMIT 1 PER 1h BURST 1
+        RATE LIMIT 1 PER 1h BURST 1 SKIP
         ON QUIESCE DROP DECODE USING event_codec
         ON THROTTLED ERROR WHERE input.seq = 1
           SEND TO exposed SET body = leak_sensitive(error.payload)
@@ -127,7 +127,7 @@ Feature: Ingestor rate limits
       CREATE NATS SUBJECT INGESTOR limited
         FROM nats_main SUBJECT 'rate_flood_{{test_id}}' QUEUE GROUP 'rate_flood_{{test_id}}'
         INSTANCES 1 MODE NO ACK
-        RATE LIMIT 1 PER 1h BURST 1
+        RATE LIMIT 1 PER 1h BURST 1 SKIP
         ON QUIESCE DROP DECODE USING event_codec
         ON THROTTLED ERROR DROP
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -181,7 +181,7 @@ Feature: Ingestor rate limits
       CREATE NATS SUBJECT INGESTOR limited
         FROM nats_main SUBJECT 'rate_overburst_{{test_id}}' QUEUE GROUP 'rate_overburst_{{test_id}}'
         INSTANCES 1 MODE NO ACK
-        RATE LIMIT 1 OF payload.bytes PER 1h BURST 32
+        RATE LIMIT 1 OF payload.bytes PER 1h BURST 32 SKIP
         ON QUIESCE DROP DECODE USING event_codec
         ON LIMIT ERROR SEND TO exceeded SET class = error.class, body = leak_sensitive(error.payload)
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -234,7 +234,7 @@ Feature: Ingestor rate limits
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
       CREATE NATS SUBJECT INGESTOR limited
         FROM nats_main SUBJECT 'rate_buffered_{{test_id}}' QUEUE GROUP 'rate_buffered_{{test_id}}'
-        INSTANCES 1 MODE NO ACK RATE LIMIT 1 PER 1h BURST 1
+        INSTANCES 1 MODE NO ACK RATE LIMIT 1 PER 1h BURST 1 SKIP
         ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST DECODE USING event_codec
         ON THROTTLED ERROR DROP
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -287,18 +287,15 @@ Feature: Ingestor rate limits
       | 1            |
       | 3            |
 
-  # RabbitMQ sends a NO ACK consumer every message the moment it is queued, but the driver stops
-  # reading the connection once it holds the client's no_ack_buffer_messages, so a held payload
-  # holds the broker back and NO ACK takes a RATE LIMIT like the acknowledged modes.
-  Scenario Outline: A RabbitMQ NO ACK ingestor admits its payloads no faster than its allowance and loses none
+  Scenario Outline: A RabbitMQ ACK SEQUENTIAL ingestor with PAUSE admits its payloads no faster than its allowance and loses none
     Given RabbitMQ is running
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    And RabbitMQ queue "rate_no_ack_{{test_id}}" exists
-    When RabbitMQ messages are published to queue "rate_no_ack_{{test_id}}"
+    And RabbitMQ queue "rate_ack_pause_{{test_id}}" exists
+    When RabbitMQ messages are published to queue "rate_ack_pause_{{test_id}}"
       """
       [{"seq":1},{"seq":2},{"seq":3}]
       """
@@ -310,9 +307,10 @@ Feature: Ingestor rate limits
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' }
         INGESTOR { 'max_message_size' = 1048576 };
-      CREATE RABBITMQ QUEUE INGESTOR no_ack_limited
-        FROM rabbit_main QUEUE 'rate_no_ack_{{test_id}}' MODE NO ACK
-        RATE LIMIT 1 PER 5s BURST 1
+      CREATE RABBITMQ QUEUE INGESTOR ack_paused
+        FROM rabbit_main QUEUE 'rate_ack_pause_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        RATE LIMIT 1 PER 5s BURST 1 PAUSE
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
@@ -333,11 +331,11 @@ Feature: Ingestor rate limits
     And arrival 3 came no sooner than "10s" after the recorded rate limit start
     When these Plexus commands are executed
       """
-      DESCRIBE INGESTOR no_ack_limited;
+      DESCRIBE INGESTOR ack_paused;
       """
     Then the last command output contains
       """
-      rate limit: 1 PER 5s BURST 1 (holds source)
+      rate limit: 1 PER 5s BURST 1 PAUSE
       """
 
     Examples:
@@ -368,7 +366,7 @@ Feature: Ingestor rate limits
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE RABBITMQ QUEUE INGESTOR limited
         FROM rabbit_main QUEUE 'rate_refused_{{test_id}}' MODE NO ACK
-        RATE LIMIT 1 OF payload.bytes PER 1m BURST 14
+        RATE LIMIT 1 OF payload.bytes PER 1m BURST 14 SKIP
         ON QUIESCE SUSPEND DECODE USING order_codec
         TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER published FROM orders ATTACHED
@@ -430,8 +428,8 @@ Feature: Ingestor rate limits
       | cluster_size | operation     | select_destination                                                                             | change                                                                                                                 | confirmed_change                                              | after_change     |
       | 1            | a stop        | the last command output owner is saved as placeholder "rate_followup_node"                     | STOP;                                                                                                                  | stopped domain '{{domain}}': every message in motion finished | START;           |
       | 3            | a stop        | the last command output owner is saved as placeholder "rate_followup_node"                     | STOP;                                                                                                                  | stopped domain '{{domain}}': every message in motion finished | START;           |
-      | 1            | an alteration | the last command output owner is saved as placeholder "rate_followup_node"                     | ALTER RABBITMQ QUEUE INGESTOR limited SET RATE LIMIT 1 OF payload.bytes PER 1m BURST 15; SHOW CREATE INGESTOR limited; | RATE LIMIT 1 OF payload.bytes PER 1m BURST 15                 | DESCRIBE DOMAIN; |
-      | 3            | an alteration | the last command output owner is saved as placeholder "rate_followup_node"                     | ALTER RABBITMQ QUEUE INGESTOR limited SET RATE LIMIT 1 OF payload.bytes PER 1m BURST 15; SHOW CREATE INGESTOR limited; | RATE LIMIT 1 OF payload.bytes PER 1m BURST 15                 | DESCRIBE DOMAIN; |
+      | 1            | an alteration | the last command output owner is saved as placeholder "rate_followup_node"                     | ALTER RABBITMQ QUEUE INGESTOR limited SET RATE LIMIT 1 OF payload.bytes PER 1m BURST 15 SKIP; SHOW CREATE INGESTOR limited; | RATE LIMIT 1 OF payload.bytes PER 1m BURST 15 SKIP            | DESCRIBE DOMAIN; |
+      | 3            | an alteration | the last command output owner is saved as placeholder "rate_followup_node"                     | ALTER RABBITMQ QUEUE INGESTOR limited SET RATE LIMIT 1 OF payload.bytes PER 1m BURST 15 SKIP; SHOW CREATE INGESTOR limited; | RATE LIMIT 1 OF payload.bytes PER 1m BURST 15 SKIP            | DESCRIBE DOMAIN; |
       | 3            | a move        | a node other than placeholder "rate_source_owner" is saved as placeholder "rate_followup_node" | RELOCATE INGESTOR limited ONTO NODE {{rate_followup_node}} IGNORE PREFERENCES; DESCRIBE INGESTOR limited;              | {{rate_followup_node}}                                        | DESCRIBE DOMAIN; |
 
   Scenario Outline: An MQTT topic in NO ACK consumes an unhandled throttled payload
@@ -449,7 +447,7 @@ Feature: Ingestor rate limits
       };
       CREATE MQTT TOPIC INGESTOR limited
         FROM mqtt_main TOPIC 'rate_mqtt_throttle_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
-        RATE LIMIT 1 PER 5s BURST 1
+        RATE LIMIT 1 PER 5s BURST 1 SKIP
         ON QUIESCE DROP DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION admitted TO events;
@@ -539,7 +537,7 @@ Feature: Ingestor rate limits
         FROM kafka_main TOPIC 'rate_mixed_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_mixed_{{test_id}}' START AT EARLIEST
         MODE ACK PARALLEL MAX 3 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
-        RATE LIMIT 1 OF payload.bytes PER 1h BURST 18
+        RATE LIMIT 1 OF payload.bytes PER 1h BURST 18 SKIP
         ON QUIESCE SUSPEND DECODE USING event_codec
         ON THROTTLED ERROR SEND TO refusals
           SET class = error.class, clause = error.operation_index, retry_is_positive = error.retry_after > 1s
@@ -620,7 +618,7 @@ Feature: Ingestor rate limits
         FROM kafka_main TOPIC 'rate_count_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_count_{{test_id}}' START AT EARLIEST
         MODE <mode>
-        RATE LIMIT 2 PER 1s BURST 2
+        RATE LIMIT 2 PER 1s BURST 2 PAUSE
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
@@ -648,10 +646,10 @@ Feature: Ingestor rate limits
       """
     Then the last command output contains
       """
-      rate limit: 2 PER 1s BURST 2 (holds source)
+      rate limit: 2 PER 1s BURST 2 PAUSE
       """
     And the last command output owner is saved as placeholder "ingestor_owner"
-    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_held_total" with labels eventually reaches at least 1
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually reaches at least 1
       """
       domain="{{domain}}"
       ingestor="limited"
@@ -712,14 +710,10 @@ Feature: Ingestor rate limits
     And within "30s" Kafka consumer group "rate_group_{{test_id}}" next offset for topic "rate_group_{{test_id}}" partition 0 is "at least 2"
     And the relay subscription does not receive a payload within "1s"
 
-    # For the measured limit the ten-byte first payload costs two units, exhausting the burst.
-    # The nine-byte second payload costs one and fits when the next read becomes possible.
     Examples:
-      | cluster_size | allowance                                               |
-      | 1            | 1 PER 15s BURST 1                                       |
-      | 3            | 1 PER 15s BURST 1                                       |
-      | 1            | 1 OF payload.bytes - (CAST::< U64 >(8)) PER 15s BURST 2 |
-      | 3            | 1 OF payload.bytes - (CAST::< U64 >(8)) PER 15s BURST 2 |
+      | cluster_size | allowance               |
+      | 1            | 1 PER 15s BURST 1 PAUSE |
+      | 3            | 1 PER 15s BURST 1 PAUSE |
 
   # A held consumer's group service is due half of max.poll.interval.ms after its last poll, the
   # cadence on which the Kafka driver wakes a consumer that waits for records. The 7.5-second hold
@@ -749,7 +743,7 @@ Feature: Ingestor rate limits
         FROM kafka_main TOPIC 'rate_short_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_short_{{test_id}}' START AT EARLIEST
         MODE NO ACK
-        RATE LIMIT 2 PER 15s BURST 1
+        RATE LIMIT 2 PER 15s BURST 1 PAUSE
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
@@ -809,7 +803,7 @@ Feature: Ingestor rate limits
         FROM kafka_main TOPIC 'rate_rebalance_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_rebalance_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
-        RATE LIMIT 1 PER 30s BURST 1
+        RATE LIMIT 1 PER 30s BURST 1 PAUSE
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
@@ -881,8 +875,8 @@ Feature: Ingestor rate limits
         FROM kafka_main TOPIC 'rate_layered_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_layered_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
-        RATE LIMIT 4 PER 1s BURST 1
-        RATE LIMIT 60 PER 1m BURST 3
+        RATE LIMIT 4 PER 1s BURST 1 PAUSE
+        RATE LIMIT 60 PER 1m BURST 3 PAUSE
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
@@ -911,11 +905,11 @@ Feature: Ingestor rate limits
       """
     Then the last command output contains
       """
-      RATE LIMIT 4 PER 1s BURST 1
+      RATE LIMIT 4 PER 1s BURST 1 PAUSE
       """
     And the last command output contains
       """
-      RATE LIMIT 60 PER 1m BURST 3
+      RATE LIMIT 60 PER 1m BURST 3 PAUSE
       """
 
     Examples:
@@ -923,7 +917,7 @@ Feature: Ingestor rate limits
       | 1            |
       | 3            |
 
-  Scenario Outline: A RabbitMQ ACK SEQUENTIAL ingestor settles excess byte charges after a pre-read allowance wait
+  Scenario Outline: A RabbitMQ ACK SEQUENTIAL ingestor with SKIP acknowledges skipped excess messages and empties the queue
     Given RabbitMQ is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -948,8 +942,9 @@ Feature: Ingestor rate limits
       CREATE RABBITMQ QUEUE INGESTOR byte_limited
         FROM rabbit_main QUEUE 'rate_bytes_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 3s RETRY POLICY BACKOFF 200ms MAX 1s
-        RATE LIMIT 1 OF payload.bytes PER 5s BURST 9
+        RATE LIMIT 1 OF payload.bytes PER 5s BURST 9 SKIP
         ON QUIESCE SUSPEND DECODE USING event_codec
+        ON THROTTLED ERROR DROP
         TO events INHERIT ALL SET bytes = payload.bytes UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
@@ -957,8 +952,8 @@ Feature: Ingestor rate limits
       """
       START;
       """
-    # The first payload spends the entire burst. Even one byte takes longer to refill than the
-    # ACK timeout. The next read can start after that refill, and both excess payloads are refused.
+    # The first payload spends the burst. SKIP reads and skips the next two at once without pausing,
+    # acknowledging all three deliveries so the queue empties.
     Then within "30s" DESCRIBE INGESTOR "byte_limited" on the leader node contains
       """
       nervix_ingestor_rate_limit_throttled_total: 2
@@ -968,7 +963,7 @@ Feature: Ingestor rate limits
       """
       "bytes":9 | "seq":1
       """
-    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_held_total" with labels eventually equals 1
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually equals 0
       """
       domain="{{domain}}"
       ingestor="byte_limited"
@@ -992,6 +987,7 @@ Feature: Ingestor rate limits
       outcome="timed_out"
       """
     And RabbitMQ queue "rate_bytes_{{test_id}}" eventually has 0 unacknowledged deliveries
+    And RabbitMQ queue "rate_bytes_{{test_id}}" holds 0 messages
 
     Examples:
       | cluster_size |
@@ -1026,7 +1022,7 @@ Feature: Ingestor rate limits
       CREATE SQS QUEUE INGESTOR budgeted
         FROM sqs_main QUEUE 'rate_budget_{{test_id}}'
         MODE ACK PARALLEL MAX 10 BATCH TIMEOUT 100ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
-        RATE LIMIT 2 PER 1h BURST 2
+        RATE LIMIT 2 PER 1h BURST 2 PAUSE
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
@@ -1046,7 +1042,7 @@ Feature: Ingestor rate limits
       DESCRIBE INGESTOR budgeted;
       """
     Then the last command output owner is saved as placeholder "ingestor_owner"
-    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_held_total" with labels eventually reaches at least 1
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually reaches at least 1
       """
       domain="{{domain}}"
       ingestor="budgeted"
@@ -1073,7 +1069,7 @@ Feature: Ingestor rate limits
       CREATE RELAY events SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR row_limited FROM SCHEMA order_in
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
-        RATE LIMIT 1 OF payload.rows PER 1m BURST 4
+        RATE LIMIT 1 OF payload.rows PER 1m BURST 4 SKIP
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
@@ -1123,7 +1119,7 @@ Feature: Ingestor rate limits
       CREATE RELAY events SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR burst_limited FROM SCHEMA order_in
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
-        RATE LIMIT 2 OF payload.rows PER 1s BURST 2
+        RATE LIMIT 2 OF payload.rows PER 1s BURST 2 SKIP
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
@@ -1177,7 +1173,7 @@ Feature: Ingestor rate limits
         FROM kafka_main TOPIC 'rate_oversized_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_oversized_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
-        RATE LIMIT 1KiB OF payload.bytes PER 1s BURST 16
+        RATE LIMIT 1KiB OF payload.bytes PER 1s BURST 16 SKIP
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
@@ -1236,7 +1232,7 @@ Feature: Ingestor rate limits
         FROM kafka_main TOPIC 'rate_measure_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_measure_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
-        RATE LIMIT 1KiB OF payload.bytes - (CAST::< U64 >(10)) PER 1s BURST 1KiB
+        RATE LIMIT 1KiB OF payload.bytes - (CAST::< U64 >(10)) PER 1s BURST 1KiB SKIP
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
@@ -1309,12 +1305,12 @@ Feature: Ingestor rate limits
       """
     When these Plexus commands are executed
       """
-      ALTER KAFKA TOPIC INGESTOR altered_in SET RATE LIMIT 1 PER 1h BURST 1;
+      ALTER KAFKA TOPIC INGESTOR altered_in SET RATE LIMIT 1 PER 1h BURST 1 PAUSE;
       SHOW CREATE INGESTOR altered_in;
       """
     Then the last command output contains
       """
-      RATE LIMIT 1 PER 1h BURST 1
+      RATE LIMIT 1 PER 1h BURST 1 PAUSE
       """
     # One payload spends the burst, and the next one waits an hour for it.
     When these Kafka messages are rapidly published to topic "rate_altered_{{test_id}}"
@@ -1332,35 +1328,75 @@ Feature: Ingestor rate limits
       """
     Then the last command output contains
       """
-      rate limit: 1 PER 1h BURST 1
+      rate limit: 1 PER 1h BURST 1 PAUSE
       """
     And the last command output owner is saved as placeholder "ingestor_owner"
-    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_held_total" with labels eventually reaches at least 1
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually reaches at least 1
       """
       domain="{{domain}}"
       ingestor="altered_in"
       """
-    # The held payload was never admitted, so it is read again once the limit is gone.
+    # Switching from PAUSE to SKIP lets the waiting record and an excess one read through: one
+    # spends the new burst and the next is skipped.
+    When these Plexus commands are executed
+      """
+      ALTER KAFKA TOPIC INGESTOR altered_in SET RATE LIMIT 1 PER 1h BURST 1 SKIP;
+      SHOW CREATE INGESTOR altered_in;
+      """
+    Then the last command output contains
+      """
+      RATE LIMIT 1 PER 1h BURST 1 SKIP
+      """
+    And within "60s" the relay subscription receives a payload
+      """
+      "seq":3
+      """
+    When these Kafka messages are rapidly published to topic "rate_altered_{{test_id}}"
+      """
+      {"seq":30}
+      """
+    Then within "30s" DESCRIBE INGESTOR "altered_in" on the leader node contains
+      """
+      rate limit: 1 PER 1h BURST 1 SKIP
+      """
+    And within "30s" DESCRIBE INGESTOR "altered_in" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 1
+      """
+    # Switching back to PAUSE resumes holding excess records at the broker, and DROP releases them.
+    When these Plexus commands are executed
+      """
+      ALTER KAFKA TOPIC INGESTOR altered_in SET RATE LIMIT 1 PER 1h BURST 1 PAUSE;
+      """
+    And these Kafka messages are rapidly published to topic "rate_altered_{{test_id}}"
+      """
+      {"seq":31}
+      {"seq":32}
+      """
+    Then within "60s" the relay subscription receives a payload
+      """
+      "seq":31
+      """
     When these Plexus commands are executed
       """
       ALTER KAFKA TOPIC INGESTOR altered_in DROP RATE LIMIT;
       """
     Then within "60s" the relay subscription receives a payload
       """
-      "seq":3
+      "seq":32
       """
     When these Plexus commands are executed
       """
       ALTER KAFKA TOPIC INGESTOR altered_in SET FROM kafka_main TOPIC 'rate_altered_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_altered_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
-        RATE LIMIT 1 PER 1h BURST 1
+        RATE LIMIT 1 PER 1h BURST 1 PAUSE
         ON QUIESCE SUSPEND;
       DESCRIBE INGESTOR altered_in;
       """
     Then the last command output contains
       """
-      rate limit: 1 PER 1h BURST 1
+      rate limit: 1 PER 1h BURST 1 PAUSE
       """
     When these Kafka messages are rapidly published to topic "rate_altered_{{test_id}}"
       """
@@ -1410,7 +1446,7 @@ Feature: Ingestor rate limits
       """
     When these Plexus commands fail with "<refusal>"
       """
-      CREATE <entity> INGESTOR refused FROM <body> RATE LIMIT 10 PER 1s BURST 10 ON QUIESCE <quiesce>
+      CREATE <entity> INGESTOR refused FROM <body> RATE LIMIT 10 PER 1s BURST 10 SKIP ON QUIESCE <quiesce>
         DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
@@ -1423,7 +1459,7 @@ Feature: Ingestor rate limits
       | HTTP REQUEST        | http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK | SUSPEND                                | HTTP REQUEST ingestors read on their EVERY cadence, so they take no RATE LIMIT                         |
       | PROMETHEUS QUERY    | prom_main QUERY 'up' EVERY 15s MODE NO ACK                                           | SUSPEND                                | PROMETHEUS QUERY ingestors read on their EVERY cadence, so they take no RATE LIMIT                     |
 
-  Scenario: An alteration keeps a RATE LIMIT when RabbitMQ switches to MODE NO ACK
+  Scenario: An alteration refuses PAUSE when RabbitMQ switches to MODE NO ACK and keeps SKIP
     Given a 1 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -1436,25 +1472,515 @@ Feature: Ingestor rate limits
         INGESTOR { 'max_message_size' = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR held_queue FROM rabbit_main QUEUE 'orders'
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
-        RATE LIMIT 10 PER 1s BURST 10
+        RATE LIMIT 10 PER 1s BURST 10 PAUSE
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
-    When these Plexus commands are executed
+    When these Plexus commands fail with "In NO ACK the broker deletes a delivery when it sends it, so it cannot take one back"
       """
       ALTER RABBITMQ QUEUE INGESTOR held_queue SET MODE NO ACK;
+      """
+    When these Plexus commands are executed
+      """
+      ALTER RABBITMQ QUEUE INGESTOR held_queue SET RATE LIMIT 10 PER 1s BURST 10 SKIP, SET MODE NO ACK;
       SHOW CREATE INGESTOR held_queue;
       """
     Then the last command output contains
       """
-      RATE LIMIT 10 PER 1s BURST 10
+      RATE LIMIT 10 PER 1s BURST 10 SKIP
       """
     When these Plexus commands are executed
       """
-      ALTER RABBITMQ QUEUE INGESTOR held_queue DROP RATE LIMIT, SET MODE NO ACK;
+      ALTER RABBITMQ QUEUE INGESTOR held_queue DROP RATE LIMIT;
       SHOW CREATE INGESTOR held_queue;
       """
     Then the last command output contains
       """
       MODE NO ACK
       """
+
+  Scenario Outline: A Kafka ACK PARALLEL ingestor with SKIP under a flood commits past skipped records and delivers admitted records once
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "rate_kafka_skip_{{test_id}}" exists with 1 partitions
+    And Kafka topic "rate_kafka_skip_out_{{test_id}}" exists with 1 partitions
+    And Kafka topic "rate_kafka_skip_out_{{test_id}}" is observed
+    When these Kafka messages are rapidly published to topic "rate_kafka_skip_{{test_id}}"
+      """
+      {"seq":1}
+      {"seq":2}
+      {"seq":3}
+      {"seq":4}
+      {"seq":5}
+      {"seq":6}
+      {"seq":7}
+      {"seq":8}
+      {"seq":9}
+      {"seq":10}
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR limited
+        FROM kafka_main TOPIC 'rate_kafka_skip_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'rate_kafka_skip_{{test_id}}' START AT EARLIEST
+        MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 100ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        RATE LIMIT 1 PER 1h BURST 2 SKIP
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        ON THROTTLED ERROR DROP
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER published FROM events ATTACHED
+        TO kafka_main TOPIC 'rate_kafka_skip_out_{{test_id}}'
+          MODE ACK PARALLEL MAX 16 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+          ENCODE USING event_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "limited" on the leader node contains
+      """
+      rate limit: 1 PER 1h BURST 2 SKIP
+      """
+    And within "30s" DESCRIBE INGESTOR "limited" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 8
+      """
+    And within "30s" Kafka consumer group "rate_kafka_skip_{{test_id}}" next offset for topic "rate_kafka_skip_{{test_id}}" partition 0 is "at least 10"
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+    Then the last command output contains
+      """
+      stopped domain '{{domain}}': every message in motion finished
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      START;
+      """
+    And these Kafka messages are rapidly published to topic "rate_kafka_skip_{{test_id}}"
+      """
+      {"seq":11}
+      """
+    Then within "60s" the observed broker receives exactly these payloads
+      """
+      {"seq":1}
+      {"seq":2}
+      {"seq":11}
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: An SQS ingestor with SKIP acknowledges skipped messages and empties the queue
+    Given SQS is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And SQS queue "rate_sqs_skip_{{test_id}}" exists with a visibility timeout of "600s"
+    When SQS messages are published to queue "rate_sqs_skip_{{test_id}}"
+      """
+      [{"seq":1},{"seq":2},{"seq":3},{"seq":4},{"seq":5}]
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE SQS CLIENT sqs_main CONFIG {
+        'endpoint' = '{{sqs_endpoint}}',
+        'region' = 'us-east-1',
+        'access_key_id' = 'scenario-key',
+        'secret_access_key' = 'scenario-secret'
+      };
+      CREATE SQS QUEUE INGESTOR skipped_sqs
+        FROM sqs_main QUEUE 'rate_sqs_skip_{{test_id}}'
+        MODE ACK PARALLEL MAX 10 BATCH TIMEOUT 100ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        RATE LIMIT 1 PER 1h BURST 2 SKIP
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        ON THROTTLED ERROR DROP
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "60s" DESCRIBE INGESTOR "skipped_sqs" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 3
+      """
+    And SQS queue "rate_sqs_skip_{{test_id}}" eventually has 0 messages in flight
+    And SQS queue "rate_sqs_skip_{{test_id}}" eventually holds no messages
+    And within "30s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":
+      "seq":
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A NATS stream ingestor with SKIP acknowledges skipped messages and empties the stream consumer
+    Given NATS is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And NATS JetStream stream "rate_stream_skip_{{test_id}}" exists for subject "rate_stream_skip_{{test_id}}.events"
+    And NATS JetStream durable pull consumer "reader_{{test_id}}" exists on stream "rate_stream_skip_{{test_id}}"
+    And 5 NATS JetStream messages are published to subject "rate_stream_skip_{{test_id}}.events"
+      """
+      {"seq":{{sequence}}}
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 }
+        INGESTOR { 'max_pull_bytes' = 65536 };
+      CREATE NATS STREAM INGESTOR skipped_stream
+        FROM nats_main STREAM 'rate_stream_skip_{{test_id}}' CONSUMER 'reader_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        RATE LIMIT 1 PER 1h BURST 2 SKIP
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        ON THROTTLED ERROR DROP
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "skipped_stream" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 3
+      """
+    And within "30s" NATS JetStream consumer "reader_{{test_id}}" of stream "rate_stream_skip_{{test_id}}" acknowledges through stream sequence 5 with nothing pending
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "seq":1
+      "seq":2
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: ZeroMQ PULL with SKIP reads every message and counts excess as throttled
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE ZEROMQ CLIENT zeromq_main CONFIG {
+        'addr' = '{{zeromq_ingest_addr}}',
+        'bind' = 'true',
+        'handshake_timeout_ms' = '30000',
+        'max_connections' = '16',
+        'max_message_size' = '16777216'
+      };
+      CREATE ZEROMQ PULL INGESTOR limited_zmq
+        FROM zeromq_main MODE NO ACK
+        RATE LIMIT 1 PER 1h BURST 1 SKIP
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        ON THROTTLED ERROR DROP
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "limited_zmq" on the leader node contains
+      """
+      ready: true
+      """
+    When ZeroMQ message is published
+      """
+      {"seq":1}
+      """
+    And ZeroMQ message is published
+      """
+      {"seq":2}
+      """
+    And ZeroMQ message is published
+      """
+      {"seq":3}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "seq":1
+      """
+    And within "30s" DESCRIBE INGESTOR "limited_zmq" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 2
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: Syslog TCP with SKIP reads every message and counts excess as throttled
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA log_entry (message STRING OPTIONAL);
+      CREATE SYSLOG CODEC syslog_codec TO SCHEMA log_entry FORMAT RFC5424;
+      CREATE RELAY logs SCHEMA log_entry UNPARAMETRIZED;
+      CREATE SYSLOG CLIENT syslog_main CONFIG {
+        'addr' = '{{syslog_ingest_addr}}',
+        'transport' = 'tcp',
+        'max_connections' = '16',
+        'max_message_size' = '65536'
+      };
+      CREATE SYSLOG LISTENER INGESTOR limited_syslog
+        FROM syslog_main MODE NO ACK
+        RATE LIMIT 1 PER 1h BURST 1 SKIP
+        ON QUIESCE SUSPEND DECODE USING syslog_codec
+        ON THROTTLED ERROR DROP
+        TO logs INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO logs;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "limited_syslog" on the leader node contains
+      """
+      ready: true
+      """
+    And the last command output owner is saved as placeholder "syslog_owner"
+    When a Syslog TCP sender publishes 4 numbered frames to node "{{syslog_owner}}" at "{{syslog_ingest_addr}}"
+    Then within "30s" DESCRIBE INGESTOR "limited_syslog" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 3
+      """
+    And within "30s" the relay subscription receives 1 numbered Syslog frames once
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: RabbitMQ NO ACK and MQTT ACK SEQUENTIAL with SKIP read every message and count excess as throttled
+    Given RabbitMQ is running
+    And MQTT is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And RabbitMQ queue "rate_rmq_no_ack_skip_{{test_id}}" exists
+    When RabbitMQ messages are published to queue "rate_rmq_no_ack_skip_{{test_id}}"
+      """
+      [{"seq":1},{"seq":2},{"seq":3}]
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events_rmq SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY events_mqtt SCHEMA event UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' }
+        INGESTOR { 'max_message_size' = 1048576 };
+      CREATE RABBITMQ QUEUE INGESTOR rmq_skip
+        FROM rabbit_main QUEUE 'rate_rmq_no_ack_skip_{{test_id}}' MODE NO ACK
+        RATE LIMIT 1 PER 1h BURST 1 SKIP
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        ON THROTTLED ERROR DROP
+        TO events_rmq INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE MQTT CLIENT mqtt_main CONFIG {
+        'addr' = '{{mqtt_addr}}', 'client_id' = 'rate-mqtt-ack-skip-{{test_id}}'
+      };
+      CREATE MQTT TOPIC INGESTOR mqtt_skip
+        FROM mqtt_main TOPIC 'rate_mqtt_ack_skip_{{test_id}}' SESSION PERSISTENT QOS 1
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        RATE LIMIT 1 PER 1h BURST 1 SKIP
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        ON THROTTLED ERROR DROP
+        TO events_mqtt INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION obs_rmq TO events_rmq;
+      CREATE SUBSCRIPTION obs_mqtt TO events_mqtt;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "rmq_skip" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 2
+      """
+    And RabbitMQ queue "rate_rmq_no_ack_skip_{{test_id}}" holds 0 messages
+    And within "30s" DESCRIBE INGESTOR "mqtt_skip" on the leader node contains
+      """
+      ready: true
+      """
+    When MQTT QoS 1 message is published to topic "rate_mqtt_ack_skip_{{test_id}}"
+      """
+      {"seq":10}
+      """
+    And MQTT QoS 1 message is published to topic "rate_mqtt_ack_skip_{{test_id}}"
+      """
+      {"seq":11}
+      """
+    And MQTT QoS 1 message is published to topic "rate_mqtt_ack_skip_{{test_id}}"
+      """
+      {"seq":12}
+      """
+    Then within "30s" DESCRIBE INGESTOR "mqtt_skip" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 2
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: Two clauses on one Kafka ingestor let the first refusing clause decide between PAUSE and SKIP
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "rate_order_{{test_id}}" exists with 1 partitions
+    When these Kafka messages are rapidly published to topic "rate_order_{{test_id}}"
+      """
+      {"seq":1}
+      {"seq":2}
+      {"seq":3}
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR ordered_limit
+        FROM kafka_main TOPIC 'rate_order_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'rate_order_{{test_id}}' START AT EARLIEST
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        <clauses>
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        ON THROTTLED ERROR DROP
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "seq":1
+      """
+    And within "30s" DESCRIBE INGESTOR "ordered_limit" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: <expected_throttled>
+      """
+    And the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_paused_total" with labels eventually <paused_check>
+      """
+      domain="{{domain}}"
+      ingestor="ordered_limit"
+      """
+
+    Examples:
+      | cluster_size | clauses                                                                              | expected_throttled | paused_check       |
+      | 1            | RATE LIMIT 1 PER 1h BURST 1 PAUSE RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP | 0                  | reaches at least 1 |
+      | 3            | RATE LIMIT 1 PER 1h BURST 1 PAUSE RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP | 0                  | reaches at least 1 |
+      | 1            | RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP RATE LIMIT 1 PER 1h BURST 2 PAUSE | 2                  | equals 0           |
+      | 3            | RATE LIMIT 1 OF payload.bytes PER 1h BURST 10 SKIP RATE LIMIT 1 PER 1h BURST 2 PAUSE | 2                  | equals 0           |
+
+  Scenario Outline: Entities that cannot pause refuse PAUSE with their declared reason
+    Given a 1 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' }
+        INGESTOR { 'max_message_size' = 1048576 };
+      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
+      CREATE ZEROMQ CLIENT zeromq_main CONFIG {
+        'addr' = 'tcp://127.0.0.1:15555', 'bind' = 'true',
+        'handshake_timeout_ms' = '30000', 'max_connections' = '16', 'max_message_size' = '16777216'
+      };
+      CREATE SYSLOG CLIENT syslog_main CONFIG {
+        'addr' = '127.0.0.1:15514', 'transport' = 'tcp',
+        'max_connections' = '16', 'max_message_size' = '65536'
+      };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 };
+      CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG {
+        'addr' = 'redis://127.0.0.1:6379', 'max_message_size' = '1048576', 'idle_timeout_ms' = '30000'
+      };
+      CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = 'ws://127.0.0.1:9/stream' };
+      """
+    When these Plexus commands fail with "<refusal>"
+      """
+      <statement>
+      """
+
+    Examples:
+      | statement                                                                                                                                                                                                                                                                  | refusal                                                                                  |
+      | CREATE RABBITMQ QUEUE INGESTOR refused FROM rabbit_main QUEUE 'q' MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                       | In NO ACK the broker deletes a delivery when it sends it, so it cannot take one back     |
+      | CREATE MQTT TOPIC INGESTOR refused FROM mqtt_main TOPIC 't' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE; | A message that was read cannot go back to its sender                                     |
+      | CREATE ZEROMQ PULL INGESTOR refused FROM zeromq_main MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                                   | A message that was read cannot go back to its sender                                     |
+      | CREATE SYSLOG LISTENER INGESTOR refused FROM syslog_main MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                               | A message that was read cannot go back to its sender                                     |
+      | CREATE NATS SUBJECT INGESTOR refused FROM nats_main SUBJECT 's' QUEUE GROUP 'g' INSTANCES 1 MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                               | The server pushes every message and keeps none                                           |
+      | CREATE REDIS PUBSUB INGESTOR refused FROM redis_main CHANNEL 'c' MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                          | The server pushes every message and keeps none                                           |
+      | CREATE WEBSOCKETS CONNECTION INGESTOR refused FROM ws_main MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                                | The server pushes every message and keeps none                                           |
+      | CREATE CLIENT PRODUCER INGESTOR refused FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;            | Its batches cannot be answered per row yet                                               |
+
+  Scenario Outline: A measured RATE LIMIT clause with PAUSE is refused on every PAUSE-capable ingestor type
+    Given a 1 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
+      CREATE PULSAR CLIENT pulsar_main CONFIG { 'service_url' = 'pulsar://127.0.0.1:6650' };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' }
+        INGESTOR { 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 }
+        INGESTOR { 'max_pull_bytes' = 65536 };
+      CREATE SQS CLIENT sqs_main CONFIG {
+        'endpoint' = 'http://127.0.0.1:4566', 'region' = 'us-east-1',
+        'access_key_id' = 'k', 'secret_access_key' = 's'
+      };
+      """
+    When these Plexus commands fail with "cannot return a read message yet"
+      """
+      CREATE <entity> INGESTOR refused FROM <body>
+        RATE LIMIT 1KiB OF payload.bytes PER 1s BURST 1KiB PAUSE
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      """
+
+    Examples:
+      | entity         | body                                                                                                                                 |
+      | KAFKA TOPIC    | kafka_main TOPIC 'orders' OFFSET BY DOMAIN MODE NO ACK                                                                               |
+      | PULSAR TOPIC   | pulsar_main TOPIC 'orders' SUBSCRIPTION 'sub' SHARED TYPE OWNED START AT EARLIEST MODE NO ACK                                        |
+      | RABBITMQ QUEUE | rabbit_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s                                      |
+      | NATS STREAM    | nats_main STREAM 'orders' CONSUMER 'reader' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s                     |
+      | SQS QUEUE      | sqs_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s                                         |

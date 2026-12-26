@@ -374,7 +374,9 @@ impl IngestorDeclaration for SyslogListenerIngestor {
         // The listener's loop waits as it does for a full intake: TCP and TLS senders wait once its
         // bounded frame queue is full, and UDP datagrams wait in the kernel's receive buffer, which
         // drops what exceeds it.
-        rate_limit: crate::RateLimitDeclaration::Held,
+        rate_limit: crate::RateLimitDeclaration::SkipOnly {
+            pause_refusal: crate::RateLimitPauseRefusal::ReadCannotReturn,
+        },
         locator: None,
         options: &[],
         bounds: SYSLOG_LISTENER_BOUNDS,

@@ -370,11 +370,12 @@ Check the entity's instancing capability, Pulsar subscription type, Kafka offset
 routes before setting a count or following parametrizer partitions. Use `DESCRIBE INGESTOR` to
 verify the planned instance placement.
 To cap how fast an ingestor takes from its source, read [Ingestors → Rate
-Limits](../../../docs/src/ingestors.md#rate-limits) first: write `RATE LIMIT` clauses between `MODE`
-and `ON QUIESCE` only for an entity and mode its table says holds the source back or throttles
-excess payloads, remember that
+Limits](../../../docs/src/ingestors.md#rate-limits) first: write `RATE LIMIT <count> [OF <measure>]
+PER <duration> BURST <count> PAUSE | SKIP` clauses between `MODE` and `ON QUIESCE` with the word the
+entity and delivery mode allow (`PAUSE` leaves excess at the source; `SKIP` consumes excess as
+`THROTTLED` errors), remember that
 each instance keeps its own allowance, and give an `OF` measure an exact, required `U64` over
-payload facts, metadata and headers.
+payload facts, metadata and headers (measured clauses currently require `SKIP`).
 For payload sizes, client batch row counts or peer-address keys, read [Ingestors → Payload
 Facts](../../../docs/src/ingestors.md#payload-facts) and the entity's declaration in `Connector
 Capabilities`. Every ingestor exposes required `payload.bytes: U64`; only `CLIENT PRODUCER` exposes

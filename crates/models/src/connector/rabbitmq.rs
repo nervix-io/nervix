@@ -398,7 +398,13 @@ impl IngestorDeclaration for RabbitMqQueueIngestor {
         quiesce: &[DeclaredQuiesce::SUSPEND],
         // An acknowledging consumer is sent at most its prefetch window of unacknowledged messages;
         // under NO ACK the connection stops being read while Lapin holds one delivery for the host.
-        rate_limit: crate::RateLimitDeclaration::Held,
+        rate_limit: crate::RateLimitDeclaration::PauseIn {
+            pause_modes: &[
+                crate::IngestDeliveryKind::AckSequential,
+                crate::IngestDeliveryKind::AckParallel,
+            ],
+            pause_refusal: crate::RateLimitPauseRefusal::BrokerDeletesNoAck,
+        },
         locator: Some(LocatorDeclaration {
             keywords: "QUEUE",
             name: LocatorName::External(RabbitMqQueueName::DECLARATION),

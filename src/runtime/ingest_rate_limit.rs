@@ -28,7 +28,7 @@ use std::{
 use arrow_array::RecordBatchOptions;
 use error_stack::ResultExt as _;
 use nervix_connector::{IngestMetadataRow, IngestorReadBudget};
-use nervix_models::{DurationValue, IngestorPayloadField, RateLimitHandling};
+use nervix_models::{DurationValue, IngestorPayloadField, RateLimitBehavior};
 use nervix_primitives::time::uuid_v7;
 use nervix_rate_limit::{Admission, Charge, Clause, Limiter, Quota, UnitCapacity};
 use uuid::Uuid;
@@ -46,14 +46,10 @@ use crate::{metrics::IngestorRateLimitCounters, registry::RateLimitCharge};
 /// ingestor on this node shares.
 #[derive(Debug)]
 pub(crate) struct BoundRateLimit {
-    handling: RateLimitHandling,
     clauses: Vec<BoundClause>,
-    /// The position of every clause, which a read's hold asks about: no payload is admitted while
-    /// one of them has no room for a single unit.
-    every: Vec<usize>,
-    /// The positions of the clauses every payload pays one unit of, which alone bound how many
-    /// payloads a read may take.
-    counting: Vec<usize>,
+    /// The positions of the `PAUSE` clauses, which alone take part in sizing and pausing reads
+    /// before taking messages from the source.
+    pause_clauses: Vec<usize>,
     /// What the clauses' measure programs read of each payload. Absent where no clause runs one.
     measured: Option<Arc<IngestMetadataProjection>>,
 }
@@ -62,6 +58,7 @@ pub(crate) struct BoundRateLimit {
 struct BoundClause {
     quota: Quota,
     charge: BoundCharge,
+    behavior: RateLimitBehavior,
 }
 
 #[derive(Debug)]
@@ -79,19 +76,16 @@ impl BoundRateLimit {
     /// projection the measures read, built where any clause runs one.
     pub(super) fn bind<E>(
         clauses: &[crate::registry::RateLimitClausePlan],
-        handling: RateLimitHandling,
         measured: Option<Arc<IngestMetadataProjection>>,
         mut compile: impl FnMut(
             &crate::registry::LoweredMeasure,
         ) -> Result<CompiledProgramWithMaterializedInterest, E>,
     ) -> Result<Self, E> {
         let mut bound = Vec::with_capacity(clauses.len());
-        let mut every = Vec::with_capacity(clauses.len());
-        let mut counting = Vec::new();
+        let mut pause_clauses = Vec::new();
         for (position, clause) in clauses.iter().enumerate() {
-            every.push(position);
-            if clause.charge.counts_payloads() {
-                counting.push(position);
+            if clause.behavior == RateLimitBehavior::Pause {
+                pause_clauses.push(position);
             }
             let charge = match &clause.charge {
                 RateLimitCharge::Payload => BoundCharge::Payload,
@@ -101,13 +95,12 @@ impl BoundRateLimit {
             bound.push(BoundClause {
                 quota: clause.quota,
                 charge,
+                behavior: clause.behavior,
             });
         }
         Ok(Self {
-            handling,
             clauses: bound,
-            every,
-            counting,
+            pause_clauses,
             measured,
         })
     }
@@ -179,25 +172,15 @@ impl UnitAllowance {
         }
     }
 
-    pub(super) fn handling(&self) -> RateLimitHandling {
-        self.bound.handling
-    }
-
     /// How many messages the next read may take: the `window` its delivery mode leaves room for,
-    /// lowered to how many payloads the clauses every payload pays one unit of admit now. A clause
-    /// with a measure bounds no payload count, so its payloads pay once the read returned; while
-    /// any clause has no room for even one unit, no payload could be admitted, so the read waits.
+    /// lowered to how many payloads the `PAUSE` clauses admit now. `SKIP` clauses never size or
+    /// delay a read; they judge each payload after it is read.
     pub(super) fn read_budget(&self, window: NonZeroUsize) -> IngestorReadBudget {
-        let now = Instant::now();
-        match self.limiter.unit_capacity_at(&self.bound.every, now) {
-            Ok(UnitCapacity::ExhaustedUntil(until)) => return IngestorReadBudget::WaitUntil(until),
-            Ok(UnitCapacity::Available(_)) => {}
-            Err(error) => return self.unsized_read(window, &error),
-        }
-        if self.bound.counting.is_empty() {
+        if self.bound.pause_clauses.is_empty() {
             return IngestorReadBudget::Take(window);
         }
-        match self.limiter.unit_capacity_at(&self.bound.counting, now) {
+        let now = Instant::now();
+        match self.limiter.unit_capacity_at(&self.bound.pause_clauses, now) {
             Ok(UnitCapacity::Available(units)) => {
                 let units: usize = units.get().arch_into();
                 let units = NonZeroUsize::new(units)
@@ -439,11 +422,22 @@ impl UnitAllowance {
         let now = Instant::now();
         let (clause, cause) = match self
             .limiter
-            .admit_at(&charges, now)
+            .admit_in_order_at(&charges, now)
             .change_context(AllowanceError::Admission)?
         {
             Admission::Admitted => return Ok(AllowanceDecision::Admitted),
             Admission::WaitUntil { clause, until } => {
+                let refusing = self
+                    .bound
+                    .clauses
+                    .get(clause)
+                    .verified("the refusing clause index is within the bound clauses");
+                debug_assert_eq!(
+                    refusing.behavior,
+                    RateLimitBehavior::Skip,
+                    "PAUSE clauses are pre-budgeted before reading, so post-read exhaustion is a \
+                     SKIP clause"
+                );
                 let retry_after = until.checked_duration_since(now).verified(
                     "an exhausted allowance returns an instant after this admission attempt",
                 );
@@ -480,18 +474,18 @@ impl UnitAllowance {
         Ok(AllowanceDecision::Rejected { clause, cause })
     }
 
-    /// Counts one hold of the unit's source for the allowance as it starts, so a long hold is
-    /// visible while it lasts.
-    pub(super) fn record_hold_started(&self) {
-        self.reporting.counters.held.inc();
+    /// Counts one pause of the unit's source for a `PAUSE` allowance as it starts, so a long
+    /// pause is visible while it lasts.
+    pub(super) fn record_pause_started(&self) {
+        self.reporting.counters.paused.inc();
     }
 
-    /// Adds the time one hold of the unit's source lasted, once it ended.
-    pub(super) fn record_hold_ended(&self, held: Duration) {
+    /// Adds the time one pause of the unit's source lasted, once it ended.
+    pub(super) fn record_pause_ended(&self, paused: Duration) {
         self.reporting
             .counters
-            .hold_seconds
-            .inc_by(held.as_secs_f64());
+            .pause_seconds
+            .inc_by(paused.as_secs_f64());
     }
 
     /// Whether a payload this unit rejects keeps its bytes for its ingestor's own arms.

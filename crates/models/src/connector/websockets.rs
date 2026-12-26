@@ -352,7 +352,9 @@ impl IngestorDeclaration for WebsocketsConnectionIngestor {
         // Both keep reading: stopping reads would starve ping/pong and disconnect the peer.
         quiesce: &[DeclaredQuiesce::BUFFER, DeclaredQuiesce::DROP],
         // The server sends frames over a connection it owns, whenever it chooses.
-        rate_limit: crate::RateLimitDeclaration::Throttled,
+        rate_limit: crate::RateLimitDeclaration::SkipOnly {
+            pause_refusal: crate::RateLimitPauseRefusal::ServerPushesWithoutKeeping,
+        },
         locator: None,
         options: &[OptionDeclaration {
             keywords: "HEADERS",

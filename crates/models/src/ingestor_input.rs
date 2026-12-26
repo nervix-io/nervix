@@ -229,15 +229,26 @@ impl IngestorInput {
         }
     }
 
-    /// The refusal of the `RATE LIMIT` this input's body writes, where its entity cannot hold or
-    /// throttle a source in the delivery mode it names. A body that writes none meets no refusal.
+    /// The refusal of the `RATE LIMIT` this input's body writes, where its entity cannot honor a
+    /// clause or its `PAUSE`/`SKIP` behavior in the delivery mode it names. A body that writes
+    /// none meets no refusal.
     pub fn rate_limit_refusal(&self) -> Option<RateLimitRefusal> {
         if self.rate_limits().is_empty() {
             return None;
         }
-        self.entity_kind()
-            .capabilities()
-            .rate_limit
-            .refusal(self.entity_kind(), self.delivery_kind())
+        let declaration = self.entity_kind().capabilities().rate_limit;
+        let entity = self.entity_kind();
+        let delivery = self.delivery_kind();
+        for clause in self.rate_limits().clauses() {
+            if let Some(refusal) = declaration.behavior_refusal(
+                entity,
+                delivery,
+                clause.behavior,
+                clause.measure.is_some(),
+            ) {
+                return Some(refusal);
+            }
+        }
+        None
     }
 }

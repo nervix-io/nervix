@@ -20,7 +20,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, Expression, FieldName, FieldScope, IngestorInput,
-    IngestorPayloadField, RateLimit, RateLimitHandling, RateLimitRefusal, RouteConstruction,
+    IngestorPayloadField, RateLimit, RateLimitBehavior, RateLimitRefusal, RouteConstruction,
 };
 use nervix_rate_limit::{Quota, QuotaError};
 use nervix_vm::{
@@ -61,36 +61,25 @@ pub(crate) enum RateLimitCharge {
     Measure(LoweredMeasure),
 }
 
-impl RateLimitCharge {
-    /// Whether the charge is one unit per payload, so that the allowance alone bounds how many
-    /// payloads may be taken at once.
-    pub(crate) fn counts_payloads(&self) -> bool {
-        match self {
-            Self::Payload => true,
-            Self::PayloadFact(_) | Self::Measure(_) => false,
-        }
-    }
-}
-
-/// One clause's allowance and the charge a payload pays in it.
+/// One clause's allowance, the charge a payload pays in it, and its `PAUSE` or `SKIP` behavior.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RateLimitClausePlan {
     pub(crate) quota: Quota,
     pub(crate) charge: RateLimitCharge,
+    pub(crate) behavior: RateLimitBehavior,
 }
 
 /// Every `RATE LIMIT` clause of one ingestor, in the order its body writes them. A payload is
-/// admitted only once every clause can pay for it.
+/// admitted only once every clause can pay for it; the first refusing clause decides with its own
+/// behavior.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct IngestorRateLimitPlan {
     clauses: Vec<RateLimitClausePlan>,
-    /// What an empty allowance does in this entity's delivery mode, absent with no clauses.
-    handling: Option<RateLimitHandling>,
 }
 
 impl IngestorRateLimitPlan {
-    /// The allowances and charges of every clause `input` writes, or the first clause that
-    /// declares none, by its position from 1.
+    /// The allowances, charges, and behaviors of every clause `input` writes, or the first clause
+    /// that declares none, by its position from 1.
     pub(crate) fn decide(input: &IngestorInput) -> Result<Self, Report<RateLimitPlanError>> {
         if let Some(refusal) = input.rate_limit_refusal() {
             return Err(Report::new(RateLimitPlanError::Unavailable { refusal }));
@@ -112,26 +101,17 @@ impl IngestorRateLimitPlan {
                     ),
                 },
             };
-            clauses.push(RateLimitClausePlan { quota, charge });
+            clauses.push(RateLimitClausePlan {
+                quota,
+                charge,
+                behavior: clause.behavior,
+            });
         }
-        let handling = if clauses.is_empty() {
-            None
-        } else {
-            input
-                .entity_kind()
-                .capabilities()
-                .rate_limit
-                .handling(input.delivery_kind())
-        };
-        Ok(Self { clauses, handling })
+        Ok(Self { clauses })
     }
 
     pub(crate) fn clauses(&self) -> &[RateLimitClausePlan] {
         &self.clauses
-    }
-
-    pub(crate) fn handling(&self) -> Option<RateLimitHandling> {
-        self.handling
     }
 
     pub(crate) fn is_empty(&self) -> bool {

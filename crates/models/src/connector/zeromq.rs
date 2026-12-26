@@ -276,7 +276,9 @@ impl IngestorDeclaration for ZeroMqPullIngestor {
         ],
         // A PULL socket that stops taking messages leaves its pushers waiting at their high-water
         // mark.
-        rate_limit: crate::RateLimitDeclaration::Held,
+        rate_limit: crate::RateLimitDeclaration::SkipOnly {
+            pause_refusal: crate::RateLimitPauseRefusal::ReadCannotReturn,
+        },
         locator: None,
         options: &[],
         bounds: ZEROMQ_INGESTOR_BOUNDS,
