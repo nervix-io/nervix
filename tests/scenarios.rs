@@ -33858,6 +33858,35 @@ impl ReportedTakeover {
     }
 }
 
+/// The guest state of this scheduled unit must continue from the former owner. A different unit's
+/// status line may say `unverified` even when this guest actually reset.
+#[then(
+    expr = "within {string} node {string} eventually reports scheduled {string} {string} taken \
+            over from {string} without resetting"
+)]
+async fn then_within_duration_node_eventually_reports_scheduled_takeover_without_reset(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    kind: String,
+    name: String,
+    source: String,
+) {
+    let takeover = ReportedTakeover::new(world, &duration, &node_id, [&kind, &name], &source);
+    takeover
+        .fields(
+            world,
+            "with state_recovery=unverified and no reset",
+            |fields| {
+                fields
+                    .iter()
+                    .any(|field| field == "state_recovery=unverified")
+                    && ReportedTakeover::resets(fields).is_empty()
+            },
+        )
+        .await;
+}
+
 /// Waits until the scheduled unit's `SHOW CLUSTER STATUS` line reports that its failover from the
 /// lost owner reset its state and names `reset`, one `component:cause` entry, among the resets.
 #[then(
