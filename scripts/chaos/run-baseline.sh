@@ -179,6 +179,7 @@ declare -A scenario_verdict_symptoms=(
         negative-acknowledgements emitter-failures'
     [held-rows]='missing-records duplicate-records changed-records unexpected-records order-broken'
     [resumed-owner]='missing-records duplicate-records changed-records unexpected-records'
+    [lost-relay-owner]='missing-records duplicate-records changed-records unexpected-records'
     [moved-relay-order]='missing-records duplicate-records changed-records unexpected-records
         order-broken move-waited-for-reader'
     [relocated-chain]='chain-readings-lost direct-readings-lost moves-refused chain-results
@@ -383,7 +384,7 @@ while [[ "$#" -gt 0 ]]; do
                 overall_timeout=2700
             elif [[ "${scenario}" == endpoints || "${scenario}" == binding-endpoints \
                 || "${scenario}" == held-rows || "${scenario}" == resumed-owner \
-                || "${scenario}" == moved-relay-order ]]; then
+                || "${scenario}" == lost-relay-owner || "${scenario}" == moved-relay-order ]]; then
                 record_count=1000
                 overall_timeout=1800
             elif [[ "${scenario}" == lifetimes ]]; then
@@ -773,7 +774,7 @@ case "${scenario}" in
     many-rows) ;;
     reset-moving-keys) ;;
     crowded-links) ;;
-    held-rows | resumed-owner | moved-relay-order | backup-moving-keys) ;;
+    held-rows | resumed-owner | lost-relay-owner | moved-relay-order | backup-moving-keys) ;;
     interrupted-copy | stale-claim | interrupted-takeover) ;;
     kept-connections | kept-records | node-file-failure) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
@@ -882,7 +883,7 @@ case "${scenario}" in
     many-rows) recovery_scenario=true ;;
     reset-moving-keys) recovery_scenario=true ;;
     crowded-links) recovery_scenario=true ;;
-    held-rows | resumed-owner | moved-relay-order) recovery_scenario=true ;;
+    held-rows | resumed-owner | lost-relay-owner | moved-relay-order) recovery_scenario=true ;;
     interrupted-copy | stale-claim | interrupted-takeover) recovery_scenario=true ;;
     kept-connections | kept-records) recovery_scenario=true ;;
 esac
@@ -1285,6 +1286,11 @@ if [[ "${scenario}" == pause-resume || "${scenario}" == replaced-owner \
         export CHAOS_RAFT_HEARTBEAT_INTERVAL=1500ms
     fi
 fi
+if [[ "${scenario}" == lost-relay-owner ]]; then
+    # Give the one-by-one burst after SIGKILL time to fill the upstream relay before failover commits.
+    export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=20s
+    export CHAOS_RAFT_HEARTBEAT_INTERVAL=1500ms
+fi
 if [[ "${scenario}" == moved-branch && "${fault}" == holder-crash ]]; then
     # The killed node is back well within this time, so no other node takes its partitions over and
     # each of them starts again from its own volume.
@@ -1344,6 +1350,10 @@ case "${scenario}" in
         ;;
     resumed-owner)
         # One record a second keeps the fixture flowing until the paused node has handed over.
+        load_interval_ms=1000
+        ;;
+    lost-relay-owner)
+        # One record a second keeps the fixture flowing until failover and STOP complete.
         load_interval_ms=1000
         ;;
     moved-relay-order)
@@ -1457,9 +1467,8 @@ if [[ "${scenario}" == held-rows ]]; then
     export CHAOS_REPLICA_COUNT=1
     export CHAOS_STATE_SNAPSHOT_INTERVAL=10m
 fi
-if [[ "${scenario}" == resumed-owner ]]; then
-    # One state replica, so the list of branches outlasts the node that may own it. No replica keeps
-    # what an error arm collects.
+if [[ "${scenario}" == resumed-owner || "${scenario}" == lost-relay-owner ]]; then
+    # One state replica, so the list of branches outlasts the node that may own it.
     export CHAOS_REPLICA_COUNT=1
 fi
 if [[ "${scenario}" == backup-moving-keys ]]; then
@@ -2546,7 +2555,8 @@ finish() {
             if ((${#expected_failure_symptoms[@]} > 0)); then
                 reproducer+="$(printf ' --expect-failure %q' "$(IFS=,; printf '%s' "${expected_failure_symptoms[*]}")")"
             fi
-        elif [[ "${scenario}" == held-rows || "${scenario}" == resumed-owner || "${scenario}" == moved-relay-order ]]; then
+        elif [[ "${scenario}" == held-rows || "${scenario}" == resumed-owner \
+            || "${scenario}" == lost-relay-owner || "${scenario}" == moved-relay-order ]]; then
             # The held rows and a resumed owner run only on three nodes, and an expected failure is part
             # of their run.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
@@ -2703,7 +2713,7 @@ finish() {
                 restarted-replica \
                 many-rows crowded-links interrupted-copy stale-claim interrupted-takeover \
                 parameter-live prerequisite-refusal credential-renewal kept-connections kept-records resumed-owner moved-relay-order \
-                resumed-owner/pause \
+                resumed-owner/pause lost-relay-owner lost-relay-owner/kill \
                 node-file-failure/upload node-file-failure/replica node-file-failure/restore moved-timers stopped-timers unplaced-reader; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
@@ -3462,7 +3472,9 @@ elif [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario
     update_manifest '.fault = $fault | .deployment = {replica_count: ($replicas | tonumber), state_snapshot_interval: $interval}' \
         --arg fault "${fault}" --arg replicas "${CHAOS_REPLICA_COUNT:-0}" \
         --arg interval "${CHAOS_STATE_SNAPSHOT_INTERVAL:-30s}"
-elif [[ "${scenario}" == held-rows || "${scenario}" == resumed-owner || "${scenario}" == moved-relay-order || "${scenario}" == moved-rows ]]; then
+elif [[ "${scenario}" == held-rows || "${scenario}" == resumed-owner \
+    || "${scenario}" == lost-relay-owner || "${scenario}" == moved-relay-order \
+    || "${scenario}" == moved-rows ]]; then
     # The dollars in this jq filter are jq variables, not shell expansion.
     # shellcheck disable=SC2016
     update_manifest '.deployment = {replica_count: ($replicas | tonumber), state_snapshot_interval: $interval}' \
@@ -3662,6 +3674,8 @@ elif [[ "${scenario}" == held-rows ]]; then
     scenario_topics=(chaos_held_ack_input chaos_held_no_ack_input chaos_held_output)
 elif [[ "${scenario}" == resumed-owner ]]; then
     scenario_topics=(chaos_resumed_input chaos_resumed_output)
+elif [[ "${scenario}" == lost-relay-owner ]]; then
+    scenario_topics=(chaos_lost_owner_input chaos_lost_owner_output)
 elif [[ "${scenario}" == moved-relay-order ]]; then
     scenario_topics=(chaos_moved_order_input)
 elif [[ "${scenario}" == relocated-chain ]]; then
@@ -4242,6 +4256,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=resumed-owner-scenario.sh
         source "${script_dir}/resumed-owner-scenario.sh"
         run_resumed_owner
+    elif [[ "${scenario}" == lost-relay-owner ]]; then
+        # shellcheck source=lost-relay-owner-scenario.sh
+        source "${script_dir}/lost-relay-owner-scenario.sh"
+        run_lost_relay_owner
     elif [[ "${scenario}" == moved-relay-order ]]; then
         # shellcheck source=moved-relay-order-scenario.sh
         source "${script_dir}/moved-relay-order-scenario.sh"
