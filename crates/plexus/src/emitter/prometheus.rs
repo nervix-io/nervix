@@ -10,7 +10,68 @@
     nervix::layer(language, reason = "owns the language boundary declared above")
 )]
 
+use nervix_models::{PrometheusHistogramBuckets, PrometheusHistogramBucketsError};
+
 use super::*;
+
+fn histogram_bucket_bound<'src>()
+-> impl Parser<'src, &'src [Token], f64, extra::Err<ParseError<'src>>> + Clone {
+    let label = "prometheus_histogram_bucket";
+    let sign = choice((
+        tok(Token::Plus).to('+').labelled(label),
+        tok(Token::Hyphen).to('-').labelled(label),
+    ))
+    .or_not();
+    let magnitude = choice((
+        select! { Token::NumberLiteral(raw) => (true, raw) }.labelled(label),
+        word_raw().map(|raw| (false, raw)).labelled(label),
+    ));
+    sign.then(magnitude)
+        .try_map(|(sign, (is_number, raw)), span| {
+            let signed = match sign {
+                Some(prefix) => format!("{prefix}{raw}"),
+                None => raw,
+            };
+            let value = signed.parse::<f64>().map_err(|_| {
+                Rich::custom(
+                    span,
+                    format!("invalid Prometheus histogram bucket bound '{signed}'"),
+                )
+            })?;
+            if value.is_infinite() && value.is_sign_positive() && !is_number {
+                return Err(Rich::custom(
+                    span,
+                    PrometheusHistogramBucketsError::ExplicitPositiveInfinity.to_string(),
+                ));
+            }
+            if !value.is_finite() {
+                return Err(Rich::custom(
+                    span,
+                    PrometheusHistogramBucketsError::NonFinite.to_string(),
+                ));
+            }
+            Ok(value)
+        })
+        .boxed()
+}
+
+fn histogram_buckets_clause<'src>()
+-> impl Parser<'src, &'src [Token], PrometheusHistogramBuckets, extra::Err<ParseError<'src>>> + Clone
+{
+    kw(Identifier::Buckets)
+        .ignore_then(
+            histogram_bucket_bound()
+                .separated_by(tok(Token::Comma))
+                .at_least(1)
+                .collect::<Vec<_>>()
+                .delimited_by(tok(Token::LParen), tok(Token::RParen))
+                .try_map(|bounds, span| {
+                    PrometheusHistogramBuckets::parse(bounds)
+                        .map_err(|error| Rich::custom(span, error.current_context().to_string()))
+                }),
+        )
+        .boxed()
+}
 
 fn metric_clause<'src>()
 -> impl Parser<'src, &'src [Token], PrometheusExpositionMetric, extra::Err<ParseError<'src>>> + Clone
@@ -36,6 +97,9 @@ fn metric_clause<'src>()
         .then(choice((
             kw(Identifier::Counter).to(PrometheusMetricKind::Counter),
             kw(Identifier::Gauge).to(PrometheusMetricKind::Gauge),
+            kw(Identifier::Histogram)
+                .ignore_then(histogram_buckets_clause())
+                .map(|buckets| PrometheusMetricKind::Histogram { buckets }),
         )))
         .map(|((name, help), kind)| PrometheusExpositionMetric { name, help, kind })
         .boxed()
@@ -125,7 +189,7 @@ mod tests {
     use meticulous::ResultExt as _;
     use nervix_models::{
         EmitterEntity, EmitterPublishing, Model, PrometheusEmitter, PrometheusExpositionEmitter,
-        PrometheusMetricKind,
+        PrometheusHistogramBuckets, PrometheusMetricKind,
     };
 
     use crate::{
@@ -148,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_counter_and_gauge_exposition_emitters_and_round_trips() {
+    fn parses_counter_gauge_and_histogram_exposition_emitters_and_round_trips() {
         for source in [
             "CREATE PROMETHEUS EXPOSITION EMITTER orders_total FROM orders TO orders_metrics \
              METRIC 'orders_total' HELP 'Completed orders' COUNTER MAX SERIES 10000 VALUES { \
@@ -157,6 +221,13 @@ mod tests {
             "CREATE PROMETHEUS EXPOSITION EMITTER queue_depth FROM orders TO orders_metrics \
              METRIC 'queue_depth' GAUGE MAX SERIES 64 VALUES { 'value' = input.depth } FLUSH \
              IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER latency FROM orders TO orders_metrics METRIC \
+             'latency_seconds' HELP 'Request latency' HISTOGRAM BUCKETS (0.005, 0.01, 0.025, \
+             0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10) MAX SERIES 1000 VALUES { 'value' = \
+             input.seconds } LABELS { 'route' = input.route } FLUSH IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER delta FROM orders TO orders_metrics METRIC \
+             'clock_skew_seconds' HISTOGRAM BUCKETS (-1.5, -0.0, 0.5, 1e2) MAX SERIES 64 VALUES { \
+             'value' = input.skew } FLUSH IMMEDIATE;",
         ] {
             let statement = parse_statement(source).assured("exposition emitter parses");
             assert_reads_back_canonically(&statement);
@@ -174,10 +245,33 @@ mod tests {
         assert_eq!(counter.max_series.get(), 10_000);
         assert_eq!(counter.labels.len(), 1);
         assert_eq!(counter.labels[0].column, "region");
+
+        let histogram = created_exposition(
+            "CREATE PROMETHEUS EXPOSITION EMITTER latency FROM orders TO orders_metrics METRIC \
+             'latency_seconds' HELP 'Request latency' HISTOGRAM BUCKETS (0.005, 0.01, 0.025, \
+             0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10) MAX SERIES 1000 VALUES { 'value' = \
+             input.seconds } LABELS { 'route' = input.route } FLUSH IMMEDIATE;",
+        );
+        assert_eq!(
+            histogram.metric.kind,
+            PrometheusMetricKind::Histogram {
+                buckets: PrometheusHistogramBuckets::parse(vec![
+                    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+                ])
+                .assured("valid buckets"),
+            }
+        );
+
+        let alter = parse_statement(
+            "ALTER PROMETHEUS EXPOSITION EMITTER latency SET METRIC 'latency_seconds' HISTOGRAM \
+             BUCKETS (0.1, 1, 10);",
+        )
+        .assured("ALTER PROMETHEUS EXPOSITION EMITTER histogram parses");
+        assert_reads_back_canonically(&alter);
     }
 
     #[test]
-    fn refuses_mode_instances_empty_help_and_invalid_or_reserved_names() {
+    fn refuses_mode_instances_empty_help_invalid_buckets_and_invalid_or_reserved_names() {
         for source in [
             // MODE is refused
             "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' COUNTER MAX \
@@ -204,6 +298,36 @@ mod tests {
              SERIES 10 VALUES { 'value' = 1 } LABELS { '__name__' = input.a } FLUSH IMMEDIATE;",
             "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' COUNTER MAX \
              SERIES 10 VALUES { 'value' = 1 } LABELS { 'bad:label' = input.a } FLUSH IMMEDIATE;",
+            // HISTOGRAM requires BUCKETS; COUNTER and GAUGE refuse BUCKETS
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' HISTOGRAM MAX \
+             SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' COUNTER BUCKETS \
+             (1, 5) MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' GAUGE BUCKETS \
+             (1, 5) MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+            // Empty, non-increasing, duplicate, non-finite, and explicit +Inf buckets
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' HISTOGRAM \
+             BUCKETS () MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' HISTOGRAM \
+             BUCKETS (1, 0.5) MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' HISTOGRAM \
+             BUCKETS (1, 1) MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' HISTOGRAM \
+             BUCKETS (-0.0, 0.0) MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' HISTOGRAM \
+             BUCKETS (0.1, 1e309) MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' HISTOGRAM \
+             BUCKETS (-1e309, 1) MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' HISTOGRAM \
+             BUCKETS (0.1, +Inf) MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' HISTOGRAM \
+             BUCKETS (0.1, Inf) MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' HISTOGRAM \
+             BUCKETS (-Inf, 1) MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' HISTOGRAM \
+             BUCKETS (0.1, NaN) MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' HISTOGRAM \
+             BUCKETS (foo) MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
         ] {
             assert!(refused(source), "expected refusal for: {source}");
         }
@@ -227,7 +351,31 @@ mod tests {
     }
 
     #[test]
-    fn completion_never_offers_mode_or_instances() {
+    fn completion_offers_histogram_buckets_and_never_offers_mode_or_instances() {
+        let after_metric_name =
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' ";
+        let kind_suggestions = suggest_create_emitter(after_metric_name, after_metric_name.len());
+        for expected in ["COUNTER", "GAUGE", "HISTOGRAM", "HELP"] {
+            assert!(
+                kind_suggestions.contains(&expected.to_owned()),
+                "{kind_suggestions:?}"
+            );
+        }
+
+        let after_histogram =
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' HISTOGRAM ";
+        let buckets_suggestions = suggest_create_emitter(after_histogram, after_histogram.len());
+        assert_eq!(buckets_suggestions, vec!["BUCKETS".to_owned()]);
+
+        let after_buckets_open = "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC \
+                                  'm' HISTOGRAM BUCKETS (";
+        let bound_suggestions =
+            suggest_create_emitter(after_buckets_open, after_buckets_open.len());
+        assert_eq!(
+            bound_suggestions,
+            vec!["prometheus_histogram_bucket".to_owned()]
+        );
+
         let after_max_series = "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC \
                                 'm' COUNTER MAX SERIES 10 ";
         let suggestions = suggest_create_emitter(after_max_series, after_max_series.len());

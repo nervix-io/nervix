@@ -17,9 +17,14 @@
 
 use std::num::NonZeroU64;
 
-use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use rkyv::{
+    Archive, Archived, Deserialize as RkyvDeserialize, Place, Serialize as RkyvSerialize,
+    rancor::{Fallible, Source},
+    with::{ArchiveWith, DeserializeWith, SerializeWith},
+};
 use serde::{Deserialize, Serialize};
 use strum::AsRefStr;
+use thiserror::Error;
 
 use super::super::{
     bounds::{BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer},
@@ -32,15 +37,17 @@ use crate::{
     EmitterEntityChange, EmitterEntityKind, EmitterEntityModel, EmitterInstancingCapability,
     EmitterPayloadFormat, EmitterPublishing, EmitterReference, EmitterReferenceKind,
     EmitterValueMapping, EmitterValueMappings, EmitterValuesDeclaration, EndpointName,
-    EndpointType, ExternalAnswers, LostInFlightDeclaration, MappedValueTypes, OptionChoice,
-    OptionDeclaration, OptionForm, OptionPresence, OptionValue, PrometheusEmitterEntity,
-    SingleEmitterReason, string_literal,
+    EndpointType, ExternalAnswers, Float64Literal, LostInFlightDeclaration, MappedValueTypes,
+    OptionChoice, OptionDeclaration, OptionForm, OptionPresence, OptionValue,
+    PrometheusEmitterEntity, SingleEmitterReason, string_literal,
 };
 
 /// The domain label attached by Nervix to every Prometheus exposition series.
 pub const PROMETHEUS_DOMAIN_LABEL: &str = "domain";
 /// The emitter label attached by Nervix to every Prometheus exposition series.
 pub const PROMETHEUS_EMITTER_LABEL: &str = "emitter";
+/// The bucket upper-bound label reserved by Prometheus on every histogram series.
+pub const PROMETHEUS_HISTOGRAM_BUCKET_LABEL: &str = "le";
 /// Label names reserved by Nervix on every exposition series.
 pub const PROMETHEUS_RESERVED_LABELS: &[&str] =
     &[PROMETHEUS_DOMAIN_LABEL, PROMETHEUS_EMITTER_LABEL];
@@ -93,11 +100,202 @@ external_names! {
     pub struct PrometheusLabelName => check_prometheus_label_name, label "prometheus_label_name", example "region";
 }
 
+/// Why a Prometheus histogram's `BUCKETS (...)` declaration is invalid.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PrometheusHistogramBucketsError {
+    #[error("Prometheus histogram BUCKETS must list at least one upper bound")]
+    Empty,
+    #[error(
+        "Prometheus histogram BUCKETS must not include explicit +Inf; Prometheus adds the +Inf \
+         bucket automatically"
+    )]
+    ExplicitPositiveInfinity,
+    #[error("Prometheus histogram bucket bound must be finite")]
+    NonFinite,
+    #[error(
+        "Prometheus histogram BUCKETS must be strictly increasing: {current} does not follow \
+         {previous}"
+    )]
+    NotStrictlyIncreasing { previous: String, current: String },
+}
+
+/// A validated, non-empty, strictly increasing sequence of finite histogram upper bounds.
+///
+/// Negative zero (`-0.0`) is normalized to `0.0` so equality, hashing, and canonical Plexus
+/// rendering agree with numerical order. Explicit `+Inf` is refused because Prometheus appends
+/// the `+Inf` bucket automatically.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(try_from = "Vec<f64>", into = "Vec<f64>")]
+pub struct PrometheusHistogramBuckets(
+    #[rkyv(with = ValidatedHistogramBuckets)] Vec<Float64Literal>,
+);
+
+impl PrometheusHistogramBuckets {
+    /// Validates and constructs explicit histogram upper bounds.
+    pub fn parse(bounds: Vec<f64>) -> error_stack::Result<Self, PrometheusHistogramBucketsError> {
+        Self::try_from(bounds).map_err(error_stack::Report::new)
+    }
+
+    /// Validates raw archived float literals, rejecting non-empty violations, non-finite values,
+    /// non-normalized `-0.0`, and non-increasing sequences.
+    fn validate_literals(
+        literals: &[Float64Literal],
+    ) -> Result<(), PrometheusHistogramBucketsError> {
+        if literals.is_empty() {
+            return Err(PrometheusHistogramBucketsError::Empty);
+        }
+        let mut previous: Option<f64> = None;
+        for literal in literals {
+            let value = literal.value();
+            if value.is_infinite() && value.is_sign_positive() {
+                return Err(PrometheusHistogramBucketsError::ExplicitPositiveInfinity);
+            }
+            if !value.is_finite() {
+                return Err(PrometheusHistogramBucketsError::NonFinite);
+            }
+            if value == 0.0 && value.is_sign_negative() {
+                return Err(PrometheusHistogramBucketsError::NonFinite);
+            }
+            if let Some(prev) = previous
+                && value <= prev
+            {
+                return Err(PrometheusHistogramBucketsError::NotStrictlyIncreasing {
+                    previous: prev.to_string(),
+                    current: value.to_string(),
+                });
+            }
+            previous = Some(value);
+        }
+        Ok(())
+    }
+
+    /// The number of declared finite upper bounds (always at least one).
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Always `false`: a validated bucket list contains at least one finite bound.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Iterates the declared finite upper bounds in strictly increasing order.
+    pub fn bounds(&self) -> impl ExactSizeIterator<Item = f64> + '_ {
+        self.0.iter().copied().map(Float64Literal::value)
+    }
+
+    /// Returns the finite upper bounds as a `Vec<f64>` for the Prometheus histogram options.
+    pub fn to_f64_vec(&self) -> Vec<f64> {
+        self.bounds().collect()
+    }
+
+    /// Renders the bounds inside `BUCKETS (...)` in canonical Plexus form.
+    pub fn to_canonical_plexus(&self) -> String {
+        self.bounds()
+            .map(|bound| bound.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+impl TryFrom<Vec<f64>> for PrometheusHistogramBuckets {
+    type Error = PrometheusHistogramBucketsError;
+
+    fn try_from(bounds: Vec<f64>) -> Result<Self, Self::Error> {
+        if bounds.is_empty() {
+            return Err(PrometheusHistogramBucketsError::Empty);
+        }
+        let mut normalized = Vec::with_capacity(bounds.len());
+        let mut previous: Option<f64> = None;
+        for raw in bounds {
+            if raw.is_infinite() && raw.is_sign_positive() {
+                return Err(PrometheusHistogramBucketsError::ExplicitPositiveInfinity);
+            }
+            if !raw.is_finite() {
+                return Err(PrometheusHistogramBucketsError::NonFinite);
+            }
+            let value = if raw == 0.0 { 0.0 } else { raw };
+            if let Some(prev) = previous
+                && value <= prev
+            {
+                return Err(PrometheusHistogramBucketsError::NotStrictlyIncreasing {
+                    previous: prev.to_string(),
+                    current: value.to_string(),
+                });
+            }
+            previous = Some(value);
+            normalized.push(Float64Literal::new(value));
+        }
+        Ok(Self(normalized))
+    }
+}
+
+impl From<PrometheusHistogramBuckets> for Vec<f64> {
+    fn from(buckets: PrometheusHistogramBuckets) -> Self {
+        buckets.to_f64_vec()
+    }
+}
+
+struct ValidatedHistogramBuckets;
+
+impl ArchiveWith<Vec<Float64Literal>> for ValidatedHistogramBuckets {
+    type Archived = Archived<Vec<Float64Literal>>;
+    type Resolver = <Vec<Float64Literal> as Archive>::Resolver;
+
+    fn resolve_with(
+        field: &Vec<Float64Literal>,
+        resolver: Self::Resolver,
+        out: Place<Self::Archived>,
+    ) {
+        field.resolve(resolver, out);
+    }
+}
+
+impl<S> SerializeWith<Vec<Float64Literal>, S> for ValidatedHistogramBuckets
+where
+    S: Fallible + ?Sized,
+    Vec<Float64Literal>: RkyvSerialize<S>,
+{
+    fn serialize_with(
+        field: &Vec<Float64Literal>,
+        serializer: &mut S,
+    ) -> Result<Self::Resolver, S::Error> {
+        RkyvSerialize::serialize(field, serializer)
+    }
+}
+
+impl<D> DeserializeWith<Archived<Vec<Float64Literal>>, Vec<Float64Literal>, D>
+    for ValidatedHistogramBuckets
+where
+    D: Fallible + ?Sized,
+    D::Error: Source,
+    Archived<Vec<Float64Literal>>: RkyvDeserialize<Vec<Float64Literal>, D>,
+{
+    fn deserialize_with(
+        field: &Archived<Vec<Float64Literal>>,
+        deserializer: &mut D,
+    ) -> Result<Vec<Float64Literal>, D::Error> {
+        let literals = field.deserialize(deserializer)?;
+        PrometheusHistogramBuckets::validate_literals(&literals).map_err(D::Error::new)?;
+        Ok(literals)
+    }
+}
+
 /// The metric family kind an exposition emitter exposes.
 #[derive(
     Debug,
     Clone,
-    Copy,
     PartialEq,
     Eq,
     Hash,
@@ -112,10 +310,11 @@ external_names! {
 pub enum PrometheusMetricKind {
     Counter,
     Gauge,
+    Histogram { buckets: PrometheusHistogramBuckets },
 }
 
-/// `METRIC '<name>' [HELP '<text>'] (COUNTER | GAUGE)`: the metric family an exposition emitter
-/// publishes.
+/// `METRIC '<name>' [HELP '<text>'] (COUNTER | GAUGE | HISTOGRAM BUCKETS (<bound>, …))`: the
+/// metric family an exposition emitter publishes.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -126,13 +325,23 @@ pub struct PrometheusExpositionMetric {
 }
 
 impl PrometheusExpositionMetric {
-    /// What follows `METRIC` in canonical Plexus: `'<name>' [HELP '<text>'] (COUNTER | GAUGE)`.
+    /// What follows `METRIC` in canonical Plexus:
+    /// `'<name>' [HELP '<text>'] (COUNTER | GAUGE | HISTOGRAM BUCKETS (<bound>, …))`.
     pub fn to_canonical_plexus(&self) -> String {
         let mut parts = vec![string_literal(self.name.as_str())];
         if let Some(help) = &self.help {
             parts.push(format!("HELP {}", string_literal(help)));
         }
-        parts.push(self.kind.as_ref().to_owned());
+        match &self.kind {
+            PrometheusMetricKind::Counter => parts.push("COUNTER".to_owned()),
+            PrometheusMetricKind::Gauge => parts.push("GAUGE".to_owned()),
+            PrometheusMetricKind::Histogram { buckets } => {
+                parts.push(format!(
+                    "HISTOGRAM BUCKETS ({})",
+                    buckets.to_canonical_plexus()
+                ));
+            }
+        }
         parts.join(" ")
     }
 }
@@ -146,7 +355,7 @@ const fn prometheus_exposition_values() -> &'static EmitterValuesDeclaration {
     }
 }
 
-/// `METRIC '<name>' [HELP '<text>'] (COUNTER | GAUGE)`.
+/// `METRIC '<name>' [HELP '<text>'] (COUNTER | GAUGE | HISTOGRAM BUCKETS (<bound>, …))`.
 const METRIC_OPTION: OptionDeclaration = OptionDeclaration {
     keywords: "METRIC",
     presence: OptionPresence::Required,
@@ -160,6 +369,12 @@ const METRIC_OPTION: OptionDeclaration = OptionDeclaration {
             name: "GAUGE",
             value: Some(OptionValue::Clause),
             example: "METRIC 'queue_depth' HELP 'Queue depth' GAUGE",
+        },
+        OptionChoice {
+            name: "HISTOGRAM",
+            value: Some(OptionValue::Clause),
+            example: "METRIC 'latency_seconds' HELP 'Request latency' HISTOGRAM BUCKETS (0.005, \
+                      0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)",
         },
     ]),
 };
@@ -184,11 +399,12 @@ const LABELS_OPTION: OptionDeclaration = OptionDeclaration {
     },
 };
 
-/// What a Prometheus exposition emitter holds and waits on: one bounded series table and no
-/// network waits or driver limits.
+/// What a Prometheus exposition emitter holds and waits on: one bounded series table (for
+/// histograms, `MAX SERIES × (buckets + 3)` samples) and no network waits or driver limits.
 const PROMETHEUS_EXPOSITION_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
-        holds: "the series held for exposition",
+        holds: "the series held for exposition (for histograms, MAX SERIES × (buckets + 3) \
+                samples)",
         bound: BufferBound::Bounded {
             capacity: BufferCapacity::Setting("MAX SERIES"),
             overflow: BufferOverflow::RejectNewSeries,
@@ -220,8 +436,8 @@ impl PrometheusExpositionPublishingMode {
     }
 }
 
-/// A `PROMETHEUS EXPOSITION EMITTER` publishing counter or gauge series onto a domain's
-/// `PROMETHEUS ENDPOINT`.
+/// A `PROMETHEUS EXPOSITION EMITTER` publishing counter, gauge, or histogram series onto a
+/// domain's `PROMETHEUS ENDPOINT`.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -290,7 +506,7 @@ impl EmitterEntityBody for PrometheusExpositionEmitter {
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum PrometheusExpositionEmitterChange {
-    /// `SET METRIC '<name>' [HELP '<text>'] (COUNTER | GAUGE)`.
+    /// `SET METRIC '<name>' [HELP '<text>'] (COUNTER | GAUGE | HISTOGRAM BUCKETS (<bound>, …))`.
     Metric(PrometheusExpositionMetric),
     /// `SET MAX SERIES <n>`.
     MaxSeries(NonZeroU64),
@@ -452,6 +668,79 @@ mod tests {
                 .expect_err("emitter label name is reserved")
                 .current_context(),
             &ExternalNameError::Reserved { name: "emitter" }
+        );
+    }
+
+    #[test]
+    fn histogram_buckets_enforce_non_empty_finite_strictly_increasing_without_inf() {
+        let valid = PrometheusHistogramBuckets::parse(vec![
+            0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+        ])
+        .expect("valid histogram buckets");
+        assert_eq!(valid.len(), 11);
+        assert!(!valid.is_empty());
+        assert_eq!(
+            valid.to_canonical_plexus(),
+            "0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10"
+        );
+
+        let negative_zero =
+            PrometheusHistogramBuckets::parse(vec![-1.5, -0.0, 2.5]).expect("normalizes -0.0");
+        let positive_zero =
+            PrometheusHistogramBuckets::parse(vec![-1.5, 0.0, 2.5]).expect("accepts 0.0");
+        assert_eq!(negative_zero, positive_zero);
+        assert_eq!(negative_zero.to_canonical_plexus(), "-1.5, 0, 2.5");
+
+        assert_eq!(
+            PrometheusHistogramBuckets::parse(vec![])
+                .expect_err("empty buckets refused")
+                .current_context(),
+            &PrometheusHistogramBucketsError::Empty
+        );
+        assert_eq!(
+            PrometheusHistogramBuckets::parse(vec![0.1, f64::INFINITY])
+                .expect_err("+Inf refused")
+                .current_context(),
+            &PrometheusHistogramBucketsError::ExplicitPositiveInfinity
+        );
+        assert_eq!(
+            PrometheusHistogramBuckets::parse(vec![f64::NEG_INFINITY, 1.0])
+                .expect_err("-Inf refused")
+                .current_context(),
+            &PrometheusHistogramBucketsError::NonFinite
+        );
+        assert_eq!(
+            PrometheusHistogramBuckets::parse(vec![0.1, f64::NAN])
+                .expect_err("NaN refused")
+                .current_context(),
+            &PrometheusHistogramBucketsError::NonFinite
+        );
+        assert_eq!(
+            PrometheusHistogramBuckets::parse(vec![1.0, 1.0])
+                .expect_err("duplicate bound refused")
+                .current_context(),
+            &PrometheusHistogramBucketsError::NotStrictlyIncreasing {
+                previous: "1".to_owned(),
+                current: "1".to_owned(),
+            }
+        );
+        assert_eq!(
+            PrometheusHistogramBuckets::parse(vec![-0.0, 0.0])
+                .expect_err("-0.0 followed by 0.0 refused")
+                .current_context(),
+            &PrometheusHistogramBucketsError::NotStrictlyIncreasing {
+                previous: "0".to_owned(),
+                current: "0".to_owned(),
+            }
+        );
+        assert_eq!(
+            PrometheusHistogramBuckets::parse(vec![2.0, 1.0])
+                .expect_err("decreasing bound refused")
+                .current_context(),
+            &PrometheusHistogramBucketsError::NotStrictlyIncreasing {
+                previous: "2".to_owned(),
+                current: "1".to_owned(),
+            }
         );
     }
 }

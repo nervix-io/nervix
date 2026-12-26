@@ -1,8 +1,9 @@
 //! Unit and Bolero model/reference checks for [`PrometheusExpositionEmitter`].
 //!
 //! Layer: test harness.
-//! - **Owns.** Deterministic tests and bounded Bolero reference checks of counter/gauge semantics,
-//!   per-row rejections, shared families, drop-guard unregistration, and `TextEncoder` output.
+//! - **Owns.** Deterministic tests and bounded Bolero reference checks of counter, gauge, and
+//!   histogram semantics, per-row rejections, shared families, drop-guard unregistration, and
+//!   `TextEncoder` output.
 //! - **Depends on.** The production `PrometheusExpositionEmitter`, Arrow arrays, `prometheus`, and
 //!   `bolero`.
 //! - **Must not know.** HTTP serving, graph planning, or runtime tasks.
@@ -19,8 +20,8 @@ use arrow_schema::{DataType, Field, Schema};
 use nervix_connector::{EmitterFinish, MappedEmitterCarrier, MappedEmitterRows};
 use nervix_connector_fake::FakeEmitterHost;
 use nervix_models::{
-    DomainName, EmitterName, PrometheusExpositionMetric, PrometheusLabelName, PrometheusMetricKind,
-    PrometheusMetricName, RejectedErrorClass, Timestamp,
+    DomainName, EmitterName, PrometheusExpositionMetric, PrometheusHistogramBuckets,
+    PrometheusLabelName, PrometheusMetricKind, PrometheusMetricName, RejectedErrorClass, Timestamp,
 };
 use nervix_primitives::{sync::StdArc, time::Instant};
 use prometheus::{Encoder as _, Registry, TextEncoder};
@@ -255,62 +256,471 @@ async fn gauge_omitted_help_and_non_finite_rejection_and_shared_family() {
     assert!(registry.gather().is_empty());
 }
 
+#[nervix_primitives::test]
+async fn histogram_observes_rows_exposes_cumulative_buckets_sum_count_and_enforces_limits() {
+    let registry = StdArc::new(Registry::new());
+    let buckets = PrometheusHistogramBuckets::parse(vec![
+        0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+    ])
+    .expect("valid histogram buckets");
+    let mut histogram = PrometheusExpositionEmitter::open_with_registry(
+        test_plan(
+            "latency",
+            "latency_seconds",
+            Some("Request latency in seconds"),
+            PrometheusMetricKind::Histogram {
+                buckets: buckets.clone(),
+            },
+            2,
+            &["region"],
+        ),
+        StdArc::clone(&registry),
+    )
+    .expect("histogram emitter opens");
+
+    assert!(registry.gather().is_empty());
+
+    let batch = int_batch(
+        vec![
+            Some(0),
+            Some(1),
+            Some(3),
+            Some(-2),
+            None,
+            Some(2),
+            Some(5),
+            Some(12),
+        ],
+        vec![
+            Some("us"),
+            Some("us"),
+            Some("us"),
+            Some("us"),
+            Some("us"),
+            None,
+            Some("eu"),
+            Some("apac"),
+        ],
+    );
+    let parts = publish_all(&mut histogram, &batch).await;
+    assert!(parts.infrastructure_error.is_none());
+    assert_eq!(parts.delivered.len(), 5);
+    assert_eq!(parts.rejected.len(), 3);
+    assert_eq!(
+        parts.rejected[0].error.class,
+        RejectedErrorClass::Validation
+    );
+    assert_eq!(
+        parts.rejected[1].error.class,
+        RejectedErrorClass::Validation
+    );
+    assert_eq!(parts.rejected[2].error.class, RejectedErrorClass::Limit);
+
+    let text = render_registry(&registry);
+    assert!(
+        text.contains("# HELP latency_seconds Request latency in seconds\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("# TYPE latency_seconds histogram\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "latency_seconds_bucket{domain=\"shop\",emitter=\"latency\",region=\"us\",le=\"0.005\"\
+             } 2\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "latency_seconds_bucket{domain=\"shop\",emitter=\"latency\",region=\"us\",le=\"1\"} \
+             3\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "latency_seconds_bucket{domain=\"shop\",emitter=\"latency\",region=\"us\",le=\"2.5\"} \
+             3\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "latency_seconds_bucket{domain=\"shop\",emitter=\"latency\",region=\"us\",le=\"5\"} \
+             4\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "latency_seconds_bucket{domain=\"shop\",emitter=\"latency\",region=\"us\",le=\"+Inf\"\
+             } 4\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("latency_seconds_sum{domain=\"shop\",emitter=\"latency\",region=\"us\"} 2\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "latency_seconds_count{domain=\"shop\",emitter=\"latency\",region=\"us\"} 4\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "latency_seconds_bucket{domain=\"shop\",emitter=\"latency\",region=\"eu\",le=\"2.5\"} \
+             0\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "latency_seconds_bucket{domain=\"shop\",emitter=\"latency\",region=\"eu\",le=\"5\"} \
+             1\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "latency_seconds_bucket{domain=\"shop\",emitter=\"latency\",region=\"eu\",le=\"+Inf\"\
+             } 1\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("latency_seconds_sum{domain=\"shop\",emitter=\"latency\",region=\"eu\"} 5\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "latency_seconds_count{domain=\"shop\",emitter=\"latency\",region=\"eu\"} 1\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("apac"), "{text}");
+
+    let float_observations = float_batch(
+        vec![
+            Some(0.25),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(12.5),
+        ],
+        vec![Some("eu"), Some("eu"), Some("eu"), Some("eu"), Some("eu")],
+    );
+    let float_parts = publish_all(&mut histogram, &float_observations).await;
+    assert_eq!(float_parts.delivered.len(), 2);
+    assert_eq!(float_parts.rejected.len(), 3);
+    assert!(
+        float_parts
+            .rejected
+            .iter()
+            .all(|entry| entry.error.class == RejectedErrorClass::Validation)
+    );
+
+    let after_float = render_registry(&registry);
+    assert!(
+        after_float.contains(
+            "latency_seconds_bucket{domain=\"shop\",emitter=\"latency\",region=\"eu\",le=\"0.25\"\
+             } 1\n"
+        ),
+        "{after_float}"
+    );
+    assert!(
+        after_float.contains(
+            "latency_seconds_bucket{domain=\"shop\",emitter=\"latency\",region=\"eu\",le=\"10\"} \
+             2\n"
+        ),
+        "{after_float}"
+    );
+    assert!(
+        after_float.contains(
+            "latency_seconds_bucket{domain=\"shop\",emitter=\"latency\",region=\"eu\",le=\"+Inf\"\
+             } 3\n"
+        ),
+        "{after_float}"
+    );
+    assert!(
+        after_float.contains(
+            "latency_seconds_sum{domain=\"shop\",emitter=\"latency\",region=\"eu\"} 17.75\n"
+        ),
+        "{after_float}"
+    );
+    assert!(
+        after_float.contains(
+            "latency_seconds_count{domain=\"shop\",emitter=\"latency\",region=\"eu\"} 3\n"
+        ),
+        "{after_float}"
+    );
+
+    drop(histogram);
+    assert!(registry.gather().is_empty());
+
+    // Reopening after drop must not hit AlreadyReg.
+    let reopened = PrometheusExpositionEmitter::open_with_registry(
+        test_plan(
+            "latency",
+            "latency_seconds",
+            Some("Request latency in seconds"),
+            PrometheusMetricKind::Histogram { buckets },
+            2,
+            &["region"],
+        ),
+        StdArc::clone(&registry),
+    )
+    .expect("reopen succeeds after drop-guard unregistration");
+    drop(reopened);
+}
+
+#[nervix_primitives::test]
+async fn histogram_shared_family_and_reserved_le_label_refusal() {
+    let registry = StdArc::new(Registry::new());
+    let buckets = PrometheusHistogramBuckets::parse(vec![0.1, 1.0, 5.0]).expect("valid buckets");
+
+    let reserved_err = PrometheusExpositionEmitter::open_with_registry(
+        test_plan(
+            "bad_hist",
+            "latency_seconds",
+            Some("Latency"),
+            PrometheusMetricKind::Histogram {
+                buckets: buckets.clone(),
+            },
+            4,
+            &["le"],
+        ),
+        StdArc::clone(&registry),
+    );
+    assert!(
+        reserved_err.is_err(),
+        "histogram plan with reserved 'le' label must be refused"
+    );
+
+    let mut h1 = PrometheusExpositionEmitter::open_with_registry(
+        test_plan(
+            "hist_west",
+            "latency_seconds",
+            Some("Latency"),
+            PrometheusMetricKind::Histogram {
+                buckets: buckets.clone(),
+            },
+            4,
+            &["region"],
+        ),
+        StdArc::clone(&registry),
+    )
+    .expect("first histogram opens");
+    let mut h2 = PrometheusExpositionEmitter::open_with_registry(
+        test_plan(
+            "hist_east",
+            "latency_seconds",
+            Some("Latency"),
+            PrometheusMetricKind::Histogram { buckets },
+            4,
+            &["region"],
+        ),
+        StdArc::clone(&registry),
+    )
+    .expect("second histogram sharing family opens");
+
+    let b1 = float_batch(vec![Some(0.05), Some(0.5)], vec![Some("us"), Some("us")]);
+    let b2 = float_batch(vec![Some(2.5)], vec![Some("eu")]);
+    assert_eq!(publish_all(&mut h1, &b1).await.delivered.len(), 2);
+    assert_eq!(publish_all(&mut h2, &b2).await.delivered.len(), 1);
+
+    let text = render_registry(&registry);
+    assert_eq!(
+        text.matches("# TYPE latency_seconds histogram\n").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "latency_seconds_sum{domain=\"shop\",emitter=\"hist_west\",region=\"us\"} 0.55\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "latency_seconds_sum{domain=\"shop\",emitter=\"hist_east\",region=\"eu\"} 2.5\n"
+        ),
+        "{text}"
+    );
+
+    h1.close().await.expect("close h1");
+    let after_h1 = render_registry(&registry);
+    assert!(!after_h1.contains("hist_west"), "{after_h1}");
+    assert!(after_h1.contains("hist_east"), "{after_h1}");
+    drop(h2);
+    assert!(registry.gather().is_empty());
+}
+
+#[derive(Debug, Clone)]
+enum ReferenceSeries {
+    UnsignedCounter(u64),
+    FloatCounter(f64),
+    Gauge(f64),
+    Histogram {
+        buckets: Vec<u64>,
+        sample_count: u64,
+        sample_sum: f64,
+    },
+}
+
+fn decode_float_row(raw: u8) -> Option<f64> {
+    match raw {
+        0 => None,
+        1 => Some(f64::NAN),
+        2 => Some(f64::INFINITY),
+        3 => Some(f64::NEG_INFINITY),
+        // Non-binary decimals exercise IEEE-754 summation order bit-exactness.
+        4 => Some(0.1),
+        5 => Some(0.2),
+        6 => Some(0.3),
+        7 => Some(-0.0),
+        other => Some((f64::from(other % 41) - 10.0) * 0.25),
+    }
+}
+
 /// Reference check over bounded generated rows: asserts the gathered `MetricFamily` equals the
-/// exact series and values computed by a deterministic reference model.
+/// exact series, cumulative histogram buckets, sample counts, and bit-exact float sums computed
+/// by a deterministic reference model in row order.
 fn check_exposition_matches_reference(bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
-    let is_counter = bytes[0] & 1 == 0;
-    let kind = if is_counter {
-        PrometheusMetricKind::Counter
-    } else {
-        PrometheusMetricKind::Gauge
+    let mode = bytes[0] % 3;
+    let max_series = u64::from((bytes[0] / 3) % 4) + 1;
+    let use_float_batch = (bytes[0] / 12) & 1 == 1;
+    let (kind, declared_bounds, row_bytes) = match mode {
+        0 => (PrometheusMetricKind::Counter, Vec::new(), &bytes[1..]),
+        1 => (PrometheusMetricKind::Gauge, Vec::new(), &bytes[1..]),
+        _ => {
+            if bytes.len() < 3 {
+                return;
+            }
+            let bucket_count = (usize::from(bytes[1]) % 5) + 1;
+            if bytes.len() < 2 + bucket_count {
+                return;
+            }
+            let mut bounds = Vec::with_capacity(bucket_count);
+            let mut current = -2.0 + f64::from(bytes[2] % 9) * 0.5;
+            bounds.push(if current == 0.0 { 0.0 } else { current });
+            for &step_byte in &bytes[3..2 + bucket_count] {
+                current += f64::from((step_byte % 16) + 1) * 0.25;
+                bounds.push(if current == 0.0 { 0.0 } else { current });
+            }
+            let buckets = PrometheusHistogramBuckets::parse(bounds.clone())
+                .assured("generated histogram bounds are finite and strictly increasing");
+            (
+                PrometheusMetricKind::Histogram { buckets },
+                bounds,
+                &bytes[2 + bucket_count..],
+            )
+        }
     };
-    let max_series = u64::from((bytes[0] >> 1) % 4) + 1;
+
     let labels_palette = ["a", "b", "c", "d", "e"];
-    let row_bytes = &bytes[1..];
     let row_count = (row_bytes.len() / 2).min(24);
-    let mut values = Vec::with_capacity(row_count);
+    let mut int_values = Vec::with_capacity(row_count);
+    let mut float_values = Vec::with_capacity(row_count);
     let mut regions = Vec::with_capacity(row_count);
-    let mut reference: BTreeMap<String, i64> = BTreeMap::new();
+    let mut reference: BTreeMap<String, ReferenceSeries> = BTreeMap::new();
     let mut expected_delivered = 0_usize;
     let mut expected_rejected = 0_usize;
 
     for chunk in row_bytes.as_chunks::<2>().0.iter().take(row_count) {
         let raw_val = chunk[0];
         let raw_lbl = chunk[1];
-        let val = if raw_val == 0 {
-            None
-        } else {
-            // Range -4..=10
-            Some(i64::from(raw_val % 15) - 4)
-        };
         let lbl = if raw_lbl == 0 {
             None
         } else {
             Some(labels_palette[usize::from(raw_lbl) % labels_palette.len()])
         };
-        values.push(val);
         regions.push(lbl);
 
-        let valid_value = match val {
-            None => false,
-            Some(v) if is_counter => v >= 0,
-            Some(_) => true,
+        let accepted_row = if use_float_batch {
+            let val = decode_float_row(raw_val);
+            float_values.push(val);
+            match (mode, val) {
+                (0, Some(v)) if v.is_finite() && v >= 0.0 => Some(RowValue::FloatCounter(v)),
+                (1, Some(v)) if v.is_finite() => Some(RowValue::Gauge(v)),
+                (2, Some(v)) if v.is_finite() => Some(RowValue::Histogram(v)),
+                _ => None,
+            }
+        } else {
+            let val = if raw_val == 0 {
+                None
+            } else {
+                Some(i64::from(raw_val % 15) - 4)
+            };
+            int_values.push(val);
+            match (mode, val) {
+                (0, Some(v)) => u64::try_from(v).ok().map(RowValue::UnsignedCounter),
+                (1, Some(v)) => Some(RowValue::Gauge(v.approx_into())),
+                (2, Some(v)) => Some(RowValue::Histogram(v.approx_into())),
+                _ => None,
+            }
         };
-        match (valid_value, val, lbl) {
-            (true, Some(v), Some(label)) => {
+
+        match (accepted_row, lbl) {
+            (Some(row_value), Some(label)) => {
                 let key = label.to_owned();
                 if let Some(entry) = reference.get_mut(&key) {
-                    if is_counter {
-                        *entry += v;
-                    } else {
-                        *entry = v;
+                    match (entry, row_value) {
+                        (
+                            ReferenceSeries::UnsignedCounter(sum),
+                            RowValue::UnsignedCounter(delta),
+                        ) => {
+                            *sum = sum.saturating_add(delta);
+                        }
+                        (ReferenceSeries::FloatCounter(sum), RowValue::FloatCounter(delta)) => {
+                            *sum += delta;
+                        }
+                        (ReferenceSeries::Gauge(current), RowValue::Gauge(v)) => {
+                            *current = v;
+                        }
+                        (
+                            ReferenceSeries::Histogram {
+                                buckets,
+                                sample_count,
+                                sample_sum,
+                            },
+                            RowValue::Histogram(v),
+                        ) => {
+                            for (count, bound) in buckets.iter_mut().zip(&declared_bounds) {
+                                if v <= *bound {
+                                    *count += 1;
+                                }
+                            }
+                            *sample_count += 1;
+                            *sample_sum += v;
+                        }
+                        _ => unreachable!("mode matches ReferenceSeries and RowValue"),
                     }
                     expected_delivered += 1;
                 } else if u64::try_from(reference.len()).unwrap_or(u64::MAX) < max_series {
-                    reference.insert(key, v);
+                    let initial = match row_value {
+                        RowValue::UnsignedCounter(delta) => ReferenceSeries::UnsignedCounter(delta),
+                        RowValue::FloatCounter(delta) => ReferenceSeries::FloatCounter(0.0 + delta),
+                        RowValue::Gauge(v) => ReferenceSeries::Gauge(v),
+                        RowValue::Histogram(v) => {
+                            let buckets = declared_bounds
+                                .iter()
+                                .map(|bound| u64::from(v <= *bound))
+                                .collect();
+                            ReferenceSeries::Histogram {
+                                buckets,
+                                sample_count: 1,
+                                sample_sum: 0.0 + v,
+                            }
+                        }
+                    };
+                    reference.insert(key, initial);
                     expected_delivered += 1;
                 } else {
                     expected_rejected += 1;
@@ -333,7 +743,11 @@ fn check_exposition_matches_reference(bytes: &[u8]) {
         StdArc::clone(&registry),
     )
     .expect("emitter opens");
-    let batch = int_batch(values, regions);
+    let batch = if use_float_batch {
+        float_batch(float_values, regions)
+    } else {
+        int_batch(int_values, regions)
+    };
     let selected: Vec<usize> = (0..batch.num_rows()).collect();
     let target_columns = vec!["value".to_owned(), "region".to_owned()];
     let rows = MappedEmitterRows {
@@ -359,27 +773,59 @@ fn check_exposition_matches_reference(bytes: &[u8]) {
         let family = &families[0];
         assert_eq!(family.name(), "prop_metric");
         assert_eq!(family.help(), "prop");
-        let mut observed = BTreeMap::new();
+        let expected_type = match mode {
+            0 => prometheus::proto::MetricType::COUNTER,
+            1 => prometheus::proto::MetricType::GAUGE,
+            _ => prometheus::proto::MetricType::HISTOGRAM,
+        };
+        assert_eq!(family.get_field_type(), expected_type);
+        assert_eq!(family.get_metric().len(), reference.len());
+
         for metric in family.get_metric() {
             let region = metric
                 .get_label()
                 .iter()
                 .find(|pair| pair.name() == "region")
                 .expect("region label")
-                .value()
-                .to_owned();
-            let observed_value = if is_counter {
-                metric.get_counter().value()
-            } else {
-                metric.get_gauge().value()
-            };
-            observed.insert(region, observed_value);
+                .value();
+            let expected = reference.get(region).expect("observed series in reference");
+            match expected {
+                ReferenceSeries::UnsignedCounter(sum) => {
+                    let expected_f64: f64 = (*sum).approx_into();
+                    assert_eq!(
+                        metric.get_counter().value().to_bits(),
+                        expected_f64.to_bits()
+                    );
+                }
+                ReferenceSeries::FloatCounter(sum) => {
+                    assert_eq!(metric.get_counter().value().to_bits(), sum.to_bits());
+                }
+                ReferenceSeries::Gauge(value) => {
+                    assert_eq!(metric.get_gauge().value().to_bits(), value.to_bits());
+                }
+                ReferenceSeries::Histogram {
+                    buckets,
+                    sample_count,
+                    sample_sum,
+                } => {
+                    let hist = metric.get_histogram();
+                    assert_eq!(hist.get_sample_count(), *sample_count);
+                    assert_eq!(hist.get_sample_sum().to_bits(), sample_sum.to_bits());
+                    assert_eq!(hist.get_bucket().len(), declared_bounds.len());
+                    for (actual_bucket, (expected_bound, expected_count)) in hist
+                        .get_bucket()
+                        .iter()
+                        .zip(declared_bounds.iter().zip(buckets))
+                    {
+                        assert_eq!(
+                            actual_bucket.upper_bound().to_bits(),
+                            expected_bound.to_bits()
+                        );
+                        assert_eq!(actual_bucket.cumulative_count(), *expected_count);
+                    }
+                }
+            }
         }
-        let expected: BTreeMap<String, f64> = reference
-            .into_iter()
-            .map(|(k, v)| (k, v.approx_into()))
-            .collect();
-        assert_eq!(observed, expected);
     }
 }
 

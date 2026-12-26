@@ -78,6 +78,7 @@ pub(super) struct EmitterDestinationDraft {
     pub(super) metric_description: Option<String>,
     pub(super) metric_help: Option<String>,
     pub(super) metric_kind: Option<MetricChoice>,
+    pub(super) metric_buckets: String,
     pub(super) metric_monotonic: Option<bool>,
     pub(super) metric_temporality: Option<vocabulary::OtelAggregationTemporality>,
     pub(super) max_series: String,
@@ -635,7 +636,26 @@ impl EmitterDestinationDraft {
         let metric_kind = match self.metric_kind {
             Some(MetricChoice::Counter) => vocabulary::PrometheusMetricKind::Counter,
             Some(MetricChoice::Gauge) => vocabulary::PrometheusMetricKind::Gauge,
-            Some(MetricChoice::Sum | MetricChoice::Histogram) => {
+            Some(MetricChoice::Histogram) => {
+                let mut bounds = Vec::new();
+                for part in self.metric_buckets.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        if self.metric_buckets.trim().is_empty() {
+                            break;
+                        }
+                        return Err(Report::new(EmitterDraftError::Invalid("metric buckets")));
+                    }
+                    let bound = trimmed
+                        .parse::<f64>()
+                        .map_err(|_| Report::new(EmitterDraftError::Invalid("metric buckets")))?;
+                    bounds.push(bound);
+                }
+                let buckets = vocabulary::PrometheusHistogramBuckets::parse(bounds)
+                    .change_context(EmitterDraftError::Invalid("metric buckets"))?;
+                vocabulary::PrometheusMetricKind::Histogram { buckets }
+            }
+            Some(MetricChoice::Sum) => {
                 return Err(Report::new(EmitterDraftError::Invalid("metric kind")));
             }
             None => return Err(Report::new(EmitterDraftError::Missing("metric kind"))),

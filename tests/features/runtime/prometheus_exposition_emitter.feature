@@ -1,4 +1,4 @@
-Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a Prometheus endpoint
+Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER, GAUGE, and HISTOGRAM families on a Prometheus endpoint
 
   @prometheus_exposition_emitter
   Scenario Outline: Counter and gauge series are served on the owning node and empty on non-owners on <cluster_size> nodes
@@ -361,5 +361,302 @@ Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a 
         METRIC 'multi_instance_total' COUNTER
         MAX SERIES 100
         VALUES { 'value' = input.count }
+        FLUSH IMMEDIATE;
+      """
+
+  @prometheus_exposition_emitter
+  Scenario Outline: Histogram families with explicit BUCKETS are served on the owning node and empty on non-owners on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA latency_event (
+        route STRING,
+        status STRING,
+        latency_ms I64
+      );
+      CREATE WIRE JSON SCHEMA latency_event_wire MODE STRICT (
+        route string,
+        status string,
+        latency_ms integer
+      );
+      CREATE WIRE JSON CODEC latency_event_codec
+        FROM WIRE SCHEMA latency_event_wire
+        TO SCHEMA latency_event;
+      CREATE RELAY latencies SCHEMA latency_event UNPARAMETRIZED;
+      CREATE VHOST edge prom-hist-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT latency_in ON edge PATH '/latencies';
+      CREATE PROMETHEUS ENDPOINT metrics_out ON edge PATH '/metrics';
+      CREATE HTTP ENDPOINT INGESTOR ingest_latencies
+        FROM latency_in MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE
+        DECODE USING latency_event_codec
+        TO latencies INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE PROMETHEUS EXPOSITION EMITTER request_latency
+        FROM latencies
+        TO metrics_out
+        METRIC 'request_latency_ms' HELP 'Request latency in ms' HISTOGRAM BUCKETS (10, 50, 100)
+        MAX SERIES 1000
+        VALUES { 'value' = input.latency_ms }
+        LABELS { 'route' = input.route, 'status' = input.status }
+        FLUSH IMMEDIATE
+        ON ANY ERROR LOG;
+      START;
+      """
+    When http payload is posted to host "prom-hist-{{test_id}}.example.com" path "/latencies"
+      """
+      {"route":"checkout","status":"ok","latency_ms":5}
+      """
+    And http payload is posted to host "prom-hist-{{test_id}}.example.com" path "/latencies"
+      """
+      {"route":"search","status":"ok","latency_ms":25}
+      """
+    And http payload is posted to host "prom-hist-{{test_id}}.example.com" path "/latencies"
+      """
+      {"route":"checkout","status":"ok","latency_ms":10}
+      """
+    And http payload is posted to host "prom-hist-{{test_id}}.example.com" path "/latencies"
+      """
+      {"route":"checkout","status":"ok","latency_ms":75}
+      """
+    And http payload is posted to host "prom-hist-{{test_id}}.example.com" path "/latencies"
+      """
+      {"route":"search","status":"ok","latency_ms":100}
+      """
+    And http payload is posted to host "prom-hist-{{test_id}}.example.com" path "/latencies"
+      """
+      {"route":"checkout","status":"ok","latency_ms":120}
+      """
+    Then within "15s" exactly one node serves Prometheus exposition lines for host "prom-hist-{{test_id}}.example.com" path "/metrics" and all other nodes serve empty exposition
+      """
+      # HELP request_latency_ms Request latency in ms
+      # TYPE request_latency_ms histogram
+      request_latency_ms_bucket{domain="{{domain}}",emitter="request_latency",route="checkout",status="ok",le="10"} 2
+      request_latency_ms_bucket{domain="{{domain}}",emitter="request_latency",route="checkout",status="ok",le="50"} 2
+      request_latency_ms_bucket{domain="{{domain}}",emitter="request_latency",route="checkout",status="ok",le="100"} 3
+      request_latency_ms_bucket{domain="{{domain}}",emitter="request_latency",route="checkout",status="ok",le="+Inf"} 4
+      request_latency_ms_sum{domain="{{domain}}",emitter="request_latency",route="checkout",status="ok"} 210
+      request_latency_ms_count{domain="{{domain}}",emitter="request_latency",route="checkout",status="ok"} 4
+      request_latency_ms_bucket{domain="{{domain}}",emitter="request_latency",route="search",status="ok",le="10"} 0
+      request_latency_ms_bucket{domain="{{domain}}",emitter="request_latency",route="search",status="ok",le="50"} 1
+      request_latency_ms_bucket{domain="{{domain}}",emitter="request_latency",route="search",status="ok",le="100"} 2
+      request_latency_ms_bucket{domain="{{domain}}",emitter="request_latency",route="search",status="ok",le="+Inf"} 2
+      request_latency_ms_sum{domain="{{domain}}",emitter="request_latency",route="search",status="ok"} 125
+      request_latency_ms_count{domain="{{domain}}",emitter="request_latency",route="search",status="ok"} 2
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @prometheus_exposition_emitter
+  Scenario Outline: Two histogram emitters in one domain share a Prometheus metric family on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA duration_event (
+        route STRING,
+        seconds F64
+      );
+      CREATE WIRE JSON SCHEMA duration_event_wire MODE STRICT (
+        route string,
+        seconds number
+      );
+      CREATE WIRE JSON CODEC duration_event_codec
+        FROM WIRE SCHEMA duration_event_wire
+        TO SCHEMA duration_event;
+      CREATE RELAY web_durations SCHEMA duration_event UNPARAMETRIZED;
+      CREATE RELAY api_durations SCHEMA duration_event UNPARAMETRIZED;
+      CREATE VHOST edge prom-hist-shared-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT web_in ON edge PATH '/web';
+      CREATE HTTP ENDPOINT api_in ON edge PATH '/api';
+      CREATE PROMETHEUS ENDPOINT metrics_out ON edge PATH '/metrics';
+      CREATE HTTP ENDPOINT INGESTOR ingest_web
+        FROM web_in MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE
+        DECODE USING duration_event_codec
+        TO web_durations INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR ingest_api
+        FROM api_in MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE
+        DECODE USING duration_event_codec
+        TO api_durations INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE PROMETHEUS EXPOSITION EMITTER latency_web
+        FROM web_durations
+        TO metrics_out
+        METRIC 'latency_seconds' HELP 'Request duration' HISTOGRAM BUCKETS (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
+        MAX SERIES 100
+        VALUES { 'value' = input.seconds }
+        LABELS { 'route' = input.route }
+        FLUSH IMMEDIATE
+        ON ANY ERROR LOG;
+      CREATE PROMETHEUS EXPOSITION EMITTER latency_api
+        FROM api_durations
+        TO metrics_out
+        METRIC 'latency_seconds' HELP 'Request duration' HISTOGRAM BUCKETS (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
+        MAX SERIES 100
+        VALUES { 'value' = input.seconds }
+        LABELS { 'route' = input.route }
+        FLUSH IMMEDIATE
+        ON ANY ERROR LOG;
+      START;
+      """
+    When http payload is posted to host "prom-hist-shared-{{test_id}}.example.com" path "/web"
+      """
+      {"route":"home","seconds":0.02}
+      """
+    And http payload is posted to host "prom-hist-shared-{{test_id}}.example.com" path "/api"
+      """
+      {"route":"orders","seconds":1.5}
+      """
+    Then within "15s" the Prometheus exposition across all nodes for host "prom-hist-shared-{{test_id}}.example.com" path "/metrics" serves each series on one owning node
+      """
+      # HELP latency_seconds Request duration
+      # TYPE latency_seconds histogram
+      latency_seconds_bucket{domain="{{domain}}",emitter="latency_web",route="home",le="0.01"} 0
+      latency_seconds_bucket{domain="{{domain}}",emitter="latency_web",route="home",le="0.025"} 1
+      latency_seconds_bucket{domain="{{domain}}",emitter="latency_web",route="home",le="+Inf"} 1
+      latency_seconds_sum{domain="{{domain}}",emitter="latency_web",route="home"} 0.02
+      latency_seconds_count{domain="{{domain}}",emitter="latency_web",route="home"} 1
+      latency_seconds_bucket{domain="{{domain}}",emitter="latency_api",route="orders",le="1"} 0
+      latency_seconds_bucket{domain="{{domain}}",emitter="latency_api",route="orders",le="2.5"} 1
+      latency_seconds_bucket{domain="{{domain}}",emitter="latency_api",route="orders",le="+Inf"} 1
+      latency_seconds_sum{domain="{{domain}}",emitter="latency_api",route="orders"} 1.5
+      latency_seconds_count{domain="{{domain}}",emitter="latency_api",route="orders"} 1
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @prometheus_exposition_emitter
+  Scenario: Invalid Prometheus histogram bucket and family declarations are refused at CREATE
+    Given a 1 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA latency_event (
+        route STRING,
+        seconds F64
+      );
+      CREATE RELAY latencies SCHEMA latency_event UNPARAMETRIZED;
+      CREATE VHOST edge prom-hist-invalid-{{test_id}}.example.com;
+      CREATE PROMETHEUS ENDPOINT metrics_out ON edge PATH '/metrics';
+      CREATE PROMETHEUS EXPOSITION EMITTER latency_a
+        FROM latencies
+        TO metrics_out
+        METRIC 'latency_seconds' HELP 'Request latency' HISTOGRAM BUCKETS (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
+        MAX SERIES 100
+        VALUES { 'value' = input.seconds }
+        LABELS { 'route' = input.route }
+        FLUSH IMMEDIATE
+        ON ANY ERROR LOG;
+      """
+    When these Plexus statements fail with "BUCKETS"
+      """
+      CREATE PROMETHEUS EXPOSITION EMITTER missing_buckets
+        FROM latencies
+        TO metrics_out
+        METRIC 'missing_buckets_seconds' HISTOGRAM
+        MAX SERIES 100
+        VALUES { 'value' = input.seconds }
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus statements fail with "BUCKETS"
+      """
+      CREATE PROMETHEUS EXPOSITION EMITTER counter_with_buckets
+        FROM latencies
+        TO metrics_out
+        METRIC 'counter_with_buckets_total' COUNTER BUCKETS (1, 5)
+        MAX SERIES 100
+        VALUES { 'value' = input.seconds }
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus statements fail with "BUCKETS"
+      """
+      CREATE PROMETHEUS EXPOSITION EMITTER gauge_with_buckets
+        FROM latencies
+        TO metrics_out
+        METRIC 'gauge_with_buckets' GAUGE BUCKETS (1, 5)
+        MAX SERIES 100
+        VALUES { 'value' = input.seconds }
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus statements fail with "bucket"
+      """
+      CREATE PROMETHEUS EXPOSITION EMITTER empty_buckets
+        FROM latencies
+        TO metrics_out
+        METRIC 'empty_buckets_seconds' HISTOGRAM BUCKETS ()
+        MAX SERIES 100
+        VALUES { 'value' = input.seconds }
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus statements fail with "increasing"
+      """
+      CREATE PROMETHEUS EXPOSITION EMITTER decreasing_buckets
+        FROM latencies
+        TO metrics_out
+        METRIC 'decreasing_buckets_seconds' HISTOGRAM BUCKETS (1, 0.5)
+        MAX SERIES 100
+        VALUES { 'value' = input.seconds }
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus statements fail with "increasing"
+      """
+      CREATE PROMETHEUS EXPOSITION EMITTER duplicate_buckets
+        FROM latencies
+        TO metrics_out
+        METRIC 'duplicate_buckets_seconds' HISTOGRAM BUCKETS (1, 1)
+        MAX SERIES 100
+        VALUES { 'value' = input.seconds }
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus statements fail with "finite"
+      """
+      CREATE PROMETHEUS EXPOSITION EMITTER non_finite_buckets
+        FROM latencies
+        TO metrics_out
+        METRIC 'non_finite_buckets_seconds' HISTOGRAM BUCKETS (0.1, 1e309)
+        MAX SERIES 100
+        VALUES { 'value' = input.seconds }
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus statements fail with "+Inf"
+      """
+      CREATE PROMETHEUS EXPOSITION EMITTER explicit_inf_buckets
+        FROM latencies
+        TO metrics_out
+        METRIC 'explicit_inf_buckets_seconds' HISTOGRAM BUCKETS (0.1, +Inf)
+        MAX SERIES 100
+        VALUES { 'value' = input.seconds }
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus statements fail with "latency_seconds"
+      """
+      CREATE PROMETHEUS EXPOSITION EMITTER mismatched_buckets
+        FROM latencies
+        TO metrics_out
+        METRIC 'latency_seconds' HELP 'Request latency' HISTOGRAM BUCKETS (0.1, 1, 10)
+        MAX SERIES 100
+        VALUES { 'value' = input.seconds }
+        LABELS { 'route' = input.route }
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus statements fail with "le"
+      """
+      CREATE PROMETHEUS EXPOSITION EMITTER reserved_le_label
+        FROM latencies
+        TO metrics_out
+        METRIC 'reserved_le_seconds' HISTOGRAM BUCKETS (0.1, 1)
+        MAX SERIES 100
+        VALUES { 'value' = input.seconds }
+        LABELS { 'le' = input.route }
         FLUSH IMMEDIATE;
       """

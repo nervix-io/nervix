@@ -270,6 +270,10 @@ impl Materializer {
             // never match the second time, and the arms refuse it.
             return Ok(Materialized::verbatim(&(404 + occurrence).to_string()));
         }
+        if label == "prometheus_histogram_bucket" {
+            // Each bucket upper bound in BUCKETS (...) must be strictly greater than the last.
+            return Ok(Materialized::verbatim(&(occurrence + 1).to_string()));
+        }
         if let Some(filler) = self.literals.get(label) {
             return Ok(Materialized::verbatim(filler));
         }
