@@ -592,6 +592,7 @@ checks = [
   "runtime::relay_boundary::shuttle_tests::shuttle_emitter_instances_receive_only_their_partitions_while_a_sibling_moves",
   "runtime::relay_boundary::shuttle_tests::shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged",
   "runtime::relay_boundary::shuttle_tests::shuttle_routed_batches_racing_the_replacement_of_their_reader_reach_one_of_the_two_once",
+  "runtime::relay_boundary::shuttle_tests::shuttle_unplaced_and_replaced_consumer_races_owner_fanout",
   "runtime::relay_channel::shuttle_tests::shuttle_a_hold_of_a_relay_and_one_of_its_state_each_free_only_their_own_waiters",
   "runtime::relay_channel::shuttle_tests::shuttle_a_released_departure_racing_a_delivery_accounts_each_share_once",
   "runtime::relay_channel::shuttle_tests::shuttle_canceled_dispatch_returns_its_permit_to_the_gate_fence",

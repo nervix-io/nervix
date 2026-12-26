@@ -873,6 +873,13 @@ never holds the save open:
   emitter took them, which it does when the domain ends with this node.
 - **Rows a reorderer holds until their release time, and records a correlator holds until their
   partner arrives.**
+- **Relay batches held because a consumer has no assigned node.** When an internal reconfiguration
+  (such as cordoned or stopping nodes) leaves a consumer of a relay unplaced, the relay owner holds
+  its batches under backpressure rather than confirming delivery. During a node save or domain
+  `STOP`, those batches count as held (`relay_batches`) so the save finishes without hanging and a
+  cancelled `STOP` keeps them intact; when teardown ends the relay owner, their acknowledgements
+  fail with `ConsumerUnplaced` so sources with external acknowledgements keep their positions and
+  redeliver them after restart.
 - **Outstanding force-flush obligations.** They are the mechanism of the save, not work waiting
   inside it.
 
@@ -1790,9 +1797,9 @@ acted, ending the stop, or recording its report) is proposed again once its caus
 a quorum confirms the leader's lease again, the log has room again, the stop's record changes, or
 leadership moves, which retires the owner and leaves the stop to the next leader's. The
 drain has no time limit: the domain drain timeout bounds neither it nor the publish attempts on the
-wire it waits for. Work that cannot move on, held by a `REQUIRED WAIT`, an emitter's retry, or a
-reorderer or correlator until its time or its partner, never holds it open, and the rows a window
-retains are state rather than held work. During a stop, an emitter that a generation finds waiting
+wire it waits for. Work that cannot move on, held by a `REQUIRED WAIT`, an emitter's retry, an unplaced relay
+consumer, or a reorderer or correlator until its time or its partner, never holds it open, and the
+rows a window retains are state rather than held work. During a stop, an emitter that a generation finds waiting
 for a retry completes the generation at once, and one whose publish fails during a generation hands
 the records to its retry schedule rather than retrying inline. The retry's start announces that its
 records became held work, so the node's question reads the domain again. Only then does the owner commit the

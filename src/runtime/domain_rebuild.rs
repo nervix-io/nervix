@@ -850,6 +850,8 @@ impl Runtime {
         // seeds a freshly built domain and re-points the relays of an incrementally moved node.
         let remote_runtime_consumers =
             Self::remote_runtime_consumers_for_revision(&revision, local_node_id);
+        let unplaced_runtime_consumers =
+            Self::unplaced_runtime_consumers_for_revision(&revision, local_node_id);
         for (relay, builder) in relay_builders.iter_mut() {
             builder.remote_runtime_consumers = remote_runtime_consumers
                 .get(relay)
@@ -899,6 +901,12 @@ impl Runtime {
                 None => RelayOwnerRoutes::default(),
             };
             services.replace_owner_routes(routes.at_revision(revision.runtime_revision));
+            services.replace_unplaced_runtime_consumers(
+                unplaced_runtime_consumers
+                    .get(relay)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
         }
         let mut relay_owner_tasks = BTreeMap::new();
         for node in revision.nodes.values() {
