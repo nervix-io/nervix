@@ -556,6 +556,15 @@ impl ProcessorBranchInput {
         );
         drop(work);
     }
+
+    /// Sends the batch back for `reason`: its source hears that nothing took it, and sends it again.
+    fn return_to_source(self, reason: &'static str) {
+        let Self { batch, work, .. } = self;
+        for ack in batch.acks.iter() {
+            ack.no_ack(reason);
+        }
+        drop(work);
+    }
 }
 
 pub(super) struct ProcessorBranchRunIdentity {
@@ -712,8 +721,9 @@ pub(in crate::runtime) struct ProcessorRuntimeContext {
     /// they stop.
     pub(super) course: watch::Receiver<UnitCourse>,
     /// What the unit's handle told it of its end and of its state. The unit reads it where it
-    /// cannot take a command, while a batch in its hands waits for the owner of its partition, and
-    /// before each batch. A branch reads it before each save of its WASM guest.
+    /// cannot take a command, while a batch in its hands waits for the owner of its partition, while
+    /// input waits for a WASM state reset, and before each batch. A branch reads it before each save
+    /// of its WASM guest.
     pub(super) tenure: watch::Receiver<UnitTenure>,
 }
 
@@ -739,6 +749,21 @@ impl ProcessorRuntimeContext {
             domain,
             course,
             tenure,
+        }
+    }
+
+    /// Whether the unit ends, and has to hold nothing by then. A drop asks that of no unit: it
+    /// destroys the unit with all it holds.
+    fn has_to_empty(&self) -> bool {
+        UnitTenure::ends(&self.tenure) && UnitCourse::current(&self.course) != UnitCourse::Dropped
+    }
+
+    /// Returns once the unit [has to empty](Self::has_to_empty). A dropped unit never has to, and
+    /// takes the command that destroys it instead.
+    async fn until_it_has_to_empty(&self) {
+        UnitTenure::until_it_ends(&self.tenure).await;
+        if UnitCourse::current(&self.course) == UnitCourse::Dropped {
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -829,104 +854,9 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
 mod branch_question;
 mod lifecycle_offers;
 mod node_runtime;
+mod reset_backlog;
 use branch_question::BatchBranch;
 pub(super) use node_runtime::run_processor_node_runtime;
-
-/// An event the unit took that waits for what came before it.
-enum WaitingEvent {
-    /// An event of the unit's relays or commands, with the quiesce work recorded for it.
-    Relay {
-        event: RelayInteractionEvent<ProcessorNodeCommand>,
-        work: Option<NodeQuiesceWorkGuard>,
-    },
-    /// A batch for one branch, offered again from the unit's reset fence on.
-    Input(ProcessorBranchInput),
-    /// Input a claim or a retired transition released, in the order it was parked.
-    Inputs(VecDeque<ProcessorBranchInput>),
-    /// A command, offered again as it arrived.
-    Command(ProcessorNodeCommand),
-}
-
-impl WaitingEvent {
-    /// Whether the event goes on beside a key's first branch that waits to be built: a due
-    /// maintenance wake, a force-flush the supervisor never takes part in, or an offered key.
-    fn goes_beside_a_build(&self) -> bool {
-        match self {
-            Self::Relay {
-                event: RelayInteractionEvent::Wake | RelayInteractionEvent::ForceFlush(_),
-                ..
-            }
-            // An offer that comes during a build is declined, which changes nothing.
-            | Self::Relay {
-                event:
-                    RelayInteractionEvent::Command(ProcessorNodeCommand::PartitionOffer(_)),
-                ..
-            } => true,
-            Self::Relay { .. } | Self::Input(_) | Self::Inputs(_) | Self::Command(_) => false,
-        }
-    }
-}
-
-/// The event that waits, and how many steps and builds had ended when it began to wait.
-struct ParkedEvent {
-    at: u64,
-    event: WaitingEvent,
-}
-
-/// What a processor unit's supervisor woke for.
-enum UnitEvent {
-    /// A read of the unit, or nothing once every reader handle has gone.
-    Read(Option<ProcessorUnitRead>),
-    /// A step ended, or the runtime ended its task as it shut down.
-    Step(Option<StepDone>),
-    /// A key's first branch build ended, or the runtime ended it as it shut down. Boxed, since a
-    /// prepared branch is far larger than an event.
-    Built(Option<Box<NewBranchBuild>>),
-    /// The unit's relays or commands delivered an event.
-    Relay(Result<RelayInteractionWork<ProcessorNodeCommand>, RelayInteractionFailure>),
-    /// The event that waited, offered again once the unit has made progress since.
-    Resumed(WaitingEvent),
-    /// A restore attempt no longer waits for capacity, or a maintenance deadline passed while the
-    /// unit took no events.
-    Progressed,
-    /// The parametrizer partition published a new branch lifetime table.
-    BranchTable,
-    /// The waiting input asks its partition's owner again: the move that kept the owner from
-    /// recording it may have ended, or the unit was told to end or to stop.
-    AskAgain,
-    /// The save of the unit's lifecycle that its installed claims wait for ended, or the runtime
-    /// ended its task as it shut down.
-    LifecycleSaved(Option<LifecycleSaveEnd>),
-}
-
-async fn until_branch_table_change(receiver: &mut Option<watch::Receiver<u64>>) {
-    match receiver {
-        Some(receiver) => {
-            if receiver.changed().await.is_err() {
-                // A replaced schedule also replaces this view; the unit's stop owns teardown.
-                std::future::pending::<()>().await;
-            }
-        }
-        None => std::future::pending::<()>().await,
-    }
-}
-
-/// How a processor unit ends once no step runs and no event waits.
-enum UnitEnding {
-    /// Its relays stopped, or its domain's clock did: its branches stop with it.
-    Stopped,
-    /// An ownership handoff moves its branches to its successor.
-    Handoff(oneshot::Sender<Vec<ProcessorBranchHandoff>>),
-    /// The drop that destroys the processor releases what the unit holds as done.
-    Discard(oneshot::Sender<entity_drop::DiscardedWorkCounts>),
-}
-
-/// What the supervisor handles once an event no longer follows a build.
-enum UnitItem {
-    Input(ProcessorBranchInput),
-    Inputs(VecDeque<ProcessorBranchInput>),
-    Command(ProcessorNodeCommand),
-}
 
 /// What one turn of a branch task's loop does with the messages its processor parked.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1747,10 +1677,10 @@ impl FirstBatch {
 
     /// Refuse the batch, so that its source sends it again.
     fn refuse(self, reason: &'static str) {
-        for ack in self.batch.acks.iter() {
-            ack.no_ack(reason);
-        }
-        drop(self.work);
+        let Self {
+            relay, batch, work, ..
+        } = self;
+        ProcessorBranchInput { relay, batch, work }.return_to_source(reason);
     }
 }
 
@@ -2668,9 +2598,9 @@ async fn send_owed_results(
 
 /// Takes up the input still queued for a branch whose loop ended in `stop_mode`. A drop releases
 /// each batch as done and counts it in what the drop reports, and ends the activity report it still
-/// owes. A handoff or an eviction runs each batch once its partition owner has recorded its report,
-/// and refuses it when the owner removed or replaced the branch. A branch whose unit ends runs it
-/// without waiting for the owner, as the unit's own end asks the owner nothing
+/// owes. A handoff, an eviction or a reset runs each batch once its partition owner has recorded
+/// its report, and refuses it when the owner removed or replaced the branch. A branch whose unit
+/// ends runs it without waiting for the owner, as the unit's own end asks the owner nothing
 /// ([`deliver_processor_node_input_at_unit_end`]): a domain's teardown takes the execution that
 /// names the owner off the node first, so the report could never be answered. Either way the branch
 /// finishes with nothing accepted left in its channel.
@@ -2884,7 +2814,8 @@ pub(super) async fn handoff_all_processor_branches(
                 continue;
             }
             // A unit hands its branches over once no step runs, so a changing slot remains only
-            // when the runtime ended its step's task as it shut down, and the branch with it.
+            // when the runtime ended its step's task as it shut down, and the branch with it, or
+            // while a WASM state reset is prepared, which hands over the branches it stopped.
             ProcessorBranchSlot::Changing => continue,
         };
         let handoff = hand_off_processor_branch(

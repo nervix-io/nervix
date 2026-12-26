@@ -240,6 +240,7 @@ async fn forced_recovery_resets_an_inferencer_branch_without_surviving_tensors_t
             move |_charge, cancellation| {
                 crate::inferencer_state_snapshot::Snapshot::decode(
                     staged.payload,
+                    staged.lsm,
                     limit,
                     cancellation,
                 )
