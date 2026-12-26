@@ -105,7 +105,7 @@ fn a_run_gossip_lost_keeps_its_interest_while_its_probes_find_it_present() {
             "the subscriber's node is silent for less than the interval: {answers:?}"
         );
         assert!(
-            publication.live_runs.load().is_empty(),
+            publication.live_runs.load().names(&BTreeMap::new()),
             "the published process identities stay those gossip calls live"
         );
     }

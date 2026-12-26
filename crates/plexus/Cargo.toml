@@ -23,7 +23,6 @@ meticulous = { workspace = true }
 nervix-approx-into = { workspace = true }
 nervix-models = { workspace = true }
 nonzero_ext = { workspace = true }
-sorted-vec = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 ubyte = { workspace = true }

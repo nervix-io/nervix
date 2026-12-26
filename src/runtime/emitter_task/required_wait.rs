@@ -105,15 +105,25 @@ impl EmitterTaskLoop<'_> {
                 .await
             }
             RequiredWaitResolution::Failed { error, error_acks } => {
-                self.batch_context
-                    .runtime
-                    .handle_internal_processor_error_for_acks(
-                        self.batch_context.domain,
-                        ModelKind::Emitter,
-                        self.batch_context.emitter,
-                        error_acks.iter(),
-                        &error,
-                    );
+                if self.context.cut_report.keeps_failures() {
+                    self.context
+                        .cut_report
+                        .count_kept_failures(error_acks.len().arch_into());
+                    let reason = format!("{error}");
+                    for ack in &error_acks {
+                        ack.no_ack(reason.clone());
+                    }
+                } else {
+                    self.batch_context
+                        .runtime
+                        .handle_internal_processor_error_for_acks(
+                            self.batch_context.domain,
+                            ModelKind::Emitter,
+                            self.batch_context.emitter,
+                            error_acks.iter(),
+                            &error,
+                        );
+                }
                 None
             }
             RequiredWaitResolution::Waiting
@@ -135,6 +145,9 @@ impl EmitterTaskLoop<'_> {
             }
             if self.context.cut_report.is_asked() {
                 return Some(EmitterEnding::Teardown);
+            }
+            if self.context.cut_report.keeps_failures() {
+                return None;
             }
             let handles = MaterializedDomainHandles {
                 routing: &mut *self.batch_context.routing,
@@ -177,15 +190,25 @@ impl EmitterTaskLoop<'_> {
                     }
                 }
                 RequiredWaitResolution::Failed { error, error_acks } => {
-                    self.batch_context
-                        .runtime
-                        .handle_internal_processor_error_for_acks(
-                            self.batch_context.domain,
-                            ModelKind::Emitter,
-                            self.batch_context.emitter,
-                            error_acks.iter(),
-                            &error,
-                        );
+                    if self.context.cut_report.keeps_failures() {
+                        self.context
+                            .cut_report
+                            .count_kept_failures(error_acks.len().arch_into());
+                        let reason = format!("{error}");
+                        for ack in &error_acks {
+                            ack.no_ack(reason.clone());
+                        }
+                    } else {
+                        self.batch_context
+                            .runtime
+                            .handle_internal_processor_error_for_acks(
+                                self.batch_context.domain,
+                                ModelKind::Emitter,
+                                self.batch_context.emitter,
+                                error_acks.iter(),
+                                &error,
+                            );
+                    }
                 }
                 RequiredWaitResolution::Finished => {}
                 RequiredWaitResolution::Waiting | RequiredWaitResolution::Empty => break,

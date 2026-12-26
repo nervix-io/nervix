@@ -139,7 +139,10 @@ ownership. State the target contract and name any contradiction and the layer it
   Prohibit ad hoc word parsers and duplicate statement-local grammar.
 - Define keywords and type literals as shared case-insensitive tokens. Original spelling may
   survive for diagnostics. Prohibit undeclared words and grammar-local string matches.
-  Compose multi-word logical keywords as single parsing and completion units.
+  Compose multi-word logical keywords as single parsing and completion units. Exception: names
+  Nervix defines inside option blocks (`CONFIG`, `PROPERTIES`, closed `VALUES`) are still
+  declared tokens, but match and complete in lower case only, in their exact declared spelling;
+  other letter cases are syntax errors at the word.
 - Use underscore grammar labels (`field_name`, `string_literal`) and space-separated,
   human-readable completion labels for composed keyword phrases.
 - Compose each `CREATE` head from shared tokens and vocabulary as one kind phrase that selects
@@ -1358,11 +1361,19 @@ apply throughout the transition.
   to resend, count as delivered or fail its messages. Report and count each outcome. Never guess
   what the receiver kept or let a host, connector or fixed rule override the declared policy.
 - Keep all accepted records through planned and routine operations (alteration, move, drain,
-  rebalance, handoff, pause, quiesce, repartition, reconciliation retry, orderly restart) and
-  healthy-cluster conditions (closed gate, full queue or buffer, held CPU permits, owner or
-  channel replacement, slow consumer or peer). Wait, hold or apply backpressure. Never negatively
-  acknowledge, drop, fail, return for resending or divert accepted work to an error route to make
-  progress. Hold only as much and as long as the change needs.
+  cordon, rebalance, handoff, pause, quiesce, repartition, reconciliation retry, orderly restart)
+  and healthy-cluster or internal-reconfiguration conditions (closed gate, full queue or buffer,
+  held CPU permits, owner or channel replacement, slow consumer or peer, temporarily unplaced
+  downstream consumer). Wait, hold or apply backpressure until placement or readiness is restored.
+  Never negatively acknowledge, drop, fail, falsely confirm, return for resending or divert
+  accepted work to an error route to make progress. Hold only as much and as long as the change
+  needs.
+- Internal planned behavior and internal reconfiguration never cause data loss. The only
+  acceptable cause of data loss is a failure outside Nervix's scope, such as a physical server
+  crash. Whenever internal reconfiguration leaves a required downstream part unplaced or
+  temporarily unavailable, pause the data path through backpressure and resume automatically once
+  everything is placed; never propose or implement refusing or dropping records as a substitute for
+  pausing.
 - Repair apparent deadlocks by reordering closes, drains and handoffs. Resending duplicates
   work for consumers that already took it, and a `MODE NO ACK` source loses it.
 - Transient refusal or loss of accepted work is a defect regardless of its comments, docs, tests

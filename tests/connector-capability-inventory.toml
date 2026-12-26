@@ -2867,3 +2867,10 @@ entity = "PROMETHEUS EXPOSITION EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/prometheus_exposition_emitter.feature", scenario = "Counter and gauge series are served on the owning node and empty on non-owners on <cluster_size> nodes" },
 ]
+
+[[capability]]
+capability = "METRIC HISTOGRAM"
+entity = "PROMETHEUS EXPOSITION EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/prometheus_exposition_emitter.feature", scenario = "Histogram families with explicit BUCKETS are served on the owning node and empty on non-owners on <cluster_size> nodes" },
+]

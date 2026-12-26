@@ -218,6 +218,8 @@ pub(crate) enum ConnectorDeclarationIssue {
     EmptyPrometheusHelp,
     #[error("invalid Prometheus label name '{key}'")]
     InvalidPrometheusLabelName { key: String },
+    #[error("Prometheus histogram label name '{key}' is reserved for bucket upper bounds")]
+    ReservedPrometheusHistogramLabel { key: String },
     #[error("{} VALUES key {key:?} contains a NUL byte", ConnectorKind::MongoDb)]
     MongoDbFieldName { key: String },
     #[error(

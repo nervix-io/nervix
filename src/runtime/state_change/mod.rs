@@ -17,6 +17,7 @@
 
 pub(in crate::runtime) mod branch;
 mod counters;
+mod inferencer;
 mod judge;
 mod keys;
 pub(in crate::runtime) mod lookup;
@@ -31,8 +32,9 @@ use std::future::Future;
 
 use arrow_schema::FieldRef;
 use nervix_models::{
-    BranchKeyFingerprint, DeduplicatorName, DomainName, DomainNodeRef, DomainNodeUnitRef,
-    ModelKind, NodeRef, NodeUnitRef, ParametrizerName, RelayName, Unit,
+    BranchKeyPosition, DeduplicatorName, DomainName, DomainNodeRef, DomainNodeUnitRef,
+    InferencerName, ModelKind, NodeRef, NodeUnitRef, ParametrizerName, RelayName,
+    ResolvedParametrization, Unit,
 };
 use nervix_primitives::sync::{
     Arc, CancellationToken, DropGuard, Mutex, MutexGuard, StdArc, mpsc, watch,
@@ -46,6 +48,7 @@ pub(crate) use self::{
     record_update::RecordUpdate,
 };
 use self::{
+    inferencer::InferencerStateChange,
     judge::{Judgement, RowsToJudge},
     keys::KeysChange,
     moves::VisitedKeys,
@@ -53,13 +56,16 @@ use self::{
     records::RelayRecordsChange,
 };
 use super::{
-    BranchKey, ProcessorUnitRead, RelayUnitRef, Runtime, UnitRestore,
+    BranchKeyOrder, ProcessorUnitRead, RelayProcessorOperationTemplate, RelayUnitRef, Runtime,
+    UnitRestore,
     entity_gate::{NodeQuiesceCounters, NodeQuiesceWorkGuard, OwnershipHandoffFreezeWatch},
     materialized_partition_moves::RelayStateCommand,
     parametrizer_partition::BranchTableView,
     partition_claims::UnitPartitionTransition,
     partition_holdings::UnitHoldings,
+    state_table_read::StateTableSeek,
 };
+use crate::registry::InferencerStatePlan;
 
 /// A unit's one place for a page of changes, for as long as the unit's task runs.
 ///
@@ -127,6 +133,11 @@ pub(crate) enum ChangedTable {
         fields: usize,
         change: RecordChange,
     },
+    /// The carried state record each branch of a stateful inferencer keeps.
+    InferencerState {
+        inferencer: InferencerName,
+        change: RecordChange,
+    },
 }
 
 /// What becomes of the records a statement selects.
@@ -146,6 +157,9 @@ impl ChangedTable {
                 NodeRef::new(ModelKind::Deduplicator, deduplicator)
             }
             Self::RelayRecord { relay, .. } => NodeRef::new(ModelKind::Relay, relay),
+            Self::InferencerState { inferencer, .. } => {
+                NodeRef::new(ModelKind::Inferencer, inferencer)
+            }
         }
     }
 }
@@ -155,8 +169,8 @@ pub(crate) enum SelectedRows {
     Every,
     Where {
         condition: UnitCondition,
-        /// The one branch the condition can hold for, when it fixes every field of the branch key.
-        branch: Option<BranchKey>,
+        /// Where in the branch key order the condition can hold.
+        seek: Box<StateTableSeek>,
     },
 }
 
@@ -168,10 +182,10 @@ impl SelectedRows {
         }
     }
 
-    fn branch(&self) -> Option<&BranchKey> {
+    fn seek(&self) -> Option<&StateTableSeek> {
         match self {
             Self::Every => None,
-            Self::Where { branch, .. } => branch.as_ref(),
+            Self::Where { seek, .. } => Some(seek.as_ref()),
         }
     }
 }
@@ -187,6 +201,8 @@ pub(crate) struct StateChangeUnit {
     /// The parametrizer whose partition decides the unit's branches, or nothing for a graph node
     /// that runs unparametrized.
     parametrizer: Option<ParametrizerName>,
+    /// The order of the parametrizer's branch keys, or nothing for an unparametrized graph node.
+    order: Option<BranchKeyOrder>,
     /// The unit's part in a transition of that parametrizer between partition counts, which the
     /// state of a key may not have followed yet.
     transition: Option<UnitPartitionTransition>,
@@ -211,6 +227,13 @@ enum StateOwner {
         fields: usize,
         change: RecordChange,
     },
+    /// The supervisor of a stateful inferencer's unit, whose branch tasks keep carried tensors.
+    Inferencer {
+        reads: mpsc::Sender<ProcessorUnitRead>,
+        restore: watch::Receiver<UnitRestore>,
+        plan: InferencerStatePlan,
+        change: RecordChange,
+    },
 }
 
 impl StateOwner {
@@ -218,7 +241,9 @@ impl StateOwner {
     /// never does.
     async fn restored(&self) {
         let mut restore = match self {
-            Self::Deduplicator { restore, .. } => restore.clone(),
+            Self::Deduplicator { restore, .. } | Self::Inferencer { restore, .. } => {
+                restore.clone()
+            }
             // The unit of a relay has its rows before its task runs.
             Self::Relay { .. } => return,
         };
@@ -249,11 +274,22 @@ impl Runtime {
         parametrizer: Option<&ParametrizerName>,
     ) -> Option<StateChangeUnit> {
         let node = table.node();
-        let (owner, turn, transition) = {
+        let (owner, turn, transition, order) = {
             let execution = self.inner.executions.get(domain)?;
-            let transition = match execution.revision.nodes.get(&node) {
+            let scheduled = execution.revision.nodes.get(&node);
+            let transition = match scheduled {
                 Some(node) => UnitPartitionTransition::of(node, unit),
                 None => None,
+            };
+            let order = match scheduled.and_then(|node| node.resolved_parametrization.as_ref()) {
+                Some(ResolvedParametrization::Parametrized { schema, .. }) => {
+                    Some(BranchKeyOrder::of(&schema.fields))
+                }
+                Some(
+                    ResolvedParametrization::Unparametrized
+                    | ResolvedParametrization::AwaitingTopology { .. },
+                )
+                | None => None,
             };
             match table {
                 ChangedTable::DeduplicatorKeys { key, .. } => {
@@ -265,7 +301,7 @@ impl Runtime {
                         restore: task.restore.clone(),
                         key: key.clone(),
                     };
-                    (owner, task.change_turn.clone(), transition)
+                    (owner, task.change_turn.clone(), transition, order)
                 }
                 ChangedTable::RelayRecord {
                     relay,
@@ -280,7 +316,27 @@ impl Runtime {
                         fields: *fields,
                         change: change.clone(),
                     };
-                    (owner, task.change_turn.clone(), transition)
+                    (owner, task.change_turn.clone(), transition, order)
+                }
+                ChangedTable::InferencerState { change, .. } => {
+                    let unit_ref = NodeUnitRef::new(node.clone(), unit);
+                    let task = execution.node_tasks.get(&unit_ref)?;
+                    let routing = self.domain_routing(domain)?.load_full();
+                    let installed = routing.processor_plans.get(&unit_ref)?;
+                    let template = installed.template.processors.get(&node.identifier)?;
+                    let RelayProcessorOperationTemplate::Inferencer {
+                        state: Some(plan), ..
+                    } = &template.operation
+                    else {
+                        return None;
+                    };
+                    let owner = StateOwner::Inferencer {
+                        reads: task.reads.clone(),
+                        restore: task.restore.clone(),
+                        plan: plan.clone(),
+                        change: change.clone(),
+                    };
+                    (owner, task.change_turn.clone(), transition, order)
                 }
             }
         };
@@ -292,6 +348,7 @@ impl Runtime {
         Some(StateChangeUnit {
             runtime: self.clone(),
             parametrizer: parametrizer.cloned(),
+            order,
             transition,
             owner,
             freeze: OwnershipHandoffFreezeWatch::for_unit(self, entity_unit.clone()),
@@ -339,11 +396,11 @@ impl StateChangeUnit {
     pub(crate) async fn change_placed_page(
         &self,
         rows: &SelectedRows,
-        range: KeyRange,
+        range: &KeyRange,
         visits: &Arc<RangeVisits>,
         stop: &CancellationToken,
     ) -> ChangedPage {
-        let mut page = ChangePage::empty(range.after);
+        let mut page = ChangePage::empty(range.after.clone());
         let cut = self
             .work_through(rows, range, visits, &mut page, stop)
             .await
@@ -354,7 +411,7 @@ impl StateChangeUnit {
     async fn work_through(
         &self,
         rows: &SelectedRows,
-        range: KeyRange,
+        range: &KeyRange,
         visits: &Arc<RangeVisits>,
         page: &mut ChangePage,
         stop: &CancellationToken,
@@ -363,7 +420,7 @@ impl StateChangeUnit {
         *page = match &self.parametrizer {
             Some(parametrizer) => {
                 let tables = self.tables(parametrizer, stop).await?;
-                ChangePage::of_tables(&tables, range, rows.branch()).await
+                ChangePage::of_tables(&tables, range, rows.seek()).await
             }
             None => ChangePage::of_execution(),
         };
@@ -372,15 +429,15 @@ impl StateChangeUnit {
     }
 
     /// Changes `rows` in the next page of the keys the unit holds outside their partition, the ones
-    /// that follow `after` by fingerprint, and says what became of each. `stop` ends the page as it
+    /// that follow `after` in key order, and says what became of each. `stop` ends the page as it
     /// ends [`Self::change_placed_page`].
     pub(crate) async fn change_misplaced_page(
         &self,
         rows: &SelectedRows,
-        after: Option<BranchKeyFingerprint>,
+        after: Option<&BranchKeyPosition>,
         stop: &CancellationToken,
     ) -> VisitedPage {
-        let Some(transition) = &self.transition else {
+        let (Some(transition), Some(order)) = (&self.transition, &self.order) else {
             return VisitedPage::unvisited(NextVisit::Finished);
         };
         let _turn = match self.take_turn(stop).await {
@@ -392,7 +449,7 @@ impl StateChangeUnit {
             Ok(None) => return VisitedPage::unvisited(NextVisit::Finished),
             Err(cut) => return VisitedPage::cut(cut),
         };
-        let mut page = ChangePage::of_holdings(&holdings, after, rows.branch());
+        let mut page = ChangePage::of_holdings(&holdings, order, after, rows.seek()).await;
         let cut = self
             .change_branches(rows, VisitedKeys::Misplaced, &mut page, stop)
             .await
@@ -447,6 +504,24 @@ impl StateChangeUnit {
                     visited,
                     commands,
                     fields: *fields,
+                    condition,
+                    change,
+                    stop,
+                }
+                .change(page)
+                .await
+            }
+            StateOwner::Inferencer {
+                reads,
+                plan,
+                change,
+                ..
+            } => {
+                InferencerStateChange {
+                    unit: self,
+                    visited,
+                    reads,
+                    plan,
                     condition,
                     change,
                     stop,

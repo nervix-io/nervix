@@ -31,10 +31,10 @@ Feature: MQTT publications carry the envelope the statement prepares
         QOS <qos> MODE <mode> RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING notification_codec
         RETAIN PROPERTIES {
-          'content_type' = 'application/json',
-          'message_expiry' = (CAST::< U32 >(600)),
-          'response_topic' = 'responses/{{test_id}}',
-          'correlation_data' = hex_decode('00ff10')
+          content_type = 'application/json',
+          message_expiry = (CAST::< U32 >(600)),
+          response_topic = 'responses/{{test_id}}',
+          correlation_data = hex_decode('00ff10')
         }
         INHERIT ALL
         INVOKE write_header('trace', 'first'), write_header('trace', 'second')
@@ -49,10 +49,10 @@ Feature: MQTT publications carry the envelope the statement prepares
     Given MQTT 5 topic "mqtt_properties_out_{{test_id}}" is observed with its complete envelope
     Then the MQTT 5 observer receives the complete publication with retain true
     And SHOW CREATE EMITTER on the leader node renders these clauses
-      | emitter             | clause                              |
-      | notification_output | RETAIN                              |
-      | notification_output | 'content_type' = 'application/json' |
-      | notification_output | 'response_topic' = 'responses/      |
+      | emitter             | clause                            |
+      | notification_output | RETAIN                            |
+      | notification_output | content_type = 'application/json' |
+      | notification_output | response_topic = 'responses/      |
     And within "30s" DESCRIBE EMITTER "notification_output" on the leader node contains
       """
       RETAIN
@@ -88,7 +88,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         FROM notifications TO mqtt_output TOPIC 'mqtt_properties_out_{{test_id}}'
         QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING notification_codec
-        PROPERTIES {'<property>' = <value>}
+        PROPERTIES {<property> = <value>}
         INHERIT ALL FLUSH IMMEDIATE;
       """
 
@@ -133,10 +133,10 @@ Feature: MQTT publications carry the envelope the statement prepares
         QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING notification_codec
         RETAIN PROPERTIES {
-          'content_type' = 'application/json',
-          'message_expiry' = (CAST::< U32 >(600)),
-          'response_topic' = 'responses/{{test_id}}',
-          'correlation_data' = hex_decode('00ff10')
+          content_type = 'application/json',
+          message_expiry = (CAST::< U32 >(600)),
+          response_topic = 'responses/{{test_id}}',
+          correlation_data = hex_decode('00ff10')
         }
         INHERIT ALL
         INVOKE write_header('trace', 'first'), write_header('trace', 'second')
@@ -188,7 +188,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING notification_codec
         PROPERTIES {
-          'content_type' = IF input.user_id = 41 THEN repeat('x', 1024) ELSE 'application/json' END
+          content_type = IF input.user_id = 41 THEN repeat('x', 1024) ELSE 'application/json' END
         }
         INHERIT ALL FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejections

@@ -829,6 +829,8 @@ impl Runtime {
         let left_out = dropped.iter().cloned().collect::<HashSet<_>>();
         let remaining =
             Self::remote_runtime_consumers_leaving_out(installed, local_node_id, &left_out);
+        let remaining_unplaced =
+            Self::unplaced_runtime_consumers_leaving_out(installed, local_node_id, &left_out);
         let Some(execution) = self.inner.executions.get(domain) else {
             return;
         };
@@ -838,6 +840,11 @@ impl Runtime {
                 None => Vec::new(),
             };
             services.withdraw_dropped_remote_runtime_consumers(relay_remaining);
+            let relay_unplaced = match remaining_unplaced.get(relay) {
+                Some(unplaced) => unplaced.clone(),
+                None => UnplacedRuntimeConsumers::default(),
+            };
+            services.withdraw_dropped_unplaced_runtime_consumers(relay_unplaced);
         }
     }
 }

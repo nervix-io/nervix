@@ -142,6 +142,8 @@ pub(in crate::runtime) use preparation::{
     PreparedForcedRuntimeStateRecovery, PreparedRuntimeStateSnapshot,
 };
 pub(in crate::runtime) use published_branch_state::PublishedBranchState;
+use renewed_offers::{NamedReplicas, RenewedOffers};
+pub(in crate::runtime) use replica_acknowledgement::ReplicaAcknowledgementGates;
 use replica_acknowledgement::replica_told_to_stop;
 use replica_branch_checkpoints::{BranchStep, Held, ReplicaBranchCheckpoints, StepOutcome};
 use replica_catch_up::{CatchUpRound, RemoteStateOwner, StateOwner};
@@ -1516,6 +1518,9 @@ impl Runtime {
                 self.inner
                     .prepared_forced_runtime_state_recoveries
                     .remove_if(&key, |_, current| current.recovery.matches(&recovery));
+                self.inner
+                    .replica_acknowledgement_gates
+                    .installed(&recovery);
                 return Ok(());
             };
             checkpoints
@@ -1548,6 +1553,9 @@ impl Runtime {
                 }
             }
         };
+        self.inner
+            .replica_acknowledgement_gates
+            .installed(&recovery);
         self.remove_runtime_state_for_unit(&key);
         // The activation selected every recovered copy as this node's checkpoint of the
         // placement it is published under; what follows records them for the unit starting here.
@@ -2849,6 +2857,7 @@ mod lifecycle;
 mod lifecycle_saves;
 mod owner_requests;
 mod rehearsal;
+mod renewed_offers;
 mod replica_acknowledgement;
 mod replica_branch_checkpoints;
 mod replica_catch_up;
@@ -2890,6 +2899,9 @@ mod held_rows_handoff_tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod relay_writer_tests;
+
+#[cfg(test)]
+mod replica_and_owner_fixtures;
 
 #[cfg(all(test, not(feature = "loom")))]
 mod schedule_installation_tests;

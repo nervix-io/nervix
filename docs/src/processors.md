@@ -1167,11 +1167,13 @@ state places no requirement on processor key equality or ordering.
 `INITIALIZE { <field> = <value>, ... }` is the complete record a fresh branch starts from. It sets
 every field of the schema exactly once; an unknown, repeated or missing field is refused. `ZEROS`
 fills a field with zeros at its declared type and shape. Any other value is a constant expression
-of the field's exact non-null type, such as `[CAST::<F32>(1), CAST::<F32>(10)]` for
-`ARRAY<F32, 2>` or `CAST::<F32>(1)` for `F32`. It uses deterministic functions, reads no row, branch, materialized value,
-model result, previous state or other field, and performs no side effects. An uncast
-floating-point literal is `F64`, so cast each element to `F32`. Nervix validates the whole record
-before storing the inferencer and prepares it once per revision, shared by every fresh branch.
+checked against the field's declared non-null type, following the same numeric literal typing rule
+as route `SET` and `UPDATE ... STATE`: unadorned numeric literals take the declared `F32` element
+type, so `[1.0, 10.0]` fills `ARRAY<F32, 2>` and `1.0` fills `F32` without a `CAST`, and explicit
+`CAST::<F32>(...)` continues to work. It uses deterministic functions, reads no row, branch,
+materialized value, model result, previous state or other field, and performs no side effects.
+Nervix validates the whole record before storing the inferencer and prepares it once per revision,
+shared by every fresh branch.
 
 `INPUTS` hands a field to the model with `'<port>' <tensor type> = state.<field>`. The binding is
 the whole value of that model input, with no function, cast or arithmetic, and the VM never
@@ -1411,6 +1413,39 @@ CREATE INFERENCER drift_detector
   `TTL` eviction, `REBIND RESOURCE` to another version, or `ALTER SCHEMA detector_state` starts
   branches fresh from `INITIALIZE`.
 
+### Delete And Update Carried Inference State
+
+```plexus
+DELETE INFERENCER running STATE state WHERE branch.tenant = 'acme';
+
+UPDATE INFERENCER running STATE state
+  SET total = [0.0, 0.0]
+  WHERE branch.tenant = 'acme';
+```
+
+`DELETE INFERENCER <name> STATE state [WHERE <condition>] [CANCEL AFTER <duration>];` removes each
+selected branch's carried record and publishes that empty state. The branch's next accepted message
+starts from the inferencer's `INITIALIZE` record, exactly as for a fresh branch, while every other
+branch keeps its carried record. There is no separate reset statement: deleting a branch's carried
+record is the reset.
+
+`UPDATE INFERENCER <name> STATE state SET <field> = <expression>[, ...] [WHERE <condition>]
+[CANCEL AFTER <duration>];` replaces the named state fields in place on each selected branch while
+keeping any unnamed field intact. Each expression reads `state.<field>`, `branch.<field>` (on a
+parametrized inferencer) and constants, may use deterministic scalar and list functions, and must
+produce the field's exact declared `F32` or fixed-size `ARRAY<F32, ...>` type and shape with
+exact `F32` bits preserved. Unadorned numeric literals take the declared `F32` element type, and
+explicit `CAST::<F32>(...)` also works. This `SET` is an operator edit compiled by the VM, distinct
+from `SAVE` in `CREATE INFERENCER`.
+
+Both statements run between two model calls of each branch on the [shared state-change
+path](state-inspection.md#changing-state), publish the changed record as the branch's next
+generation for snapshots, replicas, restarts and planned moves, and leave the normal model-call
+handoff untouched when no statement runs. `header` stays read-only, and an inferencer without
+`STATE SCHEMA` has no `state` table and is refused before anything happens. Sensitivity follows
+route rules: a `WHERE` condition may test sensitive fields, returned values stay redacted as `SHOW`
+redacts them, and writing a sensitive value into a non-sensitive field requires `leak_sensitive(...)`.
+
 ## WASM processor
 
 WASM routes are also set-only and execute only when the guest returns actual output data:
@@ -1539,6 +1574,13 @@ Use `FOR UNPARAMETRIZED` only for an unparametrized processor. Use `FOR ALL BRAN
 schema exactly. A selected branch must already be active; the command does not create one.
 The selected branch loses its previous guest computation state and starts from the guest's initial
 state. Sibling branches keep their state and continue processing.
+
+Records that the processor's relays had accepted before the command wait for it. They run after it,
+once and in order, on the fresh state. `FOR ALL BRANCHES` also covers a branch that is just moving to
+another partition because the partition count changed. `FOR BRANCH KEY` is refused while its branch
+moves; repeat it once the branch has arrived. [WASM State And
+Recovery](wasm-state.md#input-during-a-reset) describes both, and what happens to records when a reset
+stops halfway.
 
 The normal client and CLI command path returns success only after the new generation is committed
 and every fresh guest has started, with its first state saved in its owner's memory. It waits for no

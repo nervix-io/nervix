@@ -1,4 +1,4 @@
-# Streams And State
+# Relays And State
 
 `RELAY` declares a named, schedulable runtime node between producers and consumers. A relay has
 one primary owner for each partition its parametrizer declares. A relay with one partition or
@@ -12,7 +12,7 @@ CREATE IF NOT EXISTS RELAY notifications
   CAPACITY 1;
 ```
 
-## Streams, Branch Keys, And Branches
+## Relays, Branch Keys, And Branches
 
 A relay carries records along the path formed by the graph nodes that share a parametrizer.
 A branch of that path has one key, such as a tenant and user pair. A parametrized relay's owner
@@ -107,8 +107,16 @@ branch's batches to the owner of that partition. An owner accepts a batch from a
 a partition it owns, and only when the key it decodes lands in that partition. Each partition owner
 fans its batches out to the relay's runtime consumers of that partition and to every session
 subscription of the relay, so a whole-relay consumer and a subscription receive every partition. One key's records pass through one partition
-owner, which keeps their order; records of different keys in different partitions are not ordered
-with each other. Processors and generators that use the parametrizer run one unit per partition, each reading
+owner, which keeps their order across normal delivery and planned moves (`DRAIN NODE`, `RELOCATE`,
+placement changes and graceful node shutdown): a reader's server assigns each routed batch a turn at
+the reader's queue before confirming receipt to the relay owner, and grants queue places in turn
+order, so a moved relay's new owner cannot overtake a batch the former owner already confirmed even
+when the reader's queue is full and the planned move does not wait on that reader. Records of
+different keys in different partitions are not ordered with each other. Failover and forced recovery
+are cluster disruptions rather than drained handoffs: any batch the former owner had already
+confirmed on the reader's server keeps its earlier turn, but an unconfirmed batch still in flight
+from the former owner or retried by an acknowledging source after the loss can arrive out of order
+relative to records sent by the new owner until the former owner stops delivering. Processors and generators that use the parametrizer run one unit per partition, each reading
 its own partition (see [Processors](processors.md#partitioned-processing)). An emitter reads every
 partition of its input relays unless it declares [instances](emitters.md#emitter-instances): then
 each partition owner delivers that partition only to the instance that serves it.

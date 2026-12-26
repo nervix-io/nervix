@@ -296,6 +296,30 @@ impl DomainSchedule {
         }
     }
 
+    /// Whether a record can wait in one unit of `node` until another unit of it has taken over what
+    /// `node` keeps for the record's key.
+    ///
+    /// That happens only while the partition count of its parametrizer changes and an external topic
+    /// decides, before or after the change, which partition a key belongs to. Older records of a key
+    /// then still arrive in the partition the key has left, and each waits there until the key's
+    /// state has gone to the new one. With a declared count on both sides every record of a key goes
+    /// to one partition.
+    pub fn units_wait_for_moved_keys(&self, node: &ScheduledNode) -> bool {
+        if !node.keeps_state_per_key() {
+            return false;
+        }
+        let Some(parametrizer) = node.partition_parametrizer() else {
+            return false;
+        };
+        let Some(epoch) = self.partition_epochs.get(parametrizer) else {
+            return false;
+        };
+        let Some(transition) = &epoch.transition else {
+            return false;
+        };
+        epoch.partitions.is_inherited() || transition.previous.is_inherited()
+    }
+
     /// The `M` named `identifier` this schedule holds, when it holds one.
     ///
     /// Every entry is keyed by the kind of the configuration it carries, so an entry found under

@@ -236,6 +236,33 @@ impl EmitterRetrySchedule {
         }
     }
 
+    /// The wake the emitter asks for while a stop or node save rests retrying emitters: only the
+    /// acknowledgement keepalive beat, never the retry deadline itself.
+    pub(super) fn keepalive_wake(&self) -> RuntimeWake {
+        match self.ack_alive_at {
+            Some(ack_alive_at) => RuntimeWake::never().with_physical(ack_alive_at),
+            None => RuntimeWake::never(),
+        }
+    }
+
+    /// Sends the held acknowledgement keepalive when due while the emitter rests, re-arming the
+    /// next keepalive beat independently of `retry_at` so a past retry deadline never causes a
+    /// busy wake loop and remains intact if the stop is called off or returns to releasing.
+    pub(super) fn keep_alive_if_due(&mut self) {
+        let physical_time = PhysicalDeadlineCapability::operational();
+        if self
+            .ack_alive_at
+            .is_some_and(|ack_alive_at| physical_time.is_reached(ack_alive_at))
+        {
+            self.acks.keep_alive();
+            self.ack_alive_at = Some(
+                physical_time
+                    .after(self.timing.ack_alive_interval())
+                    .assured(ACK_ALIVE_BEAT_FITS),
+            );
+        }
+    }
+
     pub(super) fn retry_is_due(&mut self) -> bool {
         let Some(retry_at) = self.retry_at else {
             return true;

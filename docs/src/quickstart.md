@@ -12,9 +12,9 @@ into a parametrized graph with conditional routing and structured error handling
   and starting the Kafka and Redis containers the tutorial talks to
 - [Your First Pipeline: Kafka To Redis](./quickstart-first-pipeline.md): read JSON orders from a
   Kafka topic and publish them to a Redis Pub/Sub channel
-- [Conditional Routing](./quickstart-conditional-routing.md): split the stream with a junction,
+- [Conditional Routing](./quickstart-conditional-routing.md): route records with a junction,
   route filters, and computed fields
-- [Parametrized Processing](./quickstart-parametrized-processing.md): partition the stream per
+- [Parametrized Processing](./quickstart-parametrized-processing.md): parametrize the graph per
   customer and deduplicate independently inside each branch
 - [Error Routes](./quickstart-error-routes.md): capture failing records as structured errors on a
   dead-letter relay
@@ -26,10 +26,10 @@ into a parametrized graph with conditional routing and structured error handling
   definitions
 - [User-Defined Functions](./quickstart-udfs.md): package expression logic as a reusable compiled
   Roto function
-- [Window Aggregates](./quickstart-windows.md): summarize the stream with per-customer sliding
+- [Window Aggregates](./quickstart-windows.md): summarize records with per-customer sliding
   windows
 - [Generators](./quickstart-generators.md): emit periodic records from materialized relay state
-- [Correlators](./quickstart-correlators.md): join orders with payments across two streams
+- [Correlators](./quickstart-correlators.md): join orders with payments across two relays
 - [Altering A Running Graph](./quickstart-altering.md): change routing logic and evolve schemas
   without tearing anything down
 - [Paced Domains](./quickstart-paced-domains.md): replay timestamped history on an accelerated
