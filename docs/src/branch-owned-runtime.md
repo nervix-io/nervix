@@ -34,6 +34,19 @@ brings it the table, or else the owner's next regular look at its partition.
 [Parametrizer Partition Decisions](interconnect.md#parametrizer-partition-decisions) describes how
 the news travels.
 
+An entry-point route (an ingestor or reingestor route feeding a parametrized relay) subscribes once
+to the parametrizer's node-local change feed across all of that parametrizer's partitions, rather
+than to a single partition service. Every partition service of the parametrizer announces branch
+removals and drains, whole-table installs, and service replacements on that shared feed. The route
+therefore releases ended branches across any partition count, declared or inherited, across any
+ingestor or reingestor execution unit or instance count, and across partition owner failovers,
+planned moves, and partition epoch changes. A route that starts from a handed-over branch snapshot
+subscribes before restoring and skips any branch already absent from its partition's installed
+table (or replaced by a newer incarnation); if a partition's table has not arrived yet, the route
+retains the branch conservatively until the table arrives and then reconciles. Both
+`nervix_entrypoint_branches` on `/metrics` and `DESCRIBE INGESTOR` / `DESCRIBE REINGESTOR` report
+how many branches each entry-point route currently holds.
+
 A node can't always tell that it missed something. A server that was paused, for example, does not
 know that it stood still. If the branch `beta` began meanwhile, and the server then takes over a
 window that holds rows of `beta`, its own table doesn't name `beta`. So a unit that restored

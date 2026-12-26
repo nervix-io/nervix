@@ -36,6 +36,7 @@ fn a_node_shows_the_table_it_owns_without_a_removal_that_is_not_durable() {
         tenant_order(),
         1,
         Default::default(),
+        Arc::default(),
     );
     let mut changes = service.changes();
     let mut guard = service

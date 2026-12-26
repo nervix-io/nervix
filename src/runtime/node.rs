@@ -105,6 +105,14 @@ pub(in crate::runtime) struct RuntimeInner {
         Arc<parametrizer_partition::ParametrizerPartitionService>,
         RandomState,
     >,
+    /// One parametrizer-wide branch-removal and partition-replacement signal per parametrizer on
+    /// this node, shared across every partition service of that parametrizer and every entry-point
+    /// route that follows it.
+    pub(in crate::runtime) parametrizer_branch_changes: DashMap<
+        (DomainName, ParametrizerName),
+        Arc<parametrizer_partition::ParametrizerBranchChanges>,
+        RandomState,
+    >,
     /// A prepared revision keeps the previous epoch's service available until the cluster
     /// activates the revision. Old source tasks can still route records during that interval.
     pub(in crate::runtime) previous_parametrizer_partitions: DashMap<
