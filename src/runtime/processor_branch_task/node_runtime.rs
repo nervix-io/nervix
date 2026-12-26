@@ -1821,7 +1821,7 @@ async fn discard_all_processor_branches(
         reason = "terminal teardown ends every retained branch lifetime"
     )
 )]
-pub(super) async fn shutdown_all_processor_branches(
+pub(in crate::runtime) async fn shutdown_all_processor_branches(
     runtime: &Runtime,
     domain: &DomainName,
     processor: impl Into<ModelName>,
