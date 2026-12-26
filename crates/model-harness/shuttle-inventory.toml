@@ -340,6 +340,7 @@ checks = [
   "runtime::branch_runtime::owner_question::shuttle_tests::shuttle_a_stop_ends_a_question_the_owner_never_answers",
   "runtime::branch_runtime::owner_question::shuttle_tests::shuttle_a_stop_ends_a_routes_wait_for_a_planned_move",
   "runtime::branch_runtime::retirement_shuttle_tests::shuttle_a_lifetime_its_partition_ends_while_a_dispatch_delivers_it_refuses_no_batch",
+  "runtime::branch_runtime::retirement_shuttle_tests::shuttle_a_route_drops_a_branch_when_owner_replacement_races_former_removal",
   "runtime::branch_runtime::tests::route_teardown::shuttle_checks::shuttle_a_stop_ends_a_routes_question_about_a_branch_wherever_it_waits",
   "runtime::client_emitter::shuttle_tests::shuttle_consumer_loss_and_ack_race_release_one_retained_delivery",
   "runtime::client_emitter::shuttle_tests::shuttle_publish_cancellation_and_ack_race_release_one_reservation",

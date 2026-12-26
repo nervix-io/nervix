@@ -595,3 +595,47 @@ fn bolero_a_view_takes_exactly_the_keys_its_parametrizer_declares() {
             }
         });
 }
+
+#[test]
+fn wire_entries_within_budget_pages_large_keys_without_overbuilding() {
+    let mut entries = Vec::new();
+    for index in 0..10_u64 {
+        let key = BranchKey::from_fields([
+            (
+                named("tenant"),
+                RuntimeValue::String(format!("key-{index:02}-{}", "x".repeat(4096))),
+            ),
+            (
+                named("area"),
+                RuntimeValue::I64(i64::try_from(index).expect("small test index")),
+            ),
+        ])
+        .assured("two fields form a branch key");
+        entries.push(BranchTableEntryWire {
+            key: BranchKey::to_remote_key(&Some(key)),
+            incarnation: index + 1,
+            draining: false,
+        });
+    }
+    let view = BranchTableView::replace_from_wire(order(), owning(), 1, entries.clone())
+        .assured("large test keys conform to the schema");
+
+    let mut gathered = Vec::new();
+    let mut pages = 0_usize;
+    while gathered.len() < entries.len() {
+        let page = view.wire_entries_within_budget(gathered.len(), entries.len(), 12 * 1024);
+        assert!(
+            (1..=3).contains(&page.len()),
+            "each 12 KiB page carries at most three 4 KiB keys, got {}",
+            page.len()
+        );
+        gathered.extend(page);
+        pages += 1;
+    }
+    assert!(pages >= 4, "paging splits 40 KiB of keys across pages");
+    assert_eq!(gathered, entries);
+
+    // Even a budget smaller than one key still returns one entry so the caller can enforce limits.
+    let single = view.wire_entries_within_budget(0, entries.len(), 64);
+    assert_eq!(single.len(), 1);
+}

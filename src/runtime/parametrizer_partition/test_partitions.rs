@@ -197,6 +197,7 @@ impl Runtime {
         owner: ClusterNodeName,
     ) -> TestBranchPartition {
         let freeze = OwnershipHandoffFreezeState::of_unit(self, partition_key(&subject));
+        let changes = self.parametrizer_branch_changes(&subject.domain, &subject.parametrizer);
         let service = ParametrizerPartitionService::new(
             subject,
             registry,
@@ -205,6 +206,7 @@ impl Runtime {
             tenant_order(),
             1,
             freeze,
+            changes,
         );
         self.install_partition_service(&service);
         TestBranchPartition { service }

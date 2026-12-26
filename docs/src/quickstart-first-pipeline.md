@@ -80,14 +80,14 @@ Nervix, so the codec is the only place where wire values become typed internal v
 
 ## Create A Relay
 
-Relays are the named streams that connect runtime nodes. Each relay carries records of exactly one
-schema. See [Streams And State](relay.md).
+Relays are the named record channels that connect graph nodes. Each relay carries records of exactly one
+schema. See [Relays And State](relay.md).
 
 ```plexus
 CREATE RELAY orders SCHEMA order_record UNPARAMETRIZED;
 ```
 
-`UNPARAMETRIZED` means one shared stream. [Parametrized Processing](./quickstart-parametrized-processing.md)
+`UNPARAMETRIZED` means one shared scope with no branch key. [Parametrized Processing](./quickstart-parametrized-processing.md)
 introduces the alternative.
 
 ## Declare The External Connections
