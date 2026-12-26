@@ -23,7 +23,7 @@
 
 use meticulous::ResultExt as _;
 use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::{CoordinationIdentity, EntityGateTargets, NodeUnitRef};
+use nervix_models::{EntityGateTargets, GateOperation, MoveId, MoveStep, NodeUnitRef};
 use nervix_primitives::task::JoinHandle;
 
 use super::super::{
@@ -39,8 +39,14 @@ fn node(name: &str) -> ClusterNodeName {
     ClusterNodeName::parse(name).expect("the check names a valid node")
 }
 
-fn coordination() -> CoordinationIdentity {
-    CoordinationIdentity::new(node("node-3"), 1, 1)
+/// The step of the recorded move whose hold freezes the partition on `node-1`.
+fn held_for() -> GateOperation {
+    GateOperation::Move(MoveStep {
+        id: MoveId::from_u128(1),
+        leader: node("node-3"),
+        term: 1,
+        recorded_at: 1,
+    })
 }
 
 /// A branch as an entry point was given it, or as a registry or a copy of one names it.
@@ -186,7 +192,7 @@ impl MovingPartition {
     fn freeze(&self) {
         let subject = subject();
         let drained = self.source.freeze_drained_ownership_handoff(
-            &coordination(),
+            &held_for(),
             &subject.domain,
             &[],
             &Self::targets(),
@@ -203,7 +209,7 @@ impl MovingPartition {
         let subject = subject();
         self.source
             .copy_parametrizer_partition_for_move(
-                &coordination(),
+                &held_for(),
                 &subject.domain,
                 &Self::entity(),
                 subject.unit,
@@ -236,7 +242,7 @@ impl MovingPartition {
             &node.handoff_releases,
             &subject().domain,
             &Self::targets(),
-            &coordination(),
+            &held_for(),
         );
     }
 }

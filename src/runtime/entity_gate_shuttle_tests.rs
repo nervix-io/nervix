@@ -1781,13 +1781,10 @@ async fn end_the_move_hold(
         // other release already finished is not asked for again, so the answer decides nothing.
         operation.begin_end();
     }
-    let ingestors = DashMap::with_hasher(RandomState::with_seeds(0, 0, 0, 0));
-    let ingestor_quiescence = DashMap::with_hasher(RandomState::with_seeds(0, 0, 0, 0));
     Runtime::release_entity_gate_operation_from_state(
         &holds,
-        &ingestors,
-        &ingestor_quiescence,
         &frozen,
+        &HandoffReleases::default(),
         &move_step(),
         &operation,
     )
