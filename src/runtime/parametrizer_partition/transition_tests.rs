@@ -350,6 +350,7 @@ impl Runtime {
             tenant_order(),
             generation,
             Default::default(),
+            self.parametrizer_branch_changes(&former.subject.domain, &former.subject.parametrizer),
         );
         let next = TestBranchPartition { service };
         next.replace(1, branches);

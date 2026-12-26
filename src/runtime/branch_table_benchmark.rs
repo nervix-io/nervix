@@ -200,6 +200,7 @@ impl BranchTableBenchmark {
             keys.order(),
             1,
             Arc::default(),
+            Arc::default(),
         );
         let service = ParametrizerPartitionService::new(
             owner.subject.clone(),
@@ -208,6 +209,7 @@ impl BranchTableBenchmark {
             RelayPartitioning::Whole,
             keys.order(),
             1,
+            Arc::default(),
             Arc::default(),
         );
         let mut benchmark = Self {

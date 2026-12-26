@@ -1350,6 +1350,8 @@ impl Runtime {
             if let Some(local_node_id) = local_node_id {
                 let remote_consumers =
                     Self::remote_runtime_consumers_for_revision(&revision, local_node_id);
+                let unplaced_consumers =
+                    Self::unplaced_runtime_consumers_for_revision(&revision, local_node_id);
                 for (relay, services) in &execution.relay_services {
                     let relay_node = NodeRef::new(ModelKind::Relay, ModelName::from(relay));
                     let owners = match revision.nodes.get(&relay_node) {
@@ -1360,6 +1362,9 @@ impl Runtime {
                     services.replace_owner_routes(owners.at_revision(revision.runtime_revision));
                     services.replace_remote_runtime_consumers(
                         remote_consumers.get(relay).cloned().unwrap_or_default(),
+                    );
+                    services.replace_unplaced_runtime_consumers(
+                        unplaced_consumers.get(relay).cloned().unwrap_or_default(),
                     );
                 }
             }

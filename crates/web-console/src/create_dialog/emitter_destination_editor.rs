@@ -262,6 +262,9 @@ fn MetricEditor(signals: CreateSignals) -> impl IntoView {
             </Show>
         }>
             <EmitterOptionalText label="Metric HELP" class_name="create-emitter-metric-help" signals=signals read=|draft| draft.destination.metric_help.clone() write=|draft, value| draft.destination.metric_help = value />
+            <Show when=move || signals.emitter.get().destination.metric_kind == Some(MetricChoice::Histogram) fallback=|| ()>
+                <EmitterText label="BUCKETS" class_name="create-emitter-metric-buckets" signals=signals read=|draft| draft.destination.metric_buckets.clone() write=|draft, value| draft.destination.metric_buckets = value />
+            </Show>
         </Show>
     }
 }

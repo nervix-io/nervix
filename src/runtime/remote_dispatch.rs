@@ -2848,6 +2848,92 @@ impl Runtime {
         }
         consumers
     }
+
+    /// The relay units of the relays this node owns under `revision` that have an active consumer
+    /// (processor, emitter or reingestor) assigned to no cluster node.
+    pub(in crate::runtime) fn unplaced_runtime_consumers_for_revision(
+        revision: &ExecutionRevision,
+        local_node_id: &ClusterNodeName,
+    ) -> HashMap<RelayName, UnplacedRuntimeConsumers> {
+        Self::unplaced_runtime_consumers_leaving_out(revision, local_node_id, &HashSet::default())
+    }
+
+    /// The relay units of the relays this node owns under `revision` that have an active consumer
+    /// assigned to no cluster node, leaving out the consumers `left_out` names.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the typed revision supplies bounded iteration over its \
+                                   installed processor, emitter and entrypoint plans")
+    )]
+    pub(in crate::runtime) fn unplaced_runtime_consumers_leaving_out(
+        revision: &ExecutionRevision,
+        local_node_id: &ClusterNodeName,
+        left_out: &HashSet<NodeRef>,
+    ) -> HashMap<RelayName, UnplacedRuntimeConsumers> {
+        let mut unplaced = HashMap::<RelayName, UnplacedRuntimeConsumers>::new();
+        let owned_relays = revision
+            .nodes
+            .values()
+            .filter(|node| node.kind() == ModelKind::Relay)
+            .filter(|node| !node.units_executing_on(local_node_id).is_empty())
+            .map(|node| RelayName::from(&node.identifier))
+            .collect::<HashSet<_>>();
+        for spec in &revision.processors.processors {
+            let identity = NodeRef::new(spec.spec.kind, spec.spec.processor.clone());
+            if left_out.contains(&identity) {
+                continue;
+            }
+            let Some(node) = revision.nodes.get(&identity) else {
+                continue;
+            };
+            if node.units.is_empty() {
+                for relay in &spec.spec.input_relays {
+                    if owned_relays.contains(relay) {
+                        unplaced.entry(relay.clone()).or_default().record(None);
+                    }
+                }
+                continue;
+            }
+            for unit in node.units.keys().copied() {
+                // A retained holding unit from a previous partition count takes no new input.
+                if node.is_holding_unit(unit) || node.unit_execution_node(unit).is_some() {
+                    continue;
+                }
+                for relay in &spec.spec.input_relays {
+                    if !owned_relays.contains(relay) {
+                        continue;
+                    }
+                    unplaced
+                        .entry(relay.clone())
+                        .or_default()
+                        .record((unit != Unit::SINGLE).then_some(unit));
+                }
+            }
+        }
+        Self::push_emitter_unplaced_consumers(revision, &owned_relays, left_out, &mut unplaced);
+        for plan in revision.entrypoints.reingestors() {
+            let identity = NodeRef::new(ModelKind::Reingestor, ModelName::from(&plan.name));
+            if left_out.contains(&identity) {
+                continue;
+            }
+            let node = revision
+                .nodes
+                .get(&identity)
+                .assured("every caller passes the entrypoint plans decided from this schedule");
+            if node.execution_node().is_some() {
+                continue;
+            }
+            for input in &plan.inputs {
+                if owned_relays.contains(&input.relay) {
+                    unplaced
+                        .entry(input.relay.clone())
+                        .or_default()
+                        .record(None);
+                }
+            }
+        }
+        unplaced
+    }
 }
 
 #[cfg(test)]
