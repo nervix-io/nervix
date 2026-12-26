@@ -128,6 +128,9 @@ pub(super) struct ParametrizerPartition {
     pub(super) limit_needs_trim: bool,
     /// This owner's part in its parametrizer's partition transition, until the transition retires.
     transition: Option<OwnerTransition>,
+    /// Retained memory of the partition's live branch registry and published table entries,
+    /// counted on `HeldMemoryHolder::Branches`.
+    held_branches: Option<nervix_execution::HeldBytes>,
 }
 
 /// What became of a save of a partition's registry.
@@ -228,6 +231,7 @@ impl ParametrizerPartition {
         self.registry.remove(key);
         self.refresh_holdings();
         self.table.remove(key);
+        self.sync_held_branches();
         Some(BranchDecisionChange {
             key: BranchKey::to_remote_key(&Some(key.clone())),
             incarnation,
@@ -282,6 +286,40 @@ impl ParametrizerPartition {
             last_save: RegistrySave::Stored,
             limit_needs_trim: false,
             transition: None,
+            held_branches: None,
+        }
+    }
+
+    /// Attaches the node's `branches` held-memory line so this partition's live registry and table
+    /// entries count toward the node's held-memory total.
+    pub(super) fn attach_held_memory(&mut self, line: &nervix_execution::HeldLine) {
+        self.held_branches = Some(line.hold(self.retained_branch_bytes()));
+    }
+
+    fn retained_branch_bytes(&self) -> u64 {
+        // Each live branch occupies one entry in the LRU registry plus one entry in the published
+        // BranchTable (key + incarnation + ordering/index bookkeeping).
+        let per_branch = std::mem::size_of::<BranchKey>()
+            .checked_mul(2)
+            .assured("constant struct sizes of one partition branch entry fit in usize")
+            .checked_add(128)
+            .assured("constant struct sizes of one partition branch entry fit in usize");
+        self.registry
+            .len()
+            .checked_mul(per_branch)
+            .assured("live branch registry memory fits in usize")
+            .arch_into()
+    }
+
+    fn sync_held_branches(&mut self) {
+        if self.held_branches.is_none() {
+            return;
+        }
+        let bytes = self.retained_branch_bytes();
+        if let Some(held) = self.held_branches.as_mut()
+            && held.bytes() != bytes
+        {
+            held.resize(bytes);
         }
     }
 
@@ -320,6 +358,7 @@ impl ParametrizerPartition {
         self.registry
             .insert_restored(key.key().clone(), last_ingestion, incarnation, ());
         self.table.admit(key, incarnation, None);
+        self.sync_held_branches();
     }
 
     /// Move the published table to the registry's revision, and describe that step to the nodes
@@ -395,6 +434,7 @@ impl ParametrizerPartition {
             })
             .collect();
         self.refresh_holdings();
+        self.sync_held_branches();
         Some(self.publish_changes(changes))
     }
 
@@ -490,6 +530,7 @@ impl ParametrizerPartition {
                     .incarnation_of(&key)
                     .verified("the branch was inserted into this registry");
                 self.table.admit(ordered, incarnation, None);
+                self.sync_held_branches();
                 changes.push(BranchDecisionChange {
                     key: BranchKey::to_remote_key(&Some(key)),
                     incarnation,
@@ -535,6 +576,7 @@ impl ParametrizerPartition {
                 .verified("a moved branch has room for its next registry revision"),
         );
         self.table.admit(ordered, incarnation, Some(holder));
+        self.sync_held_branches();
         if let Some(transition) = self.transition.as_mut() {
             transition.claimed_one();
         }
@@ -674,6 +716,7 @@ impl ParametrizerPartition {
         self.registry.remove(key);
         self.refresh_holdings();
         self.table.remove(key);
+        self.sync_held_branches();
         Some(self.publish_changes(vec![BranchDecisionChange {
             key: BranchKey::to_remote_key(&Some(key.clone())),
             incarnation,
@@ -724,6 +767,7 @@ impl ParametrizerPartition {
             });
         }
         self.refresh_holdings();
+        self.sync_held_branches();
         Some(self.publish_changes(changes))
     }
 }

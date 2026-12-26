@@ -1282,6 +1282,53 @@ async fn when_producer_submits_interleaved_rows(
     .await;
 }
 
+#[when(expr = "producer {string} submits {int} rows for {int} distinct branches as batch {string}")]
+async fn when_producer_submits_distinct_branch_rows(
+    world: &mut ScenarioWorld,
+    producer: String,
+    count: usize,
+    branch_count: usize,
+    batch: String,
+) {
+    assert!(branch_count > 0, "distinct branch count must be positive");
+    let fields = world
+        .scenario_producer(&producer)
+        .description()
+        .fields
+        .clone();
+    assert_eq!(
+        fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["id", "amount", "tenant"]
+    );
+    let ids = (0..count)
+        .map(|row| format!("row-{row:04}"))
+        .collect::<Vec<_>>();
+    let amounts = (0..count)
+        .map(|row| i64::try_from(row).expect("bounded scenario row count"))
+        .collect::<Vec<_>>();
+    let tenants = (0..count)
+        .map(|row| format!("customer-{:04}", row % branch_count))
+        .collect::<Vec<_>>();
+    let columns: Vec<ArrayRef> = vec![
+        StdArc::new(StringArray::from(ids)),
+        StdArc::new(Int64Array::from(amounts)),
+        StdArc::new(StringArray::from(tenants)),
+    ];
+    let rows = RecordBatch::try_new(StdArc::new(SchemaField::arrow_schema(&fields)), columns)
+        .expect("the three columns match the producer schema");
+    submit(
+        world,
+        producer,
+        batch,
+        SubmittedBody::Rows(rows),
+        CreditUse::Exact,
+    )
+    .await;
+}
+
 #[when(expr = "producer {string} submits batch {string} with one {int}-byte id")]
 async fn when_producer_submits_long_id(
     world: &mut ScenarioWorld,

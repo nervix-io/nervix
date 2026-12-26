@@ -25,9 +25,9 @@
 use std::{
     borrow::Cow,
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use arch_into::ArchInto as _;
@@ -35,10 +35,11 @@ use hdrhistogram::Histogram as HdrHistogram;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::{ApproxInto as _, CheckedApproxInto as _};
 use nervix_dataflow_graph::{DataflowBranchStatistics, DataflowMetricRef, DataflowStatistics};
+use nervix_execution::{HeldBytes, HeldLine, HeldMemory};
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeName, DomainName, DomainNodeRef, EmitterName, IngestorName,
-    ModelKind, ModelName, NodeRef, NodeUnitRef, ParametrizerName, PartitionEpochNumber, RelayName,
-    Timestamp, Unit,
+    BranchKeyFingerprint, ClusterNodeName, DomainName, DomainNodeRef, EmitterName,
+    HeldMemoryHolder, IngestorName, ModelKind, ModelName, NodeRef, NodeUnitRef, ParametrizerName,
+    PartitionEpochNumber, RelayName, Timestamp, Unit,
 };
 use nervix_primitives::{
     collections::{DashMap, dash_map::Entry},
@@ -457,10 +458,62 @@ impl MetricKey {
 
 /// A series recorded for one branch, which it names by the fingerprint of its key: the
 /// statistics it feeds reach sessions, and a branch's key fields may be `SENSITIVE`.
+///
+/// The metric identity is shared via `Arc<MetricKey>` across every branch of the same edge so
+/// adding a branch allocates no label strings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct BranchMetricKey {
     branch: BranchKeyFingerprint,
-    key: MetricKey,
+    key: Arc<MetricKey>,
+}
+
+/// Switches a rolling histogram bucket from a small sorted pair list to a dense `HdrHistogram`
+/// once it holds more distinct clamped values than a sparse list should scan.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "caps the sparse sorted-pair histogram representation before promoting to dense \
+                  HdrHistogram storage"
+    )
+)]
+const SPARSE_HISTOGRAM_MAX_VALUES: usize = 16;
+
+/// Fixed heap bytes accounted for one entry in `branch_counters` (map slot + `Arc<CounterSeries>`).
+fn branch_counter_entry_bytes() -> u64 {
+    let bytes = std::mem::size_of::<BranchMetricKey>()
+        .checked_add(std::mem::size_of::<BranchCounterEntry>())
+        .assured("constant struct sizes of one counter entry fit in usize");
+    let bytes = bytes
+        .checked_add(std::mem::size_of::<CounterSeries>())
+        .assured("constant struct sizes of one counter entry fit in usize");
+    let bytes = bytes
+        .checked_add(16)
+        .assured("constant struct sizes of one counter entry fit in usize");
+    bytes.arch_into()
+}
+
+/// Fixed heap bytes accounted for one entry in `branch_histograms` (map slot +
+/// `Arc<HistogramSeries>`), before any dynamic rolling-bucket heap buffers.
+fn branch_histogram_entry_bytes() -> u64 {
+    let bytes = std::mem::size_of::<BranchMetricKey>()
+        .checked_add(std::mem::size_of::<BranchHistogramEntry>())
+        .assured("constant struct sizes of one histogram entry fit in usize");
+    let bytes = bytes
+        .checked_add(std::mem::size_of::<HistogramSeries>())
+        .assured("constant struct sizes of one histogram entry fit in usize");
+    let bytes = bytes
+        .checked_add(16)
+        .assured("constant struct sizes of one histogram entry fit in usize");
+    bytes.arch_into()
+}
+
+/// Fixed heap bytes accounted for one live-branch reference entry in `branch_references`.
+fn branch_reference_entry_bytes() -> u64 {
+    let bytes = std::mem::size_of::<LiveBranchMetricKey>()
+        .checked_add(std::mem::size_of::<BranchReferences>())
+        .assured("constant struct sizes of one branch reference entry fit in usize");
+    bytes.arch_into()
 }
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -478,8 +531,6 @@ struct DomainEmaSnapshot {
 
 #[derive(Debug)]
 struct WallEma {
-    tau_seconds: f64,
-    series_started_at: Instant,
     value_bits: AtomicU64,
     last_elapsed_nanos: AtomicU64,
 }
@@ -493,12 +544,22 @@ impl WallEma {
                       record observation"
         )
     )]
-    fn new(series_started_at: Instant, tau_seconds: f64) -> Self {
+    fn new() -> Self {
         Self {
-            tau_seconds,
-            series_started_at,
             value_bits: AtomicU64::new(NO_EMA_VALUE_BITS),
             last_elapsed_nanos: AtomicU64::new(NO_WALL_ELAPSED_NANOS),
+        }
+    }
+
+    fn snapshot_last_at(snapshot: &WallEmaSnapshot, series_started_at: Instant) -> Option<Instant> {
+        match snapshot
+            .last_at_wall_nanos
+            .and_then(instant_from_wall_unix_nanos)
+        {
+            Some(last_at) => Some(last_at),
+            None => snapshot
+                .last_elapsed_seconds
+                .map(|elapsed| instant_from_series_elapsed(series_started_at, elapsed)),
         }
     }
 
@@ -512,21 +573,8 @@ impl WallEma {
     fn from_snapshot(
         snapshot: &WallEmaSnapshot,
         series_started_at: Instant,
-        tau_seconds: f64,
+        last_at: Option<Instant>,
     ) -> Self {
-        let last_at = match snapshot
-            .last_at_wall_nanos
-            .and_then(instant_from_wall_unix_nanos)
-        {
-            Some(last_at) => Some(last_at),
-            None => snapshot
-                .last_elapsed_seconds
-                .map(|elapsed| instant_from_series_elapsed(series_started_at, elapsed)),
-        };
-        let series_started_at = match last_at {
-            Some(last_at) if last_at < series_started_at => last_at,
-            Some(_) | None => series_started_at,
-        };
         let mut last_elapsed_nanos = NO_WALL_ELAPSED_NANOS;
         if let Some(last_at) = last_at
             && let Some(elapsed) = last_at.checked_duration_since(series_started_at)
@@ -535,16 +583,20 @@ impl WallEma {
             last_elapsed_nanos = elapsed_nanos;
         }
         Self {
-            tau_seconds,
-            series_started_at,
             value_bits: AtomicU64::new(ema_value_bits(snapshot.value)),
             last_elapsed_nanos: AtomicU64::new(last_elapsed_nanos),
         }
     }
 
-    fn observe_rate_delta(&self, delta: u64, now: Instant) {
+    fn observe_rate_delta(
+        &self,
+        delta: u64,
+        now: Instant,
+        series_started_at: Instant,
+        tau_seconds: f64,
+    ) {
         let Some(now_elapsed_nanos) = now
-            .checked_duration_since(self.series_started_at)
+            .checked_duration_since(series_started_at)
             .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
         else {
             return;
@@ -565,32 +617,32 @@ impl WallEma {
             &self.value_bits,
             delta.approx_into::<f64>() / elapsed_seconds,
             elapsed_seconds,
-            self.tau_seconds,
+            tau_seconds,
         );
     }
 
-    fn value_at(&self, now: Instant) -> Option<f64> {
+    fn value_at(&self, now: Instant, series_started_at: Instant, tau_seconds: f64) -> Option<f64> {
         let value = load_ema_value(&self.value_bits)?;
         let last_elapsed_nanos = self.last_elapsed_nanos.load(AtomicOrdering::Relaxed);
         if last_elapsed_nanos == NO_WALL_ELAPSED_NANOS {
             return None;
         }
         let now_elapsed_nanos = now
-            .checked_duration_since(self.series_started_at)
+            .checked_duration_since(series_started_at)
             .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())?;
         let elapsed_nanos = now_elapsed_nanos.checked_sub(last_elapsed_nanos)?;
         let elapsed_seconds = Duration::from_nanos(elapsed_nanos).as_secs_f64();
-        Some(value * decay_factor(elapsed_seconds, self.tau_seconds))
+        Some(value * decay_factor(elapsed_seconds, tau_seconds))
     }
 
-    fn to_snapshot(&self, _series_started_at: Instant) -> WallEmaSnapshot {
+    fn to_snapshot(&self, series_started_at: Instant) -> WallEmaSnapshot {
         let last_elapsed_nanos = self.last_elapsed_nanos.load(AtomicOrdering::Relaxed);
         let last_elapsed = if last_elapsed_nanos == NO_WALL_ELAPSED_NANOS {
             None
         } else {
             Some(Duration::from_nanos(last_elapsed_nanos))
         };
-        let last_at = last_elapsed.and_then(|elapsed| self.series_started_at.checked_add(elapsed));
+        let last_at = last_elapsed.and_then(|elapsed| series_started_at.checked_add(elapsed));
         WallEmaSnapshot {
             value: load_ema_value(&self.value_bits),
             last_elapsed_seconds: last_elapsed.map(|elapsed| elapsed.as_secs_f64()),
@@ -601,7 +653,6 @@ impl WallEma {
 
 #[derive(Debug)]
 struct DomainEma {
-    tau_seconds: f64,
     value_bits: AtomicU64,
     last_at_nanos: AtomicI64,
 }
@@ -615,9 +666,8 @@ impl DomainEma {
                       record observation"
         )
     )]
-    fn new(tau_seconds: f64) -> Self {
+    fn new() -> Self {
         Self {
-            tau_seconds,
             value_bits: AtomicU64::new(NO_EMA_VALUE_BITS),
             last_at_nanos: AtomicI64::new(NO_DOMAIN_TIMESTAMP),
         }
@@ -630,15 +680,14 @@ impl DomainEma {
             reason = "snapshot installation constructs one retained metric generation"
         )
     )]
-    fn from_snapshot(snapshot: &DomainEmaSnapshot, tau_seconds: f64) -> Self {
+    fn from_snapshot(snapshot: &DomainEmaSnapshot) -> Self {
         Self {
-            tau_seconds,
             value_bits: AtomicU64::new(ema_value_bits(snapshot.value)),
             last_at_nanos: AtomicI64::new(snapshot.last_at_nanos.unwrap_or(NO_DOMAIN_TIMESTAMP)),
         }
     }
 
-    fn observe_rate_delta(&self, delta: u64, now: Timestamp) {
+    fn observe_rate_delta(&self, delta: u64, now: Timestamp, tau_seconds: f64) {
         let now = now.unix_nanos();
         if now == NO_DOMAIN_TIMESTAMP {
             return;
@@ -660,11 +709,11 @@ impl DomainEma {
             &self.value_bits,
             delta.approx_into::<f64>() / elapsed_seconds,
             elapsed_seconds,
-            self.tau_seconds,
+            tau_seconds,
         );
     }
 
-    fn value_at(&self, now: Option<Timestamp>) -> Option<f64> {
+    fn value_at(&self, now: Option<Timestamp>, tau_seconds: f64) -> Option<f64> {
         let value = load_ema_value(&self.value_bits)?;
         let last_at = self.last_at_nanos.load(AtomicOrdering::Relaxed);
         if last_at == NO_DOMAIN_TIMESTAMP {
@@ -676,7 +725,7 @@ impl DomainEma {
             return Some(value);
         };
         let elapsed_seconds = Duration::from_nanos(elapsed_nanos).as_secs_f64();
-        Some(value * decay_factor(elapsed_seconds, self.tau_seconds))
+        Some(value * decay_factor(elapsed_seconds, tau_seconds))
     }
 
     fn to_snapshot(&self) -> DomainEmaSnapshot {
@@ -765,12 +814,12 @@ impl RollingRates {
                       record observation"
         )
     )]
-    fn new(series_started_at: Instant) -> Self {
+    fn new() -> Self {
         Self {
-            wall_1m: WallEma::new(series_started_at, rate_decay_tau_seconds(ONE_MINUTE)),
-            wall_15m: WallEma::new(series_started_at, rate_decay_tau_seconds(FIFTEEN_MINUTES)),
-            domain_1m: DomainEma::new(rate_decay_tau_seconds(ONE_MINUTE)),
-            domain_15m: DomainEma::new(rate_decay_tau_seconds(FIFTEEN_MINUTES)),
+            wall_1m: WallEma::new(),
+            wall_15m: WallEma::new(),
+            domain_1m: DomainEma::new(),
+            domain_15m: DomainEma::new(),
         }
     }
 
@@ -781,49 +830,62 @@ impl RollingRates {
             reason = "snapshot installation constructs one retained metric generation"
         )
     )]
-    fn from_snapshot(snapshot: Option<&RollingRatesSnapshot>, series_started_at: Instant) -> Self {
+    fn from_snapshot(
+        snapshot: Option<&RollingRatesSnapshot>,
+        mut series_started_at: Instant,
+    ) -> (Instant, Self) {
         let Some(snapshot) = snapshot else {
-            return Self::new(series_started_at);
+            return (series_started_at, Self::new());
         };
-        Self {
-            wall_1m: WallEma::from_snapshot(
-                &snapshot.wall_1m,
-                series_started_at,
-                rate_decay_tau_seconds(ONE_MINUTE),
-            ),
+        let wall_1m_last_at = WallEma::snapshot_last_at(&snapshot.wall_1m, series_started_at);
+        let wall_15m_last_at = WallEma::snapshot_last_at(&snapshot.wall_15m, series_started_at);
+        for last_at in [wall_1m_last_at, wall_15m_last_at].into_iter().flatten() {
+            if last_at < series_started_at {
+                series_started_at = last_at;
+            }
+        }
+        let rates = Self {
+            wall_1m: WallEma::from_snapshot(&snapshot.wall_1m, series_started_at, wall_1m_last_at),
             wall_15m: WallEma::from_snapshot(
                 &snapshot.wall_15m,
                 series_started_at,
-                rate_decay_tau_seconds(FIFTEEN_MINUTES),
+                wall_15m_last_at,
             ),
-            domain_1m: DomainEma::from_snapshot(
-                &snapshot.domain_1m,
-                rate_decay_tau_seconds(ONE_MINUTE),
-            ),
-            domain_15m: DomainEma::from_snapshot(
-                &snapshot.domain_15m,
-                rate_decay_tau_seconds(FIFTEEN_MINUTES),
-            ),
-        }
+            domain_1m: DomainEma::from_snapshot(&snapshot.domain_1m),
+            domain_15m: DomainEma::from_snapshot(&snapshot.domain_15m),
+        };
+        (series_started_at, rates)
     }
 
-    fn observe(&self, delta: u64, domain_timestamp: Option<Timestamp>) {
+    fn observe(&self, delta: u64, series_started_at: Instant, domain_timestamp: Option<Timestamp>) {
         let now = Instant::now();
-        self.wall_1m.observe_rate_delta(delta, now);
-        self.wall_15m.observe_rate_delta(delta, now);
+        let tau_1m = rate_decay_tau_seconds(ONE_MINUTE);
+        let tau_15m = rate_decay_tau_seconds(FIFTEEN_MINUTES);
+        self.wall_1m
+            .observe_rate_delta(delta, now, series_started_at, tau_1m);
+        self.wall_15m
+            .observe_rate_delta(delta, now, series_started_at, tau_15m);
         if let Some(domain_timestamp) = domain_timestamp {
-            self.domain_1m.observe_rate_delta(delta, domain_timestamp);
-            self.domain_15m.observe_rate_delta(delta, domain_timestamp);
+            self.domain_1m
+                .observe_rate_delta(delta, domain_timestamp, tau_1m);
+            self.domain_15m
+                .observe_rate_delta(delta, domain_timestamp, tau_15m);
         }
     }
 
-    fn summary(&self, domain_timestamp: Option<Timestamp>) -> RollingRateSummary {
+    fn summary(
+        &self,
+        series_started_at: Instant,
+        domain_timestamp: Option<Timestamp>,
+    ) -> RollingRateSummary {
         let now = Instant::now();
+        let tau_1m = rate_decay_tau_seconds(ONE_MINUTE);
+        let tau_15m = rate_decay_tau_seconds(FIFTEEN_MINUTES);
         RollingRateSummary {
-            wall_1m_per_sec: self.wall_1m.value_at(now),
-            wall_15m_per_sec: self.wall_15m.value_at(now),
-            domain_1m_per_sec: self.domain_1m.value_at(domain_timestamp),
-            domain_15m_per_sec: self.domain_15m.value_at(domain_timestamp),
+            wall_1m_per_sec: self.wall_1m.value_at(now, series_started_at, tau_1m),
+            wall_15m_per_sec: self.wall_15m.value_at(now, series_started_at, tau_15m),
+            domain_1m_per_sec: self.domain_1m.value_at(domain_timestamp, tau_1m),
+            domain_15m_per_sec: self.domain_15m.value_at(domain_timestamp, tau_15m),
         }
     }
 
@@ -867,10 +929,226 @@ struct DomainRollingHistogramSnapshot {
     buckets: Vec<RollingHistogramBucketSnapshot>,
 }
 
+/// Compact rolling-bucket histogram storage that avoids allocating a multi-kilobyte
+/// `HdrHistogram` array until a bucket actually sees many distinct values.
+///
+/// Exact percentiles match `HdrHistogram<u64>` because reads fold every active bucket into a
+/// fresh `HdrHistogram` under the same [`HistogramConfig`].
+#[derive(Debug, Clone)]
+enum CompactHistogram {
+    Empty,
+    Single { value: u64, count: u64 },
+    Sparse(Vec<(u64, u64)>),
+    Dense(Box<HdrHistogram<u64>>),
+}
+
+impl CompactHistogram {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    /// Records `count` observations of `value`, returning `true` when this bucket's heap
+    /// allocation or representation changed and its held-memory reservation may need resizing.
+    fn record_n(&mut self, value: u64, count: u64, config: HistogramConfig) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let clamped = value.min(config.highest_trackable_value);
+        match self {
+            Self::Empty => {
+                *self = Self::Single {
+                    value: clamped,
+                    count,
+                };
+                false
+            }
+            Self::Single {
+                value: existing,
+                count: existing_count,
+            } => {
+                if *existing == clamped {
+                    *existing_count = existing_count
+                        .checked_add(count)
+                        .assured("observed histogram sample counts fit in u64");
+                    false
+                } else {
+                    let pairs = if clamped < *existing {
+                        vec![(clamped, count), (*existing, *existing_count)]
+                    } else {
+                        vec![(*existing, *existing_count), (clamped, count)]
+                    };
+                    *self = Self::Sparse(pairs);
+                    true
+                }
+            }
+            Self::Sparse(pairs) => {
+                match pairs.binary_search_by_key(&clamped, |(recorded, _)| *recorded) {
+                    Ok(index) => {
+                        pairs[index].1 = pairs[index]
+                            .1
+                            .checked_add(count)
+                            .assured("observed histogram sample counts fit in u64");
+                        false
+                    }
+                    Err(index) if pairs.len() < SPARSE_HISTOGRAM_MAX_VALUES => {
+                        let cap_before = pairs.capacity();
+                        pairs.insert(index, (clamped, count));
+                        pairs.capacity() != cap_before
+                    }
+                    Err(_) => {
+                        let mut dense = config.new_histogram();
+                        for (recorded, recorded_count) in pairs.drain(..) {
+                            dense.record_n(recorded, recorded_count).assured(
+                                "sparse values were clamped to config.highest_trackable_value",
+                            );
+                        }
+                        dense.record_n(clamped, count).assured(
+                            "the incoming value was clamped to config.highest_trackable_value",
+                        );
+                        *self = Self::Dense(Box::new(dense));
+                        true
+                    }
+                }
+            }
+            Self::Dense(dense) => {
+                dense
+                    .record_n(clamped, count)
+                    .assured("the value was clamped to the histogram's own maximum");
+                false
+            }
+        }
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "histogram recording iterates the retained external histogram bucket \
+                      interface"
+        )
+    )]
+    fn record_elapsed(&mut self, latencies: &ElapsedHistogram, config: HistogramConfig) -> bool {
+        if let Self::Dense(dense) = self {
+            for bucket in latencies.buckets() {
+                dense
+                    .record_n(bucket.lowest_units, bucket.count)
+                    .assured("elapsed latency buckets are clamped to the histogram maximum");
+            }
+            return false;
+        }
+        let mut changed = false;
+        let mut iter = latencies.buckets();
+        while let Some(bucket) = iter.next() {
+            if self.record_n(bucket.lowest_units, bucket.count, config) {
+                changed = true;
+            }
+            if let Self::Dense(dense) = self {
+                for remaining in iter {
+                    dense
+                        .record_n(remaining.lowest_units, remaining.count)
+                        .assured("elapsed latency buckets are clamped to the histogram maximum");
+                }
+                break;
+            }
+        }
+        changed
+    }
+
+    fn add_to_hdr(&self, target: &mut HdrHistogram<u64>) {
+        match self {
+            Self::Empty => {}
+            Self::Single { value, count } => {
+                target
+                    .record_n(*value, *count)
+                    .assured("stored values were clamped to the target histogram's maximum");
+            }
+            Self::Sparse(pairs) => {
+                for &(value, count) in pairs {
+                    target
+                        .record_n(value, count)
+                        .assured("stored values were clamped to the target histogram's maximum");
+                }
+            }
+            Self::Dense(dense) => {
+                target
+                    .add(dense.as_ref())
+                    .assured("merged was built from the same config as every dense bucket");
+            }
+        }
+    }
+
+    fn merge_from(&mut self, other: &Self, config: HistogramConfig) {
+        match other {
+            Self::Empty => {}
+            Self::Single { value, count } => {
+                let _ = self.record_n(*value, *count, config);
+            }
+            Self::Sparse(pairs) => {
+                for &(value, count) in pairs {
+                    let _ = self.record_n(value, count, config);
+                }
+            }
+            Self::Dense(other_dense) => {
+                if !matches!(self, Self::Dense(_)) {
+                    let mut dense = config.new_histogram();
+                    self.add_to_hdr(&mut dense);
+                    *self = Self::Dense(Box::new(dense));
+                }
+                if let Self::Dense(dense) = self {
+                    dense.add(other_dense.as_ref()).assured(
+                        "both ladders come from internal_buckets_for_metric, and aggregation only \
+                         merges series whose aggregate key carries the same metric",
+                    );
+                }
+            }
+        }
+    }
+
+    fn to_snapshot(&self) -> Vec<HdrRecordedValueSnapshot> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Single { value, count } => vec![HdrRecordedValueSnapshot {
+                value: *value,
+                count: *count,
+            }],
+            Self::Sparse(pairs) => pairs
+                .iter()
+                .map(|&(value, count)| HdrRecordedValueSnapshot { value, count })
+                .collect(),
+            Self::Dense(dense) => hdr_histogram_to_snapshot(dense),
+        }
+    }
+
+    fn from_snapshot(snapshot: &[HdrRecordedValueSnapshot], config: HistogramConfig) -> Self {
+        let mut histogram = Self::Empty;
+        for entry in snapshot {
+            let _ = histogram.record_n(entry.value, entry.count, config);
+        }
+        histogram
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Empty | Self::Single { .. } => 0,
+            Self::Sparse(pairs) => pairs
+                .capacity()
+                .checked_mul(std::mem::size_of::<(u64, u64)>())
+                .assured("an allocated Vec's capacity in bytes fits in usize"),
+            Self::Dense(dense) => std::mem::size_of::<HdrHistogram<u64>>()
+                .checked_add(
+                    dense
+                        .distinct_values()
+                        .checked_mul(std::mem::size_of::<u64>())
+                        .assured("an allocated HdrHistogram count array fits in usize"),
+                )
+                .assured("an allocated HdrHistogram total byte size fits in usize"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct HistogramBucket {
     start_at_nanos: i64,
-    histogram: HdrHistogram<u64>,
+    histogram: CompactHistogram,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -946,43 +1224,22 @@ impl HistogramSamples<'_> {
         Some(Self::One(units))
     }
 
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "histogram recording iterates the retained external histogram bucket \
-                      interface"
-        )
-    )]
-    fn record_into(self, histogram: &mut HdrHistogram<u64>) {
+    fn record_into(self, histogram: &mut CompactHistogram, config: HistogramConfig) -> bool {
         // The configured maximum is the top of this metric's bucket ladder, so a sample above it
         // belongs in the top bucket exactly as one past the last explicit boundary does. Clamping
         // here is what puts it there; letting `record` reject it instead would drop the sample and
         // pull every percentile below the truth, which is the one outcome a latency histogram must
         // not produce. The kernel already clamps a batch at the same maximum.
-        let highest = histogram.high();
         match self {
-            Self::One(units) => {
-                histogram
-                    .record(units.min(highest))
-                    .assured("the value was just clamped to the histogram's own maximum");
-            }
-            Self::Elapsed(latencies) => {
-                for bucket in latencies.buckets() {
-                    histogram
-                        .record_n(bucket.lowest_units.min(highest), bucket.count)
-                        .assured("the value was just clamped to the histogram's own maximum");
-                }
-            }
+            Self::One(units) => histogram.record_n(units, 1, config),
+            Self::Elapsed(latencies) => histogram.record_elapsed(latencies, config),
         }
     }
 }
 
 #[derive(Debug)]
 struct TimeRollingHistogram {
-    window: Duration,
-    step: Duration,
-    config: HistogramConfig,
-    buckets: VecDeque<HistogramBucket>,
+    buckets: Vec<HistogramBucket>,
 }
 
 impl TimeRollingHistogram {
@@ -994,12 +1251,9 @@ impl TimeRollingHistogram {
                       record observation"
         )
     )]
-    fn new(window: Duration, step: Duration, buckets: &'static [f64]) -> Self {
+    fn new() -> Self {
         Self {
-            window,
-            step,
-            config: HistogramConfig::for_buckets(buckets),
-            buckets: VecDeque::new(),
+            buckets: Vec::new(),
         }
     }
 
@@ -1010,235 +1264,172 @@ impl TimeRollingHistogram {
             reason = "snapshot installation constructs one retained metric generation"
         )
     )]
-    fn from_snapshot(
-        snapshot: &[RollingHistogramBucketSnapshot],
-        window: Duration,
-        step: Duration,
-        buckets: &'static [f64],
-    ) -> Self {
-        let config = HistogramConfig::for_buckets(buckets);
+    fn from_snapshot(snapshot: &[RollingHistogramBucketSnapshot], config: HistogramConfig) -> Self {
         let mut buckets = snapshot
             .iter()
             .map(|bucket| HistogramBucket {
                 start_at_nanos: bucket.start_at_nanos,
-                histogram: hdr_histogram_from_snapshot(&bucket.values, config),
+                histogram: CompactHistogram::from_snapshot(&bucket.values, config),
             })
             .filter(|bucket| !bucket.histogram.is_empty())
             .collect::<Vec<_>>();
         buckets.sort_by_key(|bucket| bucket.start_at_nanos);
-        Self {
-            window,
-            step,
-            config,
-            buckets: buckets.into(),
-        }
+        buckets.shrink_to_fit();
+        Self { buckets }
     }
 
     /// Records `samples` in the bucket of the window step that holds `now_nanos`.
     ///
     /// A step the window has already moved past keeps samples only while its bucket still exists;
     /// an older step is never reopened, so its samples are not recorded.
-    fn record_at(&mut self, samples: HistogramSamples<'_>, now_nanos: i64) {
-        let current_start = bucket_start(now_nanos, self.step);
-        self.ensure_current_bucket(current_start);
+    fn record_at(
+        &mut self,
+        samples: HistogramSamples<'_>,
+        now_nanos: i64,
+        window: Duration,
+        step: Duration,
+        config: HistogramConfig,
+    ) -> bool {
+        let current_start = bucket_start(now_nanos, step);
+        let mut changed = self.ensure_current_bucket(current_start, window, step);
         // Buckets are ordered by start, and the current step is normally the newest.
         let current = self
             .buckets
             .iter_mut()
             .rev()
             .find(|bucket| bucket.start_at_nanos == current_start);
-        if let Some(bucket) = current {
-            samples.record_into(&mut bucket.histogram);
+        if let Some(bucket) = current
+            && samples.record_into(&mut bucket.histogram, config)
+        {
+            changed = true;
         }
+        changed
     }
 
-    fn summary_at(&self, now_nanos: i64) -> HistogramPercentileSummary {
-        let current_start = bucket_start(now_nanos, self.step);
-        let Some(oldest_start) = oldest_bucket_start(current_start, self.window, self.step) else {
+    fn summary_at(
+        &self,
+        now_nanos: i64,
+        window: Duration,
+        step: Duration,
+        config: HistogramConfig,
+    ) -> HistogramPercentileSummary {
+        let current_start = bucket_start(now_nanos, step);
+        let Some(oldest_start) = oldest_bucket_start(current_start, window, step) else {
             return HistogramPercentileSummary::empty();
         };
-        let mut merged = self.config.new_histogram();
+        let mut merged = None::<HdrHistogram<u64>>;
         for bucket in self.buckets.iter().filter(|bucket| {
-            bucket.start_at_nanos >= oldest_start && bucket.start_at_nanos <= current_start
+            bucket.start_at_nanos >= oldest_start
+                && bucket.start_at_nanos <= current_start
+                && !bucket.histogram.is_empty()
         }) {
-            merged
-                .add(&bucket.histogram)
-                .assured("merged was built from the same self.config as every bucket it holds");
+            let target = merged.get_or_insert_with(|| config.new_histogram());
+            bucket.histogram.add_to_hdr(target);
         }
-        HistogramPercentileSummary::from_histogram(&merged)
+        match merged {
+            Some(merged) => HistogramPercentileSummary::from_histogram(&merged),
+            None => HistogramPercentileSummary::empty(),
+        }
     }
 
     fn to_snapshot(&self) -> Vec<RollingHistogramBucketSnapshot> {
         self.buckets
             .iter()
+            .filter(|bucket| !bucket.histogram.is_empty())
             .map(|bucket| RollingHistogramBucketSnapshot {
                 start_at_nanos: bucket.start_at_nanos,
-                values: hdr_histogram_to_snapshot(&bucket.histogram),
+                values: bucket.histogram.to_snapshot(),
             })
             .collect()
     }
 
-    fn merge_from(&mut self, other: &Self) {
+    fn merge_from(&mut self, other: &Self, config: HistogramConfig) {
         for bucket in &other.buckets {
             if let Some(existing) = self
                 .buckets
                 .iter_mut()
                 .find(|existing| existing.start_at_nanos == bucket.start_at_nanos)
             {
-                existing.histogram.add(&bucket.histogram).assured(
-                    "both ladders come from internal_buckets_for_metric, and aggregation only \
-                     merges series whose aggregate key carries the same metric",
-                );
+                existing.histogram.merge_from(&bucket.histogram, config);
             } else {
-                self.buckets.push_back(bucket.clone());
+                self.buckets.push(bucket.clone());
             }
         }
-        self.buckets
-            .make_contiguous()
-            .sort_by_key(|bucket| bucket.start_at_nanos);
+        self.buckets.sort_by_key(|bucket| bucket.start_at_nanos);
     }
 
-    fn ensure_current_bucket(&mut self, current_start: i64) {
-        let Some(last_start) = self.buckets.back().map(|bucket| bucket.start_at_nanos) else {
-            self.buckets.push_back(HistogramBucket {
+    fn ensure_current_bucket(
+        &mut self,
+        current_start: i64,
+        window: Duration,
+        step: Duration,
+    ) -> bool {
+        let Some(last_start) = self.buckets.last().map(|bucket| bucket.start_at_nanos) else {
+            // Allocate room for one bucket at first instead of Vec's default of four, because an
+            // idle branch usually holds only the step its last batch arrived in.
+            self.buckets.reserve_exact(1);
+            self.buckets.push(HistogramBucket {
                 start_at_nanos: current_start,
-                histogram: self.config.new_histogram(),
+                histogram: CompactHistogram::Empty,
             });
-            return;
+            return true;
         };
         if current_start < last_start {
-            return;
+            return false;
         }
+        let mut changed = false;
         if current_start > last_start {
-            self.buckets.push_back(HistogramBucket {
+            self.buckets.push(HistogramBucket {
                 start_at_nanos: current_start,
-                histogram: self.config.new_histogram(),
+                histogram: CompactHistogram::Empty,
             });
+            changed = true;
         }
-        self.drop_expired(current_start);
+        if self.drop_expired(current_start, window, step) {
+            changed = true;
+        }
+        changed
     }
 
-    fn drop_expired(&mut self, current_start: i64) {
-        let Some(oldest_start) = oldest_bucket_start(current_start, self.window, self.step) else {
+    fn prune_expired_at(&mut self, now_nanos: i64, window: Duration, step: Duration) -> bool {
+        if self.buckets.is_empty() {
+            return false;
+        }
+        let current_start = bucket_start(now_nanos, step);
+        self.drop_expired(current_start, window, step)
+    }
+
+    fn drop_expired(&mut self, current_start: i64, window: Duration, step: Duration) -> bool {
+        let Some(oldest_start) = oldest_bucket_start(current_start, window, step) else {
             self.buckets.clear();
-            return;
+            self.buckets.shrink_to_fit();
+            return true;
         };
-        while self
+        let expired = self
             .buckets
-            .front()
-            .is_some_and(|bucket| bucket.start_at_nanos < oldest_start)
-        {
-            self.buckets.pop_front();
+            .iter()
+            .take_while(|bucket| bucket.start_at_nanos < oldest_start)
+            .count();
+        if expired > 0 {
+            self.buckets.drain(..expired);
+            if self.buckets.is_empty() {
+                self.buckets.shrink_to_fit();
+            }
+            return true;
         }
-    }
-}
-
-#[derive(Debug)]
-struct WallRollingHistogram {
-    inner: TimeRollingHistogram,
-}
-
-impl WallRollingHistogram {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "metric handle installation, inventory snapshots and teardown run outside \
-                      record observation"
-        )
-    )]
-    fn new(window: Duration, step: Duration, buckets: &'static [f64]) -> Self {
-        Self {
-            inner: TimeRollingHistogram::new(window, step, buckets),
-        }
+        false
     }
 
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "snapshot installation constructs one retained metric generation"
-        )
-    )]
-    fn from_snapshot(
-        snapshot: &WallRollingHistogramSnapshot,
-        window: Duration,
-        step: Duration,
-        buckets: &'static [f64],
-    ) -> Self {
-        Self {
-            inner: TimeRollingHistogram::from_snapshot(&snapshot.buckets, window, step, buckets),
-        }
-    }
-
-    fn record(&mut self, samples: HistogramSamples<'_>, now_nanos: i64) {
-        self.inner.record_at(samples, now_nanos);
-    }
-
-    fn summary(&self) -> HistogramPercentileSummary {
-        match current_wall_unix_nanos() {
-            Some(now) => self.inner.summary_at(now),
-            None => HistogramPercentileSummary::empty(),
-        }
-    }
-
-    fn to_snapshot(&self) -> WallRollingHistogramSnapshot {
-        WallRollingHistogramSnapshot {
-            buckets: self.inner.to_snapshot(),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct DomainRollingHistogram {
-    inner: TimeRollingHistogram,
-}
-
-impl DomainRollingHistogram {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "metric handle installation, inventory snapshots and teardown run outside \
-                      record observation"
-        )
-    )]
-    fn new(window: Duration, step: Duration, buckets: &'static [f64]) -> Self {
-        Self {
-            inner: TimeRollingHistogram::new(window, step, buckets),
-        }
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "snapshot installation constructs one retained metric generation"
-        )
-    )]
-    fn from_snapshot(
-        snapshot: &DomainRollingHistogramSnapshot,
-        window: Duration,
-        step: Duration,
-        buckets: &'static [f64],
-    ) -> Self {
-        Self {
-            inner: TimeRollingHistogram::from_snapshot(&snapshot.buckets, window, step, buckets),
-        }
-    }
-
-    fn record(&mut self, samples: HistogramSamples<'_>, domain_now_nanos: i64) {
-        self.inner.record_at(samples, domain_now_nanos);
-    }
-
-    fn summary(&self, now: Option<Timestamp>) -> Option<HistogramPercentileSummary> {
-        Some(self.inner.summary_at(now?.unix_nanos()))
-    }
-
-    fn to_snapshot(&self) -> DomainRollingHistogramSnapshot {
-        DomainRollingHistogramSnapshot {
-            buckets: self.inner.to_snapshot(),
-        }
+    fn heap_bytes(&self) -> usize {
+        let vec_bytes = self
+            .buckets
+            .capacity()
+            .checked_mul(std::mem::size_of::<HistogramBucket>())
+            .assured("an allocated Vec's capacity in bytes fits in usize");
+        self.buckets.iter().fold(vec_bytes, |acc, bucket| {
+            acc.checked_add(bucket.histogram.heap_bytes())
+                .assured("allocated histogram bytes in one rolling window fit in usize")
+        })
     }
 }
 
@@ -1252,10 +1443,14 @@ struct RollingHistogramsSnapshot {
 
 #[derive(Debug)]
 struct RollingHistograms {
-    wall_1m: WallRollingHistogram,
-    wall_15m: WallRollingHistogram,
-    domain_1m: DomainRollingHistogram,
-    domain_15m: DomainRollingHistogram,
+    config: HistogramConfig,
+    wall_1m: TimeRollingHistogram,
+    wall_15m: TimeRollingHistogram,
+    domain_1m: TimeRollingHistogram,
+    domain_15m: TimeRollingHistogram,
+    /// Dynamic heap bytes of the four rolling bucket vectors and any sparse/dense histograms,
+    /// counted on `HeldMemoryHolder::Branches` for per-branch series only.
+    held: Option<HeldBytes>,
 }
 
 impl RollingHistograms {
@@ -1267,16 +1462,14 @@ impl RollingHistograms {
                       record observation"
         )
     )]
-    fn new(buckets: &'static [f64]) -> Self {
+    fn new(buckets: &'static [f64], held: Option<HeldBytes>) -> Self {
         Self {
-            wall_1m: WallRollingHistogram::new(ONE_MINUTE, WALL_HISTOGRAM_1M_STEP, buckets),
-            wall_15m: WallRollingHistogram::new(FIFTEEN_MINUTES, WALL_HISTOGRAM_15M_STEP, buckets),
-            domain_1m: DomainRollingHistogram::new(ONE_MINUTE, DOMAIN_HISTOGRAM_1M_STEP, buckets),
-            domain_15m: DomainRollingHistogram::new(
-                FIFTEEN_MINUTES,
-                DOMAIN_HISTOGRAM_15M_STEP,
-                buckets,
-            ),
+            config: HistogramConfig::for_buckets(buckets),
+            wall_1m: TimeRollingHistogram::new(),
+            wall_15m: TimeRollingHistogram::new(),
+            domain_1m: TimeRollingHistogram::new(),
+            domain_15m: TimeRollingHistogram::new(),
+            held,
         }
     }
 
@@ -1291,35 +1484,48 @@ impl RollingHistograms {
         snapshot: Option<&RollingHistogramsSnapshot>,
         _series_started_at: Instant,
         buckets: &'static [f64],
+        held: Option<HeldBytes>,
     ) -> Self {
         let Some(snapshot) = snapshot else {
-            return Self::new(buckets);
+            return Self::new(buckets, held);
         };
-        Self {
-            wall_1m: WallRollingHistogram::from_snapshot(
-                &snapshot.wall_1m,
-                ONE_MINUTE,
-                WALL_HISTOGRAM_1M_STEP,
-                buckets,
-            ),
-            wall_15m: WallRollingHistogram::from_snapshot(
-                &snapshot.wall_15m,
-                FIFTEEN_MINUTES,
-                WALL_HISTOGRAM_15M_STEP,
-                buckets,
-            ),
-            domain_1m: DomainRollingHistogram::from_snapshot(
-                &snapshot.domain_1m,
-                ONE_MINUTE,
-                DOMAIN_HISTOGRAM_1M_STEP,
-                buckets,
-            ),
-            domain_15m: DomainRollingHistogram::from_snapshot(
-                &snapshot.domain_15m,
-                FIFTEEN_MINUTES,
-                DOMAIN_HISTOGRAM_15M_STEP,
-                buckets,
-            ),
+        let config = HistogramConfig::for_buckets(buckets);
+        let mut rolling = Self {
+            config,
+            wall_1m: TimeRollingHistogram::from_snapshot(&snapshot.wall_1m.buckets, config),
+            wall_15m: TimeRollingHistogram::from_snapshot(&snapshot.wall_15m.buckets, config),
+            domain_1m: TimeRollingHistogram::from_snapshot(&snapshot.domain_1m.buckets, config),
+            domain_15m: TimeRollingHistogram::from_snapshot(&snapshot.domain_15m.buckets, config),
+            held,
+        };
+        rolling.sync_held_bytes();
+        rolling
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        let bytes = self
+            .wall_1m
+            .heap_bytes()
+            .checked_add(self.wall_15m.heap_bytes())
+            .assured("allocated rolling histogram bytes fit in usize");
+        let bytes = bytes
+            .checked_add(self.domain_1m.heap_bytes())
+            .assured("allocated rolling histogram bytes fit in usize");
+        let bytes = bytes
+            .checked_add(self.domain_15m.heap_bytes())
+            .assured("allocated rolling histogram bytes fit in usize");
+        bytes.arch_into()
+    }
+
+    fn sync_held_bytes(&mut self) {
+        if self.held.is_none() {
+            return;
+        }
+        let bytes = self.heap_bytes();
+        if let Some(held) = self.held.as_mut()
+            && held.bytes() != bytes
+        {
+            held.resize(bytes);
         }
     }
 
@@ -1332,37 +1538,142 @@ impl RollingHistograms {
         wall_now_nanos: Option<i64>,
         domain_now_nanos: Option<i64>,
     ) {
+        let mut changed = false;
         if let Some(wall_now_nanos) = wall_now_nanos {
-            self.wall_1m.record(samples, wall_now_nanos);
-            self.wall_15m.record(samples, wall_now_nanos);
+            if self.wall_1m.record_at(
+                samples,
+                wall_now_nanos,
+                ONE_MINUTE,
+                WALL_HISTOGRAM_1M_STEP,
+                self.config,
+            ) {
+                changed = true;
+            }
+            if self.wall_15m.record_at(
+                samples,
+                wall_now_nanos,
+                FIFTEEN_MINUTES,
+                WALL_HISTOGRAM_15M_STEP,
+                self.config,
+            ) {
+                changed = true;
+            }
         }
         if let Some(domain_now_nanos) = domain_now_nanos {
-            self.domain_1m.record(samples, domain_now_nanos);
-            self.domain_15m.record(samples, domain_now_nanos);
+            if self.domain_1m.record_at(
+                samples,
+                domain_now_nanos,
+                ONE_MINUTE,
+                DOMAIN_HISTOGRAM_1M_STEP,
+                self.config,
+            ) {
+                changed = true;
+            }
+            if self.domain_15m.record_at(
+                samples,
+                domain_now_nanos,
+                FIFTEEN_MINUTES,
+                DOMAIN_HISTOGRAM_15M_STEP,
+                self.config,
+            ) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync_held_bytes();
         }
     }
 
-    fn summary(&self, domain_timestamp: Option<Timestamp>) -> RollingHistogramSummary {
+    fn summary(&mut self, domain_timestamp: Option<Timestamp>) -> RollingHistogramSummary {
+        let (wall_1m, wall_15m) = match current_wall_unix_nanos() {
+            Some(now) => {
+                let mut pruned =
+                    self.wall_1m
+                        .prune_expired_at(now, ONE_MINUTE, WALL_HISTOGRAM_1M_STEP);
+                if self
+                    .wall_15m
+                    .prune_expired_at(now, FIFTEEN_MINUTES, WALL_HISTOGRAM_15M_STEP)
+                {
+                    pruned = true;
+                }
+                if pruned {
+                    self.sync_held_bytes();
+                }
+                (
+                    self.wall_1m
+                        .summary_at(now, ONE_MINUTE, WALL_HISTOGRAM_1M_STEP, self.config),
+                    self.wall_15m.summary_at(
+                        now,
+                        FIFTEEN_MINUTES,
+                        WALL_HISTOGRAM_15M_STEP,
+                        self.config,
+                    ),
+                )
+            }
+            None => (
+                HistogramPercentileSummary::empty(),
+                HistogramPercentileSummary::empty(),
+            ),
+        };
+        let domain_1m = domain_timestamp.map(|now| {
+            self.domain_1m.summary_at(
+                now.unix_nanos(),
+                ONE_MINUTE,
+                DOMAIN_HISTOGRAM_1M_STEP,
+                self.config,
+            )
+        });
+        let domain_15m = domain_timestamp.map(|now| {
+            self.domain_15m.summary_at(
+                now.unix_nanos(),
+                FIFTEEN_MINUTES,
+                DOMAIN_HISTOGRAM_15M_STEP,
+                self.config,
+            )
+        });
         RollingHistogramSummary {
-            wall_1m: self.wall_1m.summary(),
-            wall_15m: self.wall_15m.summary(),
-            domain_1m: self.domain_1m.summary(domain_timestamp),
-            domain_15m: self.domain_15m.summary(domain_timestamp),
+            wall_1m,
+            wall_15m,
+            domain_1m,
+            domain_15m,
         }
     }
 
-    fn to_snapshot(&self, _series_started_at: Instant) -> RollingHistogramsSnapshot {
+    fn capture_snapshot(&mut self, _series_started_at: Instant) -> RollingHistogramsSnapshot {
+        if let Some(now) = current_wall_unix_nanos() {
+            let mut pruned = self
+                .wall_1m
+                .prune_expired_at(now, ONE_MINUTE, WALL_HISTOGRAM_1M_STEP);
+            if self
+                .wall_15m
+                .prune_expired_at(now, FIFTEEN_MINUTES, WALL_HISTOGRAM_15M_STEP)
+            {
+                pruned = true;
+            }
+            if pruned {
+                self.sync_held_bytes();
+            }
+        }
         RollingHistogramsSnapshot {
-            wall_1m: self.wall_1m.to_snapshot(),
-            wall_15m: self.wall_15m.to_snapshot(),
-            domain_1m: self.domain_1m.to_snapshot(),
-            domain_15m: self.domain_15m.to_snapshot(),
+            wall_1m: WallRollingHistogramSnapshot {
+                buckets: self.wall_1m.to_snapshot(),
+            },
+            wall_15m: WallRollingHistogramSnapshot {
+                buckets: self.wall_15m.to_snapshot(),
+            },
+            domain_1m: DomainRollingHistogramSnapshot {
+                buckets: self.domain_1m.to_snapshot(),
+            },
+            domain_15m: DomainRollingHistogramSnapshot {
+                buckets: self.domain_15m.to_snapshot(),
+            },
         }
     }
 }
 
 #[derive(Debug)]
 struct AggregatedRollingHistograms {
+    config: HistogramConfig,
     wall_1m: TimeRollingHistogram,
     wall_15m: TimeRollingHistogram,
     domain_1m: TimeRollingHistogram,
@@ -1381,24 +1692,21 @@ impl AggregatedRollingHistograms {
     )]
     fn new(buckets: &'static [f64]) -> Self {
         Self {
-            wall_1m: TimeRollingHistogram::new(ONE_MINUTE, WALL_HISTOGRAM_1M_STEP, buckets),
-            wall_15m: TimeRollingHistogram::new(FIFTEEN_MINUTES, WALL_HISTOGRAM_15M_STEP, buckets),
-            domain_1m: TimeRollingHistogram::new(ONE_MINUTE, DOMAIN_HISTOGRAM_1M_STEP, buckets),
-            domain_15m: TimeRollingHistogram::new(
-                FIFTEEN_MINUTES,
-                DOMAIN_HISTOGRAM_15M_STEP,
-                buckets,
-            ),
+            config: HistogramConfig::for_buckets(buckets),
+            wall_1m: TimeRollingHistogram::new(),
+            wall_15m: TimeRollingHistogram::new(),
+            domain_1m: TimeRollingHistogram::new(),
+            domain_15m: TimeRollingHistogram::new(),
             domain_last_at_nanos: None,
         }
     }
 
     fn add_series(&mut self, series: &HistogramSeries) {
         let rolling = series.rolling_histograms.lock();
-        self.wall_1m.merge_from(&rolling.wall_1m.inner);
-        self.wall_15m.merge_from(&rolling.wall_15m.inner);
-        self.domain_1m.merge_from(&rolling.domain_1m.inner);
-        self.domain_15m.merge_from(&rolling.domain_15m.inner);
+        self.wall_1m.merge_from(&rolling.wall_1m, self.config);
+        self.wall_15m.merge_from(&rolling.wall_15m, self.config);
+        self.domain_1m.merge_from(&rolling.domain_1m, self.config);
+        self.domain_15m.merge_from(&rolling.domain_15m, self.config);
         if let Some(last_at_nanos) = optional_domain_timestamp(&series.domain_last_at_nanos) {
             self.domain_last_at_nanos = Some(match self.domain_last_at_nanos {
                 Some(current) => current.max(last_at_nanos),
@@ -1413,16 +1721,39 @@ impl AggregatedRollingHistograms {
             capacity: None,
             rolling_histograms: RollingHistogramSummary {
                 wall_1m: match current_wall_unix_nanos() {
-                    Some(now) => self.wall_1m.summary_at(now),
+                    Some(now) => self.wall_1m.summary_at(
+                        now,
+                        ONE_MINUTE,
+                        WALL_HISTOGRAM_1M_STEP,
+                        self.config,
+                    ),
                     None => HistogramPercentileSummary::empty(),
                 },
                 wall_15m: match current_wall_unix_nanos() {
-                    Some(now) => self.wall_15m.summary_at(now),
+                    Some(now) => self.wall_15m.summary_at(
+                        now,
+                        FIFTEEN_MINUTES,
+                        WALL_HISTOGRAM_15M_STEP,
+                        self.config,
+                    ),
                     None => HistogramPercentileSummary::empty(),
                 },
-                domain_1m: domain_timestamp.map(|now| self.domain_1m.summary_at(now.unix_nanos())),
-                domain_15m: domain_timestamp
-                    .map(|now| self.domain_15m.summary_at(now.unix_nanos())),
+                domain_1m: domain_timestamp.map(|now| {
+                    self.domain_1m.summary_at(
+                        now.unix_nanos(),
+                        ONE_MINUTE,
+                        DOMAIN_HISTOGRAM_1M_STEP,
+                        self.config,
+                    )
+                }),
+                domain_15m: domain_timestamp.map(|now| {
+                    self.domain_15m.summary_at(
+                        now.unix_nanos(),
+                        FIFTEEN_MINUTES,
+                        DOMAIN_HISTOGRAM_15M_STEP,
+                        self.config,
+                    )
+                }),
             },
         }
     }
@@ -1481,7 +1812,7 @@ impl Default for CounterSeries {
             domain_started_at_nanos: AtomicI64::new(NO_DOMAIN_TIMESTAMP),
             domain_last_at_nanos: AtomicI64::new(NO_DOMAIN_TIMESTAMP),
             value: AtomicU64::new(0),
-            rolling: RollingRates::new(started_at),
+            rolling: RollingRates::new(),
         }
     }
 }
@@ -1501,7 +1832,7 @@ impl CounterSeries {
             let delta = total
                 .checked_sub(previous)
                 .assured("the sampled total does not precede its previously claimed value");
-            self.rolling.observe(delta, None);
+            self.rolling.observe(delta, self.started_at, None);
         }
     }
 
@@ -1520,6 +1851,8 @@ impl CounterSeries {
             Some(started_at) => started_at,
             None => started_at_from_elapsed(snapshot.elapsed_seconds),
         };
+        let (started_at, rolling) =
+            RollingRates::from_snapshot(snapshot.rolling.as_ref(), started_at);
         Self {
             started_at,
             domain_started_at_nanos: AtomicI64::new(
@@ -1531,14 +1864,15 @@ impl CounterSeries {
                 snapshot.domain_last_at_nanos.unwrap_or(NO_DOMAIN_TIMESTAMP),
             ),
             value: AtomicU64::new(snapshot.value),
-            rolling: RollingRates::from_snapshot(snapshot.rolling.as_ref(), started_at),
+            rolling,
         }
     }
 
     fn increment(&self, value: u64, domain_timestamp: Option<Timestamp>) {
         self.value.fetch_add(value, AtomicOrdering::Relaxed);
         self.observe_domain_timestamp(domain_timestamp);
-        self.rolling.observe(value, domain_timestamp);
+        self.rolling
+            .observe(value, self.started_at, domain_timestamp);
     }
 
     fn observe_domain_timestamp(&self, domain_timestamp: Option<Timestamp>) {
@@ -1574,6 +1908,7 @@ impl CounterSeries {
                 &self.domain_last_at_nanos,
             ),
             rolling: self.rolling.summary(
+                self.started_at,
                 optional_domain_timestamp(&self.domain_last_at_nanos)
                     .map(Timestamp::from_unix_nanos),
             ),
@@ -1613,13 +1948,25 @@ impl HistogramSeries {
         )
     )]
     fn new(buckets: &'static [f64]) -> Self {
+        Self::with_held(buckets, None)
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "metric handle installation, inventory snapshots and teardown run outside \
+                      record observation"
+        )
+    )]
+    fn with_held(buckets: &'static [f64], held: Option<HeldBytes>) -> Self {
         Self {
             started_at: Instant::now(),
             domain_started_at_nanos: AtomicI64::new(NO_DOMAIN_TIMESTAMP),
             domain_last_at_nanos: AtomicI64::new(NO_DOMAIN_TIMESTAMP),
             capacity: AtomicU64::new(NO_HISTOGRAM_CAPACITY),
             observed: AtomicBool::new(false),
-            rolling_histograms: Mutex::new(RollingHistograms::new(buckets)),
+            rolling_histograms: Mutex::new(RollingHistograms::new(buckets, held)),
         }
     }
 
@@ -1659,6 +2006,20 @@ impl HistogramSeries {
         )
     )]
     fn from_snapshot(snapshot: &MetricHistogramSnapshot) -> Self {
+        Self::from_snapshot_with_held(snapshot, None)
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "snapshot installation constructs one retained metric generation"
+        )
+    )]
+    fn from_snapshot_with_held(
+        snapshot: &MetricHistogramSnapshot,
+        held: Option<HeldBytes>,
+    ) -> Self {
         let started_at = match snapshot
             .started_at_wall_nanos
             .and_then(instant_from_wall_unix_nanos)
@@ -1683,6 +2044,7 @@ impl HistogramSeries {
                 snapshot.rolling_histograms.as_ref(),
                 started_at,
                 buckets,
+                held,
             )),
         }
     }
@@ -1695,7 +2057,11 @@ impl HistogramSeries {
             domain_started_at_nanos: optional_domain_timestamp(&self.domain_started_at_nanos),
             domain_last_at_nanos: optional_domain_timestamp(&self.domain_last_at_nanos),
             rolling_rates: None,
-            rolling_histograms: Some(self.rolling_histograms.lock().to_snapshot(self.started_at)),
+            rolling_histograms: Some(
+                self.rolling_histograms
+                    .lock()
+                    .capture_snapshot(self.started_at),
+            ),
             bucket_counts: Vec::new(),
             count: 0,
             sum: 0.0,
@@ -1863,6 +2229,25 @@ impl RuntimeMetrics {
     }
 }
 
+#[derive(Debug)]
+struct BranchCounterEntry {
+    series: Arc<CounterSeries>,
+    _held: HeldBytes,
+}
+
+#[derive(Debug)]
+struct BranchHistogramEntry {
+    series: Arc<HistogramSeries>,
+    _held: HeldBytes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LiveBranchScope {
+    domain: String,
+    parametrizer: String,
+    physical_node_id: Option<ClusterNodeName>,
+}
+
 /// Every series one node records into, plus the Prometheus registry they are exported through.
 #[derive(Debug)]
 struct MetricSeries {
@@ -1870,6 +2255,9 @@ struct MetricSeries {
     message_errors: Arc<message_errors::MessageErrorMetrics>,
     state_changes: Arc<state_changes::StateChangeMetrics>,
     connector: ConnectorInteractionMetrics,
+    branches_memory: HeldLine,
+    shared_keys: DashMap<MetricKey, Arc<MetricKey>>,
+    live_branch_scopes: DashMap<LiveBranchScope, Arc<LiveBranchScope>>,
     counters: DashMap<MetricKey, Arc<CounterSeries>>,
     histograms: DashMap<MetricKey, Arc<HistogramSeries>>,
     #[cfg_attr(
@@ -1879,7 +2267,7 @@ struct MetricSeries {
             reason = "the node's metric store keeps series per branch; move each branch's series into its parts in https://app.clickup.com/t/1k5v1m77bnr"
         )
     )]
-    branch_counters: DashMap<BranchMetricKey, Arc<CounterSeries>>,
+    branch_counters: DashMap<BranchMetricKey, BranchCounterEntry>,
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -1887,7 +2275,7 @@ struct MetricSeries {
             reason = "the node's metric store keeps series per branch; move each branch's series into its parts in https://app.clickup.com/t/1k5v1m77bnr"
         )
     )]
-    branch_histograms: DashMap<BranchMetricKey, Arc<HistogramSeries>>,
+    branch_histograms: DashMap<BranchMetricKey, BranchHistogramEntry>,
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -1899,6 +2287,52 @@ struct MetricSeries {
     prometheus: PrometheusMetrics,
 }
 
+impl MetricSeries {
+    fn intern_key(&self, key: MetricKey) -> Arc<MetricKey> {
+        if let Some(existing) = self.shared_keys.get(&key) {
+            return Arc::clone(existing.value());
+        }
+        match self.shared_keys.entry(key.clone()) {
+            Entry::Occupied(entry) => Arc::clone(entry.get()),
+            Entry::Vacant(entry) => {
+                let shared = Arc::new(key);
+                entry.insert(Arc::clone(&shared));
+                shared
+            }
+        }
+    }
+
+    fn lookup_interned_key(&self, key: &MetricKey) -> Option<Arc<MetricKey>> {
+        self.shared_keys
+            .get(key)
+            .map(|entry| Arc::clone(entry.value()))
+    }
+
+    fn intern_live_branch_scope(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        physical_node_id: Option<&ClusterNodeName>,
+    ) -> Arc<LiveBranchScope> {
+        let scope = LiveBranchScope {
+            domain: domain.as_str().to_string(),
+            parametrizer: parametrizer.as_str().to_string(),
+            physical_node_id: physical_node_id.cloned(),
+        };
+        if let Some(existing) = self.live_branch_scopes.get(&scope) {
+            return Arc::clone(existing.value());
+        }
+        match self.live_branch_scopes.entry(scope.clone()) {
+            Entry::Occupied(entry) => Arc::clone(entry.get()),
+            Entry::Vacant(entry) => {
+                let shared = Arc::new(scope);
+                entry.insert(Arc::clone(&shared));
+                shared
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr, EnumIter)]
 #[strum(serialize_all = "lowercase")]
 pub(crate) enum BranchEvictionReason {
@@ -1908,9 +2342,7 @@ pub(crate) enum BranchEvictionReason {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LiveBranchMetricKey {
-    domain: String,
-    parametrizer: String,
-    physical_node_id: Option<ClusterNodeName>,
+    scope: Arc<LiveBranchScope>,
     fingerprint: Option<BranchKeyFingerprint>,
 }
 
@@ -1918,6 +2350,7 @@ struct LiveBranchMetricKey {
 struct BranchReferences {
     count: usize,
     eviction_reason: Option<BranchEvictionReason>,
+    _held: HeldBytes,
 }
 
 #[derive(Debug, Clone)]
@@ -2015,6 +2448,14 @@ struct JemallocMetricsCollector {
 
 impl Default for RuntimeMetrics {
     fn default() -> Self {
+        Self::with_held_memory(&HeldMemory::new())
+    }
+}
+
+impl RuntimeMetrics {
+    /// Metrics whose per-branch series report their retained memory on `held_memory`'s `branches`
+    /// line.
+    pub(crate) fn with_held_memory(held_memory: &HeldMemory) -> Self {
         let prometheus = PrometheusMetrics::new();
         let connector = ConnectorInteractionMetrics::register(&prometheus.registry);
         let inferencer = inferencer::InferencerStateMetricSeries::register(&prometheus.registry);
@@ -2026,6 +2467,9 @@ impl Default for RuntimeMetrics {
                 message_errors,
                 state_changes,
                 connector,
+                branches_memory: held_memory.line(HeldMemoryHolder::Branches),
+                shared_keys: DashMap::new(),
+                live_branch_scopes: DashMap::new(),
                 counters: DashMap::new(),
                 histograms: DashMap::new(),
                 branch_counters: DashMap::new(),
@@ -3976,12 +4420,22 @@ impl RuntimeMetrics {
         branch: BranchKeyFingerprint,
         key: MetricKey,
     ) -> CounterRecorder {
-        let key = BranchMetricKey { branch, key };
+        let key = BranchMetricKey {
+            branch,
+            key: self.series.intern_key(key),
+        };
         let series = match self.series.branch_counters.entry(key) {
-            Entry::Occupied(entry) => Arc::clone(entry.get()),
+            Entry::Occupied(entry) => Arc::clone(&entry.get().series),
             Entry::Vacant(entry) => {
                 let series = Arc::new(CounterSeries::default());
-                entry.insert(Arc::clone(&series));
+                let held = self
+                    .series
+                    .branches_memory
+                    .hold(branch_counter_entry_bytes());
+                entry.insert(BranchCounterEntry {
+                    series: Arc::clone(&series),
+                    _held: held,
+                });
                 series
             }
         };
@@ -4033,12 +4487,25 @@ impl RuntimeMetrics {
         key: MetricKey,
     ) -> HistogramRecorder {
         let buckets = internal_buckets_for_metric(key.metric);
-        let key = BranchMetricKey { branch, key };
+        let key = BranchMetricKey {
+            branch,
+            key: self.series.intern_key(key),
+        };
         let series = match self.series.branch_histograms.entry(key) {
-            Entry::Occupied(entry) => Arc::clone(entry.get()),
+            Entry::Occupied(entry) => Arc::clone(&entry.get().series),
             Entry::Vacant(entry) => {
-                let series = Arc::new(HistogramSeries::new(buckets));
-                entry.insert(Arc::clone(&series));
+                let series = Arc::new(HistogramSeries::with_held(
+                    buckets,
+                    Some(self.series.branches_memory.hold(0)),
+                ));
+                let held = self
+                    .series
+                    .branches_memory
+                    .hold(branch_histogram_entry_bytes());
+                entry.insert(BranchHistogramEntry {
+                    series: Arc::clone(&series),
+                    _held: held,
+                });
                 series
             }
         };
@@ -4046,6 +4513,171 @@ impl RuntimeMetrics {
             series,
             prometheus: None,
         }
+    }
+
+    fn remove_branch_counter(&self, branch: BranchKeyFingerprint, key: &MetricKey) {
+        if let Some(shared) = self.series.lookup_interned_key(key) {
+            self.series.branch_counters.remove(&BranchMetricKey {
+                branch,
+                key: shared,
+            });
+        }
+    }
+
+    fn remove_branch_histogram(&self, branch: BranchKeyFingerprint, key: &MetricKey) {
+        if let Some(shared) = self.series.lookup_interned_key(key) {
+            self.series.branch_histograms.remove(&BranchMetricKey {
+                branch,
+                key: shared,
+            });
+        }
+    }
+
+    /// Withdraws one branch's per-branch relay series in O(1) when the relay owner retires that
+    /// branch.
+    pub(crate) fn remove_relay_branch(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        unit: Unit,
+        physical_node_id: Option<&ClusterNodeName>,
+        direction: &'static str,
+        branch: BranchKeyFingerprint,
+    ) {
+        let messages_key = MetricKey::relay(
+            domain,
+            relay,
+            unit,
+            physical_node_id,
+            "received",
+            MESSAGES_TOTAL,
+        );
+        self.remove_branch_counter(branch, &messages_key);
+        self.remove_branch_counter(branch, &with_metric(&messages_key, BATCHES_TOTAL));
+        self.remove_branch_counter(branch, &with_metric(&messages_key, BYTES_TOTAL));
+        self.remove_branch_histogram(branch, &with_metric(&messages_key, MESSAGES_PER_BATCH));
+        let buffer_key = MetricKey::relay(
+            domain,
+            relay,
+            unit,
+            physical_node_id,
+            direction,
+            RELAY_BUFFER_LEN,
+        );
+        self.remove_branch_histogram(branch, &buffer_key);
+    }
+
+    /// Withdraws one branch's batch series for a node edge in O(1).
+    pub(crate) fn remove_node_branch_batch_series(&self, spec: NodeBatchMetricsSpec<'_>) {
+        let Some(branch) = spec.branch else {
+            return;
+        };
+        let mut key = MetricKey::node(
+            spec.domain,
+            spec.kind,
+            spec.node,
+            spec.physical_node_id,
+            spec.relay,
+            spec.direction,
+            MESSAGES_TOTAL,
+        );
+        key.unit = spec.unit;
+        self.remove_branch_counter(branch, &key);
+        self.remove_branch_counter(branch, &with_metric(&key, BATCHES_TOTAL));
+        self.remove_branch_counter(branch, &with_metric(&key, BYTES_TOTAL));
+        self.remove_branch_histogram(branch, &with_metric(&key, MESSAGES_PER_BATCH));
+    }
+
+    /// Withdraws one branch's input edge series (including delivery latency) in O(1).
+    pub(crate) fn remove_node_branch_input_series(&self, spec: NodeBatchMetricsSpec<'_>) {
+        let Some(branch) = spec.branch else {
+            return;
+        };
+        let mut key = MetricKey::node(
+            spec.domain,
+            spec.kind,
+            spec.node,
+            spec.physical_node_id,
+            spec.relay,
+            "received",
+            MESSAGES_TOTAL,
+        );
+        key.unit = spec.unit;
+        self.remove_branch_counter(branch, &key);
+        self.remove_branch_counter(branch, &with_metric(&key, BATCHES_TOTAL));
+        self.remove_branch_counter(branch, &with_metric(&key, BYTES_TOTAL));
+        self.remove_branch_histogram(branch, &with_metric(&key, MESSAGES_PER_BATCH));
+        self.remove_branch_histogram(branch, &with_metric(&key, DELIVERY_LATENCY_SECONDS));
+    }
+
+    /// Withdraws one branch's streamless message series in O(1).
+    pub(crate) fn remove_unit_branch_message_series(
+        &self,
+        domain: &DomainName,
+        owner: &NodeUnitRef,
+        physical_node_id: Option<&ClusterNodeName>,
+        direction: &'static str,
+        branch: BranchKeyFingerprint,
+    ) {
+        let mut key = MetricKey::node_without_stream(
+            domain,
+            owner.node.kind,
+            &owner.node.identifier,
+            physical_node_id,
+            direction,
+            MESSAGES_TOTAL,
+        );
+        key.unit = owner.unit;
+        self.remove_branch_counter(branch, &key);
+        self.remove_branch_counter(branch, &with_metric(&key, BYTES_TOTAL));
+    }
+
+    /// Withdraws every per-branch series of one processor unit when that unit stops.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "withdrawing a stopped processor unit's per-branch series runs once at unit \
+                      teardown"
+        )
+    )]
+    pub(crate) fn remove_processor_unit_branch_series(
+        &self,
+        domain: &DomainName,
+        kind: ModelKind,
+        processor: &ModelName,
+        unit: Unit,
+    ) {
+        let target_kind = kind.as_str().to_ascii_uppercase();
+        self.series
+            .branch_counters
+            .retain(|key, _| !key_matches_unit(&key.key, domain, &target_kind, processor, unit));
+        self.series
+            .branch_histograms
+            .retain(|key, _| !key_matches_unit(&key.key, domain, &target_kind, processor, unit));
+    }
+
+    /// Withdraws every remaining per-branch series and branch reference of `domain` once its
+    /// execution has stopped.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "withdrawing a stopped domain's per-branch series runs once at domain \
+                      teardown"
+        )
+    )]
+    pub(crate) fn remove_domain_branch_series(&self, domain: &DomainName) {
+        let domain = domain.as_str();
+        self.series
+            .branch_counters
+            .retain(|key, _| key.key.domain != domain);
+        self.series
+            .branch_histograms
+            .retain(|key, _| key.key.domain != domain);
+        self.series
+            .branch_references
+            .retain(|key, _| key.scope.domain != domain);
     }
 
     pub(crate) fn register_ingestor_quiesce(
@@ -4530,12 +5162,10 @@ impl RuntimeMetrics {
         fingerprint: Option<BranchKeyFingerprint>,
     ) {
         let physical_node = physical_node_label(physical_node_id);
-        let metric_key = LiveBranchMetricKey {
-            domain: domain.as_str().to_string(),
-            parametrizer: parametrizer.as_str().to_string(),
-            physical_node_id: physical_node_id.cloned(),
-            fingerprint,
-        };
+        let scope = self
+            .series
+            .intern_live_branch_scope(domain, parametrizer, physical_node_id);
+        let metric_key = LiveBranchMetricKey { scope, fingerprint };
         match self.series.branch_references.entry(metric_key) {
             Entry::Occupied(mut entry) => {
                 let references = entry.get_mut();
@@ -4546,9 +5176,15 @@ impl RuntimeMetrics {
                 references.eviction_reason = None;
             }
             Entry::Vacant(entry) => {
+                let held_bytes = if fingerprint.is_some() {
+                    branch_reference_entry_bytes()
+                } else {
+                    0
+                };
                 entry.insert(BranchReferences {
                     count: 1,
                     eviction_reason: None,
+                    _held: self.series.branches_memory.hold(held_bytes),
                 });
                 self.series
                     .prometheus
@@ -4576,12 +5212,10 @@ impl RuntimeMetrics {
         reason: BranchEvictionReason,
     ) {
         let physical_node = physical_node_label(physical_node_id);
-        let metric_key = LiveBranchMetricKey {
-            domain: domain.as_str().to_string(),
-            parametrizer: parametrizer.as_str().to_string(),
-            physical_node_id: physical_node_id.cloned(),
-            fingerprint,
-        };
+        let scope = self
+            .series
+            .intern_live_branch_scope(domain, parametrizer, physical_node_id);
+        let metric_key = LiveBranchMetricKey { scope, fingerprint };
         let (removed_key, record_eviction) = match self.series.branch_references.entry(metric_key) {
             Entry::Occupied(mut entry) if entry.get().count > 1 => {
                 let references = entry.get_mut();
@@ -4635,12 +5269,10 @@ impl RuntimeMetrics {
         fingerprint: Option<BranchKeyFingerprint>,
     ) {
         let physical_node = physical_node_label(physical_node_id);
-        let metric_key = LiveBranchMetricKey {
-            domain: domain.as_str().to_string(),
-            parametrizer: parametrizer.as_str().to_string(),
-            physical_node_id: physical_node_id.cloned(),
-            fingerprint,
-        };
+        let scope = self
+            .series
+            .intern_live_branch_scope(domain, parametrizer, physical_node_id);
+        let metric_key = LiveBranchMetricKey { scope, fingerprint };
         let removed_key = match self.series.branch_references.entry(metric_key) {
             Entry::Occupied(mut entry) if entry.get().count > 1 => {
                 entry.get_mut().count -= 1;
@@ -5072,7 +5704,7 @@ impl RuntimeMetrics {
                         physical_node_id,
                     )
             })
-            .map(|entry| entry.value().to_snapshot(entry.key().key.clone()))
+            .map(|entry| entry.value().series.to_snapshot((*entry.key().key).clone()))
             .collect::<Vec<_>>();
         counters.sort_by(|left, right| left.key.cmp(&right.key));
         let mut histograms = self
@@ -5081,7 +5713,7 @@ impl RuntimeMetrics {
             .iter()
             .filter(|entry| {
                 entry.key().branch == branch
-                    && entry.value().was_observed()
+                    && entry.value().series.was_observed()
                     && key_matches_target(
                         &entry.key().key,
                         domain,
@@ -5090,7 +5722,7 @@ impl RuntimeMetrics {
                         physical_node_id,
                     )
             })
-            .map(|entry| entry.value().to_snapshot(entry.key().key.clone()))
+            .map(|entry| entry.value().series.to_snapshot((*entry.key().key).clone()))
             .collect::<Vec<_>>();
         histograms.sort_by(|left, right| left.key.cmp(&right.key));
         RuntimeMetricsSnapshot {
@@ -5287,18 +5919,43 @@ impl RuntimeMetrics {
             let Ok(key) = MetricKey::try_from(counter.key.clone()) else {
                 continue;
             };
+            let shared = self.series.intern_key(key);
+            let held = self
+                .series
+                .branches_memory
+                .hold(branch_counter_entry_bytes());
             self.series.branch_counters.insert(
-                BranchMetricKey { branch, key },
-                Arc::new(CounterSeries::from_snapshot(&counter)),
+                BranchMetricKey {
+                    branch,
+                    key: shared,
+                },
+                BranchCounterEntry {
+                    series: Arc::new(CounterSeries::from_snapshot(&counter)),
+                    _held: held,
+                },
             );
         }
         for histogram in snapshot.histograms {
             let Ok(key) = MetricKey::try_from(histogram.key.clone()) else {
                 continue;
             };
+            let shared = self.series.intern_key(key);
+            let held = self
+                .series
+                .branches_memory
+                .hold(branch_histogram_entry_bytes());
             self.series.branch_histograms.insert(
-                BranchMetricKey { branch, key },
-                Arc::new(HistogramSeries::from_snapshot(&histogram)),
+                BranchMetricKey {
+                    branch,
+                    key: shared,
+                },
+                BranchHistogramEntry {
+                    series: Arc::new(HistogramSeries::from_snapshot_with_held(
+                        &histogram,
+                        Some(self.series.branches_memory.hold(0)),
+                    )),
+                    _held: held,
+                },
             );
         }
     }
@@ -5568,14 +6225,14 @@ impl RuntimeMetrics {
                 continue;
             }
             let Some(statistics) =
-                counter_dataflow_statistics(&series.key, &entry.value().summary())
+                counter_dataflow_statistics(&series.key, &entry.value().series.summary())
             else {
                 continue;
             };
             add_dataflow_statistics(branches.entry(series.branch).or_default(), statistics);
         }
         for entry in self.series.branch_histograms.iter() {
-            if !entry.value().was_observed() {
+            if !entry.value().series.was_observed() {
                 continue;
             }
             let series = entry.key();
@@ -5583,7 +6240,7 @@ impl RuntimeMetrics {
                 continue;
             }
             let Some(statistics) =
-                histogram_dataflow_statistics(&series.key, &entry.value().summary())
+                histogram_dataflow_statistics(&series.key, &entry.value().series.summary())
             else {
                 continue;
             };
@@ -5896,9 +6553,20 @@ fn current_wall_unix_seconds() -> Option<f64> {
 ///
 /// A host clock set before 1970, or past the year 2262, has no `i64` nanosecond reading. Rates and
 /// ages derived from it are simply not reported for as long as that holds.
+///
+/// Shuttle does not model elapsed wall time, so under `feature = "shuttle"` this returns a fixed
+/// timestamp rather than reading the OS clock; otherwise a 10-second wall-clock bucket crossing
+/// mid-DFS changes the number of held-memory atomic updates between executions and breaks
+/// deterministic replay.
+#[cfg(feature = "shuttle")]
+fn current_wall_unix_nanos() -> Option<i64> {
+    Some(1_700_000_000_000_000_000)
+}
+
+#[cfg(not(feature = "shuttle"))]
 fn current_wall_unix_nanos() -> Option<i64> {
     let duration = nervix_primitives::time::system_time()
-        .duration_since(UNIX_EPOCH)
+        .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
     i64::try_from(duration.as_nanos()).ok()
 }
@@ -5908,6 +6576,12 @@ fn current_wall_unix_nanos() -> Option<i64> {
 /// The conversion inherits [`current_wall_unix_nanos`]'s range, and it also declines an instant so
 /// far in the past that its offset does not fit. Both mean the same thing to the caller: this
 /// sample carries no wall-clock timestamp.
+#[cfg(feature = "shuttle")]
+fn wall_unix_nanos_from_instant(_instant: Instant) -> Option<i64> {
+    current_wall_unix_nanos()
+}
+
+#[cfg(not(feature = "shuttle"))]
 fn wall_unix_nanos_from_instant(instant: Instant) -> Option<i64> {
     let now = current_wall_unix_nanos()?;
     let elapsed = i64::try_from(instant.elapsed().as_nanos()).ok()?;
@@ -6103,22 +6777,6 @@ fn hdr_histogram_to_snapshot(histogram: &HdrHistogram<u64>) -> Vec<HdrRecordedVa
             count: value.count_at_value(),
         })
         .collect()
-}
-
-fn hdr_histogram_from_snapshot(
-    snapshot: &[HdrRecordedValueSnapshot],
-    config: HistogramConfig,
-) -> HdrHistogram<u64> {
-    let mut histogram = config.new_histogram();
-    for value in snapshot {
-        // Clamped for the same reason as `TimeRollingHistogram::record`: a snapshot written when
-        // the ladder reached further still describes observations that belong in this histogram's
-        // top bucket, and dropping them would silently lower the restored percentiles.
-        histogram
-            .record_n(value.value.min(config.highest_trackable_value), value.count)
-            .assured("the value was just clamped to the histogram's own maximum");
-    }
-    histogram
 }
 
 fn bucket_start(timestamp_nanos: i64, step: Duration) -> i64 {
@@ -6860,10 +7518,17 @@ mod tests {
         assert_eq!(children.series.rejected.get(), 5);
     }
 
-    fn record_value_at(histogram: &mut TimeRollingHistogram, value: f64, now_nanos: i64) {
+    fn record_value_at(
+        histogram: &mut TimeRollingHistogram,
+        value: f64,
+        now_nanos: i64,
+        window: Duration,
+        step: Duration,
+        config: HistogramConfig,
+    ) {
         let samples = HistogramSamples::one(value)
             .expect("a finite, non-negative test value has recorded units");
-        histogram.record_at(samples, now_nanos);
+        histogram.record_at(samples, now_nanos, window, step, config);
     }
 
     fn assert_histogram_percentile_near(actual: Option<f64>, expected: f64) {
@@ -7128,14 +7793,13 @@ mod tests {
 
     #[test]
     fn messages_per_batch_percentiles_preserve_batches_through_65536_messages() {
-        let mut histogram = TimeRollingHistogram::new(
-            Duration::from_secs(60),
-            Duration::from_secs(10),
-            INTERNAL_MESSAGE_BATCH_BUCKETS,
-        );
-        record_value_at(&mut histogram, 65_536.0, 0);
+        let window = Duration::from_secs(60);
+        let step = Duration::from_secs(10);
+        let config = HistogramConfig::for_buckets(INTERNAL_MESSAGE_BATCH_BUCKETS);
+        let mut histogram = TimeRollingHistogram::new();
+        record_value_at(&mut histogram, 65_536.0, 0, window, step, config);
 
-        let summary = histogram.summary_at(1_000_000_000);
+        let summary = histogram.summary_at(1_000_000_000, window, step, config);
         assert_histogram_percentile_near(summary.p50, 65_536.0);
         assert_histogram_percentile_near(summary.p90, 65_536.0);
         assert_histogram_percentile_near(summary.p99, 65_536.0);
@@ -7189,19 +7853,18 @@ mod tests {
 
     #[test]
     fn rolling_histogram_percentiles_expire_by_window_bucket_age() {
-        let mut histogram = TimeRollingHistogram::new(
-            Duration::from_secs(60),
-            Duration::from_secs(10),
-            MESSAGE_BATCH_BUCKETS,
-        );
-        record_value_at(&mut histogram, 10.0, 0);
-        record_value_at(&mut histogram, 20.0, 0);
+        let window = Duration::from_secs(60);
+        let step = Duration::from_secs(10);
+        let config = HistogramConfig::for_buckets(MESSAGE_BATCH_BUCKETS);
+        let mut histogram = TimeRollingHistogram::new();
+        record_value_at(&mut histogram, 10.0, 0, window, step, config);
+        record_value_at(&mut histogram, 20.0, 0, window, step, config);
 
-        let present = histogram.summary_at(59 * 1_000_000_000);
+        let present = histogram.summary_at(59 * 1_000_000_000, window, step, config);
         assert_histogram_percentile_near(present.p50, 10.0);
         assert_histogram_percentile_near(present.p90, 20.0);
 
-        let expired = histogram.summary_at(70 * 1_000_000_000);
+        let expired = histogram.summary_at(70 * 1_000_000_000, window, step, config);
         assert_eq!(expired.p50, None);
         assert_eq!(expired.p90, None);
         assert_eq!(expired.p99, None);
@@ -7209,17 +7872,16 @@ mod tests {
 
     #[test]
     fn rolling_histogram_uses_observed_values_not_prometheus_bucket_boundaries() {
-        let mut histogram = TimeRollingHistogram::new(
-            Duration::from_secs(60),
-            Duration::from_secs(10),
-            MESSAGE_BATCH_BUCKETS,
-        );
+        let window = Duration::from_secs(60);
+        let step = Duration::from_secs(10);
+        let config = HistogramConfig::for_buckets(MESSAGE_BATCH_BUCKETS);
+        let mut histogram = TimeRollingHistogram::new();
         for _ in 0..100 {
-            record_value_at(&mut histogram, 2.0, 0);
+            record_value_at(&mut histogram, 2.0, 0, window, step, config);
         }
-        record_value_at(&mut histogram, 500.0, 0);
+        record_value_at(&mut histogram, 500.0, 0, window, step, config);
 
-        let summary = histogram.summary_at(1_000_000_000);
+        let summary = histogram.summary_at(1_000_000_000, window, step, config);
         assert_histogram_percentile_near(summary.p50, 2.0);
         assert_histogram_percentile_near(summary.p90, 2.0);
         assert_histogram_percentile_near(summary.p99, 2.0);
@@ -7230,19 +7892,18 @@ mod tests {
         // LATENCY_BUCKETS tops out at 30 seconds. A request slower than that is exactly the
         // observation a latency percentile exists to expose, so it has to be counted at the
         // maximum rather than dropped for being out of range.
-        let mut histogram = TimeRollingHistogram::new(
-            Duration::from_secs(60),
-            Duration::from_secs(10),
-            LATENCY_BUCKETS,
-        );
+        let window = Duration::from_secs(60);
+        let step = Duration::from_secs(10);
+        let config = HistogramConfig::for_buckets(LATENCY_BUCKETS);
+        let mut histogram = TimeRollingHistogram::new();
         for _ in 0..90 {
-            record_value_at(&mut histogram, 0.001, 0);
+            record_value_at(&mut histogram, 0.001, 0, window, step, config);
         }
         for _ in 0..10 {
-            record_value_at(&mut histogram, 3_600.0, 0);
+            record_value_at(&mut histogram, 3_600.0, 0, window, step, config);
         }
 
-        let summary = histogram.summary_at(1_000_000_000);
+        let summary = histogram.summary_at(1_000_000_000, window, step, config);
         assert_histogram_percentile_near(summary.p50, 0.001);
         assert!(
             summary.p99.is_some_and(|p99| p99 >= 30.0),
@@ -7271,8 +7932,23 @@ mod tests {
         let old = now_wall - 2 * 60 * 1_000_000_000;
         {
             let mut rolling = histogram.rolling_histograms.lock();
-            record_value_at(&mut rolling.wall_1m.inner, 10.0, old);
-            record_value_at(&mut rolling.wall_15m.inner, 10.0, old);
+            let config = rolling.config;
+            record_value_at(
+                &mut rolling.wall_1m,
+                10.0,
+                old,
+                ONE_MINUTE,
+                WALL_HISTOGRAM_1M_STEP,
+                config,
+            );
+            record_value_at(
+                &mut rolling.wall_15m,
+                10.0,
+                old,
+                FIFTEEN_MINUTES,
+                WALL_HISTOGRAM_15M_STEP,
+                config,
+            );
             histogram.observed.store(true, AtomicOrdering::Relaxed);
         }
         metrics.series.histograms.insert(key, Arc::new(histogram));
@@ -7294,13 +7970,13 @@ mod tests {
         let last = now
             .checked_sub(std::time::Duration::from_secs(5 * 60))
             .expect("old instant should be representable");
-        let ema = WallEma::new(last, rate_decay_tau_seconds(ONE_MINUTE));
+        let ema = WallEma::new();
         ema.value_bits
             .store(100.0_f64.to_bits(), AtomicOrdering::Relaxed);
         ema.last_elapsed_nanos.store(0, AtomicOrdering::Relaxed);
 
         let decayed = ema
-            .value_at(now)
+            .value_at(now, last, rate_decay_tau_seconds(ONE_MINUTE))
             .expect("ema with value and timestamp should summarize");
         assert!(decayed < 1.0, "expected old EMA to decay, got {decayed}");
     }
@@ -7311,13 +7987,13 @@ mod tests {
         let last = now
             .checked_sub(std::time::Duration::from_secs(60))
             .expect("old instant should be representable");
-        let ema = WallEma::new(last, rate_decay_tau_seconds(ONE_MINUTE));
+        let ema = WallEma::new();
         ema.value_bits
             .store(100.0_f64.to_bits(), AtomicOrdering::Relaxed);
         ema.last_elapsed_nanos.store(0, AtomicOrdering::Relaxed);
 
         let decayed = ema
-            .value_at(now)
+            .value_at(now, last, rate_decay_tau_seconds(ONE_MINUTE))
             .expect("ema with value and timestamp should summarize");
         assert!(
             decayed < 1.0,
@@ -7327,10 +8003,15 @@ mod tests {
 
     #[test]
     fn one_minute_rate_ema_reacts_to_short_rate_changes() {
-        let ema = WallEma::new(Instant::now(), rate_decay_tau_seconds(ONE_MINUTE));
+        let ema = WallEma::new();
         ema.value_bits
             .store(10.0_f64.to_bits(), AtomicOrdering::Relaxed);
-        observe_ema_sample(&ema.value_bits, 100.0, 5.0, ema.tau_seconds);
+        observe_ema_sample(
+            &ema.value_bits,
+            100.0,
+            5.0,
+            rate_decay_tau_seconds(ONE_MINUTE),
+        );
 
         let value = load_ema_value(&ema.value_bits).expect("sampled EMA should have a value");
         assert!(
@@ -7349,13 +8030,18 @@ mod tests {
             last_at_wall_nanos: Some(now_wall - five_minutes),
         };
 
-        let restored = WallEma::from_snapshot(
-            &snapshot,
-            Instant::now(),
-            rate_decay_tau_seconds(ONE_MINUTE),
-        );
+        let base_started_at = Instant::now();
+        let last_at = WallEma::snapshot_last_at(&snapshot, base_started_at);
+        let started_at = last_at
+            .filter(|last_at| *last_at < base_started_at)
+            .unwrap_or(base_started_at);
+        let restored = WallEma::from_snapshot(&snapshot, started_at, last_at);
         let decayed = restored
-            .value_at(Instant::now())
+            .value_at(
+                Instant::now(),
+                started_at,
+                rate_decay_tau_seconds(ONE_MINUTE),
+            )
             .expect("restored EMA should summarize");
         assert!(
             decayed < 1.0,
@@ -7368,7 +8054,8 @@ mod tests {
         let now_wall = current_wall_unix_nanos().expect("wall clock should be available");
         let five_minutes = 5_i64 * 60 * 1_000_000_000;
         let old = now_wall - five_minutes;
-        let mut histogram = HistogramConfig::for_buckets(MESSAGE_BATCH_BUCKETS).new_histogram();
+        let config = HistogramConfig::for_buckets(MESSAGE_BATCH_BUCKETS);
+        let mut histogram = config.new_histogram();
         let _ = histogram.record(
             scaled_histogram_value(10.0).expect("ten seconds has a scaled histogram value"),
         );
@@ -7379,16 +8066,126 @@ mod tests {
             }],
         };
 
-        let restored = WallRollingHistogram::from_snapshot(
-            &snapshot,
-            ONE_MINUTE,
-            WALL_HISTOGRAM_1M_STEP,
-            MESSAGE_BATCH_BUCKETS,
-        );
-        let summary = restored.summary();
+        let restored = TimeRollingHistogram::from_snapshot(&snapshot.buckets, config);
+        let summary = restored.summary_at(now_wall, ONE_MINUTE, WALL_HISTOGRAM_1M_STEP, config);
         assert_eq!(summary.p50, None);
         assert_eq!(summary.p90, None);
         assert_eq!(summary.p99, None);
+    }
+
+    #[test]
+    fn compact_histogram_transitions_from_single_to_sparse_to_dense_with_exact_percentiles() {
+        let config = HistogramConfig::for_buckets(INTERNAL_MESSAGE_BATCH_BUCKETS);
+        let mut compact = CompactHistogram::Empty;
+        let mut reference = config.new_histogram();
+
+        // Single value: no heap allocation.
+        for _ in 0..5 {
+            compact.record_n(1_000, 1, config);
+            reference.record(1_000).expect("in bounds");
+        }
+        assert!(matches!(compact, CompactHistogram::Single { .. }));
+        assert_eq!(compact.heap_bytes(), 0);
+
+        // Sparse values up to the promotion threshold.
+        for index in 2..=u64::try_from(SPARSE_HISTOGRAM_MAX_VALUES).expect("fits u64") {
+            let value = index * 1_000;
+            compact.record_n(value, index, config);
+            reference.record_n(value, index).expect("in bounds");
+        }
+        assert!(matches!(compact, CompactHistogram::Sparse(_)));
+        assert!(compact.heap_bytes() <= 2048);
+
+        let mut sparse_merged = config.new_histogram();
+        compact.add_to_hdr(&mut sparse_merged);
+        assert_eq!(
+            HistogramPercentileSummary::from_histogram(&sparse_merged).p50,
+            HistogramPercentileSummary::from_histogram(&reference).p50
+        );
+        assert_eq!(
+            HistogramPercentileSummary::from_histogram(&sparse_merged).p99,
+            HistogramPercentileSummary::from_histogram(&reference).p99
+        );
+
+        // One more distinct value promotes to dense HdrHistogram.
+        let extra = (u64::try_from(SPARSE_HISTOGRAM_MAX_VALUES).expect("fits u64") + 1) * 1_000;
+        compact.record_n(extra, 1, config);
+        reference.record(extra).expect("in bounds");
+        assert!(matches!(compact, CompactHistogram::Dense(_)));
+
+        let mut dense_merged = config.new_histogram();
+        compact.add_to_hdr(&mut dense_merged);
+        assert_eq!(
+            HistogramPercentileSummary::from_histogram(&dense_merged).p50,
+            HistogramPercentileSummary::from_histogram(&reference).p50
+        );
+        assert_eq!(
+            HistogramPercentileSummary::from_histogram(&dense_merged).p90,
+            HistogramPercentileSummary::from_histogram(&reference).p90
+        );
+        assert_eq!(
+            HistogramPercentileSummary::from_histogram(&dense_merged).p99,
+            HistogramPercentileSummary::from_histogram(&reference).p99
+        );
+
+        // Snapshot round-trip preserves counts and percentiles.
+        let snapshot = compact.to_snapshot();
+        let restored = CompactHistogram::from_snapshot(&snapshot, config);
+        let mut restored_merged = config.new_histogram();
+        restored.add_to_hdr(&mut restored_merged);
+        assert_eq!(
+            HistogramPercentileSummary::from_histogram(&restored_merged).p99,
+            HistogramPercentileSummary::from_histogram(&reference).p99
+        );
+    }
+
+    #[test]
+    fn branch_metric_series_report_on_branches_holder_and_drop_to_zero_on_removal() {
+        let held = HeldMemory::new();
+        let metrics = RuntimeMetrics::with_held_memory(&held);
+        let domain = DomainName::parse("main").expect("valid domain");
+        let relay = RelayName::parse("orders").expect("valid identifier");
+        let physical = ClusterNodeName::parse("node-1").expect("valid name");
+        let branch = tenant_branch("c-1");
+
+        assert_eq!(held.report().bytes_of(HeldMemoryHolder::Branches), Some(0));
+        assert_eq!(held.report().total_bytes, 0);
+
+        let handle = metrics.resolve_relay_metrics(
+            &domain,
+            &relay,
+            Unit::partition(0),
+            Some(&physical),
+            "concrete",
+            Some(branch),
+        );
+        let created_bytes = held
+            .report()
+            .bytes_of(HeldMemoryHolder::Branches)
+            .expect("branches line present");
+        assert!(created_bytes > 0);
+        assert_eq!(held.report().total_bytes, created_bytes);
+
+        handle.observe_batch(1, 160, Some(Timestamp::from_unix_nanos(1_000_000_000)));
+        handle.observe_buffer(1, 16);
+        let observed_bytes = held
+            .report()
+            .bytes_of(HeldMemoryHolder::Branches)
+            .expect("branches line present");
+        assert!(observed_bytes > created_bytes);
+        assert_eq!(held.report().total_bytes, observed_bytes);
+
+        drop(handle);
+        metrics.remove_relay_branch(
+            &domain,
+            &relay,
+            Unit::partition(0),
+            Some(&physical),
+            "concrete",
+            branch,
+        );
+        assert_eq!(held.report().bytes_of(HeldMemoryHolder::Branches), Some(0));
+        assert_eq!(held.report().total_bytes, 0);
     }
 
     #[test]
@@ -8076,16 +8873,21 @@ mod tests {
             }
         }
 
-        let mut one_at_a_time = config.new_histogram();
+        let mut one_at_a_time_compact = CompactHistogram::Empty;
         for elapsed in elapsed_nanos(now, &instants) {
             let seconds = Duration::from_nanos(elapsed).as_secs_f64();
             HistogramSamples::one(seconds)
                 .expect("an elapsed time has recorded units")
-                .record_into(&mut one_at_a_time);
+                .record_into(&mut one_at_a_time_compact, config);
         }
-        let mut per_batch = config.new_histogram();
+        let mut per_batch_compact = CompactHistogram::Empty;
         let batch = ElapsedHistogram::new(&layout, now, &instants);
-        HistogramSamples::Elapsed(&batch).record_into(&mut per_batch);
+        HistogramSamples::Elapsed(&batch).record_into(&mut per_batch_compact, config);
+
+        let mut one_at_a_time = config.new_histogram();
+        one_at_a_time_compact.add_to_hdr(&mut one_at_a_time);
+        let mut per_batch = config.new_histogram();
+        per_batch_compact.add_to_hdr(&mut per_batch);
 
         assert_eq!(batch.total(), one_at_a_time.len());
         assert_eq!(recorded_values(&per_batch), recorded_values(&one_at_a_time));

@@ -1492,7 +1492,7 @@ async fn run_junction_branch(
     runtime: Runtime,
     domain: DomainName,
     branch: BranchRuntime,
-    input: mpsc::Receiver<BranchTaskInput>,
+    input: mpsc::Receiver<Box<BranchTaskInput>>,
     commands: mpsc::Receiver<ProcessorBranchCommand>,
 ) {
     let processor = named::<ModelName>("route_orders");
@@ -2217,14 +2217,14 @@ mod waiting_for_required_state {
             );
             self.task
                 .input
-                .send(BranchTaskInput {
+                .send(Box::new(BranchTaskInput {
                     input: ProcessorBranchInput {
                         relay: self.input.clone(),
                         batch,
                         work: NodeQuiesceWorkGuard::begin(counters),
                     },
                     report: None,
-                })
+                }))
                 .await
                 .expect("the branch takes input until it is stopped");
             completion
@@ -2364,14 +2364,14 @@ mod owed_activity_reports {
             );
             self.task
                 .input
-                .send(BranchTaskInput {
+                .send(Box::new(BranchTaskInput {
                     input: ProcessorBranchInput {
                         relay: self.input.clone(),
                         batch,
                         work: NodeQuiesceWorkGuard::begin(counters),
                     },
                     report,
-                })
+                }))
                 .await
                 .expect("the branch takes input until it is stopped");
             completion

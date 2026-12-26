@@ -587,6 +587,7 @@ pub(super) struct RelayOwnerTask {
 pub(super) struct RelayOwnerBranch {
     incarnation: Option<u64>,
     recorders: Arc<RelayMetricRecorders>,
+    _held: nervix_execution::HeldBytes,
 }
 
 pub(super) struct RelayOwnerBranchState {
@@ -630,6 +631,7 @@ impl RelayOwnerBranchState {
         &mut self,
         runtime: &Runtime,
         domain: &DomainName,
+        relay: &RelayName,
         unit: Unit,
         services: &RelayBoundaryServices,
     ) {
@@ -639,6 +641,7 @@ impl RelayOwnerBranchState {
         let Ok(view) = runtime.branch_partition_view_for_unit(domain, parametrizer, unit) else {
             return;
         };
+        let physical_node_id = self.physical_node_id.as_ref();
         self.instances.retain(|key, part| {
             let held = view.entry(key).map(|entry| entry.incarnation);
             let keep = match (part.incarnation, held) {
@@ -651,6 +654,14 @@ impl RelayOwnerBranchState {
             };
             if !keep {
                 services.remove_branch_slots(&Some(key.clone()));
+                runtime.inner.metrics.remove_relay_branch(
+                    domain,
+                    relay,
+                    unit,
+                    physical_node_id,
+                    RELAY_BUFFER_DIRECTION_CONCRETE,
+                    key.fingerprint(),
+                );
             }
             keep
         });
@@ -2501,11 +2512,26 @@ impl Runtime {
             RELAY_BUFFER_DIRECTION_CONCRETE,
             Some(key.fingerprint()),
         ));
+        let held_bytes = std::mem::size_of::<BranchKey>()
+            .checked_add(std::mem::size_of::<RelayOwnerBranch>())
+            .assured("constant struct sizes of one relay owner branch fit in usize");
+        let held_bytes = held_bytes
+            .checked_add(std::mem::size_of::<RelayMetricRecorders>())
+            .assured("constant struct sizes of one relay owner branch fit in usize");
+        let held_bytes = held_bytes
+            .checked_add(16)
+            .assured("constant struct sizes of one relay owner branch fit in usize");
+        let held = self
+            .executor()
+            .held_memory()
+            .line(nervix_models::HeldMemoryHolder::Branches)
+            .hold(held_bytes.arch_into());
         branches.instances.insert(
             key.clone(),
             RelayOwnerBranch {
                 incarnation,
                 recorders: recorders.clone(),
+                _held: held,
             },
         );
         RelayOwnerBatchBranch::Held(recorders)
@@ -2654,7 +2680,7 @@ impl Runtime {
             loop {
                 nervix_primitives::task::consume_budget().await;
                 if partition_changed && deliveries.is_empty() {
-                    branches.follow_partition(&runtime, &domain, unit, &services);
+                    branches.follow_partition(&runtime, &domain, &relay, unit, &services);
                     partition_changed = false;
                 }
                 // An owner told to hand on holds nothing once its buffer is empty and every

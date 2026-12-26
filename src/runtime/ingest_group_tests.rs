@@ -1761,11 +1761,12 @@ async fn parametrized_root_without_children_acks_success() {
         metrics: BranchRuntimeMetrics {
             source_dirty: BranchMetricsMark::default(),
             processor_dirty: HashMap::default(),
-            source: root_metrics,
+            source: Some(root_metrics),
             source_input: None,
             processor_inputs: HashMap::default(),
             processor_outputs: HashMap::default(),
         },
+        _held: None,
     };
     let (acks, completion) = AckSet::root();
     let schema = test_schema(&[("tenant", ParseAsType::String)]);
@@ -1862,7 +1863,7 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
     assert!(
         parametrized_runtime
             .sender()
-            .send(BranchHandOver::counted_apart(batch))
+            .send(Box::new(BranchHandOver::counted_apart(batch)))
             .await
             .is_ok(),
         "branch entrypoint should accept an ingestor-prepared batch"
@@ -2025,11 +2026,9 @@ impl UnreadEntrypoint {
     /// Hands the entrypoint one row per user id and returns each row's acknowledgement
     /// completion, in the same order.
     async fn send(&self, user_ids: std::ops::RangeInclusive<u32>) -> Vec<AckCompletion> {
-        send_user_rows(
-            &self.parametrized.sender(),
-            user_ids,
-            BranchHandOver::counted_apart,
-        )
+        send_user_rows(&self.parametrized.sender(), user_ids, |batch| {
+            Box::new(BranchHandOver::counted_apart(batch))
+        })
         .await
     }
 
@@ -2200,7 +2199,7 @@ async fn a_checkpoint_waits_only_for_the_hand_overs_accepted_before_it() {
 /// Hands `route` one row of `key` carrying `user_id`, and returns its acknowledgement completion. A
 /// route that stops taking input fails the test instead of holding it forever.
 async fn send_keyed_row(
-    route: &mpsc::Sender<BranchHandOver>,
+    route: &mpsc::Sender<Box<BranchHandOver>>,
     key: &Option<BranchKey>,
     user_id: u32,
 ) -> AckCompletion {
@@ -2214,7 +2213,7 @@ async fn send_keyed_row(
     .expect("ingestor output batch should build");
     let sent = timeout(
         Duration::from_secs(60),
-        route.send(BranchHandOver::counted_apart(batch)),
+        route.send(Box::new(BranchHandOver::counted_apart(batch))),
     )
     .await
     .expect("the route takes each row within a minute");

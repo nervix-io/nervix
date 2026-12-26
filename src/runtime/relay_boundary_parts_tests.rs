@@ -804,12 +804,13 @@ fn branch_ingesting_orders(
         metrics: BranchRuntimeMetrics {
             source_dirty: BranchMetricsMark::default(),
             processor_dirty: ahash::HashMap::default(),
-            source,
+            source: Some(source),
             source_input: None,
             processor_inputs: ahash::HashMap::default(),
             processor_outputs: ahash::HashMap::default(),
         },
         remote_ack_timing: runtime.remote_ack_timing().clone(),
+        _held: None,
         unit_tenure: None,
     }
 }

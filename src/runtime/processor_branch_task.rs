@@ -180,7 +180,7 @@ pub(super) enum ProcessorBranchCommand {
 }
 
 pub(super) struct ProcessorBranchTask {
-    pub(super) input: mpsc::Sender<BranchTaskInput>,
+    pub(super) input: mpsc::Sender<Box<BranchTaskInput>>,
     pub(super) commands: mpsc::Sender<ProcessorBranchCommand>,
     /// Ends the branch's deliveries, for a drop, which waits for none. A branch whose lifetime ended
     /// ends them itself as it takes its stop.
@@ -1715,8 +1715,8 @@ async fn deliver_processor_node_input(
         drop(work);
         return;
     };
-    if let Err(mpsc::error::SendError(BranchTaskInput { input, .. })) = task.input.send(input).await
-    {
+    if let Err(mpsc::error::SendError(boxed)) = task.input.send(Box::new(input)).await {
+        let BranchTaskInput { input, .. } = *boxed;
         runtime_handle.handle_internal_processor_error_for_acks(
             domain,
             template.owner.node.kind,
@@ -2028,7 +2028,7 @@ async fn run_processor_branch_task(
     context: ProcessorRuntimeContext,
     identity: ProcessorBranchRunIdentity,
     mut branch: BranchRuntime,
-    input: mpsc::Receiver<BranchTaskInput>,
+    input: mpsc::Receiver<Box<BranchTaskInput>>,
     mut commands: BranchCommands,
     quiesce_counters: Arc<NodeQuiesceCounters>,
     mut snapshot: ProcessorSnapshotTask,
@@ -2044,6 +2044,11 @@ async fn run_processor_branch_task(
         tenure,
     } = context;
     branch.unit_tenure = Some(tenure);
+    let _held_task = branch.hold_processor_branch_task(
+        std::mem::size_of::<Box<BranchTaskInput>>(),
+        std::mem::size_of::<ProcessorBranchCommand>(),
+        std::mem::size_of::<ProcessorBranchTask>(),
+    );
     let mut course = BranchCourse::follow(course, branch.owner.node.kind);
     let mut force_flush = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
@@ -2451,6 +2456,12 @@ async fn run_processor_branch_task(
         branch.release_processor_held_work_as_done(&processor, &mut released);
     }
     stop_processor_snapshot_task(&mut branch, &processor, &mut snapshot, stop_mode.as_ref()).await;
+    nervix_primitives::expect_lint!(
+        nervix::lifecycle_call,
+        "a stopping processor branch task withdraws the exact per-branch metric series it \
+         installed",
+        branch.retire_branch_metrics()
+    );
     match stop_mode {
         Some(ProcessorBranchStopMode::Evict | ProcessorBranchStopMode::Forget) => {
             if let Some(node) = branch.processors.get(&processor) {
@@ -2497,7 +2508,7 @@ async fn run_processor_branch_task(
 /// over, and its other events go on meanwhile, as they did while the unit held the batch for its
 /// report.
 struct BranchInputs {
-    channel: mpsc::Receiver<BranchTaskInput>,
+    channel: mpsc::Receiver<Box<BranchTaskInput>>,
     owed: Option<OwedInput>,
 }
 
@@ -2527,7 +2538,7 @@ impl BranchInputs {
             return NextBranchInput::Answered { owed, record };
         }
         match self.channel.recv().await {
-            Some(received) => NextBranchInput::Received(received),
+            Some(received) => NextBranchInput::Received(*received),
             None => NextBranchInput::Ended,
         }
     }
@@ -2547,7 +2558,7 @@ impl BranchInputs {
                 report: Some(report),
             });
         }
-        self.channel.try_recv().ok()
+        self.channel.try_recv().ok().map(|boxed| *boxed)
     }
 }
 
