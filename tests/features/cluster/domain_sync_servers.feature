@@ -274,11 +274,11 @@ Feature: SYNC waits for a server that is down and never claims a safety it did n
       RELOCATE DEDUPLICATOR ledger ONTO NODE node-3 IGNORE PREFERENCES;
       """
     And client "operator" is connected to the leader node
-    Then node "node-1" eventually accepts http traffic for host "sync-takeover-{{test_id}}.example.com" path "/payments"
+    When http payload is acknowledged within "30s" by node "node-1" with host "sync-takeover-{{test_id}}.example.com" path "/payments"
       """
       {"tenant":"alpha","payment_id":"paid-1"}
       """
-    When http payload is posted to node "node-1" with host "sync-takeover-{{test_id}}.example.com" path "/payments"
+    And http payload is acknowledged within "30s" by node "node-1" with host "sync-takeover-{{test_id}}.example.com" path "/payments"
       """
       {"tenant":"beta","payment_id":"paid-1"}
       """
@@ -293,9 +293,12 @@ Feature: SYNC waits for a server that is down and never claims a safety it did n
     And the first forced recovery publication reaches its pause
     When application health probes from node "node-1" to node "node-3" are restored
     Then within "30s" node "node-1" reports node "node-3" not lost
-    When http payloads are posted in order to node "node-1" with host "sync-takeover-{{test_id}}.example.com" path "/payments"
+    When http payload is acknowledged within "30s" by node "node-1" with host "sync-takeover-{{test_id}}.example.com" path "/payments"
       """
       {"tenant":"alpha","payment_id":"paid-2"}
+      """
+    And http payload is acknowledged within "30s" by node "node-1" with host "sync-takeover-{{test_id}}.example.com" path "/payments"
+      """
       {"tenant":"beta","payment_id":"paid-2"}
       """
     And this Plexus command request begins executing in the background on the leader node
