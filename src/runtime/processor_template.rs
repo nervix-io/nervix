@@ -53,6 +53,9 @@ pub(super) enum BranchWasmGeneration {
     /// The one the branch's partition records as its own, as this node's view of the partition
     /// holds it, or every branch's.
     Recorded,
+    /// The newer of the generation the unit's lifecycle or handoff already knew for this lifetime
+    /// and what the branch's partition records for it.
+    AtLeast(Option<nervix_models::WasmStateGeneration>),
     /// The one a coordinated reset of the branch begins, which its partition records once the
     /// reset commits.
     Begun(nervix_models::WasmStateGeneration),
@@ -975,19 +978,32 @@ impl BranchTemplate {
         match wasm_generation {
             BranchWasmGeneration::Begun(generation) => Some(generation),
             BranchWasmGeneration::Recorded => {
-                let (Some(parametrizer), Some(key)) = (self.parametrizer.as_ref(), key.as_ref())
-                else {
-                    return None;
-                };
-                runtime.recorded_branch_wasm_generation(
-                    domain,
-                    parametrizer,
-                    key,
-                    incarnation,
-                    &ModelName::from(&self.owner.node.identifier),
-                )
+                self.recorded_own_wasm_generation(runtime, domain, key, incarnation)
+            }
+            BranchWasmGeneration::AtLeast(known) => {
+                known.max(self.recorded_own_wasm_generation(runtime, domain, key, incarnation))
             }
         }
+    }
+
+    fn recorded_own_wasm_generation(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        key: &Option<BranchKey>,
+        incarnation: u64,
+    ) -> Option<nervix_models::WasmStateGeneration> {
+        let (Some(parametrizer), Some(key)) = (self.parametrizer.as_ref(), key.as_ref()) else {
+            return None;
+        };
+        runtime.recorded_branch_wasm_generation(
+            domain,
+            parametrizer,
+            self.owner.unit,
+            key,
+            incarnation,
+            &ModelName::from(&self.owner.node.identifier),
+        )
     }
 
     /// Prepare every inferencer's shared definition: its output schema and, for an inferencer

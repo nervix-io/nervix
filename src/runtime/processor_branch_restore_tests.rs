@@ -1107,6 +1107,7 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
             ProcessorBranchSlot::Released(ReleasedProcessorBranch {
                 last_activity: released_at,
                 incarnation: 4,
+                wasm_generation: None,
                 checkpoints: Vec::new(),
                 start: holder_start(1),
             }),
@@ -2086,12 +2087,14 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
             key: alpha.clone(),
             restored_at: Timestamp::from_unix_nanos(2_000),
             incarnation: 3,
+            wasm_generation: None,
             pending_materialized: VecDeque::new(),
         },
         ProcessorBranchHandoff {
             key: beta.clone(),
             restored_at: Timestamp::from_unix_nanos(2_000),
             incarnation: 4,
+            wasm_generation: None,
             pending_materialized: VecDeque::new(),
         },
     ];
@@ -2304,6 +2307,7 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
         key: alpha.clone(),
         restored_at: Timestamp::from_unix_nanos(2_000),
         incarnation: 6,
+        wasm_generation: None,
         pending_materialized: VecDeque::new(),
     };
 

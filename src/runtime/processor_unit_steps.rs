@@ -486,7 +486,10 @@ fn begin_branch_stops(
             // A released slot holds no running branch, so it leaves at once, and no task of it ends
             // here to empty the state it kept for its claimant.
             parts.remove(&key);
-            if let Some(placement) = retained_state_placement(context, template, &key) {
+            let wasm_generation = slot.wasm_generation();
+            if let Some(placement) =
+                retained_state_placement(context, template, &key, wasm_generation)
+            {
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "a released branch leaving its unit withdraws the exact state kept for its \
@@ -496,7 +499,7 @@ fn begin_branch_stops(
                         .withdraw_released_branch_state(&placement)
                 );
             }
-            leave_unit(context, template, &key);
+            leave_unit(context, template, &key, wasm_generation);
         }
     }
     if stopping.is_empty() {
@@ -534,7 +537,12 @@ pub(super) fn finish_branch_stops(
     let Stopped { branches } = stopped;
     for branch in branches {
         parts.remove(&branch.key);
-        leave_unit(context, template, &branch.key);
+        leave_unit(
+            context,
+            template,
+            &branch.key,
+            branch.slot.wasm_generation(),
+        );
         // The key can already have a new lifetime, whose part had to wait for this one to end.
         parts.follow_again(&branch.key);
     }
@@ -546,6 +554,7 @@ fn retained_state_placement(
     context: &ProcessorRuntimeContext,
     template: &BranchTemplate,
     key: &Option<BranchKey>,
+    wasm_generation: Option<WasmStateGeneration>,
 ) -> Option<RuntimeStatePlacement> {
     let owner = &template.owner;
     let state = match owner.node.kind {
@@ -557,14 +566,27 @@ fn retained_state_placement(
         _ => return None,
     };
     // A partitioned processor keeps each branch under the unit that owns it.
-    let placement = context.runtime_handle.owner_state_placement_for_unit(
-        &context.domain,
-        state,
-        owner.node.kind,
-        ModelName::from(&owner.node.identifier),
-        owner.unit,
-        key.clone(),
-    );
+    let processor = ModelName::from(&owner.node.identifier);
+    let placement = if state == RuntimeStateKind::WasmProcessor {
+        context
+            .runtime_handle
+            .owner_wasm_state_placement_for_branch(
+                &context.domain,
+                processor,
+                owner.unit,
+                key.clone(),
+                wasm_generation,
+            )
+    } else {
+        context.runtime_handle.owner_state_placement_for_unit(
+            &context.domain,
+            state,
+            owner.node.kind,
+            processor,
+            owner.unit,
+            key.clone(),
+        )
+    };
     match placement {
         Ok(placement) => Some(placement),
         Err(error) => {
@@ -582,9 +604,10 @@ pub(super) fn leave_unit(
     context: &ProcessorRuntimeContext,
     template: &BranchTemplate,
     key: &Option<BranchKey>,
+    wasm_generation: Option<WasmStateGeneration>,
 ) {
     let processor = ModelName::from(&template.owner.node.identifier);
-    if let Some(placement) = retained_state_placement(context, template, key) {
+    if let Some(placement) = retained_state_placement(context, template, key, wasm_generation) {
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "a branch leaving its unit withdraws its exact retained state placement",

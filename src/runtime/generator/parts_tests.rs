@@ -143,3 +143,57 @@ async fn a_generators_parts_end_with_it() {
 
     assert!(held.is_empty(), "nothing of the unit is left in the branch");
 }
+
+/// A branch removed from its partition while its route still holds buffered rows (such as a key
+/// departing to another partition under `PARTITIONS INHERITED`) stays until those rows are
+/// flushed, then leaves the view once `end_moved` runs.
+#[nervix_primitives::test]
+async fn a_removed_branch_that_holds_buffered_rows_stays_until_flushed() {
+    let runtime = Runtime::default();
+    let acme = tenant("acme");
+    let (mut parts, partition) = generator(&runtime, [(acme.clone(), 1)]);
+    parts.follow().await;
+
+    let tracker = runtime.domain_ack_root_tracker(&domain("default"));
+    let (acks, _completion) = AckSet::tracked_root(tracker);
+    let row = test_runtime_row([("value".to_string(), RuntimeValue::I64(42))]);
+    for branch in parts.branches().iter() {
+        branch.with_state(&parts, |state| {
+            state.route(0).pending.push(RelayMessage {
+                key: Some(acme.clone()),
+                record: row.clone(),
+                acks: acks.clone(),
+            });
+        });
+    }
+
+    partition.publish(
+        2,
+        [(
+            acme.clone(),
+            1,
+            nervix_interconnect::BranchDecisionKind::Remove,
+        )],
+    );
+    parts.follow().await;
+
+    let remaining = parts.branches().iter().collect::<Vec<_>>();
+    assert_eq!(
+        remaining.len(),
+        1,
+        "a removed branch with buffered rows must stay until the generator flushes them"
+    );
+    assert!(!remaining[0].decided);
+    let pending = remaining[0]
+        .with_state(&parts, |state| state.route(0).take_pending())
+        .assured("the branch still holds this unit's part");
+    assert_eq!(pending.len(), 1);
+
+    parts.end_moved(&remaining[0]);
+    parts.follow().await;
+    assert_eq!(
+        parts.branches().iter().count(),
+        0,
+        "once flushed, the departed branch leaves the view"
+    );
+}

@@ -1230,6 +1230,7 @@ impl Runtime {
                         }
                         flushed_any_branch = true;
                     }
+                    parts.end_moved(&branch);
                 }
                 did_scheduled_work |= flushed_any_branch;
 

@@ -312,6 +312,7 @@ impl PendingProcessorBranchRestore {
                         ProcessorBranchTaskError::HandedOffLifecycleUnavailable,
                     ));
                 };
+                let processor = ModelName::from(&template.owner.node.identifier);
                 let mut lifetimes = Vec::with_capacity(handoffs.len());
                 for handoff in handoffs {
                     if handoff.incarnation > lifecycle.lsm() {
@@ -323,11 +324,15 @@ impl PendingProcessorBranchRestore {
                             },
                         ));
                     }
+                    let mut wasm = nervix_models::BranchWasmStates::none();
+                    if let Some(generation) = handoff.wasm_generation {
+                        wasm.begin_generation(processor.clone(), generation);
+                    }
                     lifetimes.push(BranchSnapshotEntry {
                         key: handoff.key.clone(),
                         last_ingestion: handoff.restored_at,
                         incarnation: handoff.incarnation,
-                        wasm: nervix_models::BranchWasmStates::none(),
+                        wasm,
                     });
                 }
                 let plan = RestorePlan {
@@ -575,6 +580,7 @@ impl RestorePlan {
             .pause_processor_branch_restore_if_armed(&context.domain, &template.owner.node)
             .await;
         let opening = RetainedStateOpening::ReportingWaits(executor);
+        let processor = ModelName::from(&template.owner.node.identifier);
         let mut branches = Vec::with_capacity(lifetimes.len());
         for lifetime in lifetimes {
             nervix_primitives::task::consume_budget().await;
@@ -584,7 +590,7 @@ impl RestorePlan {
                 lifetime.key.clone(),
                 ProcessorBranchLifetime::Restored,
                 lifetime.incarnation,
-                BranchWasmGeneration::Recorded,
+                BranchWasmGeneration::AtLeast(lifetime.wasm.generation_of(&processor)),
                 &opening,
             )
             .await?;

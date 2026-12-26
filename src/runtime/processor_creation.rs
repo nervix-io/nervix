@@ -183,7 +183,7 @@ async fn end_unreachable(
         )
         .await;
     }
-    leave_unit(context, template, &branch);
+    leave_unit(context, template, &branch, part.slot.wasm_generation());
 }
 
 #[cfg(test)]

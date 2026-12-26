@@ -327,12 +327,12 @@ impl ProcessorParts {
 
 impl ProcessorParts {
     /// What the unit's lifecycle records about `branch`'s WASM guest state: the generation its
-    /// running branch of a WASM processor runs, which a replica holds the branch's copies against.
-    /// A branch whose task is changing or was released records none, and nothing is judged
-    /// against it.
+    /// running or released branch of a WASM processor runs, which a replica holds the branch's
+    /// copies against. A branch whose task is changing records none, and nothing is judged against
+    /// it.
     fn lifecycle_wasm_record(&self, branch: &HeldBranch) -> nervix_models::BranchWasmStates {
         let mut record = nervix_models::BranchWasmStates::none();
-        if let Some(generation) = branch.slot.live().and_then(|task| task.wasm_generation) {
+        if let Some(generation) = branch.slot.wasm_generation() {
             record.begin_generation(self.node.identifier.clone(), generation);
         }
         record

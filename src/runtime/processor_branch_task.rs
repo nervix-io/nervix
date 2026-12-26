@@ -589,6 +589,7 @@ pub(super) struct ProcessorBranchHandoff {
     pub(super) key: Option<BranchKey>,
     pub(super) restored_at: Timestamp,
     pub(super) incarnation: u64,
+    pub(super) wasm_generation: Option<WasmStateGeneration>,
     pub(super) pending_materialized: VecDeque<PendingMaterializedBatch>,
 }
 
@@ -2544,14 +2545,19 @@ async fn run_processor_branch_task(
             let restored_at = finalization_snapshot
                 .verified("a handoff stop always finalizes with the snapshot its command captured")
                 .now();
-            let pending_materialized = match branch.processors.get_mut(&processor) {
-                Some(processor) => std::mem::take(&mut processor.pending_materialized),
-                None => VecDeque::new(),
-            };
+            let (wasm_generation, pending_materialized) =
+                match branch.processors.get_mut(&processor) {
+                    Some(processor) => (
+                        processor.wasm_generation(),
+                        std::mem::take(&mut processor.pending_materialized),
+                    ),
+                    None => (None, VecDeque::new()),
+                };
             let handoff = ProcessorBranchHandoff {
                 key: branch.key.clone(),
                 restored_at,
                 incarnation,
+                wasm_generation,
                 pending_materialized,
             };
             response

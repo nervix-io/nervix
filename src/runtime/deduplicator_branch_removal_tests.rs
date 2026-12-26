@@ -536,6 +536,7 @@ async fn a_released_branch_its_partition_removes_leaves_no_keys() {
         ProcessorBranchSlot::Released(ReleasedProcessorBranch {
             last_activity: handed_over.restored_at,
             incarnation: handed_over.incarnation,
+            wasm_generation: None,
             checkpoints: Vec::new(),
             start: holder_start(1),
         }),

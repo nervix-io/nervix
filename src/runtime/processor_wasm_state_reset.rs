@@ -149,6 +149,7 @@ async fn restore_processor_wasm_state_reset_branches(
         let ProcessorBranchHandoff {
             restored_at,
             incarnation,
+            wasm_generation,
             pending_materialized,
             ..
         } = handoff;
@@ -165,7 +166,7 @@ async fn restore_processor_wasm_state_reset_branches(
                 incarnation,
                 // An aborted reset was never published, so its partition recorded nothing and the
                 // branch resumes the generation it ran.
-                BranchWasmGeneration::Recorded,
+                BranchWasmGeneration::AtLeast(wasm_generation),
             )
         )
         .await
@@ -908,6 +909,7 @@ impl ProcessorWasmStateResetContext<'_> {
             let own = self.unit.runtime_handle.recorded_branch_wasm_generation(
                 &self.unit.domain,
                 &parametrizer,
+                self.template.owner.unit,
                 &key,
                 incarnation,
                 &processor,

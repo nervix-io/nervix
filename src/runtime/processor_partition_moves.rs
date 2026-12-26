@@ -41,7 +41,7 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind, ModelName, NodeRef,
-    PartitionEpochNumber, Timestamp, Unit,
+    PartitionEpochNumber, Timestamp, Unit, WasmStateGeneration,
 };
 use nervix_primitives::sync::{Arc, CancellationToken, DropGuard};
 use nervix_recovery::NoReceiver as _;
@@ -124,6 +124,15 @@ impl ProcessorBranchSlot {
             Self::Released(released) => Some(released.incarnation),
         }
     }
+
+    /// The generation of guest state a WASM branch runs or held when released, if any.
+    pub(super) fn wasm_generation(&self) -> Option<WasmStateGeneration> {
+        match self {
+            Self::Live(task) => task.wasm_generation,
+            Self::Released(released) => released.wasm_generation,
+            Self::Changing => None,
+        }
+    }
 }
 
 /// A processor's part of one branch on this node, held by the branch's parts container: the
@@ -140,6 +149,7 @@ pub(in crate::runtime) struct ProcessorBranchPart {
 pub(super) struct ReleasedProcessorBranch {
     pub(super) last_activity: Timestamp,
     pub(super) incarnation: u64,
+    pub(super) wasm_generation: Option<WasmStateGeneration>,
     pub(super) checkpoints: Vec<ReleasedCheckpoint>,
     /// The start of this unit's part in the transition that released the key.
     pub(super) start: HolderStart,
@@ -166,21 +176,39 @@ impl ReleasedProcessorBranch {
         template: &BranchTemplate,
         key: &Option<BranchKey>,
     ) -> PartitionClaimOutcome {
-        if template.owner.node.kind == ModelKind::WasmProcessor
-            && let Ok(current) = context.runtime_handle.owner_state_placement_for_unit(
-                &context.domain,
-                RuntimeStateKind::WasmProcessor,
-                template.owner.node.kind,
-                ModelName::from(&template.owner.node.identifier),
-                template.owner.unit,
-                key.clone(),
-            )
-        {
-            let mut current_lifetime = self.clone();
-            current_lifetime
-                .checkpoints
-                .retain(|checkpoint| checkpoint.placement.state == current.state);
-            return current_lifetime.outcome();
+        if template.owner.node.kind == ModelKind::WasmProcessor {
+            let processor = ModelName::from(&template.owner.node.identifier);
+            let recorded =
+                template
+                    .parametrizer
+                    .as_ref()
+                    .zip(key.as_ref())
+                    .and_then(|(parametrizer, key)| {
+                        context.runtime_handle.recorded_branch_wasm_generation(
+                            &context.domain,
+                            parametrizer,
+                            template.owner.unit,
+                            key,
+                            self.incarnation,
+                            &processor,
+                        )
+                    });
+            if let Ok(current) = context
+                .runtime_handle
+                .owner_wasm_state_placement_for_branch(
+                    &context.domain,
+                    processor,
+                    template.owner.unit,
+                    key.clone(),
+                    self.wasm_generation.max(recorded),
+                )
+            {
+                let mut current_lifetime = self.clone();
+                current_lifetime
+                    .checkpoints
+                    .retain(|checkpoint| checkpoint.placement.state == current.state);
+                return current_lifetime.outcome();
+            }
         }
         self.outcome()
     }
@@ -1707,6 +1735,7 @@ pub(super) fn begin_holder_step(
                         &context.domain,
                         template,
                         &request.key,
+                        released.wasm_generation,
                     );
                     reply.answer(Ok(moves.await_forgotten(parts)));
                 }
@@ -1882,9 +1911,12 @@ pub(super) fn finish_forget(
 ) {
     let Forgotten { branch, response } = forgotten;
     parts.remove(&branch.key);
-    context
-        .runtime_handle
-        .retire_moved_branch_state(&context.domain, template, &branch.key);
+    context.runtime_handle.retire_moved_branch_state(
+        &context.domain,
+        template,
+        &branch.key,
+        branch.slot.wasm_generation(),
+    );
     let answer = match moves {
         Some(moves) => Ok(moves.await_forgotten(parts)),
         None => Err(RemoteOperationFailure::not_ready(
@@ -1937,10 +1969,12 @@ async fn release_branch(
             }
         }
     }
-    let checkpoints = describe_released_checkpoints(context, template, key).await?;
+    let checkpoints =
+        describe_released_checkpoints(context, template, key, handoff.wasm_generation).await?;
     Ok(ReleasedProcessorBranch {
         last_activity: handoff.restored_at,
         incarnation: handoff.incarnation,
+        wasm_generation: handoff.wasm_generation,
         checkpoints,
         start,
     })
@@ -1950,14 +1984,23 @@ async fn describe_released_checkpoints(
     context: &ProcessorRuntimeContext,
     template: &BranchTemplate,
     key: &Option<BranchKey>,
+    wasm_generation: Option<WasmStateGeneration>,
 ) -> Result<Vec<ReleasedCheckpoint>, RemoteOperationFailure> {
     let runtime = &context.runtime_handle;
     let processor = ModelName::from(&template.owner.node.identifier);
     let subject = || {
         RemoteOperationSubject::entity(&context.domain, template.owner.node.kind, processor.clone())
     };
-    let placement = runtime
-        .owner_state_placement_for_unit(
+    let placement = if template.owner.node.kind == ModelKind::WasmProcessor {
+        runtime.owner_wasm_state_placement_for_branch(
+            &context.domain,
+            processor.clone(),
+            template.owner.unit,
+            key.clone(),
+            wasm_generation,
+        )
+    } else {
+        runtime.owner_state_placement_for_unit(
             &context.domain,
             processor_state_kind(template.owner.node.kind),
             template.owner.node.kind,
@@ -1965,7 +2008,8 @@ async fn describe_released_checkpoints(
             template.owner.unit,
             key.clone(),
         )
-        .map_err(|error| RemoteOperationFailure::failed(subject(), format!("{error:#}")))?;
+    }
+    .map_err(|error| RemoteOperationFailure::failed(subject(), format!("{error:#}")))?;
     let Some(admitted) = runtime.resolve_state_replication_request(&placement) else {
         // A branch that never published state has nothing to move.
         return Ok(Vec::new());
@@ -2144,16 +2188,28 @@ impl Runtime {
         domain: &DomainName,
         template: &BranchTemplate,
         key: &Option<BranchKey>,
+        wasm_generation: Option<WasmStateGeneration>,
     ) {
-        let state = processor_state_kind(template.owner.node.kind);
-        let placement = self.owner_state_placement_for_unit(
-            domain,
-            state,
-            template.owner.node.kind,
-            ModelName::from(&template.owner.node.identifier),
-            template.owner.unit,
-            key.clone(),
-        );
+        let processor = ModelName::from(&template.owner.node.identifier);
+        let placement = if template.owner.node.kind == ModelKind::WasmProcessor {
+            self.owner_wasm_state_placement_for_branch(
+                domain,
+                processor,
+                template.owner.unit,
+                key.clone(),
+                wasm_generation,
+            )
+        } else {
+            let state = processor_state_kind(template.owner.node.kind);
+            self.owner_state_placement_for_unit(
+                domain,
+                state,
+                template.owner.node.kind,
+                processor,
+                template.owner.unit,
+                key.clone(),
+            )
+        };
         match placement {
             Ok(placement) => self.drop_retained_branch_state(&placement),
             Err(error) => {

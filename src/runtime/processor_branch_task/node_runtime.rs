@@ -1739,6 +1739,7 @@ async fn handoff_all_processor_branches(
                     key,
                     restored_at: released.last_activity,
                     incarnation: released.incarnation,
+                    wasm_generation: released.wasm_generation,
                     pending_materialized: VecDeque::new(),
                 });
                 continue;

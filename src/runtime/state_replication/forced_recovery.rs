@@ -130,14 +130,7 @@ impl Runtime {
             for entry in entries {
                 nervix_primitives::task::consume_budget().await;
                 let placement = self
-                    .owner_state_placement_for_unit(
-                        domain,
-                        state,
-                        scheduled.kind(),
-                        scheduled.identifier.clone(),
-                        unit,
-                        entry.key,
-                    )
+                    .owner_branch_state_placement_for_entry(domain, state, &scheduled, unit, &entry)
                     .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
                         kind: scheduled.kind(),
                         identifier: scheduled.identifier.clone(),

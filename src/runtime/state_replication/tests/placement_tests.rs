@@ -177,3 +177,156 @@ async fn evicting_a_window_branch_withdraws_the_state_of_the_unit_that_evicts_it
         "the evicted branch's window state stays retained under its partition unit"
     );
 }
+
+/// Forced recovery and ownership handoff resolve each WASM branch's checkpoint in the newer of
+/// the generation its branch lifecycle lists and the generation its parametrizer partition's view
+/// records for that exact incarnation, bounded by the unit's committed generations.
+#[test]
+fn handoff_and_recovery_place_a_reset_wasm_branch_in_the_newer_known_generation() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    let processor = named::<ModelName>("counting_guest");
+    let parametrizer = named::<ParametrizerName>("by_tenant");
+    let unit = nervix_models::Unit::SINGLE;
+    let acme = string_branch_key("tenant", "acme").expect("acme is concrete");
+    let mut schedule = wasm_processor_node();
+    let request = CommandExecutionReference::parse("reset-acme").expect("a valid reference");
+    assert!(schedule.placement.begin_wasm_state_reset(
+        request,
+        WasmStateResetScope::Branch(acme.fingerprint()),
+        WasmStateResetReason::Operator,
+        None,
+    ));
+    let began = schedule
+        .placement
+        .units
+        .values()
+        .find_map(|scheduled| scheduled.wasm_state_reset.as_ref())
+        .expect("the reset is published")
+        .generation();
+    let install = |schedule: &NodeSchedule| {
+        runtime.install_schedule_state_identities(&ScheduledDomain::new(
+            domain.clone(),
+            vec![schedule.clone()],
+            Vec::new(),
+        ));
+    };
+    install(&schedule);
+
+    let execution_node = ExecutionNode {
+        identifier: processor.clone(),
+        identity: NodeRef::new(ModelKind::WasmProcessor, processor.clone()),
+        resolved_parametrization: Some(nervix_models::ResolvedParametrization::AwaitingTopology {
+            parametrizer: parametrizer.clone(),
+            schema: nervix_models::SchemaDefinition {
+                name: named("tenant_key"),
+                fields: Vec::new(),
+            },
+        }),
+        schema_fingerprint: SchemaFingerprint::from_digest([5; 32]),
+        inferencer_model: None,
+        units: Default::default(),
+        materialized_relay: false,
+        parametrizer: None,
+        ownership_state_components: Vec::new(),
+        gate_relays: Vec::new(),
+        executes_on_every_cluster_node: false,
+        partition_transition: None,
+    };
+    let generation_of = |entry: &BranchSnapshotEntry<Option<BranchKey>>| {
+        let placement = runtime
+            .owner_branch_state_placement_for_entry(
+                &domain,
+                RuntimeStateKind::WasmProcessor,
+                &execution_node,
+                unit,
+                entry,
+            )
+            .expect("the installed schedule publishes the processor's generations");
+        let RuntimeState::WasmProcessor { generation, .. } = placement.state else {
+            panic!("expected WASM processor state placement");
+        };
+        generation
+    };
+
+    // Case 1: lifecycle records generation 2 while no partition view is installed yet.
+    let mut lifecycle_gen2 = nervix_models::BranchWasmStates::none();
+    lifecycle_gen2.begin_generation(processor.clone(), began);
+    let entry_with_lifecycle_gen2 = BranchSnapshotEntry {
+        key: Some(acme.clone()),
+        last_ingestion: Timestamp::from_unix_nanos(1),
+        incarnation: 7,
+        wasm: lifecycle_gen2,
+    };
+    assert_eq!(
+        generation_of(&entry_with_lifecycle_gen2),
+        began,
+        "a lifecycle entry carrying a branch's reset generation selects that generation even \
+         before the partition view arrives"
+    );
+
+    // Case 2: lifecycle is stale (generation 1) while the partition view already holds generation
+    // 2 for incarnation 7.
+    let partition = runtime.install_test_branch_partition(
+        &domain,
+        &parametrizer,
+        unit,
+        named::<ClusterNodeName>("node-2"),
+        [(acme.clone(), 7)],
+    );
+    let mut partition_gen2 = nervix_models::BranchWasmStates::none();
+    partition_gen2.begin_generation(processor.clone(), began);
+    let publication = nervix_interconnect::BranchTablePublication {
+        subject: partition.service.subject.clone(),
+        follows: 1,
+        version: 2,
+        changes: vec![nervix_interconnect::BranchDecisionChange {
+            key: BranchKey::to_remote_key(&Some(acme.clone())),
+            incarnation: 7,
+            kind: nervix_interconnect::BranchDecisionKind::Record,
+            wasm: partition_gen2,
+        }],
+    };
+    assert!(partition.service.publish(&publication));
+
+    let stale_lifecycle_entry = BranchSnapshotEntry {
+        key: Some(acme.clone()),
+        last_ingestion: Timestamp::from_unix_nanos(1),
+        incarnation: 7,
+        wasm: nervix_models::BranchWasmStates::none(),
+    };
+    assert_eq!(
+        generation_of(&stale_lifecycle_entry),
+        began,
+        "a partition view recording generation 2 for the same incarnation overrides a stale \
+         lifecycle entry"
+    );
+
+    // Case 3: a different incarnation ignores the partition view's record for incarnation 7.
+    let other_incarnation_entry = BranchSnapshotEntry {
+        key: Some(acme),
+        last_ingestion: Timestamp::from_unix_nanos(1),
+        incarnation: 8,
+        wasm: nervix_models::BranchWasmStates::none(),
+    };
+    assert_eq!(
+        generation_of(&other_incarnation_entry),
+        WasmStateGeneration::FIRST,
+        "a partition view record for incarnation 7 does not apply to incarnation 8"
+    );
+
+    // Case 4: an every-branch transition supersedes per-branch generation 2.
+    schedule.placement.begin_wasm_state_generation();
+    let every_branch = schedule
+        .placement
+        .wasm_state_generations()
+        .expect("the schedule carries WASM generations")
+        .default_generation();
+    install(&schedule);
+    assert_eq!(
+        generation_of(&entry_with_lifecycle_gen2),
+        every_branch,
+        "every-branch transitions supersede per-branch generations"
+    );
+    assert_eq!(generation_of(&stale_lifecycle_entry), every_branch);
+}

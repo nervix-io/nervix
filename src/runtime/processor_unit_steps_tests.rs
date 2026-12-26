@@ -820,6 +820,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         ProcessorBranchSlot::Released(ReleasedProcessorBranch {
             last_activity: long_ago(),
             incarnation: 1,
+            wasm_generation: None,
             checkpoints: Vec::new(),
             start: holder_start(6),
         }),

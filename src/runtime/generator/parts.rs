@@ -159,7 +159,9 @@ impl GeneratorParts {
                     || NodePart::Generator(GeneratorBranchTaskState::new(self.routes)),
                     |_| (),
                 );
-            } else if !held_by_another_partition(&self.runtime, &self.domain, parametrizer, key) {
+            } else if !holds_rows(&self.node, entry.parts())
+                && !held_by_another_partition(&self.runtime, &self.domain, parametrizer, key)
+            {
                 end_parts(&self.node, entry.parts());
                 partition.release_removed(key);
             }
@@ -316,6 +318,16 @@ fn held_by_another_partition(
         runtime.entrypoint_branch_incarnation(domain, parametrizer, key),
         Ok(None)
     )
+}
+
+/// Whether `node` still holds buffered route rows for this branch, so `follow` keeps its part
+/// until the generator loop flushes those rows and ends it.
+fn holds_rows(node: &NodeRef, parts: &BranchParts) -> bool {
+    parts.holding(node).is_some_and(|holding| {
+        holding.with_part(node, |part| {
+            part.is_some_and(|part| part.generator().holds_rows())
+        })
+    })
 }
 
 /// End every part `node` holds of one key, in this incarnation and earlier ones.

@@ -1825,6 +1825,98 @@ impl Runtime {
 
     /// The placement of `processor`'s guest state for the branch of `branch_key` in `unit`, in the
     /// generation the branch runs: the one it started of its own, `own`, while the unit's
+    /// generations still admit it, and every branch's otherwise. It is placed in the history of the
+    /// unit's committed owner, as [`Self::owner_state_placement_for_unit`] places other state.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a handoff, recovery, or departure resolves one unit's published guest state \
+                      identity"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the typed model-name conversion")
+    )]
+    pub(in crate::runtime) fn owner_wasm_state_placement_for_branch(
+        &self,
+        domain: &DomainName,
+        processor: impl Into<ModelName>,
+        unit: nervix_models::Unit,
+        branch_key: Option<BranchKey>,
+        own: Option<nervix_models::WasmStateGeneration>,
+    ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
+        self.place_wasm_branch_state(
+            domain,
+            processor.into(),
+            unit,
+            UnitHistory::CommittedOwner,
+            branch_key,
+            own,
+        )
+    }
+
+    /// The placement of `entry`'s replicated branch state `state` in `unit` of `node`, in the
+    /// owner's history. For a WASM processor, the branch runs the newer of the generation its
+    /// lifecycle `entry` lists and the one its parametrizer partition's view records for that
+    /// lifetime, bounded by the unit's committed generations.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a handoff or forced recovery resolves each branch entry's published state \
+                      identity"
+        )
+    )]
+    pub(in crate::runtime) fn owner_branch_state_placement_for_entry(
+        &self,
+        domain: &DomainName,
+        state: RuntimeStateKind,
+        node: &ExecutionNode,
+        unit: nervix_models::Unit,
+        entry: &BranchSnapshotEntry<Option<BranchKey>>,
+    ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
+        if state == RuntimeStateKind::WasmProcessor {
+            let from_lifecycle = entry.wasm.generation_of(&node.identifier);
+            let from_partition = entry
+                .key
+                .as_ref()
+                .zip(
+                    node.resolved_parametrization
+                        .as_ref()
+                        .and_then(|parametrization| parametrization.parametrizer()),
+                )
+                .and_then(|(key, parametrizer)| {
+                    self.recorded_branch_wasm_generation(
+                        domain,
+                        parametrizer,
+                        unit,
+                        key,
+                        entry.incarnation,
+                        &node.identifier,
+                    )
+                });
+            return self.owner_wasm_state_placement_for_branch(
+                domain,
+                node.identifier.clone(),
+                unit,
+                entry.key.clone(),
+                from_lifecycle.max(from_partition),
+            );
+        }
+        self.owner_state_placement_for_unit(
+            domain,
+            state,
+            node.kind(),
+            node.identifier.clone(),
+            unit,
+            entry.key.clone(),
+        )
+    }
+
+    /// The placement of `processor`'s guest state for the branch of `branch_key` in `unit`, in the
+    /// generation the branch runs: the one it started of its own, `own`, while the unit's
     /// generations still admit it, and every branch's otherwise. It is placed in the history in
     /// which this node's own run of `unit` forms its state, as
     /// [`Self::run_state_placement_for_unit`] places other state.

@@ -1079,14 +1079,7 @@ impl Runtime {
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
             {
                 let placement = self
-                    .owner_state_placement_for_unit(
-                        domain,
-                        state_kind,
-                        node.kind(),
-                        node.identifier.clone(),
-                        unit,
-                        entry.key,
-                    )
+                    .owner_branch_state_placement_for_entry(domain, state_kind, node, unit, &entry)
                     .change_context_lazy(unplaceable)?;
                 expected.insert(placement);
             }

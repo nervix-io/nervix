@@ -633,6 +633,7 @@ impl HoldingUnit {
                 ProcessorBranchSlot::Released(ReleasedProcessorBranch {
                     last_activity,
                     incarnation,
+                    wasm_generation: None,
                     checkpoints: Vec::new(),
                     start: holder_start(1),
                 }),

@@ -132,20 +132,18 @@ impl Runtime {
     }
 
     /// The generation `processor`'s guest state started of its own in `key`'s lifetime
-    /// `incarnation`, as this node's view of the key's partition records it. `None` when the view
-    /// records none for that lifetime.
+    /// `incarnation` of `unit`, as this node's view of that partition records it. `None` when the
+    /// view records none for that lifetime.
     pub(in crate::runtime) fn recorded_branch_wasm_generation(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
+        unit: Unit,
         key: &BranchKey,
         incarnation: u64,
         processor: &ModelName,
     ) -> Option<WasmStateGeneration> {
-        let subject = self
-            .branch_partition_subject(domain, parametrizer, key)
-            .ok()?;
-        let service = self.branch_partition_service(&subject).ok()?;
+        let service = self.installed_branch_partition(domain, parametrizer, unit)?;
         let view = service.view.load();
         let entry = view.entry(key)?;
         if entry.incarnation != incarnation {
