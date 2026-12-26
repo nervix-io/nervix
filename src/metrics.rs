@@ -1906,7 +1906,7 @@ struct MetricSeries {
         )
     )]
     branch_references: DashMap<LiveBranchMetricKey, BranchReferences>,
-    entrypoint_branches: DashMap<EntrypointBranchMetricKey, usize>,
+    entrypoint_branches: DashMap<EntrypointBranchMetricKey, Arc<AtomicU64>>,
     prometheus: PrometheusMetrics,
 }
 
@@ -1918,6 +1918,55 @@ pub(crate) struct EntrypointBranchMetricKey {
     pub(crate) target: ModelName,
     pub(crate) unit: Unit,
     pub(crate) relay: RelayName,
+}
+
+/// Retained handle for one parametrized ingestor or reingestor route's branch-count gauge.
+///
+/// Installed once at route lifecycle setup so recurring updates only store into the retained
+/// atomic counter and Prometheus gauge, and dropping the handle withdraws the series unless a
+/// newer route has already replaced the same key.
+pub(crate) struct EntrypointBranchMetricHandle {
+    series: Arc<MetricSeries>,
+    key: EntrypointBranchMetricKey,
+    physical_node_id: Option<ClusterNodeName>,
+    retained: Arc<AtomicU64>,
+    gauge: IntGauge,
+}
+
+impl EntrypointBranchMetricHandle {
+    pub(crate) fn set(&self, count: usize) {
+        let stored = u64::try_from(count).assured("retained branch count fits in u64");
+        self.retained.store(stored, AtomicOrdering::Relaxed);
+        let value = i64::try_from(count).assured("retained branch count fits in Prometheus i64");
+        self.gauge.set(value);
+    }
+}
+
+impl Drop for EntrypointBranchMetricHandle {
+    fn drop(&mut self) {
+        let removed = self
+            .series
+            .entrypoint_branches
+            .remove_if(&self.key, |_, current| Arc::ptr_eq(current, &self.retained));
+        if removed.is_some() {
+            let target_kind = self.key.target_kind.as_str().to_ascii_uppercase();
+            let partition = partition_label(self.key.unit);
+            let instance = instance_label(self.key.unit);
+            self.series
+                .prometheus
+                .entrypoint_branches
+                .remove_label_values(&[
+                    self.key.domain.as_str(),
+                    target_kind.as_str(),
+                    self.key.target.as_str(),
+                    physical_node_label(self.physical_node_id.as_ref()),
+                    self.key.relay.as_str(),
+                    partition.as_ref(),
+                    instance.as_ref(),
+                ])
+                .discarded(WITHDRAWN_SERIES_MAY_NOT_EXIST);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr, EnumIter)]
@@ -4666,65 +4715,43 @@ impl RuntimeMetrics {
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "entry-point route branch count updates only when a branch is added to or \
-                      removed from the route"
+            reason = "entry-point route startup installs one retained gauge handle for its \
+                      lifetime"
         )
     )]
-    pub(crate) fn set_entrypoint_branches(
+    pub(crate) fn install_entrypoint_branches(
         &self,
-        key: &EntrypointBranchMetricKey,
-        physical_node_id: Option<&ClusterNodeName>,
-        count: usize,
-    ) {
-        self.series.entrypoint_branches.insert(key.clone(), count);
+        key: EntrypointBranchMetricKey,
+        physical_node_id: Option<ClusterNodeName>,
+    ) -> EntrypointBranchMetricHandle {
+        let retained = Arc::new(AtomicU64::new(0));
+        self.series
+            .entrypoint_branches
+            .insert(key.clone(), retained.clone());
         let target_kind = key.target_kind.as_str().to_ascii_uppercase();
         let partition = partition_label(key.unit);
         let instance = instance_label(key.unit);
-        let value = i64::try_from(count).assured("retained branch count fits in Prometheus i64");
-        self.series
+        let gauge = self
+            .series
             .prometheus
             .entrypoint_branches
             .with_label_values(&[
                 key.domain.as_str(),
                 target_kind.as_str(),
                 key.target.as_str(),
-                physical_node_label(physical_node_id),
+                physical_node_label(physical_node_id.as_ref()),
                 key.relay.as_str(),
                 partition.as_ref(),
                 instance.as_ref(),
-            ])
-            .set(value);
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "entry-point route teardown withdraws its retained-branch gauge series once"
-        )
-    )]
-    pub(crate) fn remove_entrypoint_branches(
-        &self,
-        key: &EntrypointBranchMetricKey,
-        physical_node_id: Option<&ClusterNodeName>,
-    ) {
-        self.series.entrypoint_branches.remove(key);
-        let target_kind = key.target_kind.as_str().to_ascii_uppercase();
-        let partition = partition_label(key.unit);
-        let instance = instance_label(key.unit);
-        self.series
-            .prometheus
-            .entrypoint_branches
-            .remove_label_values(&[
-                key.domain.as_str(),
-                target_kind.as_str(),
-                key.target.as_str(),
-                physical_node_label(physical_node_id),
-                key.relay.as_str(),
-                partition.as_ref(),
-                instance.as_ref(),
-            ])
-            .discarded(WITHDRAWN_SERIES_MAY_NOT_EXIST);
+            ]);
+        gauge.set(0);
+        EntrypointBranchMetricHandle {
+            series: self.series.clone(),
+            key,
+            physical_node_id,
+            retained,
+            gauge,
+        }
     }
 
     #[cfg_attr(
@@ -5485,7 +5512,12 @@ impl RuntimeMetrics {
                         None => true,
                     }
             })
-            .map(|entry| (entry.key().clone(), *entry.value()))
+            .map(|entry| {
+                (
+                    entry.key().clone(),
+                    entry.value().load(AtomicOrdering::Relaxed),
+                )
+            })
             .collect::<Vec<_>>();
         if entries.is_empty() {
             return;

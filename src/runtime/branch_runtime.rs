@@ -101,53 +101,47 @@ pub(super) const UNNAMED_BRANCH_AT_ROUTE_STOP: &str =
 /// Keeps the `nervix_entrypoint_branches` gauge and `DESCRIBE` entry-point branch count in sync
 /// with a parametrized route's retained branches and withdraws the series when the route ends.
 struct EntrypointBranchMetricGuard {
-    runtime: Runtime,
-    key: Option<crate::metrics::EntrypointBranchMetricKey>,
-    physical_node_id: Option<ClusterNodeName>,
+    handle: Option<crate::metrics::EntrypointBranchMetricHandle>,
     last_reported: Option<usize>,
 }
 
 impl EntrypointBranchMetricGuard {
-    fn new(runtime: Runtime, domain: &DomainName, template: &BranchTemplate) -> Self {
-        let physical_node_id = runtime.local_physical_node_id();
-        let key =
-            template
-                .parametrizer
-                .as_ref()
-                .map(|_| crate::metrics::EntrypointBranchMetricKey {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "installs one retained entry-point branch gauge handle at route startup"
+        )
+    )]
+    fn new(runtime: &Runtime, domain: &DomainName, template: &BranchTemplate) -> Self {
+        let handle = template.parametrizer.as_ref().map(|_| {
+            let physical_node_id = runtime.local_physical_node_id();
+            runtime.install_entrypoint_branches(
+                crate::metrics::EntrypointBranchMetricKey {
                     domain: domain.clone(),
                     target_kind: template.owner.node.kind,
                     target: ModelName::from(&template.owner.node.identifier),
                     unit: template.owner.unit,
                     relay: template.root_relay.clone(),
-                });
+                },
+                physical_node_id,
+            )
+        });
         Self {
-            runtime,
-            key,
-            physical_node_id,
-            last_reported: None,
+            handle,
+            last_reported: Some(0),
         }
     }
 
     fn record(&mut self, count: usize) {
-        let Some(key) = &self.key else {
+        let Some(handle) = &self.handle else {
             return;
         };
         if self.last_reported == Some(count) {
             return;
         }
-        self.runtime
-            .set_entrypoint_branches(key, self.physical_node_id.as_ref(), count);
+        handle.set(count);
         self.last_reported = Some(count);
-    }
-}
-
-impl Drop for EntrypointBranchMetricGuard {
-    fn drop(&mut self) {
-        if let Some(key) = &self.key {
-            self.runtime
-                .remove_entrypoint_branches(key, self.physical_node_id.as_ref());
-        }
     }
 }
 
@@ -2075,6 +2069,8 @@ impl BranchExecutionRuntime {
         if template.parametrizer.is_none() {
             runtime_handle.register_branch_lifecycle_metrics(&domain, None);
         }
+        let mut branch_metric =
+            EntrypointBranchMetricGuard::new(&runtime_handle, &domain, &template);
 
         #[cfg_attr(
             nervix_lint,
@@ -2111,8 +2107,6 @@ impl BranchExecutionRuntime {
                 )
             )]
             let mut instances = EntrypointBranches::new();
-            let mut branch_metric =
-                EntrypointBranchMetricGuard::new(runtime_handle.clone(), &domain, &template);
             let mut branch_changes = template.parametrizer.as_ref().map(|parametrizer| {
                 runtime_handle.subscribe_parametrizer_branch_changes(&domain, parametrizer)
             });

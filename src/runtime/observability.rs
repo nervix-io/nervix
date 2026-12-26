@@ -281,25 +281,22 @@ impl Runtime {
             .map(|dispatcher| dispatcher.local_node_id().clone())
     }
 
-    pub(super) fn set_entrypoint_branches(
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "entry-point route startup installs one retained gauge handle for its \
+                      lifetime"
+        )
+    )]
+    pub(super) fn install_entrypoint_branches(
         &self,
-        key: &crate::metrics::EntrypointBranchMetricKey,
-        physical_node_id: Option<&ClusterNodeName>,
-        count: usize,
-    ) {
+        key: crate::metrics::EntrypointBranchMetricKey,
+        physical_node_id: Option<ClusterNodeName>,
+    ) -> crate::metrics::EntrypointBranchMetricHandle {
         self.inner
             .metrics
-            .set_entrypoint_branches(key, physical_node_id, count);
-    }
-
-    pub(super) fn remove_entrypoint_branches(
-        &self,
-        key: &crate::metrics::EntrypointBranchMetricKey,
-        physical_node_id: Option<&ClusterNodeName>,
-    ) {
-        self.inner
-            .metrics
-            .remove_entrypoint_branches(key, physical_node_id);
+            .install_entrypoint_branches(key, physical_node_id)
     }
 
     pub(super) fn observe_owned_branch_created(
