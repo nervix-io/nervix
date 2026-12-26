@@ -43,7 +43,6 @@ use super::{
     string_branch_key,
 };
 use crate::{
-    memory_pressure::jemalloc_memory_usage,
     metrics::{DeliveryObservation, NodeBatchMetricsSpec, RelayMetricsHandle, RuntimeMetrics},
     runtime_ack::{AckRootTracker, AckSet},
 };
@@ -67,10 +66,36 @@ const MAX_IDLE_RELAY_OWNER_BRANCH_BYTES: u64 = 8 * 1024;
 /// Before the fix, this cost ~360 KiB/branch.
 const MAX_IDLE_JUNCTION_BRANCH_TASK_BYTES: u64 = 32 * 1024;
 
-fn jemalloc_allocated() -> u64 {
-    jemalloc_memory_usage()
-        .expect("jemalloc statistics are available in server tests")
-        .allocated
+/// Per-thread jemalloc allocation counters. Measuring the current OS thread's net live bytes
+/// keeps the allocation bounds deterministic even when hundreds of sibling unit tests allocate on
+/// other threads in the same process.
+#[derive(Clone, Copy)]
+struct ThreadAllocSnapshot {
+    allocated: u64,
+    deallocated: u64,
+}
+
+impl ThreadAllocSnapshot {
+    fn now() -> Self {
+        let allocated_counter = tikv_jemalloc_ctl::thread::allocatedp::read()
+            .expect("jemalloc thread.allocatedp is available in server tests");
+        let deallocated_counter = tikv_jemalloc_ctl::thread::deallocatedp::read()
+            .expect("jemalloc thread.deallocatedp is available in server tests");
+        // SAFETY: Both pointers belong to the calling thread's jemalloc thread-local counters
+        // and are read synchronously on that same thread before it exits.
+        let (allocated, deallocated) =
+            unsafe { (allocated_counter.get(), deallocated_counter.get()) };
+        Self {
+            allocated,
+            deallocated,
+        }
+    }
+
+    fn live_growth_since(self, before: Self) -> u64 {
+        let alloc_delta = self.allocated.saturating_sub(before.allocated);
+        let dealloc_delta = self.deallocated.saturating_sub(before.deallocated);
+        alloc_delta.saturating_sub(dealloc_delta)
+    }
 }
 
 #[test]
@@ -104,10 +129,10 @@ fn idle_branch_metrics_allocation_is_bounded_and_counted() {
     );
 
     let mut handles = Vec::with_capacity(total);
-    let mut alloc_after_warmup = 0_u64;
+    let mut alloc_after_warmup = ThreadAllocSnapshot::now();
     for i in 0..total {
         if i == warmup {
-            alloc_after_warmup = jemalloc_allocated();
+            alloc_after_warmup = ThreadAllocSnapshot::now();
         }
         let key =
             string_branch_key("branch_name", &format!("customer-{i:06}")).expect("branch key");
@@ -188,8 +213,8 @@ fn idle_branch_metrics_allocation_is_bounded_and_counted() {
             j_out,
         ));
     }
-    let alloc_created = jemalloc_allocated();
-    let per_branch_created = alloc_created.saturating_sub(alloc_after_warmup) / measured_u64;
+    let alloc_created = ThreadAllocSnapshot::now();
+    let per_branch_created = alloc_created.live_growth_since(alloc_after_warmup) / measured_u64;
 
     let ts1 = Timestamp::from_unix_nanos(1_700_000_001_000_000_000);
     let ing1 = [1_700_000_000_990_000_000_i64];
@@ -223,18 +248,18 @@ fn idle_branch_metrics_allocation_is_bounded_and_counted() {
     };
 
     observe_all(&handles[..warmup], ts1, &ing1);
-    let alloc_before_obs1 = jemalloc_allocated();
+    let alloc_before_obs1 = ThreadAllocSnapshot::now();
     observe_all(&handles[warmup..], ts1, &ing1);
-    let alloc_after_obs1 = jemalloc_allocated();
-    let per_branch_obs1 = alloc_after_obs1.saturating_sub(alloc_before_obs1) / measured_u64;
+    let alloc_after_obs1 = ThreadAllocSnapshot::now();
+    let per_branch_obs1 = alloc_after_obs1.live_growth_since(alloc_before_obs1) / measured_u64;
 
     let ts2 = Timestamp::from_unix_nanos(1_700_000_076_000_000_000);
     let ing2 = [1_700_000_075_990_000_000_i64];
     observe_all(&handles[..warmup], ts2, &ing2);
-    let alloc_before_obs2 = jemalloc_allocated();
+    let alloc_before_obs2 = ThreadAllocSnapshot::now();
     observe_all(&handles[warmup..], ts2, &ing2);
-    let alloc_after_obs2 = jemalloc_allocated();
-    let per_branch_obs2 = alloc_after_obs2.saturating_sub(alloc_before_obs2) / measured_u64;
+    let alloc_after_obs2 = ThreadAllocSnapshot::now();
+    let per_branch_obs2 = alloc_after_obs2.live_growth_since(alloc_before_obs2) / measured_u64;
 
     let per_branch_total = per_branch_created + per_branch_obs1 + per_branch_obs2;
     assert!(
@@ -270,7 +295,7 @@ fn idle_branch_metrics_allocation_is_bounded_and_counted() {
     assert_eq!(after_removal.total_bytes, 0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[nervix_primitives::test]
 async fn idle_relay_owner_branch_allocation_is_bounded_and_counted() {
     let warmup: usize = 50;
     let measured: usize = 400;
@@ -309,11 +334,11 @@ async fn idle_relay_owner_branch_allocation_is_bounded_and_counted() {
     let owner = runtime
         .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, services.clone(), None)
         .expect("relay owner");
-    let mut alloc_before = 0_u64;
+    let mut alloc_before = ThreadAllocSnapshot::now();
     for i in 0..total {
         if i == warmup {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            alloc_before = jemalloc_allocated();
+            nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+            alloc_before = ThreadAllocSnapshot::now();
         }
         let key = string_branch_key("branch_name", &format!("customer-{i:06}"));
         let mut batch = event_batch(
@@ -329,9 +354,9 @@ async fn idle_relay_owner_branch_allocation_is_bounded_and_counted() {
             .await
             .expect("deliver");
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let alloc_after = jemalloc_allocated();
-    let per_branch = alloc_after.saturating_sub(alloc_before) / measured_u64;
+    nervix_primitives::time::sleep(Duration::from_millis(200)).await;
+    let alloc_after = ThreadAllocSnapshot::now();
+    let per_branch = alloc_after.live_growth_since(alloc_before) / measured_u64;
     assert!(
         per_branch <= MAX_IDLE_RELAY_OWNER_BRANCH_BYTES,
         "idle relay owner branch allocated {per_branch} B/branch, exceeding \
@@ -361,7 +386,7 @@ async fn idle_relay_owner_branch_allocation_is_bounded_and_counted() {
     assert_eq!(after_stop.total_bytes, 0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[nervix_primitives::test]
 async fn idle_junction_branch_task_allocation_is_bounded_and_counted() {
     let warmup: usize = 50;
     let measured: usize = 400;
@@ -375,13 +400,13 @@ async fn idle_junction_branch_task_allocation_is_bounded_and_counted() {
         .runtime
         .node_quiesce_counters(&planned.domain, planned.node.clone());
     let mut tasks = Vec::with_capacity(total);
-    let mut alloc_before = 0_u64;
+    let mut alloc_before = ThreadAllocSnapshot::now();
     for i in 0..total {
         if i == warmup {
             while counters.admitted_work() != 0 {
-                tokio::task::yield_now().await;
+                nervix_primitives::task::yield_now().await;
             }
-            alloc_before = jemalloc_allocated();
+            alloc_before = ThreadAllocSnapshot::now();
         }
         let key = string_branch_key("branch_name", &format!("customer-{i:06}"));
         let task = PreparedProcessorBranch::prepare(
@@ -417,11 +442,11 @@ async fn idle_junction_branch_task_allocation_is_bounded_and_counted() {
         tasks.push(task);
     }
     while counters.admitted_work() != 0 {
-        tokio::task::yield_now().await;
+        nervix_primitives::task::yield_now().await;
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let alloc_after = jemalloc_allocated();
-    let per_branch = alloc_after.saturating_sub(alloc_before) / measured_u64;
+    nervix_primitives::time::sleep(Duration::from_millis(200)).await;
+    let alloc_after = ThreadAllocSnapshot::now();
+    let per_branch = alloc_after.live_growth_since(alloc_before) / measured_u64;
     assert!(
         per_branch <= MAX_IDLE_JUNCTION_BRANCH_TASK_BYTES,
         "idle junction branch task allocated {per_branch} B/branch, exceeding \
