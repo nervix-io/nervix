@@ -1208,7 +1208,7 @@ policy from the policy each node has installed.
 | `ENTITY_GATE_DEADLINE` | 30s | Budget for a coordinated entity gate |
 | `REMOTE_ACK_ALIVE_INTERVAL` | 100ms | Report cadence of a retained remote delivery and of held local work; paces a relay delivery's retries |
 | `REMOTE_ACK_SWEEP_INTERVAL` | 1s | How often a sender applies membership and the admission bound to the remote deliveries and acknowledgements it waits for |
-| `REMOTE_RELAY_TOTAL_TIMEOUT` | 5m | Total remote admission budget: the ceiling of one delivery |
+| `REMOTE_RELAY_TOTAL_TIMEOUT` | 5m | Total remote admission budget: the ceiling of one delivery, and of the time the rest of a batch [in parts](interconnect.md#held-deliveries) waits without an answer to any row before it |
 
 Every duration is positive and no longer than `u32::MAX` seconds. The sweep divides the total
 admission budget exactly, including its nanoseconds; an assignment that breaks that is refused with
@@ -1485,8 +1485,8 @@ and the refusal names both values. A derived management pool never falls below t
 relay pool, capped at 32 MiB each; `--execution-relay-scratch-bytes` defaults to one twelfth,
 capped at 16 MiB. All are positive. Validation requires two complete operations to fit relay,
 active read and cache pools independently. The encoded limit applies to a batch's body and, apart
-from it, to the request that describes the batch's rows to its receiver; a batch with more rows than
-one request describes travels in parts
+from it, to the request that describes the batch's rows to its receiver; a batch of several rows
+that exceeds either travels in parts
 ([Remote Relay Delivery](interconnect.md#remote-relay-delivery)).
 `--execution-resident-replication-batches` defaults
 to at most four, retaining command-budget room for an answer. `--execution-bulk-chunk-bytes`

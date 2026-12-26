@@ -105,7 +105,7 @@ impl MovingPartition {
     fn owner() -> ParametrizerPartition {
         ParametrizerPartition::new(
             subject(),
-            NonZeroUsize::new(1024).expect("the check states a positive limit"),
+            Some(NonZeroUsize::new(1024).expect("the check states a positive limit")),
             std::time::Duration::from_secs(60),
             Vec::new(),
             tenant_order(),

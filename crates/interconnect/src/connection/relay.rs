@@ -1405,6 +1405,27 @@ impl TransportState {
         let delivery_charge =
             RelayDeliveryCharge::of(&grant, metadata_bytes, self.executor.limits())?;
         drop(metadata_memory);
+        let capacity = self.executor.memory(MemoryClass::Relay).capacity_bytes;
+        let in_parts = self.relay_parts_memory.held_bytes();
+        if delivery_charge.has_too_many_rows(capacity, in_parts) {
+            // Waiting brings no room for all of these rows, so the grant does not wait. The delivery
+            // leaves no attempt here, so the batch's first part takes its position.
+            debug!(
+                target: "nervix_relay_admission",
+                source_node = %attempt.channel.peer_node_id,
+                domain = %grant.metadata.domain,
+                relay = %grant.metadata.relay,
+                delivery = ?grant.delivery,
+                rows = grant.metadata.acks.len(),
+                bytes = delivery_charge.bytes(),
+                capacity,
+                in_parts,
+                "relay grant refused: the delivery has too many rows for this node's relay memory"
+            );
+            return self
+                .refuse_relay_grant(respond, RelayGrantRefusal::RowDescriptions)
+                .await;
+        }
         let grant_trace = tracing::debug_span!(
             target: "nervix_relay_admission",
             "relay_grant",
@@ -1447,13 +1468,6 @@ impl TransportState {
             Some(Ok(Ok(reservations))) => reservations,
             Some(Ok(Err(error))) => {
                 debug!(error = %format_args!("{error:#}"), "relay grant refused by memory admission");
-                // Waiting brings no room for a delivery the whole class could never hold, so its
-                // sender is asked for the batch in smaller parts.
-                if let AdmissionError::ExceedsBudget { .. } = error.current_context()
-                    && let Some(half) = delivery_charge.half_within(bounds)
-                {
-                    return self.resize_relay_grant(respond, half).await;
-                }
                 return self
                     .refuse_relay_grant(respond, RelayGrantRefusal::Memory)
                     .await;

@@ -1282,6 +1282,7 @@ mod tests {
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(8)),
             previous: RelayPartitioning::of_partitions(partitions(4)),
+            holding: Default::default(),
             unit,
         }
     }

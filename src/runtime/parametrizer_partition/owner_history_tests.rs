@@ -423,6 +423,7 @@ async fn a_replaced_partition_answers_no_claim_of_its_keys() {
                 epoch: service.subject.epoch,
                 current,
                 previous: RelayPartitioning::Whole,
+                holding: Default::default(),
                 unit: Unit::SINGLE,
             },
             &owner.registry,

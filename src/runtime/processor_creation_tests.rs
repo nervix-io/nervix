@@ -234,6 +234,7 @@ async fn a_key_whose_state_may_lie_in_another_unit_is_left_to_its_claim() {
         epoch: PartitionEpochNumber::FIRST.next(),
         current: partitions(1),
         previous: partitions(2),
+        holding: std::collections::BTreeSet::new(),
         unit: Unit::partition(0),
     };
     let mut served = None;

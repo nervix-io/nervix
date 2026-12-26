@@ -24,6 +24,8 @@
     )
 )]
 
+use std::ops::Range;
+
 use super::*;
 
 /// One destination's share of a relay fanout.
@@ -35,12 +37,15 @@ pub(in crate::runtime) struct RoutedDelivery<'a> {
     pub(in crate::runtime) ack_timing: nervix_models::RemoteAckTiming,
     pub(in crate::runtime) decoded_bytes: u64,
     pub(in crate::runtime) delivery: RelayDelivery,
+    /// The position of the batch's first message, whichever of its rows the delivery carries.
     pub(in crate::runtime) first_message: RelayMessagePosition,
     pub(in crate::runtime) domain: &'a DomainName,
     /// The unit of the relay whose owner routes the batch.
     pub(in crate::runtime) unit: Unit,
     pub(in crate::runtime) consumer: &'a RemoteRuntimeConsumer,
     pub(in crate::runtime) batch: &'a RelayRecordBatch,
+    /// The rows of `batch` the delivery carries.
+    pub(in crate::runtime) rows: Range<usize>,
     pub(in crate::runtime) batch_ipc: ChargedBytes,
     pub(in crate::runtime) acks: Vec<Option<RemoteAckRegistration>>,
 }
@@ -54,17 +59,25 @@ pub(in crate::runtime) struct RoutedDelivery<'a> {
     )
 )]
 pub(in crate::runtime) fn routed_payload(delivery: RoutedDelivery<'_>) -> RelayPayload {
+    let rows = delivery.rows;
+    let route = RelayPayloadRoute::Routed(delivery.first_message)
+        .at_offset(rows.start.arch_into())
+        .assured("a relay numbers every message of a batch before it hands the batch on");
     RelayPayload {
         ack_timing: delivery.ack_timing,
         decoded_bytes: delivery.decoded_bytes,
         delivery: delivery.delivery,
-        route: RelayPayloadRoute::Routed(delivery.first_message),
+        route,
         domain: delivery.domain.clone(),
         relay: delivery.consumer.relay.clone(),
         unit: delivery.unit,
         key: BranchKey::to_remote_key(&delivery.batch.key),
         batch_ipc: delivery.batch_ipc,
-        metadata: delivery.batch.metadata.to_remote(),
+        metadata: delivery
+            .batch
+            .metadata
+            .slice(rows.start, rows.len())
+            .to_remote(),
         acks: delivery.acks,
         admission: None,
     }
@@ -85,6 +98,11 @@ impl RemoteRuntimeConsumer {
             (Some(AckMode::Detached), _) | (_, Some(AckMode::Detached)) => Some(AckMode::Detached),
             (None, None) => None,
         }
+    }
+
+    /// Whether the consumers there answer for the rows of `unit` that reach them.
+    pub(super) fn answers_for(&self, unit: Unit) -> bool {
+        self.mode_for(unit) == Some(AckMode::Attached)
     }
 }
 

@@ -274,8 +274,26 @@ impl TableNode {
         epoch: ParametrizerPartitionEpoch,
         tables: impl IntoIterator<Item = (Unit, Vec<BranchKey>)>,
     ) -> Self {
+        let tables: Vec<(Unit, Vec<BranchKey>)> = tables.into_iter().collect();
+        let holding = if epoch.transition.is_some() {
+            let mut holding = epoch.holding_units();
+            for (unit, _) in &tables {
+                if !epoch.partitions.schedules(*unit) && !holding.contains(unit) {
+                    holding.push(*unit);
+                }
+            }
+            holding
+        } else {
+            Vec::new()
+        };
         let number = epoch.number;
-        let node = Self::install(runtime, kind, name, tenant_parametrization(), Some(epoch));
+        let node = Self::install(
+            runtime,
+            kind,
+            name,
+            tenant_parametrization(),
+            Some((epoch, holding)),
+        );
         for (unit, branches) in tables {
             let partition = node.install_partition(unit, number);
             partition.replace(1, branches.into_iter().map(|key| (key, 1)));
@@ -326,10 +344,19 @@ impl TableNode {
         kind: ModelKind,
         name: &str,
         parametrization: ResolvedParametrization,
-        epoch: Option<ParametrizerPartitionEpoch>,
+        epoch: Option<(ParametrizerPartitionEpoch, Vec<Unit>)>,
     ) -> Self {
         let mut epochs = BTreeMap::new();
-        if let Some(epoch) = epoch {
+        let mut partition_transition = None;
+        if let Some((epoch, holding)) = epoch {
+            if let Some(transition) = &epoch.transition {
+                partition_transition = Some(crate::registry::NodePartitionTransition {
+                    parametrizer: named(PARAMETRIZER),
+                    epoch: epoch.number,
+                    previous: transition.previous,
+                    holding,
+                });
+            }
             epochs.insert(named(PARAMETRIZER), epoch);
         }
         let partitioning = StatePartitioning::of(Some(&parametrization), &epochs);
@@ -361,7 +388,7 @@ impl TableNode {
                 ownership_state_components: Vec::new(),
                 gate_relays: Vec::new(),
                 executes_on_every_cluster_node: false,
-                partition_transition: None,
+                partition_transition,
             },
         );
         building.partition_epochs = epochs;
