@@ -531,6 +531,8 @@ use domain_execution::{
     DomainExecution, DomainRoutingError, DomainRoutingSnapshot, MessageErrorCounters,
     ObservedDomainTick, RelayUnitRef, RuntimeDomainState,
 };
+#[cfg(all(test, feature = "shuttle"))]
+pub(crate) use domain_stop::ShuttleStoppingEmitter;
 use emitter_buffer::{
     DeliveredAcknowledgements, EmitterBatchBuffer, EmitterBufferedMessages, EmitterHeldMessages,
     EmitterPublication, EmitterPublishBatch, ErrorRouteInputs, PublishReport, RouteSourceRows,
