@@ -53,7 +53,7 @@ use super::{
 };
 use crate::{
     runtime::{
-        DomainRoutingSnapshot, ProcessorBranchHandoff, ProcessorCheckpointPurpose,
+        BranchKey, DomainRoutingSnapshot, ProcessorBranchHandoff, ProcessorCheckpointPurpose,
         ProcessorRuntimeContext, RelayBroadcast, RelayPartitioning, RelayRecordBatch,
         RelayRuntimeFanIn, RuntimeEnvironment, RuntimeSettings, RuntimeState,
         RuntimeStatePlacement, TaskStopWait,
@@ -165,11 +165,11 @@ fn rows_where(name: &str, value: i64) -> SelectedRows {
             partition: 0,
             now: Timestamp::from_unix_nanos(1),
         },
-        seek: crate::runtime::state_table_read::StateTableSeek {
+        seek: Box::new(crate::runtime::state_table_read::StateTableSeek {
             fixed: Vec::new(),
             lower: std::ops::Bound::Unbounded,
             upper: std::ops::Bound::Unbounded,
-        },
+        }),
     }
 }
 

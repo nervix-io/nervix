@@ -217,11 +217,11 @@ impl<'a> TableColumns<'a> {
                         partition: partition_number_of_unit(unit),
                         now,
                     },
-                    seek: StateTableSeek {
+                    seek: Box::new(StateTableSeek {
                         fixed,
                         lower,
                         upper,
-                    },
+                    }),
                 }
             }
         };

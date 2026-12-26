@@ -170,7 +170,7 @@ pub(crate) enum SelectedRows {
     Where {
         condition: UnitCondition,
         /// Where in the branch key order the condition can hold.
-        seek: StateTableSeek,
+        seek: Box<StateTableSeek>,
     },
 }
 
@@ -185,7 +185,7 @@ impl SelectedRows {
     fn seek(&self) -> Option<&StateTableSeek> {
         match self {
             Self::Every => None,
-            Self::Where { seek, .. } => Some(seek),
+            Self::Where { seek, .. } => Some(seek.as_ref()),
         }
     }
 }
