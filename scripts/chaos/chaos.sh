@@ -62,6 +62,7 @@ Usage:
   just chaos run moved-relay-order --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run relocated-chain --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-timers --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run unplaced-reader --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-partition --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -337,6 +338,9 @@ relocated-chain  Planned moves while readings are on their way to a window: a co
                  flood, judged by the exact result ledger of each window (three-node)
 moved-timers  Planned moves of a window while its results fall due, one after another, judged by an
               exact result ledger: each result once, whichever server sends it (three-node)
+unplaced-reader  Records arrive from acknowledged and unacknowledged Kafka sources while no node may
+                 run the relay's emitter (survivors cordoned and emitter node stopped), then a node
+                 is uncordoned and every record must arrive exactly once (three-node)
 observed-handoff  A committed change that moves a running Kafka reader to other nodes over slow links
                   while the leader observes the reader's topic again, judged by an exact delivery
                   ledger (three-node)
@@ -503,7 +507,7 @@ case "${command_name}" in
                 | held-rows | resumed-owner | moved-relay-order | reset-moving-keys | backup-moving-keys)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            moved-timers)
+            moved-timers | unplaced-reader)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             *)
