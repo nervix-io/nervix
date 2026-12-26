@@ -31,7 +31,7 @@ mod processor_state;
 mod state_counts;
 pub(in crate::application) mod state_table_plan;
 mod state_table_read;
-mod state_table_seek;
+pub(in crate::application) mod state_table_seek;
 
 use std::{collections::BTreeSet, num::NonZeroU64};
 

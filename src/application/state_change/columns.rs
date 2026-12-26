@@ -33,16 +33,16 @@ use super::target::{StateChangeRefusal, StateChangeTarget, TargetRows};
 use crate::{
     application::observation::{
         deduplicator_key_columns, domain_udf_signatures, materialized_record_fields,
-        state_table_plan::{FixedBranch, fixed_branch, partition_number_of_unit},
+        state_table_plan::partition_number_of_unit, state_table_seek::BranchSeek,
         validate_state_table_where,
     },
     runtime::{
-        BranchKey,
         state_change::{
             ChangedTable, RecordChange, RecordUpdate, SelectedRows, UnitCondition, UnitStateChange,
         },
         state_row_update::{CompiledStateRowUpdate, StateRowColumns},
         state_table_filter::{CompiledStateTableFilter, StateTableScopes},
+        state_table_read::StateTableSeek,
     },
 };
 
@@ -185,26 +185,25 @@ impl<'a> TableColumns<'a> {
                 let filter =
                     CompiledStateTableFilter::compile(condition, self.scopes(), Some(functions))
                         .change_context(UnitChangeError::Condition)?;
+                let BranchSeek {
+                    fixed,
+                    lower,
+                    upper,
+                } = BranchSeek::of(Some(condition), &self.target.branch_fields);
                 SelectedRows::Where {
                     condition: UnitCondition {
                         filter,
                         partition: partition_number_of_unit(unit),
                         now,
                     },
-                    branch: self.named_branch(condition),
+                    seek: StateTableSeek {
+                        fixed,
+                        lower,
+                        upper,
+                    },
                 }
             }
         };
         Ok(UnitStateChange { table, rows })
-    }
-
-    /// The one branch `condition` can hold for, when it fixes every field of the branch key to a
-    /// literal. A condition that contradicts itself, or a key that cannot be built, names none: the
-    /// condition is then evaluated on every branch and holds for none it should not.
-    fn named_branch(&self, condition: &Expression) -> Option<BranchKey> {
-        let FixedBranch::Key(fields) = fixed_branch(condition, &self.target.branch_fields) else {
-            return None;
-        };
-        BranchKey::from_fields(fields).ok()
     }
 }
