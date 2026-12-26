@@ -4,9 +4,9 @@
 //! - **Owns.** The plan of the statement against one committed schedule; the parts of the units,
 //!   each of which follows its unit to whichever node runs it and counts what was done there; the
 //!   one cause for which the statement ends early; and the report it ends with.
-//! - **Depends on.** The statement's target and its condition, the order in which its units take
-//!   their turns, whether a unit's state came along to its next owner, a run on this node and a run
-//!   asked of another node, and the committed runtime state.
+//! - **Depends on.** The statement's target and the columns it reads and sets, the order in which
+//!   its units take their turns, whether a unit's state came along to its next owner, a run on this
+//!   node and a run asked of another node, and the committed runtime state.
 //! - **Must not know.** How a node changes a unit's rows, how a run on another node is asked for,
 //!   why units take turns, or how the report is told to anybody.
 
@@ -28,10 +28,10 @@ use nervix_interconnect::state_change::{
     VISITED_KEYS_MAX, VisitedKey,
 };
 use nervix_models::{
-    BranchKeyFingerprint, CheckpointLineage, ClusterNodeName, CoordinationIdentity, DeleteState,
+    BranchKeyFingerprint, ChangeState, CheckpointLineage, ClusterNodeName, CoordinationIdentity,
     DomainName, FailedBranchChanges, HolderStart, KeyVisit, PartitionChangeOutcome,
     PartitionStateChange, StateChangeCancellation, StateChangeCounts, StateChangeFailure,
-    StateChangeOperation, StateChangeReport, Unit,
+    StateChangeReport, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken, watch},
@@ -40,7 +40,7 @@ use nervix_primitives::{
 use tracing::warn;
 
 use super::{
-    condition::TableColumns,
+    columns::TableColumns,
     owner::revision_after,
     owners::UnitOwners,
     peer::{AskedRun, PeerRun},
@@ -112,15 +112,15 @@ impl SessionServiceImpl {
     pub(super) async fn plan_state_change(
         &self,
         domain: &DomainName,
-        statement: DeleteState,
+        statement: ChangeState,
     ) -> error_stack::Result<PlannedChange, StateChangeRefusal> {
-        let DeleteState {
+        let ChangeState {
             target: named,
             table,
+            change: row_change,
             where_clause: condition,
             cancel_after: _,
         } = statement;
-        let operation = StateChangeOperation::Delete;
         let state = Arc::new(self.inner.consensus.current_runtime_state().await);
         if !state.domains.contains_key(domain) {
             return Err(Report::new(StateChangeRefusal::UnknownDomain {
@@ -132,16 +132,14 @@ impl SessionServiceImpl {
                 target: named.node_ref(),
             }));
         };
-        let target = StateChangeTarget::named(scheduled, &named, &table, operation)?;
-        if let Some(condition) = &condition {
-            TableColumns::of(&target).validate(condition, &scheduled.schedule)?;
-        }
+        let target = StateChangeTarget::named(scheduled, &named, &table, row_change.operation())?;
+        TableColumns::of(&target).validate(&row_change, condition.as_ref(), &scheduled.schedule)?;
         let units = target.units(scheduled, condition.as_ref());
         let change = StateTableChange {
             domain: domain.clone(),
             target: named,
             table: target.table,
-            operation,
+            row_change,
             condition,
             revision: state.revision,
             definition: target.identity.definition,
@@ -220,7 +218,7 @@ impl SessionServiceImpl {
         let mut report = StateChangeReport {
             target: change.target.node_ref(),
             table: change.table,
-            operation: change.operation,
+            operation: change.row_change.operation(),
             partitions: Vec::with_capacity(tallies.len()),
             failed_branches: FailedBranchChanges::default(),
         };

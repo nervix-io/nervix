@@ -57,6 +57,10 @@ pub(super) fn a_read_write_lock_hands_out_its_value() {
 
 /// A cell is set once: a second value is returned to its sender.
 pub(super) fn a_cell_is_set_once() {
+    /// A value without a default, which an empty cell does not need.
+    struct NoDefault;
+    assert!(OnceLock::<NoDefault>::default().get().is_none());
+
     let cell = OnceLock::new();
     assert!(cell.get().is_none());
     assert!(cell.set(1_u8).is_ok());

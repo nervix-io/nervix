@@ -170,11 +170,12 @@ pub(super) struct RelayOwnersPublication {
 }
 
 /// The process epoch of the run each peer's relay protocol is bound to, republished whole when a
-/// connection binds a run or membership retires a peer, so a reader takes no owner's lock, and the
-/// wake of whoever waits for a peer's run to end.
+/// connection binds a run or membership is applied, so a reader takes no owner's lock, and the wake
+/// of whoever waits for a peer's run to end or for membership to list it.
 pub(super) struct PeerRuns {
     published: ArcSwap<BTreeMap<ClusterNodeName, u64>>,
-    /// Wakes whoever waits for a peer's run to end, when `published` is republished.
+    /// Wakes whoever waits for a peer's run to end or to be listed, when `published` is
+    /// republished.
     changed: Notify,
     /// Announces each republication to the subscribers that follow the runs as a whole.
     announced: watch::Sender<()>,
@@ -192,8 +193,8 @@ impl Default for PeerRuns {
 
 impl PeerRuns {
     /// Republishes the run each relay owner of `owners` is bound to, and wakes whoever waits for a
-    /// peer's run to end. Connection binding and membership retirement call it, never a recurring
-    /// path.
+    /// peer's run to end or to be listed. Connection binding and the application of a live
+    /// membership call it, never a recurring path.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -246,6 +247,30 @@ impl PeerRuns {
             changed.await;
         }
     }
+
+    /// How the peer run with process epoch `epoch` stands with `owner`, the owner its connection
+    /// bound, once that no longer waits for live membership to list the peer.
+    ///
+    /// Membership that lists the peer decides it, and so does a newer run of the peer or the end of
+    /// `owner`. The wait registers for the next republication before it reads the standing, so a
+    /// republication that lands in between wakes it.
+    pub(super) async fn settled(&self, owner: &RelayPeerOwner, epoch: u64) -> PeerRunStanding {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let standing = owner.standing(epoch);
+            if standing != PeerRunStanding::AwaitingMembership {
+                return standing;
+            }
+            nervix_primitives::select! {
+                biased;
+                () = owner.closed.cancelled() => return PeerRunStanding::Ended,
+                () = changed => {}
+            }
+        }
+    }
 }
 
 /// Where the attempt a grant asks for stands against its channel.
@@ -259,6 +284,19 @@ pub(super) enum RelayGrantPosition {
     OutOfOrder,
     /// The peer has never opened this channel and cannot take its nonzero continuation.
     Unopened,
+}
+
+/// How one run of a peer stands with the relay owner its connection bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PeerRunStanding {
+    /// Live membership lists the peer, and this is the run its owner is bound to. Relay work of the
+    /// run starts.
+    Live,
+    /// A connection bound the run before live membership lists the peer. Connections come first
+    /// when a node starts, and when one that was frozen or cut off returns.
+    AwaitingMembership,
+    /// A newer run of the peer replaced it, or its owner ended. The owner keeps nothing of it.
+    Ended,
 }
 
 enum RelayPeerRun {
@@ -443,9 +481,18 @@ impl RelayPeerOwner {
         state.outbound_admissions.clear();
     }
 
-    pub(super) fn accepts_epoch(&self, epoch: u64) -> bool {
-        let state = self.state.lock();
-        state.accepts_epoch(epoch)
+    /// How the peer run with process epoch `epoch` stands with this owner.
+    pub(super) fn standing(&self, epoch: u64) -> PeerRunStanding {
+        match self.state.lock().run {
+            RelayPeerRun::Bound { epoch: current, .. } if current == epoch => PeerRunStanding::Live,
+            RelayPeerRun::AwaitingMembership { epoch: current, .. } if current == epoch => {
+                PeerRunStanding::AwaitingMembership
+            }
+            RelayPeerRun::Starting
+            | RelayPeerRun::AwaitingMembership { .. }
+            | RelayPeerRun::Bound { .. }
+            | RelayPeerRun::Ended => PeerRunStanding::Ended,
+        }
     }
 
     pub(super) fn attempt(
@@ -516,12 +563,17 @@ impl RelayPeerOwner {
         (due, next)
     }
 
+    /// Take `grant` in under `grant_id`, or say why the owner issues none.
+    ///
+    /// The sender's run can end while its grant waits for room. The owner then keeps nothing of
+    /// that run, a verdict on an earlier exchange of the same delivery included, so it answers that
+    /// it can tell nothing of the delivery rather than that it cancelled it.
     pub(super) fn register(&self, grant_id: u64, mut grant: RelayGrant) -> RelayGrantRegistration {
         let mut state = self.state.lock();
         let record = &grant.admission;
         if !state.accepts_epoch(record.attempt.channel.sender_epoch) {
             record.cancel();
-            return RelayGrantRegistration::Retired(RelayGrantDisposition::Cancelled);
+            return RelayGrantRegistration::Retired(RelayGrantDisposition::Retired);
         }
         if let Some(existing) = state.attempts.get(&record.attempt) {
             return RelayGrantRegistration::Existing(existing.clone());

@@ -59,17 +59,13 @@ relocated_chain_flood=400
 # The readings each branch of the direct window's source receives in a round's trickle, which takes
 # seconds to produce, and how many readings fill direct_input before the window moves: one more than
 # the sixteen batches the relay holds, either entered into it or held back by its ingestor for want
-# of room. The slow link passes about one of these small batches on every one to three seconds, so
-# most of them are still on their way when the move begins, and a later round starts while the
-# ingestor still holds readings of the trickles before it.
+# of room. Over the slow link direct_input hands on one batch of each branch at a time, the batches
+# of its six branches at once, and each takes about two crossings of the link, so batches are still
+# on their way when the move begins. The cluster keeps the default entity gate deadline of thirty
+# seconds, which the link's pace leaves room for, while a window that takes none of those batches in
+# still holds its move up past it.
 relocated_chain_trickle=200
 relocated_chain_trickle_entered=17
-# The entity gate deadline of the scenario's cluster. Over the slow link a relay hands on about one
-# small batch every one to three seconds, also while no move is under way, so a move that waits until
-# direct_input has handed on the sixteen batches it holds takes up to about a minute. The default of
-# thirty seconds would refuse such a move for the link's pace alone. Two minutes leave the move room
-# to finish, while a window that takes none of those batches in still holds the move up past them.
-relocated_chain_gate_deadline=2m
 relocated_chain_settle_bound=180
 # Where each part of a round runs, set by relocated_chain_choose_nodes.
 relocated_chain_source_node=''
@@ -103,30 +99,6 @@ relocated_chain_choose_nodes() {
     jq -n --arg source "${relocated_chain_source_node}" --arg window "${relocated_chain_window_node}" \
         --arg destination "${relocated_chain_destination}" \
         '{source_node: $source, window_node: $window, destination: $destination}' >"${case_dir}/nodes.json"
-}
-
-# Slows the link from the node of the sources to the node of the windows until
-# relocated_chain_heal_link, and proves on the link itself that it is slow.
-relocated_chain_slow_link() {
-    local link_dir="$1/link"
-    local sender="nervix-${relocated_chain_source_node#node-}"
-    local receiver="nervix-${relocated_chain_window_node#node-}"
-    mkdir -p "${link_dir}"
-    link_ping "${link_dir}/ping-baseline.txt" "${sender}" "${receiver}" baseline
-    link_degradation_start "${link_dir}" "${sender}" "${receiver}" delay "${project_name}-slow-link" \
-        "${overall_timeout}"
-    link_degradation_verify "${link_dir}" "${sender}" "${receiver}" delay
-    link_ping "${link_dir}/ping-fault.txt" "${sender}" "${receiver}" delay
-    "${script_dir}/verify-degraded-evidence.sh" effect delay "${link_dir}/ping-baseline.json" \
-        "${link_dir}/ping-fault.json" >"${link_dir}/effect-verdict.txt" 2>&1 \
-        || relocated_chain_fail injection "the link from ${sender} to ${receiver} did not slow down"
-}
-
-relocated_chain_heal_link() {
-    local link_dir="$1/link"
-    link_degradation_heal "${link_dir}" "nervix-${relocated_chain_source_node#node-}" \
-        "nervix-${relocated_chain_window_node#node-}" "${link_degradation_injector_id}" \
-        "${link_dir}/ping-baseline.json"
 }
 
 # Moves the graph nodes NODES names onto NODE with one RELOCATE, whose answer CASE_DIR keeps as STEP.
@@ -481,9 +453,6 @@ run_relocated_chain() {
     phase 'relocated chain: install and place the graph'
     failure_category=product
     relocated_chain_choose_nodes "${case_dir}"
-    cli_command "ALTER CLUSTER SET ENTITY_GATE_DEADLINE = ${relocated_chain_gate_deadline};" \
-        >"${case_dir}/gate-deadline.txt" 2>&1 \
-        || relocated_chain_fail product "ENTITY_GATE_DEADLINE could not be set to ${relocated_chain_gate_deadline}; see relocated-chain/gate-deadline.txt"
     cli_command "CREATE UNPACED DOMAIN ${relocated_chain_domain};" >"${case_dir}/create-domain.txt" 2>&1
     cp "${script_dir}/fixtures/relocated-chain.plexus" "${artifact_dir}/fixtures/relocated-chain.plexus"
     relocated_chain_cli "$(<"${artifact_dir}/fixtures/relocated-chain.plexus")" \
@@ -499,7 +468,9 @@ run_relocated_chain() {
 
     phase 'relocated chain: slow the link to the windows'
     failure_category=injection
-    relocated_chain_slow_link "${case_dir}"
+    local source_host="nervix-${relocated_chain_source_node#node-}"
+    local window_host="nervix-${relocated_chain_window_node#node-}"
+    link_delay_start "${case_dir}/link" "${source_host}" "${window_host}"
     failure_category=product
 
     local round
@@ -514,7 +485,7 @@ run_relocated_chain() {
 
     phase 'relocated chain: last move and settlement'
     failure_category=injection
-    relocated_chain_heal_link "${case_dir}"
+    link_delay_heal "${case_dir}/link" "${source_host}" "${window_host}"
     failure_category=product
     # A planned move makes the junction send on what it holds, long before its collection ends.
     relocated_chain_relocate "${case_dir}" release "${relocated_chain_source_node}" 'JUNCTION chain_collect'

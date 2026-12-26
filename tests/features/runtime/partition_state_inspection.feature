@@ -186,14 +186,9 @@ Feature: A moving processor key has one inspection partition
       | 1            | window       | window_processor | 8      | 4     | 5      | 1        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
       | 3            | window       | window_processor | 8      | 4     | 5      | 1        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
 
-  Scenario Outline: A read of a moving window waits for <memory> memory while it holds no bulk memory on <cluster_size> nodes
+  Scenario Outline: A restarted window whose key has not moved yet is read without <memory> memory on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    # The read waits for as long as the scenario holds the memory it needs, so its own deadline
-    # ends none of the waits below.
-    And node-1 starts with state-inspection-read-timeout = 10m
-    And node-2 starts with state-inspection-read-timeout = 10m
-    And node-3 starts with state-inspection-read-timeout = 10m
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -235,29 +230,19 @@ Feature: A moving processor key has one inspection partition
       ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
       """
     And the cluster is restarted
-    # A key that does not reappear stays in the partition that holds it, so the change stays open,
-    # and every read keeps a census of which partition holds each key. A restarted owner publishes
-    # the checkpoint of each window, sealed as it was stored, until the branch's next batch, and
-    # opens it for every read, in restore metadata and state-read memory.
+    # A key that does not reappear stays in the partition that holds it, so the change stays open.
+    # Opening a stored window takes restore-metadata and state-read memory, and so does a list of
+    # which partition holds each moving key. The node opened the windows once, as it restored their
+    # branches. A read takes their rows from the branches and lists no keys, so it needs none of that
+    # memory, and an operation that holds it all does not keep the read waiting.
     Then within "60s" a client of every node sees window "remembered" hold 2 rows
     And the last processor state lists the moving branch under partition 1
     And the last state page reports private bytes and shared input
-    # The scenario stands for an operation that holds the node's <memory> memory and needs its whole
-    # bulk memory to finish. The read waits for <memory> memory meanwhile. It must hold no bulk
-    # memory while it waits, or neither of the two could go on before the read's deadline.
     When inspection client "reader" connects to the owner of partition 1 of the last read
     And <memory> memory on the reading node keeps only "1" bytes free
-    And client "reader" begins executing these Plexus commands in the background
-      """
-      SHOW WINDOW PROCESSOR remembered STATE rows FORMAT JSON;
-      """
-    Then within "60s" a charge waits for <memory> memory on the reading node
-    And within "30s" the reading node grants its whole bulk memory
-    And the background Plexus execution is still running after "100ms"
-    When <memory> memory on the reading node is released
-    Then within "60s" the background Plexus execution reaches a successful outcome
-    And within "30s" client "reader" sees window "remembered" hold 2 rows
+    Then within "30s" client "reader" sees window "remembered" hold 2 rows
     And the last processor state lists the moving branch under partition 1
+    When <memory> memory on the reading node is released
 
     Examples:
       | cluster_size | memory           |

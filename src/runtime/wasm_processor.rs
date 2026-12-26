@@ -290,11 +290,25 @@ impl std::fmt::Display for WasmBranchModule {
     }
 }
 
+/// What ran a live guest since the host last asked it to flush, which tells whether the guest can
+/// hold anything a flush would release. Only the guest knows what it really holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuestRunsSinceFlush {
+    /// Nothing ran it, so a flush would find what the last one left.
+    None,
+    /// Only timeouts did. The guest can have kept output back.
+    Timeouts,
+    /// It took input in, and can have kept those rows.
+    Input,
+}
+
 /// A branch's live guest instance, together with the pinned module it was instantiated from.
 #[derive(Debug)]
 pub(super) struct WasmLiveInstance {
     pub(super) module: WasmBranchModule,
     pub(super) guest: nervix_wasm::BranchWasmGuest,
+    /// What ran the guest since it was last asked to flush, or since it started.
+    runs_since_flush: GuestRunsSinceFlush,
     /// The figures of the guest's execution unit, which a branch's guest counts in while it lives;
     /// none for a guest Nervix creates only to discard it. Declared after the guest, which takes
     /// its share back first.
@@ -308,6 +322,40 @@ impl WasmLiveInstance {
         self.guest.join_tally(StdArc::clone(unit_guests.value()));
         self._unit_guests = Some(unit_guests);
         self
+    }
+
+    /// The guest is about to take input in.
+    fn takes_input(&mut self) {
+        self.runs_since_flush = GuestRunsSinceFlush::Input;
+    }
+
+    /// A timeout the guest requested is about to run it.
+    pub(super) fn runs_a_timeout(&mut self) {
+        match self.runs_since_flush {
+            GuestRunsSinceFlush::None => self.runs_since_flush = GuestRunsSinceFlush::Timeouts,
+            GuestRunsSinceFlush::Timeouts | GuestRunsSinceFlush::Input => {}
+        }
+    }
+
+    /// The host asks the guest to release what it holds.
+    pub(super) fn is_asked_to_flush(&mut self) {
+        self.runs_since_flush = GuestRunsSinceFlush::None;
+    }
+
+    /// Whether the guest took input in since it was last asked to flush.
+    pub(super) fn took_input_since_its_flush(&self) -> bool {
+        match self.runs_since_flush {
+            GuestRunsSinceFlush::Input => true,
+            GuestRunsSinceFlush::None | GuestRunsSinceFlush::Timeouts => false,
+        }
+    }
+
+    /// Whether input or a timeout ran the guest since it was last asked to flush.
+    pub(super) fn ran_since_its_flush(&self) -> bool {
+        match self.runs_since_flush {
+            GuestRunsSinceFlush::Timeouts | GuestRunsSinceFlush::Input => true,
+            GuestRunsSinceFlush::None => false,
+        }
     }
 }
 
@@ -376,6 +424,7 @@ impl WasmCompiledBranchProcessor {
             Ok(guest) => Ok(WasmLiveInstance {
                 module,
                 guest,
+                runs_since_flush: GuestRunsSinceFlush::None,
                 _unit_guests: None,
             }),
             Err(error) => Err(module.guest_failure(error, restored_revision)),
@@ -638,6 +687,7 @@ pub(super) async fn flush_branch_wasm_processor(
     let live = instance
         .as_mut()
         .verified("the is_none check above returned unless this branch holds an instance");
+    live.takes_input();
     let process_result = live
         .guest
         .process_envelope_in_context(

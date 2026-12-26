@@ -187,6 +187,8 @@ Feature: Parametrized branch expiration
 
       CREATE IF NOT EXISTS PARAMETRIZER by_correlated_users SCHEMA user_id_branch TTL 5s MAX BRANCHES 1024 EVICT LRU;
 
+      CREATE SCHEMA correlated_user_key ( user_id I64 );
+
       CREATE RELAY left_events SCHEMA notification PARAMETRIZED BY by_correlated_users;
 
       CREATE RELAY right_events SCHEMA notification PARAMETRIZED BY by_correlated_users;
@@ -224,7 +226,7 @@ Feature: Parametrized branch expiration
       CREATE CORRELATOR match_users
         LEFT FROM left_events
         RIGHT FROM right_events
-        CORRELATE WHERE left.user_id = right.user_id
+        CORRELATE BY SCHEMA correlated_user_key LEFT INHERIT user_id RIGHT INHERIT user_id
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP

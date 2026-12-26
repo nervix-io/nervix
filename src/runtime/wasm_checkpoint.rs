@@ -6,7 +6,8 @@
 //!   the callback leaves behind, releasing those acknowledgements once the save is in memory, and
 //!   discarding the instance of a callback that failed.
 //! - **Depends on.** Replicated WASM guest state, the runtime's check that this node still holds
-//!   it, output dispatch, the processor's error policies and reporting, and acknowledgement sets.
+//!   it, what the processor's unit was told of its state, output dispatch, the processor's error
+//!   policies and reporting, and acknowledgement sets.
 //! - **Must not know.** Plexus parsing, placement policy, connector clients, or when a save is
 //!   offered to replicas and written to storage.
 
@@ -18,7 +19,7 @@
 use error_stack::ResultExt as _;
 use nervix_wasm::WasmGuestReportExt as _;
 
-use super::*;
+use super::{state_replication::StateReplicationError, *};
 
 /// The success acknowledgements one guest callback decided, held back until the guest's state is
 /// saved after it.
@@ -281,7 +282,7 @@ impl WasmCallbackCompletion<'_> {
             .remote_ack_timing
             .keep_alive_while(
                 &holds,
-                save_wasm_instance(&branch.runtime, replicated_state, &mut live, execution_now),
+                save_wasm_callback(branch, replicated_state, &mut live, execution_now),
             )
             .await;
         match saved {
@@ -292,6 +293,30 @@ impl WasmCallbackCompletion<'_> {
             Err(failure) => reporting.refuse_inputs(&holds, ack_map, &failure),
         }
     }
+}
+
+/// Save the guest a callback leaves behind in `live`, for which the callback's acknowledgements
+/// wait.
+///
+/// The guest is not asked to save once a change on this node has told the unit that another node
+/// went on from an earlier copy of its state. The state's assignment still names this node then,
+/// and does so until the unit ends. A save would confirm the callback's rows into a state nobody
+/// goes on from. What the guest made of them is on its way already, so a row that nobody sends
+/// again still leaves its result.
+async fn save_wasm_callback(
+    branch: &BranchRuntime,
+    state: &ReplicatedWasmProcessorState,
+    live: &mut WasmLiveInstance,
+    execution_now: Timestamp,
+) -> error_stack::Result<(), WasmInstanceError> {
+    if branch.leaves_state_behind() {
+        state.record_failed_save();
+        let left_behind = Report::new(StateReplicationError::Superseded {
+            placement: state.placement().clone(),
+        });
+        return Err(live.module.authority_failure(left_behind));
+    }
+    save_wasm_instance(&branch.runtime, state, live, execution_now).await
 }
 
 /// Make the state of `live` the branch's newest save.

@@ -1907,6 +1907,7 @@ async fn a_returning_former_owner_serves_its_stored_history_as_a_replica() {
                 placement: placement.clone(),
                 state: None,
                 owner: false,
+                asked_by: None,
             },
             None,
         )
@@ -1936,6 +1937,7 @@ async fn a_returning_former_owner_serves_its_stored_history_as_a_replica() {
                 placement,
                 state: None,
                 owner: false,
+                asked_by: None,
             },
             Some(nervix_models::CheckpointRevision::new(current, 2)),
         )

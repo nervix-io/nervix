@@ -196,6 +196,9 @@ impl<Role: BatchRole> InternalBatchHost<Role> {
 
     /// Takes every expired carrier and every carrier one of their prepared payloads also holds.
     /// The rest keep their existing order, and all payloads are remapped before we return.
+    ///
+    /// Every carrier stays here until the last wait is over, so a task that ends inside this call
+    /// still holds and counts them all.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -221,25 +224,29 @@ impl<Role: BatchRole> InternalBatchHost<Role> {
             }
         }
         let mut positions = Vec::with_capacity(self.pending.len());
-        let mut kept = Vec::with_capacity(self.pending.len());
-        let mut given_up = Vec::new();
         let mut next = 0_usize;
-        for (mut batch, taken) in std::mem::take(&mut self.pending).into_iter().zip(taken) {
-            nervix_primitives::task::consume_budget().await;
-            if taken {
-                release(&mut batch);
+        for taken in &taken {
+            if *taken {
                 positions.push(None);
-                given_up.push(batch);
             } else {
                 positions.push(Some(next));
-                kept.push(batch);
                 next = next
                     .checked_add(1)
                     .assured("kept carriers fit in the buffer already allocated");
             }
         }
-        self.pending = kept;
         self.payloads.remap_batches(&positions).await;
+        let mut kept = Vec::with_capacity(next);
+        let mut given_up = Vec::new();
+        for (mut batch, taken) in std::mem::take(&mut self.pending).into_iter().zip(taken) {
+            if taken {
+                release(&mut batch);
+                given_up.push(batch);
+            } else {
+                kept.push(batch);
+            }
+        }
+        self.pending = kept;
         Some(given_up)
     }
 }

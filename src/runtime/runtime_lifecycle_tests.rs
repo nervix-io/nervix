@@ -79,6 +79,7 @@ fn idle_execution(domain: &DomainName) -> DomainExecution {
         parametrized_entrypoints: HashMap::default(),
         endpoint_routes: HashMap::default(),
         node_tasks: HashMap::default(),
+        units_run_on_since: None,
         emitter_tasks: HashMap::default(),
         generator_tasks: HashMap::default(),
         reingestor_tasks: HashMap::default(),
@@ -124,6 +125,7 @@ fn deadline_reporting_emitter(
     });
     ScheduledEmitterTask {
         client_stop: nervix_connector::ClientReceiveStop::default(),
+        cut_report: Arc::default(),
         commands,
         flush_policy: watch::channel(FlushPolicy::Immediate).0,
         stop_signal,
@@ -185,6 +187,91 @@ async fn a_stopping_runtime_gives_its_emitters_the_domain_drain_timeout() {
         Some(started + runtime.domain_drain_timeout()),
         "an emitter's finish has the domain drain timeout, as a stop command gives it"
     );
+}
+
+/// The emitters of every domain share one deadline, so a node tells every domain to end before it
+/// waits for one. Each of the two emitters here ends only once the other domain was told to, as an
+/// emitter whose destination does not answer would take the other's time.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_stopping_node_tells_every_domain_to_end_before_it_waits_for_one() {
+    for stop in [
+        ExecutionsStop::Save,
+        ExecutionsStop::TerminalTeardown { limit: None },
+    ] {
+        let runtime = Runtime::default();
+        let domains = [domain("first"), domain("second")];
+        let mut executions = domains.each_ref().map(idle_execution);
+        let stops = executions
+            .each_ref()
+            .map(|execution| execution.shutdown.subscribe());
+        for (execution, mut other_stop) in executions.iter_mut().zip(stops.into_iter().rev()) {
+            let mut emitter = unresponsive_emitter();
+            emitter.task.abort();
+            emitter.task = nervix_primitives::task::spawn(async move {
+                other_stop
+                    .wait_for(|stopped| *stopped)
+                    .await
+                    .expect("the other domain signals its stop before it drops the sender");
+            });
+            execution.emitter_tasks.insert(
+                NodeUnitRef::new(
+                    NodeRef::new(ModelKind::Emitter, named::<EmitterName>("published")),
+                    Unit::SINGLE,
+                ),
+                emitter,
+            );
+        }
+        for (domain, execution) in domains.iter().zip(executions) {
+            runtime.inner.executions.insert(domain.clone(), execution);
+        }
+
+        let stopping = runtime.stop_domain_executions(runtime.emitter_finish_deadline(), stop);
+        timeout(REACHED_WITHIN, stopping)
+            .await
+            .expect("no domain waits for the end of another");
+    }
+}
+
+/// Whoever starts a domain again goes on from the state its units leave, so what falls due in a unit
+/// from now on is left to its next task, whether the node saves what it holds or only ends.
+#[nervix_primitives::test]
+async fn a_stopping_node_has_its_units_leave_what_falls_due_in_their_state() {
+    for stop in [
+        ExecutionsStop::Save,
+        ExecutionsStop::TerminalTeardown { limit: None },
+    ] {
+        let runtime = Runtime::default();
+        let domain = domain("stopping");
+        let window = NodeUnitRef::new(
+            NodeRef::new(
+                ModelKind::WindowProcessor,
+                named::<nervix_models::ModelName>("totals"),
+            ),
+            Unit::SINGLE,
+        );
+        let (commands, _unanswered) = mpsc::channel(1);
+        let ended = nervix_primitives::task::spawn(async {});
+        let mut execution = idle_execution(&domain);
+        execution.node_tasks.insert(
+            window.clone(),
+            scheduled_unit_without_reads(commands, ended),
+        );
+        runtime.inner.executions.insert(domain, execution);
+
+        let endings = runtime.tell_executions_to_stop(runtime.emitter_finish_deadline(), stop);
+
+        let [ending] = endings.as_slice() else {
+            panic!("the node runs one domain");
+        };
+        let told = ending
+            .execution
+            .node_tasks
+            .get(&window)
+            .expect("the execution keeps its units until each has ended")
+            .current_course();
+        assert_eq!(told, UnitCourse::Rests, "{stop:?}");
+        runtime.finish_stopping_executions(endings, stop).await;
+    }
 }
 
 #[nervix_primitives::test(start_paused = true)]
@@ -596,6 +683,7 @@ fn unresponsive_emitter() -> ScheduledEmitterTask {
     let (commands, _) = mpsc::channel(1);
     ScheduledEmitterTask {
         client_stop: nervix_connector::ClientReceiveStop::default(),
+        cut_report: Arc::default(),
         commands,
         flush_policy: watch::channel(FlushPolicy::Immediate).0,
         stop_signal: watch::channel(None).0,

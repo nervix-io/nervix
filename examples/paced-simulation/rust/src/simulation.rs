@@ -21,7 +21,7 @@ use nervix_client_core::{
     ConnectOptions, DomainName, EmitterName, IngestorName, Producer, ProducerBatch, ProducerEnd,
     ProducerError, ProducerOutcome, SubmissionId, SubmissionUncertainty,
 };
-use nervix_models::{DomainAdmissionWindow, Timestamp};
+use nervix_models::{ClientRowResult, DomainAdmissionWindow, Timestamp};
 use nervix_primitives::{
     sync::{Arc, CancellationToken, Mutex, blocking::Mutex as SyncMutex, watch},
     task::JoinHandle,
@@ -307,18 +307,27 @@ async fn starting_generation(
     }
 }
 
-/// The text of an outcome's cause, as the ledger and the report write it.
-pub(crate) fn outcome_of(outcome: &ProducerOutcome) -> (OutcomeKind, &'static str) {
+/// The outcome of the reading at `row`, as the ledger and the report write it.
+pub(crate) fn outcome_of(outcome: &ProducerOutcome, row: u32) -> (OutcomeKind, &'static str) {
     match outcome {
         ProducerOutcome::Completed => (OutcomeKind::Completed, ""),
         ProducerOutcome::NotAdmitted { refusal, .. } => (OutcomeKind::NotAdmitted, refusal.label()),
-        ProducerOutcome::ProcessingFailed { failure, .. } => (
-            OutcomeKind::ProcessingFailed,
-            <&'static str>::from(*failure),
-        ),
+        ProducerOutcome::Rows(rows) => {
+            let Ok(index) = rows
+                .incomplete
+                .binary_search_by_key(&row, |entry| entry.row)
+            else {
+                return (OutcomeKind::Completed, "");
+            };
+            match rows.incomplete[index].result {
+                ClientRowResult::Failed { failure, .. } => {
+                    (OutcomeKind::ProcessingFailed, failure.into())
+                }
+                ClientRowResult::Interrupted => (OutcomeKind::OutcomeUnknown, "interrupted"),
+            }
+        }
         ProducerOutcome::OutcomeUnknown { cause, .. } => {
             let cause = match cause {
-                SubmissionUncertainty::Interrupted => "interrupted",
                 SubmissionUncertainty::OwnerLost => "owner_lost",
                 SubmissionUncertainty::SessionLost => "session_lost",
             };
@@ -1068,7 +1077,26 @@ async fn await_outcome(submission: Submission, awaiting: Awaiting) {
         .await
         .assured("only this task takes the outcome of its submission");
     awaiting.credit.release(bytes);
-    let (kind, cause) = outcome_of(&outcome);
+    if matches!(&outcome, ProducerOutcome::Rows(_)) {
+        for (index, id) in reading_ids.into_iter().enumerate() {
+            let row = u32::try_from(index).assured("the producer's row count fits u32");
+            let (kind, cause) = outcome_of(&outcome, row);
+            record_outcome(&awaiting, tick, vec![id], kind, cause, Some(row)).await;
+        }
+    } else {
+        let (kind, cause) = outcome_of(&outcome, 0);
+        record_outcome(&awaiting, tick, reading_ids, kind, cause, None).await;
+    }
+}
+
+async fn record_outcome(
+    awaiting: &Awaiting,
+    tick: u64,
+    reading_ids: Vec<String>,
+    kind: OutcomeKind,
+    cause: &str,
+    row: Option<u32>,
+) {
     if kind == OutcomeKind::Completed {
         let pending = awaiting.effects.lock().await.pending_effects(&reading_ids);
         awaiting.awaited_effects.lock().extend(pending);
@@ -1078,7 +1106,11 @@ async fn await_outcome(submission: Submission, awaiting: Awaiting) {
         report::error(error.to_string());
     }
     awaiting.counters.outcome(kind, count);
-    report::line(outcome_line(tick, count, kind, cause));
+    let mut line = outcome_line(tick, count, kind, cause);
+    if let Some(row) = row {
+        line.push_str(&format!(" row={row}"));
+    }
+    report::line(line);
 }
 
 /// Inspects the ingestor and the output emitter on the session, at an interval, while the run
@@ -1502,22 +1534,34 @@ mod tests {
 
     #[test]
     fn every_outcome_has_its_ledger_cause() {
-        let classified = outcome_of(&ProducerOutcome::Completed);
+        let classified = outcome_of(&ProducerOutcome::Completed, 0);
         assert_eq!(classified, (OutcomeKind::Completed, ""));
-        let refused = outcome_of(&ProducerOutcome::NotAdmitted {
-            refusal: ClientSubmissionRefusal::Draining,
-            message: String::new(),
-        });
+        let refused = outcome_of(
+            &ProducerOutcome::NotAdmitted {
+                refusal: ClientSubmissionRefusal::Draining,
+                message: String::new(),
+            },
+            0,
+        );
         assert_eq!(refused, (OutcomeKind::NotAdmitted, "draining"));
-        let failed = outcome_of(&ProducerOutcome::ProcessingFailed {
-            failure: ClientProcessingFailure::AckTimedOut,
-            message: String::new(),
-        });
+        let failed = outcome_of(
+            &ProducerOutcome::Rows(Box::new(nervix_models::ClientSubmissionRows {
+                row_count: std::num::NonZeroU32::MIN,
+                incomplete: vec![nervix_models::ClientRowOutcome {
+                    row: 0,
+                    result: ClientRowResult::failed(ClientProcessingFailure::AckTimedOut),
+                }],
+            })),
+            0,
+        );
         assert_eq!(failed, (OutcomeKind::ProcessingFailed, "ack_timeout"));
-        let unknown = outcome_of(&ProducerOutcome::OutcomeUnknown {
-            cause: SubmissionUncertainty::SessionLost,
-            message: String::new(),
-        });
+        let unknown = outcome_of(
+            &ProducerOutcome::OutcomeUnknown {
+                cause: SubmissionUncertainty::SessionLost,
+                message: String::new(),
+            },
+            0,
+        );
         assert_eq!(unknown, (OutcomeKind::OutcomeUnknown, "session_lost"));
         assert_eq!(
             outcome_line(4, 3, OutcomeKind::OutcomeUnknown, "session_lost"),

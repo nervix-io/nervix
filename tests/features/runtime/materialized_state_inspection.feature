@@ -232,7 +232,7 @@ Feature: Bounded typed materialized relay inspection
       | 3            |
 
   @materialized_state_inspection
-  Scenario Outline: Typed owner pages keep exact branch state, sensitivity and continuation identity
+  Scenario Outline: Typed owner pages keep exact branch state and sensitivity, and a read goes on from its position
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -354,9 +354,16 @@ Feature: Bounded typed materialized relay inspection
       """
       {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","secret":"\u003cmasked\u003e","seq":5,"ingested_at_low_watermark":9}}
       """
-    And the materialized inspection cut differs from the saved continuation
+    And the relay's materialized rows changed after the saved page
+    # The continuation names the last branch it returned, so the read goes on with the next one
+    # whatever happened to the rows it already returned.
     When inspection client "reader" resumes relay "events" with the saved continuation
-    Then the typed inspection refuses the read with "stale_continuation"
+    Then the last typed inspection has 1 returned rows and 2 complete rows
+    And the last typed inspection carries no continuation
+    And the last typed inspection rows match
+      """
+      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","secret":"\u003cmasked\u003e","seq":4,"ingested_at_low_watermark":8}}
+      """
     When client "reader" submits this Plexus command request
       """
       SHOW RELAY plain MATERIALIZED STATE record FORMAT JSON;
@@ -672,7 +679,8 @@ Feature: Bounded typed materialized relay inspection
 
   @materialized_state_inspection
   Scenario: A materialized page read from another node waits for the owner's bulk memory to hold its first row
-    Given a 3 node nervix cluster is started
+    Given runtime replication is configured with replica count 0 and snapshot interval "1h"
+    And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -714,14 +722,17 @@ Feature: Bounded typed materialized relay inspection
       """
     Then the background Plexus execution is still running after "2s"
     # Once the memory is released, the owner's page runs again within the share its first row
-    # needed: it returns that row, and its continuation carries the other.
+    # needed and carries that row. The reply then asks the owner for the next page, with the other.
     When bulk memory on every node is released
     Then within "30s" the background Plexus execution reaches a successful outcome
-    And the background read answered 1 row of 2 from a remote owner
+    And the background read answered 2 rows of 2 from a remote owner
 
   @materialized_state_inspection
   Scenario: A materialized relay read the owner's bulk memory cannot hold in one page pages through every row
-    Given a 3 node nervix cluster is started
+    # A save of the records waits for more bulk memory than the scenario leaves free, and every read
+    # behind it waits as well, so none is due while the scenario runs.
+    Given runtime replication is configured with replica count 0 and snapshot interval "1h"
+    And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -749,15 +760,11 @@ Feature: Bounded typed materialized relay inspection
     And http payload for tenant "centre" with value 5 and a 1048576 byte message is posted to host "paged-relay-{{test_id}}.example.com" path "/events"
     And http payload for tenant "edge" with value 6 and a 1048576 byte message is posted to host "paged-relay-{{test_id}}.example.com" path "/events"
     Then within "30s" a client of every node sees relay "events" hold 6 materialized rows
-    # Each record carries its 1 MiB message. A page another node reads sets aside, for every row
-    # it selects, what encoding that row into the page's container adds, by the container
-    # encoder's own charges: a column section of n such rows holds their projection, the IPC
-    # writer's growing copy of the body, which holds up to three times the body while it moves,
-    # and the section itself, about 5 MiB for each row, and the container then copies the
-    # section. With 12 MiB left on the relay's owner, every other node's reads return two rows a
-    # page, each page ending where the third row no longer fits, and the rest follow on the next
-    # pages.
-    When bulk memory on the owner of the last read relay keeps only "12582912" bytes free
-    Then a client of every other node reads relay "events" materialized state at the default limit in more than one page with unchanged complete counts
+    # Each record carries its 1 MiB message. A page for another node sets every row's bytes aside
+    # twice, for the columns it gathers and for the body that carries them. With 5 MiB left on the
+    # relay's owner a page ends after its second row, because the third no longer fits, and the read
+    # goes on with the owner's next page until it has them all.
+    When bulk memory on the owner of the last read relay keeps only "5242880" bytes free
+    Then a client of every other node reads relay "events" materialized state at the default limit with every row once from more than one page of its owner
     When bulk memory on every node is released
     Then within "30s" every node reserves only the bulk memory the scenario holds

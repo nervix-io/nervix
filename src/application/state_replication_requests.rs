@@ -72,18 +72,40 @@ impl SessionServiceImpl {
         let checkpoint_service = self.clone();
         self.inner
             .interconnect
-            .register_stream_handler::<FetchStateCheckpoint, _, _>(move |_context, request| {
+            .register_stream_handler::<FetchStateCheckpoint, _, _>(move |context, request| {
                 let service = checkpoint_service.clone();
-                async move { service.inner.runtime.stream_state_checkpoint(request).await }
+                async move {
+                    let replica = context.peer_node_id();
+                    #[cfg(feature = "testing")]
+                    service
+                        .inner
+                        .runtime
+                        .fault_injection()
+                        .delay_replica_fetch_if_armed(replica, request.placement.state.kind())
+                        .await;
+                    service
+                        .inner
+                        .runtime
+                        .stream_state_checkpoint(replica, request)
+                        .await
+                }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
         let state_sync_service = self.clone();
         self.inner
             .interconnect
-            .register_handler::<StateSyncRequest, _, _>(move |_context, request| {
+            .register_handler::<StateSyncRequest, _, _>(move |context, request| {
                 let service = state_sync_service.clone();
                 async move {
+                    let replica = context.peer_node_id();
+                    #[cfg(feature = "testing")]
+                    service
+                        .inner
+                        .runtime
+                        .fault_injection()
+                        .delay_replica_question_if_armed(replica, request.placement.state.kind())
+                        .await;
                     let subject = RemoteOperationSubject::state(&request.placement);
                     let after = request.after;
                     let placement = match RuntimeStatePlacement::from_remote(request.placement) {
@@ -109,7 +131,7 @@ impl SessionServiceImpl {
                     let answered = service
                         .inner
                         .runtime
-                        .answer_state_sync_request(admitted, after)
+                        .answer_state_sync_request(admitted.asked_by(replica), after)
                         .await;
                     let result = match answered {
                         Ok(Some(source)) => Ok(Some(source.describe().await)),

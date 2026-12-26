@@ -16,11 +16,11 @@ use ahash::{HashMap, HashSet, HashSetExt};
 use error_stack::Report;
 use meticulous::ResultExt;
 use nervix_models::{
-    CorrelationTimeoutAction, CreateCorrelator, CreateDeduplicator, CreateGenerator,
-    CreateInferencer, CreateLookup, CreateReorderer, CreateSchema, CreateWindowProcessor,
-    DomainName, Expression, FieldName, FlushPolicy, ModelIndex, ModelKind, ModelName, NodeRef,
-    ProcessorOutput, ProcessorOutputs, RelayName, RouteConstruction, SchemaField, SchemaName,
-    parse_duration_text,
+    CorrelationTimeoutAction, CorrelatorSide, CreateCorrelator, CreateDeduplicator,
+    CreateGenerator, CreateInferencer, CreateLookup, CreateReorderer, CreateSchema,
+    CreateWindowProcessor, DomainName, Expression, FieldName, FlushPolicy, ModelIndex, ModelKind,
+    ModelName, NodeRef, ProcessorOutput, ProcessorOutputs, RelayName, RouteConstruction,
+    SchemaField, SchemaName, parse_duration_text,
 };
 use nervix_vm::{
     CompileBinding, CompileOptions, DeclaredResult, OutputMode, SemanticScopePolicy,
@@ -249,41 +249,6 @@ pub(in crate::registry) fn ensure_window_processor_output_schemas(
             &route,
             &sketch_demands,
         )?;
-    }
-    Ok(())
-}
-
-/// Refuses a WASM processor whose input or output relay schema holds a `DECIMAL`, alone or as the
-/// element of a list, naming the first such field: the guest receives every one of those schemas,
-/// and its protocol has no `DECIMAL` type.
-pub(in crate::registry) fn ensure_wasm_processor_schemas_carry_no_decimal(
-    domain: &DomainName,
-    identifier: &ModelName,
-    models: &ModelIndex,
-    processor: &nervix_models::CreateWasmProcessor,
-    input_schemas: &[(&RelayName, &CreateSchema)],
-) -> Result<(), Report<RegistryError>> {
-    let refusal = |field: &SchemaField| {
-        Report::new(RegistryError::WasmDecimalField {
-            domain: domain.clone(),
-            processor: identifier.clone(),
-            field: field.name.clone(),
-        })
-    };
-    for (_, schema) in input_schemas {
-        for field in &schema.fields {
-            if field.ty.holds_decimal() {
-                return Err(refusal(field));
-            }
-        }
-    }
-    for output in processor.output_routes.outputs() {
-        let schema = schema_for_ack_model(domain, identifier, models, &output.relay)?;
-        for field in &schema.fields {
-            if field.ty.holds_decimal() {
-                return Err(refusal(field));
-            }
-        }
     }
     Ok(())
 }
@@ -1183,29 +1148,33 @@ pub(in crate::registry) fn validate_correlator(
     })?;
     ensure_processor_output_flush_policies(domain, identifier, &correlator.output_routes)?;
 
-    validate_correlate_where_for_internal_schemas(
-        domain,
-        identifier,
-        models,
-        correlator,
-        left_schemas,
-        right_schemas,
-    )?;
-
     let Some((_left_relay, left_schema)) = left_schemas.first() else {
         return Err(Report::new(RegistryError::InvalidModel {
             domain: domain.as_str().to_string(),
             identifier: identifier.as_str().to_string(),
-            reason: "correlator left timeout requires at least one input relay".to_string(),
+            reason: "correlator left input requires at least one input relay".to_string(),
         }));
     };
     let Some((_right_relay, right_schema)) = right_schemas.first() else {
         return Err(Report::new(RegistryError::InvalidModel {
             domain: domain.as_str().to_string(),
             identifier: identifier.as_str().to_string(),
-            reason: "correlator right timeout requires at least one input relay".to_string(),
+            reason: "correlator right input requires at least one input relay".to_string(),
         }));
     };
+    for (side, input_schema) in [
+        (CorrelatorSide::Left, left_schema),
+        (CorrelatorSide::Right, right_schema),
+    ] {
+        validate_processor_key(
+            domain,
+            identifier,
+            models,
+            KeyedProcessorKind::Correlator(side),
+            &correlator.correlate_by.side_key(side),
+            input_schema,
+        )?;
+    }
     validate_correlator_timeout_action(
         domain,
         identifier,
@@ -1222,71 +1191,6 @@ pub(in crate::registry) fn validate_correlator(
         &correlator.timeout_policy.right,
         "correlator right timeout",
     )
-}
-
-fn validate_correlate_where_for_internal_schemas(
-    domain: &DomainName,
-    identifier: &ModelName,
-    models: &ModelIndex,
-    correlator: &CreateCorrelator,
-    left_schemas: &[(&RelayName, &CreateSchema)],
-    right_schemas: &[(&RelayName, &CreateSchema)],
-) -> Result<(), Report<RegistryError>> {
-    let parsed = lower_route_construction(
-        &RouteConstruction {
-            where_clause: Some(correlator.correlate_where.clone()),
-            ..RouteConstruction::default()
-        },
-        SemanticScopePolicy::unavailable(),
-    )
-    .map_err(|reason| {
-        Report::new(RegistryError::InvalidModel {
-            domain: domain.as_str().to_string(),
-            identifier: identifier.as_str().to_string(),
-            reason: format!("CORRELATE WHERE is invalid: {reason}"),
-        })
-    })?;
-    let Some((_first_relay, first_schema)) = left_schemas.first() else {
-        return Err(Report::new(RegistryError::InvalidModel {
-            domain: domain.as_str().to_string(),
-            identifier: identifier.as_str().to_string(),
-            reason: "correlator left input requires at least one input relay".to_string(),
-        }));
-    };
-    let Some((_right_relay, right_schema)) = right_schemas.first() else {
-        return Err(Report::new(RegistryError::InvalidModel {
-            domain: domain.as_str().to_string(),
-            identifier: identifier.as_str().to_string(),
-            reason: "correlator right input requires at least one input relay".to_string(),
-        }));
-    };
-    let bindings = vec![
-        writable_binding_for_internal_schema("left", first_schema),
-        readonly_binding_for_internal_schema("right", right_schema),
-    ];
-
-    {
-        let mapping_input = compile_program_with_options_for_bindings_with_sensitivity(
-            &parsed,
-            arrow_schema_for_internal_schema(first_schema),
-            schema_sensitivity_for_internal_schema(first_schema),
-            bindings,
-            udf_compile_options(models, CompileOptions::default()),
-        );
-        match mapping_input {
-            Ok(mapped_value) => Ok(mapped_value),
-            Err(error) => Err({
-                let message = error.current_context().message.clone();
-                error.change_context(RegistryError::InvalidModel {
-                    domain: domain.as_str().to_string(),
-                    identifier: identifier.as_str().to_string(),
-                    reason: format!("CORRELATE WHERE compile failed: {}", message),
-                })
-            }),
-        }
-    }?;
-
-    Ok(())
 }
 
 pub(in crate::registry) fn validate_correlator_output(

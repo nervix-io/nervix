@@ -3004,6 +3004,22 @@ impl Cluster {
         &self,
         group: &str,
     ) -> io::Result<String> {
+        let members = self.kafka_consumer_group_stable_members(group, 1).await?;
+        let mut members = members.into_iter();
+        let member = members
+            .next()
+            .verified("the wait ends only once the group has exactly one member");
+        Ok(member)
+    }
+
+    /// The member ids of Kafka consumer group `group` once the group is stable with exactly
+    /// `expected` members: the rebalance their joining began has ended, and each of them holds the
+    /// partitions it keeps for as long as nobody joins or leaves.
+    pub(crate) async fn kafka_consumer_group_stable_members(
+        &self,
+        group: &str,
+        expected: usize,
+    ) -> io::Result<Vec<String>> {
         let inspect = || {
             let dependencies = self.dependencies.clone();
             let group = group.to_owned();
@@ -3022,20 +3038,16 @@ impl Cluster {
             .poll_until(
                 POLL_INTERVAL,
                 |_| inspect(),
-                |(state, members)| state == "Stable" && members.len() == 1,
+                |(state, members)| state == "Stable" && members.len() == expected,
             )
             .await
             .map_err(|observed| {
                 io::Error::other(format!(
-                    "Kafka consumer group '{group}' did not become stable with one member: \
-                     {observed:?}"
+                    "Kafka consumer group '{group}' did not become stable with {expected} \
+                     members: {observed:?}"
                 ))
             })?;
-        let mut members = members.into_iter();
-        let member = members
-            .next()
-            .verified("the poll ends only once the group has exactly one member");
-        Ok(member)
+        Ok(members)
     }
 
     /// What the Kafka broker says until `answers` passes about the consumer groups and topics named

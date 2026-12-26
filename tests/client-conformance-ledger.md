@@ -369,16 +369,19 @@ four sensors, each in a branch of its own, and deletes keys under a condition th
 reading. The branch whose reading is zero fails: the test reads the failed disposition, the graph
 node, table and operation, the failed branch with its 32-byte fingerprint and `CONDITION_FAILED`, the
 failed partition beside the applied one, and the three deleted rows. It then runs the statement with
-`CANCEL AFTER 0s` and reads every partition cancelled with `LIMIT_PASSED` and nothing changed, deletes
-the rest and reads every partition applied with the one row the failed branch had kept, and reads no
-report from `SHOW NODES`. The tests are
+`CANCEL AFTER 0s` and reads every partition cancelled with `LIMIT_PASSED` and nothing changed, and
+deletes the rest and reads every partition applied with the one row the failed branch had kept. The
+relay before the deduplicator keeps the four readings as its records, so the test then sets each
+reading to a hundred divided by itself: it reads `UPDATE`, the relay and its table, the one failed
+branch with `ASSIGNMENT_FAILED` and the three rows changed, and a `SHOW` finds the zero reading as it
+was and the other three corrected. `SHOW NODES` has no report. The tests are
 `test_a_state_change_report_says_what_each_partition_changed` (pytest and minitest),
 `aStateChangeReportSaysWhatEachPartitionChanged` (JUnit) and
 `test_state_change_report_says_what_each_partition_changed` (C and C++); the host guides include their
 `state_change` anchors, and each boundary tier checks the four enumerations.
 
-Go, Node.js and Bun read the report in the shared corpus: a deletion that applied, was cancelled for
-every cause and failed for every reason across eight partitions, one that applied in both of its
+Go, Node.js and Bun read the report in the shared corpus: an update that applied, was cancelled for
+every cause and failed for every reason across nine partitions, a deletion that applied in both of its
 partitions, one with a hundred named failed branches and more not shown, and one of a graph node
 without branches.
 

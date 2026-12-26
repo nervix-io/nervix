@@ -42,6 +42,10 @@ pub const REFUSED: &[Refusal] = &[
         diagnostic: "covers 2 distinct operations",
     },
     Refusal {
+        name: "architecture_client_config_read_refused",
+        diagnostic: "nervix::undeclared_client_config_read",
+    },
+    Refusal {
         name: "architecture_cluster",
         diagnostic: "nervix::cluster_await",
     },
@@ -52,6 +56,14 @@ pub const REFUSED: &[Refusal] = &[
     Refusal {
         name: "architecture_cluster_trait",
         diagnostic: "nervix::cluster_await",
+    },
+    Refusal {
+        name: "architecture_connector_declaration_contract_invalid",
+        diagnostic: "nervix::invalid_contract",
+    },
+    Refusal {
+        name: "architecture_connector_declaration_use_refused",
+        diagnostic: "nervix::connector_dependency",
     },
     Refusal {
         name: "architecture_contract_invalid",
@@ -448,8 +460,11 @@ pub const ALLOWED: &[&str] = &[
     "api_allowed",
     "api_expected",
     "architecture_allowed",
+    "architecture_client_config_read_allowed",
     "architecture_connector",
     "architecture_connector_allowed",
+    "architecture_connector_declaration",
+    "architecture_connector_declaration_allowed",
     "architecture_expected",
     "architecture_foreign",
     "architecture_metadata",

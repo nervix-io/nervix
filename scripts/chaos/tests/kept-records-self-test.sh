@@ -34,6 +34,10 @@ expect_setup_rejection 'one node has no other to wait for' 'kept-records require
     "${chaos_dir}/run-baseline.sh" --scenario kept-records --image fixture --nodes 1
 expect_setup_rejection 'kept-records takes no fault' '--fault applies only to' \
     "${chaos_dir}/run-baseline.sh" --scenario kept-records --image fixture --fault owner-crash
+expect_setup_rejection 'kept-records requires a known session' 'must be persistent or clean' \
+    "${chaos_dir}/run-baseline.sh" --scenario kept-records --image fixture --kept-records-session other
+expect_setup_rejection 'only kept-records takes a session kind' 'applies only to kept-records' \
+    "${chaos_dir}/run-baseline.sh" --scenario baseline --image fixture --kept-records-session clean
 expect_setup_rejection 'an expected failure names a symptom of the scenario' \
     'kept-records names no symptom lost-records' \
     "${chaos_dir}/run-baseline.sh" --scenario kept-records --image fixture \
@@ -76,6 +80,9 @@ grep -Fq "TOPIC '${kept_records_output_topic}'" "${graph}" || fail 'the emitter 
 grep -Fq 'SESSION PERSISTENT QOS 1' "${graph}" || fail 'the broker would not keep the records a missing copy does not take'
 grep -Fq 'ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST' "${graph}" \
     || fail 'the ingestor does not keep what arrives during a pause'
+kept_records_session=clean kept_records_write_graph "${tmp_dir}/clean.plexus"
+grep -Fq 'SESSION CLEAN QOS 0 MODE NO ACK ON QUIESCE BUFFER' "${tmp_dir}/clean.plexus" \
+    || fail 'the clean session can keep a broker backlog'
 
 # --- The deployment overlay ----------------------------------------------------------------------
 
@@ -277,7 +284,7 @@ arrivals >"${tmp_dir}/arrivals.ndjson" <<'LEDGER'
 4 1017
 5 1024.9
 6 1025.1
-7 1032
+7 1038
 8 1050
 LEDGER
 endpoint_statement_read_ledger() {
@@ -285,7 +292,8 @@ endpoint_statement_read_ledger() {
 }
 kept_records_observe "${case_dir}"
 # The copy stopped at 1030 ms and may have taken its last record five milliseconds earlier.
-jq -e 'length == 1 and .[0].host == "nervix-2" and .[0].kept == [3, 4, 5]' "${case_dir}/pauses.json" >/dev/null \
+jq -e 'length == 1 and .[0].host == "nervix-2" and .[0].kept == [3, 4, 5] and .[0].between_copies == [7]' \
+    "${case_dir}/pauses.json" >/dev/null \
     || fail "the records a pause kept are misjudged: $(cat "${case_dir}/pauses.json")"
 kept_records_outlasting_pauses=1
 ! kept_records_outlasted "${case_dir}" || fail 'three records in a pause were enough'
@@ -296,6 +304,9 @@ kept_records_outlasting_pauses=2
 kept_records_outlasting_pauses=1
 kept_records_all_arrived "${case_dir}" 8 || fail 'a whole ledger of the observer does not count as whole'
 ! kept_records_all_arrived "${case_dir}" 9 || fail 'a ledger that lacks a record counts as whole'
+! kept_records_session=clean kept_records_outlasted "${case_dir}" || fail 'one record in the gap counts as three'
+kept_records_session=clean kept_records_outlasting_records=1 kept_records_outlasted "${case_dir}" \
+    || fail 'the record in the gap does not count in the clean session'
 
 # --- The verdict ----------------------------------------------------------------------------------
 
@@ -324,13 +335,18 @@ verdict() {
 # The branches alternate, so records of the two may pass each other.
 verdict 2 1 3 4 6 5 7 8
 jq -e '.scenario == "kept-records" and .verdict == "pass" and .symptoms == []
-       and .pauses == [{statement: 4, host: "nervix-2", limit_ms: 25, kept: 3, missing: 0}]' "${case_dir}/verdict.json" >/dev/null \
+       and .pauses == [{statement: 4, host: "nervix-2", limit_ms: 25, kept: 3, missing: 0,
+                        between_copies: 1, missing_between_copies: 0}]' "${case_dir}/verdict.json" >/dev/null \
     || fail "a run that delivered every record once and in order did not pass: $(cat "${case_dir}/verdict.json")"
 # The defect: the records the pause kept are gone.
 verdict 1 2 6 7 8
 jq -e '.verdict == "fail" and (.symptoms | map(.name)) == ["missing-records"]
        and .symptoms[0].sources[0].count == 3 and .pauses[0].missing == 3' \
     "${case_dir}/verdict.json" >/dev/null || fail "lost records are not named: $(cat "${case_dir}/verdict.json")"
+verdict 1 2 3 4 5 6 8
+jq -e '.verdict == "fail" and (.symptoms | map(.name)) == ["missing-records"]
+       and .pauses[0].missing_between_copies == 1' "${case_dir}/verdict.json" >/dev/null \
+    || fail "the record lost between copies is not counted: $(cat "${case_dir}/verdict.json")"
 # Records 3 and 5 wait while record 7 of their branch passes them.
 verdict 1 2 4 7 3 5 6 8
 jq -e '.verdict == "fail" and .symptoms == [{name: "reordered-records", count: 1, sequences: [7]}]' "${case_dir}/verdict.json" >/dev/null \

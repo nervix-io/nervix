@@ -29,7 +29,9 @@ use nervix_primitives::sync::StdArc;
 use super::execute_program_sync;
 use crate::{
     CompileBinding, CompiledProgram, SideError, TypedArray, TypedBatch,
-    compile_program_for_bindings, numeric::DecimalRounding, test_support::parse_program,
+    compile_program_for_bindings,
+    numeric::{DecimalRounding, Halves},
+    test_support::parse_program,
 };
 
 /// Rows in every generated batch. It is not a multiple of 64, so the last, partial word of every
@@ -240,6 +242,14 @@ enum Operation {
     /// `round` by the right operand as the count of digits. Integers only, since a count is an
     /// integer.
     RoundToDigits,
+    RoundHalfEven,
+    /// `round_half_even` to one decimal place, where a quarter is a half as it is for
+    /// `RoundToPlaces`.
+    RoundHalfEvenToPlaces,
+    /// `round_half_even` to a multiple of ten, as `RoundToTens` is.
+    RoundHalfEvenToTens,
+    /// `round_half_even` by the right operand as the count of digits, as `RoundToDigits` is.
+    RoundHalfEvenToDigits,
     IsNan,
     IsFinite,
     IsInfinite,
@@ -253,7 +263,7 @@ enum Operation {
 }
 
 impl Operation {
-    const ALL: [Self; 47] = [
+    const ALL: [Self; 51] = [
         Self::Add,
         Self::Sub,
         Self::Mul,
@@ -291,6 +301,10 @@ impl Operation {
         Self::RoundToPlaces,
         Self::RoundToTens,
         Self::RoundToDigits,
+        Self::RoundHalfEven,
+        Self::RoundHalfEvenToPlaces,
+        Self::RoundHalfEvenToTens,
+        Self::RoundHalfEvenToDigits,
         Self::IsNan,
         Self::IsFinite,
         Self::IsInfinite,
@@ -313,6 +327,7 @@ impl Operation {
             Self::Neg => W::SIGNED,
             Self::IsNan | Self::IsFinite | Self::IsInfinite => !W::INTEGRAL,
             Self::RoundToDigits
+            | Self::RoundHalfEvenToDigits
             | Self::BitwiseAnd
             | Self::BitwiseOr
             | Self::BitwiseXor
@@ -363,6 +378,10 @@ impl Operation {
             Self::RoundToPlaces => "round(input.left, 1)",
             Self::RoundToTens => "round(input.left, -1)",
             Self::RoundToDigits => "round(input.left, input.right)",
+            Self::RoundHalfEven => "round_half_even(input.left)",
+            Self::RoundHalfEvenToPlaces => "round_half_even(input.left, 1)",
+            Self::RoundHalfEvenToTens => "round_half_even(input.left, -1)",
+            Self::RoundHalfEvenToDigits => "round_half_even(input.left, input.right)",
             Self::IsNan => "is_nan(input.left)",
             Self::IsFinite => "is_finite(input.left)",
             Self::IsInfinite => "is_infinite(input.left)",
@@ -393,6 +412,10 @@ impl Operation {
             | Self::RoundToPlaces
             | Self::RoundToTens
             | Self::RoundToDigits
+            | Self::RoundHalfEven
+            | Self::RoundHalfEvenToPlaces
+            | Self::RoundHalfEvenToTens
+            | Self::RoundHalfEvenToDigits
             | Self::BitwiseAnd
             | Self::BitwiseOr
             | Self::BitwiseXor
@@ -445,6 +468,7 @@ impl Operation {
             | Self::Pow
             | Self::Atan2
             | Self::RoundToDigits
+            | Self::RoundHalfEvenToDigits
             | Self::BitwiseAnd
             | Self::BitwiseOr
             | Self::BitwiseXor
@@ -472,6 +496,9 @@ impl Operation {
             | Self::Trunc
             | Self::RoundToPlaces
             | Self::RoundToTens
+            | Self::RoundHalfEven
+            | Self::RoundHalfEvenToPlaces
+            | Self::RoundHalfEvenToTens
             | Self::IsNan
             | Self::IsFinite
             | Self::IsInfinite
@@ -521,7 +548,7 @@ impl Operation {
             }
             Self::Neg => W::negation(left),
             Self::Abs => W::absolute_value(left),
-            Self::Ceil | Self::Floor | Self::Round => W::rounding(self, left),
+            Self::Ceil | Self::Floor | Self::Round | Self::RoundHalfEven => W::rounding(self, left),
             Self::Eq | Self::NotEq => {
                 unreachable!("equality returned before unwrapping the operands")
             }
@@ -574,9 +601,12 @@ impl Operation {
             ),
             Self::Sign => W::sign(left),
             Self::Trunc => W::rounding(self, left),
-            Self::RoundToPlaces => W::round_to_places(left, 1),
-            Self::RoundToTens => W::round_to_places(left, -1),
-            Self::RoundToDigits => W::round_to_digits(left, right),
+            Self::RoundToPlaces => W::round_to_places(left, 1, Halves::AwayFromZero),
+            Self::RoundToTens => W::round_to_places(left, -1, Halves::AwayFromZero),
+            Self::RoundToDigits => W::round_to_digits(left, right, Halves::AwayFromZero),
+            Self::RoundHalfEvenToPlaces => W::round_to_places(left, 1, Halves::ToEven),
+            Self::RoundHalfEvenToTens => W::round_to_places(left, -1, Halves::ToEven),
+            Self::RoundHalfEvenToDigits => W::round_to_digits(left, right, Halves::ToEven),
             Self::IsNan | Self::IsFinite | Self::IsInfinite => W::classify(self, left),
             Self::BitwiseAnd | Self::BitwiseOr | Self::BitwiseXor | Self::BitwiseNot => {
                 W::bitwise(self, left, right)
@@ -618,11 +648,11 @@ where
 
     fn sign(value: Self::Native) -> Outcome;
 
-    /// `round(value, digits)` for a literal count of digits.
-    fn round_to_places(value: Self::Native, digits: i16) -> Outcome;
+    /// `round(value, digits)` or `round_half_even(value, digits)` for a literal count of digits.
+    fn round_to_places(value: Self::Native, digits: i16, halves: Halves) -> Outcome;
 
-    /// `round(value, digits)`, where the count of digits has the value's own type.
-    fn round_to_digits(value: Self::Native, digits: Self::Native) -> Outcome;
+    /// The same where the count of digits has the value's own type.
+    fn round_to_digits(value: Self::Native, digits: Self::Native, halves: Halves) -> Outcome;
 
     fn classify(operation: Operation, value: Self::Native) -> Outcome;
 
@@ -634,9 +664,9 @@ where
     fn shift(operation: Operation, value: Self::Native, count: Self::Native) -> Outcome;
 }
 
-/// The multiple of `10^-digits` nearest to `value`, with halves away from zero, as an exact
-/// integer. A count of zero or more leaves an integer unchanged.
-fn integer_rounded_to_digits(value: i128, digits: i128) -> i128 {
+/// The multiple of `10^-digits` nearest to `value` as an exact integer. A count of zero or more
+/// leaves an integer unchanged.
+fn integer_rounded_to_digits(value: i128, digits: i128, halves: Halves) -> i128 {
     if digits >= 0 {
         return value;
     }
@@ -649,11 +679,13 @@ fn integer_rounded_to_digits(value: i128, digits: i128) -> i128 {
     let magnitude = value.unsigned_abs();
     let remainder = magnitude % power;
     let below = magnitude - remainder;
-    let rounded = if 2 * remainder >= power {
-        below + power
+    let is_half = 2 * remainder == power;
+    let stays_below = if is_half {
+        halves == Halves::ToEven && (below / power).is_multiple_of(2)
     } else {
-        below
+        2 * remainder < power
     };
+    let rounded = if stays_below { below } else { below + power };
     let rounded = i128::try_from(rounded).expect("below 10^31");
     if value < 0 { -rounded } else { rounded }
 }
@@ -787,16 +819,18 @@ macro_rules! integer_width {
                 Outcome::Value(LaneValue::Integer(sign))
             }
 
-            fn round_to_places(value: $native, digits: i16) -> Outcome {
-                let rounded = integer_rounded_to_digits(i128::from(value), i128::from(digits));
+            fn round_to_places(value: $native, digits: i16, halves: Halves) -> Outcome {
+                let rounded =
+                    integer_rounded_to_digits(i128::from(value), i128::from(digits), halves);
                 match <$native>::try_from(rounded) {
                     Ok(rounded) => Outcome::Value(LaneValue::Integer(i128::from(rounded))),
                     Err(_) => Outcome::failure("overflow", "integer rounding overflowed"),
                 }
             }
 
-            fn round_to_digits(value: $native, digits: $native) -> Outcome {
-                let rounded = integer_rounded_to_digits(i128::from(value), i128::from(digits));
+            fn round_to_digits(value: $native, digits: $native, halves: Halves) -> Outcome {
+                let rounded =
+                    integer_rounded_to_digits(i128::from(value), i128::from(digits), halves);
                 match <$native>::try_from(rounded) {
                     Ok(rounded) => Outcome::Value(LaneValue::Integer(i128::from(rounded))),
                     Err(_) => Outcome::failure("overflow", "integer rounding overflowed"),
@@ -999,6 +1033,10 @@ macro_rules! float_width {
                     Operation::Ceil => (value.ceil(), "ceil produced a non-finite result"),
                     Operation::Floor => (value.floor(), "floor produced a non-finite result"),
                     Operation::Round => (value.round(), "round produced a non-finite result"),
+                    Operation::RoundHalfEven => (
+                        value.round_ties_even(),
+                        "round_half_even produced a non-finite result",
+                    ),
                     Operation::Trunc => (value.trunc(), "trunc produced a non-finite result"),
                     other => panic!("{other:?} is not rounding"),
                 };
@@ -1028,21 +1066,23 @@ macro_rules! float_width {
 
             /// The model rounds through the value's exact decimal expansion, which the reference
             /// cases of the decimal rounding kernel check against exact decimal arithmetic.
-            fn round_to_places(value: $native, digits: i16) -> Outcome {
+            fn round_to_places(value: $native, digits: i16, halves: Halves) -> Outcome {
+                let message = match halves {
+                    Halves::AwayFromZero => "round produced a non-finite result",
+                    Halves::ToEven => "round_half_even produced a non-finite result",
+                };
                 if !value.is_finite() {
-                    return Outcome::failure(
-                        "invalid_argument",
-                        "round produced a non-finite result",
-                    );
+                    return Outcome::failure("invalid_argument", message);
                 }
                 if value == 0.0 {
                     return Outcome::Value(LaneValue::Float(f64::from(value)));
                 }
-                let rounded = value.rounded_by_decimal_expansion(value.binary_parts(), digits);
-                Outcome::finite(f64::from(rounded), "round produced a non-finite result")
+                let rounded =
+                    value.rounded_by_decimal_expansion(value.binary_parts(), digits, halves);
+                Outcome::finite(f64::from(rounded), message)
             }
 
-            fn round_to_digits(_value: $native, _digits: $native) -> Outcome {
+            fn round_to_digits(_value: $native, _digits: $native, _halves: Halves) -> Outcome {
                 panic!("a float is not a count of digits")
             }
 

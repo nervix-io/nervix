@@ -351,11 +351,13 @@ A suspended listener delivers what it kept only when it resumes itself, which it
 ends without replacing it: a memory-pressure pause, or an alteration whose drain fails or whose
 hold expires.
 
-Whatever the mode, a change that commits under a hold starts a new listener in place of the old
-one: an alteration of the ingestor, or a `DOMAIN_PAUSE` change, which rebuilds the domain. The old
-listener then ends as it does on `STOP`, `DROP INGESTOR` or the node's shutdown: it closes its
-sockets and connections and discards what its queue and connections held and what the kernel
-buffered for them, so a sender whose connection closed has to connect again.
+A change that replaces the graph copy can preserve the same listener under `BUFFER` or `DROP`
+if the original copy has no rate limit. For example, changing its decoder keeps the socket and
+its connections, and the temporary reader applies the original pause mode until the next graph
+copy takes over. A change that requires a
+new listener closes the original sockets and connections before opening the new listener.
+The closure discards what the old listener, its connections and the kernel still held. TCP
+senders whose connections closed have to connect again.
 
 `BUFFER` and `DROP` keep accepting and reading, and apply the normal bounded local quiesce behavior
 to what arrives. The frames `BUFFER` retained during an alteration's hold are held outside the

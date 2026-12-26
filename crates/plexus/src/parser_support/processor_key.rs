@@ -13,7 +13,7 @@
 )]
 
 use chumsky::prelude::*;
-use nervix_models::{SchemaName, SemanticReference};
+use nervix_models::{KeyConstruction, ProcessorKey, SchemaName, SemanticReference};
 
 use super::{ParseError, alter_list_separator, boxed_choice, embedded, kw, schema_ref, tok};
 use crate::{
@@ -24,8 +24,22 @@ use crate::{
 /// A processor key names an internal schema and writes INHERIT, SET, or both.
 pub(crate) fn processor_key<'src>(
     inside_alter: bool,
-) -> impl Parser<'src, &'src [Token], nervix_models::ProcessorKey, extra::Err<ParseError<'src>>> + Clone
-{
+) -> impl Parser<'src, &'src [Token], ProcessorKey, extra::Err<ParseError<'src>>> + Clone {
+    schema_ref()
+        .then(key_construction(inside_alter))
+        .map(|(schema, construction)| ProcessorKey {
+            schema,
+            inherit: construction.inherit,
+            assignments: construction.assignments,
+        })
+        .boxed()
+}
+
+/// What a key construction writes after its schema or its side: INHERIT, SET, or both, in that
+/// order. A list it holds goes on past a comma only where the statement's list separator does.
+pub(crate) fn key_construction<'src>(
+    inside_alter: bool,
+) -> impl Parser<'src, &'src [Token], KeyConstruction, extra::Err<ParseError<'src>>> + Clone {
     let separator = if inside_alter {
         alter_list_separator().boxed()
     } else {
@@ -37,13 +51,8 @@ pub(crate) fn processor_key<'src>(
             read_processor_key_prefix(tokens, first, separator.clone())
         }))
     };
-    schema_ref()
-        .then(boxed_choice!(
-            clause(RouteClause::Inherit),
-            clause(RouteClause::Set)
-        ))
-        .map(|(schema, construction)| nervix_models::ProcessorKey {
-            schema,
+    boxed_choice!(clause(RouteClause::Inherit), clause(RouteClause::Set))
+        .map(|construction| KeyConstruction {
             inherit: construction.inherit,
             assignments: construction.assignments,
         })
@@ -51,10 +60,14 @@ pub(crate) fn processor_key<'src>(
 }
 
 /// What the key construction at a completion cursor reads: the schema whose fields it constructs,
-/// and the input its `input.` names.
+/// the record its reads name and the scope that names that record.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProcessorKeyCompletion {
     pub(crate) schema: SchemaName,
+    /// A deduplicator's or reorderer's input relay, or the first relay of a correlator side.
     pub(crate) input: SemanticReference,
+    /// `INPUT` for a deduplicator or a reorderer, `LEFT` or `RIGHT` for a correlator side.
+    pub(crate) scope: Identifier,
 }
 
 /// The key construction the cursor is inside, when `body`, the tokens after a statement's head,
@@ -94,7 +107,11 @@ pub(crate) fn processor_key_completion(
             return None;
         }
     }
-    Some(ProcessorKeyCompletion { schema, input })
+    Some(ProcessorKeyCompletion {
+        schema,
+        input,
+        scope: Identifier::Input,
+    })
 }
 
 /// Where the last occurrence of the keywords of `phrase` starts in `body`.

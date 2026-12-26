@@ -61,6 +61,7 @@ fn batch_context<'a>(
     EmitterBatchContext {
         error_routing: &context.routing,
         metrics_dirty: &context.metrics_dirty,
+        cut_report: &context.cut_report,
         runtime: &context.runtime,
         routing,
         domain_clock: &context.clock,
@@ -77,6 +78,7 @@ fn batch_context<'a>(
         without_body: false,
         materialized_state,
         remote_ack_timing: &context.remote_ack_timing,
+        in_hand: 0,
         node_drop: NodeDrop::new(
             CancellationToken::new(),
             DiscardedWorkKind::UndeliveredRecords,
@@ -707,6 +709,118 @@ async fn terminal_buffer_failure_drains_and_routes_every_owned_batch() {
             .dataflow_node_transient_state(&context.domain, "EMITTER", &context.emitter)
             .error,
         Some("test encoding failed".to_string())
+    );
+}
+
+/// Once the domain's teardown has asked what the emitter holds, a failed attempt settles nothing
+/// more: the record stays with the emitter, which counts it, no retry is scheduled, and no error arm
+/// decides about it. The emitter remembers only an attempt the teardown's deadline ended, because
+/// its destination may have taken the record.
+#[nervix_primitives::test]
+async fn a_failed_attempt_leaves_its_record_with_the_emitter_once_the_teardown_asked() {
+    for (failure, ended_by_the_deadline) in [
+        (EmitterRuntimeError::PublishBatch, false),
+        (EmitterRuntimeError::EncodeBatch, false),
+        (EmitterRuntimeError::StopDeadlineElapsed, true),
+    ] {
+        nervix_primitives::task::consume_budget().await;
+        let context = emitter_context();
+        let routing = DomainRouting::new(DomainRoutingSnapshot::default());
+        let mut routing = DomainRoutingCache::new(routing.shared());
+        let output_metrics = output_metrics(&context);
+        let node = ModelName::from(&context.emitter);
+        let source_filters = HashMap::default();
+        let mut batch_context = batch_context(
+            &context,
+            &mut routing,
+            &output_metrics,
+            &node,
+            &source_filters,
+            &[],
+        );
+        let mut state = task_state(&context);
+        state.retry.clear();
+        state.give_up = EmitterGiveUp::new(Some(std::time::Duration::ZERO));
+        let (acks, completion) = AckSet::root();
+        let batch = EmitterPublishBatch::from_batch(
+            input_batch_with(1, 0, acks),
+            Timestamp::from_unix_nanos(100),
+        );
+        state
+            .buffer
+            .push(&context, batch)
+            .expect("test batch must buffer");
+        context.cut_report.ask();
+        let mut pending_batch = None;
+
+        state
+            .handle_publish_result(
+                Err(EmitterPublishFailure::buffer(Report::new(failure.clone()))),
+                &mut pending_batch,
+                &context,
+                &mut batch_context,
+                EmitterPublishOutcomeContext {
+                    emitter_label: "test",
+                    codec_route: true,
+                    error_report: EmitterPublishErrorReport::Flush,
+                },
+            )
+            .await;
+
+        assert_eq!(state.buffer.unresolved_messages(), 1, "{failure:?}");
+        assert!(!state.retry.is_active(), "{failure:?}");
+        assert_eq!(state.attempt_cut, ended_by_the_deadline, "{failure:?}");
+        let mut heard = std::pin::pin!(completion.wait());
+        assert!(
+            futures_util::poll!(heard.as_mut()).is_pending(),
+            "{failure:?}: nothing has answered the record yet"
+        );
+    }
+}
+
+/// Records whose `GIVE UP AFTER` passes after the teardown asked what the emitter holds reach no
+/// error arm any more: the emitter still holds them, and counts them once.
+#[nervix_primitives::test]
+async fn a_record_given_up_once_the_teardown_keeps_failures_is_refused_and_counted_as_cut() {
+    let context = emitter_context();
+    let routing = DomainRouting::new(DomainRoutingSnapshot::default());
+    let mut routing = DomainRoutingCache::new(routing.shared());
+    let output_metrics = output_metrics(&context);
+    let node = ModelName::from(&context.emitter);
+    let source_filters = HashMap::default();
+    let mut batch_context = batch_context(
+        &context,
+        &mut routing,
+        &output_metrics,
+        &node,
+        &source_filters,
+        &[],
+    );
+    let mut state = task_state(&context);
+    state.give_up = EmitterGiveUp::new(Some(std::time::Duration::ZERO));
+    let (acks, completion) = AckSet::root();
+    let batch = EmitterPublishBatch::from_batch(
+        input_batch_with(1, 0, acks),
+        Timestamp::from_unix_nanos(100),
+    );
+    state
+        .buffer
+        .push(&context, batch)
+        .expect("test batch must buffer");
+    state
+        .give_up
+        .record_unavailable(&mut state.buffer, "the destination is down", None);
+    context.cut_report.keep_failures();
+
+    let gave_up = state.give_up_due_work(&context, &mut batch_context).await;
+
+    assert_eq!(gave_up, Some(true));
+    assert_eq!(state.buffer.unresolved_messages(), 0);
+    assert_eq!(state.give_up.unresolved_messages(), 0);
+    assert_eq!(context.cut_report.kept_failures(), 1);
+    assert!(
+        matches!(completion.wait().await, AckOutcome::NoAck(_)),
+        "the record's source hears that it was not delivered"
     );
 }
 

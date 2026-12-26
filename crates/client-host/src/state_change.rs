@@ -20,12 +20,15 @@ use nervix_primitives::sync::Arc;
 pub enum StateChangeOperation {
     /// `DELETE`: the rows go.
     Delete = 1,
+    /// `UPDATE`: the rows stay, with the values the statement sets.
+    Update = 2,
 }
 
 impl From<nervix_models::StateChangeOperation> for StateChangeOperation {
     fn from(operation: nervix_models::StateChangeOperation) -> Self {
         match operation {
             nervix_models::StateChangeOperation::Delete => Self::Delete,
+            nervix_models::StateChangeOperation::Update => Self::Update,
         }
     }
 }
@@ -92,6 +95,9 @@ pub enum StateChangeFailure {
     Interrupted = 3,
     /// The node that runs the partition refused the change.
     Refused = 4,
+    /// A value of the `SET` list could not be computed for the branch's row, so the row stays as
+    /// it was.
+    AssignmentFailed = 5,
 }
 
 impl From<nervix_models::StateChangeFailure> for StateChangeFailure {
@@ -101,6 +107,7 @@ impl From<nervix_models::StateChangeFailure> for StateChangeFailure {
             nervix_models::StateChangeFailure::RowsTooLarge => Self::RowsTooLarge,
             nervix_models::StateChangeFailure::Interrupted => Self::Interrupted,
             nervix_models::StateChangeFailure::Refused => Self::Refused,
+            nervix_models::StateChangeFailure::AssignmentFailed => Self::AssignmentFailed,
         }
     }
 }

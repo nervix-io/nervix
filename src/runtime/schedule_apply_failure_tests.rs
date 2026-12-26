@@ -98,6 +98,7 @@ fn swap_of(entity: NodeRef) -> EntitySwapExecution {
         gate_relays: Vec::new(),
         forced_recovery_relays: Vec::new(),
         stop_order: crate::registry::SwapStopOrder::default(),
+        state_left_behind: crate::registry::StateLeftBehind::default(),
     }
 }
 
@@ -705,6 +706,7 @@ async fn a_flush_change_names_the_emitter_whose_task_did_not_take_it() {
             ),
             ScheduledEmitterTask {
                 client_stop: nervix_connector::ClientReceiveStop::default(),
+                cut_report: Arc::default(),
                 commands,
                 flush_policy: watch::channel(FlushPolicy::Immediate).0,
                 stop_signal,
@@ -864,6 +866,7 @@ async fn an_emitter_swap_keeps_the_task_that_did_not_stop() {
             emitter.clone(),
             ScheduledEmitterTask {
                 client_stop: nervix_connector::ClientReceiveStop::default(),
+                cut_report: Arc::default(),
                 commands,
                 flush_policy: watch::channel(FlushPolicy::Immediate).0,
                 stop_signal,
@@ -892,7 +895,7 @@ async fn an_emitter_swap_keeps_the_task_that_did_not_stop() {
     let result = runtime
         .apply_schedule_delta(
             &revision,
-            &ExecutionDelta::EntitySwap(swap_of(emitter.node.clone())),
+            &ExecutionDelta::EntitySwap(Box::new(swap_of(emitter.node.clone()))),
         )
         .await;
     let Err(error) = result else {

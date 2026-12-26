@@ -88,16 +88,23 @@ pub(super) async fn notify_capacity(
 /// The caller chooses whether this operation names a node or an exact authenticated process.
 /// The ordinary node operation retains no additional future state.
 pub(crate) trait PeerProcessFence: Copy + Send + Sync {
+    /// Whether the fence names one exact process.
+    const NAMES_PROCESS: bool;
+
     fn expected_epoch(self) -> Option<u64>;
 }
 
 impl PeerProcessFence for () {
+    const NAMES_PROCESS: bool = false;
+
     fn expected_epoch(self) -> Option<u64> {
         None
     }
 }
 
 impl PeerProcessFence for u64 {
+    const NAMES_PROCESS: bool = true;
+
     fn expected_epoch(self) -> Option<u64> {
         Some(self)
     }

@@ -53,17 +53,20 @@ use lapin::{
     },
     types::{AMQPValue, FieldTable, ShortString},
 };
-use meticulous::OptionExt as _;
 use nervix_connector::{
-    BrokerIngestorConnector, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataRow,
+    BrokerIngestorConnector, ClientConfigReader, ClientConfigReaderExt as _, ConnectorDeclarations,
+    ConnectorDefinedNames, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataRow,
     IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest, IngestorConnector,
     IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation, IngestorResult,
-    IngestorResume, MissingExternalEntity, client_config_value, optional_client_config_value,
+    IngestorResume, MissingExternalEntity,
+};
+use nervix_connector_rabbitmq_declarations::{
+    MAX_MESSAGE_SIZE as MAX_MESSAGE_SIZE_KEY, NO_ACK_BUFFER_MESSAGES, RabbitMqDeclarations,
 };
 use nervix_dns::DnsResolver;
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ConnectorOutcome, IngestorMetadataType,
-    RABBITMQ_MAX_MESSAGE_SIZE, RABBITMQ_NO_ACK_BUFFER_MESSAGES, RabbitMqQueueName, Timestamp,
+    ClientConfigEntry, ConnectorOutcome, IngestorEntityCapabilities, IngestorMetadataType,
+    RabbitMqQueueName, Timestamp,
 };
 use reader::{RabbitMqBatchReader, RabbitMqRead};
 use thiserror::Error;
@@ -109,7 +112,7 @@ pub enum RabbitMqQueueIngestorError {
         "{connector} delivery from queue '{queue}' has a body of {bytes} bytes, larger than the \
          client's {key} of {limit} bytes",
         connector = crate::CONNECTOR,
-        key = RABBITMQ_MAX_MESSAGE_SIZE
+        key = MAX_MESSAGE_SIZE_KEY.name
     )]
     OversizedDelivery {
         queue: String,
@@ -135,14 +138,14 @@ pub enum RabbitMqQueueIngestorError {
     #[error(
         "invalid {connector} client config key '{key}' value '{value}'",
         connector = crate::CONNECTOR,
-        key = RABBITMQ_NO_ACK_BUFFER_MESSAGES
+        key = NO_ACK_BUFFER_MESSAGES.name
     )]
     NoAckBuffer { value: String },
     /// The client's `max_message_size` is no byte count this node can hold.
     #[error(
         "invalid {connector} client config key '{key}' value '{value}'",
         connector = crate::CONNECTOR,
-        key = RABBITMQ_MAX_MESSAGE_SIZE
+        key = MAX_MESSAGE_SIZE_KEY.name
     )]
     MaxMessageSize { value: String },
 }
@@ -155,7 +158,9 @@ impl RabbitMqQueueIngestorError {
     /// again on its schedule.
     fn beneath_operation(failure: Report<Self>, operation: IngestorError) -> Report<IngestorError> {
         let outcome = match BrokerAnswer::beneath(&failure) {
-            Some(answer) => answer.outcome(RabbitMqQueueIngestor::KIND.external_outcomes()),
+            Some(answer) => answer.outcome(IngestorEntityCapabilities::external_outcomes_of(
+                RabbitMqQueueIngestor::KIND,
+            )),
             None => ConnectorOutcome::Transient,
         };
         match outcome {
@@ -187,13 +192,8 @@ impl RabbitMqConsumerMode {
     /// The `NO ACK` mode the client's `no_ack_buffer_messages` sizes, its declared default where
     /// the client leaves it out.
     pub fn no_ack(config: &[ClientConfigEntry]) -> RabbitMqQueueIngestorResult<Self> {
-        let effective = ConnectorKind::RabbitMq
-            .client()
-            .assured("the RabbitMQ connector declares its configured client")
-            .config
-            .effective_entries(config);
-        let value = optional_client_config_value(&effective, RABBITMQ_NO_ACK_BUFFER_MESSAGES)
-            .assured("the effective configuration supplies every defaulted key");
+        let reader = ClientConfigReader::for_connector::<RabbitMqDeclarations>(config);
+        let value = reader.defaulted(&NO_ACK_BUFFER_MESSAGES);
         let buffer = value.parse::<NonZeroUsize>().change_context_lazy(|| {
             RabbitMqQueueIngestorError::NoAckBuffer {
                 value: value.to_string(),
@@ -255,12 +255,14 @@ impl RabbitMqQueueIngestorPlan {
         let misconfigured = IngestorError::Misconfigured {
             connector: crate::CONNECTOR.keyword(),
         };
-        let value = client_config_value(&self.config, RABBITMQ_MAX_MESSAGE_SIZE, crate::CONNECTOR)
+        let reader = ClientConfigReader::for_connector::<RabbitMqDeclarations>(&self.config);
+        let value = reader
+            .required_config(&MAX_MESSAGE_SIZE_KEY)
             .change_context(misconfigured)?;
         value
             .parse::<NonZeroUsize>()
             .change_context_lazy(|| RabbitMqQueueIngestorError::MaxMessageSize {
-                value: value.clone(),
+                value: value.to_string(),
             })
             .change_context(misconfigured)
     }
@@ -343,7 +345,8 @@ impl RabbitMqQueueIngestorPlan {
             kind: RabbitMqQueueIngestor::KIND.phrase(),
             name: queue.as_str().to_string(),
         };
-        let declared = RabbitMqQueueIngestor::KIND.external_outcomes();
+        let declared =
+            IngestorEntityCapabilities::external_outcomes_of(RabbitMqQueueIngestor::KIND);
         let verification = answer.verification(entity, declared);
         if verification.outcome() == ConnectorOutcome::Misconfiguration {
             failure.beneath(verification).change_context(consume)
@@ -549,6 +552,10 @@ pub struct RabbitMqQueueIngestor {
     /// The client's `max_message_size`, read once when the instance opens.
     max_message_size: NonZeroUsize,
     consumer: Option<RabbitMqConsumer>,
+}
+
+impl ConnectorDeclarations for RabbitMqQueueIngestor {
+    const DEFINED_NAMES: ConnectorDefinedNames = RabbitMqDeclarations::DEFINED_NAMES;
 }
 
 #[async_trait]
@@ -770,7 +777,7 @@ mod tests {
         BasicProperties, ChannelState, ErrorKind,
         protocol::{AMQPError, basic},
     };
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_connector::{
         EntityVerificationError, RetainedIngestMetadata, RetainedIngestMetadataValue as Value,
     };
@@ -852,7 +859,7 @@ mod tests {
                 Value::Datetime(instant_of(946_684_800)),
             ]
         );
-        let declared = RabbitMqQueueIngestor::KIND.capabilities().metadata;
+        let declared = IngestorEntityCapabilities::of(RabbitMqQueueIngestor::KIND).metadata;
         assert_eq!(declared.fields().len(), retained.values().len());
         for (field, value) in declared.fields().iter().zip(retained.values()) {
             assert_eq!(value.ty(), Some(field.ty()), "metadata.{}", field.name());
@@ -944,7 +951,7 @@ mod tests {
     /// The client `config` with the `max_message_size` of `bytes` a queue ingestor requires.
     fn limited_to(mut config: Vec<ClientConfigEntry>, bytes: usize) -> Vec<ClientConfigEntry> {
         config.push(ClientConfigEntry {
-            key: RABBITMQ_MAX_MESSAGE_SIZE.to_string(),
+            key: MAX_MESSAGE_SIZE_KEY.name.to_string(),
             value: bytes.to_string(),
         });
         config
@@ -1377,8 +1384,7 @@ mod tests {
     /// ingestor refuses too.
     #[test]
     fn bolero_an_ingestor_opens_with_exactly_the_max_message_size_its_declaration_accepts() {
-        let schema = crate::CONNECTOR
-            .client()
+        let schema = nervix_models::ClientDeclaration::of(crate::CONNECTOR)
             .assured("the RabbitMQ connector declares its configured client")
             .config;
         let queue_ingestor =
@@ -1395,7 +1401,7 @@ mod tests {
                         value: "amqp://guest:guest@127.0.0.1:5672/%2f".to_string(),
                     },
                     ClientConfigEntry {
-                        key: RABBITMQ_MAX_MESSAGE_SIZE.to_string(),
+                        key: MAX_MESSAGE_SIZE_KEY.name.to_string(),
                         value: value.clone(),
                     },
                 ];
@@ -1450,7 +1456,7 @@ mod tests {
                 vec![
                     address.clone(),
                     ClientConfigEntry {
-                        key: RABBITMQ_MAX_MESSAGE_SIZE.to_string(),
+                        key: MAX_MESSAGE_SIZE_KEY.name.to_string(),
                         value: "0".to_string(),
                     },
                 ],
@@ -1710,7 +1716,7 @@ mod tests {
         };
         assert_eq!(window(&[]), NonZeroUsize::new(8));
         let configured = [ClientConfigEntry {
-            key: RABBITMQ_NO_ACK_BUFFER_MESSAGES.to_string(),
+            key: NO_ACK_BUFFER_MESSAGES.name.to_string(),
             value: "3".to_string(),
         }];
         assert_eq!(window(&configured), NonZeroUsize::new(3));
@@ -1725,7 +1731,7 @@ mod tests {
     #[test]
     fn a_no_ack_window_that_counts_no_delivery_is_refused_naming_its_value() {
         let configured = [ClientConfigEntry {
-            key: RABBITMQ_NO_ACK_BUFFER_MESSAGES.to_string(),
+            key: NO_ACK_BUFFER_MESSAGES.name.to_string(),
             value: "0".to_string(),
         }];
         let error = RabbitMqConsumerMode::no_ack(&configured)

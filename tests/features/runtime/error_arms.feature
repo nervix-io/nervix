@@ -478,6 +478,7 @@ Feature: Error arms
       CREATE SCHEMA right_reading ( tenant STRING, id STRING, divisor I64 );
       CREATE SCHEMA ratio ( tenant STRING, id STRING, ratio I64 );
       CREATE SCHEMA failure ( tenant STRING, id STRING, reason STRING, divisor I64 );
+      CREATE SCHEMA reading_key ( id STRING );
       CREATE WIRE JSON SCHEMA left_wire MODE STRICT (
         tenant string, id string, handling string, amount integer
       );
@@ -508,7 +509,7 @@ Feature: Error arms
       """
       CREATE CORRELATOR handling
         LEFT FROM left_readings RIGHT FROM right_readings
-        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 2m
+        CORRELATE BY SCHEMA reading_key LEFT INHERIT id RIGHT INHERIT id MATCH EARLIEST MAX TIME 2m
         ON CORRELATION TIMEOUT DROP, DROP
         PARAMETRIZED BY by_tenant
         TO ratios SET tenant = left.tenant, id = left.id, ratio = left.amount / right.divisor
@@ -520,7 +521,7 @@ Feature: Error arms
       """
       CREATE CORRELATOR handling
         LEFT FROM left_readings RIGHT FROM right_readings
-        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 2m
+        CORRELATE BY SCHEMA reading_key LEFT INHERIT id RIGHT INHERIT id MATCH EARLIEST MAX TIME 2m
         ON CORRELATION TIMEOUT DROP, DROP
         PARAMETRIZED BY by_tenant
         TO ratios SET tenant = left.tenant, id = left.id, ratio = left.amount / right.divisor
@@ -531,7 +532,7 @@ Feature: Error arms
       """
       CREATE CORRELATOR handling
         LEFT FROM left_readings RIGHT FROM right_readings
-        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 2m
+        CORRELATE BY SCHEMA reading_key LEFT INHERIT id RIGHT INHERIT id MATCH EARLIEST MAX TIME 2m
         ON CORRELATION TIMEOUT DROP, DROP
         PARAMETRIZED BY by_tenant
         TO ratios SET tenant = left.tenant, id = left.id, ratio = left.amount / right.divisor

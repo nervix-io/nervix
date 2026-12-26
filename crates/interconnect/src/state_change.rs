@@ -8,7 +8,7 @@
 //!   the units these keys move to.
 //! - **Depends on.** The vocabulary that names a change, a unit, a branch and a coordination
 //!   identity, the order of a holding unit's starts, and the typed request contract.
-//! - **Must not know.** How a node finds, judges or removes rows, how it keeps the end of a run, or
+//! - **Must not know.** How a node finds, judges or changes rows, how it keeps the end of a run, or
 //!   what the statement answers.
 
 #![cfg_attr(
@@ -22,7 +22,7 @@
 use nervix_models::{
     BranchKeyFingerprint, CoordinationIdentity, DomainName, Expression, FailedBranchChanges,
     HolderStart, KeyVisit, NodeDefinitionFingerprint, PartitionEpochNumber, StateChangeCounts,
-    StateChangeOperation, StateTable, StateTableTarget, Unit,
+    StateRowChange, StateTable, StateTableTarget, Unit,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -46,7 +46,7 @@ pub struct StateTableChange {
     pub domain: DomainName,
     pub target: StateTableTarget,
     pub table: StateTable,
-    pub operation: StateChangeOperation,
+    pub row_change: StateRowChange,
     /// Which rows change. A statement without a condition changes every row of the table.
     pub condition: Option<Expression>,
     /// The runtime revision of the committed schedule in which the coordinator last read who runs

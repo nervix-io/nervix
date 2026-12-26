@@ -49,6 +49,13 @@ use crate::{
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
+#[cfg(feature = "shuttle")]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "relay_claim_shuttle_tests.rs"]
+mod claim_shuttle_tests;
 #[cfg(feature = "testing")]
 #[cfg_attr(
     nervix_lint,
@@ -70,6 +77,13 @@ mod forget_shuttle_tests;
 )]
 #[path = "relay_claim_offer_tests.rs"]
 mod claim_offers;
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "relay_list_confirmation_tests.rs"]
+mod list_confirmation;
 
 fn direct(count: u16) -> ResolvedParametrizerPartitions {
     ResolvedParametrizerPartitions::Direct(
@@ -247,6 +261,7 @@ async fn start_claimant(runtime: &Runtime) -> ClaimantFixture {
         epoch: PartitionEpochNumber::FIRST.next(),
         current: partitioning(8),
         previous: partitioning(4),
+        holding: Default::default(),
         unit,
     };
     let PreparedUnit {
@@ -506,6 +521,7 @@ async fn prepare_holder(runtime: &Runtime, sibling_value: Option<i64>) -> Prepar
         epoch,
         current: partitioning(8),
         previous: partitioning(4),
+        holding: Default::default(),
         unit: holder,
     };
     let mut held = vec![(string_branch_key("tenant", "beta"), relay_row(41, 1))];
@@ -551,6 +567,7 @@ async fn prepare_inherited_holder(
         epoch: PartitionEpochNumber::FIRST.next(),
         current: inherited(8),
         previous: inherited(4),
+        holding: Default::default(),
         unit: Unit::partition(1),
     };
     let partition = runtime.install_test_branch_partition_of_epoch(
@@ -1416,7 +1433,10 @@ fn shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed()
                     .changed()
                     .await
                     .assured("the partition publishes the removal");
-                assert!(run.follow_partition().is_continue());
+                assert!(
+                    run.follow_partition(&ListConfirmation::without_restored_branches())
+                        .is_continue()
+                );
                 assert!(
                     read.record(&acme).is_none(),
                     "the unit holds no row of a branch its partition removed"
@@ -1425,6 +1445,100 @@ fn shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed()
         },
         Some(256),
     );
+}
+
+/// The partition's owner is out of reach, and this node has not heard that beta began. The relay's
+/// unit keeps beta's first row in any case. Whoever finds that row finds that the node lists no
+/// branches by its table, until the owner's next table settles it and names beta.
+#[cfg(feature = "shuttle")]
+#[test]
+fn shuttle_a_kept_row_is_never_found_beside_a_table_that_lacks_its_branch() {
+    const MODEL_TASK_JOINS: &str =
+        "Shuttle fails the whole execution when a model task panics, so no join observes one";
+    nervix_model_harness::shuttle::check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain("default");
+            install_unpaced_test_domain(&runtime, &domain);
+            let relay = named::<RelayName>("profiles");
+            let beta = string_branch_key("tenant", "beta");
+            let concrete = beta.clone().assured("a concrete key");
+            let partition = runtime.install_test_branch_partition(
+                &domain,
+                &named("by_tenant"),
+                Unit::SINGLE,
+                named("node-2"),
+                [],
+            );
+            let schema = test_schema(&[("value", ParseAsType::I64)]);
+            let mut assignment = runtime.replicated_materialized_stream_state(
+                RuntimeStatePlacement {
+                    checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+                    domain: domain.clone(),
+                    state: RuntimeState::MaterializedRelay {
+                        schema: SchemaFingerprint::from_digest([7; 32]),
+                    },
+                    kind: ModelKind::Relay,
+                    identifier: ModelName::from(&relay),
+                    unit: Unit::SINGLE,
+                    branch_key: None,
+                },
+                schema.arrow_schema(),
+                None,
+                Vec::new(),
+                None,
+            );
+            let state = assignment
+                .originator
+                .take()
+                .assured("the unit can update the relay rows");
+            let read = state.read().clone();
+            let reader = spawn({
+                let runtime = runtime.clone();
+                let domain = domain.clone();
+                let read = read.clone();
+                let beta = beta.clone();
+                async move {
+                    loop {
+                        nervix_primitives::task::consume_budget().await;
+                        let seen = read.held_branch_changes();
+                        if read.record(&beta).is_some() {
+                            break;
+                        }
+                        read.held_branches_changed_since(seen).await;
+                    }
+                    let by_tenant = named("by_tenant");
+                    let listed = runtime.settled_branch_table(&domain, &by_tenant, Unit::SINGLE);
+                    assert!(
+                        listed.is_err(),
+                        "the unit holds a row of a branch that the node's table leaves out"
+                    );
+                    // The owner's table comes only now. An owner that ran beside the unit would
+                    // nearly always have sent it before the row is stored.
+                    let branches = [(concrete.clone(), 1)];
+                    partition.receive_complete_table(2, branches).await;
+                    let table = runtime
+                        .settled_branch_table(&domain, &by_tenant, Unit::SINGLE)
+                        .assured("the owner's table answers what the unit asked before it came");
+                    assert!(table.entry(&concrete).is_some());
+                }
+            });
+            let batch = RelayRecordBatch::single(
+                schema.clone(),
+                beta.clone(),
+                relay_row(1, 1),
+                AckSet::empty(),
+            )
+            .assured("the row builds");
+            let mut run = whole_relay_run(&runtime, &domain, relay, state);
+            assert!(run.apply(batch).await.is_continue());
+            assert!(
+                read.record(&beta).is_some(),
+                "the unit keeps the row of a branch it cannot ask the owner about"
+            );
+            reader.await.assured(MODEL_TASK_JOINS);
+        });
+    });
 }
 
 /// A materialized relay unit that cannot read its partition's table keeps every row and takes every
@@ -1469,7 +1583,10 @@ async fn a_materialized_relay_keeps_its_rows_while_its_partition_table_cannot_be
         read.record(&acme).is_some(),
         "a write the partition's table cannot confirm or deny is kept"
     );
-    assert!(run.follow_partition().is_continue());
+    assert!(
+        run.follow_partition(&ListConfirmation::without_restored_branches())
+            .is_continue()
+    );
     assert!(
         read.record(&acme).is_some(),
         "an unreadable table authorizes no deletion"

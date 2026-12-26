@@ -10,7 +10,7 @@ both modes. All retained inputs contain synthetic data and describe the current 
 
 | Current conversion or boundary | Target | Complete oracle |
 | --- | --- | --- |
-| `BranchInit` and schema metadata | `wasm-branch-metadata` | Every domain/type/key byte, schema and field order, nested type, array length and optional flag; allocating and supplied-builder encoders agree |
+| `BranchInit` and schema metadata | `wasm-branch-metadata` | Every domain/type/key byte, schema and field order, nested type, decimal precision and scale, array length and optional flag. Allocating and supplied-builder encoders agree |
 | `Envelope` / `EnvelopeRef` | `wasm-envelopes` | Exact IPC bytes, every ordered row/token/source-token/ACK/NACK/message-error set, reasons, output relay and column reference; borrowed vectors lie inside the original frame and owned values survive its drop |
 | `GuestSnapshot` | `wasm-snapshots` | Every opaque init and application-state byte, including present empty state; both encoders agree |
 | `StateDescription` / `StateDescriptionRef` | `wasm-state-descriptions` | Every section's schema with nested types, nullability and field order, and its opaque row bytes, including the description of no sections; borrowed rows lie inside the original frame; both encoders agree |
@@ -18,8 +18,8 @@ both modes. All retained inputs contain synthetic data and describe the current 
 | Host Model schema to ABI, and back | `wasm-host-schema` | Full name, exact recursive type, nullability and field/schema order; the schema and types a guest sends back convert to exactly the projected host schema and Nervix types; sensitivity is a deliberate host-owned projection |
 | Guest state description to host values and Nervix types | `wasm-host-state-descriptions` | Every section's schema and row bytes reach the host unchanged; each declared type names exactly the Nervix type it projects back to, or is refused as an `ARRAY` of zero elements at any depth |
 | Host envelope encoding, views and owned output | `wasm-host-envelopes` | Complete equality with both original host and protocol values, including retained shared output bytes after dropping the decoded owner |
-| SDK input IPC and retained `InputBatch` | `wasm-sdk-input` | Complete Arrow schemas, logical cells and validity, float bits, timestamp units/timezone, nested arrays/vectors, sliced and empty batches, IPC bytes and sidecars after clone/drop |
-| SDK shared generated pool and callback emit queue | `wasm-sdk-output` | Every generated logical value/bit/null, pool type/nullability, routed reference and sidecar; exact route and emission order; empty pool remains empty |
+| SDK input IPC and retained `InputBatch` | `wasm-sdk-input` | Complete Arrow schemas, logical cells and validity, float bits, timestamp units/timezone, exact Decimal128 and Decimal256 digits and values, nested arrays/vectors, sliced and empty batches, IPC bytes and sidecars after clone/drop |
+| SDK shared generated pool and callback emit queue | `wasm-sdk-output` | Every generated logical value, bit and null, the two decimal widths with their digits, pool type and nullability, routed references and sidecars. Route and emission order are exact and empty pools stay empty |
 | SDK snapshot encode/restore | `wasm-sdk-snapshots` | Complete opaque bytes and branch configuration; a domain rename preserves the state contract; differing key/type/schema/output configuration is rejected before application restore |
 | SDK restore rejection | `wasm-sdk-rejections` | Envelope, init-metadata and application-state contexts, retained protocol/application causes and distinct verdict codes; stateless restore accepts only empty application bytes |
 | Archive `WasmStateDescriptor` and remote branch fields | `wasm-state-descriptors` | Complete domain/entity/unit/schema/branch fingerprints, every named scalar/nested branch value with float bits, typed generation and revision |
@@ -27,7 +27,7 @@ both modes. All retained inputs contain synthetic data and describe the current 
 | Chunk key to placement/revision set | `wasm-stored-checkpoints` | One-way projection preserves the complete placement key and revision, discards the offset, and produces an exclusive cursor beyond every offset, including `u64::MAX` |
 | Arbitrary protocol frames | `wasm-protocol-malformed` | Every short-header boundary and arbitrary bytes produce a typed error or a fully decoded value that reencodes to itself |
 | Structured protocol corruption | `wasm-protocol-corruption` | All five families reject truncation, size mismatches, trailing bytes, invalid identifiers/root offsets and impossible vector counts before effects |
-| Protocol tags and column descriptors | `wasm-protocol-tags` | Unknown union/type/source tags, missing collection elements and nonzero uninitialized column indices fail with their specific typed context |
+| Protocol tags and column descriptors | `wasm-protocol-tags` | Unknown union/type/source tags, invalid decimal digits, missing collection elements and nonzero uninitialized column indices fail with their specific typed context |
 | Malformed archive descriptor | `wasm-state-descriptors-malformed` | Current invalid generation, branch absence/presence/order/name and domain/entity fields fail with the exact owning field context; arbitrary record bodies are verified before conversion |
 | Malformed stored checkpoint | `wasm-stored-checkpoints-malformed` | Bounded arbitrary storage bytes fail with the typed persistence error or decode to a complete value that reencodes to itself |
 

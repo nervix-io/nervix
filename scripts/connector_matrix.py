@@ -181,7 +181,7 @@ def entity_rows(row, side, notes):
     else:
         headers = absent(notes, row, f"{side}_headers")
     rows = [("Reference", row["reference"]), ("Locator and validation rule", location),
-            ("Modes (complete bodies after MODE)", "\n".join(row["modes"])),
+            ("Modes (complete bodies after MODE)", "\n".join(row["modes"]) or "None (no MODE clause)"),
             ("Options in statement order", option_text(row["options"])), ("Headers", headers),
             ("Connector events", ", ".join(f"`{event}`" for event in row["events"]) or "None declared.")]
     if side == "ingest":
@@ -372,9 +372,12 @@ def region(text, name, content):
 
 def manual(row, side, notes):
     link = f"connector-capabilities.md#{identity(row['entity'])}-{side}"
-    choices = "Choose one complete mode from the table."
-    if side == "ingest":
-        choices += " Choose a compatible quiesce form and satisfy its option requirements."
+    if row["modes"]:
+        choices = "Choose one complete mode from the table."
+        if side == "ingest":
+            choices += " Choose a compatible quiesce form and satisfy its option requirements."
+    else:
+        choices = "This entity takes no MODE clause."
     return (f"```plexus,ignore\n{row['template']}\n```\n\n"
             f"Angle brackets and alternatives form a synopsis; option values shown are declared examples. {choices}\n\n"
             + table(entity_rows(row, side, notes))

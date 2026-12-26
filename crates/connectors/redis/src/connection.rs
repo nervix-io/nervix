@@ -38,9 +38,9 @@ use error_stack::{Report, ResultExt as _};
 use futures_util::future::select_ok;
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    ConfiguredDeadline, HostTrustReading, OutwardTlsPolicy, ReplacementCaTls,
-    optional_client_config_value,
+    ClientConfigReader, ConfiguredDeadline, HostTrustReading, OutwardTlsPolicy, ReplacementCaTls,
 };
+use nervix_connector_redis_declarations::{ADDR, RedisDeclarations};
 use nervix_dns::{DnsLookupFailure, DnsResolver, LookupShare, OperationBudget};
 use nervix_execution::Executor;
 use nervix_models::{ClientConfigEntry, ConnectorKind};
@@ -129,13 +129,16 @@ pub(crate) struct DeclaredServer {
 impl DeclaredServer {
     /// The server `config` names.
     pub(crate) fn read(config: &[ClientConfigEntry]) -> Result<Self, Report<RedisClientError>> {
-        let Some(addr) = optional_client_config_value(config, "addr") else {
-            return Err(Report::new(RedisClientError::MissingConfig { key: "addr" }));
+        let reader = ClientConfigReader::for_connector::<RedisDeclarations>(config);
+        let Some(addr) = reader.optional(&ADDR) else {
+            return Err(Report::new(RedisClientError::MissingConfig {
+                key: ADDR.name,
+            }));
         };
         let connection = addr
             .into_connection_info()
             .change_context(RedisClientError::InvalidAddress)?;
-        let connect_timeout = ConfiguredDeadline::connect(config)
+        let connect_timeout = ConfiguredDeadline::connect(reader)
             .change_context(RedisClientError::InvalidConnectTimeout)?;
         Ok(Self {
             connection,
@@ -263,7 +266,8 @@ impl RedisServer {
             ConnectionAddr::Tcp(host, port) => ServerAddress::Plain(Endpoint::new(host, *port)),
             ConnectionAddr::TcpTls { insecure: true, .. } => ServerAddress::Unverified,
             ConnectionAddr::TcpTls { host, port, .. } => {
-                let tls = ReplacementCaTls::open(config, trust, tls_policy, executor)
+                let reader = ClientConfigReader::for_connector::<RedisDeclarations>(config);
+                let tls = ReplacementCaTls::open(reader, trust, tls_policy, executor)
                     .await
                     .change_context(RedisClientError::Tls)?;
                 ServerAddress::Secure {

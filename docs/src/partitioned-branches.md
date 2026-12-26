@@ -574,9 +574,10 @@ domain the epoch begins at the commit, and the next `START` builds the new parti
 
 Keys then move one at a time, when they are needed:
 
-- While keys placed under the previous count may still lie outside their partition, the epoch keeps
-  a **transition**. A unit the previous count scheduled and the new one does not stays scheduled as
-  a **holding unit**, which takes no input.
+- While keys placed under the previous count or an earlier retained layout may still lie outside
+  their partition, the epoch keeps a **transition**. A unit an earlier count scheduled and the new
+  one does not stays scheduled as a **holding unit**, which takes no input and needs no share of
+  `MAX BRANCHES` once neither the current nor the previous count schedules it.
 - Every unit that keeps state per key publishes its **key catalog**: the keys it holds that the
   current count places in another unit, a key it gave away included until it has saved that, the
   keys it claimed in the epoch, the claims it has in flight and the keys whose input waits in it.
@@ -603,6 +604,11 @@ Keys then move one at a time, when they are needed:
   when the domain runs again.
 - A materialized relay's unit claims every row its catalog names as soon as it starts, since a row
   is read far more often than it is written.
+- A generator unit pauses behind the gate of the materialized relay it samples during the count
+  change — after every writer of that relay has drained — and flushes what its routes buffered
+  before the swap. While a transition remains open, whenever a key leaves its former partition, that
+  partition's generator unit flushes any rows it had already buffered for the key before removing
+  the key's route buffers.
 - A record that `REQUIRED WAIT` held in the old partition when its key moved is refused, and its
   source sends it again to the new partition.
 - A key that never reappears expires by its TTL, and its state leaves the unit that holds it. An
@@ -611,7 +617,10 @@ Keys then move one at a time, when they are needed:
   the change reached its partition or that partition last started again, and not while other keys are
   still being claimed from there, since a record of it may be on its way to its new partition.
 - An inherited key is found by its origin and epoch. Holding units stay scheduled across later
-  topology changes, and a claim takes the newest copy of the key.
+  topology changes (including a lingering unit such as the original single partition after a topic
+  grows from 1 to 4 to 8 partitions), keep their existing keys without accepting new placements or
+  requiring a branch-limit share, remain included in key lookup, branch-listing checks, state
+  table reads and transition retirement, and a claim takes the newest copy of the key.
 
 What moves with a key is its branch's lifetime, its deduplicator keys, its window, its WASM guest
 state, the declared state of its inferencer and its materialized row. The parametrizer's own
@@ -683,9 +692,9 @@ gives the protocol and its bounds.
 - `SHOW CLUSTER STATUS` prints each unit with its owner and replicas. `DESCRIBE RELAY` lists a
   partitioned relay's partitions, and `DESCRIBE RELAY … WHERE` names a key's partition and its
   owner. `DESCRIBE INGESTOR` and `DESCRIBE EMITTER` list their instances.
-- A state read of a materialized relay, deduplicator, window processor or inferencer returns each
-  branch once, from the one partition that serves it, while keys move too. See
-  [Partition transitions](state-inspection.md#partition-transitions).
+- A read of a state table goes through the partitions by number and returns each branch once, from
+  the one partition that serves it, while keys move too. See [Partition
+  transitions](state-inspection.md#partition-transitions).
 - Graph metrics carry a `partition` label and an `instance` label, bounded by the declared or
   observed counts. Branch keys are never labels. Each node reports
   `nervix_parametrizer_partition_epoch`, `nervix_parametrizer_partition_keys_pending` and

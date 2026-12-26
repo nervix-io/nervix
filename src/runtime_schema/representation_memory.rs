@@ -515,18 +515,6 @@ pub(crate) const ARROW_BUFFER_ALIGNMENT: u64 = 64;
 const GATHER_EXTEND_CAPTURE_BYTES: usize =
     2 * std::mem::size_of::<&[u8]>() + std::mem::size_of::<usize>();
 
-/// What a projection of rows takes at most, for rows a page counts by their bytes alone
-/// ([`RowsLayout::bound`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LayoutBound {
-    /// The projected arrays' buffers.
-    pub(crate) projected: u64,
-    /// The body Arrow's IPC writer writes for them.
-    pub(crate) body: u64,
-    /// What gathering the rows holds beside the buffers.
-    pub(crate) gather: u64,
-}
-
 /// What a projection of rows of one schema holds, array by array of the schema in depth-first
 /// order (a column's array, then the array of the item field it nests), counted from the rows
 /// themselves: the elements each array holds and the value bytes each text or bytes array holds.
@@ -622,32 +610,74 @@ impl RowsLayout {
 
     /// Counts `row`, whose batch has this layout's schema, as one more row of the projection.
     pub(crate) fn add(&mut self, row: &RuntimeRow) -> error_stack::Result<(), RuntimeSchemaError> {
-        let batch = row.batch.batch();
-        if batch.num_columns() != self.columns.len() {
-            return Err(Report::new(RuntimeSchemaError::ColumnCountMismatch {
-                expected: self.columns.len(),
-                found: batch.num_columns(),
-            }));
+        let columns = row.batch.batch().num_columns();
+        self.expect_columns(columns)?;
+        for column in 0..columns {
+            self.count_column(column, row, column)?;
         }
+        self.count_row(row)
+    }
+
+    /// Counts `row` as one more row of the projection, whose columns are `sources` of the row's
+    /// batch, in this layout's order.
+    pub(crate) fn add_columns(
+        &mut self,
+        row: &RuntimeRow,
+        sources: &[usize],
+    ) -> error_stack::Result<(), RuntimeSchemaError> {
+        self.expect_columns(sources.len())?;
+        for (column, source) in sources.iter().enumerate() {
+            self.count_column(column, row, *source)?;
+        }
+        self.count_row(row)
+    }
+
+    /// Refuses a row that gives `found` columns when this layout has another number of them.
+    fn expect_columns(&self, found: usize) -> error_stack::Result<(), RuntimeSchemaError> {
+        if found == self.columns.len() {
+            return Ok(());
+        }
+        Err(Report::new(RuntimeSchemaError::ColumnCountMismatch {
+            expected: self.columns.len(),
+            found,
+        }))
+    }
+
+    /// Counts what `row` holds in column `source` of its batch as this layout's `column`.
+    fn count_column(
+        &mut self,
+        column: usize,
+        row: &RuntimeRow,
+        source: usize,
+    ) -> error_stack::Result<(), RuntimeSchemaError> {
+        let batch = row.batch.batch();
+        let Some(&start) = self.columns.get(column) else {
+            return Err(Report::new(RuntimeSchemaError::ColumnOutOfBounds {
+                column,
+                columns: self.columns.len(),
+            }));
+        };
+        let Some(array) = batch.columns().get(source) else {
+            return Err(Report::new(RuntimeSchemaError::ColumnOutOfBounds {
+                column: source,
+                columns: batch.num_columns(),
+            }));
+        };
         let end = row.row.checked_add(1).ok_or_else(|| {
             Report::new(RuntimeSchemaError::RowOutOfBounds {
                 row: row.row,
                 rows: batch.num_rows(),
             })
         })?;
-        for column in 0..self.columns.len() {
-            let Some(&start) = self.columns.get(column) else {
-                return Err(Report::new(RuntimeSchemaError::ColumnOutOfBounds {
-                    column,
-                    columns: self.columns.len(),
-                }));
-            };
-            self.count(start, batch.column(column).as_ref(), row.row, end)?;
-        }
+        self.count(start, array.as_ref(), row.row, end)
+    }
+
+    /// Counts `row` itself, once its columns are counted.
+    fn count_row(&mut self, row: &RuntimeRow) -> error_stack::Result<(), RuntimeSchemaError> {
         self.rows = self.rows.checked_add(1).ok_or_else(|| {
             Report::new(RuntimeSchemaError::RowOutOfBounds {
                 row: row.row,
-                rows: batch.num_rows(),
+                rows: row.batch.batch().num_rows(),
             })
         })?;
         Ok(())
@@ -749,6 +779,43 @@ impl RowsLayout {
             bytes = bytes.checked_add(node.body_bytes()?)?;
         }
         Some(bytes)
+    }
+
+    /// The most Arrow's IPC writer adds to the values of any rows of this layout's schema to align
+    /// their buffers, however many rows there are. Nothing when that does not fit a `u64`.
+    pub(crate) fn body_padding(&self) -> Option<u64> {
+        let mut bytes = 0_u64;
+        for node in &self.nodes {
+            let padding = node.buffers().checked_mul(ARROW_BUFFER_ALIGNMENT)?;
+            bytes = bytes.checked_add(padding)?;
+        }
+        Some(bytes)
+    }
+
+    /// The most each row adds to what a section's body says of nulls. An array says it of all of its
+    /// elements once one of them is null. A row has as many elements in a list of fixed size as that
+    /// size, and none that is null in a list of any other size. Nothing when that does not fit a
+    /// `u64`.
+    pub(crate) fn row_validity_bytes(&self) -> Option<u64> {
+        let mut bits = 0_u64;
+        for (index, start) in self.columns.iter().enumerate() {
+            let end = match self.columns.get(index.checked_add(1)?) {
+                Some(next) => *next,
+                None => self.nodes.len(),
+            };
+            let mut elements = 1_u64;
+            for node in self.nodes.get(*start..end)? {
+                if node.may_be_null {
+                    bits = bits.checked_add(elements)?;
+                }
+                match node.shape {
+                    NodeShape::FixedList(size) => elements = elements.checked_mul(size)?,
+                    NodeShape::List => break,
+                    NodeShape::Null | NodeShape::Fixed(_) | NodeShape::Bits | NodeShape::Bytes => {}
+                }
+            }
+        }
+        Some(bits.div_ceil(8))
     }
 
     /// What directly constructing the columns holds: their buffers and shared array allocations,
@@ -858,58 +925,6 @@ impl RowsLayout {
             node.value_bytes = 0;
         }
         self.rows = 0;
-    }
-
-    /// What a projection of at most `rows` rows of `schema` takes at most when the rows hold
-    /// `bytes` bytes of their batches' columns, as a page counts each row in the one-row slice of
-    /// its batch: every value, offset and validity bit a row's projection holds also takes its place
-    /// in that slice, whose offsets carry one more than the row's and whose bits round up to a
-    /// byte, and every nested element takes at least one bit of it. So the projected buffers and
-    /// the body hold those bytes and, for every array, its buffers' rounding to 64 bytes, the one
-    /// offset more an array of offsets carries and the validity a nullable array allocates beside
-    /// them; and the gather holds what it holds for that many rows.
-    pub(crate) fn bound(
-        schema: &ArrowSchema,
-        rows: u64,
-        bytes: u64,
-    ) -> error_stack::Result<LayoutBound, RuntimeSchemaError> {
-        let mut layout = Self::new(schema)?;
-        layout.rows = rows;
-        let too_large = || Report::new(RuntimeSchemaError::LayoutUnaddressable);
-        let mut slack = 0_u64;
-        for (index, node) in layout.nodes.iter().enumerate() {
-            let column = layout.columns.binary_search(&index).is_ok();
-            let elements = if column {
-                rows
-            } else {
-                bytes.checked_mul(8).ok_or_else(too_large)?
-            };
-            let own = node
-                .buffers()
-                .checked_sub(u64::from(node.may_be_null))
-                .ok_or_else(too_large)?;
-            let mut node_slack = own
-                .checked_mul(ARROW_BUFFER_ALIGNMENT)
-                .ok_or_else(too_large)?;
-            if let NodeShape::Bytes | NodeShape::List = node.shape {
-                let offset: u64 = std::mem::size_of::<i32>().arch_into();
-                node_slack = node_slack.checked_add(offset).ok_or_else(too_large)?;
-            }
-            if node.may_be_null {
-                let validity = elements
-                    .div_ceil(8)
-                    .checked_add(ARROW_BUFFER_ALIGNMENT)
-                    .ok_or_else(too_large)?;
-                node_slack = node_slack.checked_add(validity).ok_or_else(too_large)?;
-            }
-            slack = slack.checked_add(node_slack).ok_or_else(too_large)?;
-        }
-        let held = bytes.checked_add(slack).ok_or_else(too_large)?;
-        Ok(LayoutBound {
-            projected: held,
-            body: held,
-            gather: layout.gather_working().ok_or_else(too_large)?,
-        })
     }
 
     /// The capacities that gather column `column` at exactly the counted sizes.

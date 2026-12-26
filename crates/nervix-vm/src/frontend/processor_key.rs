@@ -10,18 +10,75 @@
 )]
 
 use arrow_schema::Schema;
-use nervix_models::{AssignmentTargetScope, FieldReference, FieldScope, ProcessorKey};
+use nervix_models::{
+    AssignmentTargetScope, CorrelatorSide, FieldReference, FieldScope, ProcessorKey,
+};
 
 use super::{
-    FrontendError, FrontendErrorKind, FrontendResult, lower_transforming_route, operation_span,
-    resolve_expression,
+    FrontendError, FrontendErrorKind, FrontendResult, Span, lower_transforming_route,
+    operation_span, resolve_expression,
 };
 use crate::program::{Program, SpannedNode};
 
-/// Lowers a named processor key using original input for bare reads and ordered output fields
-/// for explicit `output` reads.
+/// The record a processor key is constructed from, and the scope its assignments name that
+/// record's fields through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyInput {
+    /// A deduplicator's input record, read through bare names and `input.field`.
+    Input,
+    /// One side of a correlator, read only through its own scope, `left.field` or `right.field`.
+    /// The lowered program reads that scope's namespace for written reads and `input` for
+    /// inherited fields, and both name the side's record.
+    Correlator(CorrelatorSide),
+}
+
+impl KeyInput {
+    /// The scope a key of this input names its record's fields through.
+    pub const fn scope_name(self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::Correlator(side) => side.scope_name(),
+        }
+    }
+
+    /// The field `reference` reads, or the error of a scope this key cannot read. `output.field`
+    /// reads a key field set earlier, whatever the key's input.
+    fn resolve(self, reference: &FieldReference, span: Span) -> FrontendResult<FieldReference> {
+        match (self, &reference.scope) {
+            (_, FieldScope::Output) | (Self::Input, FieldScope::Input) => Ok(reference.clone()),
+            (Self::Input, FieldScope::Bare) => Ok(FieldReference::scoped(
+                FieldScope::Input,
+                reference.field.clone(),
+            )),
+            (Self::Correlator(side), scope) if *scope == side.scope() => Ok(reference.clone()),
+            (input, found) => Err(FrontendError::report(
+                span,
+                FrontendErrorKind::ScopeUnavailableInProcessorKey {
+                    input,
+                    found: found.clone(),
+                },
+            )),
+        }
+    }
+}
+
+/// The key a scope error names: a processor key, or one side of a correlator's key, which reads
+/// only its own record.
+impl std::fmt::Display for KeyInput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Input => formatter.write_str("a processor key"),
+            Self::Correlator(side) => write!(formatter, "the {side} side of a correlator key"),
+        }
+    }
+}
+
+/// Lowers a named processor key: `input` reads the original record of a deduplicator, a
+/// correlator side reads its own record through its own scope, and explicit `output` reads take
+/// key fields in the order they were set.
 pub fn lower_processor_key(
     key: &ProcessorKey,
+    input: KeyInput,
     input_schema: &Schema,
     key_schema: &Schema,
 ) -> FrontendResult<SpannedNode<Program>> {
@@ -39,20 +96,9 @@ pub fn lower_processor_key(
                 },
             ));
         }
-        assignment.value =
-            resolve_expression(&assignment.value, &mut |reference| match &reference.scope {
-                FieldScope::Bare => Ok(FieldReference::scoped(
-                    FieldScope::Input,
-                    reference.field.clone(),
-                )),
-                FieldScope::Input | FieldScope::Output => Ok(reference.clone()),
-                found => Err(FrontendError::report(
-                    span,
-                    FrontendErrorKind::ScopeUnavailableInProcessorKey {
-                        found: found.clone(),
-                    },
-                )),
-            })?;
+        assignment.value = resolve_expression(&assignment.value, &mut |reference| {
+            input.resolve(reference, span)
+        })?;
     }
     lower_transforming_route(&construction, input_schema, key_schema)
 }
@@ -92,7 +138,8 @@ mod tests {
             inherit: route.inherit,
             assignments: route.assignments,
         };
-        let program = lower_processor_key(&key, &input, &output).expect("the ordered key lowers");
+        let program = lower_processor_key(&key, KeyInput::Input, &input, &output)
+            .expect("the ordered key lowers");
         let targets = program
             .inner
             .set
@@ -103,11 +150,81 @@ mod tests {
 
         key.assignments = construction("SET alias = branch.ref").assignments;
         assert_frontend_error(
-            lower_processor_key(&key, &input, &output),
+            lower_processor_key(&key, KeyInput::Input, &input, &output),
             FrontendErrorKind::ScopeUnavailableInProcessorKey {
+                input: KeyInput::Input,
                 found: FieldScope::Branch,
             },
         );
+    }
+
+    fn side_key(construction_text: &str) -> ProcessorKey {
+        let route = construction(construction_text);
+        ProcessorKey {
+            schema: nervix_models::SchemaName::parse("order_key").expect("schema name"),
+            inherit: route.inherit,
+            assignments: route.assignments,
+        }
+    }
+
+    #[test]
+    fn a_correlator_side_reads_only_its_own_scope_and_inherits_from_its_record() {
+        let right = nullable_schema(&[("tenant", DataType::Utf8), ("order_ref", DataType::Utf8)]);
+        let key = nullable_schema(&[("tenant", DataType::Utf8), ("order_id", DataType::Utf8)]);
+        let program = lower_processor_key(
+            &side_key("INHERIT tenant SET order_id = lower(right.order_ref)"),
+            KeyInput::Correlator(CorrelatorSide::Right),
+            &right,
+            &key,
+        )
+        .expect("a right side reads its own record");
+        let reads = program
+            .inner
+            .set
+            .iter()
+            .map(|(target, value)| (target.field.as_str(), value.inner.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reads.len(),
+            2,
+            "the inherited field and the written assignment"
+        );
+        assert_eq!(reads[0].0, "tenant");
+        assert!(
+            matches!(&reads[0].1, Expr::FieldRef(field) if field.relay == "input" && field.field == "tenant"),
+            "an inherited field reads the side's record: {:?}",
+            reads[0].1
+        );
+        assert_eq!(reads[1].0, "order_id");
+
+        for (text, found) in [
+            ("SET order_id = left.order_ref", FieldScope::Left),
+            ("SET order_id = order_ref", FieldScope::Bare),
+            ("SET order_id = input.order_ref", FieldScope::Input),
+            ("SET order_id = branch.tenant", FieldScope::Branch),
+        ] {
+            assert_frontend_error(
+                lower_processor_key(
+                    &side_key(text),
+                    KeyInput::Correlator(CorrelatorSide::Right),
+                    &right,
+                    &key,
+                ),
+                FrontendErrorKind::ScopeUnavailableInProcessorKey {
+                    input: KeyInput::Correlator(CorrelatorSide::Right),
+                    found,
+                },
+            );
+        }
+        lower_processor_key(
+            &side_key(
+                "SET tenant = right.tenant, order_id = concat(output.tenant, right.order_ref)",
+            ),
+            KeyInput::Correlator(CorrelatorSide::Right),
+            &right,
+            &key,
+        )
+        .expect("a side reads the key fields it set earlier through output");
     }
 
     #[test]
@@ -119,8 +236,8 @@ mod tests {
             inherit: None,
             assignments: construction("SET code = TRY_PARSE(value)").assignments,
         };
-        let program =
-            lower_processor_key(&key, &input, &output).expect("the key conversion lowers");
+        let program = lower_processor_key(&key, KeyInput::Input, &input, &output)
+            .expect("the key conversion lowers");
         assert!(matches!(
             &program.inner.set[0].1.inner,
             Expr::Cast {

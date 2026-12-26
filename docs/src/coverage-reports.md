@@ -60,7 +60,7 @@ the downloaded artifact:
 | `coverage-fips-module` | The FIPS module and service inventories, release and deployment claims, and service evidence checks |
 | `coverage-operator-deployment` | Kubernetes deployment identity and operator revision verification, public readiness observations, refused command lines, failure cleanup and the verified image pair's publication |
 | `coverage-kache-ci` | The shared compiler cache's remote publication contract and build-runner diagnostic tooling |
-| `coverage-chaos-binding` | The external Python binding client's deterministic outcome, effect, settlement, evidence and offline wheel-installation controls; its counters join the ordinary Python report, while the external product processes remain uninstrumented |
+| `coverage-chaos-binding` | The external Python binding clients' deterministic outcome, effect, settlement, evidence and offline wheel-installation controls; their counters join the ordinary Python report, while the external product processes remain uninstrumented |
 | `coverage-connector-matrix` | Plexus connector matrix rendering, generated manual regions and declaration drift checks |
 | `coverage-ci-selection` | Exact-source suite and Bolero call selection |
 | `coverage-parallelism-runner` | The parallelism source check, the exact test-contract register, and test archive packing and restoration |

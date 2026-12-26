@@ -2839,3 +2839,31 @@ entity = "HTTP REQUEST EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "An HTTP emitter whose endpoint falls silent partway through the body its arms read is reported within idle_timeout_ms on <cluster_size> nodes" },
 ]
+
+[[capability]]
+capability = "LABELS"
+entity = "PROMETHEUS EXPOSITION EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/prometheus_exposition_emitter.feature", scenario = "Counter and gauge series are served on the owning node and empty on non-owners on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "MAX SERIES"
+entity = "PROMETHEUS EXPOSITION EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/prometheus_exposition_emitter.feature", scenario = "MAX SERIES and negative counter increments are reported as message errors on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "METRIC COUNTER"
+entity = "PROMETHEUS EXPOSITION EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/prometheus_exposition_emitter.feature", scenario = "Counter and gauge series are served on the owning node and empty on non-owners on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "METRIC GAUGE"
+entity = "PROMETHEUS EXPOSITION EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/prometheus_exposition_emitter.feature", scenario = "Counter and gauge series are served on the owning node and empty on non-owners on <cluster_size> nodes" },
+]

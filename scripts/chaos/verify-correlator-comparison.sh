@@ -3,16 +3,16 @@ set -euo pipefail
 
 # The correlator-comparison scenario's verdict: the strict delivery verdict of the correlator's pairs
 # against the expected pairs its sides' records make (verify-strict-delivery.sh over the ledger of
-# expected-pairs.sh), and how many comparison failures the correlator reported against how many of
-# its incoming records could not be compared. Every symptom of the strict verdict stands, and two
-# more join it:
+# expected-pairs.sh), and how many key failures the correlator reported against how many of its
+# incoming records could not compute their correlation key. Every symptom of the strict verdict
+# stands, and two more join it:
 #
 #   unreported-failures        the correlator counted fewer EVALUATION errors of the operation
-#                              correlate than there were incoming records whose comparison cannot
-#                              be computed
+#                              correlate than there were incoming records whose key cannot be
+#                              computed
 #   unexpected-message-errors  it counted more of them than that
 #
-# A record whose comparison cannot be computed fails alone, so it pairs with nothing: a pair of one
+# A record whose key cannot be computed fails alone, so it pairs with nothing: a pair of one
 # is an unexpected record of the strict verdict, and a waiting record it took away shows as the
 # expected pair it never made, a missing record.
 #

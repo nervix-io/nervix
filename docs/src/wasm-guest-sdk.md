@@ -180,13 +180,15 @@ types Nervix compares, including `Datetime` as
 `Timestamp(Nanosecond, "+00:00")`, `Duration` as `Duration(Nanosecond)` and `Bytes` as Arrow
 `Binary`. Use it when constructing generated arrays for non-trivial destination fields. A
 `DURATION` field reaches the guest as a `DurationNanosecondArray`, whose values are `i64` counts of
-nanoseconds under Arrow's `DurationNanosecondType`, and the guest returns one the same way. No
-`DECIMAL` reaches a guest: a processor whose input or output schema holds one is refused when it is
-created.
+nanoseconds under Arrow's `DurationNanosecondType`, and the guest returns one the same way.
+`ProcessorType::Decimal` carries checked `DecimalDigits`. Its Arrow type is `Decimal128` through
+38 digits and `Decimal256` through 76, with the exact precision and scale from the declaration.
+When producing a decimal array, keep its signed integer coefficients and set the precision and
+scale to match the output field. The host checks the coefficients and offers a row with too
+many digits to that output's validation error arms. Rebuild the module with the SDK that uses
+message identifier `NVXA`.
 
 ## Error Handling
-
-Three error levels map onto the processor's declared policies:
 
 The `Processor` callbacks and fallible SDK methods return
 `error_stack::Result<T, GuestError>`. Create a report where a failure occurs;
@@ -196,6 +198,8 @@ guest ABI, so its Rust callers can still inspect typed causes.
 
 - Message errors are lineage: route the affected tokens through the
   `message_errors` sidecar of an emitted envelope. The host offers each to the route's error arms.
+- A generated decimal value outside its declared precision raises a validation error for the
+  row on the route you published. The host still delivers valid rows.
 - `GuestContext::report_global_error(reason)` reports a global processor error
   from a callback that returns successfully. The host treats the callback as failed: it dispatches
   none of its output and offers the failure to the processor's own error arms as an `INTERNAL`

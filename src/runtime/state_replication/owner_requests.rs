@@ -21,7 +21,8 @@ impl Runtime {
     /// Send `attempt`, a request this node's replica task makes to `owner`, until the owner answers
     /// it. A request that fails on the way is sent again at once when a new connection to the owner
     /// exists, with no timer while none does, and after the interconnect's shared back-off while the
-    /// connection that carried the failure stays.
+    /// connection that carried the failure stays. An attempt that also fetches what the owner
+    /// described is made again as a whole when the connection under the fetch is lost.
     ///
     /// Membership can drop the owner for a moment and list it again while it stays the owner, and an
     /// owner that offered nothing meanwhile has no reason to offer its state again. So a request

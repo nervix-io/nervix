@@ -100,6 +100,8 @@ mod archive_count_tests;
 mod cluster_identity;
 mod cluster_parameters;
 mod command_execution;
+mod committed_unit;
+pub use committed_unit::{AppliedUnit, CommittedUnit};
 mod continuation_secret;
 mod licensing;
 pub use licensing::{

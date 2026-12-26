@@ -53,7 +53,7 @@ async fn transferred_container(executor: &Executor) -> (StdArc<ArrowSchema>, Vec
         .encode_resident_container(executor)
         .await
         .assured("a bounded generation encodes");
-    (schema, container.bytes.to_vec())
+    (schema, container.as_ref().to_vec())
 }
 
 /// A runtime on `executor` whose state store lives in `directory`.

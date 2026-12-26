@@ -209,9 +209,11 @@ waits for the selected guest-state generation to be durable and its replacement 
 Retrying an admitted reference resumes or reads the original outcome; an expired reference cannot
 start another destructive reset. See [Coordinated Reset](./wasm-state.md#coordinated-reset).
 
-`DELETE ... STATE` is no part of a transaction and records no outcome. A client that lost the reply
-and sends the statement again runs it again, on the rows that match then. See [Ending A Change
-Early](./state-inspection.md#ending-a-change-early).
+`DELETE ... STATE` and `UPDATE ... STATE` are no part of a transaction and record no outcome. A
+statement that is sent again runs again, on the rows that match then. A client that lost the reply to
+a `DELETE` with its session sends it again. It does not send an `UPDATE` again and reports its
+outcome as unknown instead, because a second `SET quota = state.quota + 1` would raise a quota twice.
+See [Ending A Change Early](./state-inspection.md#ending-a-change-early).
 
 ## Application progress
 
@@ -321,6 +323,13 @@ readiness of the revision it checked. A reported failure keeps that node pending
 readiness or leaves the live set. The watch follows progress and membership events. It ends when
 the notice is sent, the registration is replaced, the subscription opens, or the session ends. See
 [Refused Opens And Their Announcements](client-session-protocol.md#refused-opens-and-their-announcements).
+
+A `DESCRIBE` that asks a node for the counts of a unit the node has yet to install uses it as well.
+It waits for the nodes it asked, and no others, to prepare the revision its counts were planned by,
+and then asks again. The wait has no deadline. It ends early when one of those nodes failed to
+prepare the revision, waits no longer for one that left the live set, and ends with the command when
+that is cancelled or its session ends. See [Summaries In
+DESCRIBE](state-inspection.md#summaries-in-describe).
 
 Runtime activation has two explicit phases. First, every required node applies the authoritative
 models, schedules, clocks, resource bindings, and stopped or running lifecycle state and reports

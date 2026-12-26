@@ -39,7 +39,10 @@ use super::{
     PersistedRuntimeStateEntry, Runtime, RuntimePersistenceError, RuntimeStatePlacement,
     RuntimeStateStore, StdArc,
     branch_lifecycle_state::BranchLifecycleCheckpoint,
-    state_replication::{StateReplicationError, routing::StateReplicationRequest},
+    state_replication::{
+        StateReplicationError,
+        routing::{ReplicatedState, StateReplicationRequest},
+    },
     state_store::{
         checkpoint_reader::SelectedCopy,
         copies::{CopyReceiveError, CopyReceiver, HeldCopy, ReceivedCopy},
@@ -180,6 +183,17 @@ impl CheckpointSource {
         }
     }
 
+    /// Every byte this source sends, for a test that checks what a fetch receives.
+    #[cfg(test)]
+    pub(super) async fn read_whole(
+        self,
+        executor: &Executor,
+    ) -> error_stack::Result<Vec<u8>, RuntimePersistenceError> {
+        let length = usize::try_from(self.length()).assured("a test's copy fits the address space");
+        let (bytes, _source) = self.read_appending(executor, 0, length, Vec::new()).await?;
+        Ok(bytes)
+    }
+
     /// Read the `size` bytes at `offset` into one chunk that `charge` covers.
     async fn read_chunk(
         self,
@@ -304,10 +318,12 @@ impl Runtime {
         }))
     }
 
-    /// The state handle is selected at admission. Only the exact revision requested satisfies the
-    /// stream: no request may silently receive a different one.
+    /// Stream what `request` reads to `node`, the node that sent it. The state handle is selected
+    /// at admission. Only the exact revision requested satisfies the stream: no request may
+    /// silently receive a different one.
     pub(crate) async fn stream_state_checkpoint(
         &self,
+        node: &ClusterNodeName,
         request: FetchStateCheckpoint,
     ) -> Result<StreamingResponse, Report<StreamHandlerError>> {
         let placement = RuntimeStatePlacement::from_remote(request.placement)
@@ -318,7 +334,8 @@ impl Runtime {
                 Report::new(StreamHandlerError::new(format!(
                     "this node is not assigned {placement}"
                 )))
-            })?;
+            })?
+            .asked_by(node);
         let source = self
             .owned_checkpoint_source(
                 &self.inner.executor,
@@ -379,6 +396,19 @@ impl Runtime {
             }
             StateCheckpointRead::Published | StateCheckpointRead::HandoffCapture => {}
         }
+        if read == StateCheckpointRead::Published
+            && admitted.owner
+            && let Some(store) = self.inner.state_store.as_ref()
+            && let Some(state) = admitted.state.as_ref()
+            && let ReplicatedState::Inferencer(state) = state.as_ref()
+        {
+            // An inferencer goes on after each batch, so a newer copy may have replaced the one the
+            // node was told of, which the state then still keeps for it.
+            let copy = state
+                .open_described(admitted.asked_by.as_ref(), revision, store)
+                .change_context(StateReplicationError::Capture { placement })?;
+            return Ok(copy.map(CheckpointSource::stored));
+        }
         // The description stored the revision it described, so a fetch of it reads the store
         // without encoding the live state again; the receiver still checks the digest.
         if let Some(store) = self.inner.state_store.as_ref()
@@ -397,6 +427,7 @@ impl Runtime {
                 placement: admitted.placement,
                 state: None,
                 owner: false,
+                asked_by: None,
             },
             _ => admitted,
         };
@@ -473,6 +504,7 @@ impl Runtime {
                 placement: placement.clone(),
                 state: None,
                 owner: false,
+                asked_by: None,
             });
         let source = self
             .owned_checkpoint_source(executor, admitted, read, descriptor.revision())
@@ -636,6 +668,7 @@ impl Runtime {
                 })
                 .change_context(failure()));
             }
+            let mut started = false;
             while let Some(chunk) = body.next_chunk().await.change_context_lazy(failure)? {
                 nervix_primitives::task::consume_budget().await;
                 if u64::try_from(chunk.len()).verified("a received chunk fits u64")
@@ -651,6 +684,19 @@ impl Runtime {
                     .write(chunk.as_ref())
                     .await
                     .change_context_lazy(failure)?;
+                if !started {
+                    started = true;
+                    self.inner
+                        .fault_injection
+                        .interrupt_started_state_transfer_if_armed(
+                            dispatcher.local_node_id(),
+                            target,
+                            placement.unit,
+                            into.unit,
+                            &body,
+                        )
+                        .await;
+                }
             }
             receiver
         };
