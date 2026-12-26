@@ -4501,7 +4501,12 @@ each row once and samples the log records' `observed_time_unix_nano` from actual
 preparation, then encodes each request once.
 
 The OTEL vocabulary declares each log, span and metric field once, including its exact type,
-requiredness and record constraints. That declaration projects the type table consumed by both
+requiredness and record constraints. Plexus reads those closed `VALUES` names directly from
+`ConnectorDefinedNames` so OTEL (and any other connector declaring closed `VALUES`, such as
+`PROMETHEUS EXPOSITION`) accepts only unquoted, exact lower-case declared keys in `VALUES` and
+refuses unknown, wrong-case, repeated or quoted keys while parsing; `ATTRIBUTES`, `RESOURCE`,
+`LABELS` and database column `VALUES` remain quoted. That declaration also projects the type table
+consumed by both
 registry validation and the connector's schema admission. The registry also reads required keys
 and DELTA's required `start_time` from it. Histogram counts use U64, bucket counts use U64 arrays
 or vectors, and histogram sum/min/max use F32 or F64. The generated capability reference renders
@@ -5528,19 +5533,21 @@ scheduled, so a capped hint reads shorter there.
   It implements `EmitterConnector` and `RowEmitter`, publishes onto a domain `PROMETHEUS ENDPOINT`
   with no `MODE` clause, no client, no codec, no reopen policy, and single-instance execution
   (`EmitterInstancingCapability::Single`). Its plan (`PrometheusEmitterPlan::Exposition`) carries
-  the endpoint name, validated metric name, optional non-empty `HELP`, `COUNTER` or `GAUGE` kind,
-  `MAX SERIES` bound, and lowered `VALUES` (`value`) plus optional `LABELS` projections. At open
-  it takes the endpoint's `prometheus::Registry` through `EmitterHost::exposition_registry`
-  (`host_service(listener)`) and registers one per-emitter `Collector` backed by a drop guard so
-  teardown or reopen unregisters cleanly without leaving a stale family or hitting `AlreadyReg`.
-  The emitter task owns a `HashMap` of single-series `IntCounter`/`Counter` and `Gauge` handles
-  carrying `domain`, `emitter`, and the series' user labels as const labels; `publish` updates
-  handles in source order and republishes `Arc<Vec<SeriesHandle>>` through
-  `nervix_primitives::publication::ArcSwap` only when a new series is added. Invalid rows (negative
-  counter increment, null or non-finite value, null label) and `MAX SERIES` overflow are rejected
-  per row without failing infrastructure; `finish` answers `NothingHeld`. Declared bounds: one
-  bounded series table capped by `MAX SERIES` (`RejectNewSeries`), no network waits, and no driver
-  limits. [Prometheus exposition](./emitters.md#prometheus) defines the public behavior.
+  the endpoint name, validated metric name, optional non-empty `HELP`, `COUNTER`, `GAUGE`, or
+  `HISTOGRAM` (with validated strictly increasing finite `BUCKETS`) kind, `MAX SERIES` bound, and
+  lowered `VALUES` (`value`) plus optional `LABELS` projections (refusing Prometheus-reserved `le`
+  on histograms). At open it takes the endpoint's `prometheus::Registry` through
+  `EmitterHost::exposition_registry` (`host_service(listener)`) and registers one per-emitter
+  `Collector` backed by a drop guard so teardown or reopen unregisters cleanly without leaving a
+  stale family or hitting `AlreadyReg`. The emitter task owns a `HashMap` of single-series
+  `IntCounter`/`Counter`, `Gauge`, and `Histogram` handles carrying `domain`, `emitter`, and the
+  series' user labels as const labels; `publish` updates handles in source order and republishes
+  `Arc<Vec<SeriesHandle>>` through `nervix_primitives::publication::ArcSwap` only when a new series
+  is added. Invalid rows (negative counter increment, null or non-finite value, null label) and
+  `MAX SERIES` overflow are rejected per row without failing infrastructure; `finish` answers
+  `NothingHeld`. Declared bounds: one bounded series table capped by `MAX SERIES`
+  (`RejectNewSeries`, `MAX SERIES × (buckets + 3)` samples for histograms), no network waits, and
+  no driver limits. [Prometheus exposition](./emitters.md#prometheus) defines the public behavior.
 - **Sentry event.** `SENTRY EVENT` is an emitter; the crate has no ingestor. It implements
   `EmitterConnector` and `RecordEmitter`, and the composition root asserts at compile time that its
   `KIND` is the vocabulary's event entity. Its plan carries configuration only: the project its

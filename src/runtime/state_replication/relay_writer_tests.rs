@@ -3,11 +3,13 @@
 //! Layer: test harness, outside the product layer order.
 //!
 //! - **Owns.** Tests of the relay writer's saves and offers: that a save something waits for is made
-//!   at once, that it neither tells the replicas anything nor puts the regular saves off, and what a
-//!   writer offers that takes over from another or starts over restored rows.
+//!   at once, that it tells the replicas nothing unless an offer is asked for as well, that it does
+//!   not put the regular saves off, and what a writer offers that takes over from another or starts
+//!   over restored rows.
 //! - **Depends on.** The runtime's relay checkpoint writer, its state store, the relay's replicated
 //!   state and the ledger of its offers.
-//! - **Must not know.** What asks for a save, partition moves, or how an offer travels to a replica.
+//! - **Must not know.** What asks for a save or an offer, partition moves, or how an offer travels to
+//!   a replica.
 
 #![cfg_attr(
     nervix_lint,
@@ -23,9 +25,9 @@ use nervix_primitives::time::timeout;
 use super::{tests::unchanged_schema_fingerprint, *};
 use crate::{
     runtime::{
-        MaterializedRelayStateOriginator, MaterializedRelayStatePersistence, RuntimeState,
-        ScheduledStateAssignment, ScheduledStateIdentity, domain, named,
-        test_fixtures::RelayOffers, test_schema,
+        MaterializedRelayStateOriginator, MaterializedRelayStatePersistence,
+        MaterializedRelayStateRead, RuntimeState, ScheduledStateAssignment, ScheduledStateIdentity,
+        domain, named, test_fixtures::RelayOffers, test_schema,
     },
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -149,12 +151,27 @@ impl StoredRelay {
 
     /// Asks the relay's writer to save its newest revision now, and waits until it has.
     async fn save_now(&self) {
-        let read = self.state.read();
-        let revision = read.current_lsm();
-        let mut saves = read.save_progress();
+        let revision = self.state.read().current_lsm();
         self.state.request_save(revision);
+        self.until(|read| read.persisted_lsm() == Some(revision))
+            .await;
+    }
+
+    /// Asks the relay's writer to offer the replicas its newest revision now, and waits until it
+    /// has.
+    async fn offer_now(&self) {
+        let revision = self.state.read().current_lsm();
+        self.state.request_offer(revision);
+        self.until(|read| read.offered_lsm() == Some(revision))
+            .await;
+    }
+
+    /// Waits until the relay's writer has done what `done` looks for.
+    async fn until(&self, done: impl Fn(&MaterializedRelayStateRead) -> bool) {
+        let read = self.state.read();
+        let mut saves = read.save_progress();
         timeout(AT_ONCE, async {
-            while read.persisted_lsm() != Some(revision) {
+            while !done(read) {
                 nervix_primitives::task::consume_budget().await;
                 saves
                     .changed()
@@ -210,6 +227,23 @@ async fn a_save_that_was_asked_for_is_offered_to_the_replicas_with_the_next_regu
         Some(1),
         "the regular save offers what is stored, though nothing was left to store"
     );
+}
+
+/// Another unit can wait until this one's replicas were offered a row. They then hear of the rows at
+/// once, whether the node had stored them before or stores them for that.
+#[nervix_primitives::test]
+async fn an_offer_that_was_asked_for_is_made_at_once() {
+    let mut relay = StoredRelay::new(MUCH_LATER);
+    let _writer = relay.start_writer();
+    relay.take_row().await;
+    relay.save_now().await;
+    assert_eq!(relay.offers.newest(), None);
+    relay.offer_now().await;
+    assert_eq!(relay.offers.newest(), Some(1));
+
+    relay.take_row().await;
+    relay.offer_now().await;
+    assert_eq!(relay.offers.newest(), Some(2));
 }
 
 /// A unit asks for saves for as long as others take its keys over, and its replicas still hear of

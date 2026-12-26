@@ -1,7 +1,7 @@
 # Conditional Routing
 
-The pass-through pipeline treats every order the same. This step adds a
-[junction](processors.md#junction) that splits the stream: high-value orders get a computed
+The pass-through graph treats every order the same. This step adds a
+[junction](processors.md#junction) that splits the `orders` relay: high-value orders get a computed
 `tier` field and their own Redis channel, routine orders continue separately.
 
 Everything here is additive. The domain keeps running while you apply it — a transaction of pure
@@ -74,9 +74,9 @@ CREATE JUNCTION route_orders
 - The route `WHERE` filters finalized records: `output.amount` is the value the route just
   constructed, while `input.amount` inside `SET` reads the incoming record.
 - The `orders` relay now has two subscribers — the emitter from the first pipeline and this
-  junction. Relays fan out to every subscriber ([Streams And State](relay.md)).
+  junction. Relays fan out to every subscriber ([Relays And State](relay.md)).
 
-## Emit The High-Value Stream
+## Emit High-Value Orders
 
 ```plexus
 CREATE REDIS PUBSUB EMITTER redis_high_value
@@ -109,5 +109,5 @@ Produce three orders with different amounts:
 `o-1002` appears only on `orders_out`. `o-1003` also appears on `high_value_out` with
 `"tier":"high"`, and `o-1004` with `"tier":"vip"`.
 
-Next: [Parametrized Processing](./quickstart-parametrized-processing.md) partitions this stream per
+Next: [Parametrized Processing](./quickstart-parametrized-processing.md) parametrizes this graph per
 customer.

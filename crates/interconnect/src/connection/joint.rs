@@ -1,20 +1,20 @@
-//! One stream that all of a node's requests of a kind to the same peer share.
+//! One long-lived stream per peer and semantic isolation lane.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The joint stream this node has open to each peer for each request kind that travels
-//!   on one: where a caller hands its request over, which caller opens the stream, when callers stop
-//!   finding it, and the HTTP/2 stream beneath both of its ends.
-//! - **Depends on.** The parent transport's stream leases, tasks and request handlers, the frames of
-//!   duplex streams, the bounded wire codecs and execution admission.
+//! - **Owns.** The joint stream this node keeps open to each peer for each `(PoolClass,
+//!   RequestSubquota)` lane: where callers hand requests, one-way controls and relay admission
+//!   operations over, which caller opens the stream, when callers stop finding it, and the HTTP/2
+//!   stream beneath both of its ends.
+//! - **Depends on.** The parent transport's stream leases, tasks, request handlers, relay owners,
+//!   the frames of duplex streams, the bounded wire codecs and execution admission.
 //! - **Must not know.** What a request asks for, why its answer takes long, or whether its caller
 //!   asks again after a failure.
 //!
-//! A request with a stream of its own holds one of its peer's few stream slots until it is answered.
-//! Requests whose answers wait for each other can hold all of them, and then none is ever answered.
-//! A request on a joint stream holds no slot: the stream has one, and carries as many unanswered
-//! requests as their kind allows. Neither of its ends ([`asking`] and [`answering`]) lets a request
-//! that the stream has taken wait for the answer to another.
+//! Every metadata/RPC lane holds at most one active stream per peer plus one replacement while the
+//! previous closes (`STREAMS_PER_LANE = 2`). Callers share their lane's stream without holding an
+//! HTTP/2 stream slot per request, so slow links pipeline at the pace of HTTP/2 flow control
+//! rather than stalling behind hand-picked stream counts.
 
 #![cfg_attr(
     nervix_lint,
@@ -24,33 +24,36 @@
     )
 )]
 
-use std::{
-    any::{Any, TypeId},
-    fmt,
-    hash::RandomState,
-};
+use std::{fmt, future::poll_fn, hash::RandomState, pin::Pin};
 
 use bytes::Bytes;
 use error_stack::Report;
 use h2::{RecvStream, client::ResponseFuture, server};
 use http::{Response, StatusCode, Version};
-use meticulous::OptionExt as _;
-use nervix_execution::{ChargedBytes, Executor};
+use nervix_execution::{ChargedBytes, Executor, MemoryClass, Reservation};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::{
     collections::{DashMap, dash_map::Entry},
     sync::{Arc, CancellationToken, Notify, StdArc, mpsc, oneshot},
     task::TaskTracker,
 };
+use nervix_recovery::NoReceiver as _;
+use tracing::debug;
 
-use self::{answering::answer_joint_requests, asking::AskingTask};
+use self::{
+    answering::{JointResponder, RelayAdmissionHandled, RelayRetirement, answer_joint_requests},
+    asking::AskingTask,
+};
 use super::{
-    FrameReader, InboundPeer, JOINT_PATH, StreamLease, TransportState, duplex::FrameWriter,
-    until_reset,
+    FrameReader, InboundPeer, JOINT_PATH, RelayChannelWatermarks, RelayControl, RelayPeerOwner,
+    StreamLease, TransportState, duplex::FrameWriter, until_reset,
 };
 use crate::{
-    InterconnectRequest, PoolClass, RequestError, RequestSubquota, TransportError,
-    UnansweredRequests, observation::StreamResetReason,
+    ControlEnvelope, Envelope, InterconnectRequest, PoolClass, RelayAdmissionStatus,
+    RelayChannelRetention, RelayDelivery, RequestError, RequestSubquota, TransportError,
+    observation::StreamResetReason,
+    request::{HandledResponse, RemoteRequestFailure, RequestEnvelope, RkyvMessage as _},
+    wire::{self, RelayAdmissionRequest, RelayAdmissionResponse},
 };
 
 mod answering;
@@ -67,11 +70,29 @@ mod shuttle_checks;
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "one queued request is the entrance's backpressure contract: the stream's task \
-                  takes one request at a time, and every other caller keeps its own until then"
+        reason = "one queued call is the entrance's backpressure contract: the stream's task \
+                  takes one call at a time, and every other caller keeps its own until then"
     )
 )]
 const ENTRANCE_CAPACITY: usize = 1;
+
+/// The caller chooses whether this operation names a node or an exact authenticated process.
+/// The ordinary node operation retains no additional future state.
+pub(crate) trait PeerProcessFence: Copy + Send + Sync {
+    fn expected_epoch(self) -> Option<u64>;
+}
+
+impl PeerProcessFence for () {
+    fn expected_epoch(self) -> Option<u64> {
+        None
+    }
+}
+
+impl PeerProcessFence for u64 {
+    fn expected_epoch(self) -> Option<u64> {
+        Some(self)
+    }
+}
 
 /// The direction of a joint stream its holder writes.
 #[cfg_attr(
@@ -91,6 +112,13 @@ pub(super) trait FrameSink: Send {
 
     /// Ends the direction after the frames written so far.
     fn end(&mut self) -> Result<(), Report<TransportError>>;
+
+    /// Resolves once the peer resets the stream or the connection under it ends. Used on the
+    /// answering end while no answer is actively being written, so a peer reset immediately ends
+    /// in-flight reads and handlers.
+    fn reset(&mut self) -> impl Future<Output = Result<(), Report<TransportError>>> + Send {
+        std::future::pending()
+    }
 }
 
 /// The direction of a joint stream its holder reads.
@@ -125,15 +153,34 @@ pub(super) trait JointConnection: Send + Sync {
 
     /// Records that the stream broke while callers waited for its answers.
     fn stream_broke(&self, failure: &TransportError);
+
+    /// The authenticated process epoch of the peer bound to this connection.
+    fn peer_epoch(&self) -> u64 {
+        0
+    }
+
+    /// The relay protocol owner bound to this connection, when it carries relay operations.
+    fn relay_owner(&self) -> Option<&StdArc<RelayPeerOwner>> {
+        None
+    }
+
+    /// Test-only hook to break the connection when an armed link-break names `peer` and `request`.
+    #[cfg(feature = "testing")]
+    fn break_armed_link_for_test(
+        &self,
+        _peer: &ClusterNodeName,
+        _request: &'static str,
+    ) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
 }
 
-/// Opens one stream for the requests of a kind to a peer.
+/// Opens one stream for one semantic lane to a peer.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "a request that finds no open stream of its kind opens one, as a request with a \
-                  stream of its own always does"
+        reason = "a call that finds no open stream for its lane opens one"
     )
 )]
 pub(super) trait JointCarrier: Sized + Send + 'static {
@@ -162,46 +209,199 @@ pub(super) struct JointStream<Requests, Answers, Connection> {
     pub(super) connection: Connection,
 }
 
-/// What a caller of a joint stream receives.
+/// What a typed request caller of a joint stream receives.
 type JointResult<M> = Result<<M as InterconnectRequest>::Response, Report<RequestError>>;
 
-/// One caller's request and the way back to it.
-struct JointCall<M: InterconnectRequest> {
+pub(super) type EncodedRequestFuture =
+    Pin<Box<dyn Future<Output = Result<RequestEnvelope, Report<TransportError>>> + Send>>;
+
+pub(super) type DeliverFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Encodes one typed request when the stream's writer is ready to write it.
+pub(super) trait RequestEncoder: Send + 'static {
+    #[cfg(feature = "testing")]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "returns the static wire name of the typed request without synchronization"
+        )
+    )]
+    fn name(&self) -> &'static str;
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "serializes one recurring typed request onto its lane's joint stream"
+        )
+    )]
+    fn encode(self: Box<Self>, executor: Executor) -> EncodedRequestFuture;
+}
+
+struct TypedRequestEncoder<M: InterconnectRequest> {
     message: M,
+}
+
+impl<M: InterconnectRequest> RequestEncoder for TypedRequestEncoder<M> {
+    #[cfg(feature = "testing")]
+    fn name(&self) -> &'static str {
+        M::NAME
+    }
+
+    fn encode(self: Box<Self>, executor: Executor) -> EncodedRequestFuture {
+        Box::pin(async move {
+            let payload_limit = M::CLASS.payload_limit(&executor);
+            let (payload, payload_charge) = self
+                .message
+                .encode_rkyv(executor, M::CLASS, payload_limit)
+                .await?;
+            // The frame's encoding copies the payload, whose charge is given back first, so the
+            // encoding never waits for room while holding it. The stream encodes one request at
+            // a time, which bounds the copy.
+            drop(payload_charge);
+            Ok(RequestEnvelope {
+                class: M::CLASS,
+                request: M::NAME.to_string(),
+                payload,
+            })
+        })
+    }
+}
+
+/// Decodes one typed response and hands it to its waiting caller.
+pub(super) trait ResponseDeliverer: Send + 'static {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "checks whether the caller's oneshot channel is closed on the recurring send \
+                      path"
+        )
+    )]
+    fn is_closed(&self) -> bool;
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "delivers one request error over the caller's oneshot channel on the \
+                      recurring path"
+        )
+    )]
+    fn fail(self: Box<Self>, error: Report<RequestError>);
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "decodes one recurring typed response and delivers it to its waiting caller"
+        )
+    )]
+    fn deliver(
+        self: Box<Self>,
+        executor: Executor,
+        peer: ClusterNodeName,
+        result: Result<Vec<u8>, RemoteRequestFailure>,
+    ) -> DeliverFuture;
+}
+
+struct TypedResponseDeliverer<M: InterconnectRequest> {
     answer: oneshot::Sender<JointResult<M>>,
 }
 
-/// Where callers hand the requests of one joint stream over to the stream's task.
-struct JointEntrance<M: InterconnectRequest> {
-    calls: mpsc::Sender<JointCall<M>>,
+impl<M: InterconnectRequest> ResponseDeliverer for TypedResponseDeliverer<M> {
+    fn is_closed(&self) -> bool {
+        self.answer.is_closed()
+    }
+
+    fn fail(self: Box<Self>, error: Report<RequestError>) {
+        self.answer
+            .send(Err(error))
+            .means_peer_left("caller of a joint stream");
+    }
+
+    fn deliver(
+        self: Box<Self>,
+        executor: Executor,
+        peer: ClusterNodeName,
+        result: Result<Vec<u8>, RemoteRequestFailure>,
+    ) -> DeliverFuture {
+        Box::pin(async move {
+            let decoded = match result {
+                Ok(payload) => match M::Response::decode_rkyv(executor, M::CLASS, payload).await {
+                    Ok((response, _response_charge)) => Ok(response),
+                    Err(error) => {
+                        Err(error.change_context(RequestError::Decode { request: M::NAME }))
+                    }
+                },
+                Err(failure) => Err(Report::new(RequestError::RemoteRejected {
+                    node: peer,
+                    request: M::NAME,
+                    failure,
+                })),
+            };
+            self.answer
+                .send(decoded)
+                .means_peer_left("caller of a joint stream");
+        })
+    }
+}
+
+/// One caller's operation and the way back to it on a lane's joint stream.
+pub(super) enum JointCall {
+    Request {
+        name: &'static str,
+        expected_epoch: Option<u64>,
+        encoder: Box<dyn RequestEncoder>,
+        deliverer: Box<dyn ResponseDeliverer>,
+    },
+    Control {
+        control: Box<ControlEnvelope>,
+        answer: oneshot::Sender<Result<(), Report<TransportError>>>,
+    },
+    RelayAdmission {
+        cancel: bool,
+        sender_epoch: u64,
+        delivery: RelayDelivery,
+        timing: nervix_models::RemoteAckTiming,
+        answer: oneshot::Sender<Result<RelayAdmissionStatus, Report<TransportError>>>,
+    },
+}
+
+impl JointCall {
+    pub(super) fn is_closed(&self) -> bool {
+        match self {
+            Self::Request { deliverer, .. } => deliverer.is_closed(),
+            Self::Control { answer, .. } => answer.is_closed(),
+            Self::RelayAdmission { answer, .. } => answer.is_closed(),
+        }
+    }
+}
+
+/// Where callers hand operations of one lane's joint stream over to the stream's task.
+#[derive(Clone)]
+struct JointEntrance {
+    calls: mpsc::Sender<JointCall>,
     /// Wakes the stream's task when a caller stops waiting for its answer. A caller waits for its
     /// answer after it left the entrance, and the task outlives it, so the three share the wakeup.
     departures: Arc<Notify>,
 }
 
-impl<M: InterconnectRequest> Clone for JointEntrance<M> {
-    fn clone(&self) -> Self {
-        Self {
-            calls: self.calls.clone(),
-            departures: Arc::clone(&self.departures),
-        }
-    }
-}
-
-/// The peer a joint stream leads to, and the type of the requests it carries.
+/// The peer and semantic isolation lane a joint stream serves.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct JointStreamKey {
-    peer: ClusterNodeName,
-    request: TypeId,
+pub(super) struct JointStreamKey {
+    pub(super) peer: ClusterNodeName,
+    pub(super) class: PoolClass,
+    pub(super) subquota: RequestSubquota,
 }
 
-/// The joint streams that take this node's requests: at most one for each peer and request type.
+/// The joint streams that take this node's calls: at most one entrance for each peer and lane.
 ///
-/// A request that finds no stream of its kind opens one. The stream's task alone takes its entrance
-/// away again: once nobody waits for an answer on it, once its connection takes no new stream, or
-/// once it broke. The next request then opens the next stream, while one whose connection is being
-/// replaced still finishes the requests it carries. So no request waits for the answer to another
-/// one because their connection is being replaced.
+/// A call that finds no open stream for its lane opens one. The stream's task alone takes its
+/// entrance away again: once nobody waits for an answer on it, once its connection takes no new
+/// stream, or once it broke. The next call then opens the next stream, while one whose connection
+/// is being replaced still finishes the calls it carries.
 #[derive(Clone)]
 pub(super) struct JointStreams {
     /// Shared with the task of every stream, which takes the stream's entrance away.
@@ -209,20 +409,19 @@ pub(super) struct JointStreams {
 }
 
 struct SharedJointStreams {
-    /// Each value is the `JointEntrance` of the request type its key names.
-    entrances: DashMap<JointStreamKey, Box<dyn Any + Send + Sync>, RandomState>,
+    entrances: DashMap<JointStreamKey, JointEntrance, RandomState>,
     executor: Executor,
     tasks: TaskTracker,
     /// Ends every stream when its transport stops, as it ends every caller's wait.
     stopping: CancellationToken,
 }
 
-/// How a caller's request reached a joint stream.
-enum HandedOver<M: InterconnectRequest> {
+/// How a caller's operation reached a joint stream.
+enum HandedOver {
     /// It opened the stream, whose task has it now.
     Opened(Arc<Notify>),
-    /// The stream is open already and takes the request at its entrance.
-    Found(JointEntrance<M>, JointCall<M>),
+    /// The stream is open already and takes the call at its entrance.
+    Found(JointEntrance, JointCall),
 }
 
 impl JointStreams {
@@ -237,34 +436,33 @@ impl JointStreams {
         }
     }
 
-    /// Sends `message` on the joint stream of its kind to `peer`, which `carrier` opens when there
-    /// is none, and waits for the answer. The stream takes the request once no more than
-    /// `unanswered` allows would wait there. A caller that stops waiting withdraws its request.
-    pub(super) async fn ask<M, C>(
+    /// Sends `message` on its lane's joint stream to `peer`, which `carrier` opens when there is
+    /// none, and waits for the answer. A caller that stops waiting withdraws its request.
+    pub(super) async fn ask<M, F, C>(
         &self,
         peer: &ClusterNodeName,
         message: M,
-        unanswered: UnansweredRequests,
+        fence: F,
         carrier: impl Fn() -> C,
     ) -> JointResult<M>
     where
         M: InterconnectRequest,
+        F: PeerProcessFence,
         C: JointCarrier,
     {
         let (answer, answered) = oneshot::channel();
-        let mut call = JointCall { message, answer };
-        let departures = loop {
-            nervix_primitives::task::consume_budget().await;
-            let (entrance, handed_back) = match self.hand_over(peer, call, unanswered, &carrier) {
-                HandedOver::Opened(departures) => break departures,
-                HandedOver::Found(entrance, call) => (entrance, call),
-            };
-            match entrance.calls.send(handed_back).await {
-                Ok(()) => break entrance.departures,
-                // The stream takes no more requests, and its entrance is gone already.
-                Err(mpsc::error::SendError(returned)) => call = returned,
-            }
+        let call = JointCall::Request {
+            name: M::NAME,
+            expected_epoch: fence.expected_epoch(),
+            encoder: Box::new(TypedRequestEncoder { message }),
+            deliverer: Box::new(TypedResponseDeliverer::<M> { answer }),
         };
+        let key = JointStreamKey {
+            peer: peer.clone(),
+            class: M::CLASS,
+            subquota: M::SUBQUOTA,
+        };
+        let departures = self.submit(key, call, &carrier).await;
         let awaited = AwaitedAnswer {
             answer: answered,
             departures,
@@ -280,62 +478,142 @@ impl JointStreams {
         }
     }
 
-    /// Finds the entrance of the open stream to `peer`, or opens a stream with `call` as its first
-    /// request.
+    /// Sends a one-way `ControlEnvelope` on its pool's shared joint stream to `peer` and waits
+    /// until the peer queues it for its application.
+    pub(super) async fn send_control<C>(
+        &self,
+        peer: &ClusterNodeName,
+        control: ControlEnvelope,
+        carrier: impl Fn() -> C,
+    ) -> Result<(), Report<TransportError>>
+    where
+        C: JointCarrier,
+    {
+        let (answer, answered) = oneshot::channel();
+        let class = control.pool_class();
+        let call = JointCall::Control {
+            control: Box::new(control),
+            answer,
+        };
+        let key = JointStreamKey {
+            peer: peer.clone(),
+            class,
+            subquota: RequestSubquota::Shared,
+        };
+        let departures = self.submit(key, call, &carrier).await;
+        let awaited = AwaitedAnswer {
+            answer: answered,
+            departures,
+            answered: false,
+        };
+        match awaited.answer().await {
+            Some(result) => result,
+            None => Err(Report::new(TransportError::ShuttingDown)),
+        }
+    }
+
+    /// Sends a relay cancellation (`cancel = true`, on `Cancellation`) or admission status query
+    /// (`cancel = false`, on `Liveness`) on its lane's joint stream to `peer`.
+    pub(super) async fn relay_admission<C>(
+        &self,
+        peer: &ClusterNodeName,
+        cancel: bool,
+        sender_epoch: u64,
+        delivery: RelayDelivery,
+        timing: nervix_models::RemoteAckTiming,
+        carrier: impl Fn() -> C,
+    ) -> Result<RelayAdmissionStatus, Report<TransportError>>
+    where
+        C: JointCarrier,
+    {
+        let (answer, answered) = oneshot::channel();
+        let subquota = if cancel {
+            RequestSubquota::Cancellation
+        } else {
+            RequestSubquota::Liveness
+        };
+        let call = JointCall::RelayAdmission {
+            cancel,
+            sender_epoch,
+            delivery,
+            timing,
+            answer,
+        };
+        let key = JointStreamKey {
+            peer: peer.clone(),
+            class: PoolClass::Management,
+            subquota,
+        };
+        let departures = self.submit(key, call, &carrier).await;
+        let awaited = AwaitedAnswer {
+            answer: answered,
+            departures,
+            answered: false,
+        };
+        match awaited.answer().await {
+            Some(result) => result,
+            None => Err(Report::new(TransportError::ShuttingDown)),
+        }
+    }
+
+    async fn submit<C: JointCarrier>(
+        &self,
+        key: JointStreamKey,
+        mut call: JointCall,
+        carrier: &impl Fn() -> C,
+    ) -> Arc<Notify> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let (entrance, handed_back) = match self.hand_over(&key, call, carrier) {
+                HandedOver::Opened(departures) => return departures,
+                HandedOver::Found(entrance, call) => (entrance, call),
+            };
+            match entrance.calls.send(handed_back).await {
+                Ok(()) => return entrance.departures,
+                // The stream takes no more calls, and its entrance is gone already.
+                Err(mpsc::error::SendError(returned)) => call = returned,
+            }
+        }
+    }
+
+    /// Finds the entrance of the open stream for `key`, or opens a stream with `call` as its first
+    /// operation.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             bounded,
-            key = "one peer and one joint request kind",
-            bound = "one synchronous entry for each request of such a kind, and at most one \
-                     entrance for each key",
-            reason = "a request finds the open stream it shares with the others of its kind, or \
-                      opens it"
+            key = "one peer and one semantic isolation lane",
+            bound = "one synchronous entry per lane call, and at most one entrance per key",
+            reason = "a call finds the open stream it shares with its lane, or opens it"
         ),
         nervix::dispatch(reason = "the caller supplies the synchronous construction of the \
                                    carrier that opens the stream; it hands over its own handles \
                                    and reaches no shared state")
     )]
-    fn hand_over<M, C>(
+    fn hand_over<C>(
         &self,
-        peer: &ClusterNodeName,
-        call: JointCall<M>,
-        unanswered: UnansweredRequests,
-        carrier: impl Fn() -> C,
-    ) -> HandedOver<M>
+        key: &JointStreamKey,
+        call: JointCall,
+        carrier: &impl Fn() -> C,
+    ) -> HandedOver
     where
-        M: InterconnectRequest,
         C: JointCarrier,
     {
-        let key = JointStreamKey {
-            peer: peer.clone(),
-            request: TypeId::of::<M>(),
-        };
         let departures = Arc::new(Notify::new());
         let calls = match self.shared.entrances.entry(key.clone()) {
             Entry::Occupied(open) => {
-                let entrance = open
-                    .get()
-                    .downcast_ref::<JointEntrance<M>>()
-                    .verified("an entrance is kept under the request type it was made for");
-                return HandedOver::Found(entrance.clone(), call);
+                return HandedOver::Found(open.get().clone(), call);
             }
             Entry::Vacant(vacant) => {
                 let (calls, taken) = mpsc::channel(ENTRANCE_CAPACITY);
-                vacant.insert(Box::new(JointEntrance {
+                vacant.insert(JointEntrance {
                     calls,
                     departures: Arc::clone(&departures),
-                }));
+                });
                 taken
             }
         };
-        let task = AskingTask::new(
-            self.clone(),
-            key,
-            calls,
-            Arc::clone(&departures),
-            unanswered,
-        );
+        let task = AskingTask::new(self.clone(), key.clone(), calls, Arc::clone(&departures));
         self.shared.tasks.spawn(task.run(carrier(), call));
         HandedOver::Opened(departures)
     }
@@ -354,7 +632,7 @@ impl Drop for EntrancePlace {
             bounded,
             key = "one open joint stream",
             bound = "one removal for each stream",
-            reason = "a stream that takes no further request stops being found"
+            reason = "a stream that takes no further call stops being found"
         )
     )]
     fn drop(&mut self) {
@@ -362,8 +640,8 @@ impl Drop for EntrancePlace {
     }
 }
 
-/// A caller's wait for the answer to a request it handed over. Dropping it before the answer came
-/// makes the stream's task withdraw the request.
+/// A caller's wait for the answer to an operation it handed over. Dropping it before the answer
+/// came makes the stream's task withdraw the operation.
 struct AwaitedAnswer<T> {
     answer: oneshot::Receiver<T>,
     departures: Arc<Notify>,
@@ -392,7 +670,7 @@ impl<T> Drop for AwaitedAnswer<T> {
 /// What ended a joint stream, as the report of each caller that still waited holds it. A stream
 /// ends once however many callers it had, so they share the one report of its end.
 #[derive(Debug, Clone)]
-struct JointStreamFailure(StdArc<Report<TransportError>>);
+pub(super) struct JointStreamFailure(StdArc<Report<TransportError>>);
 
 impl fmt::Display for JointStreamFailure {
     /// The report's own rendering: its message, or with `{:#}` the chain beneath it.
@@ -451,6 +729,21 @@ impl JointConnection for StreamLease {
         self.state
             .observations
             .stream_reset(self.released.class, StreamResetReason::of(failure));
+    }
+
+    fn peer_epoch(&self) -> u64 {
+        self.connection.peer_epoch
+    }
+
+    fn relay_owner(&self) -> Option<&StdArc<RelayPeerOwner>> {
+        self.connection.relay_owner.as_ref()
+    }
+
+    #[cfg(feature = "testing")]
+    async fn break_armed_link_for_test(&self, peer: &ClusterNodeName, request: &'static str) {
+        self.state
+            .break_armed_link_for_test(peer, request, self)
+            .await;
     }
 }
 
@@ -543,16 +836,170 @@ impl FrameSink for OwnAnswers {
             }
         }
     }
+
+    async fn reset(&mut self) -> Result<(), Report<TransportError>> {
+        let reset = match &mut self.accepted {
+            Some(answers) => poll_fn(|context| answers.stream.poll_reset(context)).await,
+            None => poll_fn(|context| self.respond.poll_reset(context)).await,
+        };
+        match reset {
+            Ok(_reason) => Ok(()),
+            Err(error) => Err(Report::new(TransportError::from(error))),
+        }
+    }
+}
+
+struct TransportJointResponder<'a> {
+    state: &'a TransportState,
+    peer: InboundPeer,
+}
+
+impl JointResponder for TransportJointResponder<'_> {
+    fn handle_request(
+        &self,
+        request: RequestEnvelope,
+    ) -> Pin<Box<dyn Future<Output = HandledResponse> + Send + '_>> {
+        Box::pin(async move {
+            self.state
+                .requests
+                .handle(
+                    &self.state.executor,
+                    self.peer.node_id.clone(),
+                    self.peer.advertised_host.clone(),
+                    self.peer.process_epoch,
+                    request,
+                )
+                .await
+        })
+    }
+
+    fn deliver_control(
+        &self,
+        control: ControlEnvelope,
+        charge: Reservation,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteRequestFailure>> + Send + '_>> {
+        Box::pin(async move {
+            if control.pool_class() != self.peer.class {
+                return Err(RemoteRequestFailure::WrongPoolClass {
+                    expected: control.pool_class(),
+                    actual: self.peer.class,
+                });
+            }
+            self.state
+                .deliver_incoming(
+                    self.peer.addr,
+                    self.peer.node_id.clone(),
+                    Envelope::Control(control),
+                    Some(charge),
+                )
+                .await
+                .map_err(|_| RemoteRequestFailure::ExecutionPoolClosed {
+                    class: self.peer.class,
+                })
+        })
+    }
+
+    fn handle_relay_admission(
+        &self,
+        cancel: bool,
+        request: RelayAdmissionRequest,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<RelayAdmissionHandled, RemoteRequestFailure>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            if self.peer.class != PoolClass::Management {
+                return Err(RemoteRequestFailure::WrongPoolClass {
+                    expected: PoolClass::Management,
+                    actual: self.peer.class,
+                });
+            }
+            let (status, retirement) = if request.sender_epoch != self.peer.process_epoch
+                || request.receiver_epoch != self.state.process_epoch
+            {
+                (RelayAdmissionStatus::Indeterminate, None)
+            } else {
+                request.ack_timing.validate().map_err(|error| {
+                    RemoteRequestFailure::InvalidPayload(format!(
+                        "invalid relay ack timing: {error}"
+                    ))
+                })?;
+                let retention = RelayChannelRetention::captured_by(request.ack_timing);
+                let attempt = self.state.relay_attempt_key(
+                    self.peer.node_id.clone(),
+                    request.sender_epoch,
+                    request.delivery,
+                );
+                let control = if cancel {
+                    let fence = match self
+                        .state
+                        .executor
+                        .reserve(
+                            MemoryClass::Relay,
+                            RelayChannelWatermarks::watermark_charge(),
+                        )
+                        .await
+                    {
+                        Ok(note) => Some(note),
+                        Err(refusal) => {
+                            debug!(
+                                error = %format_args!("{refusal:#}"),
+                                "relay memory cannot take a cancelled position's fence"
+                            );
+                            None
+                        }
+                    };
+                    RelayControl::Cancel { fence }
+                } else {
+                    RelayControl::Status
+                };
+                let answer = self.peer.relay_owner.control(&attempt, retention, control);
+                if answer.shortens_sweep {
+                    self.state.relay_retention_changed.notify_one();
+                }
+                let retirement = if answer.status.is_terminal() {
+                    answer.record.map(|record| RelayRetirement {
+                        record,
+                        status: answer.status.clone(),
+                    })
+                } else {
+                    None
+                };
+                (answer.status, retirement)
+            };
+            let encoded = wire::encode_rkyv_payload(
+                &self.state.executor,
+                MemoryClass::Management,
+                self.state.executor.limits().management_event_bytes.as_u64(),
+                RelayAdmissionResponse {
+                    receiver_epoch: self.state.process_epoch,
+                    status,
+                },
+            )
+            .await
+            .map_err(|error| RemoteRequestFailure::ResponseEncode(error.to_string()))?;
+            let (payload, charge) = encoded.into_parts();
+            drop(charge);
+            Ok(RelayAdmissionHandled {
+                payload,
+                retirement,
+            })
+        })
+    }
+
+    fn finish_relay_retirement(&self, retirement: RelayRetirement) {
+        self.state
+            .retire_relay_record(&retirement.record, retirement.status);
+    }
 }
 
 impl TransportState {
-    /// Sends `message` on the joint stream of its kind to `node` and waits for the answer for as
-    /// long as the peer and that stream live.
-    pub(crate) async fn request_jointly<M: InterconnectRequest>(
+    /// Sends `message` on its lane's joint stream to `node` and waits for the answer for as long
+    /// as the peer and that stream live.
+    pub(crate) async fn request_jointly<M: InterconnectRequest, F: PeerProcessFence>(
         &self,
         node: &ClusterNodeName,
         message: M,
-        unanswered: UnansweredRequests,
+        fence: F,
     ) -> Result<M::Response, Report<RequestError>> {
         let carrier = || LeasedCarrier {
             state: self.clone(),
@@ -560,8 +1007,49 @@ impl TransportState {
             class: M::CLASS,
             subquota: M::SUBQUOTA,
         };
+        self.joint_streams.ask(node, message, fence, carrier).await
+    }
+
+    /// Sends a one-way `ControlEnvelope` on its pool's shared joint stream to `node`.
+    pub(crate) async fn send_control_jointly(
+        &self,
+        node: &ClusterNodeName,
+        control: ControlEnvelope,
+    ) -> Result<(), Report<TransportError>> {
+        let class = control.pool_class();
+        let carrier = || LeasedCarrier {
+            state: self.clone(),
+            peer: node.clone(),
+            class,
+            subquota: RequestSubquota::Shared,
+        };
         self.joint_streams
-            .ask(node, message, unanswered, carrier)
+            .send_control(node, control, carrier)
+            .await
+    }
+
+    /// Sends a relay cancellation or admission status query on its management lane's joint stream
+    /// to `node`.
+    pub(crate) async fn relay_admission_jointly(
+        &self,
+        node: &ClusterNodeName,
+        cancel: bool,
+        delivery: RelayDelivery,
+        timing: nervix_models::RemoteAckTiming,
+    ) -> Result<RelayAdmissionStatus, Report<TransportError>> {
+        let subquota = if cancel {
+            RequestSubquota::Cancellation
+        } else {
+            RequestSubquota::Liveness
+        };
+        let carrier = || LeasedCarrier {
+            state: self.clone(),
+            peer: node.clone(),
+            class: PoolClass::Management,
+            subquota,
+        };
+        self.joint_streams
+            .relay_admission(node, cancel, self.process_epoch, delivery, timing, carrier)
             .await
     }
 
@@ -585,17 +1073,10 @@ impl TransportState {
             respond,
             accepted: None,
         };
+        let class = peer.class;
+        let responder = TransportJointResponder { state: self, peer };
         let answered =
-            answer_joint_requests(&self.executor, peer.class, requests, answers, |request| {
-                self.requests.handle(
-                    &self.executor,
-                    peer.node_id.clone(),
-                    peer.advertised_host.clone(),
-                    peer.process_epoch,
-                    request,
-                )
-            })
-            .await;
+            answer_joint_requests(&self.executor, class, requests, answers, &responder).await;
         match answered {
             // A peer drops the stream once nobody there waits for an answer it still owes.
             Err(error) if error.current_context().is_peer_reset() => Ok(()),

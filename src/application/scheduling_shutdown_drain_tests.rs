@@ -38,6 +38,7 @@ use super::{
     DrainEligibilityReplans, DrainUnmovedUnits, SessionServiceImpl, ShutdownDrainAnswer,
     ShutdownDrainCordon, ShutdownLeaderRequests, ShutdownMoveBudget, ShutdownOwnershipMove,
     ShutdownPhaseOutcome, ShutdownReleaseAnswer, ShutdownReleaseQuorum,
+    domains_elsewhere::units_find_next_owners,
 };
 use crate::{
     application::{domain_lifecycle::DomainAlterError, schedule_planning::SchedulePlanningStale},
@@ -602,6 +603,29 @@ fn a_stopping_node_outside_the_voters_needs_a_quorum_of_staying_voters() {
 
     assert_eq!(two_voters_staying, ShutdownReleaseQuorum::Staying);
     assert_eq!(one_voter_staying, ShutdownReleaseQuorum::Leaving);
+}
+
+/// A saving node waits for a unit of a node that left only while that unit can get another owner.
+#[test]
+fn a_unit_finds_its_next_owner_only_where_a_node_takes_it_and_a_quorum_stays_to_commit_that() {
+    let stopping_node = node_named("node-1");
+    let staying = nodes_named(&["node-3"]);
+
+    let voters = nodes_named(&["node-1", "node-2", "node-3"]);
+    let two_of_three = ShutdownReleaseQuorum::of(&stopping_node, &voters, &staying);
+    assert!(units_find_next_owners(true, two_of_three));
+    assert!(
+        !units_find_next_owners(false, two_of_three),
+        "a cordoned node takes no unit over"
+    );
+
+    let voters = nodes_named(&["node-1", "node-2", "node-3", "node-4", "node-5"]);
+    let two_of_five = ShutdownReleaseQuorum::of(&stopping_node, &voters, &staying);
+    assert!(
+        !units_find_next_owners(true, two_of_five),
+        "nobody commits a move once four of five voters are gone"
+    );
+    assert!(!units_find_next_owners(false, two_of_five));
 }
 
 #[test]

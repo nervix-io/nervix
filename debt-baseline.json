@@ -71,7 +71,7 @@
     "nervix_server::runtime::materialized_state::{impl#5}::bind::branches",
     "nervix_server::runtime::materialized_state::{impl#5}::install_restored::entries",
     "nervix_server::runtime::materialized_state::{impl#7}::rebind_key::entries",
-    "nervix_server::runtime::materialized_state::{impl#7}::remove_key::entries",
+    "nervix_server::runtime::materialized_state::{impl#7}::remove::entries",
     "nervix_server::runtime::materialized_state::{impl#7}::update_last_by_timestamp::entries",
     "nervix_server::runtime::message_error_delivery::MessageErrorRouteTask::pending",
     "nervix_server::runtime::message_error_delivery::{impl#3}::flush_all::keys",
@@ -172,6 +172,7 @@
     "nervix_server::runtime::branch_runtime::{impl#4}::flush_all::keys": "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_all::keys",
     "nervix_server::runtime::branch_runtime::{impl#4}::flush_due::keys": "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_due::keys",
     "nervix_server::runtime::materialized_state::ReplicatedMaterializedRelayState::entries": "nervix_server::runtime::materialized_state::MaterializedPublications::entries",
+    "nervix_server::runtime::materialized_state::{impl#7}::remove_key::entries": "nervix_server::runtime::materialized_state::{impl#7}::remove::entries",
     "nervix_server::runtime::processor_branch_task::run_processor_node_runtime::instances": "nervix_server::runtime::processor_branch_task::node_runtime::run_processor_node_runtime::instances"
   },
   "timer_expectation_renames": {

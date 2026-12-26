@@ -1,0 +1,56 @@
+BEGIN;
+
+CREATE SCHEMA moved_order_event (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64
+);
+
+CREATE WIRE JSON SCHEMA moved_order_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER
+);
+
+CREATE WIRE JSON CODEC moved_order_codec
+  FROM WIRE SCHEMA moved_order_wire
+  TO SCHEMA moved_order_event;
+
+CREATE SCHEMA moved_order_key (
+  branch_name STRING
+);
+
+CREATE PARAMETRIZER moved_order_branch SCHEMA moved_order_key TTL 10m MAX BRANCHES 1024 EVICT LRU;
+
+CREATE RELAY moved_orders SCHEMA moved_order_event PARAMETRIZED BY moved_order_branch CAPACITY 1;
+
+CREATE KAFKA CLIENT moved_order_kafka
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+
+CREATE KAFKA TOPIC INGESTOR moved_order_ingestor
+  FROM moved_order_kafka TOPIC 'chaos_moved_order_input' OFFSET BY CONSUMER GROUP 'chaos_moved_order' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING moved_order_codec
+  TO moved_orders
+    INHERIT ALL
+    PARAMETRIZED BY moved_order_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE HTTP CLIENT moved_order_target
+  MAX REQUESTS 1
+  CONFIG {
+    'endpoint' = 'http://moved-relay-order-target:8080',
+    'timeout_ms' = '120000'
+  };
+
+CREATE HTTP REQUEST EMITTER moved_order_emitter
+  FROM moved_orders
+  ATTACHED
+  TO moved_order_target METHOD 'POST' PATH '/events' HEADERS { 'content-type' = 'application/json' } ON RESPONSE 2xx OK ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE ANY REFUSED
+    MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+    ENCODE USING moved_order_codec
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

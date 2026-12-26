@@ -129,11 +129,12 @@ CREATE PROMETHEUS ENDPOINT order_metrics ON telemetry PATH '/metrics';
 
 Every live node that runs the domain serves the address. `GET` succeeds with `200` and the
 Prometheus text media type `text/plain; version=0.0.4; charset=utf-8`. An endpoint with no
-registered measurements serves an empty body. `PROMETHEUS EXPOSITION EMITTER`s publish `COUNTER`
-and `GAUGE` families onto the endpoint on the node that owns the emitter; other live nodes serve
-an empty exposition for that emitter. Every exposed series carries Nervix's `domain` and `emitter`
-labels alongside any user-declared `LABELS`, and two emitters in one domain may share a metric
-family name when their kind, `HELP`, and label names agree. The node's own `nervix_*` metrics are
+registered measurements serves an empty body. `PROMETHEUS EXPOSITION EMITTER`s publish `COUNTER`,
+`GAUGE`, and `HISTOGRAM` families onto the endpoint on the node that owns the emitter; other live
+nodes serve an empty exposition for that emitter. Every exposed series carries Nervix's `domain`
+and `emitter` labels alongside any user-declared `LABELS`, and two emitters in one domain may share
+a metric family name when their kind, `HELP`, label names, and (for histograms) bucket upper bounds
+agree. The node's own `nervix_*` metrics are
 served by its observability listener at `/metrics`. A VHOST configured for TLS uses the HTTPS
 listener. Other methods receive `405`. A withdrawn route returns `404` once the node has installed
 its route table.
@@ -153,6 +154,9 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_delivery_latency_seconds`: histogram of delivery latency between graph nodes
 - `nervix_relay_buffer_len`: histogram of runtime relay buffer occupancy in queued batches
 - `nervix_branches`: live branches with at least one runtime part on the physical node
+- `nervix_entrypoint_branches`: branches currently retained by each parametrized ingestor or
+  reingestor route on the physical node, labelled by `domain`, `target_kind`, `target`,
+  `physical_node_id`, `relay`, `partition`, and `instance`
 - `nervix_branch_evictions_total`: total branches evicted on the physical node, split by
   `reason="lru"` or `reason="ttl"`
 - `nervix_message_errors_total{domain,node_kind,node,class,operation}`: total message errors each
@@ -476,9 +480,10 @@ or `bulk` — and the execution class on admission series — `management`, `com
 `state_read`, `state_read_cache`, `bulk_window`, `restore_metadata` and `credentials` for memory.
 `semaphore` names a CPU semaphore: `data_path`, `password` or `control`. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
-On transport series, `operation` is the reserved request subquota: `shared`, `append`, `resource`, `snapshot`,
-`discovery`, `liveness`, `progress`, `admission`, `cancellation`, `acknowledgements`,
-`state_claim`, `branch_claim`, `branch_publication` or `branch_table`.
+On transport series, `operation` is the reserved request subquota: `shared`, `append`, `transfer`,
+`snapshot`, `consensus`, `discovery`, `liveness`, `progress`, `drain`, `admission`,
+`cancellation`, `acknowledgements`, `state_claim`, `state_forget`, `branch_claim`,
+`branch_publication` or `branch_table`.
 
 Transport pools:
 
@@ -1259,6 +1264,14 @@ Prometheus exposes branch lifecycle state without a branch-key label:
 - `nervix_branches{domain,parametrizer,physical_node_id}` is a gauge of live branch
   keys owned by parametrizer partitions on that physical node. Entry points, processors and
   generators do not add another count for the same key.
+- `nervix_entrypoint_branches{domain,target_kind,target,physical_node_id,relay,partition,instance}`
+  is a gauge of branches currently retained by each parametrized ingestor or reingestor route on
+  that physical node (`partition` and `instance` are empty strings when the execution unit does not
+  carry them). The same count appears under `entrypoint_branches:` in `DESCRIBE INGESTOR` and
+  `DESCRIBE REINGESTOR` as
+  `nervix_entrypoint_branches relay=<relay>[ partition=<p>| instance=<i>] retained_branches=<n>`.
+  It carries no branch-key label and drops back to `0` as the parametrizer's partitions retire
+  branches, with the series removed when the route stops.
 - `nervix_branch_evictions_total{domain,parametrizer,physical_node_id,reason}` counts each concrete key
   once when its parametrizer partition decides to evict it, even if multiple local graph nodes
   hold the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction of a branch

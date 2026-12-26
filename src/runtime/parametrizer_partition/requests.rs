@@ -358,20 +358,24 @@ impl Runtime {
         let total = u64::try_from(view.branches.len())
             .map_err(|_| RemoteOperationFailure::rejected(subject_failure(subject)))?;
         // Derive the page budget from the configured command limit. The other half leaves room
-        // for the enclosing interconnect response and its accounting. Encoded keys vary in
-        // length, so measure the actual page and shrink it below.
+        // for the enclosing interconnect response and its accounting. Bound the initial slice by
+        // each key's byte length so large-key tables encode only one page instead of repeatedly
+        // serializing the entire remaining table while halving.
         let limit = PoolClass::Commands.payload_limit(&dispatcher.executor) / 2;
         let max_entries = usize::try_from(limit).unwrap_or(usize::MAX)
             / std::mem::size_of::<BranchTableEntryWire>();
-        let mut count = (view.branches.len() - start).min(max_entries.max(1));
+        let mut entries = view.wire_entries_within_budget(
+            start,
+            (view.branches.len() - start).min(max_entries.max(1)),
+            limit,
+        );
         loop {
-            let answer = BranchOwnershipAnswer::Table {
-                version: view.version,
-                total,
-                entries: view.wire_entries(start, count),
-            };
             let response = BranchOwnershipResponse {
-                result: Ok(answer.clone()),
+                result: Ok(BranchOwnershipAnswer::Table {
+                    version: view.version,
+                    total,
+                    entries,
+                }),
             };
             let size = rkyv::to_bytes::<rkyv::rancor::Error>(&response)
                 .map_err(|error| {
@@ -381,16 +385,26 @@ impl Runtime {
                     )
                 })?
                 .len();
+            let Ok(answer) = response.result else {
+                unreachable!("the response above was constructed with Ok(Table)");
+            };
             if u64::try_from(size).is_ok_and(|size| size <= limit) {
                 return Ok(answer);
             }
-            if count <= 1 {
+            let BranchOwnershipAnswer::Table {
+                entries: mut kept, ..
+            } = answer
+            else {
+                unreachable!("the response above was constructed with Table");
+            };
+            if kept.len() <= 1 {
                 return Err(RemoteOperationFailure::failed(
                     subject_failure(subject),
                     "one branch table entry exceeds the command payload limit",
                 ));
             }
-            count /= 2;
+            kept.truncate(kept.len() / 2);
+            entries = kept;
         }
     }
 }

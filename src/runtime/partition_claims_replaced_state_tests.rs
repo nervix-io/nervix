@@ -208,9 +208,10 @@ impl FetchEnd {
     }
 }
 
-/// Once a WASM state reset replaced the guest state a holder released, the holder's node refuses
-/// it, whether the claimant runs on that node too or asks for it over the interconnect. A claim
-/// step tells this refusal from the lack of a revision, which no later answer brings.
+/// Once a WASM state reset replaced the guest state a holder released, or the released revision is
+/// no longer held, the holder's node refuses it as gone, whether the claimant runs on that node too
+/// or asks for it over the interconnect. A claim step tells these precondition refusals from a real
+/// integrity failure, which no later answer fixes.
 #[nervix_primitives::test]
 async fn a_fetch_of_replaced_guest_state_says_that_the_state_is_gone() {
     let directory = tempfile::tempdir().expect("the state directory opens");
@@ -298,8 +299,12 @@ async fn a_fetch_of_replaced_guest_state_says_that_the_state_is_gone() {
         .expect("the released state reads")
         .expect("the released state was stored above");
     let described = envelope_of(stored.metadata);
-    let never_held = StateSnapshotEnvelope {
+    let missing_revision = StateSnapshotEnvelope {
         lsm: 9,
+        ..described.clone()
+    };
+    let wrong_digest = StateSnapshotEnvelope {
+        digest: [described.digest[0].wrapping_add(1); 32],
         ..described.clone()
     };
     let fetch_on_the_holders_node = async |descriptor: &StateSnapshotEnvelope| {
@@ -317,7 +322,8 @@ async fn a_fetch_of_replaced_guest_state_says_that_the_state_is_gone() {
 
     for (descriptor, expected) in [
         (&described, FetchEnd::Received),
-        (&never_held, FetchEnd::Failed),
+        (&missing_revision, FetchEnd::Gone),
+        (&wrong_digest, FetchEnd::Failed),
     ] {
         assert_eq!(fetch_on_the_holders_node(descriptor).await, expected);
         assert_eq!(fetch_over_the_interconnect(descriptor).await, expected);

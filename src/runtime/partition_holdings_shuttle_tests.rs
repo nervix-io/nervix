@@ -33,8 +33,8 @@ use nervix_primitives::sync::{
 use nervix_recovery::NoReceiver as _;
 
 use super::{
-    ClaimStepTurn, HolderStart, HolderStep, MisplacedKeys, PartitionHoldingsRegistry,
-    ProcessorHolder, ProcessorNodeCommand, UnitHoldings,
+    AskedProcessor, ClaimStepTurn, HolderStart, HolderStep, MisplacedKeys,
+    PartitionHoldingsRegistry, ProcessorNodeCommand, UnitHoldings,
 };
 use crate::runtime::relay_interaction::RELAY_INTERACTION_COMMAND_CAPACITY;
 
@@ -248,7 +248,7 @@ fn a_command_waiting_behind_two_claimants_at_most() {
 
         let mut claimants = Vec::with_capacity(CLAIMANTS);
         for _ in 0..CLAIMANTS {
-            let holder = ProcessorHolder {
+            let holder = AskedProcessor {
                 commands: commands.clone(),
                 claim_turn: claim_turn.clone(),
             };

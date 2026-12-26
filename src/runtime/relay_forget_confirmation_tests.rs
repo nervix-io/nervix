@@ -435,7 +435,11 @@ async fn a_forget_that_comes_during_a_save_waits_for_the_one_after_it() {
 async fn a_row_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_longer() {
     let node = StoringNode::new(single_worker_executor());
     let [given_away, kept] = ["given_away", "kept"].map(inherited_tenant);
-    let prepared = prepare_inherited_holder(&node.runtime, &[&given_away, &kept], &[&kept]).await;
+    let held = [
+        ("given_away", FormerBranch::TakenOver),
+        ("kept", FormerBranch::Kept),
+    ];
+    let prepared = prepare_inherited_holder(&node.runtime, &held).await;
     let holder = StoredHolder::run(node, prepared).await;
     let relay = holder.relay();
     let hooks = &holder.runtime.inner.fault_injection;
@@ -580,15 +584,19 @@ async fn a_holder_frozen_by_a_planned_move_forgets_no_row_until_the_move_is_give
     assert_eq!(holder.held(), 1);
 }
 
-/// A forget can come so late that an older record has brought the row back to its holder, which then
-/// keeps it. The node has stored only the row that was taken over, though, and a crash would bring
-/// that one back. So this forget is confirmed like any other, once the node has stored the rows the
-/// holder has now.
+/// A forget can come so late that the claimant's branch has ended by then, and an older record has
+/// brought the row back to its holder, which then keeps it. The node has stored only the row that was
+/// taken over, though, and a crash would bring that one back. So this forget is confirmed like any
+/// other, once the node has stored the rows the holder has now.
 #[nervix_primitives::test]
 async fn a_forget_that_leaves_a_row_brought_back_is_confirmed_once_that_row_is_stored() {
     let node = StoringNode::new(single_worker_executor());
     let renewed = inherited_tenant("renewed");
-    let prepared = prepare_inherited_holder(&node.runtime, &[&renewed], &[&renewed]).await;
+    let prepared = prepare_inherited_holder(
+        &node.runtime,
+        &[("renewed", FormerBranch::EndedAndBegunAnew)],
+    )
+    .await;
     let holder = StoredHolder::run(node, prepared).await;
     let relay = holder.relay();
     let hooks = &holder.runtime.inner.fault_injection;

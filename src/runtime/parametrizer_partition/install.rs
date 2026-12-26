@@ -258,6 +258,7 @@ impl Runtime {
         self.inner
             .parametrizer_partitions
             .insert(partition_key(&service.subject), service.clone());
+        service.parametrizer_changes.announce_rescan();
         self.announce_partition_services();
     }
 
@@ -275,6 +276,7 @@ impl Runtime {
         key: &DomainNodeUnitRef,
     ) -> Option<Arc<ParametrizerPartitionService>> {
         let (_, service) = self.inner.parametrizer_partitions.remove(key)?;
+        service.parametrizer_changes.announce_rescan();
         self.announce_partition_services();
         Some(service)
     }
@@ -471,6 +473,10 @@ impl Runtime {
                 existing.clone(),
             );
         }
+        let changes = self.parametrizer_branch_changes(
+            &partition.subject.domain,
+            &partition.subject.parametrizer,
+        );
         let service = ParametrizerPartitionService::new(
             partition.subject.clone(),
             owner,
@@ -479,6 +485,7 @@ impl Runtime {
             partition.order.clone(),
             self.next_branch_place_request(),
             OwnershipHandoffFreezeState::of_unit(self, service_key),
+            changes,
         );
         self.install_partition_service(&service);
         if runs_here {
@@ -686,9 +693,6 @@ impl Runtime {
                 break;
             }
         }
-        // A replica that declined the next owner's offers before it knew that owner can take them
-        // now.
-        self.say_ready_where_declined();
         outcome
     }
 
