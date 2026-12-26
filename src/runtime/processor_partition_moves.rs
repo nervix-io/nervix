@@ -969,15 +969,15 @@ impl ProcessorPartitionMoves {
                         nervix_primitives::expect_lint!(
                             nervix::lifecycle_call,
                             "a claim moves one key's state between units once per key and epoch",
-                            runtime.claim_processor_key(
-                                &subject,
-                                &transition,
+                            runtime.claim_processor_key(ProcessorKeyClaim {
+                                subject: &subject,
+                                transition: &transition,
                                 state,
-                                &key,
+                                key: &key,
                                 time,
                                 own,
-                                &ended,
-                            )
+                                ended: &ended,
+                            })
                         )
                     }
                 )
@@ -2633,6 +2633,17 @@ async fn forget_branch(
     .await;
 }
 
+/// One processor key claim that [`Runtime::claim_processor_key`] runs.
+struct ProcessorKeyClaim<'a> {
+    subject: &'a PartitionClaimSubject,
+    transition: &'a UnitPartitionTransition,
+    state: RuntimeStateKind,
+    key: &'a BranchKey,
+    time: PartitionReleaseTime,
+    own: OwnCopy,
+    ended: &'a CancellationToken,
+}
+
 impl Runtime {
     /// Claims `key` for the claimant `subject` names, whose unit executes in `transition`: asks its
     /// holder to release it at `time`, fetches each released checkpoint over the bulk pool and
@@ -2655,14 +2666,17 @@ impl Runtime {
     )]
     async fn claim_processor_key(
         &self,
-        subject: &PartitionClaimSubject,
-        transition: &UnitPartitionTransition,
-        state: RuntimeStateKind,
-        key: &BranchKey,
-        time: PartitionReleaseTime,
-        own: OwnCopy,
-        ended: &CancellationToken,
+        claim: ProcessorKeyClaim<'_>,
     ) -> error_stack::Result<ClaimedKey, PartitionClaimError> {
+        let ProcessorKeyClaim {
+            subject,
+            transition,
+            state,
+            key,
+            time,
+            mut own,
+            ended,
+        } = claim;
         let (released, start) = match self.request_partition_release(subject, key, time).await? {
             PartitionClaimOutcome::NotHeld => return Ok(ClaimedKey::Absent),
             PartitionClaimOutcome::Released {
@@ -2695,7 +2709,6 @@ impl Runtime {
             .pause_processor_partition_install_if_armed(&subject.domain, &subject.entity)
             .await;
         let branch = Some(key.clone());
-        let mut own = own;
         let mut claimed_copy = None;
         let mut fetched = None;
         for checkpoint in released.checkpoints {
