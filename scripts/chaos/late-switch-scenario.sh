@@ -12,22 +12,22 @@
 #
 # To make the late server switch to epoch 2 well after the leader has built epoch 2 and after the
 # late server's entity hold has expired:
-# 1. NODE_UNAVAILABILITY_TIMEOUT is raised to 60 s (so interconnect probes tolerate a 4 s delay)
-#    and ENTITY_GATE_DEADLINE is set to 12 s.
+# 1. NODE_UNAVAILABILITY_TIMEOUT is raised to 60 s (so interconnect probes tolerate a 7 s delay)
+#    and ENTITY_GATE_DEADLINE is set to 16 s.
 # 2. Packets from the broker toward the fast server (where late_out runs) are dropped, and one
 #    warmup payment is posted so late_out holds one publish on the wire.
 # 3. ALTER PARAMETRIZER by_late_customer SET PARTITIONS 8 begins. Because the interconnect between
-#    all three nodes is fast, every node enters its 12 s entity hold immediately and the late
+#    all three nodes is fast, every node enters its 16 s entity hold immediately and the late
 #    server's phases drain at once, while the fast server's emitter phase waits for the broker.
-# 4. While the entity gate waits on the fast server's emitter, egress from the leader and fast
-#    server toward the late server is delayed by 4 s and late-switch-load begins streaming
+# 4. While the entity gate waits on the fast server's emitter, egress from the leader toward the
+#    late server is delayed by 7 s, the broker link heals right away (4 s into the hold) so the
+#    warmup publish finishes well before the 16 s deadline, and late-switch-load begins streaming
 #    brand-new customers to the late server (buffered in ON QUIESCE BUFFER).
-# 5. Four seconds before the 12 s entity-gate deadline, the broker link heals. The fast server
-#    finishes publishing, the leader commits and immediately installs epoch 2's partition owners,
-#    the late server's 12 s entity hold expires while the committed revision is still in transit
-#    over the 4 s link, and the buffered first payments reach the late server's old-epoch path
+# 5. The leader commits and immediately installs epoch 2's partition owners, while the committed
+#    revision needs two 7 s trips to reach the late server; the late server's 16 s entity hold
+#    expires first, so the buffered and live first payments reach the late server's old-epoch path
 #    while the leader already holds epoch 2's owners.
-# 6. Once the 4 s link heals and fresh post-switch customers take new lifetimes on epoch 2, the
+# 6. Once the 7 s link heals and fresh post-switch customers take new lifetimes on epoch 2, the
 #    first wave stops and settles, and every accepted customer's payment is posted a second time
 #    with a new event_id and the same branch_name and sequence.
 #
@@ -52,13 +52,13 @@ late_switch_output_topic=chaos_late_output
 late_switch_target_partitions=8
 late_switch_records=30000
 late_switch_unavailability_timeout=60s
-late_switch_entity_gate_deadline=12s
-late_switch_entity_gate_deadline_ms=12000
+late_switch_entity_gate_deadline=16s
+late_switch_entity_gate_deadline_ms=16000
 late_switch_default_unavailability_timeout=10s
 late_switch_default_entity_gate_deadline=30s
-late_switch_to_late_delay_ms=5000
+late_switch_to_late_delay_ms=7000
 late_switch_link_lifetime=180
-late_switch_broker_heal_after_hold_ms=2800
+late_switch_broker_heal_after_hold_ms=4000
 late_switch_post_switch_seconds=3
 late_switch_statement_bound=120
 late_switch_end_bound=120
@@ -146,7 +146,7 @@ late_switch_slow_to_late() {
     late_addr="$(node_address "${late_switch_late_host}")"
     node_fault_netem_start "${case_dir}" "${run_id}-late-from-${late_switch_leader_host}" \
         "${late_switch_leader_host}" node "${late_addr}" "${late_switch_link_lifetime}" \
-        "delay 5(\.0)?s" \
+        "delay 7(\.0)?s" \
         delay --time "${late_switch_to_late_delay_ms}" --jitter 0 --correlation 0
 }
 
@@ -359,17 +359,12 @@ run_late_switch() {
         || late_switch_fail injection "${late_switch_late_node} did not enter entity hold"
     hold_entered_ms="$(epoch_ms)"
 
-    # Now that the late server already entered its 12 s entity hold at 0 ms delay and its local
-    # phases drained, install the 4 s delay toward the late server and start streaming new customers.
+    # Now that the late server already entered its 16 s entity hold at 0 ms delay and its local
+    # phases drained, install the 7 s delay toward the late server, then immediately heal the
+    # broker gate (before starting late-switch-load) so the warmup publish finishes well before the
+    # 16 s deadline while the committed revision takes two 7 s trips to reach the late server.
     late_switch_slow_to_late "${case_dir}"
-    failure_category=controller
-    CHAOS_ENDPOINT_TARGETS="${late_switch_late_host}:8080" compose up --detach --no-deps late-switch-load \
-        || late_switch_fail controller 'the late-switch client could not be started'
 
-    # Heal the broker gate shortly after the late-link delay is in place so the warmup publish
-    # finishes quickly, CheckDrain confirms node-2 across the 5 s link well before the 12 s
-    # deadline, and the leader commits and installs epoch 2 while the committed revision is delayed
-    # past the late server's 12 s hold expiry.
     local heal_at_ms=$((hold_entered_ms + late_switch_broker_heal_after_hold_ms))
     local now_ms
     now_ms="$(epoch_ms)"
@@ -381,8 +376,12 @@ run_late_switch() {
     phase 'late switch: heal broker gate and wait for late switch'
     node_fault_netem_heal "${case_dir}" "${broker_gate}" broker
 
-    # Wait until past the 12 s hold expiry + 4 s link delay so the late server leaves its hold on
-    # epoch 1 before receiving the committed revision, then heal the 4 s delay.
+    failure_category=controller
+    CHAOS_ENDPOINT_TARGETS="${late_switch_late_host}:8080" compose up --detach --no-deps late-switch-load \
+        || late_switch_fail controller 'the late-switch client could not be started'
+
+    # Wait until past the 16 s hold expiry + 7 s link delay so the late server leaves its hold on
+    # epoch 1 before receiving the committed revision, then heal the 7 s delay.
     local release_at_ms=$((hold_entered_ms + late_switch_entity_gate_deadline_ms + late_switch_to_late_delay_ms + 1000))
     now_ms="$(epoch_ms)"
     if ((release_at_ms > now_ms)); then

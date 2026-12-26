@@ -5632,15 +5632,16 @@ server that switches to a new partition count after the partition owner has alre
 **The run.** On a three-node cluster, `by_late_customer` (4 partitions) is placed on the leader
 (`node-1`), `late_payments`, `late_dedup`, and `late_unique` on `late` (`node-2`), and the Kafka
 emitter `late_out` on `fast` (`node-3`). With `NODE_UNAVAILABILITY_TIMEOUT` at 60 s and
-`ENTITY_GATE_DEADLINE` at 12 s:
+`ENTITY_GATE_DEADLINE` at 16 s:
 
 1. A warmup payment is held at `broker -> fast` (`loss 100%`) so `ALTER PARAMETRIZER
-   by_late_customer SET PARTITIONS 8` engages the 12 s entity hold on all three nodes at 0 ms delay
+   by_late_customer SET PARTITIONS 8` engages the 16 s entity hold on all three nodes at 0 ms delay
    and waits for `late_out`'s drain.
-2. Once `late` enters the hold, 5 s `netem` delay is installed on `leader -> late` (keeping `fast ->
-   late` un-delayed) and `late-switch-load` begins posting new customers to `late`'s HTTP endpoint.
-3. The broker fault heals 2.8 s into the hold. `leader` and `fast` commit and switch to 8
-   partitions; `late`'s 12 s hold expires before `late` receives the committed revision, so new
+2. Once `late` enters the hold, 7 s `netem` delay is installed on `leader -> late` (keeping `fast ->
+   late` un-delayed), the broker fault heals right away (4 s into the hold), and `late-switch-load`
+   begins posting new customers to `late`'s HTTP endpoint.
+3. `leader` and `fast` commit and switch to 8 partitions well before the 16 s deadline, while the
+   committed revision needs two 7 s trips to reach `late`; `late`'s 16 s hold expires first, so new
    customers hit `late` while `late` still runs epoch 1 and `leader` already runs epoch 2.
 4. Once `late` switches and the first wave settles, `late-switch-repeat` posts every accepted
    customer a second time with the same sequence.
