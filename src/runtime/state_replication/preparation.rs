@@ -137,9 +137,8 @@ impl Runtime {
         // acquired the slot first either observes that fence or is removed by the discard.
         if *self.inner.rejected_forced_recovery_round.borrow() >= forced_recovery_round_order(round)
         {
-            return Err(OwnershipHandoffError::participant(
-                "the forced recovery preparation round has ended",
-            ));
+            return Err(Report::new(OwnershipHandoffError::BudgetPassed)
+                .attach_printable("the forced recovery preparation round has ended"));
         }
         let written = encoded
             .map(|(store, encoded)| {
@@ -237,11 +236,15 @@ impl Runtime {
         if synchronize && let Some(store) = store {
             store.synchronize_forced_recovery()?;
         }
+        if let Some(store) = store {
+            store.discard_forced_recovery_acknowledgement_hold(request)?;
+        }
+        self.inner.replica_acknowledgement_gates.discard(request);
         Ok(())
     }
 }
 
-fn forced_recovery_round_order(round: &ForcedOwnershipRecoveryRound) -> (u64, u64) {
+pub(super) fn forced_recovery_round_order(round: &ForcedOwnershipRecoveryRound) -> (u64, u64) {
     (round.leader_term, round.coordination.sequence())
 }
 

@@ -242,6 +242,36 @@ fn bolero_runtime_state_identity_records_round_trip() {
                 assert_eq!(entry, expected_entry);
             }
 
+            let request = nervix_interconnect::PrepareForcedOwnershipRecoveryRequest {
+                round: nervix_interconnect::ForcedOwnershipRecoveryRound {
+                    leader_term: arbitrary.entropy().any_u64(),
+                    coordination: transition.coordination.clone(),
+                },
+                recovery_budget: nervix_models::ClusterParameterDuration::try_from(
+                    nervix_models::ClusterParameterValues::default().forced_recovery_budget(),
+                )
+                .assured("the default recovery budget fits the wire value"),
+                operation_id: transition.operation_id.clone(),
+                source: transition.source.clone(),
+                destination: transition.destination.clone(),
+                destination_incarnation: transition.destination_incarnation,
+                domain: transition.entity.domain.clone(),
+                entity: transition.entity.node.clone(),
+                unit: transition.unit,
+                base_schedule_fingerprint: transition.base_schedule_fingerprint,
+                target_schedule_fingerprint: transition.target_schedule_fingerprint,
+            };
+            let source_lineage = CheckpointLineage::new(arbitrary.entropy().any_u64());
+            let encoded = RuntimeStateStore::encode_forced_recovery_acknowledgement_hold(
+                &request,
+                source_lineage,
+            )
+            .assured("a bounded confirmation hold encodes");
+            let stored = RuntimeStateStore::decode_forced_recovery_acknowledgement_hold(&encoded)
+                .assured("a confirmation hold decodes from its own encoding");
+            assert_eq!(stored.request, request);
+            assert_eq!(stored.source_lineage, source_lineage);
+
             let encoded = RuntimeStateStore::encode_forced_recovery_completion(&forced)
                 .assured("a forced-recovery completion encodes");
             let completed = RuntimeStateStore::decode_forced_recovery_completion(&encoded)
@@ -265,9 +295,9 @@ fn bolero_runtime_state_identity_records_round_trip() {
         });
 }
 
-/// Arbitrary bytes read as a stored handoff preparation, forced-recovery preparation or
-/// completion either fail with the store's typed decode failure, or restore a record whose
-/// placements convert back to typed placements and which stores back unchanged.
+/// Arbitrary bytes read as a stored handoff preparation, forced-recovery preparation, confirmation hold
+/// or completion either fail with the store's typed decode failure, or restore a record that
+/// encodes again without losing its identity or saved-copy references.
 #[test]
 fn bolero_malformed_runtime_state_identity_records_fail_typed() {
     bolero::check!()
@@ -282,6 +312,9 @@ fn bolero_malformed_runtime_state_identity_records_fail_typed() {
             });
             crate::archive_allocation_tests::assert_decode_frees_allocations(|| {
                 RuntimeStateStore::decode_forced_recovery_completion(bytes)
+            });
+            crate::archive_allocation_tests::assert_decode_frees_allocations(|| {
+                RuntimeStateStore::decode_forced_recovery_acknowledgement_hold(bytes)
             });
             let is_decode_failure = |report: &Report<RuntimePersistenceError>| {
                 matches!(
@@ -336,6 +369,21 @@ fn bolero_malformed_runtime_state_identity_records_fail_typed() {
             }
             if let Err(report) = RuntimeStateStore::decode_forced_recovery_completion(bytes) {
                 assert!(is_decode_failure(&report), "{report:?}");
+            }
+            match RuntimeStateStore::decode_forced_recovery_acknowledgement_hold(bytes) {
+                Ok(stored) => {
+                    let encoded = RuntimeStateStore::encode_forced_recovery_acknowledgement_hold(
+                        &stored.request,
+                        stored.source_lineage,
+                    )
+                    .assured("a decoded confirmation hold encodes again");
+                    let again =
+                        RuntimeStateStore::decode_forced_recovery_acknowledgement_hold(&encoded)
+                            .assured("a re-encoded confirmation hold decodes");
+                    assert_eq!(again.request, stored.request);
+                    assert_eq!(again.source_lineage, stored.source_lineage);
+                }
+                Err(report) => assert!(is_decode_failure(&report), "{report:?}"),
             }
         });
 }
