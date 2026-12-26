@@ -768,11 +768,11 @@ mismatch, an AVRO array nested to another depth than the internal `ARRAY` and `V
 on bytes the format carries natively. A rule whose field's innermost elements are not
 of the rule's type is the registry's `InvalidModel` refusal of the codec.
 
-A `DECIMAL`, alone or as a list element, is refused by the boundary that cannot carry it, under an
-error of its own that names the field: `RegistryError::CodecDecimalField` for any codec before its
-wire fields are compared, `WasmDecimalField` for the input and output schemas of a WASM processor,
-and `UdfDecimalArgument` and `UdfDecimalReturn` for a UDF. A store's refusal is its declared
-`RejectedType`, and an expression's is the VM's compile error.
+A codec unable to carry a `DECIMAL` reports `RegistryError::CodecDecimalField` with the field's
+name. A store's refusal is its declared `RejectedType`, and an expression's is the VM's compile
+error. When a WASM guest generates an oversized decimal value, the output route's
+`ON VALIDATION ERROR` arms receive the row and the name of the field. A Roto decimal operation
+that overflows reports a row error with code `overflow`.
 
 Codec compilation, decoding and encoding return `CodecError` reports. The codec context names the
 codec, and the field when one is at fault, and the typed reason stays beneath it: a
@@ -3288,27 +3288,30 @@ with `BulkReceiveWindowUnbacked`, which carries the window and the budget as num
 
 The interconnect validates and bounds the wire request before its operation handler runs. A delivery
 correlation that has no free position reports `CorrelationCapacity`; an exhausted generation reports
-`CorrelationIdentityExhausted`. Record storage the sender's relay budget has no room for waits for
-room before the delivery's body is encoded, because that lack of room is temporary, and reports
-`CorrelationMemory`, with the budget's typed `AdmissionError` beneath it, only when it is larger
-than the whole budget or still without room when the delivery's five-minute bound has passed. A
-receiver that cannot issue a relay grant answers with a typed `RelayGrantRefusal`, never an HTTP
-status, and the sender decides from the refusal's class, a method of the refusal, without reading
-any text. A grant request waits for the relay memory its reading, decoding and operation need, as
-one charge taken while the grant holds nothing of the budget, for as long as its sender declared it
-may be held: half the delivery's dispatch timeout. A grant still without room when that wait ends
-is answered with the memory refusal, a capacity refusal the delivery is held back on, and so is a
-budget closed because the node stops. A delivery larger than the whole relay budget is answered with
-the receive bound its sender cuts the batch to, and with the memory refusal only when its batch is
-too small to cut. The sender's transport reports the refusal as
-`TransportError::RelayGrantRefused`. A capacity refusal is temporary: the delivery is held back, the
-refusal counts as the receiver's progress, and the sender asks for the grant again. A permanent
-refusal fails the delivery at once with `RemoteDispatchError::GrantRefused`, which names the target
-and the refusal and keeps the transport report beneath it. A delivery still held when its bound
-passes fails with `AdmissionTotalTimeout`, with the last capacity refusal beneath it. These refusals
-judge no payload and preserve ingestor retry
-ownership. Ending a registered delivery before admission or shutting its owner down resolves its
-held shares negatively once. Stale generations and registrar runs are ordinary unmatched reports
+`CorrelationIdentityExhausted`. A delivery the sender's relay budget has no room for waits for room
+before its body is encoded, or sends fewer of its rows first, because that lack of room is
+temporary. It reports `AdmissionTotalTimeout`, with the budget's typed `AdmissionError` beneath it,
+once its five-minute bound has passed. A batch that takes more than the whole budget is not refused
+either: it goes in parts that fit. When the parts that are out get no answer for as long as that
+bound, the rows after them report `PartsUnanswered`, naming a node that owes answers and the bound.
+`CorrelationMemory`, with the `AdmissionError` beneath it as well, is left for a budget that closed
+because the node stops. A receiver that cannot issue a relay grant answers with a typed
+`RelayGrantRefusal`, never an HTTP status, and the sender decides from the refusal's class, a method
+of the refusal, without reading any text. A grant request waits for
+the relay memory its reading, decoding and operation need, as one charge taken while the grant holds
+nothing of the budget, for as long as its sender declared it may be held: half the delivery's
+dispatch timeout. A grant still without room when that wait ends is answered with the memory
+refusal, a capacity refusal the delivery is held back on, and so is a budget closed because the node
+stops. A delivery with more rows than the receiver's relay budget has room for is refused with
+`RowDescriptions` before it waits, and its sender goes on with fewer rows at a time. The sender's
+transport reports the refusal as `TransportError::RelayGrantRefused`. A capacity refusal is
+temporary: the delivery is held back, the refusal counts as the receiver's progress, and the sender
+asks for the grant again. A permanent refusal fails the delivery at once with
+`RemoteDispatchError::GrantRefused`, which names the target and the refusal and keeps the transport
+report beneath it. A delivery still held when its bound passes fails with `AdmissionTotalTimeout`,
+with the last capacity refusal beneath it. These refusals judge no payload and preserve ingestor
+retry ownership. Ending a registered delivery before admission or shutting its owner down resolves
+its held shares negatively once. Stale generations and registrar runs are ordinary unmatched reports
 logged at `debug`, and never resolve current work.
 
 A transport error describes connection, admission, framing, deadline, or delivery failure. A remote
@@ -3449,9 +3452,10 @@ that ends its decode job, and the decoder reports it as `ArrowBodyError::Decode`
 as work the node could not execute: decoding the same body again would panic again. On the
 encoding side, a writer whose output outgrows its carriage's limit before the body is complete is
 `ArrowBodyError::EncodedPastLimit`, carrying the bytes it reached and the limit, with Arrow's
-writer error beneath; any other writer failure stays `ArrowBodyError::Encode`. A processor state
-page owner decides on that variant alone to carry the rows in smaller bodies, and refuses a single
-row past the limit as `reply_too_large`. A decoded
+writer error beneath; any other writer failure stays `ArrowBodyError::Encode`. Two owners decide on
+that variant alone to carry the rows in smaller bodies. A processor state page refuses a single row
+past the limit as `reply_too_large`, and a relay delivery fails one with this error beneath
+`RelayRefusal::RemoteEncoding`. A decoded
 batch the local relay boundary refuses is the separate
 `RuntimeError::DispatchRemoteRelay`. Remote payload handling returns these as `error-stack`
 reports: the receiver logs the whole chain, and a payload it refused before admitting it is

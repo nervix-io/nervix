@@ -97,9 +97,10 @@ use lapin::{
 };
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    ClientConfigError, ConfiguredDeadline, DeadlineElapsed, TlsFile, client_config_value,
-    client_tls_paths,
+    ClientConfigError, ClientConfigReader, ClientConfigReaderExt as _, ConfiguredDeadline,
+    DeadlineElapsed, TlsFile, client_tls_paths,
 };
+use nervix_connector_rabbitmq_declarations::{ADDR, RabbitMqDeclarations};
 use nervix_dns::{DnsLookupFailure, DnsResolver, LookupShare, OperationBudget};
 use nervix_models::ClientConfigEntry;
 use nervix_primitives::{collections::ConcurrentQueue, time::timeout};
@@ -469,10 +470,10 @@ struct ClientIdentity {
 }
 
 impl ClientIdentity {
-    /// The identity `entries` name, when they name one: blocking I/O on two small local files,
-    /// once for each broker [`RabbitMqBroker::from_config`] reads.
-    fn of_config(entries: &[ClientConfigEntry]) -> RabbitMqConnectResult<Option<Self>> {
-        let tls = client_tls_paths(entries);
+    /// The identity `reader` reads, when the client names one: blocking I/O on two small local
+    /// files, once for each broker [`RabbitMqBroker::from_config`] reads.
+    fn of_config(reader: ClientConfigReader<'_>) -> RabbitMqConnectResult<Option<Self>> {
+        let tls = client_tls_paths(reader);
         match (tls.cert_file, tls.key_file) {
             (None, None) => Ok(None),
             (Some(certificate_file), Some(key_file)) => {
@@ -521,17 +522,19 @@ impl RabbitMqBroker {
         entries: &[ClientConfigEntry],
         dns: DnsResolver,
     ) -> RabbitMqConnectResult<Self> {
-        let addr = client_config_value(entries, "addr", crate::CONNECTOR)
+        let reader = ClientConfigReader::for_connector::<RabbitMqDeclarations>(entries);
+        let addr = reader
+            .required_config(&ADDR)
             .change_context(RabbitMqConnectError::InvalidAddress)?;
         let address =
-            RabbitMqAddress::parse(&addr).change_context(RabbitMqConnectError::InvalidAddress)?;
-        let connect_timeout = ConfiguredDeadline::connect(entries)
+            RabbitMqAddress::parse(addr).change_context(RabbitMqConnectError::InvalidAddress)?;
+        let connect_timeout = ConfiguredDeadline::connect(reader)
             .change_context(RabbitMqConnectError::InvalidConnectTimeout)?;
         let transport = match address.scheme() {
             AMQPScheme::AMQP => BrokerTransport::Plain,
             AMQPScheme::AMQPS => BrokerTransport::Tls {
-                ca: Self::ca(entries)?,
-                identity: ClientIdentity::of_config(entries)?,
+                ca: Self::ca(reader)?,
+                identity: ClientIdentity::of_config(reader)?,
             },
         };
         Ok(Self {
@@ -574,8 +577,8 @@ impl RabbitMqBroker {
     }
 
     /// The client's `tls_ca_file`, when it names one.
-    fn ca(entries: &[ClientConfigEntry]) -> RabbitMqConnectResult<Option<TlsFile>> {
-        let Some(ca_file) = client_tls_paths(entries).ca_file else {
+    fn ca(reader: ClientConfigReader<'_>) -> RabbitMqConnectResult<Option<TlsFile>> {
+        let Some(ca_file) = client_tls_paths(reader).ca_file else {
             return Ok(None);
         };
         let ca = TlsFile::read(ca_file, "TLS CA certificate")

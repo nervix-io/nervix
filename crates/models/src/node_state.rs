@@ -183,19 +183,20 @@ impl StateTable {
     /// so. The match names every table, so a new table does not compile until it says.
     pub const fn accepted_changes(self) -> &'static [StateChangeOperation] {
         match self {
-            Self::Record => &[StateChangeOperation::Delete, StateChangeOperation::Update],
+            Self::Record | Self::Section(ProcessorStateSection::State) => {
+                &[StateChangeOperation::Delete, StateChangeOperation::Update]
+            }
             // A remembered key is all its row says, so it is forgotten and never rewritten.
             Self::Section(ProcessorStateSection::Keys) => &[StateChangeOperation::Delete],
             // Rows that wait to be sent, the rows and accumulators a window computes its result
-            // from, the record an inferencer carries, and facts about a branch.
+            // from, and facts about a branch.
             Self::Section(
                 ProcessorStateSection::Pending
                 | ProcessorStateSection::Left
                 | ProcessorStateSection::Right
                 | ProcessorStateSection::Rows
                 | ProcessorStateSection::Header
-                | ProcessorStateSection::Accumulators
-                | ProcessorStateSection::State,
+                | ProcessorStateSection::Accumulators,
             ) => &[],
         }
     }

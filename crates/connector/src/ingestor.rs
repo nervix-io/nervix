@@ -359,7 +359,9 @@ pub type IngestorResult<T> = Result<T, Report<IngestorError>>;
                   acknowledgements"
     )
 )]
-pub trait IngestorConnector: Send + Sized + 'static {
+pub trait IngestorConnector:
+    nervix_connector_declarations::ConnectorDeclarations + Send + Sized + 'static
+{
     /// The vocabulary entity implemented by this concrete connector.
     const KIND: nervix_models::IngestorEntityKind;
 

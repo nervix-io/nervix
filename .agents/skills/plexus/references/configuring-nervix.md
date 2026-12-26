@@ -218,7 +218,7 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 | Carry ONNX state between rows of each branch | `INFERENCER` with `STATE SCHEMA`, `INITIALIZE` and `SAVE`; read `Runtime Nodes` → `Carried state` for the schema, initialization, port binding and reset contract |
 | Run custom guest processing | `WASM PROCESSOR` |
 | Reuse trusted batch-column logic inside expressions | `UDF` |
-| Match records from left and right relay sets | `CORRELATOR` |
+| Match records from left and right relay sets | `CORRELATOR` with `CORRELATE BY SCHEMA <schema>` and independent `LEFT` and `RIGHT` key constructions |
 | Change or remove the parametrization | `REINGESTOR` |
 | Produce timed records from one materialized relay | `GENERATOR` |
 | Publish records outside Nervix | `<CONNECTOR> <ENTITY> EMITTER`, selected from the declared pairs |
@@ -226,10 +226,14 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 | Read a session-local filtered view | `CREATE SUBSCRIPTION` |
 | Follow the active domain's clock from a client session | `ATTACH DOMAIN CLOCK` |
 
-For deduplication, define the identifying fields in an internal schema. `INHERIT` copies matching
-fields and `SET` computes or renames them in written order. The remembered key is separate from
-the branch key that places the record. Use `SHOW DEDUPLICATOR ... STATE` to read the typed fields
-and first-seen time, and `DELETE DEDUPLICATOR ... STATE` to let a record through again.
+For deduplication, reordering and correlation, define the key fields in an internal schema and
+construct the key with `INHERIT` and ordered `SET` (separately for `LEFT` and `RIGHT` on a
+correlator). The processor key is separate from the branch key that places the record, follows
+schema declaration order for reordering, supports nested `ARRAY`/`VEC` fields, and uses the same
+`NULL = NULL` equality rule as Plexus `=`, `!=`, `IN`, simple `CASE` and `nullif`. Read
+`Runtime Nodes` for `SHOW DEDUPLICATOR ... STATE keys` (`seen_at` collision suffixing),
+`SHOW REORDERER ... STATE pending` (`ordering_key.<field>`), `SHOW CORRELATOR ... STATE left|right`
+(`correlation_key.<field>`), and `DELETE DEDUPLICATOR ... STATE` to let a record through again.
 
 Use materialized relay dependencies when a node needs the latest record from another compatible
 relay. Do not use them to scan across branches. To correct a wrong value of such a record without
@@ -855,16 +859,21 @@ Choose checks relevant to the configured graph:
   and `state.<column>`, masking `SENSITIVE` payload fields and branch-key fields in returned rows.
   `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED`, and `FOR BRANCH KEY` apply only to `SHOW WASM PROCESSOR`
   and `RESET WASM PROCESSOR`.
-- `DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];` and
-  `DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];`
-  remove the rows the same condition lists in a `SHOW`. Check the reply per partition, and run the
-  `SHOW` again to see what a cancelled or failed statement left.
+- `DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];`,
+  `DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];`,
+  and `DELETE INFERENCER <name> STATE state [WHERE <condition>] [CANCEL AFTER <duration>];`
+  remove the rows the same condition lists in a `SHOW`. For an inferencer, deleting a branch's
+  carried record resets it so its next accepted message starts from `INITIALIZE`. Check the reply
+  per partition, and run the `SHOW` again to see what a cancelled or failed statement left.
 - `UPDATE RELAY <name> MATERIALIZED STATE record SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`
-  corrects fields of the records the condition selects. An expression reads `state.<field>`,
+  and `UPDATE INFERENCER <name> STATE state SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`
+  correct fields of the records the condition selects. An expression reads `state.<field>`,
   `branch.<field>` and constants. The rules for types, `OPTIONAL` and `SENSITIVE` fields are those of a
-  route's `SET`, and functions must be deterministic. A branch key field and the watermarks cannot be
-  set. Look at the values with a `SHOW` before you repeat an `UPDATE` whose answer was lost: no client
-  sends it again by itself, because a second `SET quota = state.quota + 1` raises a quota twice.
+  route's `SET`, and functions must be deterministic (for an inferencer, results keep exact `F32`
+  bits and declared shapes, and unadorned numeric literals take `F32`). A branch key field and the
+  watermarks cannot be set, and `header` stays read-only. Look at the values with a `SHOW` before
+  you repeat an `UPDATE` whose answer was lost: no client sends it again by itself, because a
+  second `SET quota = state.quota + 1` raises a quota twice.
 - `SHOW WASM PROCESSOR <processor> STATE;` reads guest-state lifetimes, resets, recoveries and, at
   each unit's owner, how far every selected branch's newest save has been copied to the owner's disk
   and to each replica, with the same selection and paging clauses, and the guest's own description

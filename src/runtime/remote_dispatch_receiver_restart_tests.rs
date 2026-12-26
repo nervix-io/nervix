@@ -152,11 +152,13 @@ impl RelaySender {
             .await
             .expect("the channel stays open");
         let mut payload = self.next_payload(timing);
+        let mut question = self.dispatcher.question_room_for(&payload).await;
         let deadline = self.dispatcher.delivery_deadline(payload.ack_timing);
         self.dispatcher
             .dispatch_admitted_relay_payload(
                 &self.receiver,
                 &mut payload,
+                &mut question,
                 RelayDeliveryChannel::new(&self.slot, None),
                 deadline,
             )

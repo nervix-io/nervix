@@ -63,7 +63,12 @@ struct DeclaredIngestorPayload(IngestorEntityKind);
 impl fmt::Display for DeclaredIngestorPayload {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("declare only ")?;
-        for (index, field) in self.0.capabilities().payload.fields().iter().enumerate() {
+        for (index, field) in nervix_models::IngestorEntityCapabilities::of(self.0)
+            .payload
+            .fields()
+            .iter()
+            .enumerate()
+        {
             if index != 0 {
                 formatter.write_str(" and ")?;
             }
@@ -128,7 +133,7 @@ impl fmt::Display for IngestorPayloadReadSite {
 
 impl fmt::Display for DeclaredIngestorMetadata {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let declared = self.0.capabilities().metadata;
+        let declared = nervix_models::IngestorEntityCapabilities::of(self.0).metadata;
         let Some((last, earlier)) = declared.fields().split_last() else {
             return formatter.write_str("declare no metadata field");
         };
@@ -363,7 +368,7 @@ pub(crate) enum OtelMappingIssue {
     LiteralValue {
         signal: OtelMappingSignal,
         key: &'static str,
-        rule: nervix_models::OtelValueRule,
+        rule: nervix_models::ValueFieldRule,
     },
     UnsupportedValue {
         signal: OtelMappingSignal,
@@ -745,30 +750,6 @@ pub(crate) enum RegistryError {
         codec: ModelName,
         field: FieldName,
     },
-    /// The guest protocol has no `DECIMAL` type, so a WASM processor whose input or output schema
-    /// holds one, alone or as a list element, is refused before its guest is loaded.
-    #[error(
-        "WASM processor '{processor}' in domain '{domain}' cannot pass DECIMAL field '{field}' to \
-         its guest: a WASM guest does not read or write a DECIMAL"
-    )]
-    WasmDecimalField {
-        domain: DomainName,
-        processor: ModelName,
-        field: FieldName,
-    },
-    /// No column bridge reads a `DECIMAL` argument, so the UDF is refused before it compiles.
-    #[error(
-        "UDF '{udf}' in domain '{domain}' cannot take DECIMAL argument '{argument}': a UDF does \
-         not read a DECIMAL"
-    )]
-    UdfDecimalArgument {
-        domain: DomainName,
-        udf: ModelName,
-        argument: FieldName,
-    },
-    /// No column bridge writes a `DECIMAL` result, so the UDF is refused before it compiles.
-    #[error("UDF '{udf}' in domain '{domain}' cannot return a DECIMAL: a UDF does not write one")]
-    UdfDecimalReturn { domain: DomainName, udf: ModelName },
     #[error("parametrizer '{parametrizer}' in domain '{domain}' uses BYTES in field '{field}'")]
     BranchFieldContainsBytes {
         domain: DomainName,

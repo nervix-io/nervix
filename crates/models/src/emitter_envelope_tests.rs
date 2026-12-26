@@ -41,8 +41,7 @@ fn declared() -> EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
         instancing: crate::EmitterInstancingCapability::Instances,
         envelope: CLAUSES,
-        properties: PROPERTIES,
-        ..ENTITY.capabilities()
+        ..EmitterEntityCapabilities::of(ENTITY)
     }
 }
 
@@ -118,7 +117,10 @@ fn every_clause_and_property_its_entity_declares_is_admitted() {
         ..EmitterEnvelope::default()
     };
 
-    assert_eq!(envelope.violation_against(ENTITY, &declared()), None);
+    assert_eq!(
+        envelope.violation_against(ENTITY, &declared(), PROPERTIES),
+        None
+    );
 }
 
 /// An envelope that writes `kind` and nothing else.
@@ -150,7 +152,7 @@ fn a_clause_its_entity_does_not_declare_is_refused_by_name() {
         }
 
         assert_eq!(
-            only(kind).violation_against(ENTITY, &declared()),
+            only(kind).violation_against(ENTITY, &declared(), PROPERTIES),
             Some(EnvelopeDeclarationError::UndeclaredClause {
                 entity: ENTITY,
                 clause: kind,
@@ -167,7 +169,7 @@ fn a_property_its_entity_does_not_declare_is_refused_by_name() {
     };
 
     assert_eq!(
-        envelope.violation_against(ENTITY, &declared()),
+        envelope.violation_against(ENTITY, &declared(), PROPERTIES),
         Some(EnvelopeDeclarationError::UndeclaredProperty {
             entity: ENTITY,
             name: "expiration".to_string(),
@@ -183,7 +185,7 @@ fn a_property_set_twice_is_refused() {
     };
 
     assert_eq!(
-        envelope.violation_against(ENTITY, &declared()),
+        envelope.violation_against(ENTITY, &declared(), PROPERTIES),
         Some(EnvelopeDeclarationError::DuplicateProperty {
             name: "priority".to_string(),
         })
@@ -196,7 +198,7 @@ fn every_entity_refuses_each_clause_and_property_it_does_not_declare() {
         EmitterEnvelope::default()
             .check_declared(entity)
             .expect("an emitter that writes no clause and sets no property declares nothing");
-        let declared = entity.capabilities();
+        let declared = EmitterEntityCapabilities::of(entity);
         for kind in EnvelopeClauseKind::iter() {
             if declared.declares_envelope_clause(kind) {
                 continue;
@@ -213,7 +215,10 @@ fn every_entity_refuses_each_clause_and_property_it_does_not_declare() {
                 "{entity}"
             );
         }
-        if declared.property("content_type").is_none() {
+        if crate::defined_names(entity.connector())
+            .property(entity, "content_type")
+            .is_none()
+        {
             let envelope = EmitterEnvelope {
                 properties: vec![property("content_type")],
                 ..EmitterEnvelope::default()

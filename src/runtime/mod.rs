@@ -380,14 +380,16 @@ mod reconnect_backoff;
 mod record_metadata;
 mod reingestor;
 mod relay_batch;
+mod relay_batch_delivery;
+mod relay_batch_parts;
 mod relay_boundary;
 mod relay_channel;
+mod relay_delivery_charge;
 mod relay_held_messages;
 mod relay_interaction;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub mod relay_interaction_benchmark;
-mod relay_memory_hold;
 mod relay_owner_order;
 mod relay_processor_node;
 mod relay_refusal;
@@ -399,6 +401,7 @@ mod relay_subscription;
 mod relay_transit;
 mod remote_ack_owner;
 mod remote_ack_registrar;
+mod remote_ack_watcher;
 mod remote_dispatch;
 mod remote_unit_watch;
 mod reorderer;
@@ -530,6 +533,8 @@ use domain_execution::{
     DomainExecution, DomainRoutingError, DomainRoutingSnapshot, MessageErrorCounters,
     ObservedDomainTick, RelayUnitRef, RuntimeDomainState,
 };
+#[cfg(all(test, feature = "shuttle"))]
+pub(crate) use domain_stop::ShuttleStoppingEmitter;
 use emitter_buffer::{
     DeliveredAcknowledgements, EmitterBatchBuffer, EmitterBufferedMessages, EmitterHeldMessages,
     EmitterPublication, EmitterPublishBatch, ErrorRouteInputs, PublishReport, RouteSourceRows,
@@ -751,7 +756,7 @@ use relay_transit::{
     RelayReceivedAdmission, RelayTransit,
 };
 use remote_ack_owner::RemoteDispatchRegistry;
-use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
+use remote_dispatch::{RemoteDispatcher, SharedRemoteAckTiming};
 use reorderer::{
     HeldRowsCopy, ReordererFlushContext, ResumedRowTarget, RowKey, flush_branch_reorderer_output,
 };
@@ -769,7 +774,7 @@ pub(crate) use snapshot_staging::{
 use state_replication::{
     ActivatedRuntimeStateHandoff, CheckpointWriter, PreparedForcedRuntimeStateRecovery,
     PreparedRuntimeStateHandoff, PreparedRuntimeStateSnapshot, PublishedBranchState,
-    RestorableBranchLifecycle, ResumedCopy,
+    ReplicaAcknowledgementGates, RestorableBranchLifecycle, ResumedCopy,
 };
 pub(in crate::runtime) use state_store::{
     ForcedRuntimeStateRecoveryAuthorization, ForcedRuntimeStateRecoveryIdentity,

@@ -399,6 +399,45 @@ counts. `DESCRIBE DEDUPLICATOR` reports `branches:`, `keys:` and `state bytes:` 
 unit; bytes include key values and their `seen_at` timestamps. Partitioned units prefix these lines
 with the partition. An unavailable owner reports its typed refusal in place of the count.
 
+#### End-to-End Example: Collisions, Sensitivity, Nested Lists, And Recovery
+
+This example combines a colliding field name (`seen_at`), a `SENSITIVE` key field, an `OPTIONAL`
+nested list key (`VEC<ARRAY<I64, 2>>`), branch isolation and recovery:
+
+```plexus
+CREATE SCHEMA payment_key (
+  seen_at I16,
+  account_ref STRING SENSITIVE,
+  trail VEC<ARRAY<I64, 2>> OPTIONAL
+);
+
+CREATE DEDUPLICATOR unique_payments
+  FROM incoming_payments
+  DEDUPLICATE ON SCHEMA payment_key
+    INHERIT account_ref, trail
+    SET seen_at = CAST::<I16>(input.code)
+  MAX TIME 1h
+  PARAMETRIZED BY by_tenant
+  TO first_payments
+    INHERIT ALL
+    FLUSH IMMEDIATE;
+```
+
+- **Branch scope and null/list equality.** Two records with the same key in different `by_tenant`
+  branches both pass. Inside one branch, two missing optional `trail` values compare equal (the
+  second is dropped as a repeat), while a missing `trail` (`NULL`) and a present empty list (`[]`),
+  or `[[1, 2], [3, 4]]` versus `[[2, 1], [3, 4]]`, are distinct keys.
+- **Inspection, field-name collision and sensitivity.** Running
+  `SHOW DEDUPLICATOR unique_payments STATE keys WHERE branch.tenant = 'east' LIMIT 100 FORMAT JSON;`
+  returns `state.seen_at` (`I16`), `state.account_ref` (redacted in returned cells, still readable
+  in `WHERE`), `state.trail` (`VEC<ARRAY<I64, 2>>`), and the first-seen timestamp column renamed to
+  `state.seen_at_1` because the key schema already defines `seen_at`.
+- **Recovery.** Each branch's remembered keys and original first-seen times survive a restart,
+  planned handoff, replica promotion and backup/restore, so a repeat sent after recovery stays
+  suppressed until `MAX TIME` passes from its original sighting. Renaming a field in `payment_key`
+  clears every branch's keyspace through the schema-change pause even if it still reads the same
+  source field; editing only labels on `payment_key` keeps the keys intact.
+
 ### Delete Remembered Keys
 
 A record that went wrong after the deduplicator let it through cannot simply be sent again, because
@@ -634,6 +673,49 @@ state bytes: unavailable (owner_unavailable)
 `DESCRIBE REORDERER` also reports `persistent state: true` and `replicated state: true`: the node
 saves the rows a reorderer holds, and its replicas keep a copy of them, as [Held Rows When A Node Is
 Lost](#held-rows-when-a-node-is-lost) describes.
+
+#### End-to-End Example: Schema Precedence, Collisions, Nested Lists, And Recovery
+
+This example declares `priority` before `sequence` and a nested list `trail` plus a `SENSITIVE`
+tie-breaker in the key schema, while `SET` writes `sequence` before `priority`:
+
+```plexus
+CREATE SCHEMA delivery_order (
+  priority I64 OPTIONAL,
+  sequence I64,
+  trail VEC<ARRAY<U32, 2>> OPTIONAL,
+  secret STRING SENSITIVE
+);
+
+CREATE REORDERER held_deliveries
+  FROM incoming_deliveries
+  BY SCHEMA delivery_order
+    INHERIT priority, trail, secret
+    SET sequence = input.sequence / input.step,
+        priority = -output.priority
+  MAX TIME 10m
+  PARAMETRIZED BY by_tenant
+  TO ordered_deliveries
+    INHERIT ALL
+    FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+```
+
+- **Schema-declaration ordering precedence.** Even though `SET` computes `sequence` before
+  overwriting `priority`, held rows sort by `priority` first, then `sequence`, then `trail`, then
+  `secret`, following `delivery_order`'s field order. A null `priority` orders before every present
+  priority, a null `trail` orders before an empty `[]`, and a shorter prefix list orders before a
+  longer list with the same prefix. Equal keys release in arrival order across batches within each
+  `by_tenant` branch.
+- **Inspection, collision disambiguation and sensitivity.** Running
+  `SHOW REORDERER held_deliveries STATE pending WHERE branch.tenant = 'east' AND ordering_key.sequence > 0 FORMAT JSON;`
+  lists held rows in arrival order within each branch and route. The original input value appears
+  under `state.priority` while the negated ordering key appears under `ordering_key.priority`, so
+  shared names never collide. `ordering_key.secret` is redacted in returned cells while still usable
+  in `WHERE`.
+- **Recovery and alteration.** Replicas keep copies of the held rows and their keys so an owner
+  loss or restart preserves them. Replacing the ordering key with `ALTER REORDERER ... SET BY
+  SCHEMA` gates input, releases held rows under their admitting key, and then applies the new key to
+  later rows.
 
 ### Held Rows When A Node Is Lost
 
@@ -1085,11 +1167,13 @@ state places no requirement on processor key equality or ordering.
 `INITIALIZE { <field> = <value>, ... }` is the complete record a fresh branch starts from. It sets
 every field of the schema exactly once; an unknown, repeated or missing field is refused. `ZEROS`
 fills a field with zeros at its declared type and shape. Any other value is a constant expression
-of the field's exact non-null type, such as `[CAST::<F32>(1), CAST::<F32>(10)]` for
-`ARRAY<F32, 2>` or `CAST::<F32>(1)` for `F32`. It uses deterministic functions, reads no row, branch, materialized value,
-model result, previous state or other field, and performs no side effects. An uncast
-floating-point literal is `F64`, so cast each element to `F32`. Nervix validates the whole record
-before storing the inferencer and prepares it once per revision, shared by every fresh branch.
+checked against the field's declared non-null type, following the same numeric literal typing rule
+as route `SET` and `UPDATE ... STATE`: unadorned numeric literals take the declared `F32` element
+type, so `[1.0, 10.0]` fills `ARRAY<F32, 2>` and `1.0` fills `F32` without a `CAST`, and explicit
+`CAST::<F32>(...)` continues to work. It uses deterministic functions, reads no row, branch,
+materialized value, model result, previous state or other field, and performs no side effects.
+Nervix validates the whole record before storing the inferencer and prepares it once per revision,
+shared by every fresh branch.
 
 `INPUTS` hands a field to the model with `'<port>' <tensor type> = state.<field>`. The binding is
 the whole value of that model input, with no function, cast or arithmetic, and the VM never
@@ -1269,8 +1353,98 @@ read looked at. The next reply goes on behind that branch, whatever the inferenc
 since. A record that finds no room in the owner's bulk memory now is read next, as [Bounds And
 Memory](state-inspection.md#bounds-and-memory) describes for every table. While a node restores the
 branches it kept, a read of them is refused as `not_ready`. During repartitioning, the installed
-claimant or its holder supplies each key exactly once. Reads leave inference, publication cadence,
+claimant or its holder supplies each key exactly once. `SHOW INFERENCER <name> STATE` leaves inference, publication cadence,
 branch activity, checkpoints and acknowledgements unchanged.
+
+#### End-to-End Example: Multi-Field State, Inspection, Handoff, And Backup
+
+This example carries two named fields — one initialized with `ZEROS` and one with a braced constant
+record marked `SENSITIVE` — and traces the same declaration from model ports through inspection and
+recovery:
+
+```plexus
+CREATE SCHEMA detector_state (
+  running_sum ARRAY<F32, 2>,
+  bias ARRAY<F32, 2> SENSITIVE
+);
+
+CREATE INFERENCER drift_detector
+  FROM features
+  USING RESOURCE scoring VERSION 1
+  FILE 'models/drift.onnx'
+  WORKING MEMORY RELEASED
+  INPUTS {
+    'features' DENSE TENSOR<F32>[2] = input.features,
+    'sum_in' DENSE TENSOR<F32>[2] = state.running_sum,
+    'bias_in' DENSE TENSOR<F32>[2] = state.bias
+  }
+  STATE SCHEMA detector_state
+    INITIALIZE {
+      running_sum = ZEROS,
+      bias = [CAST::<F32>(1), CAST::<F32>(10)]
+    }
+    SAVE {
+      running_sum = 'sum_out' DENSE TENSOR<F32>[2],
+      bias = 'bias_out' DENSE TENSOR<F32>[2]
+    }
+  OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
+  PARAMETRIZED BY by_tenant
+  TO scores
+    SET score = score
+    FLUSH IMMEDIATE;
+```
+
+- **Port bindings and accepted-call atomicity.** `INPUTS` passes `state.running_sum` and
+  `state.bias` whole to `'sum_in'` and `'bias_in'`; `SAVE` binds `'sum_out'` and `'bias_out'`
+  directly (neither saved port appears in `OUTPUT SCHEMA`). Each fresh `by_tenant` branch starts
+  from `running_sum = [0.0, 0.0]` and `bias = [1.0, 10.0]`. A message advances both fields together
+  only if the model call succeeds and its batch outputs join cleanly; a refused or filtered row
+  leaves both fields unchanged.
+- **Typed inspection and redaction.** `DESCRIBE INFERENCER drift_detector;` reports the schema
+  `detector_state`, each field's `INITIALIZE` value and reading/saving ports, and per-unit
+  publication, persistence and replica revisions. `SHOW INFERENCER drift_detector STATE header;`
+  shows per-branch revision and replication stage (`PUBLISHED`, `PERSISTED`, `REPLICA_CONFIRMED`).
+  `SHOW INFERENCER drift_detector STATE state WHERE branch.tenant = 'acme' FORMAT JSON;` returns
+  typed `state.running_sum` values and redacts `state.bias` (because `bias` is `SENSITIVE`).
+- **Snapshot, handoff, backup and fresh start.** Periodic snapshots and graceful `STOP` persist
+  each branch's published generation under its schema and model fingerprint; a planned `RELOCATE`
+  or drain carries the frozen publication so every admitted input survives; `BACKUP` archives exact
+  `F32` bits and `RESTORE ... RESUME` (or a later `START`) installs them on owners and replicas. A
+  `TTL` eviction, `REBIND RESOURCE` to another version, or `ALTER SCHEMA detector_state` starts
+  branches fresh from `INITIALIZE`.
+
+### Delete And Update Carried Inference State
+
+```plexus
+DELETE INFERENCER running STATE state WHERE branch.tenant = 'acme';
+
+UPDATE INFERENCER running STATE state
+  SET total = [0.0, 0.0]
+  WHERE branch.tenant = 'acme';
+```
+
+`DELETE INFERENCER <name> STATE state [WHERE <condition>] [CANCEL AFTER <duration>];` removes each
+selected branch's carried record and publishes that empty state. The branch's next accepted message
+starts from the inferencer's `INITIALIZE` record, exactly as for a fresh branch, while every other
+branch keeps its carried record. There is no separate reset statement: deleting a branch's carried
+record is the reset.
+
+`UPDATE INFERENCER <name> STATE state SET <field> = <expression>[, ...] [WHERE <condition>]
+[CANCEL AFTER <duration>];` replaces the named state fields in place on each selected branch while
+keeping any unnamed field intact. Each expression reads `state.<field>`, `branch.<field>` (on a
+parametrized inferencer) and constants, may use deterministic scalar and list functions, and must
+produce the field's exact declared `F32` or fixed-size `ARRAY<F32, ...>` type and shape with
+exact `F32` bits preserved. Unadorned numeric literals take the declared `F32` element type, and
+explicit `CAST::<F32>(...)` also works. This `SET` is an operator edit compiled by the VM, distinct
+from `SAVE` in `CREATE INFERENCER`.
+
+Both statements run between two model calls of each branch on the [shared state-change
+path](state-inspection.md#changing-state), publish the changed record as the branch's next
+generation for snapshots, replicas, restarts and planned moves, and leave the normal model-call
+handoff untouched when no statement runs. `header` stays read-only, and an inferencer without
+`STATE SCHEMA` has no `state` table and is refused before anything happens. Sensitivity follows
+route rules: a `WHERE` condition may test sensitive fields, returned values stay redacted as `SHOW`
+redacts them, and writing a sensitive value into a non-sensitive field requires `leak_sensitive(...)`.
 
 ## WASM processor
 
@@ -1523,6 +1697,57 @@ to, each batch counted once however many of its records are pending. It also rep
 its running branch tasks. No snapshot saves them and no replica copies them, so they are lost with
 their owner node, and a node's shutdown cuts them, as [Saving What The Node
 Holds](shutdown.md#saving-what-the-node-holds) describes.
+
+#### End-to-End Example: Nullable, Sensitive, And Nested Keys With Scoped Inspection
+
+This example matches orders and payments on a named schema that includes an `OPTIONAL` tag, a
+`SENSITIVE` account reference, and a nested list `route_hops`:
+
+```plexus
+CREATE SCHEMA match_key (
+  tenant STRING,
+  order_id STRING,
+  coupon STRING OPTIONAL,
+  account_ref STRING SENSITIVE,
+  route_hops VEC<ARRAY<U32, 2>> OPTIONAL
+);
+
+CREATE CORRELATOR match_orders
+  LEFT FROM orders
+  RIGHT FROM payments
+  ATTACHED
+  CORRELATE BY SCHEMA match_key
+    LEFT INHERIT tenant, coupon, account_ref, route_hops
+      SET order_id = lower(left.order_id)
+    RIGHT INHERIT tenant, coupon, account_ref, route_hops
+      SET order_id = lower(right.order_ref)
+  MATCH EARLIEST
+  MAX TIME 5m
+  ON CORRELATION TIMEOUT DROP, DROP
+  PARAMETRIZED BY by_region
+  TO paid_orders
+    SET tenant = left.tenant,
+        order_id = left.order_id,
+        amount = right.amount
+    FLUSH IMMEDIATE;
+```
+
+- **Independent construction, null equality and nested lists.** Each side builds `match_key` from
+  its own record only (`left.` on the left, `right.` on the right). Inside one `by_region` branch,
+  two records whose optional `coupon` is absent (`NULL`) and whose other fields match pair as equal;
+  a record with a missing `coupon` does not pair with one carrying `'SAVE10'`. Nested `route_hops`
+  must match recursively in length and element order, and a missing `route_hops` (`NULL`) differs
+  from an empty list (`[]`).
+- **Inspection, collision disambiguation and sensitivity.** Running
+  `SHOW CORRELATOR match_orders STATE left WHERE branch.region = 'eu' AND correlation_key.order_id = 'abc' FORMAT JSON;`
+  returns the waiting left record's fields under `state.` (`state.order_id` keeps the original
+  `'AbC'`) beside the evaluated key under `correlation_key.` (`correlation_key.order_id` holds
+  `'abc'`). `correlation_key.account_ref` is redacted in returned cells while still readable in
+  `WHERE`.
+- **Branch scope and recovery.** Correlation occurs strictly inside each `by_region` branch. On
+  this revision, waiting correlator records live only in running branch tasks (`persistent state:
+  false`, `replicated state: false`), so an owner loss or stopped domain clears unmatched records
+  while matched pairs already emitted keep their normal downstream delivery guarantees.
 
 ## Reingestor
 

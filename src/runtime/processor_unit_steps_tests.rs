@@ -74,7 +74,7 @@ struct HeldBranch {
 }
 
 fn held_branch() -> HeldBranch {
-    let (input, mut input_rx) = mpsc::channel::<ProcessorBranchInput>(4);
+    let (input, mut input_rx) = mpsc::channel::<BranchTaskInput>(4);
     let (commands, mut command_rx) = mpsc::channel(1);
     let (took_tx, took) = mpsc::channel(4);
     let (stopping, told_to_stop) = oneshot::channel();
@@ -104,7 +104,10 @@ fn held_branch() -> HeldBranch {
                     let Some(input) = input else {
                         return;
                     };
-                    let ProcessorBranchInput { batch, work, .. } = input;
+                    let BranchTaskInput {
+                        input: ProcessorBranchInput { batch, work, .. },
+                        ..
+                    } = input;
                     drop(work);
                     took_tx
                         .send(batch)
@@ -826,6 +829,7 @@ impl Holder {
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(nonzero_ext::nonzero!(8u16))),
             previous: RelayPartitioning::of_partitions(partitions(nonzero_ext::nonzero!(4u16))),
+            holding: Default::default(),
             unit,
         };
         let mut template = junction_branch_template("route_orders", "orders");

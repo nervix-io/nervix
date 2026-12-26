@@ -104,6 +104,7 @@ pub(crate) mod codec_properties;
 #[cfg(test)]
 pub(crate) mod crafted_streams;
 mod decimal_digits;
+pub(crate) use decimal_digits::rows_beyond_decimal_digits;
 mod duration;
 #[cfg(test)]
 mod duration_codec_properties;
@@ -121,8 +122,8 @@ mod transformation;
 mod transforming_codec_properties;
 
 pub(crate) use arrow_body::{
-    ArrowBodyError, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE, SectionDecoding, SectionEncoding,
-    SectionFraming,
+    ArrowBodyError, RelayBodyWrite, RelayRoom, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE,
+    SectionDecoding, SectionEncoding, SectionFraming,
 };
 #[cfg(test)]
 pub(crate) use arrow_body::{granted_relay_body, write_ipc_stream};
@@ -142,7 +143,7 @@ pub(crate) use payload_decoding::{
 pub use payload_decoding::{UnfoldPosition, ValueLimit};
 pub(crate) use representation_memory::{
     ARROW_BUFFER_ALIGNMENT, JSON_ESCAPED_BYTE_MAX, REMOTE_DATETIME_TEXT_CAPACITY,
-    REMOTE_DATETIME_WRITER_CAPACITY, RemoteFootprint, RowsLayout, alignment_padding,
+    REMOTE_DATETIME_WRITER_CAPACITY, RemoteFootprint, RowsLayout, alignment_padding, carried_bytes,
     grown_text_capacity, inline_conversion_bound, json_string_length,
 };
 
@@ -876,10 +877,7 @@ impl CompiledSchema {
                 .iter()
                 .map(|field| WasmProcessorField {
                     name: field.name.clone(),
-                    ty: WasmProcessorType::try_from(&field.ty).assured(
-                        "the registry refuses a WASM processor whose schemas hold a DECIMAL \
-                         before any plan is built from its Model",
-                    ),
+                    ty: WasmProcessorType::from(&field.ty),
                     optional: field.optional,
                 })
                 .collect(),
@@ -1587,7 +1585,8 @@ fn list_builder_bytes(builder: &mut dyn ArrayBuilder, element: &ArrowField) -> u
     )
 }
 
-/// The bytes a batch's columns actually hold.
+/// The bytes a batch's columns actually hold for the batch's own rows, however much longer the
+/// batch they were cut from is.
 ///
 /// Every relay size limit is written in these terms: `MAX BATCH SIZE`, the relay metrics, and the
 /// decoded bound a peer's body is held to. Arrow's `get_array_memory_size` reports the capacity a
@@ -1602,12 +1601,7 @@ pub(crate) fn batch_payload_bytes(batch: &RecordBatch) -> u64 {
     batch
         .columns()
         .iter()
-        .map(|column| {
-            let Ok(bytes) = column.to_data().get_slice_memory_size() else {
-                return u64::MAX;
-            };
-            bytes.arch_into()
-        })
+        .map(|column| carried_bytes(column.as_ref()).unwrap_or(u64::MAX))
         .fold(0_u64, add_bytes)
 }
 
@@ -1666,13 +1660,9 @@ impl RuntimeRecordBatch {
         self.batch
             .columns()
             .iter()
-            .map(|column| {
-                let data = column.to_data();
-                let bytes = data
-                    .get_slice_memory_size()
-                    .unwrap_or_else(|_| column.get_array_memory_size());
-                let bytes: u64 = bytes.arch_into();
-                bytes
+            .map(|column| match carried_bytes(column.as_ref()) {
+                Some(bytes) => bytes,
+                None => column.get_array_memory_size().arch_into(),
             })
             .fold(0_u64, |sum, bytes| {
                 sum.checked_add(bytes)

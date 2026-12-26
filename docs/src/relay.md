@@ -453,11 +453,17 @@ partition of a partitioned relay:
 
 - `CAPACITY` batches in the owner buffer;
 - one batch from each producer cluster node to the owner; and
-- one batch from the owner to each remote consuming cluster node.
+- one batch of each branch from the owner to each remote consuming cluster node.
 
 The owner has no additional inbound queue. A producer's slot is released only after the owner has
-admitted that batch. A consumer-node slot is released only after that node has admitted its batch.
-These fixed slots do not scale with the number of runtime consumers or subscriptions on a node.
+admitted that batch. A batch of one branch to a consumer node is released only after that node has
+admitted it. The owner hands its batches on in the order its buffer holds them: while a batch
+waits for a consumer node to admit it, the owner goes on to the next batch, and a batch whose
+branch already has one waiting for that node waits behind it, so each branch's batches reach each
+node in order. Batches of different branches therefore cross to a consumer node at the same time,
+which a slow link between the owner and the consumer node needs: each batch costs that link's
+round trips, but not one after another. None of these limits scales with the number of runtime
+consumers or subscriptions on a node.
 
 The capacity can be changed after creation:
 

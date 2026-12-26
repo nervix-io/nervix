@@ -136,6 +136,7 @@ impl HoldersNode {
             epoch: PartitionEpochNumber::FIRST.next(),
             current: divided_by(nonzero!(8u16)),
             previous: divided_by(nonzero!(4u16)),
+            holding: Default::default(),
             unit: HOLDER,
         };
         let partition = runtime.install_test_branch_partition_of_epoch(

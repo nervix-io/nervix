@@ -1,18 +1,24 @@
 //! Declared connector client configuration and its validation and inspection boundaries.
 //!
-//! Layer: vocabulary.
-//! - **Owns.** Key names, presence, types, confidentiality, file roles, the entities that read each
-//!   key, exclusion groups, delegated namespaces, the clause that sets a reserved key a statement
-//!   owns, the other names a driver reads for one property and the family of secret keys an operator names.
-//! - **Depends on.** Configuration entries, the shared deadline contract and URL values.
+//! Layer: connector declarations.
+//! - **Owns.** Authored client configuration entries and blocks, key names, presence, types,
+//!   confidentiality, file roles, the entities that read each key, exclusion groups, delegated
+//!   namespaces, the clause that sets a reserved key a statement owns, the other names a driver
+//!   reads for one property and the family of secret keys an operator names.
+//! - **Depends on.** Connector and entity kinds, the shared deadline contract, `host:port`
+//!   addresses, percent-encoded header pairs and URL values.
 //! - **Must not know.** Driver implementations, resource installation or network operations.
 
 #![cfg_attr(
     nervix_lint,
-    nervix::layer(vocabulary, reason = "owns declared client configuration contracts")
+    nervix::layer(
+        connector_declarations,
+        reason = "owns declared client configuration contracts in the declaration contract"
+    )
 )]
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fmt,
     time::Duration,
@@ -20,13 +26,143 @@ use std::{
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
 use crate::{
-    ClientConfig, ClientConfigBlock, ClientConfigEntry, ClientDeadline, ConnectorKind,
-    EmitterEntityKind, IngestorEntityKind,
+    ClientDeadline, ConnectorKind, EmitterEntityKind, IngestorEntityKind, const_opt_str_eq,
+    const_opt_str_slice_eq, const_str_eq, const_str_slice_eq,
 };
+
+/// One key-value entry in a configured client's configuration block.
+#[cfg_attr(
+    nervix_lint,
+    nervix::value(
+        client_config_entry,
+        reason = "connector implementations read client settings through ClientConfigReader and \
+                  declared keys"
+    )
+)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct ClientConfigEntry {
+    pub key: String,
+    pub value: String,
+}
+
+/// The clause in which an operator writes a client setting.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClientConfigBlock {
+    #[default]
+    Global,
+    Ingestor,
+    Emitter,
+    Query,
+}
+
+impl ClientConfigBlock {
+    pub const ALL: [Self; 4] = [Self::Global, Self::Ingestor, Self::Emitter, Self::Query];
+
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Global => "CONFIG",
+            Self::Ingestor => "INGESTOR",
+            Self::Emitter => "EMITTER",
+            Self::Query => "QUERY",
+        }
+    }
+
+    pub const fn const_eq(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Global, Self::Global)
+                | (Self::Ingestor, Self::Ingestor)
+                | (Self::Emitter, Self::Emitter)
+                | (Self::Query, Self::Query)
+        )
+    }
+}
+
+impl fmt::Display for ClientConfigBlock {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.keyword())
+    }
+}
+
+/// A connector client's authored configuration, including which optional clauses were written.
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct ClientConfig {
+    pub global: Vec<ClientConfigEntry>,
+    pub ingestor: Option<Vec<ClientConfigEntry>>,
+    pub emitter: Option<Vec<ClientConfigEntry>>,
+    pub query: Option<Vec<ClientConfigEntry>>,
+}
+
+impl From<Vec<ClientConfigEntry>> for ClientConfig {
+    fn from(global: Vec<ClientConfigEntry>) -> Self {
+        Self {
+            global,
+            ..Self::default()
+        }
+    }
+}
+
+impl ClientConfig {
+    /// The written entries of a clause, in their authored order.
+    pub fn block(&self, block: ClientConfigBlock) -> Option<&[ClientConfigEntry]> {
+        match block {
+            ClientConfigBlock::Global => Some(&self.global),
+            ClientConfigBlock::Ingestor => self.ingestor.as_deref(),
+            ClientConfigBlock::Emitter => self.emitter.as_deref(),
+            ClientConfigBlock::Query => self.query.as_deref(),
+        }
+    }
+
+    pub fn block_mut(&mut self, block: ClientConfigBlock) -> &mut Vec<ClientConfigEntry> {
+        match block {
+            ClientConfigBlock::Global => &mut self.global,
+            ClientConfigBlock::Ingestor => self.ingestor.get_or_insert_with(Vec::new),
+            ClientConfigBlock::Emitter => self.emitter.get_or_insert_with(Vec::new),
+            ClientConfigBlock::Query => self.query.get_or_insert_with(Vec::new),
+        }
+    }
+
+    pub fn blocks(&self) -> impl Iterator<Item = (ClientConfigBlock, &[ClientConfigEntry])> {
+        ClientConfigBlock::ALL.into_iter().filter_map(|block| {
+            let entries = self.block(block)?;
+            Some((block, entries))
+        })
+    }
+
+    /// The explicit settings a use receives, shared entries first.
+    pub fn entries_for(&self, block: ClientConfigBlock) -> Cow<'_, [ClientConfigEntry]> {
+        if block == ClientConfigBlock::Global {
+            return Cow::Borrowed(&self.global);
+        }
+        let Some(entries) = self.block(block).filter(|entries| !entries.is_empty()) else {
+            return Cow::Borrowed(&self.global);
+        };
+        if self.global.is_empty() {
+            return Cow::Borrowed(entries);
+        }
+        let combined = self.global.iter().chain(entries).cloned().collect();
+        Cow::Owned(combined)
+    }
+}
 
 /// The value public client inspection uses for a confidential configuration entry.
 pub const CLIENT_CONFIG_REDACTION: &str = "********";
@@ -48,13 +184,22 @@ const MAX_TCP_KEEPALIVE: Duration = Duration::from_secs(32_767);
 pub const HTTP2_MAX_WINDOW_BYTES: u32 = 2_147_483_647;
 
 /// The reader that owns a declared key's interpretation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClientConfigOwner {
     Nervix,
     Driver,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl ClientConfigOwner {
+    pub const fn const_eq(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Nervix, Self::Nervix) | (Self::Driver, Self::Driver)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClientConfigPresence {
     Required,
     Optional,
@@ -82,20 +227,85 @@ pub enum ClientConfigPresence {
     },
 }
 
+impl ClientConfigPresence {
+    pub const fn const_eq(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Required, Self::Required) | (Self::Optional, Self::Optional) => true,
+            (Self::Defaulted(left), Self::Defaulted(right)) => const_str_eq(left, right),
+            (
+                Self::RequiredForScheme {
+                    address: left_address,
+                    scheme: left_scheme,
+                },
+                Self::RequiredForScheme {
+                    address: right_address,
+                    scheme: right_scheme,
+                },
+            )
+            | (
+                Self::OptionalForScheme {
+                    address: left_address,
+                    scheme: left_scheme,
+                },
+                Self::OptionalForScheme {
+                    address: right_address,
+                    scheme: right_scheme,
+                },
+            )
+            | (
+                Self::ExactlyForScheme {
+                    address: left_address,
+                    scheme: left_scheme,
+                },
+                Self::ExactlyForScheme {
+                    address: right_address,
+                    scheme: right_scheme,
+                },
+            ) => {
+                const_str_eq(left_address, right_address) && const_str_eq(left_scheme, right_scheme)
+            }
+            (
+                Self::OptionalForQuery {
+                    address: left_address,
+                    option: left_option,
+                    value: left_value,
+                },
+                Self::OptionalForQuery {
+                    address: right_address,
+                    option: right_option,
+                    value: right_value,
+                },
+            ) => {
+                const_str_eq(left_address, right_address)
+                    && const_str_eq(left_option, right_option)
+                    && const_str_eq(left_value, right_value)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// A setting is available only while another key selects one of these values. The selector is a
 /// choice key, or a Boolean key whose `true` or `false` it selects in any case, as a Boolean is
 /// written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClientConfigChoice {
     pub selector: &'static str,
     pub choices: &'static [&'static str],
+}
+
+impl ClientConfigChoice {
+    pub const fn const_eq(self, other: Self) -> bool {
+        const_str_eq(self.selector, other.selector)
+            && const_str_slice_eq(self.choices, other.choices)
+    }
 }
 
 /// A query option of a driver URL whose value Nervix owns rather than the driver.
 ///
 /// An address sets it exactly once, under its name or one of the driver's aliases for it, to one
 /// of its choices. The driver reads every other query option as written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OwnedQueryOption {
     pub name: &'static str,
     /// Other spellings the driver reads as this same option.
@@ -104,6 +314,12 @@ pub struct OwnedQueryOption {
 }
 
 impl OwnedQueryOption {
+    pub const fn const_eq(self, other: Self) -> bool {
+        const_str_eq(self.name, other.name)
+            && const_str_slice_eq(self.aliases, other.aliases)
+            && const_str_slice_eq(self.choices, other.choices)
+    }
+
     /// The choice `address` sets this option to, which is how both validation and the connector
     /// read it.
     pub fn value_in(
@@ -150,13 +366,28 @@ impl OwnedQueryOption {
 
 /// A driver URL whose scheme and listed query options Nervix owns; the driver reads every other
 /// part of it, including its other query options.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DriverUrl {
     pub schemes: &'static [&'static str],
     pub owned: &'static [OwnedQueryOption],
 }
 
 impl DriverUrl {
+    pub const fn const_eq(self, other: Self) -> bool {
+        if !const_str_slice_eq(self.schemes, other.schemes) || self.owned.len() != other.owned.len()
+        {
+            return false;
+        }
+        let mut index = 0;
+        while index < self.owned.len() {
+            if !self.owned[index].const_eq(other.owned[index]) {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+
     /// Holds a parsed `key` value to a declared scheme and each owned option to one of its
     /// choices.
     fn validate(self, key: &str, address: &Url) -> Result<(), Report<ClientConfigSchemaError>> {
@@ -193,7 +424,7 @@ impl DriverUrl {
 }
 
 /// The connector entities that read a setting in its declared clause.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClientConfigReaders {
     All,
     Only(&'static [ClientConfigEntity]),
@@ -206,10 +437,30 @@ impl ClientConfigReaders {
             Self::Only(entities) => entities.contains(&entity),
         }
     }
+
+    pub const fn const_eq(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::All, Self::All) => true,
+            (Self::Only(left), Self::Only(right)) => {
+                if left.len() != right.len() {
+                    return false;
+                }
+                let mut index = 0;
+                while index < left.len() {
+                    if !left[index].const_eq(right[index]) {
+                        return false;
+                    }
+                    index += 1;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The actual connector entity that binds to a client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClientConfigEntity {
     Ingestor(IngestorEntityKind),
     Emitter(EmitterEntityKind),
@@ -220,6 +471,14 @@ impl ClientConfigEntity {
         match self {
             Self::Ingestor(_) => ClientConfigBlock::Ingestor,
             Self::Emitter(_) => ClientConfigBlock::Emitter,
+        }
+    }
+
+    pub const fn const_eq(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Ingestor(left), Self::Ingestor(right)) => left.const_eq(right),
+            (Self::Emitter(left), Self::Emitter(right)) => left.const_eq(right),
+            _ => false,
         }
     }
 }
@@ -234,7 +493,7 @@ impl fmt::Display for ClientConfigEntity {
 }
 
 /// A file's role, including the two halves of a TLS client identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClientConfigFile {
     CertificateAuthority,
     Certificate,
@@ -242,8 +501,20 @@ pub enum ClientConfigFile {
     MountedFile,
 }
 
+impl ClientConfigFile {
+    pub const fn const_eq(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::CertificateAuthority, Self::CertificateAuthority)
+                | (Self::Certificate, Self::Certificate)
+                | (Self::PrivateKey, Self::PrivateKey)
+                | (Self::MountedFile, Self::MountedFile)
+        )
+    }
+}
+
 /// The interpretation a configuration value must support before it is committed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClientConfigValue {
     String,
     PercentEncodedHeaders,
@@ -273,6 +544,30 @@ pub enum ClientConfigValue {
 }
 
 impl ClientConfigValue {
+    pub const fn const_eq(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::String, Self::String)
+            | (Self::PercentEncodedHeaders, Self::PercentEncodedHeaders)
+            | (Self::Boolean, Self::Boolean)
+            | (Self::UnsignedInteger, Self::UnsignedInteger)
+            | (Self::PositiveInteger, Self::PositiveInteger)
+            | (Self::Milliseconds, Self::Milliseconds)
+            | (Self::NonnegativeMilliseconds, Self::NonnegativeMilliseconds)
+            | (Self::WholeSecondsMilliseconds, Self::WholeSecondsMilliseconds)
+            | (Self::TcpKeepaliveMilliseconds, Self::TcpKeepaliveMilliseconds)
+            | (Self::Http2WindowBytes, Self::Http2WindowBytes)
+            | (Self::DriverAddress, Self::DriverAddress)
+            | (Self::HostPort, Self::HostPort) => true,
+            (Self::Url(left), Self::Url(right))
+            | (Self::HostPortUrl(left), Self::HostPortUrl(right))
+            | (Self::Choice(left), Self::Choice(right)) => const_str_slice_eq(left, right),
+            (Self::DriverUrl(left), Self::DriverUrl(right)) => left.const_eq(right),
+            (Self::File(left), Self::File(right)) => left.const_eq(right),
+            (Self::Levels(left), Self::Levels(right)) => const_str_eq(left, right),
+            _ => false,
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::String => "string",
@@ -488,7 +783,15 @@ impl ClientConfigValue {
 }
 
 /// One key's current contract. Driver properties still have their offline driver check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::value(
+        client_config_key,
+        reason = "connector implementations use keys declared in their declaration crate rather \
+                  than minting new ones"
+    )
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClientConfigKey {
     pub name: &'static str,
     pub presence: ClientConfigPresence,
@@ -516,8 +819,20 @@ impl ClientConfigKey {
     pub const TIMEOUT: Self = Self::optional("timeout_ms", ClientConfigValue::Milliseconds);
     pub const CONNECT_TIMEOUT: Self =
         Self::optional("connect_timeout_ms", ClientConfigValue::Milliseconds);
+    pub const HANDSHAKE_TIMEOUT: Self =
+        Self::optional("handshake_timeout_ms", ClientConfigValue::Milliseconds);
     pub const IDLE_TIMEOUT: Self =
         Self::optional("idle_timeout_ms", ClientConfigValue::Milliseconds);
+    pub const POOL_ACQUIRE_TIMEOUT: Self =
+        Self::optional("pool_acquire_timeout_ms", ClientConfigValue::Milliseconds);
+    /// The shared deadline keys, in the canonical order rendered by capability declarations.
+    pub const DEADLINE_KEYS: [Self; 5] = [
+        Self::TIMEOUT,
+        Self::CONNECT_TIMEOUT,
+        Self::HANDSHAKE_TIMEOUT,
+        Self::IDLE_TIMEOUT,
+        Self::POOL_ACQUIRE_TIMEOUT,
+    ];
     /// The HTTP/2 receive window of each stream an HTTP client opens: how many bytes of one
     /// response the server may send before the client reads them. Its default is the window hyper
     /// 1.12 sets, written explicitly so that a driver upgrade cannot move it.
@@ -533,6 +848,22 @@ impl ClientConfigKey {
         ClientConfigValue::Http2WindowBytes,
         "5242880",
     );
+
+    pub const fn const_eq(&self, other: &Self) -> bool {
+        let choice_eq = match (self.choice, other.choice) {
+            (None, None) => true,
+            (Some(left), Some(right)) => left.const_eq(right),
+            _ => false,
+        };
+        const_str_eq(self.name, other.name)
+            && self.presence.const_eq(other.presence)
+            && self.value.const_eq(other.value)
+            && self.owner.const_eq(other.owner)
+            && self.confidential == other.confidential
+            && self.block.const_eq(other.block)
+            && self.readers.const_eq(other.readers)
+            && choice_eq
+    }
 
     pub const fn required(name: &'static str, value: ClientConfigValue) -> Self {
         Self {
@@ -563,6 +894,22 @@ impl ClientConfigKey {
         Self {
             presence: ClientConfigPresence::Defaulted(default),
             ..Self::required(name, value)
+        }
+    }
+
+    /// Mark an existing shared key template as required on a connector.
+    pub const fn as_required(self) -> Self {
+        Self {
+            presence: ClientConfigPresence::Required,
+            ..self
+        }
+    }
+
+    /// Mark an existing shared key template with a connector-specific default value.
+    pub const fn as_defaulted(self, default: &'static str) -> Self {
+        Self {
+            presence: ClientConfigPresence::Defaulted(default),
+            ..self
         }
     }
 
@@ -696,6 +1043,12 @@ pub struct ClientConfigAlias {
     pub accepted: &'static str,
 }
 
+impl ClientConfigAlias {
+    pub const fn const_eq(self, other: Self) -> bool {
+        const_str_eq(self.alias, other.alias) && const_str_eq(self.accepted, other.accepted)
+    }
+}
+
 /// A prefix a driver strips from a key that names none of its own properties, reading the rest of
 /// the key as a property name.
 ///
@@ -710,6 +1063,11 @@ pub struct ClientConfigStrippedPrefix {
 }
 
 impl ClientConfigStrippedPrefix {
+    pub const fn const_eq(self, other: Self) -> bool {
+        const_str_eq(self.prefix, other.prefix)
+            && const_str_slice_eq(self.properties, other.properties)
+    }
+
     /// Whether the driver strips this prefix from `key` before reading it: `key` is written under
     /// the prefix and is not one of the driver's own properties whose names begin with it.
     fn applies_to(self, key: &str) -> bool {
@@ -730,6 +1088,12 @@ pub struct ClientConfigStatementKey {
     pub clause: &'static str,
 }
 
+impl ClientConfigStatementKey {
+    pub const fn const_eq(self, other: Self) -> bool {
+        const_str_eq(self.key, other.key) && const_str_eq(self.clause, other.clause)
+    }
+}
+
 /// A pass-through namespace, explicitly including the case where the driver reads every key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientConfigNamespace {
@@ -738,6 +1102,14 @@ pub enum ClientConfigNamespace {
 }
 
 impl ClientConfigNamespace {
+    pub const fn const_eq(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::All, Self::All) => true,
+            (Self::Prefix(left), Self::Prefix(right)) => const_str_eq(left, right),
+            _ => false,
+        }
+    }
+
     fn accepts(self, key: &str) -> bool {
         match self {
             Self::All => true,
@@ -875,6 +1247,56 @@ pub enum ClientConfigSchemaError {
 }
 
 impl ClientConfigSchema {
+    pub const fn const_eq(&self, other: &Self) -> bool {
+        if self.keys.len() != other.keys.len()
+            || self.namespaces.len() != other.namespaces.len()
+            || !const_str_slice_eq(self.reserved, other.reserved)
+            || self.statement_keys.len() != other.statement_keys.len()
+            || self.aliases.len() != other.aliases.len()
+            || !const_opt_str_eq(self.secret_key_prefix, other.secret_key_prefix)
+            || !const_opt_str_slice_eq(self.mutually_exclusive, other.mutually_exclusive)
+        {
+            return false;
+        }
+        let stripped_eq = match (self.stripped_prefix, other.stripped_prefix) {
+            (None, None) => true,
+            (Some(left), Some(right)) => left.const_eq(right),
+            _ => false,
+        };
+        if !stripped_eq {
+            return false;
+        }
+        let mut index = 0;
+        while index < self.keys.len() {
+            if !self.keys[index].const_eq(&other.keys[index]) {
+                return false;
+            }
+            index += 1;
+        }
+        let mut index = 0;
+        while index < self.namespaces.len() {
+            if !self.namespaces[index].const_eq(other.namespaces[index]) {
+                return false;
+            }
+            index += 1;
+        }
+        let mut index = 0;
+        while index < self.statement_keys.len() {
+            if !self.statement_keys[index].const_eq(other.statement_keys[index]) {
+                return false;
+            }
+            index += 1;
+        }
+        let mut index = 0;
+        while index < self.aliases.len() {
+            if !self.aliases[index].const_eq(other.aliases[index]) {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+
     /// Keys are sorted and unique at construction, so lookup is binary rather than a scan.
     pub const fn new(
         keys: &'static [ClientConfigKey],
@@ -930,7 +1352,9 @@ impl ClientConfigSchema {
     /// Names are sorted, unique and declared by this schema.
     ///
     /// ```
-    /// use nervix_models::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
+    /// use nervix_connector_declarations::{
+    ///     ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V,
+    /// };
     /// const SCHEMA: ClientConfigSchema = ClientConfigSchema::new(
     ///     &[K::optional("key", V::String), K::optional("token", V::String)], &[], &[],
     /// ).with_mutually_exclusive(&["key", "token"]);
@@ -940,7 +1364,9 @@ impl ClientConfigSchema {
     /// A constraint cannot name a key outside its declaration:
     ///
     /// ```compile_fail
-    /// use nervix_models::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
+    /// use nervix_connector_declarations::{
+    ///     ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V,
+    /// };
     /// const SCHEMA: ClientConfigSchema = ClientConfigSchema::new(
     ///     &[K::optional("token", V::String)], &[], &[],
     /// ).with_mutually_exclusive(&["key", "token"]);
@@ -1280,6 +1706,11 @@ impl ClientConfigSchema {
     /// The prefix of the secret keys an operator names on this client, when it declares them.
     pub const fn secret_key_prefix(self) -> Option<&'static str> {
         self.secret_key_prefix
+    }
+
+    /// Whether `key` belongs to this schema's declared `with_secret_keys` family.
+    pub fn is_declared_secret_key(self, key: &str) -> bool {
+        self.names_secret_key(key)
     }
 
     /// The summary is derived from the same per-key and namespace declarations as validation.
@@ -1790,7 +2221,3 @@ impl ClientConfigSchema {
             .collect()
     }
 }
-
-#[cfg(test)]
-#[path = "config_schema_tests.rs"]
-mod tests;

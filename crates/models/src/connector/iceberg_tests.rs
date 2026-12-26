@@ -30,7 +30,7 @@ fn config_entry(key: &str, value: &str) -> crate::ClientConfigEntry {
 }
 
 fn client_schema(kind: ConnectorKind) -> crate::ClientConfigSchema {
-    kind.client()
+    crate::ClientDeclaration::of(kind)
         .expect("an Iceberg client is configured")
         .config
 }
@@ -476,8 +476,8 @@ fn an_iceberg_table_emitter_declares_that_every_answer_judges_a_whole_operation(
     let table = crate::EmitterEntityKind::Iceberg(crate::IcebergEmitterEntity::Table);
 
     assert_eq!(
-        table.external_answers(),
+        crate::EmitterEntityCapabilities::external_answers_of(table),
         crate::ExternalAnswers::WholeOperation
     );
-    assert!(!table.external_answers().judges_records());
+    assert!(!crate::EmitterEntityCapabilities::external_answers_of(table).judges_records());
 }

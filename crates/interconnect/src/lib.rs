@@ -51,8 +51,10 @@ mod client_producer_rows;
 pub mod domain_stop;
 pub mod entity_drop;
 mod relay_message_span;
+mod relay_parts_memory;
 mod remote_ack_watch_charge;
 pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
+pub use relay_parts_memory::{RelayPartsHold, RelayPartsMemory};
 pub use remote_ack_watch_charge::RemoteAckWatchCharge;
 mod connection;
 mod entropy;
@@ -99,9 +101,10 @@ pub use client_producer_rows::{ForwardedProducerRows, ForwardedProducerRowsPart}
 #[cfg(feature = "shuttle")]
 pub use connection::IncomingQueue;
 pub use connection::{
-    ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
-    DuplexSender, EncodedMessage, IncomingByteStream, IncomingEnvelopes, MemberLink,
-    RelayAdmission, RelayCancellationGuard, RelaySendProgress, RelayUndecidedRun,
+    AcknowledgementUnderWay, ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver,
+    DuplexResponses, DuplexSendProgress, DuplexSender, EncodedMessage, IncomingByteStream,
+    IncomingEnvelopes, MemberLink, RelayAdmission, RelayCancellationGuard, RelayQuestion,
+    RelayQuestionWrite, RelaySendProgress, RelayUndecidedRun,
 };
 pub use entropy::TransportEntropy;
 pub use handoff_releases::{
@@ -393,9 +396,7 @@ impl RelayAdmissionStatus {
 pub enum RelayGrantRefusal {
     /// The receiver had no room for the grant within the wait its sender declared: relay memory for
     /// the request, or for the body, the largest decoded batch, the decode scratch and the
-    /// acknowledgement watches a grant reserves together, or a worker to decode the request. A grant
-    /// the whole budget could never hold is refused this way only when its batch decodes into too
-    /// little to be asked for in parts.
+    /// acknowledgement watches a grant reserves together, or a worker to decode the request.
     Memory,
     /// The application queue has no item left for another delivery, or the application that reads it
     /// has ended, as a stopping node's does before its transport.
@@ -406,13 +407,15 @@ pub enum RelayGrantRefusal {
     ChannelBusy,
     /// The grant names a sender process epoch other than its authenticated connection's.
     SenderEpoch,
-    /// The grant names a body or a decoded batch beyond the receiver's bounds, or rows whose
-    /// acknowledgement watches the receiver's whole relay budget could never hold beside them. The
-    /// receiver answers with the bounds it asks for the batch's parts within.
+    /// The grant names a body or a decoded batch beyond the receiver's bounds. The receiver answers
+    /// with the bounds it asks for the batch's parts within.
     ReceiveBounds,
-    /// The grant request is longer than the receiver reads for one relay operation. It describes
-    /// every row of the batch, so a batch of very many rows outgrows it whatever its body takes,
-    /// and its sender asks for a part of the batch instead.
+    /// The grant is about more rows than the receiver takes in one delivery, whatever their body
+    /// takes. Its request, which describes every one of them, is longer than the receiver reads for
+    /// one relay operation. Or the receiver's relay memory could never hold the delivery with what
+    /// it keeps about every row until the row is answered: at all, or beside the batches the
+    /// receiver itself sends in parts, whose rows this delivery can be bringing back. The sender
+    /// asks for fewer of the rows instead.
     RowDescriptions,
     /// The grant carries no admission registration.
     MissingAdmission,
@@ -1522,9 +1525,9 @@ impl Transport {
             .break_link_on_next_request_for_test(node, M::NAME, broken);
     }
 
-    /// Arm one test transport to close the connection the next record acknowledgement to `node`
-    /// leases, before it is sent, as a link that breaks while the acknowledgement is on its way.
-    /// `broken` is cancelled once that connection has closed.
+    /// Arm one test transport to close the connection under its acknowledgement stream to `node`
+    /// before the next acknowledgement is written to it, as a link that breaks while the
+    /// acknowledgement is on its way. `broken` is cancelled once that connection has closed.
     #[cfg(feature = "testing")]
     pub fn break_link_on_next_acknowledgement_for_test(
         &self,
@@ -1629,17 +1632,76 @@ impl Transport {
         self.inner.send(peer_node_id, envelope).await
     }
 
-    /// Send one relay payload, as [`Self::send`] does, and record in `progress` whether the send
-    /// started an exchange with `peer_node_id`. A sender that must learn whether a failed or
-    /// abandoned delivery can have reached its receiver keeps one `progress` across every send of
-    /// that delivery and reads it afterwards.
+    /// Hands `acknowledgement` to the stream that returns this node's acknowledgements to
+    /// `peer_node_id`, without waiting until that node has applied it: what is returned tells when
+    /// it has. The stream takes one acknowledgement after the other, so this waits while it has no
+    /// room for the next one, while the peer cannot be reached included. It arms no timer and
+    /// follows no membership, so its caller ends a wait for a peer that left.
+    pub async fn hand_over_acknowledgement(
+        &self,
+        peer_node_id: &ClusterNodeName,
+        acknowledgement: RemoteAckResolution,
+    ) -> Result<AcknowledgementUnderWay, Report<TransportError>> {
+        self.inner
+            .hand_over_acknowledgement(peer_node_id, acknowledgement)
+            .await
+    }
+
+    /// How much of this node's relay memory the batches it sends in parts hold. Whoever sends them
+    /// counts it here, and this transport asks other nodes for deliveries that fit beside it.
+    pub fn relay_parts_memory(&self) -> &RelayPartsMemory {
+        self.inner.relay_parts_memory()
+    }
+
+    /// The question `payload` asks its receiver, written into `room`, relay memory its delivery
+    /// took for it together with its body and its records. A question longer than this node writes
+    /// in one message, or one that needs more than `room` and what the relay class can add at once,
+    /// is not kept, and `room` comes back untouched rather than the writing waiting while the
+    /// delivery holds memory.
+    pub async fn relay_question(
+        &self,
+        payload: &RelayPayload,
+        room: Reservation,
+    ) -> Result<RelayQuestionWrite, Report<TransportError>> {
+        self.inner.relay_question(payload, room).await
+    }
+
+    /// The bytes the question `payload` asks its receiver takes, counted without keeping them, so
+    /// that its delivery takes room for it in its one charge before it writes it. The length
+    /// depends only on the payload's shape: its position, registrations and body length are
+    /// integers of a fixed width.
+    pub async fn relay_question_len(
+        &self,
+        payload: &RelayPayload,
+    ) -> Result<u64, Report<TransportError>> {
+        self.inner.relay_question_len(payload).await
+    }
+
+    /// The question `payload` asks its receiver, written into relay memory of its own, which the
+    /// writing waits for as every message does. Only a caller that holds no other relay memory may
+    /// wait so; the node's deliveries write their questions with [`Self::relay_question`].
+    pub async fn relay_question_charged(
+        &self,
+        payload: &RelayPayload,
+    ) -> Result<RelayQuestion, Report<TransportError>> {
+        self.inner.relay_question_charged(payload).await
+    }
+
+    /// Send one relay payload, asking its receiver with `question`, the question the payload asks,
+    /// and record in `progress` whether the send started an exchange with `peer_node_id`. A sender
+    /// that must learn whether a failed or abandoned delivery can have reached its receiver keeps
+    /// one `progress` across every send of that delivery and reads it afterwards. The question's
+    /// bytes go as they are, so asking again writes nothing and takes no memory.
     pub async fn send_relay(
         &self,
         peer_node_id: &ClusterNodeName,
         payload: RelayPayload,
+        question: &RelayQuestion,
         progress: &RelaySendProgress,
     ) -> Result<(), Report<TransportError>> {
-        self.inner.send_relay(peer_node_id, payload, progress).await
+        self.inner
+            .send_relay(peer_node_id, payload, question, progress)
+            .await
     }
 
     /// Ask `peer_node_id` to cancel `delivery`, whose sender captured `timing`. A cancellation
@@ -1908,6 +1970,13 @@ pub enum TransportError {
     BulkReceiveWindowRefused { peer: ClusterNodeName },
     #[error("transport is shutting down")]
     ShuttingDown,
+    /// What this node sent was never taken: `end` ended its delivery first, as the member leaving
+    /// ends the delivery of an acknowledgement still owed to it.
+    #[error("what was sent to node '{peer}' was not delivered: {end}")]
+    Undeliverable {
+        peer: ClusterNodeName,
+        end: retry::RetryEnd,
+    },
     #[error("connection to {0} is closed")]
     Closed(NodeEndpoint),
     /// The report beneath names what ended the stream for every request on it.
@@ -2074,6 +2143,7 @@ impl TransportError {
             | Self::InvalidConnectionSlot { .. }
             | Self::InvalidHandshake(_)
             | Self::ShuttingDown
+            | Self::Undeliverable { .. }
             | Self::RefusedByPeer { .. }
             | Self::IncompatiblePeer { .. } => false,
         }

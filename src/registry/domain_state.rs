@@ -67,8 +67,8 @@ use crate::registry::{
             ensure_inferencer_input_mappings, ensure_processor_output_flush_policies,
             ensure_processor_output_relays, ensure_processor_output_schemas,
             ensure_reorderer_key_compiles, ensure_wasm_processor_output_schemas,
-            ensure_wasm_processor_schemas_carry_no_decimal, ensure_window_processor_output_schemas,
-            parse_window_bound_duration, processor_input_schemas, validate_correlator,
+            ensure_window_processor_output_schemas, parse_window_bound_duration,
+            processor_input_schemas, validate_correlator,
             validate_correlator_input_sides_do_not_overlap, validate_correlator_output,
             validate_filter_where_for_internal_schemas, validate_from_where_for_internal_schemas,
             validate_generator_output, validate_inferencer_output_filter_map,
@@ -176,9 +176,7 @@ impl DomainState {
         for &(key, model) in &ordered {
             let identifier = &key.identifier;
             if let Some(client) = model.configured_client() {
-                let declaration = client
-                    .connector
-                    .client()
+                let declaration = nervix_models::ClientDeclaration::of(client.connector)
                     .assured("a configured client has a connector declaration");
                 declaration
                     .config
@@ -318,23 +316,6 @@ impl DomainState {
                             domain: domain.as_str().to_string(),
                             identifier: identifier.as_str().to_string(),
                             reason: "UDF arity must be between 1 and 8".to_string(),
-                        }));
-                    }
-                    // No column bridge reads or writes a DECIMAL, so the signature is refused
-                    // before the UDF compiles.
-                    for argument in &udf.arguments {
-                        if argument.ty.holds_decimal() {
-                            return Err(Report::new(RegistryError::UdfDecimalArgument {
-                                domain: domain.clone(),
-                                udf: identifier.clone(),
-                                argument: argument.name.clone(),
-                            }));
-                        }
-                    }
-                    if udf.returns.ty.holds_decimal() {
-                        return Err(Report::new(RegistryError::UdfDecimalReturn {
-                            domain: domain.clone(),
-                            udf: identifier.clone(),
                         }));
                     }
                 }
@@ -529,13 +510,6 @@ impl DomainState {
                         &processor.from,
                         "wasm processor input",
                     )?;
-                    ensure_wasm_processor_schemas_carry_no_decimal(
-                        domain,
-                        identifier,
-                        models,
-                        processor,
-                        &input_schemas,
-                    )?;
                     let first_input_relay = processor_first_input_relay(
                         domain,
                         identifier,
@@ -653,7 +627,10 @@ impl DomainState {
                                         "this model was resolved as a client above, and every \
                                          client model configures a connector",
                                     );
-                                    if let Some(required) = kind.client_connector()
+                                    if let Some(required) =
+                                        nervix_models::IngestorEntityCapabilities::of(kind)
+                                            .reference
+                                            .client_connector()
                                         && found != required
                                     {
                                         return Err(Report::new(
@@ -708,7 +685,9 @@ impl DomainState {
                                         .kind
                                         .endpoint_type();
                                     if let Some(required) =
-                                        kind.capabilities().reference.endpoint_type()
+                                        nervix_models::IngestorEntityCapabilities::of(kind)
+                                            .reference
+                                            .endpoint_type()
                                         && found != required
                                     {
                                         return Err(Report::new(

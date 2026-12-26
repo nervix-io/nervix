@@ -273,17 +273,23 @@ correlator's `left` and `right` tables carry the key each record waits under as
 the CLI chapter for one-shot JSON output; programs consume `CommandOutcome.state` directly.
 
 To remove wrong rows from a running graph, use `DELETE DEDUPLICATOR <name> STATE keys [WHERE
-<condition>] [CANCEL AFTER <duration>];` or `DELETE RELAY <name> MATERIALIZED STATE record ...;`. To
-correct a relay's record in place, use `UPDATE RELAY <name> MATERIALIZED STATE record SET <field> =
-<expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`. Run the `SHOW` with the same
-condition first, because without `WHERE` the statement changes every row of every branch. No other
-state table accepts a change. Send the statement outside a transaction. Read [Processors →
-Delete Remembered Keys](../../../docs/src/processors.md#delete-remembered-keys), [Relay → Delete
-Materialized Records](../../../docs/src/relay.md#delete-materialized-records), [Relay → Correct A
-Materialized Record](../../../docs/src/relay.md#correct-a-materialized-record) and [State Inspection →
-Changing State](../../../docs/src/state-inspection.md#changing-state) for what a `SET` list reads and
-sets, partial results, lost owners, alterations during the statement and what consumers do without a
-record. Programs read `CommandOutcome.state_change`, which is present on a failed command too.
+<condition>] [CANCEL AFTER <duration>];`, `DELETE RELAY <name> MATERIALIZED STATE record ...;`, or
+`DELETE INFERENCER <name> STATE state ...;` (which clears each selected branch's carried record so
+its next accepted message starts from `INITIALIZE`). To correct a materialized relay's record or a
+stateful inferencer's carried record in place, use `UPDATE RELAY <name> MATERIALIZED STATE record
+SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];` or `UPDATE
+INFERENCER <name> STATE state SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER
+<duration>];`. Run the `SHOW` with the same condition first, because without `WHERE` the statement
+changes every row of every branch. No other state table accepts a change (`header` stays read-only,
+and stateless inferencers have no `state` table). Send the statement outside a transaction. Read
+[Processors → Delete Remembered Keys](../../../docs/src/processors.md#delete-remembered-keys),
+[Processors → Delete And Update Carried Inference State](../../../docs/src/processors.md#delete-and-update-carried-inference-state),
+[Relay → Delete Materialized Records](../../../docs/src/relay.md#delete-materialized-records),
+[Relay → Correct A Materialized Record](../../../docs/src/relay.md#correct-a-materialized-record)
+and [State Inspection → Changing State](../../../docs/src/state-inspection.md#changing-state) for
+what a `SET` list reads and sets, partial results, lost owners, alterations during the statement
+and what consumers do without a record. Programs read `CommandOutcome.state_change`, which is present
+on a failed command too.
 
 For Model, domain, logical resource and user metadata, read [Entity Labels](../../../docs/src/entity-labels.md)
 for supported targets, limits, staged resource and Model reads, and administrative admission.
@@ -919,6 +925,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - A `DURATION` UDF argument or result is a `DurationColumn` (`VecDurationColumn` for a list) in the
   Roto signature. Compute with its own operations and write a constant with a unit function such as
   `seconds(30)`; see `User-Defined Functions` → `Roto column operations`.
+- A `DECIMAL<p, s>` UDF argument or result is a `DecimalColumn` in Roto. Use
+  `VecDecimalColumn` for a flat list. To return different digits, call `rescale` with the
+  declared precision, scale and rounding mode. [Decimal Columns](../../../docs/src/udfs.md#decimal-columns)
+- A WASM guest receives exact Arrow decimal columns and lists. An oversized decimal the guest
+  emits goes to the validation error arms of that output route. [WASM Processor Guests](../../../docs/src/wasm-processor-guests.md#batch-envelope)
 - Include Roto `test` blocks with every agent-generated UDF. Creation runs those tests and rejects
   the UDF without persisting it when any test rejects.
 - Select `PARAMETRIZED BY <parametrizer>` or `UNPARAMETRIZED` explicitly. Normal processors preserve
@@ -1439,9 +1450,9 @@ For node CPU semaphore permits, memory ceilings, native runtime threads and deri
 watermarks, read [Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)
 before suggesting local overrides or interpreting DESCRIBE CLUSTER capacity lines.
 
-For domain drain, entity gates, remote acknowledgement timing, local relay and replica cadences,
-when a stop still under way is reported, payload unfolding or local ingest and snapshot capacity,
-read
+For domain drain, entity gates, remote acknowledgement timing, local branch expiration and replica
+cadences, when a stop still under way is reported, payload unfolding or local ingest and snapshot
+capacity, read
 [Node Settings → Data-Plane Runtime Policy And Capacity](../../../docs/src/node-settings.md#data-plane-runtime-policy-and-capacity).
 Use its class and live-change rules before suggesting server options or an `ALTER CLUSTER SET`
 statement. Related remote acknowledgement timings must form one valid committed group.

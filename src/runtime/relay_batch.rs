@@ -7,7 +7,7 @@
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::Timestamp;
 use nervix_primitives::sync::{Arc, StdArc};
 
@@ -150,6 +150,14 @@ pub(super) struct UnkeyedRelayBatchParts {
     pub(super) acks: Vec<AckSet>,
 }
 
+/// A relay batch cut in two.
+pub(super) struct CutRelayBatch {
+    /// The rows the cut was asked for.
+    pub(super) first: RelayRecordBatch,
+    /// The rows after them.
+    pub(super) rest: RelayRecordBatch,
+}
+
 impl RelayRecordBatch {
     /// Resolves `shares` shares of every row's acknowledgement as done: the shares consumers held
     /// that a drop destroyed before they took this batch.
@@ -185,6 +193,66 @@ impl RelayRecordBatch {
             claimed: self.claimed,
         })
     }
+
+    /// The rows of this batch after its first `rows` rows, with the same obligations as
+    /// [`Self::slice`].
+    pub(super) fn after(&self, rows: usize) -> Self {
+        let rows_after = self
+            .acks
+            .len()
+            .checked_sub(rows)
+            .verified("the caller counts rows of this batch");
+        self.slice(rows, rows_after)
+            .verified("the rows after a prefix are a suffix of their batch")
+    }
+
+    /// Cuts this batch after its first `rows` rows. Each half takes over the acknowledgement
+    /// shares and the branch keys of its own rows, so the cut copies none, and a relay that holds
+    /// this batch holds each half for itself from here on.
+    pub(super) fn cut_after(self, rows: usize) -> CutRelayBatch {
+        let Self {
+            key,
+            mut keys,
+            batch,
+            metadata,
+            mut acks,
+            relay_hold,
+            claimed,
+        } = self;
+        let rows_after = acks
+            .len()
+            .checked_sub(rows)
+            .verified("the caller cuts a batch within its rows");
+        let half = |offset: usize, length: usize| {
+            let rows = batch
+                .slice(offset, length)
+                .verified("both halves lie within the rows counted above");
+            Arc::new(rows)
+        };
+        let mut rest = Self {
+            key: key.clone(),
+            keys: keys.split_off(rows),
+            batch: half(rows, rows_after),
+            metadata: metadata.slice(rows, rows_after),
+            acks: acks.split_off(rows),
+            relay_hold: None,
+            claimed,
+        };
+        let mut first = Self {
+            key,
+            keys,
+            batch: half(0, rows),
+            metadata: metadata.slice(0, rows),
+            acks,
+            relay_hold: None,
+            claimed,
+        };
+        if let Some(hold) = relay_hold {
+            hold.divide_between(&mut first, &mut rest);
+        }
+        CutRelayBatch { first, rest }
+    }
+
     /// The Arrow rows the batch carries.
     pub(crate) fn record_batch(&self) -> &arrow_array::RecordBatch {
         self.batch.batch()
@@ -720,10 +788,15 @@ impl RelayRecordBatch {
             keys: self.keys.clone(),
             batch: self.batch.clone(),
             metadata: self.metadata.clone(),
-            acks: self.acks.iter().map(AckSet::attached).collect::<Vec<_>>(),
+            acks: self.attached_acks(),
             relay_hold: None,
             claimed: self.claimed,
         }
+    }
+
+    /// A share of each row's acknowledgement for one more holder, without a copy of the rows.
+    pub(super) fn attached_acks(&self) -> Vec<AckSet> {
+        self.acks.iter().map(AckSet::attached).collect::<Vec<_>>()
     }
 
     pub(super) fn attached_for_receivers(&self, receivers: usize) -> Self {

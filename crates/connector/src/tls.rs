@@ -24,6 +24,7 @@ use std::path::Path;
 
 pub use driver_files::{DriverTlsFiles, DriverTrust};
 use error_stack::{Report, ResultExt as _};
+use nervix_connector_declarations::ClientConfigReader;
 use nervix_primitives::sync::StdArc;
 use nervix_tls::PemDamage;
 pub use replacement_ca::{HostTrustReading, ReplacementCaTls};
@@ -185,22 +186,19 @@ impl HostTrustStore {
 }
 
 pub struct RustlsClientConfigProvider<'a> {
-    entries: &'a [nervix_models::ClientConfigEntry],
+    reader: ClientConfigReader<'a>,
     policy: &'a nervix_tls::OutwardTlsPolicy,
 }
 
 impl<'a> RustlsClientConfigProvider<'a> {
-    pub fn new(
-        entries: &'a [nervix_models::ClientConfigEntry],
-        policy: &'a nervix_tls::OutwardTlsPolicy,
-    ) -> Self {
-        Self { entries, policy }
+    pub fn new(reader: ClientConfigReader<'a>, policy: &'a nervix_tls::OutwardTlsPolicy) -> Self {
+        Self { reader, policy }
     }
 
     pub fn build(
         &self,
     ) -> Result<Option<StdArc<RustlsClientConfig>>, Report<TlsClientConfigError>> {
-        let tls = client_tls_paths(self.entries);
+        let tls = client_tls_paths(self.reader);
         if tls.is_empty() {
             return Ok(None);
         }
@@ -221,7 +219,7 @@ impl<'a> RustlsClientConfigProvider<'a> {
         &self,
         trust: ServerCertificateTrust,
     ) -> Result<StdArc<RustlsClientConfig>, Report<TlsClientConfigError>> {
-        self.build_config(&client_tls_paths(self.entries), trust)
+        self.build_config(&client_tls_paths(self.reader), trust)
     }
 
     fn build_config(
@@ -363,11 +361,28 @@ mod tests {
     use std::path::PathBuf;
 
     use meticulous::{OptionExt as _, ResultExt as _};
+    use nervix_connector_declarations::{ClientConfigKey, ClientConfigSchema, ConnectorKind};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
     use rustls_pki_types::PrivateKeyDer;
 
     use super::*;
     use crate::client_config::tests::DamagedKeyFile;
+
+    pub(super) const TLS_TEST_SCHEMA: ClientConfigSchema = ClientConfigSchema::new(
+        &[
+            ClientConfigKey::TLS_CA,
+            ClientConfigKey::TLS_CERT,
+            ClientConfigKey::TLS_KEY,
+        ],
+        &[],
+        &[],
+    );
+
+    pub(super) fn tls_reader(
+        entries: &[nervix_models::ClientConfigEntry],
+    ) -> ClientConfigReader<'_> {
+        ClientConfigReader::new(ConnectorKind::Http, TLS_TEST_SCHEMA, entries)
+    }
 
     pub(super) fn entry(key: &str, value: &std::path::Path) -> nervix_models::ClientConfigEntry {
         nervix_models::ClientConfigEntry {
@@ -460,7 +475,7 @@ mod tests {
             if trust_authority {
                 entries.push(self.authority());
             }
-            RustlsClientConfigProvider::new(&entries, &Default::default())
+            RustlsClientConfigProvider::new(tls_reader(&entries), &Default::default())
                 .build_with_server_trust(trust)
                 .expect("the fixture's client configuration should build")
         }
@@ -536,7 +551,7 @@ mod tests {
     #[test]
     fn required_client_config_builds_without_client_tls_entries() {
         let entries = Vec::new();
-        RustlsClientConfigProvider::new(&entries, &Default::default())
+        RustlsClientConfigProvider::new(tls_reader(&entries), &Default::default())
             .build_with_default_roots()
             .expect("default-root TLS config should build");
     }
@@ -551,7 +566,7 @@ mod tests {
             entry("tls_cert_file", &certificate),
             entry("tls_key_file", &fixture.directory.path().join("server.key")),
         ];
-        let client = RustlsClientConfigProvider::new(&identity, &Default::default())
+        let client = RustlsClientConfigProvider::new(tls_reader(&identity), &Default::default())
             .build()
             .expect("the certificate and its key are complete")
             .assured("a client that names TLS files has a configuration");
@@ -573,7 +588,7 @@ mod tests {
             entry("tls_cert_file", &combined),
             entry("tls_key_file", &combined),
         ];
-        let client = RustlsClientConfigProvider::new(&identity, &Default::default())
+        let client = RustlsClientConfigProvider::new(tls_reader(&identity), &Default::default())
             .build()
             .expect("the file holds a certificate and its key")
             .assured("a client that names TLS files has a configuration");
@@ -602,9 +617,10 @@ mod tests {
             ),
         ] {
             let identity = [entry("tls_cert_file", file), entry("tls_key_file", file)];
-            let refused = RustlsClientConfigProvider::new(&identity, &Default::default())
-                .build()
-                .expect_err("one part of the identity is missing");
+            let refused =
+                RustlsClientConfigProvider::new(tls_reader(&identity), &Default::default())
+                    .build()
+                    .expect_err("one part of the identity is missing");
             let shown = format!("{refused:#}");
             assert!(shown.ends_with(&named), "{shown} does not end with {named}");
         }
@@ -634,9 +650,10 @@ mod tests {
                     vec![certificate.clone(), entry("tls_key_file", &file)],
                 ),
             ] {
-                let refused = RustlsClientConfigProvider::new(&entries, &Default::default())
-                    .build()
-                    .expect_err("a damaged TLS file must fail the configuration");
+                let refused =
+                    RustlsClientConfigProvider::new(tls_reader(&entries), &Default::default())
+                        .build()
+                        .expect_err("a damaged TLS file must fail the configuration");
                 damaged.assert_withheld_by(&refused);
                 let named = format!("{label} '{}' {}", file.display(), damaged.damage);
                 let shown = format!("{refused:#}");
@@ -655,7 +672,7 @@ mod tests {
         )
         .expect("the malformed certificate fixture should be writable");
         let malformed_ca = [entry("tls_ca_file", &malformed_certificate)];
-        let error = RustlsClientConfigProvider::new(&malformed_ca, &Default::default())
+        let error = RustlsClientConfigProvider::new(tls_reader(&malformed_ca), &Default::default())
             .build()
             .expect_err("malformed CA PEM must fail parsing");
         assert!(matches!(
@@ -670,7 +687,7 @@ mod tests {
         )
         .expect("the invalid certificate fixture should be writable");
         let invalid_ca = [entry("tls_ca_file", &invalid_certificate)];
-        let error = RustlsClientConfigProvider::new(&invalid_ca, &Default::default())
+        let error = RustlsClientConfigProvider::new(tls_reader(&invalid_ca), &Default::default())
             .build()
             .expect_err("invalid CA DER must fail trust-store insertion");
         assert!(matches!(
@@ -688,7 +705,7 @@ mod tests {
             entry("tls_cert_file", &empty_certificate),
             entry("tls_key_file", &invalid_key),
         ];
-        let error = RustlsClientConfigProvider::new(&identity, &Default::default())
+        let error = RustlsClientConfigProvider::new(tls_reader(&identity), &Default::default())
             .build()
             .expect_err("invalid private-key PEM must fail parsing");
         assert!(matches!(
@@ -700,9 +717,10 @@ mod tests {
             entry("tls_cert_file", &malformed_certificate),
             entry("tls_key_file", &invalid_key),
         ];
-        let error = RustlsClientConfigProvider::new(&malformed_identity, &Default::default())
-            .build()
-            .expect_err("malformed client certificate PEM must fail parsing");
+        let error =
+            RustlsClientConfigProvider::new(tls_reader(&malformed_identity), &Default::default())
+                .build()
+                .expect_err("malformed client certificate PEM must fail parsing");
         assert!(matches!(
             error.current_context(),
             TlsClientConfigError::ParseClientCertificate
