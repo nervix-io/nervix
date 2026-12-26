@@ -103,6 +103,41 @@ impl ParametrizerPartitionService {
         owner.last_save == RegistrySave::Stored && self.table_is_current(owner, news)
     }
 
+    /// Whether the partition `holder` may forget the keys `owner` took over from it.
+    ///
+    /// A node hears from the two partitions in any order. If it heard first that `holder` lost a
+    /// key, it would find the key in no table and delete the key's state, which can be the only
+    /// one. So every node that may keep such state has to know first where the key is now, also a
+    /// node that is out of reach or runs no graph. Neither a record nor a claim waits for that.
+    ///
+    /// A record would wait where Kafka or Pulsar places the keys. The former partition can still get
+    /// older records of the key, and takes none of them before it has forgotten the key. So it waits
+    /// only for the nodes within reach there.
+    pub(super) fn former_partition_may_forget(
+        &self,
+        owner: &ParametrizerPartition,
+        holder: Unit,
+        news: &impl FollowerNews,
+    ) -> bool {
+        if !self.claim_steps_are_settled(owner, news) {
+            return false;
+        }
+        if owner.former_partition_takes_records() {
+            return true;
+        }
+        let Some(keeper) = owner.keeper_without_table(holder) else {
+            return true;
+        };
+        tracing::debug!(
+            subject = ?owner.subject,
+            ?holder,
+            ?keeper,
+            "a former partition keeps the keys taken over from it until a node with state of them \
+             knows their new partition"
+        );
+        false
+    }
+
     /// Bring this node's view, and every follower `news` reaches, to the table of `owner`. `change`
     /// is the decision the caller just took, or nothing when it only repairs what somebody missed.
     ///
@@ -179,7 +214,7 @@ impl ParametrizerPartitionService {
     pub(super) async fn take_news<Fetched>(
         &self,
         peer: &ClusterNodeName,
-        news: BranchPublicationRequest,
+        news: &BranchPublicationRequest,
         fetch: impl Fn(u64) -> Fetched,
     ) -> Result<HeldBranchTable, RemoteOperationFailure>
     where
@@ -192,11 +227,11 @@ impl ParametrizerPartitionService {
         }
         match news {
             BranchPublicationRequest::Publish(change) => {
-                self.publish(&change);
+                self.publish(change);
                 Ok(self.held_table())
             }
             BranchPublicationRequest::ReplaceTable { version, .. } => {
-                let installed = self.install_table(|| fetch(version)).await;
+                let installed = self.install_table(|| fetch(*version)).await;
                 installed.map_err(|error| {
                     RemoteOperationFailure::failed(
                         subject_failure(&self.subject),
@@ -249,7 +284,7 @@ impl ParametrizerPartitionService {
             nervix_primitives::task::consume_budget().await;
             let replaced = self.view.load_full();
             let question = self.confirmation.begin_question();
-            let table = StdArc::new(fetch().await?);
+            let table = StdArc::new(fetch().await?.in_place_of(&replaced));
             let version = table.version;
             let found = self.view.compare_and_swap(&replaced, table);
             if StdArc::ptr_eq(&found, &replaced) {
@@ -365,10 +400,14 @@ impl Runtime {
             .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(&subject)))?;
         // The owner waits for this answer while it holds its placement lock. The pages of its table
         // come from the view it published, without that lock.
-        service
-            .take_news(peer, request, |version| {
+        let held = service
+            .take_news(peer, &request, |version| {
                 Box::pin(self.fetch_branch_partition_view(&subject, peer.clone(), Some(version)))
             })
-            .await
+            .await;
+        if let BranchPublicationRequest::Publish(change) = &request {
+            self.end_witnessed_departures(&service, change);
+        }
+        held
     }
 }

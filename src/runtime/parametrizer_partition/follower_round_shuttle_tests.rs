@@ -1,14 +1,15 @@
 //! A partition owner's rounds against what is left of the rounds that were cut short before them,
-//! against a follower whose node runs its first graphs or comes back meanwhile, against the
-//! questions of a follower, and against a unit that restores its branches there, explored under
-//! Shuttle.
+//! against a follower whose node runs its first graphs, is out of reach or comes back meanwhile,
+//! against the questions of a follower, and against a unit that restores its branches there,
+//! explored under Shuttle.
 //!
 //! Layer: test harness.
 //! - **Owns.** The invariants that a follower keeps the table its owner brought it to, whenever the
 //!   news of a round that was cut short still reaches it, that a node which begins to run graphs or
-//!   comes back during a round never stays at an older table than its owner's, that a unit never
-//!   goes by a table older than its question about it, and that a unit tells the copy of a key it
-//!   claimed from an outdated one whenever its node can.
+//!   comes back during a round never stays at an older table than its owner's, that a node with
+//!   state of a key knows the key in its new partition before the former one may forget it, that a
+//!   unit never goes by a table older than its question about it, and that a unit tells the copy of
+//!   a key it claimed from an outdated one whenever its node can.
 //! - **Depends on.** The production owner, its rounds, the production views of both nodes, what
 //!   they tell of a unit's prior claims and the model harness's Shuttle runner.
 //! - **Must not know.** Connections, sockets, or whose request a round ended with.
@@ -24,6 +25,10 @@
 //! A node out of reach misses what the owner decides, and does not know that it does. The owner
 //! hears of its return, and a unit on that node asks before it goes by the table.
 //!
+//! A node that keeps state of a key deletes it once it finds the key in no partition. The owner
+//! that takes the key over answers without a node out of reach, but such a node may hear from the
+//! former partition first when it is back.
+//!
 //! A unit's stored lifecycle can name a key that a change of the partition count moves to it. When
 //! the partition got the key before the unit read that lifecycle, the unit can have claimed it. A
 //! copy whose key the partition gets later is outdated. The unit can also claim a key without a
@@ -37,6 +42,7 @@
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_model_harness::shuttle::check_interleavings;
+use nervix_models::ResolvedParametrizerPartitions;
 use nervix_primitives::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -45,12 +51,14 @@ use nervix_primitives::{
     task::JoinHandle,
 };
 use nervix_recovery::Discarded as _;
+use nonzero_ext::nonzero;
 
 use super::{
     super::{
         confirmation::TableAnswer,
         prior_claims::PriorClaim,
         tests::{at, ordered, tenant},
+        transition::BranchStateKeepers,
     },
     tests::{Stored, Table, complete_table, node, owner_from, owning, served_table, service},
     *,
@@ -148,7 +156,7 @@ impl Nodes {
             return Err(BranchExchangeRefusal::RunsNoGraph);
         }
         self.follower
-            .take_news(&owning(), news, |version| self.pages_of(version))
+            .take_news(&owning(), &news, |version| self.pages_of(version))
             .await
             .map_err(BranchExchangeRefusal::Operation)
     }
@@ -168,6 +176,13 @@ impl Nodes {
         let table = served_table(&self.home);
         nervix_primitives::task::yield_now().await;
         self.follower.take_read_table(&table, question);
+    }
+
+    /// The follower's node is out of the owner's reach for a moment.
+    async fn be_out_of_reach_for_a_moment(&self) {
+        self.follower_in_reach.send_replace(false);
+        nervix_primitives::task::yield_now().await;
+        self.follower_in_reach.send_replace(true);
     }
 }
 
@@ -388,6 +403,111 @@ fn rounds_around_the_first_graphs_of_a_follower() {
 #[test]
 fn shuttle_a_follower_that_runs_its_first_graphs_is_never_left_behind() {
     check_interleavings(rounds_around_the_first_graphs_of_a_follower);
+}
+
+/// A key that `owner` takes over from partition `holder` when the count changes from two partitions
+/// to one. The follower's node keeps state of the key in the unit of its former partition.
+struct Takeover {
+    key: BranchKey,
+    holder: Unit,
+}
+
+impl Takeover {
+    fn begin(owner: &mut ParametrizerPartition) -> Self {
+        let holder = Unit::partition(1);
+        let mut keepers = BranchStateKeepers::default();
+        keepers.add(holder, node("node-2"));
+        let subject = owner.subject.clone();
+        owner.transition = Some(OwnerTransition::begin(
+            &Runtime::default(),
+            &subject,
+            UnitPartitionTransition {
+                parametrizer: subject.parametrizer.clone(),
+                epoch: subject.epoch,
+                current: RelayPartitioning::Whole,
+                previous: RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(
+                    nonzero!(2u16),
+                )),
+                unit: subject.unit,
+            },
+            Arc::new(keepers),
+            &owner.registry,
+        ));
+        Self {
+            key: tenant("beta"),
+            holder,
+        }
+    }
+
+    /// Whether the former partition may forget the key now.
+    fn may_be_forgotten(&self, owner: &ParametrizerPartition, way: &Way) -> bool {
+        way.nodes
+            .home
+            .former_partition_may_forget(owner, self.holder, way)
+    }
+
+    /// If the former partition may forget the key now, the follower's node can hear of that at any
+    /// moment. So it has to know the key in its new partition already.
+    fn is_not_lost(&self, owner: &ParametrizerPartition, way: &Way) {
+        if self.may_be_forgotten(owner, way) {
+            assert!(
+                way.nodes.follower.view.load().entry(&self.key).is_some(),
+                "a node with state of a key would find it in neither partition, and delete it"
+            );
+        }
+    }
+}
+
+/// The owner takes a key over while the follower's node is out of reach for a moment, and a request
+/// whose round is cut short places another branch right after that. Whenever the former partition may
+/// forget the key, the follower's node knows it in its new partition. Once the node is back, the
+/// owner's own look is enough to let the former partition forget the key.
+fn a_takeover_while_a_node_with_state_is_out_of_reach() {
+    shuttle::future::block_on(async {
+        let (mut owner, home) = owner_from(Stored::default(), vec![node("node-2")]);
+        let nodes = Arc::new(Nodes::new(home));
+        nodes.pages_arrive.send_replace(true);
+        let way = Way {
+            nodes: nodes.clone(),
+        };
+        let moving = Takeover::begin(&mut owner);
+        // A node that knows no table of a partition finds no key missing, and deletes nothing.
+        way.place(&mut owner, "acme", 1).await;
+
+        let absence = nervix_primitives::task::spawn({
+            let nodes = nodes.clone();
+            async move { nodes.be_out_of_reach_for_a_moment().await }
+        });
+        let claimed = owner.admit_claimed(ordered(&moving.key), at(1), 1, moving.holder);
+        nodes
+            .home
+            .publish_table(&mut owner, Some(&claimed), &way)
+            .await
+            .assured("the follower answers whatever it hears");
+        moving.is_not_lost(&owner, &way);
+        way.place_for_a_request_that_ends(&mut owner, "gamma", 2)
+            .await;
+        moving.is_not_lost(&owner, &way);
+        absence.await.assured(MODEL_TASK_JOINS);
+
+        if nodes.home.owes_news(&owner, &way) {
+            nodes
+                .home
+                .publish_table(&mut owner, None, &way)
+                .await
+                .assured("the follower answers whatever it hears");
+        }
+        moving.is_not_lost(&owner, &way);
+        assert!(
+            moving.may_be_forgotten(&owner, &way),
+            "a node that is back holds the forget back only until it has the owner's table"
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_former_partition_keeps_a_key_until_a_node_with_its_state_knows_the_new_one() {
+    check_interleavings(a_takeover_while_a_node_with_state_is_out_of_reach);
 }
 
 /// The follower's node comes back while the owner tells its followers of a change. The round of that

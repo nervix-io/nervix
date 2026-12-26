@@ -11,8 +11,8 @@
 //! Layer: data plane.
 //! - **Owns.** Whether a branch may pass on what it holds back, the signal by which its unit tells
 //!   it that the list names it, finding the branches of a unit that wait for that signal, whether
-//!   the lists this node knows may decide about the branches a unit restored, and what they say
-//!   about one lifetime of a key.
+//!   the lists this node knows may decide about the branches a unit restored or took while no list
+//!   named them, and what they say about one lifetime of a key.
 //! - **Depends on.** The unit's branch registry, this node's views of a parametrizer's partitions
 //!   and their owners' confirmation of them.
 //! - **Must not know.** What a copy holds, when a processor releases it, how a partition decides
@@ -150,6 +150,8 @@ enum ListQuestion {
     /// The lists decide: their owners confirmed them, this node decides them itself, or the unit
     /// restored no branch.
     Settled,
+    /// The lists decide, and the unit has yet to go by them, although there was nobody to ask.
+    Answered,
     /// The owners are asked.
     Asked {
         lists: Arc<FollowedTables>,
@@ -192,13 +194,22 @@ impl ListConfirmation {
         }
     }
 
+    /// The same confirmation, for a unit that is to go by its own list now in any case. An owner's
+    /// answer has it do so. Where there is nobody to ask, the question counts as answered at once.
+    pub(super) fn or_answered_at_once(mut self) -> Self {
+        if let ListQuestion::Settled = self.own {
+            self.own = ListQuestion::Answered;
+        }
+        self
+    }
+
     /// Whether the unit's question about every list is settled.
     pub(super) fn is_settled(&self) -> bool {
         self.own.is_settled() && self.others.is_settled()
     }
 
-    /// Resolves each time the owners of the unit's own list, or of the others, confirmed theirs,
-    /// and never once the question is settled.
+    /// Resolves each time the question about the unit's own list, or the one about the others, is
+    /// answered, and never once both are settled.
     pub(super) async fn progressed(&mut self) {
         nervix_primitives::select! {
             biased;
@@ -251,15 +262,15 @@ impl ListQuestion {
     fn is_settled(&self) -> bool {
         match self {
             Self::Settled => true,
-            Self::Asked { .. } => false,
+            Self::Answered | Self::Asked { .. } => false,
         }
     }
 
-    /// Resolves once the owners confirmed the lists, and never when the question was settled
-    /// before.
+    /// Resolves once the question is answered, and never when it was settled before.
     async fn settled(&mut self) {
         match self {
             Self::Settled => std::future::pending::<()>().await,
+            Self::Answered => {}
             Self::Asked { confirmed, .. } => confirmed.cancelled().await,
         }
         *self = Self::Settled;
@@ -269,11 +280,138 @@ impl ListQuestion {
     /// complete list that arrived since decides at once, before its owner has answered.
     fn lists_decide(&self) -> bool {
         match self {
-            Self::Settled => true,
+            Self::Settled | Self::Answered => true,
             Self::Asked {
                 lists, confirmed, ..
             } => confirmed.is_cancelled() || lists.are_current(),
         }
+    }
+}
+
+/// One of the confirmations that a unit asks for one after another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ConfirmationTurn(u64);
+
+impl ConfirmationTurn {
+    fn next(self) -> Self {
+        let next = self
+            .0
+            .checked_add(1)
+            .assured("one unit asks for fewer than 2^64 confirmations");
+        Self(next)
+    }
+}
+
+/// The confirmations of a unit that also takes state of branches no list on this node names.
+///
+/// Such a branch can have begun while this node was out of its owner's reach, so the lists say as
+/// little about it as about one the unit restored. What the unit took that way waits for a
+/// confirmation the unit asks for afterwards. It asks for one at a time, and the next one covers
+/// whatever it took until then.
+#[derive(Debug)]
+pub(super) struct ListConfirmations {
+    /// The one the unit asked for last.
+    current: ListConfirmation,
+    turn: ConfirmationTurn,
+    /// The turn that everything the unit holds waits for at least.
+    opening: ConfirmationTurn,
+    /// Whether something the unit took waits for the turn after the current one.
+    next_awaited: bool,
+}
+
+impl ListConfirmations {
+    /// Of a unit that holds nothing yet, whose lists all decide.
+    pub(super) fn of_empty_unit() -> Self {
+        let turn = ConfirmationTurn(0);
+        Self {
+            current: ListConfirmation::without_restored_branches(),
+            turn,
+            opening: turn,
+            next_awaited: false,
+        }
+    }
+
+    /// Everything the unit holds waits for `confirmation` from now on, which it just asked for.
+    pub(super) fn open_with(&mut self, confirmation: ListConfirmation) {
+        self.go_on_with(confirmation);
+        self.opening = self.turn;
+    }
+
+    /// Takes the next turn, with `confirmation`, which the unit just asked for.
+    pub(super) fn go_on_with(&mut self, confirmation: ListConfirmation) {
+        self.turn = self.turn.next();
+        self.current = confirmation;
+        self.next_awaited = false;
+    }
+
+    /// The turn that covers what the unit takes now.
+    pub(super) fn await_next(&mut self) -> ConfirmationTurn {
+        self.next_awaited = true;
+        self.turn.next()
+    }
+
+    /// Whether the unit is to ask for the next confirmation now.
+    pub(super) fn next_is_due(&self) -> bool {
+        self.next_awaited && self.current.is_settled()
+    }
+
+    /// Whether the question of the current turn is settled.
+    pub(super) fn is_settled(&self) -> bool {
+        self.current.is_settled()
+    }
+
+    /// Resolves as [`ListConfirmation::progressed`] does for the current turn.
+    pub(super) async fn progressed(&mut self) {
+        self.current.progressed().await;
+    }
+
+    /// What every list may decide about now. The unit asks before it reads a list. Whatever a list
+    /// says afterwards is at least as new as the word of its owner that lets it decide, while one
+    /// that was read before can lack a branch that this very word vouches for.
+    pub(super) fn decided(&self) -> DecidedTurns {
+        let first_open = if self.current.every_list_decides() {
+            self.turn.next()
+        } else {
+            self.turn
+        };
+        let last_awaited = if self.next_awaited {
+            self.turn.next()
+        } else {
+            self.turn
+        };
+        DecidedTurns {
+            opening: self.opening,
+            last_awaited,
+            first_open,
+        }
+    }
+}
+
+/// Up to which of its confirmations the lists decided about what a unit holds, at the moment the
+/// unit asked.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DecidedTurns {
+    /// The turn that everything the unit holds waits for at least.
+    opening: ConfirmationTurn,
+    /// The last turn that anything the unit holds can wait for.
+    last_awaited: ConfirmationTurn,
+    /// The first turn that some owner had yet to answer.
+    first_open: ConfirmationTurn,
+}
+
+impl DecidedTurns {
+    /// Whether every list may decide about what waits for `awaited`, or for no turn of its own.
+    pub(super) fn cover(self, awaited: Option<ConfirmationTurn>) -> bool {
+        let awaited = match awaited {
+            Some(awaited) => awaited.max(self.opening),
+            None => self.opening,
+        };
+        awaited < self.first_open
+    }
+
+    /// Whether every list may decide about everything the unit holds.
+    pub(super) fn cover_everything(self) -> bool {
+        self.last_awaited < self.first_open
     }
 }
 

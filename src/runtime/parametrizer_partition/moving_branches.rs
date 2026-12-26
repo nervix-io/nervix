@@ -1,0 +1,548 @@
+//! What this node's views of a parametrizer's partitions together say about a branch while the
+//! partition count changes.
+//!
+//! A branch moves in three steps. Its next partition takes it over and tells the nodes that follow
+//! it, then has the former partition forget the branch, and that one tells its own followers. A
+//! node that is out of reach of the next partition's owner for a moment hears the last step alone.
+//! None of its views names the branch then, although the branch goes on, and what this node holds of
+//! it can be the only copy.
+//!
+//! So a view notes which branches left its partition, as part of what it knows from the partition's
+//! owner. Whether such a branch still exists is unknown here, until another view names it or the
+//! owners of all partitions confirmed their tables on this node after it left. A branch that none of
+//! those tables names has ended.
+//!
+//! A unit can also begin with a branch that no view here ever named, because this node was out of
+//! reach when the branch began. No view can note where that one went, so the unit has the owners
+//! confirm their tables before it goes by the views at all.
+//!
+//! Layer: data plane.
+//!
+//! - **Owns.** The look across the views of every partition of the present and the previous count,
+//!   what a view notes of the branches that left its partition, and when this node asks the owners
+//!   where they went.
+//! - **Depends on.** The partition services with their views, the change of the partition count that
+//!   a plan carries, and the owners' confirmation of their tables.
+//! - **Must not know.** What a unit keeps or ends, how one partition takes a key over from another,
+//!   or Plexus text.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
+)]
+
+use meticulous::ResultExt as _;
+use nervix_primitives::sync::{Notify, blocking::OnceLock};
+
+use super::*;
+use crate::runtime::partition_claims::KeyPartitionTarget;
+
+/// What a view knows of the branches that left its partition while the partition count changes.
+///
+/// It is a part of the view, and follows from nothing but the tables and decisions of the
+/// partition's owner. It names at most the branches that those named before.
+#[derive(Clone)]
+pub(super) struct Departures {
+    /// The change, as the view's own partition takes part in it.
+    transition: Arc<UnitPartitionTransition>,
+    /// Of each key whose branch left and may go on in another partition, the last such branch. The
+    /// view's table names none of them.
+    departed: BranchTable,
+}
+
+impl Departures {
+    /// What a view knows as it begins to follow its partition in `transition`. `order` is that of
+    /// the view's own table.
+    fn begin(transition: Arc<UnitPartitionTransition>, order: BranchKeyOrder) -> Self {
+        Self {
+            transition,
+            departed: BranchTable::empty(order),
+        }
+    }
+
+    /// Notes that the branch of `key`, which the table named in `incarnation` and names no more, may
+    /// go on elsewhere.
+    pub(super) fn note(&mut self, key: OrderedBranchKey, incarnation: u64) {
+        self.departed.admit(key, incarnation, None);
+    }
+
+    /// Takes back what was noted of the branch of `key` in `incarnation`, if anything was. A note of
+    /// another branch of the key stays.
+    pub(super) fn take_back(&mut self, key: &BranchKey, incarnation: u64) {
+        let same_branch = self
+            .departed
+            .entry(key)
+            .is_some_and(|noted| noted.incarnation == incarnation);
+        if same_branch {
+            self.departed.remove(key);
+        }
+    }
+
+    /// Whether a branch of `key` left the partition and may go on in another one.
+    fn may_go_on(&self, key: &BranchKey) -> bool {
+        self.departed.entry(key).is_some()
+    }
+
+    /// Whether there is nothing to find out.
+    fn is_empty(&self) -> bool {
+        self.departed.branches.len() == 0
+    }
+
+    /// What remains once this node knows where everything in `found` went.
+    fn without(&self, found: &Self) -> Self {
+        let mut remaining = self.clone();
+        for (key, left) in found.departed.branches.iter() {
+            // A later branch of the same key can have left since.
+            remaining.take_back(key, left.incarnation);
+        }
+        remaining
+    }
+}
+
+impl BranchTableView {
+    /// Whether the partition takes part in a change of the partition count here.
+    pub(super) fn takes_part_in_change(&self) -> bool {
+        self.departures.is_some()
+    }
+
+    /// Whether the table names the branch of `key` in `incarnation`.
+    fn names(&self, key: &BranchKey, incarnation: u64) -> bool {
+        self.entry(key)
+            .is_some_and(|entry| entry.incarnation == incarnation)
+    }
+
+    /// This complete table, in the place of `replaced`, with what the node knows of the branches
+    /// that left the partition.
+    ///
+    /// The node missed how a branch left that only `replaced` names. It can have ended, and it can
+    /// have moved. A branch that this table names has not left, whatever the node noted while it knew
+    /// less. It can leave as soon as this table is in place, and is noted again then. So a note that
+    /// an owner's answer ends is never one that was made after the owner was asked.
+    pub(super) fn in_place_of(mut self, replaced: &Self) -> Self {
+        let Some(known) = &replaced.departures else {
+            return self;
+        };
+        let mut departures = known.clone();
+        for (key, left) in known.departed.branches.iter() {
+            if self.names(key, left.incarnation) {
+                departures.take_back(key, left.incarnation);
+            }
+        }
+        for (key, held) in replaced.branches.iter() {
+            if self.names(key, held.incarnation)
+                || !departures.transition.misplaces(&Some(key.clone()))
+            {
+                continue;
+            }
+            let key = departures
+                .departed
+                .ordered(key.clone())
+                .assured("a view notes its branches in the order of its table");
+            departures.note(key, held.incarnation);
+        }
+        self.departures = Some(departures);
+        self
+    }
+}
+
+/// Finds out where the branches went that left a partition, each time a look came upon one. It runs
+/// for as long as the partition takes part in the change.
+pub(super) struct DepartureSettling {
+    /// Holds the wish of a look that came while the last one was served.
+    wanted: Arc<Notify>,
+    /// Set as the partition enters the change.
+    task: OnceLock<AbortOnDropHandle<()>>,
+}
+
+impl DepartureSettling {
+    /// Of a partition in no change.
+    pub(super) fn idle() -> Self {
+        Self {
+            wanted: Arc::new(Notify::new()),
+            task: OnceLock::new(),
+        }
+    }
+
+    /// From now on `task` serves the looks.
+    fn begin(&self, task: AbortOnDropHandle<()>) {
+        self.task
+            .set(task)
+            .assured("a partition's service enters its change once, before it is installed");
+    }
+
+    fn request(&self) {
+        self.wanted.notify_one();
+    }
+
+    pub(super) fn end(&self) {
+        if let Some(task) = self.task.get() {
+            task.abort();
+        }
+    }
+}
+
+impl ParametrizerPartitionService {
+    /// From now on the view notes which branches leave the partition in `transition`. `former` is
+    /// the view this node had of the partition before, if any, whose notes it takes over.
+    fn enter_transition(
+        &self,
+        transition: UnitPartitionTransition,
+        former: Option<&BranchTableView>,
+    ) {
+        let order = self.view.load().branches.order().clone();
+        // A parametrizer that was declared anew with other fields had none of its keys here.
+        let former = former.filter(|former| former.branches.order() == &order);
+        let departures = Departures::begin(Arc::new(transition), order);
+        self.view.rcu(|view| {
+            let mut next = BranchTableView::clone(view);
+            next.departures = Some(departures.clone());
+            StdArc::new(match former {
+                Some(former) => next.in_place_of(former),
+                None => next,
+            })
+        });
+    }
+
+    /// The partition count changes no more for this partition. A unit that is still in the change
+    /// learns nothing here about a branch the table does not name.
+    pub(super) fn leave_transition(&self) {
+        self.settling.end();
+        self.view.rcu(|view| {
+            if view.departures.is_none() {
+                return view.clone();
+            }
+            let mut next = BranchTableView::clone(view);
+            next.departures = None;
+            StdArc::new(next)
+        });
+    }
+
+    /// Forgets what the view knew of the branches in `found`. This node knows where they went.
+    fn end_departures(&self, found: &Departures) {
+        if found.is_empty() {
+            return;
+        }
+        self.view.rcu(|view| {
+            let Some(departures) = &view.departures else {
+                return view.clone();
+            };
+            let mut next = BranchTableView::clone(view);
+            next.departures = Some(departures.without(found));
+            StdArc::new(next)
+        });
+    }
+}
+
+/// What one view had to find out as this node began to ask the owners.
+struct NotedDepartures {
+    subject: BranchPartitionSubject,
+    generation: u64,
+    departures: Departures,
+}
+
+impl Runtime {
+    /// Whether a published view of `parametrizer` under `transition` holds a branch of `key` that
+    /// `holds` accepts.
+    ///
+    /// While a key moves to another partition, its former unit retains the old table entry until
+    /// the owner drains or removes it. Followers keep their state for the partition claim while
+    /// that entry exists. A missing service is unknown, so it cannot authorize state removal.
+    /// During a repartition, an old processor unit keeps a key until its new unit has claimed
+    /// the state. Read the already published views to distinguish that move from an eviction.
+    /// An unknown view is conservative: it cannot authorize dropping the old state.
+    ///
+    /// The views change while they are read one after another, so a branch can reach the first one
+    /// just after it was read and leave the last one just before. A view loses a branch without a
+    /// note of it only once the view of the branch's next partition names it. So a branch that the
+    /// first reading missed that way is in a view by the time the second one begins.
+    fn branch_partition_views_hold_where(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        holds: impl Fn(BranchTableEntry) -> bool,
+    ) -> Option<bool> {
+        match self.look_in_partition_views(domain, parametrizer, transition, key, &holds) {
+            Some(false) => {
+                self.look_in_partition_views(domain, parametrizer, transition, key, &holds)
+            }
+            decided => decided,
+        }
+    }
+
+    /// Reads each view once. A branch that left its partition and may go on in another one is
+    /// unknown, and this node begins to find out about it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the committed partition count bounds one scan of immutable owner views"
+        )
+    )]
+    fn look_in_partition_views(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        holds: &impl Fn(BranchTableEntry) -> bool,
+    ) -> Option<bool> {
+        // A shrink keeps the previous count's extra units scheduled until their processor
+        // state has moved. Their owner views still name live incarnations before a new
+        // partition claims them; omitting those views would authorize an early removal.
+        let units = transition.units();
+        if units.is_empty() {
+            return None;
+        }
+        let mut unknown = false;
+        let mut departed_from = None;
+        for unit in units {
+            let subject = BranchPartitionSubject {
+                domain: domain.clone(),
+                parametrizer: parametrizer.clone(),
+                unit,
+                epoch: transition.epoch,
+            };
+            let Ok(service) = self.branch_partition_service(&subject) else {
+                unknown = true;
+                continue;
+            };
+            let view = service.view.load();
+            if view.owner.as_ref() != Some(&service.scheduled_owner) {
+                unknown = true;
+                continue;
+            }
+            if view.entry(key).is_some_and(holds) {
+                return Some(true);
+            }
+            match &view.departures {
+                Some(departures) if departures.may_go_on(key) => departed_from = Some(service),
+                Some(_) => {}
+                // The partition left the change before the unit that looks here.
+                None => unknown = true,
+            }
+        }
+        if let Some(service) = departed_from {
+            service.settling.request();
+            unknown = true;
+        }
+        (!unknown).then_some(false)
+    }
+
+    /// Whether a published view of `parametrizer` under `transition` holds `key`'s branch in
+    /// `incarnation`, read as [`Self::branch_partition_views_hold_where`] reads them.
+    pub(in crate::runtime) fn branch_partition_views_hold_incarnation(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        incarnation: u64,
+    ) -> Option<bool> {
+        self.branch_partition_views_hold_where(domain, parametrizer, transition, key, |entry| {
+            entry.incarnation == incarnation
+        })
+    }
+
+    /// Whether a published view of `parametrizer` under `transition` holds `key`'s branch in any
+    /// incarnation, read as [`Self::branch_partition_views_hold_incarnation`] reads them. A
+    /// materialized relay unit that holds a moved key's row deletes it only once no view does.
+    pub(in crate::runtime) fn branch_partition_views_hold_key(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+    ) -> Option<bool> {
+        self.branch_partition_views_hold_where(domain, parametrizer, transition, key, |_| true)
+    }
+
+    /// Has the view of `service` note which branches leave its partition in `transition`, and finds
+    /// out about them once a look needs to know. `former` is the view this node had of the same
+    /// partition before.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a partition's service enters its parametrizer's transition once, as it is \
+                      installed"
+        )
+    )]
+    pub(super) fn note_departures(
+        &self,
+        service: &ParametrizerPartitionService,
+        transition: UnitPartitionTransition,
+        former: Option<&BranchTableView>,
+    ) {
+        service.enter_transition(transition.clone(), former);
+        let runtime = self.clone();
+        let domain = service.subject.domain.clone();
+        let wanted = service.settling.wanted.clone();
+        // It keeps no hold of the service, whose end is to end it.
+        let task = nervix_primitives::task::spawn(async move {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                wanted.notified().await;
+                runtime.settle_departures(&domain, &transition).await;
+            }
+        });
+        service.settling.begin(AbortOnDropHandle::new(task));
+    }
+
+    /// Finds out where the branches went that left the partitions of `transition` until now, and
+    /// has every unit that follows one of them look again.
+    ///
+    /// The partition that takes a branch over has it in its table before the former one forgets it.
+    /// So the owners' confirmation, asked for only now, brings each of these branches into this
+    /// node's views, except the ones that ended.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a look asks for it once it comes upon a branch that left, and two questions \
+                      to each partition's owner cover every branch that left before them"
+        )
+    )]
+    pub(super) async fn settle_departures(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+    ) {
+        let mut noted = Vec::new();
+        for service in self.partitions_of_change(domain, transition) {
+            let view = service.view.load_full();
+            // Until the owner's table arrives, the notes of an earlier owner's table are all that
+            // tells of a branch that is still there.
+            if view.owner.as_ref() != Some(&service.scheduled_owner) {
+                continue;
+            }
+            if let Some(departures) = &view.departures
+                && !departures.is_empty()
+            {
+                noted.push(NotedDepartures {
+                    subject: service.subject.clone(),
+                    generation: service.generation,
+                    departures: departures.clone(),
+                });
+            }
+        }
+        if !noted.is_empty() {
+            self.locate_branches(domain, transition).await;
+        }
+        for noted in noted {
+            // A service that came since goes on with these notes, and has them settled itself.
+            if let Ok(service) = self.branch_partition_service(&noted.subject)
+                && service.generation == noted.generation
+            {
+                service.end_departures(&noted.departures);
+            }
+        }
+        for service in self.partitions_of_change(domain, transition) {
+            service.announce_view();
+        }
+    }
+
+    /// Returns once this node's views tell about every branch that a partition of `transition` had
+    /// when the call began: a view names it or notes that it left, or it has ended. It also returns
+    /// once the partitions here left the change, whose views together tell of no ended branch.
+    ///
+    /// One answer of each owner does not suffice. A branch can move after the owner of its next
+    /// partition answered and before the owner of its former one does, and then neither table names
+    /// it. The next partition has it by then. So the second answers bring it here, even if it goes
+    /// back to its former partition meanwhile. A branch that had yet to move at the first answers is
+    /// in a view since then, which notes it when it leaves.
+    pub(super) async fn locate_branches(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+    ) {
+        self.confirm_partition_tables(domain, transition).await;
+        self.confirm_partition_tables(domain, transition).await;
+    }
+
+    /// Forgets the notes of the branches that `publication` took from the partition of `service`
+    /// and that another partition already names here. This node followed the whole move of those, so
+    /// it asks nobody about them.
+    pub(super) fn end_witnessed_departures(
+        &self,
+        service: &ParametrizerPartitionService,
+        publication: &BranchTablePublication,
+    ) {
+        let view = service.view.load_full();
+        let Some(noted) = &view.departures else {
+            return;
+        };
+        let order = noted.departed.branches.order().clone();
+        let mut found = Departures::begin(noted.transition.clone(), order);
+        for change in &publication.changes {
+            if change.kind != BranchDecisionKind::Remove {
+                continue;
+            }
+            let Ok(Some(key)) = BranchKey::from_remote_key(change.key.clone()) else {
+                continue;
+            };
+            let Some(left) = noted.departed.entry(&key) else {
+                continue;
+            };
+            if self.next_partition_names(&service.subject.domain, &noted.transition, &key, left) {
+                let key = found
+                    .departed
+                    .ordered(key)
+                    .verified("the view noted an equal key, which its order describes");
+                found.note(key, left.incarnation);
+            }
+        }
+        service.end_departures(&found);
+    }
+
+    /// Whether this node's view of a partition that the branch `left` of `key` can have moved to
+    /// names the branch.
+    fn next_partition_names(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        left: BranchTableEntry,
+    ) -> bool {
+        let units = match transition.target_of(&Some(key.clone())) {
+            Some(KeyPartitionTarget::Known(unit)) => BTreeSet::from([unit]),
+            Some(KeyPartitionTarget::Unknown) => transition.units(),
+            None => return false,
+        };
+        for unit in units {
+            let subject = transition.partition_of(domain, unit);
+            if let Ok(service) = self.branch_partition_service(&subject)
+                && service.view.load().names(key, left.incarnation)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// This node's services of the partitions in `transition`, the same ones that a look reads. While
+    /// the node installs a later plan, some of them are set aside already, and the units that the
+    /// plan has yet to replace still look there.
+    fn partitions_of_change(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+    ) -> Vec<Arc<ParametrizerPartitionService>> {
+        let mut services = Vec::new();
+        for unit in transition.units() {
+            let subject = transition.partition_of(domain, unit);
+            if let Ok(service) = self.branch_partition_service(&subject) {
+                services.push(service);
+            }
+        }
+        services
+    }
+}
+
+#[cfg(test)]
+#[path = "moving_branches_tests.rs"]
+mod tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "moving_branches_shuttle_tests.rs"]
+mod shuttle_tests;

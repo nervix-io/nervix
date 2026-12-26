@@ -19,9 +19,9 @@ use nervix_models::{
     ClusterNodeName, ClusterSchedule, DomainName, DomainNodeRef, DomainNodeUnitRef, DomainState,
     DynamicModelUpdate, EntityGateTargets, FlushPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef,
     OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerName,
-    ParametrizerPartitionEpoch, PlacedNode, ResolvedParametrization, ScheduledDomain,
-    ScheduledNode, ScheduledUnit, SchemaFingerprint, StatePurge, Unit, WasmStateGenerations,
-    WasmStateReset,
+    ParametrizerPartitionEpoch, PartitionEpochNumber, PlacedNode, ResolvedParametrization,
+    ScheduledDomain, ScheduledNode, ScheduledUnit, SchemaFingerprint, StatePurge, Unit,
+    WasmStateGenerations, WasmStateReset,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
@@ -440,6 +440,17 @@ impl ExecutionRevision {
             }
         }
         owners
+    }
+
+    /// The epoch by which this revision routes the branches of `parametrizer`.
+    pub(crate) fn partition_epoch_of(
+        &self,
+        parametrizer: &ParametrizerName,
+    ) -> PartitionEpochNumber {
+        match self.partition_epochs.get(parametrizer) {
+            Some(epoch) => epoch.number,
+            None => PartitionEpochNumber::FIRST,
+        }
     }
 
     #[cfg(test)]

@@ -1103,6 +1103,8 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/window-terminal-self-test.sh"
 "${script_dir}/returning-branch-self-test.sh"
 "${script_dir}/moved-branch-self-test.sh"
+"${script_dir}/missed-move-self-test.sh"
+"${script_dir}/missed-inherited-move-self-test.sh"
 "${script_dir}/wasm-replica-loss-self-test.sh"
 "${script_dir}/wasm-reset-owner-loss-self-test.sh"
 "${script_dir}/replaced-owner-self-test.sh"

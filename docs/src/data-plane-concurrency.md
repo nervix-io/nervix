@@ -2303,9 +2303,11 @@ of reach, one that enrolled or was rescheduled, and one that holds the table of 
 run. The record changes only when a follower answers, so news that was cut short at any point leaves
 its follower behind, and the partition's next request or its maintenance brings it the complete
 table. A complete table replaces a view only when no other news arrived while its pages were
-fetched, so one that arrives late never takes back later news. A follower that is out of reach holds
-nobody up, nor does one whose node answers that it runs no graph, and one that fails does not keep
-the news from the others.
+fetched, so one that arrives late never takes back later news. No placement and no report waits for
+a follower that is out of reach or whose node answers that it runs no graph, and a follower that
+fails does not keep the news from the others. Only the forget of a key that [moved to another
+partition](#partition-transitions-and-key-claims) can wait for such a follower too, if its node may
+keep state of the key.
 
 A follower that was out of reach waits for neither a request nor the next maintenance tick. The
 partition's maintenance task also wakes when membership lists a node again, which the transport
@@ -2329,10 +2331,17 @@ neither does one that this node installs later, because its owner sends it then.
 While the partition count changes, a branch of the unit can be in the table of any partition of the
 two counts, so the supervisor asks about all of them. The table of the unit's own partition decides
 about the keys that the present count gives the unit, whether or not the other owners have answered.
-A branch that the unit still holds for another partition waits for every answer.
+A branch that the unit still holds for another partition waits for every answer, and for two rounds
+of them. A branch can move between two answers of one round, after the owner of its next partition
+answered and before the owner of its former one does. Neither table names the branch then, although
+it goes on. The second round begins once the first has ended, and the next partition has the branch
+by then. So a table of the second round names the branch, even if it goes back to its former
+partition meanwhile. A branch that had yet to move at the first answers is in a view since, and that
+view [notes when it leaves](#partition-transitions-and-key-claims).
 
 From the moment a unit asks, the node also lists no branches by such a table until it is as new as
-the unit needs it, because the table may lack a branch the unit restored
+the unit needs it, because the table may lack a branch the unit restored, or one whose row it [took
+while the owner was out of reach](#relay-branch-parts)
 (`Runtime::settled_branch_table`). A page of a [state read](#finding-the-branches) and a [state
 change](#state-changes) wait for that (`Runtime::until_branch_table_settles`), whichever unit of the
 partition they are about. They take part in the question themselves, so a unit that ends before it
@@ -2353,7 +2362,8 @@ one of them delivers the branch's first record to a node the owner does not reac
 the record, because an owner nobody can reach never costs a value. Before it stores the record, it
 marks the tables that decide about its branches, as a unit that restores branches does
 (`RelayStateRun::admit_key`). So whoever can find the record already, a page or a change, waits for
-the owner's answer and does not leave the record out. The unit asks nothing further and holds up no
+the owner's answer and does not leave the record out. The unit takes part in the question [for the
+rows it could not find a branch for](#relay-branch-parts), beside its work, and holds up no
 input. A processor's unit keeps no such record: it waits for the owner before it hands a batch to
 its branch.
 
@@ -3195,6 +3205,21 @@ changes once the freeze ends. A task that starts with rows of branches has the p
 [confirm the table](#branch-processor-state) first, deletes nothing until then, and walks its rows
 once with the confirmed table. After that, restored rows stay until the partition removes their
 branches.
+
+Once the partition count has changed, the task goes by the table of its own partition alone. It has
+the owner confirm that table and walks its rows with it once more. Branches may have ended while the
+owner of another partition had yet to answer, and nothing announces them again. On the owner's own
+node there is nobody to ask, so the task walks its rows right away.
+
+The task also takes rows whose branch no table on its node names: a batch writes one while nobody
+can reach the owner, or the task claims one from another unit. The branch may have begun while the
+node was out of the owner's reach, so the tables say as little about it as about a restored one. The
+task notes on such a row that it waits for the task's next confirmation, and asks for that once its
+last question is settled. One question covers every row noted until then, and the other rows go on
+following the table meanwhile. The note ends once a table names the branch. A row whose branch no
+table names after that confirmation goes like any other. The task settles which rows the tables may
+decide about before it reads any of them. An owner's answer can bring a table that names a branch
+which the one before lacked, and it says nothing about the one before.
 
 ### Materialized relay entries
 
@@ -4071,14 +4096,14 @@ takes it again, a claimant that restarted without the key claims it again, and a
 restarted before it was asked to forget the key restores the released key as a live branch and
 releases it again. A holder that restarts between that request and its save brings the key back as
 well. It has confirmed nothing, so the claimant asks again. A released slot or row leaves without a
-forget only once no partition of the parametrizer holds the key's branch any more. Claim results
-reach the claimant's supervisor or state task through its own command channel, so a unit keeps
-answering its holders' requests while its own claims are in flight and two units claiming from each
-other cannot deadlock. A claimed branch's build that waits for capacity reports the same way, and
-the end of the unit's moves (its stop, its handoff or its retired transition) ends that wait. A
-retained branch that resumes once its origin is confirmed builds the same way, and a forget or the
-expiry of its released slot while the build waits drops what was built: the key's location then
-resolves as if the slot had never been retained.
+forget only once its node knows that no partition of the parametrizer holds the key's branch any
+more. Claim results reach the claimant's supervisor or state task through its own command channel,
+so a unit keeps answering its holders' requests while its own claims are in flight and two units
+claiming from each other cannot deadlock. A claimed branch's build that waits for capacity reports
+the same way, and the end of the unit's moves (its stop, its handoff or its retired transition) ends
+that wait. A retained branch that resumes once its origin is confirmed builds the same way, and a
+forget or the expiry of its released slot while the build waits drops what was built: the key's
+location then resolves as if the slot had never been retained.
 
 A failed claim step of a processor's or a relay's unit waits for what can end its failure, with no
 timer. Each attempt subscribes, before it reads anything, to the domain's installed revisions and to
@@ -4110,7 +4135,7 @@ snapshot. The end of the unit's moves ends every step that waits.
 
 A parametrizer's own partitions move the lifetimes of their keys by the same steps, with no
 checkpoint to fetch. Each partition has one turn to claim, which a place request for a key another
-partition may hold, or a maintenance pass over the claim catalog, takes first. Whoever has the turn
+partition may hold, or a maintenance pass over the claim catalogs, takes first. Whoever has the turn
 waits for the other partition without holding its own partition's owner. It takes the owner only to
 read the registry, to admit the released lifetime, to tell its followers and to note that the other
 partition forgot the key. So an owner goes on answering claims, places and reports while its own
@@ -4162,12 +4187,79 @@ from the unit's published holdings.
 A new key that needs the room of another branch takes the turn as well, since a request that already
 waits may be for that very branch. So a full partition serves both in the order they came.
 
-A follower that saw a branch leave its former partition before it saw the branch in the new one
-would drop the branch's state. So the former partition keeps a key until every running follower has
-the claimant's table, and a maintenance pass starts only then. A step of a claim can fail, or end
-with the request it belongs to, before every follower answered. The owner's record then shows who
-has yet to confirm it, and the partition's next step or its maintenance brings them the complete
-table.
+A node that sees a branch leave its former partition before it sees the branch in the new one finds
+it in no partition, although the branch goes on. What the node holds of it can be the only copy. So
+the former partition keeps a key until the nodes that need to know its new partition do, and a node
+that still hears of only half a move asks the partitions' owners before it drops anything.
+
+A claimant has a key forgotten only once every follower within reach has its table. Where the count
+places the keys, every node that may keep state of the key also has to have confirmed a table that
+names the key in its new partition. The applied schedule names these nodes: they run a unit of the
+key's former or new partition, of a graph node that keeps state per key. The former unit has the
+state until the new one claims it, and the new unit of a materialized relay can have a row of the
+key before the key itself moves. Such a node counts while it is out of reach as well, and while it
+runs no graph: it still has its state, and may hear from the former partition first once it is back.
+Nobody else counts. An entry point and a unit without state per key only read the tables. A replica
+reads none of them and follows what its unit's owner saves. The parametrizer's own units keep the
+key's lifetime, which the claim itself moves.
+
+The wait holds back the forget. The claim, the records that arrive in the key's new partition and
+all other keys go on. The claimant looks again in each maintenance pass, and at once when a node is
+back. No time limit ends the wait. It ends when the node has confirmed the claimant's table, or when
+a newly applied schedule runs those units on other nodes. The forget waits for these from then on.
+If a placement rule admits no other node, the units stay where they are and the forget waits for
+that node to come back. The transition stays open for its units in any case.
+
+For an inherited key the forget waits only for the followers within reach. Older records of such a
+key can still arrive in its former partition, which refuses them from the release until it has
+forgotten the key. The route of the ingestor instance that read such a record takes one record at a
+time, so everything it is handed later waits behind this one. A forget that waited for a node out of
+reach would hold all of that up for as long.
+
+A maintenance pass starts only once the owner has stored what it took over and every follower within
+reach has its table. A step of a claim can fail, or end with the request it belongs to, before every
+follower answered. The owner's record then shows who has yet to confirm it, and the partition's next
+step or its maintenance brings them the complete table.
+
+So a node can still hear from the former partition that a branch left while none of its views names
+the branch: any node that was out of reach of the claimant while an inherited key moved, and, where
+the count places the keys, one that keeps no state of the key. For that case a view notes which
+branches left its partition while the count changes:
+
+- One that drained before it was removed. The former partition drains every key a claimant asks it
+  to release.
+- One that a complete table lacks although the table before it named the branch. The node missed how
+  that one left.
+
+Whether a noted branch still exists is unknown on the node, so its units keep what they hold of it.
+The first look that comes upon one has the node ask the owners of all partitions of the change to
+[confirm their tables](#branch-processor-state), in two rounds as well. A claimant has a branch in
+its table before the former partition forgets it, so the answers bring the branch into a view unless
+it has ended. The node then drops the notes it asked about, and every unit that follows one of these
+partitions looks again. While an owner is away, the question waits for its return, and the units go
+on with their other keys. A node that heard the whole move knows the branch from the claimant's
+table. It drops the note as the branch leaves and asks nobody.
+
+The notes are a part of the view. They name at most the branches that the view named before, and
+none that its table names now. A later owner's table can still name a branch that this node took for
+gone, and that ends the note. So the answers never end a note that was made after the node asked.
+All notes end when the partition leaves the transition. A unit that is still in the transition then
+learns from the view only which branches exist, never that one ended.
+
+A node that installs a later plan sets the views of the earlier one aside, and units it has yet to
+replace still look there. A question about a branch noted in such a view stays open until the later
+plan takes effect, which ends the view, or fails, which puts it back.
+
+An owner that goes on from its stored registry does not know which of its branches a claimant took
+over before. A claimant can still have it forget one that it never released itself, and an inherited
+branch can also end there as idle, or to make room for another one. So such an owner tells its
+followers that a branch outside its place drains before it tells them that the branch left, and they
+note it like any other.
+
+A branch that begins and moves while a node is away is in none of its views at any time, so no view
+can note it. Only a unit that restored such a branch, or took its state while no table named it,
+holds anything of it. That unit goes by the tables only once their owners [confirmed
+them](#branch-processor-state).
 
 An owner that was replaced settles no step of a claim once the store keeps the later owner's
 registry, however many followers have its table. As the claimant it takes over no further key and has
@@ -4212,9 +4304,60 @@ over stays in the claimant until its former partition has forgotten it. Until th
 - The record that asked for it finds it. A place request can fail after the claim, as when a follower
   does not answer, and its record then asks again.
 
-A claimant whose followers are behind brings them up to date before it takes over another branch. So a
-follower that does not answer leaves one branch waiting to be forgotten, and not one for every key
-that asks.
+A claimant brings its followers within reach up to date before it takes over another branch. So one
+that does not answer leaves one branch waiting to be forgotten, and not one for every key that asks.
+A node out of reach that may keep state of the keys leaves every key waiting that is taken over
+meanwhile, at most all that the former partitions held when the count changed.
+
+So many branches can stay beyond the share: in the claimant those it took over, in the former
+partition those it gave away. Nothing touches the latter any more, so they would be the first ones a
+partition comes upon each time it makes room. The owner therefore takes a branch that a claim keeps
+out of the order in which its branches leave, as soon as the branch is given away or due. Making room
+and looking for idle branches go by that order alone, so they take no longer for the branches that
+only wait. A record brings a waiting branch back into the order as the most recent one, and the end
+of the claim as the first one to leave.
+
+An owner that starts again, as after a restart or a move of its partition, goes on from a stored
+registry. That names the branches alone, not what became of them in a claim. Where the count places
+the keys, a node out of reach can keep a claim open for long, so the owner makes up for it:
+
+- Which of its keys another partition has yet to forget, it learns from the catalogs, since the
+  former partitions still name them there. It notes the partition whose catalog named the key, and
+  has the key forgotten as before. Until it went through the catalog of a former partition, every key
+  it began with that lay there may be one of these. So none of them expires or makes room. A key that
+  arrives meanwhile leaves for a newer one as ever.
+- Which of its keys it gave away itself, no catalog tells. So it takes every key outside its place
+  for given away until the transition ends. Such a key takes no room, makes none and does not count
+  as a live branch here. Its new partition takes it over within its next maintenance pass, if it has
+  not done so already.
+
+Otherwise a full partition that starts again would end one branch for each key that is on its move:
+a live one of its own, or the moving key itself.
+
+The stored registry can also be older than the last forget that its partition confirmed. A replica's
+copy is, when the partition's node is lost right after the forget, and so is what a host that lost
+power still has. The owner that starts from it has a key again that the partition gave away and
+forgot. It keeps the key like the others, and would keep it for good: its new partition is through
+with its catalog and owes no forget.
+
+So a claimant reads the catalog of a former partition again after it heard from that partition's
+owner. Every owner sends its [complete table](#branch-processor-state) to all its followers as it
+begins, whatever they have. Before a claimant reads a catalog, it notes which complete table or
+answer of the owner reached its node last. A later one makes the catalog due again. That costs one
+request for each time the owner was heard from, and nothing while its node is away. What the claimant
+finds there is only to be forgotten: a key it holds, and also one that has ended in the claimant
+since, which would begin there again otherwise. No catalog names an inherited key, which leaves its
+former partition by `TTL` then.
+
+For that, the first catalog a claimant reads has to name every key the former partition will have for
+it. A node builds the partitions of the new count before it goes by them. If it cannot install the
+rest of the plan, it goes back to the partitions of the count before. Those take new keys until the
+node applies the plan again. So a node refuses the catalog of a former partition until it has
+installed the plan, and the claimant asks again in its next maintenance pass. A record that waits for
+its key needs no catalog and is not held up by this.
+
+A claimant reads the catalogs one after another. One that it cannot read, because the partition's
+node is out of reach, keeps no key of the others from being taken over.
 
 A claimant that left the transition has nobody left to ask, and the key leaves it like any other.
 
@@ -4651,6 +4794,9 @@ Two other failures can still bring an outdated copy back:
 - **The holder's node is lost for good.** Its replicas hear of the forget with the holder's next
   regular save, and one that is promoted before that returns with the keys. A [separate
   task](https://app.clickup.com/t/1k5v1m772wz) closes that.
+
+A parametrizer's own partition can come back with a forgotten key in the same two ways. Its claimant
+[asks it once more](#partition-transitions-and-key-claims).
 
 `shuttle_a_forget_is_confirmed_only_once_the_stored_lifecycle_no_longer_names_its_key` and
 `shuttle_a_materialized_holder_confirms_a_forget_only_once_the_stored_rows_lack_its_row` race
@@ -7112,7 +7258,7 @@ A family of names means each member runs independently through the recipe.
 | Commands that wait for other commands (`crates/interconnect/src/connection/stream_slots/branch_ownership_shuttle_checks.rs`) | Each check lets two nodes ask each other over the production stream slots until every slot they ask on is taken, while whoever has to answer needs a command of its own first. `shuttle_two_owners_publish_to_each_other_while_placements_hold_every_shared_stream` sends the owners' news to their followers, `shuttle_two_owners_claim_keys_from_each_other_while_placements_hold_every_shared_stream` has the two partitions take keys over from each other, each step of which is answered only after such news, and `shuttle_two_processors_claim_keys_from_each_other_while_they_report_activity` sends claims on processor state whose holders report activity first. `shuttle_two_processors_in_a_row_claim_their_moved_keys_at_the_same_time` puts a full relay between two processors on both nodes: the first processor's holder answers a release only once its last output has room there, and the second processor makes room only once a claim of its own is answered. Every request is answered in every schedule. With one group of slots for all of them, and for the last check with a slot for each release, each check ends with every task waiting, which Shuttle reports as a deadlock. |
 | Joint streams (`crates/interconnect/src/connection/joint/shuttle_checks.rs`) | Each check runs the production registry of joint streams and both production ends of each stream, while callers hand requests over and leave in any order. `shuttle_every_caller_that_stays_is_answered_while_others_leave_and_the_connection_is_replaced` keeps two requests unanswered until a third one reached the peer, while the peer stops taking streams on the first connection: every caller that stays gets its own answer. `shuttle_a_bounded_kind_leaves_no_more_requests_unanswered_than_it_allows` holds the peer to one request of a kind that allows one, and passes the turn on whether that request was answered or withdrawn. `shuttle_every_caller_learns_that_its_stream_broke_and_asks_again_on_another` breaks the first connection under waiting callers: each one is answered or learns that it may ask again, and is answered then. `shuttle_a_transport_that_stops_ends_every_callers_wait` stops the transport while the peer holds every answer: every caller is answered or learns of the stop. In all of them each stream ends with its last caller. A request handed to a stream that takes no more would never be answered, which Shuttle reports as a deadlock. |
 | A processor unit's commands beside its claimants (`src/runtime/partition_holdings_shuttle_tests.rs`) | `shuttle_a_units_command_waits_behind_two_claimants_at_most` lets claimants ask one unit for steps while another command of the unit asks for its place. In every schedule at most two steps that were still to be taken go before that command, and every claimant is answered. |
-| Followers of a parametrizer partition (`src/runtime/parametrizer_partition/followers.rs`, `confirmation.rs`, `prior_claims.rs`, `follower_round_shuttle_tests.rs`) | `shuttle_late_news_of_rounds_cut_short_never_takes_back_later_news` cuts two rounds of a partition owner's news short once a change has left the owner's node or the pages of a complete table are on their way, and completes two more rounds while what is left of the first two arrives at any point. After each complete round the follower's view equals the owner's table, and nothing that arrives later changes it. `shuttle_a_follower_that_runs_its_first_graphs_is_never_left_behind` lets a follower's node, which ran no graph, begin to run graphs and read the owner's table by itself during two rounds. No round fails, the follower ends with the owner's present table wherever the start falls, and the owner's own look finds out that it runs graphs. `shuttle_a_follower_that_returns_during_a_round_is_never_left_behind` brings a follower that missed a branch back while the owner tells its followers of the next one. Whether that round still passes the follower over or already reaches it, the round that the return alone starts leaves it with the owner's present table. `shuttle_a_unit_never_goes_by_a_table_older_than_its_question` has two units of such a follower ask about the table while its node comes back and the owner takes two more decisions. The owner's answer or the round of a decision, whichever comes first, brings the follower what it missed. The units may share a question, and each goes on with a table that holds everything the owner had decided when that unit asked. In the next two checks a unit of the follower's node restores from a lifecycle that names a key which a change of the partition count moves to it, while the owner takes a decision and the node also reads the table by itself. In `shuttle_a_unit_never_takes_a_key_that_comes_in_as_it_restores_for_a_claimed_one` that decision takes this key over. Unless the node's table named the key before the unit read its lifecycle, the unit finds that it cannot have claimed the key. In `shuttle_a_unit_never_gives_up_a_key_whose_takeover_its_node_missed` the node had missed that the partition took the key over and comes back while the unit restores, and the unit never finds that it cannot have claimed the key. In the last two checks the unit claimed the key without a record of it: the key's holder, on the owner's node, offered it as soon as it could, and the unit restores on the follower's node right after that. `shuttle_a_unit_never_gives_up_a_key_it_claimed_by_an_offer` lets the round about the key run to its end, and `shuttle_a_unit_never_gives_up_an_offered_key_whose_round_was_cut_short` ends it once the news has left the owner's node. Whenever that news reaches the follower's node, the unit never finds that it cannot have claimed the key. |
+| Followers of a parametrizer partition (`src/runtime/parametrizer_partition/followers.rs`, `confirmation.rs`, `prior_claims.rs`, `follower_round_shuttle_tests.rs`) | `shuttle_late_news_of_rounds_cut_short_never_takes_back_later_news` cuts two rounds of a partition owner's news short once a change has left the owner's node or the pages of a complete table are on their way, and completes two more rounds while what is left of the first two arrives at any point. After each complete round the follower's view equals the owner's table, and nothing that arrives later changes it. `shuttle_a_follower_that_runs_its_first_graphs_is_never_left_behind` lets a follower's node, which ran no graph, begin to run graphs and read the owner's table by itself during two rounds. No round fails, the follower ends with the owner's present table wherever the start falls, and the owner's own look finds out that it runs graphs. `shuttle_a_follower_that_returns_during_a_round_is_never_left_behind` brings a follower that missed a branch back while the owner tells its followers of the next one. Whether that round still passes the follower over or already reaches it, the round that the return alone starts leaves it with the owner's present table. `shuttle_a_former_partition_keeps_a_key_until_a_node_with_its_state_knows_the_new_one` puts the node of a follower that keeps state of a key out of reach at any moment while the owner takes the key over and then places another branch in a round that is cut short. Whenever the former partition may forget the key, that node's view names the key in its new partition, and once the node is back the owner's own look is all the forget still waits for. `shuttle_a_unit_never_goes_by_a_table_older_than_its_question` has two units of such a follower ask about the table while its node comes back and the owner takes two more decisions. The owner's answer or the round of a decision, whichever comes first, brings the follower what it missed. The units may share a question, and each goes on with a table that holds everything the owner had decided when that unit asked. In the next two checks a unit of the follower's node restores from a lifecycle that names a key which a change of the partition count moves to it, while the owner takes a decision and the node also reads the table by itself. In `shuttle_a_unit_never_takes_a_key_that_comes_in_as_it_restores_for_a_claimed_one` that decision takes this key over. Unless the node's table named the key before the unit read its lifecycle, the unit finds that it cannot have claimed the key. In `shuttle_a_unit_never_gives_up_a_key_whose_takeover_its_node_missed` the node had missed that the partition took the key over and comes back while the unit restores, and the unit never finds that it cannot have claimed the key. In the last two checks the unit claimed the key without a record of it: the key's holder, on the owner's node, offered it as soon as it could, and the unit restores on the follower's node right after that. `shuttle_a_unit_never_gives_up_a_key_it_claimed_by_an_offer` lets the round about the key run to its end, and `shuttle_a_unit_never_gives_up_an_offered_key_whose_round_was_cut_short` ends it once the news has left the owner's node. Whenever that news reaches the follower's node, the unit never finds that it cannot have claimed the key. |
 | Reads of a partition's published table (`src/runtime/parametrizer_partition/published_table_shuttle_tests.rs`) | `shuttle_a_read_in_pages_passes_a_lasting_branch_once_while_others_come_and_go` reads the table one branch per page, each page going on after the key where the one before it ended. One reader runs on the owner's node, which shows the owner's own table, and one on a follower. Meanwhile branches on both sides of a lasting one begin, are evicted and expire, and the follower misses one of these decisions and takes the complete table with the next. Every table a node shows is one the owner decided, a walk lists exactly the branches a lookup finds and in the order of their keys, no node goes back to an earlier table, and each reader passes the lasting branch exactly once. |
 | A page waiting until its node runs the unit it reads and shows the branch tables it walks (`src/runtime/state_table_read/keys/shuttle_tests.rs`) | `shuttle_a_page_goes_on_once_its_node_shows_the_tables_it_walks` lets a page wait on a node that has its unit from before a move, and shows neither table of the two partitions the page walks. One partition gets its table. The other never does: once the domain's next revision has brought the unit as the move placed it, a further move puts another partition in its place, which then gets one, while the rest of that move's schedule is still to come. The page asks for the tables in vain, because no owner can be reached, so it depends on what its node announces. In whatever order it meets these, it goes on once its node runs the unit and shows both tables, and comes to the branches of both. `shuttle_a_page_lists_nothing_by_a_table_that_may_lack_a_restored_branch` gives the node a table that lacks a branch which a unit there restored. The owner's present table arrives before the page looks, beside it or while it waits. The page never lists the branches by the first table, and always goes on with the second. |
 | Entry point branch retirement (`src/runtime/branch_runtime/retirement_shuttle_tests.rs`) | `shuttle_a_lifetime_its_partition_ends_while_a_dispatch_delivers_it_refuses_no_batch` races a parametrizer partition's publication, which ends a key's branch lifetime and creates the key anew, against the production entry point supervisor, the dispatches it starts for the key's rows and the relay's reader. Whichever comes first, no row's acknowledgement fails, and every row reaches the relay once, in order: a dispatch that still delivers the old branch keeps its row and the rows queued behind it, and the supervisor ends the branch only once no dispatch holds it. |
@@ -7142,12 +7288,13 @@ A family of names means each member runs independently through the recipe.
 | Rust client domain clock restoration (`crates/client-core/src/domain_clock.rs`) | `shuttle_a_detach_racing_a_restoration_leaves_no_attachment_of_its_clock` races a detach of an interrupted clock against the production restoration decision, with a modeled session that serves both in the order it receives them and applies each reply through the production owner: once the detach is answered the session holds no attachment of the clock and the client does not follow it, whether the restoration attached first, waited for the detach, or found the clock released. `shuttle_a_reader_racing_the_end_of_its_session_reads_the_interruption_before_restoring` races the end of the session holding an attachment against the production decision of a reader waiting for clock events, which registers for the next change and then decides under one lock between an unread event, a restoration and a wait: the reader reads the interruption, found unread or after the end woke it, and never decides to restore the clock while the interruption is unread. It fails under a decision that reads the unread events and the clocks awaiting restoration under two acquisitions, which lets the end land between them. |
 | Rust client subscription restoration (`crates/client-core/src/subscriptions.rs`) | `shuttle_a_restoration_ended_for_good_racing_a_deletion_releases_the_name` races the application's deletion of a subscription against the production owner ending its restoration for good, as the restoration follower does when the server refuses it because its relay is gone or was redefined: whichever lands first, the deletion never asks the server about a subscription nothing opened, the deleted subscription leaves no event for the application, and its name opens again once the deletion completes. |
 | Partition transitions of a parametrizer (`src/runtime/parametrizer_partition/transition_shuttle_tests.rs`) | `shuttle_a_partition_leaving_its_transition_never_refuses_a_late_claimant` races a partition owner that the retired count keeps, as it leaves the transition, against a claimant that locates a key, reads the catalog, releases and forgets. `shuttle_a_partition_set_aside_by_a_retirement_never_refuses_a_late_claimant` races the same claimant against a partition the retired count drops, whose service moves from the installed ones to those set aside. Every step finds the partition and hears that it holds nothing, wherever the end lands, and no step drains or removes a branch the partition keeps. `shuttle_a_claim_never_takes_the_branch_an_older_record_got` races an older record of an inherited key against a claimant that takes the key over from the record's partition and repeats its forget: the record is refused while the key waits to be forgotten, and the branch it gets otherwise is neither given away nor forgotten. `shuttle_a_key_taken_over_around_a_pause_is_in_one_of_the_two_copies` races the maintenance of a partition, which has one key to take over and still owes the forget of another since before it restarted, against a pause and the copies of both partitions. The former partition is copied beside the takeover and once more after it: each time its copy and the new partition's have both keys between them, and after the resume each key is in its new partition alone. `shuttle_a_key_demanded_around_a_pause_is_in_one_of_the_two_copies` does the same with a record that asks for the key. |
+| Branches that change their partition (`src/runtime/parametrizer_partition/moving_branches_shuttle_tests.rs`) | A node follows both partitions a branch moves between, and one of its units looks for the branch meanwhile. No check ever has the unit find that the branch ended while its next partition has it, wherever the news, the answers of the owners and the looks fall. Once that partition ends the branch, the unit finds that out as well. In `shuttle_a_look_that_a_move_interrupts_never_takes_the_branch_for_ended` the node hears every step. The look reads the views of nine partitions, the branch's next one first and its former one last, so the takeover and the forget can both fall into one look. In the other two checks the schedule picks for each step of the move whether the node hears of it, gets the owner's complete table instead, or misses it. `shuttle_a_node_that_misses_news_of_a_move_never_takes_the_branch_for_ended` begins with a node that knows the branch. In `shuttle_a_unit_that_asks_during_a_move_never_takes_the_branch_for_ended` the node missed even how the branch began, and the unit holds what a copy kept of it. There the branch moves between any two of the answers the unit waits for. |
 | Settled claims and confirmed forgets of moved keys (`src/runtime/processor_partition_moves_shuttle_tests.rs`, `src/runtime/relay_forget_shuttle_tests.rs`, `src/runtime/relay_claim_shuttle_tests.rs`) | `shuttle_a_claimed_keys_input_and_forget_follow_a_stored_lifecycle_that_names_it` races two claims against the saves they wait for: a claimed key's input runs, and its holder is asked to forget the key, only once a stored lifecycle of the claimant names it. `shuttle_a_forget_is_confirmed_only_once_the_stored_lifecycle_no_longer_names_its_key` races two requests to forget two keys, one of which both requests name, against the saves they wait for and the holder's own snapshot: both requests are confirmed, neither while the stored lifecycle names one of its keys, and a key stays in the published holdings for as long as the stored lifecycle names it. `shuttle_a_materialized_holder_confirms_a_forget_only_once_the_stored_rows_lack_its_row` holds a relay's rows and its checkpoint writer, which saves when it is asked and on its interval, to the same. `shuttle_a_planned_move_captures_no_row_whose_forget_its_materialized_holder_confirms` races a forget of several rows with a planned move of the holding relay unit: the captured rows lack every row of a confirmed forget and hold every row of a refused one, nothing changes them while the move holds the unit, and a refused forget is taken once the move is given up. `shuttle_a_planned_move_captures_every_row_whose_forget_its_materialized_claimant_asks_for` races the claims of two rows with a planned move of the claiming relay unit: the captured rows hold every row the former unit no longer has, and once the move is completed or given up, the unit that runs has every row and the former unit none. |
 | Rows that move between a materialized relay's units (`src/runtime/relay_state_task_tests.rs`, `src/runtime/materialized_partition_moves.rs`) | `shuttle_a_row_taken_over_around_a_pause_is_in_one_of_the_two_copies` runs the state tasks of two units, of which one takes two rows over from the other, one of them for a record, against a pause and the copies of both units. The former unit is copied beside the takeovers and once more after the demanded row moved: each time its copy and the new unit's have both rows between them, and after the resume the new unit alone holds both. `shuttle_a_claimed_row_is_forgotten_whenever_its_node_stores_it` races a node that stores revision after revision and offers each to the replicas, the claimed row in the last one, against the unit that installs the row and then waits: the unit goes on in every order and has the row's holder forget it. |
-| Relay branch following (`src/runtime/relay_branch_following_shuttle_tests.rs`, `src/runtime/relay_state_task_tests.rs`) | `shuttle_an_observer_reads_every_table_publication_whole_and_never_an_older_one` races a parametrizer partition's publications, which create a branch, remove one and create it again, against an observer that reads the node's table throughout: every read is a table the owner published whole and never older than one the observer read before. `shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_removed` races the publication of a branch's removal against the relay owner's fan-out of a batch of that branch: once the owner has followed the removal it holds no part of the branch, and the branch's channels on the node have ended, whether the batch made a part the removal ended or came after the removal and ended its own channels. `shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed` races the same removal against a materialized relay unit's write of the branch's row: once the unit has followed the removal it holds no row of the branch. `shuttle_a_kept_row_is_never_found_beside_a_table_that_lacks_its_branch` has a materialized relay unit keep the row of a branch that its node's table does not name and that it cannot ask the owner about: whoever finds the row finds that the node lists no branches by its table, until the owner's next table settles it and names the branch. |
+| Relay branch following (`src/runtime/relay_branch_following_shuttle_tests.rs`, `src/runtime/relay_state_task_tests.rs`) | `shuttle_an_observer_reads_every_table_publication_whole_and_never_an_older_one` races a parametrizer partition's publications, which create a branch, remove one and create it again, against an observer that reads the node's table throughout: every read is a table the owner published whole and never older than one the observer read before. `shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_removed` races the publication of a branch's removal against the relay owner's fan-out of a batch of that branch: once the owner has followed the removal it holds no part of the branch, and the branch's channels on the node have ended, whether the batch made a part the removal ended or came after the removal and ended its own channels. `shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed` races the same removal against a materialized relay unit's write of the branch's row: once the unit has followed the removal it holds no row of the branch. `shuttle_a_kept_row_is_never_found_beside_a_table_that_lacks_its_branch` has a materialized relay unit keep the row of a branch that its node's table does not name and that it cannot ask the owner about: whoever finds the row finds that the node lists no branches by its table, until the owner's next table settles it and names the branch. `shuttle_a_materialized_relay_deletes_no_row_by_a_list_it_read_before_its_owner_answered` races a unit's comparison of its rows against the answer of the table's owner, which brings a table that names a branch the one before lacked: the unit keeps the branch's row, whichever of the two tables it read. |
 | Moving parametrizer partition (`src/runtime/parametrizer_partition/planned_move.rs`, `planned_move_shuttle_tests.rs`) | `shuttle_a_branch_placed_during_a_committed_move_is_known_to_the_next_owner` races the places of two entry points, each for a new key, against the production copy and installation of a planned move, on a source and a destination node. The first races the copy. The second starts after it, and the schedule is installed once an owner answered it, while it begins to watch the move, asks again or waits: whichever owner answers, the partition's next owner knows both branches, and a place that met the resting owner is woken by the installed schedule alone, before the hold ends. `shuttle_a_branch_placed_while_a_move_is_given_up_is_known_to_the_owner_that_stays` races the same two places against the copy and the release of the hold: the owner changes nothing while the move holds the copy, the owner that stays knows both branches, and a waiter no release wakes is a deadlock. Neither sends anything between nodes; the owner tests connect a second node. |
 | Handoff releases of a followed node (`src/runtime/handoff_releases.rs`, `handoff_releases_shuttle_tests.rs`) | `shuttle_a_release_reaches_a_waiter_that_joined_while_another_left` lets one waiter leave the node it follows, before the node's first answer or after it, while another joins, and then releases a hold: the later waiter learns of exactly that release, whether it joined the follower that was about to leave or started one of its own. `shuttle_a_release_reaches_a_waiter_through_a_node_that_follows_for_it` puts a node between the two, which follows the other one for the waiter and stops once it has answered, unless the next question is there by then: the waiter also learns of a release that happened while nobody followed that node. Each follower asks the next node directly; the owner tests carry the questions between two and three nodes and restart the asked one. |
-| Partition services of a failed schedule (`src/runtime/parametrizer_partition/install.rs`, `install_shuttle_tests.rs`) | `shuttle_a_service_put_back_by_a_failed_schedule_is_found_all_along` races a look for the service of a partition epoch against the rollback of a schedule that had begun the next epoch and set that service aside. The service is back in its place before it leaves the one it was set aside in, and a look that finds it in neither looks at the first place once more, so neither a question nor the partition's maintenance ever takes the partition for gone. |
+| Partition services that a schedule installs or puts back (`src/runtime/parametrizer_partition/install.rs`, `install_shuttle_tests.rs`) | `shuttle_a_service_put_back_by_a_failed_schedule_is_found_all_along` races a look for the service of a partition epoch against the rollback of a schedule that had begun the next epoch and set that service aside. The service is back in its place before it leaves the one it was set aside in, and a look that finds it in neither looks at the first place once more, so neither a question nor the partition's maintenance ever takes the partition for gone. `shuttle_a_key_that_a_schedule_brings_back_is_forgotten_whenever_its_partition_looks` races the looks of a partition for the keys it has yet to take over against a schedule that gives its former partition to this node, where an older copy of the registry still names a key the partition took over long ago. A look can hear from the former partition as the other node ran it and find nothing. The first look after the schedule finds the key all the same and has it forgotten there once more, because a look notes what its node heard last of the former partition before it reads what that one has. |
 | Kafka canonical starts (`src/runtime/kafka_start.rs`, `src/runtime/kafka_offset_state.rs`) | `shuttle_a_start_racing_ownership_capture_finishes_before_the_cut_or_is_refused` exercises startup admission and capture under the same cold mutex and published ownership freeze. `shuttle_pending_start_seeds_survive_commits_acknowledgements_and_late_candidates` retains another unit's exact seed while the coordinator commits, an adopter releases its slice and a delayed initializer offers a different cut. These checks cover owner interleavings; the mutex and offer publication are outside ordinary record commits. |
 | Checkpoint replication (`src/runtime/kafka_offset_state.rs`, `src/runtime/state_replication/checkpoint_announcement_shuttle_tests.rs`, `src/runtime/state_replication/replica_acknowledgement_shuttle_tests.rs`) | `shuttle_a_replica_acknowledgement_racing_the_quorum_wait_is_never_missed` races a Kafka offset commit's replica quorum wait against its replica's acknowledgement: the wait registers before it reads, so the acknowledgement always wakes it, and the wait has no deadline that could end it instead. `shuttle_an_offer_racing_the_end_of_an_announcement_is_always_announced` races a second offer against the announcer of the first finding its replica caught up: the second revision is always announced and acknowledged. `shuttle_a_replica_ready_again_is_offered_the_newest_revision` races a replica that declined the owner's offers saying it is ready again against the announcer of one revision and the offer of a newer one: whichever comes first, an announcer offers the replica the newest revision after its switch, and the replica ends up holding it. `shuttle_a_retired_replication_ends_its_announcer` ends an announcer whose replicated state goes away while its replica never acknowledges. `shuttle_an_announcement_racing_the_replica_wait_is_never_missed` races an owner's announcement against the replica task's synchronization and wait: an announcement that lands before the wait is kept as its permit. `shuttle_checkpoint_announcement_close_cancels_pending_dispatch` exercises the production task owner with close racing the first poll and close after dispatch starts: both cancel a dispatch that never becomes ready and release its retained announcer. `shuttle_an_owner_that_missed_an_acknowledgement_learns_of_the_newest_copy_once_it_is_back` drops the owner from membership and names it again while its replica acknowledges a revision and installs a newer one: the owner's wait for the replica always ends, and an owner that missed the acknowledgement learns of the newer revision. `shuttle_a_stopped_replica_waits_no_longer_for_an_owner_that_never_returns` and `shuttle_a_stop_racing_the_return_of_the_owner_ends_the_acknowledgement` tell the replica to stop while its owner is away, and while it returns: the acknowledgement always ends. |
 | Snapshot task and checkpoint writer ownership (`src/runtime/state_replication/tasks_shuttle_tests.rs`) | `shuttle_a_closed_snapshot_task_owner_is_waited_for_until_every_task_has_written` races a runtime closing the production task owner against three branches: one that stops in time, one ended at its stop grace that drops what it held, and one that never tells its snapshot task anything. The wait returns only once every task has made its last write, and a task that waited for its branch alone would hang it, which Shuttle reports as a deadlock. `shuttle_a_stopping_domain_waits_for_its_own_snapshot_tasks_and_keeps_late_ones` races a domain's stop against one branch of it that stops in time, one ended at its grace, a branch of another domain that keeps running until the stop returns, and a branch of the stopping domain that appears and stops while the stop waits and removes the domain's tracker. The stop returns only once both ended branches have written and never waits for the other domain's task, which would hang it; the late task is waited for by that stop or by the next one, which fails if a stop removes a tracker a starting task joined. `shuttle_a_stopping_domain_waits_for_the_checkpoint_writers_it_tells_and_the_ones_dropped` races a domain's stop, which tells one of its placements' checkpoint writers to write, against a placement dropped without its stop, a placement a reassignment aborts, and another domain's writer that keeps running until the runtime closes. The stop returns only once the told and the dropped writers have made their last write, never waits for the other domain's writer, which would hang it, and the aborted writer never writes although its guard goes away after the abort; the closing runtime then has the other domain's writer write. The task body stands in for the write; the trackers, the token and the map's shard locks are all Shuttle's, so registration, removal and cancellation interleave under the exploration. |

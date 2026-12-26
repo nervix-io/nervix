@@ -52,9 +52,9 @@ env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
     CHAOS_LIFE_LOAD_FILE="${tmp_dir}/load" CHAOS_LIFE_LOAD_INTERVAL_MS=500 \
     CHAOS_SUBSCRIBED_LOAD_FILE="${tmp_dir}/load" CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS=200 \
     CHAOS_ENDPOINT_DIR="${tmp_dir}" CHAOS_ENDPOINT_INTERVAL_MS=250 CHAOS_ANSWERS_DIR="${tmp_dir}" \
-    docker compose -f "${chaos_dir}/compose.yaml" -f "${chaos_dir}/compose.replaced-owner.yaml" \
+    docker compose -f "${chaos_dir}/compose.yaml" -f "${chaos_dir}/compose.hourly-scan.yaml" \
     --profile three-node config --format json >"${tmp_dir}/deployment.json" \
-    || fail 'the replaced-owner overlay does not render'
+    || fail 'the hourly-scan overlay does not render'
 jq -e '
     [.services | to_entries[] | select(.key | test("^nervix-[123]$")) | .value.environment] as $nodes
     | ($nodes | length) == 3

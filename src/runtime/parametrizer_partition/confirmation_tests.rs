@@ -38,6 +38,19 @@ use super::{
 };
 use crate::runtime::test_fixtures::{domain, named};
 
+impl TableConfirmation {
+    /// Waits until this node asked the owner something that is yet to be answered, and returns its
+    /// last question.
+    pub(in crate::runtime::parametrizer_partition) async fn until_unanswered(&self) -> u64 {
+        let answered = *self.confirmed.borrow();
+        let mut asked = self.asked.subscribe();
+        *asked
+            .wait_for(|asked| *asked > answered)
+            .await
+            .verified("this confirmation keeps its sender for as long as it is borrowed")
+    }
+}
+
 /// An owner that answers a question once the test lets it.
 struct AskedOwner {
     questions: AtomicU64,

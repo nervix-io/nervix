@@ -183,7 +183,7 @@ jq -n '
     [[ "${moved_branch_holder}" == node-3 && "${moved_branch_other_nodes[*]}" == 'node-2 node-1' ]] \
         || fail 'the former partitions are not on the first follower'
     apart() {
-        moved_branch_describe "${case_dir}/apart" || fail 'the description could not be read'
+        partition_moves_describe "${case_dir}/apart" || fail 'the description could not be read'
         moved_branch_partitions_apart "${case_dir}/apart.json"
     }
     describe_moves
@@ -228,7 +228,7 @@ jq -n '
         done
     } >"${cluster_status}"
     on_holder() {
-        moved_branch_on_holder "${case_dir}/placement/installed"
+        partition_moves_graph_on node-3 4 "${case_dir}/placement/installed"
     }
     on_holder || fail 'a graph on the holder is not taken as such'
     sed -i 's/unit=partition:2 owner=node-3/unit=partition:2 owner=node-1/' "${cluster_status}"

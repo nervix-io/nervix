@@ -6184,6 +6184,18 @@ test-chaos-returning-branch:
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
 
+# Run the missed-move option checks, its record generator, the parts it gives the nodes, the moves it
+# waits for, the cuts it makes and the order in which it ends them, its expected results and its
+# strict verdict without the other external harness checks.
+test-chaos-missed-move:
+    exec bash scripts/chaos/tests/missed-move-self-test.sh
+
+# Run the missed-inherited-move option checks, its record generator, when it takes a step for
+# confirmed, what it waits for during the outage, its expected results and its strict verdict without
+# the other external harness checks.
+test-chaos-missed-inherited-move:
+    exec bash scripts/chaos/tests/missed-inherited-move-self-test.sh
+
 # Run the controls of a run's own name server, its overlay, its answers, the questions read in its
 # log and the start in which the last node comes late, without the other external harness checks.
 test-chaos-name-server:

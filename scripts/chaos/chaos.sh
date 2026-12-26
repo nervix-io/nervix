@@ -51,6 +51,8 @@ Usage:
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-branch --image IMAGE [--nodes 1|3] [--fault cluster-restart|holder-crash]
       [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run missed-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run missed-inherited-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returned-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-state --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -292,6 +294,12 @@ moved-branch  Branches that a partition count change moves to new partitions, an
               alone, before the partitions' next regular save, judged by an exact result ledger, by
               the branches every partition says it holds and by the nodes a leader gave up
               (one-node, three-node by default)
+missed-move  Branches that a partition count change moves while the node that keeps their windows is
+             cut off from the cluster, and that node's return, judged by an exact result ledger
+             (three-node)
+missed-inherited-move  Branches that their producer writes to other partitions once their Kafka topic
+                       has grown, while the node that keeps their windows is cut off from the
+                       cluster, and that node's return, judged by exact result ledgers (three-node)
 replaced-owner  A window whose node is paused until another one replaces it, which returns as the
                 replica of its successor and takes over again once that one is lost, judged by an
                 exact result ledger (three-node)
@@ -460,7 +468,7 @@ case "${command_name}" in
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal \
-                | held-rows | resumed-owner | backup-moving-keys)
+                | held-rows | resumed-owner | backup-moving-keys | missed-move | missed-inherited-move)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             moved-timers)

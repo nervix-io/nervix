@@ -3,8 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of the word a list gives about one lifetime of a key, before and after the
-//!   list's owner confirmed it or a complete list arrived, and of which list a unit goes by while
-//!   its partition count changes.
+//!   list's owner confirmed it or a complete list arrived, of which list a unit goes by while its
+//!   partition count changes, and of which confirmation decides about what a unit took later.
 //! - **Depends on.** The lookup in a node's lists by the plan of its domain, and a partition's owner
 //!   on another node that answers only when a test has it do so.
 //! - **Must not know.** What a unit does with a branch no list names, or how an owner finds out
@@ -245,8 +245,19 @@ async fn a_unit_goes_by_its_own_list_while_another_owner_is_away() {
         partition.replace(1, [(key.clone(), PRESENT)]);
         partition
     };
-    let _own = install(Unit::partition(0), owner.node.clone(), &own_key);
+    let own = install(Unit::partition(0), owner.node.clone(), &own_key);
     let other = install(Unit::partition(1), named("node-3"), &other_key);
+    // This node owns the partition that had every key before.
+    let former = node.runtime.install_test_owned_branch_partition_of_epoch(
+        &node.domain,
+        &node.parametrizer,
+        Unit::SINGLE,
+        transition.epoch,
+        named("node-1"),
+    );
+    for partition in [&own, &other, &former] {
+        partition.enter_transition(&node.runtime, &transition);
+    }
     let says = |confirmation: &ListConfirmation, key: &BranchKey, incarnation| {
         UnitBranchLists::new(
             &node.runtime,
@@ -290,10 +301,315 @@ async fn a_unit_goes_by_its_own_list_while_another_owner_is_away() {
         "no list may end a branch of another partition yet"
     );
 
-    other.replace(2, [(other_key.clone(), PRESENT)]);
+    let present = [(other_key.clone(), PRESENT)];
+    other.replace(2, present.clone());
     assert_eq!(
         says(&confirmation, &other_key, FORMER),
-        ListedLifetime::Unnamed,
-        "the other owner's complete list came after the unit asked"
+        ListedLifetime::Unknown,
+        "a branch can have left one list for another that this node had already read"
     );
+
+    // The other owner is back, and answers as often as it is asked.
+    timeout(Duration::from_secs(30), async {
+        while !confirmation.is_settled() {
+            nervix_primitives::task::yield_now().await;
+            other.receive_complete_table(2, present.clone()).await;
+            let _still_asking = confirmation.progressed().now_or_never();
+        }
+    })
+    .await
+    .assured("the other owner confirms its table as well");
+    assert_eq!(
+        says(&confirmation, &other_key, FORMER),
+        ListedLifetime::Unnamed
+    );
+    assert_eq!(
+        says(&confirmation, &other_key, PRESENT),
+        ListedLifetime::Named
+    );
+}
+
+/// A unit that takes state of a branch no list names has the lists confirmed once more. What its
+/// owners were asked before says nothing about that branch, and goes on deciding about the rest.
+#[nervix_primitives::test]
+async fn what_a_unit_took_without_a_list_that_names_it_waits_for_a_later_confirmation() {
+    let node = Node::new();
+    let mut owner = SilentOwner::beside(&node.runtime).await;
+    let _partition = node.runtime.install_test_branch_partition(
+        &node.domain,
+        &node.parametrizer,
+        Unit::SINGLE,
+        owner.node.clone(),
+        [],
+    );
+    let mut lists = ListConfirmations::of_empty_unit();
+    assert!(lists.is_settled() && lists.decided().cover_everything());
+
+    lists.open_with(node.ask());
+    owner.until_asked_about_its_table().await;
+    assert!(!lists.decided().cover(None), "the unit restored branches");
+    let first = lists.await_next();
+    assert!(
+        !lists.next_is_due(),
+        "the owner has yet to answer the question before"
+    );
+    owner.confirm_table();
+    let settle = async |lists: &mut ListConfirmations| {
+        timeout(Duration::from_secs(30), lists.progressed())
+            .await
+            .assured("the owner confirms its table");
+        assert!(lists.is_settled());
+    };
+    settle(&mut lists).await;
+    let decided = lists.decided();
+    assert!(decided.cover(None));
+    assert!(!decided.cover(Some(first)));
+    assert!(!decided.cover_everything());
+    assert!(lists.next_is_due());
+
+    owner.fall_silent();
+    lists.go_on_with(node.ask());
+    owner.until_asked_about_its_table_times(2).await;
+    assert!(!lists.next_is_due());
+    let before_the_answer = lists.decided();
+    assert!(before_the_answer.cover(None));
+    let second = lists.await_next();
+    owner.confirm_table();
+    settle(&mut lists).await;
+    assert!(
+        !before_the_answer.cover(Some(first)),
+        "a list that was read before the answer can lack what the answer vouches for"
+    );
+    let decided = lists.decided();
+    assert!(decided.cover(Some(first)));
+    assert!(!decided.cover(Some(second)));
+
+    // A question about everything the unit holds covers what waited for the next one as well.
+    owner.fall_silent();
+    lists.open_with(node.ask());
+    owner.until_asked_about_its_table_times(3).await;
+    assert!(!lists.next_is_due());
+    for awaited in [None, Some(first), Some(second)] {
+        assert!(!lists.decided().cover(awaited), "{awaited:?}");
+    }
+    owner.confirm_table();
+    settle(&mut lists).await;
+    assert!(lists.decided().cover_everything());
+    for awaited in [None, Some(first), Some(second)] {
+        assert!(lists.decided().cover(awaited), "{awaited:?}");
+    }
+}
+
+/// What can happen to a unit that has its lists confirmed.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// It takes state of a branch that no list names.
+    Take,
+    /// The owners answer what it asked last.
+    Answer,
+    /// It asks once more, if that is due.
+    GoOn,
+    /// It asks about everything it holds.
+    AskAboutEverything,
+}
+
+impl Step {
+    const ALL: [Self; 4] = [
+        Self::Take,
+        Self::Answer,
+        Self::GoOn,
+        Self::AskAboutEverything,
+    ];
+}
+
+/// Something a unit took without a list that names its branch.
+struct Taken {
+    awaited: ConfirmationTurn,
+    /// The first question the unit asked after it, counted from the unit's first one.
+    asked_after: usize,
+}
+
+/// A plain account of a unit's questions, in the order it asked them.
+struct Questions {
+    /// Whether the owners answered each of them.
+    answered: Vec<bool>,
+    /// The first question that says anything about what the unit holds.
+    about_everything: usize,
+    taken: Vec<Taken>,
+}
+
+impl Questions {
+    /// Of a unit that holds nothing, whose lists all decide as if their owners had just answered.
+    fn of_empty_unit() -> Self {
+        Self {
+            answered: vec![true],
+            about_everything: 0,
+            taken: Vec::new(),
+        }
+    }
+
+    fn is_answered(&self) -> bool {
+        self.answered.last() == Some(&true)
+    }
+
+    /// Whether the owners answered `question` or a later one that counts.
+    fn answered_since(&self, question: usize) -> bool {
+        let first = question.max(self.about_everything);
+        self.answered[first..].contains(&true)
+    }
+
+    /// Compares what the unit goes by after `steps` with this account.
+    fn assert_tells_the_same_as(&self, lists: &ListConfirmations, steps: &[Step]) {
+        assert_eq!(lists.is_settled(), self.is_answered(), "{steps:?}");
+        let decided = lists.decided();
+        let mut all_answered = self.answered_since(0);
+        assert_eq!(decided.cover(None), all_answered, "{steps:?}");
+        let mut next_awaited = false;
+        for taken in &self.taken {
+            let answered = self.answered_since(taken.asked_after);
+            assert_eq!(decided.cover(Some(taken.awaited)), answered, "{steps:?}");
+            all_answered &= answered;
+            next_awaited |= taken.asked_after == self.answered.len();
+        }
+        assert_eq!(decided.cover_everything(), all_answered, "{steps:?}");
+        assert_eq!(
+            lists.next_is_due(),
+            next_awaited && self.is_answered(),
+            "{steps:?}"
+        );
+    }
+}
+
+/// A unit that is to go by its own list in any case does so once. Where the node decides that list
+/// itself, nobody has to answer first, and nothing is left to wait for afterwards.
+#[nervix_primitives::test]
+async fn a_unit_goes_by_the_nodes_own_list_once_without_an_answer() {
+    let node = Node::new();
+    let _partition = node.runtime.install_test_owned_branch_partition(
+        &node.domain,
+        &node.parametrizer,
+        Unit::SINGLE,
+        named("node-1"),
+    );
+
+    let mut confirmation = node.ask().or_answered_at_once();
+    assert!(confirmation.every_list_decides());
+    assert!(!confirmation.is_settled());
+    assert!(confirmation.progressed().now_or_never().is_some());
+    assert!(confirmation.is_settled());
+    assert!(confirmation.progressed().now_or_never().is_none());
+}
+
+/// Another node's owner has to answer all the same before the unit goes by its list.
+#[nervix_primitives::test]
+async fn a_unit_goes_by_another_nodes_list_only_once_its_owner_answered() {
+    let node = Node::new();
+    let owner = SilentOwner::beside(&node.runtime).await;
+    let _partition = node.runtime.install_test_branch_partition(
+        &node.domain,
+        &node.parametrizer,
+        Unit::SINGLE,
+        owner.node.clone(),
+        [],
+    );
+
+    let mut confirmation = node.ask().or_answered_at_once();
+    assert!(!confirmation.own_list_decides());
+    assert!(confirmation.progressed().now_or_never().is_none());
+    owner.confirm_table();
+    timeout(Duration::from_secs(30), confirmation.progressed())
+        .await
+        .assured("the owner confirms its table");
+    assert!(confirmation.is_settled());
+}
+
+/// A question that the owners of the lists answer when the test says so.
+struct TestQuestion {
+    confirmation: ListConfirmation,
+    answer: CancellationToken,
+}
+
+impl TestQuestion {
+    fn about(lists: &Arc<FollowedTables>) -> Self {
+        let answer = CancellationToken::new();
+        let asking = nervix_primitives::task::spawn(std::future::pending());
+        Self {
+            confirmation: ListConfirmation {
+                own: ListQuestion::Asked {
+                    lists: lists.clone(),
+                    confirmed: answer.clone(),
+                    _asking: AbortOnDropHandle::new(asking),
+                },
+                others: ListQuestion::Settled,
+            },
+            answer,
+        }
+    }
+}
+
+/// The owners' answer decides about what a unit held when it asked, and about nothing it took
+/// since. This goes through every sequence of seven steps.
+#[nervix_primitives::test]
+async fn in_every_order_of_steps_an_answer_covers_only_what_the_unit_held_when_it_asked() {
+    const STEPS: u32 = 7;
+
+    let node = Node::new();
+    let owner = SilentOwner::beside(&node.runtime).await;
+    let _partition = node.runtime.install_test_branch_partition(
+        &node.domain,
+        &node.parametrizer,
+        Unit::SINGLE,
+        owner.node.clone(),
+        [],
+    );
+    let asked = node.ask();
+    let ListQuestion::Asked { lists: tables, .. } = &asked.own else {
+        panic!("another node owns the list");
+    };
+
+    let sequences = Step::ALL.len().pow(STEPS);
+    for sequence in 0..sequences {
+        let mut remaining = sequence;
+        let mut steps = Vec::new();
+        let mut lists = ListConfirmations::of_empty_unit();
+        let mut questions = Questions::of_empty_unit();
+        let mut unanswered: Option<CancellationToken> = None;
+        for _ in 0..STEPS {
+            let step = Step::ALL[remaining % Step::ALL.len()];
+            remaining /= Step::ALL.len();
+            steps.push(step);
+            match step {
+                Step::Take => questions.taken.push(Taken {
+                    awaited: lists.await_next(),
+                    asked_after: questions.answered.len(),
+                }),
+                Step::Answer => {
+                    let Some(answer) = unanswered.take() else {
+                        continue;
+                    };
+                    answer.cancel();
+                    lists.progressed().await;
+                    questions.answered.pop();
+                    questions.answered.push(true);
+                }
+                Step::GoOn => {
+                    if !lists.next_is_due() {
+                        continue;
+                    }
+                    let question = TestQuestion::about(tables);
+                    lists.go_on_with(question.confirmation);
+                    unanswered = Some(question.answer);
+                    questions.answered.push(false);
+                }
+                Step::AskAboutEverything => {
+                    let question = TestQuestion::about(tables);
+                    lists.open_with(question.confirmation);
+                    unanswered = Some(question.answer);
+                    questions.about_everything = questions.answered.len();
+                    questions.answered.push(false);
+                }
+            }
+            questions.assert_tells_the_same_as(&lists, &steps);
+        }
+    }
 }
