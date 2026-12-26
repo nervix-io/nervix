@@ -463,6 +463,21 @@ hold over it lasts, so a preparation the leader asks for waits until any hold of
 process over the same unit has ended, which this reconciliation brings about, before it takes the
 operations lock the reconciliation needs.
 
+A release, a handoff confirmation and the discard of a preparation that fail on the way are sent
+again the same way, each to one node. A request to a node the live set no longer lists waits until
+the node is live again, and committed membership dropping the node ends it: a node that left the
+cluster holds no gate and no preparation a request could end. Every such request ends with its
+node's answer, with this node's terminal teardown, or, for a confirmation, at the preparation's
+deadline; none is sent on a timer. A coordinator that waits for a move's releases waits only for its
+available participants. A participant that becomes unavailable while its release waits is released
+in the background instead, until it confirms the release or leaves committed membership. A discard
+stays owed across its destination's restart, since a restarted destination keeps its durable
+preparation. A destination keeps the discard of a forced-recovery preparation until it has observed
+the round's leadership. A destination whose state store fails a discard stops at once ([Shutdown
+And Recovery](./shutdown.md)), so the discard waits for it to be live again and is sent again then;
+an answered failure no later send avoids, such as a damaged stored record, ends the discard with a
+warning.
+
 An ownership handoff sends engagement, drain status and release only to the hold's participants:
 the live nodes that run part of the moved unit's boundary, as
 [Control Plane](./control-plane.md#planned-ownership-handoffs-and-failover) defines them. A slow or
@@ -495,8 +510,11 @@ Plane](./control-plane.md#planned-ownership-handoffs-and-failover) defines which
 
 The gate's `ENTITY_GATE_DEADLINE` bounds engagement and the drain. A participant that is slow while
 it lives costs time. Connection loss can move outstanding questions to the replacement connection
-with the same identities. Engagement retries retain the original identity and complete scope and
-use their declared retry interval. A retry observes the existing receiver-owned operation and lease.
+with the same identities. An ownership-handoff engagement that fails on the way is sent again with
+its original identity and complete scope, as [Sending A Request Again](#sending-a-request-again)
+describes, until the participant answers, leaves the live set or ends the run the engagement
+started with, or the deadline passes. A retry observes the existing receiver-owned operation and
+lease.
 
 A receiver engages an ownership-handoff hold, and answers its drain status, only for the node it sees
 leading. An engagement from a node it does not see leading waits: until the receiver sees that node
@@ -1657,8 +1675,9 @@ An answer ends the retries whatever it says: a refusal the answer carries is its
 The member leaving, for a request that requires a live target, the end of the run a request is
 addressed to, this node's transport stopping, the caller's stop or deadline, and a failure no later
 send avoids end them unanswered, and the caller receives the last failure with the `RetryEnd` that
-says which. A joining node's clock probe, a subscription's interest check and a domain clock's
-progress delivery are sent again this way, and `Transport::retry_duplex` opens a duplex stream again
+says which. A joining node's clock probe, a subscription's interest check, a domain clock's
+progress delivery, and a planned move's gate engagement, gate release, handoff confirmation and
+preparation discards, are sent again this way, and `Transport::retry_duplex` opens a duplex stream again
 the same way, as the [drain exchange](#drain-exchange) does. A stream opening carries no typed
 failure, so a peer answers exactly the refusals a later send may avoid with 503 Service Unavailable,
 and its opener reads that status, never the refusal's text. A connection whose stream places are all
@@ -3499,8 +3518,9 @@ the destination's total held bytes still grow with the number and size of the en
 The forced-recovery prepare and discard requests use the Replication class. Both carry the
 leader's term and a coordination identity bound to the authenticated peer process. A discard
 also names the exact preparation, including its destination incarnation and the fingerprint of the
-unit's target ownership. The destination checks the declared term against its observed leadership. An
-accepted discard fences delayed prepares from that round before it removes the named staged
+unit's target ownership. The destination checks the declared term against its observed leadership
+and holds a discard from a leadership it has not observed yet until it has observed it or a later
+one. An accepted discard fences delayed prepares from that round before it removes the named staged
 state. See [Planned Ownership Handoffs And Failover](control-plane.md#planned-ownership-handoffs-and-failover)
 for the publication and rejection rules.
 

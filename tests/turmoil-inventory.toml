@@ -173,5 +173,6 @@ tests = [
   "whole_nodes_retire_a_partition_transition_through_lost_answers_restarts_and_leader_changes",
   "whole_nodes_retry_a_topology_publication_once_a_node_answers_or_returns",
   "whole_nodes_run_the_graph_through_client_sessions",
+  "whole_nodes_send_a_moves_requests_again_when_their_link_returns_and_end_them_with_membership",
   "whole_nodes_trust_a_leader_that_reloaded_renewed_credentials",
 ]

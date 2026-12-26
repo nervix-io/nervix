@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{ClusterNodeName, DomainName};
 
 use super::{CommandPausePoint, FaultInjection};
@@ -17,6 +17,8 @@ pub(super) struct ObservedRelease {
     domain: DomainName,
     node: ClusterNodeName,
     events: BTreeSet<OwnershipHandoffReleaseEvent>,
+    /// The release requests sent to the node that went unanswered since observation began.
+    unanswered: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,6 +55,7 @@ impl FaultInjection {
                 domain,
                 node,
                 events: BTreeSet::new(),
+                unanswered: 0,
             }));
     }
 
@@ -71,8 +74,31 @@ impl FaultInjection {
                 if &observed.domain != domain || &observed.node != node {
                     return false;
                 }
+                if event == OwnershipHandoffReleaseEvent::RetryUnanswered {
+                    observed.unanswered = observed
+                        .unanswered
+                        .checked_add(1)
+                        .assured("a scenario observes far fewer than u64::MAX release requests");
+                }
                 observed.events.insert(event)
             });
+    }
+
+    /// How many release requests sent to the observed node went unanswered since observation began,
+    /// when the observed release is `domain`'s on `node`.
+    pub fn ownership_handoff_release_unanswered(
+        &self,
+        domain: &DomainName,
+        node: &ClusterNodeName,
+    ) -> u64 {
+        let observed = self.inner.ownership_handoff_release.borrow();
+        let Some(observed) = observed.as_ref() else {
+            return 0;
+        };
+        if &observed.domain != domain || &observed.node != node {
+            return 0;
+        }
+        observed.unanswered
     }
 
     pub async fn wait_for_ownership_handoff_release(

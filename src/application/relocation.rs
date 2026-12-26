@@ -347,15 +347,24 @@ impl SessionServiceImpl {
         change: DomainChange,
         mutation: Option<&DomainMutationLease>,
     ) -> error_stack::Result<(), ConsensusError> {
-        // A test build can make the leader refuse the commit as a leader whose lease lapsed does:
-        // OpenRaft refuses the write before appending it and names no leader to forward it to.
+        // A test build can make the leader refuse the commit as a leader whose lease lapsed does,
+        // when OpenRaft refuses the write before appending it and names no leader to forward it to,
+        // or lose what became of the write, as when its Raft write fails.
         #[cfg(feature = "testing")]
-        if self
+        if let Some(failure) = self
             .inner
             .runtime
             .take_relocation_commit_refusal(change.domain())
         {
-            return Err(Report::new(self.inner.consensus.lapsed_lease_refusal()));
+            let refusal = match failure {
+                crate::fault_injection::relocation_commit::RelocationCommitFailure::LapsedLease => {
+                    self.inner.consensus.lapsed_lease_refusal()
+                }
+                crate::fault_injection::relocation_commit::RelocationCommitFailure::OutcomeLost => {
+                    ConsensusError::RaftWrite
+                }
+            };
+            return Err(Report::new(refusal));
         }
         self.change_schedule_of_planned_move(handoff, change, mutation)
             .await

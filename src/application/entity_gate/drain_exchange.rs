@@ -1027,6 +1027,7 @@ impl SessionServiceImpl {
 
 #[cfg(test)]
 mod tests {
+    use meticulous::ResultExt as _;
     use nervix_interconnect::{
         DomainDrainStatusEnvelope, DrainStatus, EntityDrainRequest, EntityDrainStatusEnvelope,
         PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
