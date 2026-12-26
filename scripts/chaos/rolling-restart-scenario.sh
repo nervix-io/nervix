@@ -98,14 +98,14 @@ status_is_settled() {
     ! grep -Eq 'state_recovery=(pending|recovering|failed)' "${file}" || return 1
     local leader
     leader="$(status_leader "${file}")"
-    [[ "${leader}" =~ ^node-[123]$ ]] || return 1
+    [[ "${leader}" =~ ^node-[1-4]$ ]] || return 1
     local last_log last_applied
     last_log="$(awk -F ': ' '$1 == "raft.last_log_index" {print $2}' "${file}")"
     last_applied="$(awk -F ': ' '$1 == "raft.last_applied" {print $2}' "${file}")"
     [[ "${last_log}" =~ ^[0-9]+$ && "${last_log}" == "${last_applied}" ]] || return 1
     local node
     for node in "${node_names[@]}"; do
-        grep -Eq "^- ${node} \\[voter\\] nervix-[123]:47395$" "${file}" || return 1
+        grep -Fqx -- "- ${node} [voter] nervix-${node#node-}:47395" "${file}" || return 1
         grep -Fq "node_id: ${node}" "${file}" || return 1
     done
 }
@@ -146,7 +146,7 @@ cluster_settled() {
     grep -Fxq 'status: OK' "${output_dir}/emitter.attempt.txt" || return 1
     domain_cli_command 'DESCRIBE RELAY chaos_records;' \
         >"${output_dir}/relay.attempt.txt" 2>&1 || return 1
-    grep -Eq '^owner: node-[123]$' "${output_dir}/relay.attempt.txt" || return 1
+    grep -Eq '^owner: node-[1-4]$' "${output_dir}/relay.attempt.txt" || return 1
     printf '%s\n' "${leader}" >"${output_dir}/leader.txt"
 }
 
@@ -187,13 +187,13 @@ survivors_settled() {
         observed_term="$(awk -F ': ' '$1 == "raft.current_term" {print $2}' "${file}")"
         observed_log="$(awk -F ': ' '$1 == "raft.last_log_index" {print $2}' "${file}")"
         observed_applied="$(awk -F ': ' '$1 == "raft.last_applied" {print $2}' "${file}")"
-        [[ "${observed_leader}" =~ ^node-[123]$ ]] || return 1
+        [[ "${observed_leader}" =~ ^node-[1-4]$ ]] || return 1
         [[ "${observed_leader}" != "node-${target##*-}" ]] || return 1
         [[ "${observed_term}" =~ ^[0-9]+$ && "${observed_log}" =~ ^[0-9]+$ ]] || return 1
         [[ "${observed_log}" == "${observed_applied}" ]] || return 1
         local node
         for node in "${node_names[@]}"; do
-            grep -Eq "^- ${node} \\[voter\\] nervix-[123]:47395$" "${file}" || return 1
+            grep -Fqx -- "- ${node} [voter] nervix-${node#node-}:47395" "${file}" || return 1
             if [[ "${node}" != "node-${target##*-}" ]]; then
                 grep -Fq "node_id: ${node}" "${file}" || return 1
             fi
@@ -270,7 +270,7 @@ initial_remote_path_ready() {
             'direction="sent"' 'physical_node_id="node-1"' 'relay="chaos_records"' \
             'target="chaos_ingestor"' || return 1
     fi
-    if [[ "${node_count}" == "3" ]]; then
+    if ((node_count >= 3)); then
         metric_is_positive "${artifact_dir}/public/metrics-nervix-2.txt" \
             'direction="received"' 'physical_node_id="node-2"' 'relay="chaos_records"' \
             'target="chaos_records"' 'target_kind="RELAY"' || return 1

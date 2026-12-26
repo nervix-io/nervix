@@ -1673,22 +1673,26 @@ An answer ends the retries whatever it says: a refusal the answer carries is its
 The member leaving, for a request that requires a live target, the end of the run a request is
 addressed to, this node's transport stopping, the caller's stop or deadline, and a failure no later
 send avoids end them unanswered, and the caller receives the last failure with the `RetryEnd` that
-says which. A joining node's clock probe, a subscription's interest check and a domain clock's
-progress delivery are sent again this way, and `Transport::retry_duplex` opens a duplex stream again
-the same way, as the [drain exchange](#drain-exchange) does. A stream opening carries no typed
-failure, so a peer answers exactly the refusals a later send may avoid with 503 Service Unavailable,
-and its opener reads that status, never the refusal's text. A connection whose stream places are all
-taken resets the opening with `REFUSED_STREAM` before it reads any of it, so that opening goes again
-as well. When a stream ends while its opener or a sender of frames still writes, the failure names
-what ended it, the peer's answer, its reset or the lost connection, because that decides what follows.
+says which. A joining node's clock probe, a subscription's interest check, a domain clock's
+progress delivery and a forced recovery's checkpoint description question (`StateSyncRequest`,
+bounded by `OWNERSHIP_FORCED_RECOVERY_BUDGET`) are sent again this way, and
+`Transport::retry_duplex` opens a duplex stream again the same way, as the
+[drain exchange](#drain-exchange) does. A stream opening carries no typed failure, so a peer
+answers exactly the refusals a later send may avoid with 503 Service Unavailable, and its opener
+reads that status, never the refusal's text. A connection whose stream places are all taken resets
+the opening with `REFUSED_STREAM` before it reads any of it, so that opening goes again as well.
+When a stream ends while its opener or a sender of frames still writes, the failure names what
+ended it, the peer's answer, its reset or the lost connection, because that decides what follows.
 
-A one-way stream, such as a replica's copy of a checkpoint, a listing of branches or the state of a
-key that moved, only reads at its peer. `Transport::retry_stream` therefore requests it again when
-its connection is lost, while the stream opens or after a part of it arrived, as soon as a
-connection can carry it. A request whose answer names or carries such a stream is one attempt with
-it, so both are sent again. What had arrived is dropped, and the stream starts again from its
-beginning. A stream that its peer resets, or that breaks the length or the chunk bound it declared,
-ends the retries, as a copy whose digest does not match does.
+A one-way stream, such as a replica's copy of a checkpoint, a forced recovery's fetch of a
+surviving replica's checkpoint (`FetchStateCheckpoint`, bounded by
+`OWNERSHIP_FORCED_RECOVERY_BUDGET`), a listing of branches or the state of a key that moved, only
+reads at its peer. `Transport::retry_stream` therefore requests it again when its connection is
+lost, while the stream opens or after a part of it arrived, as soon as a connection can carry it.
+A request whose answer names or carries such a stream is one attempt with it, so both are sent
+again. What had arrived is dropped, and the stream starts again from its beginning. A stream that
+its peer resets, or that breaks the length or the chunk bound it declared, ends the retries, as a
+copy whose digest does not match does.
 
 The opening of a duplex stream may already have had its effect at the peer when the connection is
 lost, so the loss ends its retries and its caller decides what follows. The [drain
