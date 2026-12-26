@@ -550,6 +550,15 @@ published, a promoted replica from the module it compiled while it was a replica
 publishes the staged checkpoints in the new generation. `SHOW CLUSTER STATUS` reports the transition
 with `state_recovery=reset` and `resets=wasm_processor:<cause>` when it reset branches.
 
+Before selecting the first saved copy, the destination waits for its in-flight replica
+confirmations and holds further confirmations to the former owner for the unit. The hold includes
+the branch list and every guest save, so a guest can keep saving during preparation without the
+former owner being told that a copy the prepared takeover may replace is safe. If the preparation
+is discarded, the replica confirms its newest durable copies. If it installs, it never confirms
+the replaced checkpoint history to the former owner. A live replica that cannot answer or transfer
+its copy makes the attempt retry; absence is established only by a reply that says the copy is
+absent.
+
 Before selecting checkpoints, the destination waits for its local execution schedule to finish
 installing within the same budget. The installed schedule must match the requested fingerprint and
 still assign the processor to the former owner. The replica task can load its saved branch

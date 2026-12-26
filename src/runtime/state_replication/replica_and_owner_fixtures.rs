@@ -46,6 +46,10 @@ impl ReplicaAndOwner {
     /// Both nodes, each a member to the other. The owner answers every question about a Kafka
     /// position with: this replica holds the newest one.
     pub(super) async fn connected() -> Self {
+        Self::with_runtime(Runtime::default()).await
+    }
+
+    pub(super) async fn with_runtime(runtime: Runtime) -> Self {
         let authority = TestCertificateAuthority::generate();
         let replica = named::<ClusterNodeName>("node-2");
         let owner = named::<ClusterNodeName>("node-1");
@@ -56,7 +60,6 @@ impl ReplicaAndOwner {
             })
             .assured("the owner registers its handler once");
         let replica_transport = authority.interconnect("test", &replica).await;
-        let runtime = Runtime::default();
         attach_loopback_cluster_over(&runtime, &replica, replica_transport.clone()).await;
         let nodes = Self {
             runtime,

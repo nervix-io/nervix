@@ -2980,6 +2980,18 @@ promotion consumes the passive revision and reads the copy from the store under 
 `restore_metadata` charge of its exact length; non-branch handoff snapshots keep their revision and
 length in a cold recovery registry the same way.
 
+The copy selection for a forced recovery is protected at the unit boundary. Before the first
+lifecycle read, the destination and every other live source replica wait for all acknowledgements
+already being sent for that unit. A source may remain a replica even when it cannot be the new
+owner. A departed replica does not hold up recovery when another live node has the saved copy.
+While the destination selects the lifecycle and its branches, later saves may be stored but
+are not confirmed to the former owner. Discarding the preparation wakes those confirmations after
+the staged record is durably removed; they report the newest saved revisions. Installing the new
+schedule durably removes the finished hold and suppresses confirmations to the former owner for
+the replaced checkpoint history. A new leader discards an unpublished predecessor's hold after its
+consensus barrier, but keeps a committed move's hold until installation. Thus a
+later branch save cannot become a confirmed branch whose name is absent from the prepared lifecycle.
+
 ### Whether a replica takes offers
 
 A replica lets an offer go while it has not installed the schedule that names the offering node the

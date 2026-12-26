@@ -63,8 +63,17 @@ pub(super) fn field<'a>(
     index: usize,
     binding: &InferencerStatePortPlan,
 ) -> ReadResult<&'a [f32]> {
+    tensor_values(&generation.generation, index, binding)
+}
+
+/// The raw `f32` values of field `index` in `generation`, refusing a tensor of another shape
+/// than `binding` declares.
+pub(in crate::runtime) fn tensor_values<'a>(
+    generation: &'a crate::runtime::inferencer::NativeGeneration,
+    index: usize,
+    binding: &InferencerStatePortPlan,
+) -> ReadResult<&'a [f32]> {
     let (shape, tensor) = generation
-        .generation
         .tensor(index)
         .change_context(ProcessorStatePageError::Columns)?;
     let axes_match = shape.len() == binding.schema.dimensions.len()
@@ -85,7 +94,7 @@ pub(super) fn field<'a>(
 
 /// `values` typed as `binding`'s field: `F32`, or a fixed-size list for each of its axes.
 /// `ARRAY<F32, 2, 3>` is a list of 2 lists of 3 values, so the innermost axis wraps first.
-pub(super) fn field_column(
+pub(in crate::runtime) fn field_column(
     binding: &InferencerStatePortPlan,
     values: Float32Array,
 ) -> ReadResult<ArrayRef> {

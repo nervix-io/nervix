@@ -3359,6 +3359,17 @@ failed preparation: the coordinator publishes nothing, every replica keeps its c
 next scheduling pass prepares the recovery again. The process-incarnation fence and response
 envelope retain their existing ownership.
 
+A live source that cannot describe its copy, or whose described copy was replaced, makes the next
+attempt ask again: it may hold the only current state. A failed request to the destination or an
+unknown destination incarnation has the same retry outcome. A copy proven damaged by its stream
+length or digest is skipped so another replica can supply an intact copy; if none does, recovery
+records an invalid checkpoint. A source whose membership has dropped is skipped without an answer.
+A rejected earlier preparation round retries rather than reporting a missing checkpoint. A local
+copy replaced after its description also makes the destination select again, rather than treating
+that stale description as an invalid checkpoint. An interrupted transfer is retryable because a
+connection error does not prove its source copy is damaged. If the destination cannot durably
+stage its selection, it also retries instead of reporting the saved state as missing.
+
 WASM handoff and forced-recovery preparation on a passive revision validate and retain the complete
 checkpoint inventory without running guest callbacks or reading the stopped domain clock. The
 guest validates its saved bytes when `START` installs the active revision, so stopped time is not
@@ -3393,6 +3404,30 @@ replicas as soon as it appears, and, at most once every `--runtime-state-publica
 new branches of every other processor whose branches publish state and the branches a parametrizer
 partition creates, storing each lifecycle before it offers it ([Naming a new branch to its
 replicas](./data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)).
+
+Before a forced takeover reads its first copy, its coordinator closes the confirmation gate on the
+destination and on every other assigned replica that is still running. A departed replica cannot
+block recovery when another running replica has the copy. A replica may still hold state even when it
+cannot take new work, so the destination need not be a replica itself. Each gate waits for
+acknowledgements already being sent to finish. The replicas keep storing newly received copies,
+but hold confirmations to the former owner across the entire unit. A rejected publication sends
+the exact discard to every participant; each then confirms its newest durable revision. If a
+publication's answer is uncertain, the coordinator commits a barrier, checks which exact moves
+reached the schedule, and discards only unpublished attempts. An error during preparation keeps
+the holds until that discard or a committed schedule installs. Installation
+fences late acknowledgements to the former owner for that checkpoint history; a later assignment to
+the same node in a new history is unaffected. The holds keep the branch list and the state it names
+consistent with what the former owner believes its replicas have saved.
+Each participant saves its hold before answering the coordinator and restores it before replica
+tasks start after a process restart. A participant checks the original schedule and saves its hold
+under the same local installation lock, so an installation cannot finish between that check and
+the durable write. The destination uses the same lock when it stages its selected copies.
+Discarding the attempt and installing the resulting schedule
+durably remove that hold. After a new leader commits its reconciliation barrier, participants
+inspect both active and saved holds, discard unpublished ones left by former leaders, and reject
+their delayed preparation requests;
+a hold for an exact committed move stays until its schedule installs.
+
 Every catch-up round of a replica synchronizes the
 owner's branch lifecycle before it installs any branch checkpoint, and the replica refuses a
 checkpoint of a branch that lifecycle does not name, as for a branch the owner has evicted.
